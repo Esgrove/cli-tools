@@ -514,3 +514,36 @@ fn unknown_name_lists_groups_and_tasks() {
     assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
     assert!(error.contains("Groups: install, test"), "{error}");
 }
+
+#[test]
+fn help_after_a_group_shows_the_group() {
+    let repository = repository_with_tasks(GROUPED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["install", "-h"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.starts_with("Build and install the binaries\n"), "{text}");
+    assert!(text.contains("Usage: xtask [OPTIONS] install"), "{text}");
+    assert!(text.contains("  build  Build\n  copy   Copy\n"), "{text}");
+    assert!(!text.contains("Task groups:"), "{text}");
+}
+
+#[test]
+fn help_shows_every_named_task() {
+    let repository = repository_with_tasks(GROUPED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["--help", "copy", "ungrouped"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Usage: xtask [OPTIONS] copy"), "{text}");
+    assert!(text.contains("  Needs:     build"), "{text}");
+    assert!(text.contains("Usage: xtask [OPTIONS] ungrouped"), "{text}");
+    assert!(text.contains("Commands:\n  true"), "{text}");
+}
+
+#[test]
+fn help_for_an_unknown_name_fails() {
+    let repository = repository_with_tasks(GROUPED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["deploy", "-h"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
+}

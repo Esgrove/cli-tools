@@ -85,7 +85,8 @@ pub enum ColorMode {
     long_about = "Run a project's tasks from xtask.toml in parallel.\n\n\
         The task file is searched for in the current directory and its parents up to the git repository root. \
         Project specific flags declared in the task file are listed below the generic options. \
-        A Rust project gets the built-in check and bump task groups, even without a task file."
+        A Rust project gets the built-in check and bump task groups, even without a task file.\n\n\
+        Give a task group or task ID before -h or --help to show the help of that group or task."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -452,18 +453,7 @@ impl EnvSnapshot {
 pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLocation>) -> clap::Command {
     let mut command = Args::command();
     if let Some(task_file) = task_file {
-        for (name, flag) in &task_file.flags {
-            let mut arg = Arg::new(name.clone())
-                .long(name.clone())
-                .action(ArgAction::SetTrue)
-                .help(flag.help.clone())
-                .help_heading("Project flags")
-                .global(true);
-            if let Some(short) = flag.short {
-                arg = arg.short(short);
-            }
-            command = command.arg(arg);
-        }
+        command = command.args(project_flag_args(task_file));
     }
     let mut after_help = task_file.map_or_default(group_help);
     if let Some(location) = location {
@@ -546,6 +536,26 @@ pub fn find_config_argument(argv: &[OsString]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The clap arguments of the project flags in `task_file`, listed under the "Project flags" heading.
+pub fn project_flag_args(task_file: &TaskFile) -> Vec<Arg> {
+    task_file
+        .flags
+        .iter()
+        .map(|(name, flag)| {
+            let arg = Arg::new(name.clone())
+                .long(name.clone())
+                .action(ArgAction::SetTrue)
+                .help(flag.help.clone())
+                .help_heading("Project flags")
+                .global(true);
+            match flag.short {
+                Some(short) => arg.short(short),
+                None => arg,
+            }
+        })
+        .collect()
 }
 
 /// Apply `implies` and check `requires` and `platforms` for the given project flags.

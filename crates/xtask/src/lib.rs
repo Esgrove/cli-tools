@@ -30,6 +30,7 @@ mod builtin;
 mod cli;
 mod condition;
 mod config;
+mod help;
 mod preset;
 mod process;
 mod runner;
@@ -149,6 +150,13 @@ impl Runner {
         ) {
             Ok(parsed) => parsed,
             Err(error) => {
+                if error.kind() == clap::error::ErrorKind::DisplayHelp
+                    && let Some(project) = &project
+                    && let Some(names) = help::requested_names(argv, &project.task_file, project.location.as_ref())
+                {
+                    print_named_help(&project.task_file, &names)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 let _ = error.print();
                 return Ok(if error.use_stderr() {
                     ExitCode::from(2)
@@ -250,6 +258,17 @@ fn generate_completion(
 ) -> Result<()> {
     let command = cli::build_command(task_file, location);
     cli_tools_common::generate_shell_completion(shell, command, install, verbose, "xtask")
+}
+
+/// Print the help of the named task groups and tasks, separated by blank lines.
+fn print_named_help(task_file: &TaskFile, names: &[String]) -> Result<()> {
+    for (index, mut command) in help::help_commands(task_file, names)?.into_iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        command.print_help().context("Failed to print the help")?;
+    }
+    Ok(())
 }
 
 /// Return whether `argv` asks for a local meta-operation (`--help`, `-h`, `--version`, `-V`, or `completion`)
