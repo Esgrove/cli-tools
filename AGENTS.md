@@ -18,6 +18,32 @@ and a library user turns it off with `default-features = false`.
 When Plan Mode is active or when creating or adjusting an implementation plan,
 read and follow `.agents/skills/plan-workflow/SKILL.md`.
 
+## Agent Commands and Rules
+
+Reusable command prompts live in [`.agents/commands/`](.agents/commands/)
+and scoped rules live in [`.agents/rules/`](.agents/rules/).
+`.claude/commands`, `.cursor/commands`, and `.opencode/commands` link to `.agents/commands/`.
+`.agents/skills/<name>/SKILL.md` links to `.agents/commands/<name>.md` for agents that discover slash commands as skills.
+`.claude/rules` links to `.agents/rules/`,
+the `.mdc` files in `.cursor/rules/` link to its files because Cursor reads only `.mdc` rules there,
+and `opencode.json` loads them as opencode instructions.
+`CLAUDE.md` is a symlink to `AGENTS.md` in every directory that has one.
+Edit only the canonical files in `.agents/` and `AGENTS.md`.
+
+- `/all-checks [all|<crate>] [check-only] [coverage] [bench]` runs the applicable verification suite
+  and fixes found issues by default. Add `check-only` to report without applying fixes.
+- `/code-review [all|<crate>] [changes|base=<ref>] [focus]` reviews current project code without editing.
+- `/guidelines-review [all|<crate>] [changes|path] [check-only]` applies small,
+  behavior-preserving organization and style fixes.
+- `/plan-workflow [goal or plan to adjust]` creates
+  or adjusts an implementation plan with commit, test, guideline, and verification steps.
+- `/update-deps [dependency|all] [version] [check-only]` updates dependencies
+  and adapts the code to their release notes.
+- `/commit` splits completed work into logical commits using
+  [`.agents/rules/commit-messages.md`](.agents/rules/commit-messages.md).
+
+Scopes default to `all` and accept a crate directory name under `crates/`, such as `slb` or `common`.
+
 ## Build and Test Commands
 
 After making code changes, always run:
@@ -341,19 +367,32 @@ so a project that pulls in one tool does not build the others.
 
 ## Code organization
 
-- All enums before structs
-- Put all struct definitions before any implementations.
-- Implementations only after last struct definition in the order of struct definitions.
-- Functions after implementations
-- In implementations, put constructors first: `new` first, then other associated functions that return `Self`
-  (`default`, `from_*`, and similar).
-- After constructors, order public methods before private methods.
+Keep `use` imports at the top of each file or module, never inside functions.
+Order items within a Rust file or module as follows:
+
+1. Module-level constants and statics.
+2. Structs (public before private).
+3. Enums (public before private).
+4. Trait implementations and inherent `impl` blocks, in the order their types are defined.
+5. Public functions.
+6. Private functions.
+7. The `#[cfg(test)]` module.
+
+Within an `impl` block, put constructors and factories first
+(`new`, `default`, `from_*`, and builder-style `with_*` methods that return `Self`).
+Order the remaining methods by visibility first, then by receiver:
+
+1. Public instance methods.
+2. Public associated functions (no `self` receiver).
+3. Private instance methods.
+4. Private associated functions.
 
 ### File size
 
-- Once a source file passes 1000 lines, split it into smaller modules.
-  Going over 1000 is fine when most of the file is test code.
-- Split along the concerns the file has grown into, one file per concern,
+- Around 1000 lines of non-test code is a signal to inspect whether a file mixes separate concerns,
+  not a hard limit or permission for arbitrary splits or tiny single-helper files.
+  Going over 1000 lines is fine when most of the file is test code.
+- When splitting, split along the concerns the file has grown into, one file per concern,
   and give each new file its own `//!` documentation naming that concern.
 - Extract helper and unrelated parts instead of growing one file.
   A helper that is not specific to the tool belongs in a shared library crate
