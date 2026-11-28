@@ -84,9 +84,9 @@ pub enum ColorMode {
     about = "Run a project's tasks from xtask.toml in parallel",
     long_about = "Run a project's tasks from xtask.toml in parallel.\n\n\
         The task file is searched for in the current directory and its parents up to the git repository root. \
-        Project specific flags declared in the task file are listed below the generic options. \
         A Rust project gets the built-in check and bump task groups, even without a task file.\n\n\
-        Give a task group or task ID before -h or --help to show the help of that group or task."
+        Give a task group or task ID before -h or --help to show the help of that group or task, \
+        including the project specific flags declared in the task file."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -447,15 +447,23 @@ impl EnvSnapshot {
 
 /// Build the clap command with the generic arguments and the project flags from `task_file`.
 ///
+/// The project flags stay out of the help of the whole command, since they belong to specific tasks and groups.
+/// They still parse and complete, and the help of a named group or task lists them.
 /// `location` is shown in the help text when a task file was found.
 /// A task file without a location is the built-in Rust preset of a Cargo workspace without a task file.
 #[must_use]
 pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLocation>) -> clap::Command {
     let mut command = Args::command();
     if let Some(task_file) = task_file {
-        command = command.args(project_flag_args(task_file));
+        let flags = project_flag_args(task_file)
+            .into_iter()
+            .map(|arg| arg.hide_short_help(true).hide_long_help(true));
+        command = command.args(flags);
     }
     let mut after_help = task_file.map_or_default(group_help);
+    if task_file.is_some_and(|task_file| !task_file.flags.is_empty()) {
+        after_help.push_str("Run 'xtask <GROUP> -h' or 'xtask <TASK> -h' for its tasks and the project flags.\n\n");
+    }
     if let Some(location) = location {
         after_help.push_str("Task file: ");
         after_help.push_str(&location.path.display().to_string());
