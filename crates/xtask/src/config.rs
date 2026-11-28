@@ -112,6 +112,8 @@ pub struct RustPresetConfig {
     pub enabled: bool,
     /// Commit message of the version bump, where `{version}` is replaced with the new version.
     pub commit_message: Option<String>,
+    /// Commit message of the dependency update in the `update` group (default: "cargo update").
+    pub update_commit_message: Option<String>,
 }
 
 /// One `[flags.<name>]` entry.
@@ -634,6 +636,7 @@ impl Default for RustPresetConfig {
         Self {
             enabled: true,
             commit_message: None,
+            update_commit_message: None,
         }
     }
 }

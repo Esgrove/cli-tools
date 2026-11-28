@@ -919,9 +919,10 @@ with dependencies, priorities, exclusive resource locks, live output, and a log 
 The task file is found in the current directory or its parents up to the git repository root,
 and declares project specific flags such as `-a, --all` that combine with the generic options below.
 Task groups such as `test` and `install` keep separate task sets in one file, selected by name as in `xtask install`.
-Every Rust project also gets the built-in `check` and `bump` groups without any task file:
+Every Rust project also gets the built-in `check`, `bump`, and `update` groups without any task file:
 `xtask check` formats, applies clippy fixes, builds, and runs the tests with nextest when it is installed,
-and `xtask bump -c` bumps the version and commits it.
+`xtask bump -c` bumps the version and commits it,
+and `xtask update -c` upgrades the dependencies, runs the checks, and commits the result.
 Projects can also use it as a library and add their own Rust builtins.
 See the [crate README](./crates/xtask/README.md) for the task file reference.
 

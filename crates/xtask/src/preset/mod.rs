@@ -1,6 +1,6 @@
 //! Built-in task presets that work in a project without writing their tasks into its task file.
 //!
-//! The Rust preset, defined in code in `rust.rs`, adds the `check` and `bump` groups, their flags,
+//! The Rust preset, defined in code in `rust.rs`, adds the `check`, `bump`, and `update` groups, their flags,
 //! and their builtins to every project with a `Cargo.toml` next to its task file.
 //! A Rust workspace without a task file runs the preset alone.
 //! The project task file takes precedence: its flags, groups, and tasks replace preset ones with the same name,
@@ -215,7 +215,10 @@ mod test_merge {
         let preset = rust::task_file();
         validate(&preset).unwrap();
         assert_eq!(preset.settings.default_group.as_deref(), Some("check"));
-        assert_eq!(preset.known_groups().into_iter().collect::<Vec<_>>(), ["bump", "check"]);
+        assert_eq!(
+            preset.known_groups().into_iter().collect::<Vec<_>>(),
+            ["bump", "check", "update"]
+        );
     }
 
     #[test]
@@ -285,7 +288,7 @@ mod test_merge {
         let tests: Vec<_> = task_file.tasks.iter().filter(|task| task.id == "rust-test").collect();
         assert_eq!(tests.len(), 1);
         assert_eq!(tests[0].label, "Project tests");
-        assert_eq!(tests[0].groups, ["check"]);
+        assert_eq!(tests[0].groups, ["check", "update"]);
     }
 
     #[test]
@@ -360,7 +363,8 @@ mod test_merge {
         );
         validate(&task_file).unwrap();
         assert!(!task_file.groups.contains_key("check"));
-        assert!(!task_ids(&task_file).contains(&"rust-fmt"));
+        let fmt = task_file.tasks.iter().find(|task| task.id == "rust-fmt").unwrap();
+        assert_eq!(fmt.groups, ["update"], "the check tasks stay only for the update group");
         assert!(task_file.groups.contains_key("bump"));
     }
 

@@ -251,7 +251,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `test_helpers.rs` - Shared builders for the prose unit tests
 - `crates/xtask/` → `xtask` - Parallel task runner driven by an `xtask.toml` task file.
   The library holds the `Runner` builder that projects extend with Rust builtins,
-  and the built-in Rust preset with the `check` and `bump` groups that every Rust project gets without a task file.
+  and the built-in Rust preset with the `check`, `bump`, and `update` groups that every Rust project gets without a task file.
   See `crates/xtask/README.md` for the module layout.
 - `crates/rsbump/` → `rsbump` - Bump Rust projects to the local toolchain version,
   pin `rust` Docker images to match, and optionally upgrade, clean, verify, and commit.

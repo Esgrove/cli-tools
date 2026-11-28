@@ -923,6 +923,56 @@ mod test_builtin_command_checks {
 }
 
 #[cfg(test)]
+mod test_skipped_tasks {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::test_helpers::*;
+    use super::*;
+
+    /// A task ordered after a skipped task still runs, even when the run stops at the first failure,
+    /// which is what lets the lock file update run when `cargo upgrade` is missing.
+    #[test]
+    fn skipped_task_does_not_hold_back_a_task_ordered_after_it() {
+        let tree = TempTree::new();
+        let raw = "[groups.update]\n\
+                   tasks = ['upgrade', 'update']\n\
+                   fail_fast = true\n\
+                   [tasks.upgrade]\n\
+                   label = 'Upgrade'\n\
+                   builtin = 'skip'\n\
+                   [tasks.update]\n\
+                   label = 'Update'\n\
+                   after = ['upgrade']\n\
+                   builtin = 'pass'\n";
+        let task_file = TaskFile::load(&tree.file_with("xtask.toml", raw)).unwrap();
+        let skip: Arc<dyn Builtin> =
+            Arc::new(|_: &TaskContext, _: &Path| Ok(TaskActionResult::Skipped("cargo-upgrade not found".to_owned())));
+        let pass: Arc<dyn Builtin> = Arc::new(|_: &TaskContext, _: &Path| Ok(TaskActionResult::Passed));
+        let builtins = BTreeMap::from([("skip".to_owned(), skip), ("pass".to_owned(), pass)]);
+        let options = RunOptions {
+            groups: vec!["update".to_owned()],
+            ..RunOptions::default()
+        };
+        let tasks = plan(&task_file, tree.path(), &options, &builtins, false).unwrap();
+        let mut context = context_with_variables(&[]);
+        context.repo_root = tree.path().to_path_buf();
+        context.log_dir = tree.join("target/logs");
+        let summary = run_schedule(tasks, &context, 1, true, "update").unwrap();
+        let outcomes: BTreeMap<&str, &TaskOutcome> = summary
+            .reports
+            .iter()
+            .map(|report| (report.id.as_str(), &report.outcome))
+            .collect();
+        assert_eq!(
+            outcomes["upgrade"],
+            &TaskOutcome::Skipped("cargo-upgrade not found".to_owned())
+        );
+        assert_eq!(outcomes["update"], &TaskOutcome::Passed);
+        assert!(summary.is_success());
+    }
+}
+
+#[cfg(test)]
 mod test_conditions_and_scopes {
     use super::*;
 

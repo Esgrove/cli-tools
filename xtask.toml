@@ -1,7 +1,8 @@
 # Tasks of this repository for the xtask runner in crates/xtask, see crates/xtask/README.md.
 # Plain `xtask` runs the test group, and `xtask install` builds and installs every binary.
 # `xtask bump` bumps the workspace version and `xtask update` upgrades the dependencies, both committing with -c.
-# The check and bump groups, the bump flags -m, -n, and -p, and the rust-* tasks are the built-in Rust tasks of xtask.
+# The check group, the bump flags -m, -n, and -p, and the rust-* tasks are the built-in Rust tasks of xtask.
+# The bump and update groups here replace the built-in ones to also cover the separate fuzz workspace.
 
 [settings]
 default_group = "test"
