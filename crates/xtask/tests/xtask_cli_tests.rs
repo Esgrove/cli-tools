@@ -303,7 +303,7 @@ fn explicitly_requested_blocked_task_fails_the_run() {
     assert!(skipped.status.success(), "{}", stdout(&skipped));
     let dry_run = run_xtask(repository.path(), &["--dryrun", "transitive"]);
     assert!(dry_run.status.success(), "{}", stdout(&dry_run));
-    assert!(stdout(&dry_run).contains("Dry-run resolved 3 task(s)."));
+    assert!(stdout(&dry_run).contains("Dry run resolved 3 tasks."));
 }
 
 /// Scoped and explicit selections ignore an unrelated task's disabled prerequisite.
