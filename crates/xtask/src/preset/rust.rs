@@ -229,6 +229,12 @@ fn tasks() -> Vec<TaskConfig> {
         },
         locked(TaskConfig {
             after: strings(&[CLEAN_TASK]),
+            flags: FLAGS
+                .iter()
+                .map(|flag| flag.name)
+                .filter(|name| *name != COMMIT_FLAG)
+                .map(ToOwned::to_owned)
+                .collect(),
             ..task(
                 BUMP_TASK,
                 "Bump the version and update the lock file",
@@ -259,6 +265,7 @@ fn task(id: &str, label: &str, dry_run_summary: &str) -> TaskConfig {
         scopes: Vec::new(),
         groups: Vec::new(),
         when: None,
+        flags: Vec::new(),
         require_commands: Vec::new(),
         skip_if_missing: None,
         env_profile: None,
@@ -321,6 +328,13 @@ mod test_rust_preset {
             assert_eq!(task.groups.len(), 1, "{} belongs to one group", task.id);
         }
         assert_eq!(task_file.settings.default_group.as_deref(), Some(CHECK_GROUP));
+    }
+
+    #[test]
+    fn bump_task_declares_the_flags_its_builtin_reads() {
+        let task_file = task_file();
+        let bump = task_file.tasks.iter().find(|task| task.id == BUMP_TASK).unwrap();
+        assert_eq!(bump.flags, ["major", "minor", "patch"]);
     }
 
     #[test]

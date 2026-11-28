@@ -221,6 +221,7 @@ after = ["cargo-fmt"]       # ordering that only applies when both tasks run
 locks = ["cargo-target"]    # no other task holding the same lock runs at the same time
 scopes = ["rust"]
 when = "all"                # condition expression, the task always runs when unset
+flags = ["web"]             # flags the commands read through XTASK_FLAG_<NAME>, shown in the help
 env_profile = "offline"
 env = { RUSTFLAGS = "-Dwarnings" }
 require_commands = ["cargo", { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" }]
@@ -293,7 +294,9 @@ It leaves out the project flags, since they belong to specific tasks and groups.
 A group lists its tasks with their `when` conditions,
 followed by the prerequisites they pull in and the group settings under "Notes".
 A task shows its groups, prerequisites, and locks under "Details", followed by the commands or builtin it runs.
-Both end with the project flags.
+Both end with the project flags the tasks use:
+the flags their `when` conditions name, directly or through `[conditions]`,
+the flags they list in `flags`, and the flags that imply one of those.
 
 ### Variables
 
@@ -308,6 +311,7 @@ A task that uses an exported variable should depend on the task that exports it.
 
 Every command also gets `XTASK_ROOT`, `XTASK_LOG_DIR`, `XTASK_TASK_ID`, `XTASK_DRYRUN`,
 and `XTASK_FLAG_<NAME>` set to `1` or `0` for each project flag, for example `XTASK_FLAG_SHOW_UI`.
+A task whose commands read these variables lists the flags in `flags`, so its help shows them.
 
 ## Rust builtins
 
@@ -348,6 +352,7 @@ Both command tasks and builtins honor `skip_if_missing` and `require_commands` b
 Those checks are bypassed during `--dryrun`, when builtins still run so they can export placeholder values.
 `TaskContext` gives access to the project flags (`context.flag("coverage")`), `--fail-fast`,
 shared variables, notes, and `run_logged` for running commands with live output and logging.
+List the flags a builtin reads in the `flags` of its tasks, so their help shows them.
 
 `Runner::resolve_task_ids` returns the tasks a command line would run without running them,
 so a project's tests can check which tasks its flags enable.
@@ -369,6 +374,7 @@ so plain `xtask` works in the project as well.
 - `help.rs` - The help of the task groups and tasks named before `-h` or `--help`
 - `config.rs` - Task file discovery, schema, and validation, including the task groups
 - `condition.rs` - The boolean expression parser for `when` and `[conditions]`
+- `flag_usage.rs` - The project flags a set of tasks uses, shown in the group and task help
 - `runner.rs` - Turning the task file into scheduled tasks, variable expansion, and exports
 - `selection.rs` - Splitting positional names into groups and task IDs, and choosing the tasks of a run
 - `scheduler.rs` - The parallel scheduler and the `TaskContext`

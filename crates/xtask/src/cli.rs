@@ -88,7 +88,7 @@ pub enum ColorMode {
         The task file is searched for in the current directory and its parents up to the git repository root. \
         A Rust project gets the built-in check and bump task groups, even without a task file.\n\n\
         Give a task group or task ID before -h or --help to show the help of that group or task, \
-        including the project specific flags declared in the task file."
+        including the project flags its tasks use."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -465,7 +465,8 @@ pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLoc
     let header = *command.get_styles().get_header();
     let mut after_help = task_file.map_or_default(|task_file| group_help(task_file, header));
     if task_file.is_some_and(|task_file| !task_file.flags.is_empty()) {
-        after_help.push_str("Run 'xtask <GROUP> -h' or 'xtask <TASK> -h' for its tasks and the project flags.\n\n");
+        after_help
+            .push_str("Run 'xtask <GROUP> -h' or 'xtask <TASK> -h' for its tasks and the project flags it uses.\n\n");
     }
     if let Some(location) = location {
         after_help.push_str("Task file: ");

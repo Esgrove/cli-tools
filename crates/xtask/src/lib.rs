@@ -30,6 +30,7 @@ mod builtin;
 mod cli;
 mod condition;
 mod config;
+mod flag_usage;
 mod help;
 mod listing;
 mod preset;
