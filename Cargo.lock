@@ -504,7 +504,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli-tools-common"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-db"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "cli-tools-common",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-dirmove"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-div"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-dots"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-dupefind"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-flipdate"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-media"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-qtorrent"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-rsbump"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-rxrename"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-slb"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-thumbs"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-vconvert"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -800,14 +800,14 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-version"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "jiff",
 ]
 
 [[package]]
 name = "cli-tools-visaparse"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-vres"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-vstats"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-vtag"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-xtask"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "filefind-cli"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "filefind-common"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "filefind-daemon"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "filefind-tray"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "clap",
