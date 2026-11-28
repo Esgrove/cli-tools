@@ -67,12 +67,16 @@ cargo run --bin xtask -- list install
 # Build every binary in one release build and install it with the xtask install group
 ./install.sh
 
+# Format, apply clippy fixes, format again, build, and test with the built-in xtask check group
+cargo run --bin xtask -- check
+
 # Bump the workspace patch version, or minor with -n and major with -m, and update the lock files.
-# Add -c to commit the Cargo.toml and Cargo.lock changes. Needs cargo-edit.
+# Add -c to commit the Cargo.toml and Cargo.lock changes.
 cargo run --bin xtask -- bump -c
 
 # Upgrade every dependency including incompatible versions, update the lock files, and run the checks and tests.
 # With -c the Cargo.toml and Cargo.lock changes are committed once everything passes.
+# The upgrade needs cargo upgrade from cargo-edit, which setup-dev.sh does not install.
 cargo run --bin xtask -- update -c
 
 # Run the property tests with more generated cases
