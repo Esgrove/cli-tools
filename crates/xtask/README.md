@@ -57,8 +57,9 @@ See [Task groups](#task-groups).
 `xtask list` without names lists every group, the default group first, followed by the tasks that belong to no group.
 Each list shows the tasks in the order the scheduler prefers them,
 lowest `priority` first among the tasks whose `deps` and `after` tasks come earlier.
-Each task shows its label with its `when` condition, `deps`, `after` tasks, and locks,
-and the list ends with the tasks of the selection that their conditions leave out with the current flags.
+Each task shows its label with its `when` condition, `deps`, `after` tasks, and locks.
+Tasks of the selection that their conditions turn off with the current flags are listed in place,
+marked "off" and dimmed when colors are on, and the header counts them separately.
 Both `list` and normal runs validate the selected tasks and their hard prerequisites.
 An `after` entry must name a task in the file, but only orders tasks that are both selected.
 

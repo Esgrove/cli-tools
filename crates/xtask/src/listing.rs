@@ -3,15 +3,17 @@
 //! Tasks are listed in the order the scheduler prefers them,
 //! lowest priority number first among the tasks whose prerequisites and `after` tasks come earlier,
 //! with the task file order breaking ties.
-//! Each task shows its label and the conditions, prerequisites, ordering, and locks it has,
-//! and each section ends with the tasks that the flags or the platform leave out through their conditions.
+//! Each task shows its label and the conditions, prerequisites, ordering, and locks it has.
+//! Tasks that the flags or the platform turn off through their conditions are listed in place,
+//! marked "off" and dimmed when colors are on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+use crate::config::TaskConfig;
 use crate::scheduler::TaskSpec;
-use crate::ui::task_count;
+use crate::ui::{StylePalette, task_count};
 
 /// The resolved tasks of one listed selection.
 pub struct TaskListSection {
@@ -19,16 +21,62 @@ pub struct TaskListSection {
     pub title: String,
     /// Whether the section lists the default group, marked with "default" in the header.
     pub is_default: bool,
-    /// Selected tasks with their prerequisites.
-    pub tasks: Vec<TaskSpec>,
-    /// The `when` condition of the listed and left out tasks that have one, keyed by task ID.
+    /// Selected tasks with their prerequisites, and the tasks the selection takes but their conditions turn off.
+    pub tasks: Vec<ListedTask>,
+    /// The `when` condition of the listed tasks that have one, keyed by task ID.
     pub conditions: BTreeMap<String, String>,
-    /// IDs of the tasks the selection takes but their conditions leave out, in task file order.
-    pub left_out: Vec<String>,
+}
+
+/// One task line of a listed section.
+pub struct ListedTask {
+    /// Task ID.
+    pub id: String,
+    /// Human readable label.
+    pub label: String,
+    /// Scheduling priority, lower runs first.
+    pub priority: u32,
+    /// Prerequisite task IDs.
+    pub deps: Vec<String>,
+    /// Task IDs that run first when both are selected.
+    pub after: Vec<String>,
+    /// Locks the task holds while it runs.
+    pub locks: Vec<String>,
+    /// Whether the task runs with the current flags, false when its condition turns it off.
+    pub enabled: bool,
+}
+
+impl ListedTask {
+    /// An enabled task from its planned scheduler spec.
+    #[must_use]
+    pub fn from_spec(task: &TaskSpec) -> Self {
+        Self {
+            id: task.id.clone(),
+            label: task.label.clone(),
+            priority: task.priority,
+            deps: task.deps.clone(),
+            after: task.after.clone(),
+            locks: task.resources.clone(),
+            enabled: true,
+        }
+    }
+
+    /// A task that its condition turns off, from its task file entry.
+    #[must_use]
+    pub fn disabled_from_config(task: &TaskConfig) -> Self {
+        Self {
+            id: task.id.clone(),
+            label: task.label.clone(),
+            priority: task.priority,
+            deps: task.deps.clone(),
+            after: task.after.clone(),
+            locks: task.locks.clone(),
+            enabled: false,
+        }
+    }
 }
 
 /// Print each section in priority order, separated by blank lines.
-pub fn print_task_lists(sections: Vec<TaskListSection>) {
+pub fn print_task_lists(sections: Vec<TaskListSection>, palette: &StylePalette) {
     let mut stdout = io::stdout().lock();
     if sections.is_empty() {
         let _ = writeln!(stdout, "No tasks for the current flags and scope.");
@@ -38,23 +86,30 @@ pub fn print_task_lists(sections: Vec<TaskListSection>) {
         if index > 0 {
             let _ = writeln!(stdout);
         }
-        let _ = write!(stdout, "{}", render_section(section));
+        let _ = write!(stdout, "{}", render_section(section, palette));
     }
 }
 
 /// Order the tasks so that every task comes after its prerequisites and `after` tasks,
 /// picking the lowest priority number among the ready tasks and the earliest task on ties.
 ///
+/// Prerequisites and `after` tasks missing from the list do not hold a task back.
 /// The graph is validated before listing,
 /// so a cycle cannot occur, but one would only fall back to the remaining tasks in their current order.
-pub fn in_priority_order(mut pending: Vec<TaskSpec>) -> Vec<TaskSpec> {
+pub fn in_priority_order(mut pending: Vec<ListedTask>) -> Vec<ListedTask> {
+    let listed: BTreeSet<String> = pending.iter().map(|task| task.id.clone()).collect();
     let mut ordered = Vec::with_capacity(pending.len());
     let mut placed: BTreeSet<String> = BTreeSet::new();
     while !pending.is_empty() {
         let next = pending
             .iter()
             .enumerate()
-            .filter(|(_, task)| task.deps.iter().chain(&task.after).all(|id| placed.contains(id)))
+            .filter(|(_, task)| {
+                task.deps
+                    .iter()
+                    .chain(&task.after)
+                    .all(|id| placed.contains(id) || !listed.contains(id))
+            })
             .min_by_key(|(index, task)| (task.priority, *index))
             .map_or(0, |(index, _)| index);
         let task = pending.remove(next);
@@ -64,44 +119,47 @@ pub fn in_priority_order(mut pending: Vec<TaskSpec>) -> Vec<TaskSpec> {
     ordered
 }
 
-/// The header line, the task lines, and the left out tasks of one section.
-fn render_section(section: TaskListSection) -> String {
+/// The header line and the task lines of one section, with the disabled tasks dimmed.
+fn render_section(section: TaskListSection, palette: &StylePalette) -> String {
     let tasks = in_priority_order(section.tasks);
+    let enabled = tasks.iter().filter(|task| task.enabled).count();
+    let disabled = tasks.len() - enabled;
     let default_marker = if section.is_default { ", default" } else { "" };
-    let mut rendered = format!("{} ({}{default_marker}):\n", section.title, task_count(tasks.len()));
+    let off_marker = if disabled > 0 {
+        format!(", {disabled} off")
+    } else {
+        String::new()
+    };
+    let mut rendered = format!(
+        "{} ({}{off_marker}{default_marker}):\n",
+        section.title,
+        task_count(enabled)
+    );
     let width = tasks.iter().map(|task| task.id.len()).max().unwrap_or_default();
     for task in &tasks {
         let condition = section.conditions.get(&task.id).map(String::as_str);
-        let _ = writeln!(rendered, "{}", task_line(task, condition, width));
-    }
-    if !section.left_out.is_empty() {
-        let left_out: Vec<String> = section
-            .left_out
-            .iter()
-            .map(|id| {
-                section
-                    .conditions
-                    .get(id)
-                    .map_or_else(|| id.clone(), |condition| format!("{id} (when {condition})"))
-            })
-            .collect();
-        let _ = writeln!(rendered, "  Left out by their conditions: {}", left_out.join(", "));
+        let line = task_line(task, condition, width);
+        if task.enabled {
+            let _ = writeln!(rendered, "{line}");
+        } else {
+            let _ = writeln!(rendered, "{}", palette.dim.apply_to(line));
+        }
     }
     rendered
 }
 
 /// One indented list line with the task ID padded to `width`, the label,
-/// and the condition, prerequisites, ordering, and locks the task has.
-fn task_line(task: &TaskSpec, condition: Option<&str>, width: usize) -> String {
+/// and whether the task is off, its condition, prerequisites, ordering, and locks.
+fn task_line(task: &ListedTask, condition: Option<&str>, width: usize) -> String {
     let mut details = Vec::new();
-    if let Some(condition) = condition {
-        details.push(format!("when {condition}"));
+    let condition = condition.map(|condition| format!("when {condition}"));
+    match (task.enabled, condition) {
+        (true, Some(condition)) => details.push(condition),
+        (false, Some(condition)) => details.push(format!("off, {condition}")),
+        (false, None) => details.push("off".to_owned()),
+        (true, None) => {}
     }
-    let lists = [
-        ("needs", &task.deps),
-        ("after", &task.after),
-        ("locks", &task.resources),
-    ];
+    let lists = [("needs", &task.deps), ("after", &task.after), ("locks", &task.locks)];
     for (name, values) in lists {
         if !values.is_empty() {
             details.push(format!("{name} {}", values.join(", ")));
@@ -117,24 +175,20 @@ fn task_line(task: &TaskSpec, condition: Option<&str>, width: usize) -> String {
 #[cfg(test)]
 mod test_priority_order {
     use super::*;
-    use crate::scheduler::TaskActionResult;
 
-    fn task(id: &str, priority: u32, deps: &[&str], after: &[&str]) -> TaskSpec {
-        TaskSpec {
+    fn task(id: &str, priority: u32, deps: &[&str], after: &[&str]) -> ListedTask {
+        ListedTask {
             id: id.to_owned(),
             label: id.to_owned(),
             priority,
             deps: deps.iter().map(|dep| (*dep).to_owned()).collect(),
             after: after.iter().map(|id| (*id).to_owned()).collect(),
-            resources: Vec::new(),
-            scopes: Vec::new(),
-            groups: Vec::new(),
-            dry_run_summary: String::new(),
-            action: Box::new(|_, _| Ok(TaskActionResult::Passed)),
+            locks: Vec::new(),
+            enabled: true,
         }
     }
 
-    fn ids(tasks: Vec<TaskSpec>) -> Vec<String> {
+    fn ids(tasks: Vec<ListedTask>) -> Vec<String> {
         in_priority_order(tasks).into_iter().map(|task| task.id).collect()
     }
 
@@ -166,6 +220,16 @@ mod test_priority_order {
     }
 
     #[test]
+    fn unlisted_prerequisites_do_not_hold_a_task_back() {
+        let tasks = vec![
+            task("commit", 5, &["bump"], &["missing"]),
+            task("bump", 5, &[], &[]),
+            task("late", 9, &[], &[]),
+        ];
+        assert_eq!(ids(tasks), ["bump", "commit", "late"]);
+    }
+
+    #[test]
     fn empty_list_stays_empty() {
         assert_eq!(ids(Vec::new()), [] as [std::string::String; 0]);
     }
@@ -174,22 +238,22 @@ mod test_priority_order {
 #[cfg(test)]
 mod test_section_rendering {
     use super::*;
-    use crate::scheduler::TaskActionResult;
 
-    fn task(id: &str, label: &str, deps: &[&str], after: &[&str], locks: &[&str]) -> TaskSpec {
+    fn task(id: &str, label: &str, deps: &[&str], after: &[&str], locks: &[&str]) -> ListedTask {
         let strings = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
-        TaskSpec {
+        ListedTask {
             id: id.to_owned(),
             label: label.to_owned(),
             priority: 5,
             deps: strings(deps),
             after: strings(after),
-            resources: strings(locks),
-            scopes: Vec::new(),
-            groups: Vec::new(),
-            dry_run_summary: String::new(),
-            action: Box::new(|_, _| Ok(TaskActionResult::Passed)),
+            locks: strings(locks),
+            enabled: true,
         }
+    }
+
+    fn disabled(task: ListedTask) -> ListedTask {
+        ListedTask { enabled: false, ..task }
     }
 
     fn conditions(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -197,6 +261,10 @@ mod test_section_rendering {
             .iter()
             .map(|(id, condition)| ((*id).to_owned(), (*condition).to_owned()))
             .collect()
+    }
+
+    fn plain(section: TaskListSection) -> String {
+        render_section(section, &StylePalette::new(false))
     }
 
     #[test]
@@ -216,10 +284,9 @@ mod test_section_rendering {
                 ),
             ],
             conditions: conditions(&[("cargo-clippy", "!no-lint")]),
-            left_out: Vec::new(),
         };
         assert_eq!(
-            render_section(section),
+            plain(section),
             "update (3 tasks, default):\n\
              \x20 cargo-upgrade  Upgrade (locks cargo-target)\n\
              \x20 fmt            Format (after cargo-upgrade)\n\
@@ -234,25 +301,64 @@ mod test_section_rendering {
             is_default: false,
             tasks: vec![task("copy", "Copy", &[], &[], &[])],
             conditions: BTreeMap::new(),
-            left_out: Vec::new(),
         };
-        assert_eq!(render_section(section), "install (1 task):\n  copy  Copy\n");
+        assert_eq!(plain(section), "install (1 task):\n  copy  Copy\n");
     }
 
     #[test]
-    fn lists_the_tasks_their_conditions_leave_out() {
+    fn lists_the_tasks_their_conditions_turn_off_in_place() {
         let section = TaskListSection {
-            title: "update".to_owned(),
+            title: "bump".to_owned(),
             is_default: false,
-            tasks: vec![task("upgrade", "Upgrade", &[], &[], &[])],
-            conditions: conditions(&[("commit", "commit"), ("upload", "publish && !ci")]),
-            left_out: vec!["commit".to_owned(), "upload".to_owned()],
+            tasks: vec![
+                disabled(task("clean", "Clean", &[], &[], &[])),
+                task("bump", "Bump", &[], &["clean"], &[]),
+                disabled(task("commit", "Commit", &["bump"], &[], &[])),
+            ],
+            conditions: conditions(&[("clean", "commit"), ("commit", "commit")]),
         };
         assert_eq!(
-            render_section(section),
-            "update (1 task):\n\
-             \x20 upgrade  Upgrade\n\
-             \x20 Left out by their conditions: commit (when commit), upload (when publish && !ci)\n"
+            plain(section),
+            "bump (1 task, 2 off):\n\
+             \x20 clean   Clean (off, when commit)\n\
+             \x20 bump    Bump (after clean)\n\
+             \x20 commit  Commit (off, when commit; needs bump)\n"
         );
+    }
+
+    #[test]
+    fn disabled_task_waits_for_its_enabled_prerequisite() {
+        let mut commit = disabled(task("commit", "Commit", &["bump"], &[], &[]));
+        commit.priority = 1;
+        let section = TaskListSection {
+            title: "bump".to_owned(),
+            is_default: true,
+            tasks: vec![commit, task("bump", "Bump", &[], &[], &[])],
+            conditions: BTreeMap::new(),
+        };
+        assert_eq!(
+            plain(section),
+            "bump (1 task, 1 off, default):\n\
+             \x20 bump    Bump\n\
+             \x20 commit  Commit (off; needs bump)\n"
+        );
+    }
+
+    #[test]
+    fn dims_only_the_disabled_tasks_with_colors_on() {
+        let section = TaskListSection {
+            title: "bump".to_owned(),
+            is_default: false,
+            tasks: vec![
+                task("bump", "Bump", &[], &[], &[]),
+                disabled(task("commit", "Commit", &["bump"], &[], &[])),
+            ],
+            conditions: conditions(&[("commit", "commit")]),
+        };
+        let rendered = render_section(section, &StylePalette::new(true));
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[1], "  bump    Bump");
+        assert!(lines[2].starts_with("\x1b[2m"), "{:?}", lines[2]);
+        assert!(lines[2].contains("Commit (off, when commit; needs bump)"));
     }
 }

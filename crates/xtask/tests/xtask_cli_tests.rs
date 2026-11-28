@@ -452,7 +452,7 @@ deps = ["build"]
 command = ["true"]
 "#;
 
-/// Task IDs listed by `xtask list` with the given extra arguments.
+/// IDs of the enabled tasks listed by `xtask list` with the given extra arguments.
 fn listed_task_ids(directory: &Path, args: &[&str]) -> Vec<String> {
     let output = run_xtask(directory, &[&["list"], args].concat());
     let text = stdout(&output);
@@ -463,7 +463,7 @@ fn listed_task_ids(directory: &Path, args: &[&str]) -> Vec<String> {
     );
     text.lines()
         .skip(1)
-        .filter(|line| !line.trim_start().starts_with("Left out"))
+        .filter(|line| !line.contains(" (off"))
         .filter_map(|line| line.split_whitespace().next())
         .map(ToOwned::to_owned)
         .collect()
@@ -701,13 +701,13 @@ fn no_note_for_a_flag_used_only_by_a_task_its_condition_leaves_out() {
 }
 
 #[test]
-fn list_shows_the_tasks_their_conditions_leave_out() {
+fn list_shows_the_tasks_their_conditions_turn_off_in_place() {
     let repository = repository_with_tasks(FLAGGED_TASK_FILE);
     let output = run_xtask(repository.path(), &["list", "update"]);
     let text = stdout(&output);
     assert!(output.status.success(), "{text}");
     assert_eq!(
         text,
-        "update (1 task):\n  upgrade  Upgrade\n  Left out by their conditions: commit-changes (when commit)\n"
+        "update (1 task, 1 off):\n  upgrade         Upgrade\n  commit-changes  Commit (off, when commit; needs upgrade)\n"
     );
 }
