@@ -205,6 +205,12 @@ pub struct TaskConfig {
     pub groups: Vec<String>,
     /// Condition expression that must hold for this task to be included (default: always).
     pub when: Option<String>,
+    /// Project flags the task reads while it runs, besides the ones its `when` names,
+    /// for example a builtin calling `context.flag` or a command reading `XTASK_FLAG_<NAME>`.
+    ///
+    /// The help of the task and its groups shows these flags.
+    #[serde(default)]
+    pub flags: Vec<String>,
     /// Commands that must exist on `PATH` before executing.
     #[serde(default)]
     pub require_commands: Vec<RequiredCommandConfig>,
@@ -476,6 +482,9 @@ impl TaskFile {
             let condition =
                 Condition::parse(expression).with_context(|| format!("Invalid 'when' for task '{}'", task.id))?;
             self.check_identifiers(&condition, &format!("task '{}'", task.id))?;
+        }
+        if let Some(flag) = task.flags.iter().find(|flag| !self.flags.contains_key(*flag)) {
+            bail!("Task '{}' lists unknown flag '{flag}' in flags", task.id);
         }
         if let Some(profile) = &task.env_profile
             && !self.env_profiles.contains_key(profile)
@@ -843,6 +852,10 @@ mod test_task_file_validation {
         assert!(validate(unknown_when).is_err());
         let unknown_profile = "[[tasks]]\nid = \"a\"\nlabel = \"A\"\nenv_profile = \"x\"\ncommand = [\"true\"]";
         assert!(validate(unknown_profile).is_err());
+        let unknown_flag = "[[tasks]]\nid = \"a\"\nlabel = \"A\"\nflags = [\"nope\"]\ncommand = [\"true\"]";
+        assert!(validate(unknown_flag).is_err());
+        let known_flag = format!("[flags.nope]\n{unknown_flag}");
+        assert!(validate(&known_flag).is_ok());
     }
 
     #[test]

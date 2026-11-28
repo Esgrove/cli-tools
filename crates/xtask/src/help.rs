@@ -4,7 +4,7 @@
 //! When the rest of the command line names task groups or task IDs, the runner prints this help instead.
 //! A group shows its tasks with their conditions and the prerequisites they pull in,
 //! and a task shows its settings and the commands it runs.
-//! Both end with the project flags, since flags change which tasks run and what they do.
+//! Both end with the project flags the shown tasks use, since those flags change which tasks run and what they do.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -16,6 +16,7 @@ use clap::builder::styling::Style;
 
 use crate::cli::{Args, parse_args, project_flag_args};
 use crate::config::{CommandStepConfig, TaskConfig, TaskFile, TaskFileLocation};
+use crate::flag_usage::flags_used_by;
 use crate::process::shell_quote;
 
 /// Help template with the details before the project flags.
@@ -204,7 +205,8 @@ fn group_command(task_file: &TaskFile, name: &str, header: Style) -> clap::Comma
     } else {
         group.help
     };
-    help_command(task_file, name, about, &details)
+    let used_flags = flags_used_by(task_file, tasks.iter().copied());
+    help_command(task_file, name, about, &details, &used_flags)
 }
 
 /// The help of one task: its settings and the commands or builtin it runs.
@@ -273,12 +275,22 @@ fn task_command(task_file: &TaskFile, task: &TaskConfig, header: Style) -> clap:
             let _ = writeln!(details, "  {}", step_line(&step));
         }
     }
-    help_command(task_file, &task.id, task.label.clone(), &details)
+    let used_flags = flags_used_by(task_file, [task]);
+    help_command(task_file, &task.id, task.label.clone(), &details, &used_flags)
 }
 
-/// The help command for `name`, with the details and the project flags of `task_file`.
-fn help_command(task_file: &TaskFile, name: &str, about: String, details: &str) -> clap::Command {
-    let flags = project_flag_args(task_file);
+/// The help command for `name`, with the details and the project flags of `task_file` named in `used_flags`.
+fn help_command(
+    task_file: &TaskFile,
+    name: &str,
+    about: String,
+    details: &str,
+    used_flags: &BTreeSet<String>,
+) -> clap::Command {
+    let flags: Vec<clap::Arg> = project_flag_args(task_file)
+        .into_iter()
+        .filter(|argument| used_flags.contains(argument.get_id().as_str()))
+        .collect();
     let template = if flags.is_empty() {
         TEMPLATE_WITHOUT_FLAGS
     } else {
@@ -384,6 +396,22 @@ mod test_named_help {
         short = "c"
         help = "Commit the changes"
 
+        [flags.all]
+        short = "a"
+        help = "Run everything"
+        implies = ["web"]
+
+        [flags.web]
+        short = "w"
+        help = "Run the web tests"
+
+        [flags.fast]
+        short = "q"
+        help = "Copy quickly"
+
+        [conditions]
+        browser = "web && !ci"
+
         [groups.test]
         help = "Run the tests"
         jobs = 2
@@ -392,6 +420,9 @@ mod test_named_help {
 
         [groups.install]
         tasks = ["copy"]
+
+        [groups.web]
+        tasks = ["web-tests"]
 
         [tasks.build]
         label = "Build"
@@ -414,7 +445,13 @@ mod test_named_help {
         [tasks.copy]
         label = "Copy"
         deps = ["build"]
+        flags = ["fast"]
         builtin = "copy-files"
+
+        [tasks.web-tests]
+        label = "Web tests"
+        when = "browser"
+        command = ["npm", "test"]
     "#;
 
     fn task_file() -> TaskFile {
@@ -494,11 +531,37 @@ mod test_named_help {
     }
 
     #[test]
+    fn help_shows_only_the_flags_the_tasks_use() {
+        let install = rendered("install");
+        assert!(
+            install.contains("Project flags:\n  -q, --fast  Copy quickly\n"),
+            "{install}"
+        );
+        assert!(!install.contains("--commit"), "{install}");
+
+        let build = rendered("build");
+        assert!(!build.contains("Project flags:"), "{build}");
+
+        let lint = rendered("lint");
+        assert!(lint.contains("-c, --commit"), "{lint}");
+        assert!(!lint.contains("--web"), "{lint}");
+    }
+
+    #[test]
+    fn help_shows_flags_used_through_conditions_and_implying_flags() {
+        let web = rendered("web");
+        assert!(web.contains("-a, --all"), "{web}");
+        assert!(web.contains("-w, --web"), "{web}");
+        assert!(!web.contains("--commit"), "{web}");
+        assert!(!web.contains("--fast"), "{web}");
+    }
+
+    #[test]
     fn unknown_name_is_an_error() {
         let error = help_commands(&task_file(), &["deploy".to_owned()]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Unknown task or group 'deploy'. Groups: install, test. Tasks: build, lint, unit-tests, copy"
+            "Unknown task or group 'deploy'. Groups: install, test, web. Tasks: build, lint, unit-tests, copy, web-tests"
         );
     }
 

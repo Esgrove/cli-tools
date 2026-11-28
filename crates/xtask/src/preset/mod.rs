@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::builtin::Builtin;
-use crate::config::{TaskFile, TaskFileLocation};
+use crate::config::{TaskConfig, TaskFile, TaskFileLocation};
 use crate::process::{CommandSpec, run_capture};
 
 /// Manifest file that marks the root of a Rust project.
@@ -101,6 +101,7 @@ fn find_cargo_workspace_root(directory: &Path) -> Option<PathBuf> {
 /// A project task replaces the preset task with the same ID, also in the preset groups.
 /// Preset tasks that no remaining group, project task, or kept preset task refers to are left out,
 /// so they never join a run as ungrouped tasks.
+/// A kept preset task drops the flags it reads that were left out for clashing with a project condition.
 /// The project settings are kept, except that a project without tasks of its own
 /// and without `default_group` takes the preset default group, so a plain run still runs something.
 fn merge(mut project: TaskFile, preset: TaskFile) -> TaskFile {
@@ -177,9 +178,15 @@ fn merge(mut project: TaskFile, preset: TaskFile) -> TaskFile {
     }
 
     project.groups.extend(preset_groups);
-    project
-        .tasks
-        .extend(preset_tasks.into_iter().filter(|task| referenced.contains(&task.id)));
+    let kept_preset_tasks: Vec<TaskConfig> = preset_tasks
+        .into_iter()
+        .filter(|task| referenced.contains(&task.id))
+        .map(|mut task| {
+            task.flags.retain(|flag| project.flags.contains_key(flag));
+            task
+        })
+        .collect();
+    project.tasks.extend(kept_preset_tasks);
     project.assign_task_groups();
     project
 }
@@ -323,6 +330,23 @@ mod test_merge {
         assert_eq!(task_file.flags["commit"].short, None);
         assert_eq!(task_file.flags["major"].help, "Project major");
         assert_eq!(task_file.flags["major"].short, None);
+    }
+
+    #[test]
+    fn preset_task_drops_flags_left_out_for_a_project_condition() {
+        let task_file = merged(
+            r#"
+            [conditions]
+            major = "macos"
+            "#,
+        );
+        validate(&task_file).unwrap();
+        let bump = task_file
+            .tasks
+            .iter()
+            .find(|task| task.id == "rust-bump-version")
+            .unwrap();
+        assert_eq!(bump.flags, ["minor", "patch"]);
     }
 
     #[test]

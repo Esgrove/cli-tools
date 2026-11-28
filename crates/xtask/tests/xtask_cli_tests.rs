@@ -154,7 +154,10 @@ fn help_omits_project_flags_and_shows_the_task_file() {
     assert!(output.status.success());
     assert!(!text.contains("Project flags:"), "{text}");
     assert!(!text.contains("-a, --all"), "{text}");
-    assert!(text.contains("-h' for its tasks and the project flags"), "{text}");
+    assert!(
+        text.contains("-h' for its tasks and the project flags it uses"),
+        "{text}"
+    );
     assert!(text.contains("Task file: "));
 }
 
