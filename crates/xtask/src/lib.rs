@@ -30,13 +30,14 @@ mod builtin;
 mod cli;
 mod condition;
 mod config;
+mod preset;
 mod process;
 mod runner;
 mod scheduler;
 mod selection;
 mod ui;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
@@ -52,6 +53,7 @@ pub use crate::process::{CommandOutput, CommandSpec, command_exists, find_comman
 pub use crate::scheduler::{TaskActionResult, TaskContext};
 
 use crate::cli::{UserConfig, XtaskCommand, find_config_argument, parse_args};
+use crate::preset::ProjectTasks;
 
 /// Environment variable set when the generic binary hands a run over to a project runner.
 const DELEGATED_ENV: &str = "XTASK_DELEGATED";
@@ -139,7 +141,12 @@ impl Runner {
             return delegate(&task_file.settings.runner, argv, location);
         }
 
-        let parsed = match parse_args(argv.iter().cloned(), task_file.as_ref(), location.as_ref()) {
+        let project = preset::apply_presets(location, task_file, &current_dir);
+        let parsed = match parse_args(
+            argv.iter().cloned(),
+            project.as_ref().map(|project| &project.task_file),
+            project.as_ref().and_then(|project| project.location.as_ref()),
+        ) {
             Ok(parsed) => parsed,
             Err(error) => {
                 let _ = error.print();
@@ -156,31 +163,31 @@ impl Runner {
                 completion.shell,
                 completion.install,
                 parsed.args.verbose,
-                task_file.as_ref(),
-                location.as_ref(),
+                project.as_ref().map(|project| &project.task_file),
+                project.as_ref().and_then(|project| project.location.as_ref()),
             )?;
             return Ok(ExitCode::SUCCESS);
         }
 
-        let (Some(location), Some(task_file)) = (location, task_file) else {
+        let Some(project) = project else {
             anyhow::bail!(
-                "No {TASK_FILE_NAME} found in {} or its parents up to the git repository root",
+                "No {TASK_FILE_NAME} or Cargo project found in {} or its parents up to the git repository root",
                 current_dir.display()
             );
         };
 
-        let builtin_names: BTreeSet<String> = self.builtins.keys().cloned().collect();
-        task_file.validate(&builtin_names)?;
+        let builtins = self.builtins_with_presets(&project);
+        project.task_file.validate(&builtins.keys().cloned().collect())?;
         let user_config = UserConfig::load()?;
-        let options = parsed.into_options(&task_file, &user_config, runner::current_os())?;
+        let options = parsed.into_options(&project.task_file, &user_config, runner::current_os())?;
 
         let mut variables = BTreeMap::new();
         for (name, provider) in &self.variables {
-            let values = provider(&location.root).with_context(|| format!("Failed to compute variable {name}"))?;
+            let values = provider(&project.root).with_context(|| format!("Failed to compute variable {name}"))?;
             variables.insert(name.clone(), values);
         }
 
-        let success = runner::run(&task_file, &location, &options, &self.builtins, variables)?;
+        let success = runner::run(&project.task_file, &project.root, &options, &builtins, variables)?;
         Ok(if success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
     }
 
@@ -196,16 +203,40 @@ impl Runner {
     pub fn resolve_task_ids(&self, argv: &[OsString]) -> Result<Vec<String>> {
         let current_dir = std::env::current_dir().context("Failed to read the current directory")?;
         let location = match find_config_argument(argv) {
-            Some(path) => TaskFileLocation::from_path(&path, &current_dir)?,
-            None => find_task_file(&current_dir)
-                .with_context(|| format!("No {TASK_FILE_NAME} found in {}", current_dir.display()))?,
+            Some(path) => Some(TaskFileLocation::from_path(&path, &current_dir)?),
+            None => find_task_file(&current_dir),
         };
-        let task_file = TaskFile::load(&location.path)?;
-        task_file.validate(&self.builtins.keys().cloned().collect())?;
-        let parsed = parse_args(argv.iter().cloned(), Some(&task_file), Some(&location))?;
-        let options = parsed.into_options(&task_file, &UserConfig::default(), runner::current_os())?;
-        let tasks = runner::plan(&task_file, &location, &options, &self.builtins, false)?;
+        let task_file = location
+            .as_ref()
+            .map(|location| TaskFile::load(&location.path))
+            .transpose()?;
+        let project = preset::apply_presets(location, task_file, &current_dir).with_context(|| {
+            format!(
+                "No {TASK_FILE_NAME} or Cargo project found in {}",
+                current_dir.display()
+            )
+        })?;
+        let builtins = self.builtins_with_presets(&project);
+        project.task_file.validate(&builtins.keys().cloned().collect())?;
+        let parsed = parse_args(
+            argv.iter().cloned(),
+            Some(&project.task_file),
+            project.location.as_ref(),
+        )?;
+        let options = parsed.into_options(&project.task_file, &UserConfig::default(), runner::current_os())?;
+        let tasks = runner::plan(&project.task_file, &project.root, &options, &builtins, false)?;
         Ok(tasks.into_iter().map(|task| task.id).collect())
+    }
+
+    /// The registered builtins together with the preset builtins, where a registered builtin replaces a preset one.
+    fn builtins_with_presets(&self, project: &ProjectTasks) -> BTreeMap<String, Arc<dyn Builtin>> {
+        let mut builtins = project.builtins.clone();
+        builtins.extend(
+            self.builtins
+                .iter()
+                .map(|(name, builtin)| (name.clone(), Arc::clone(builtin))),
+        );
+        builtins
     }
 }
 

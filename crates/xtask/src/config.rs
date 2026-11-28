@@ -80,6 +80,9 @@ pub struct TaskFile {
     /// from `[tasks.<id>]` tables keyed by task ID or from a `[[tasks]]` array.
     #[serde(default, deserialize_with = "deserialize_tasks")]
     pub tasks: Vec<TaskConfig>,
+    /// Settings of the built-in Rust tasks merged into the task file of a Rust project.
+    #[serde(default)]
+    pub rust_preset: RustPresetConfig,
 }
 
 /// The `[settings]` table.
@@ -98,6 +101,17 @@ pub struct Settings {
     pub runner: Vec<String>,
     /// Group whose tasks a run without task IDs or group names includes besides the ungrouped tasks.
     pub default_group: Option<String>,
+}
+
+/// The `[rust_preset]` table.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustPresetConfig {
+    /// Merge the built-in Rust tasks into the task file when the project root has a `Cargo.toml` (default: true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Commit message of the version bump, where `{version}` is replaced with the new version.
+    pub commit_message: Option<String>,
 }
 
 /// One `[flags.<name>]` entry.
@@ -471,7 +485,7 @@ impl TaskFile {
         if let Some(builtin) = &task.builtin
             && !builtins.contains(builtin)
         {
-            if builtins.is_empty() {
+            if builtins.iter().all(|name| crate::preset::is_preset_builtin(name)) {
                 bail!(
                     "Task '{}' uses builtin '{builtin}', which needs the project's own runner. \
                      Set 'runner' in [settings] or run the project's xtask binary.",
@@ -543,7 +557,10 @@ impl TaskFile {
     }
 
     /// Record on each task the groups whose `tasks` list names it, in group name order.
-    fn assign_task_groups(&mut self) {
+    pub(crate) fn assign_task_groups(&mut self) {
+        for task in &mut self.tasks {
+            task.groups.clear();
+        }
         for (name, group) in &self.groups {
             for task in self.tasks.iter_mut().filter(|task| group.tasks.contains(&task.id)) {
                 task.groups.push(name.clone());
@@ -600,6 +617,15 @@ impl TaskFile {
             }
         }
         Ok(())
+    }
+}
+
+impl Default for RustPresetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            commit_message: None,
+        }
     }
 }
 
@@ -729,8 +755,13 @@ where
     deserializer.deserialize_any(TasksVisitor)
 }
 
+/// Serde default for boolean settings that are on unless turned off.
+const fn default_true() -> bool {
+    true
+}
+
 /// Default task scheduling priority when omitted from `xtask.toml`.
-const fn default_priority() -> u32 {
+pub const fn default_priority() -> u32 {
     5
 }
 

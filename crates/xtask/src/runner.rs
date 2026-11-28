@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use crate::builtin::Builtin;
 use crate::cli::{EnvSnapshot, RunOptions};
 use crate::condition::Condition;
-use crate::config::{CommandStepConfig, EnvProfile, TaskConfig, TaskFile, TaskFileLocation};
+use crate::config::{CommandStepConfig, EnvProfile, TaskConfig, TaskFile};
 use crate::process::{CommandSpec, command_exists, require_command};
 use crate::scheduler::{
     SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, print_task_list, run_schedule,
@@ -139,14 +139,13 @@ impl ExportFiles {
 /// a task ID or scope is unknown, or the graph is invalid.
 pub fn run(
     task_file: &TaskFile,
-    location: &TaskFileLocation,
+    root: &Path,
     options: &RunOptions,
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
     variables: BTreeMap<String, Vec<String>>,
 ) -> Result<bool> {
     let env = EnvSnapshot::from_process();
-    let root = &location.root;
-    let tasks = plan(task_file, location, options, builtins, env.is_ci())?;
+    let tasks = plan(task_file, root, options, builtins, env.is_ci())?;
     let selection_label = Selection::new(task_file, &options.groups, &options.task_ids, options.scope.as_deref())?
         .label(options.scope.as_deref());
 
@@ -161,7 +160,7 @@ pub fn run(
         .join(run_id);
     let reporter = Arc::new(Reporter::from_config(UiConfig::from_options(options, &env)));
     let context = TaskContext {
-        repo_root: root.clone(),
+        repo_root: root.to_path_buf(),
         log_dir,
         dry_run: options.dry_run,
         verbose: options.verbose,
@@ -192,7 +191,7 @@ pub fn run(
 /// or the selected dependency graph is invalid.
 pub fn plan(
     task_file: &TaskFile,
-    location: &TaskFileLocation,
+    root: &Path,
     options: &RunOptions,
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
     is_ci: bool,
@@ -203,7 +202,7 @@ pub fn plan(
         dry_run: options.dry_run,
         is_ci,
     };
-    let enabled_tasks = build_tasks(task_file, &condition_context, &location.root, builtins)?;
+    let enabled_tasks = build_tasks(task_file, &condition_context, root, builtins)?;
     let selection = Selection::new(task_file, &options.groups, &options.task_ids, options.scope.as_deref())?;
     let mut selected = filter_tasks(enabled_tasks, &selection)?;
     resolve_selected_dependencies(task_file, &mut selected)?;
@@ -696,11 +695,7 @@ mod test_builtin_command_checks {
     fn run_builtin(command_checks: &str, dry_run: bool) -> (TaskOutcome, bool) {
         let tree = TempTree::new();
         let raw = format!("[[tasks]]\nid = 'setup'\nlabel = 'Setup'\nbuiltin = 'record-call'\n{command_checks}");
-        let location = TaskFileLocation {
-            path: tree.file_with("xtask.toml", &raw),
-            root: tree.path().to_path_buf(),
-        };
-        let task_file = TaskFile::load(&location.path).unwrap();
+        let task_file = TaskFile::load(&tree.file_with("xtask.toml", &raw)).unwrap();
         let called = Arc::new(AtomicBool::new(false));
         let action_called = Arc::clone(&called);
         let builtin: Arc<dyn Builtin> = Arc::new(move |context: &TaskContext, _: &Path| {
@@ -717,14 +712,14 @@ mod test_builtin_command_checks {
         };
         let tasks = plan(
             &task_file,
-            &location,
+            tree.path(),
             &options,
             &BTreeMap::from([("record-call".to_owned(), builtin)]),
             false,
         )
         .unwrap();
         let mut context = context_with_variables(&[]);
-        context.repo_root = location.root;
+        context.repo_root = tree.path().to_path_buf();
         context.log_dir = tree.join("target/logs");
         context.dry_run = dry_run;
         let summary = run_schedule(tasks, &context, 1, false, "all").unwrap();

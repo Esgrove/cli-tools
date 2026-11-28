@@ -136,7 +136,7 @@ fn does_not_search_past_the_repository_root() {
 
     let output = run_xtask(&inner, &[]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("No xtask.toml found"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No xtask.toml or Cargo project found"));
 
     let explicit = run_xtask(&inner, &["--config", "../xtask.toml", "list"]);
     assert!(
