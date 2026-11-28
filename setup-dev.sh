@@ -28,8 +28,9 @@ OPTIONS: All options are optional
         Display commands being executed.
 "
 
-# Cargo packages for the checks, the tests, coverage, and fuzzing.
+# Cargo packages for the checks, the tests, coverage, fuzzing, and the cargo upgrade of the xtask update group.
 CARGO_PACKAGES=(
+    cargo-edit
     cargo-fuzz
     cargo-llvm-cov
     cargo-nextest

@@ -76,7 +76,7 @@ cargo run --bin xtask -- bump -c
 
 # Upgrade every dependency including incompatible versions, update the lock files, and run the checks and tests.
 # With -c the Cargo.toml and Cargo.lock changes are committed once everything passes.
-# The upgrade needs cargo upgrade from cargo-edit, which setup-dev.sh does not install.
+# The upgrade needs cargo upgrade from cargo-edit, which setup-dev.sh installs.
 cargo run --bin xtask -- update -c
 
 # Run the property tests with more generated cases
