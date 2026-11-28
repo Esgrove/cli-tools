@@ -1,9 +1,10 @@
 ---
 description: Code organization, module boundaries, and file structure for the cli-tools workspace
 trigger: glob
-globs: crates/**, *.sh
+globs: crates/**, fuzz/**, *.sh
 paths:
   - "crates/**"
+  - "fuzz/**"
   - "*.sh"
 alwaysApply: false
 ---
@@ -16,7 +17,7 @@ These rules apply to first-party Rust sources and shell scripts in the workspace
 
 - Each tool is its own crate under `crates/` with a package name prefixed by `cli-tools-`.
   The `filefind-*` crates keep their own names.
-- Shared helpers live in `cli-tools-common` and `cli-tools-media`.
+- Shared helpers live in `cli-tools-common`, `cli-tools-db`, `cli-tools-media`, and `cli-tools-version`.
   A helper that is not specific to one tool belongs in a shared library crate,
   such as `crates/common/src/utils.rs` or `crates/common/src/diff.rs`, never inside a binary.
 - Tools with reusable logic expose it as a library from the same crate.
@@ -26,31 +27,60 @@ These rules apply to first-party Rust sources and shell scripts in the workspace
   and import them from the benchmark. Do not duplicate code in benchmark files.
 - The root `Cargo.toml` is a virtual workspace holding shared package metadata, dependency versions, lints, and profiles.
   Every crate uses `workspace = true` for these.
+  The `fuzz/` crate is a separate nightly workspace with its own `Cargo.lock`.
 - A new tool is a new crate that only depends on the workspace crates and dependencies it actually uses,
   so a project that pulls in one tool does not build the others.
 - Give each crate a short `README.md`.
 
-## Rust declaration order
+## Rust declaration order and modules
 
-- All enums before structs.
-- All struct definitions before any implementations.
-- Implementations only after the last struct definition, in the order of the struct definitions.
-- Functions after implementations.
-- In implementations, put constructors first: `new` first,
-  then other associated functions that return `Self` (`default`, `from_*`, and similar).
-- After constructors, order public methods before private methods.
+Keep `use` imports at the top of each file or module, never inside functions.
+Place platform- or config-gated imports at file scope behind the same `#[cfg]` gate as the code that uses them.
+Order items within a Rust file or module as follows:
+
+1. Module-level constants and statics.
+2. Structs (public before private).
+3. Enums (public before private).
+4. Trait implementations and inherent `impl` blocks, in the order their types are defined.
+5. Public functions.
+6. Private functions.
+7. The `#[cfg(test)]` module.
+
+Within an `impl` block, put constructors and factories first
+(`new`, `default`, `from_*`, and builder-style `with_*` methods that return `Self`).
+Order the remaining methods by visibility first, then by receiver:
+
+1. Public instance methods.
+2. Public associated functions (no `self` receiver).
+3. Private instance methods.
+4. Private associated functions.
+
+Declaration sorting is subordinate to correctness and lifetime or initialization dependencies.
+
 - Keep visibility as narrow as possible.
   A helper that only crosses into a sibling module of the same parent is `pub(super)`, not `pub`.
+- Prefer small structs with descriptive named fields over tuples in struct fields, return types,
+  parameters, and collections, unless the tuple is genuinely trivial or immediately obvious
+  (such as a `(start, end)` range or a standard `(key, value)` pair).
+- Use named constants instead of repeated or unexplained magic literals.
+- Avoid shadowing variables in a way that hides meaning. Rename instead of suppressing the warning.
 
-## File size
+## File size and cohesion
 
-- Once a source file passes 1000 lines, split it into smaller modules.
-  Going over 1000 is fine when most of the file is test code.
-- Split along the concerns the file has grown into, one file per concern,
+- Keep substantial reusable types in cohesive files within their owning domain.
+  Small related helper types and enums may remain together without mechanically demanding one type per file.
+- Around 1000 lines of non-test code is a signal to inspect whether a file mixes separate concerns,
+  not a hard limit or permission for arbitrary splits or tiny single-helper files.
+  Going over 1000 lines is fine when most of the file is test code.
+- When splitting, split along the concerns the file has grown into, one file per concern,
   and give each new file its own `//!` documentation naming that concern.
+- Avoid very small files. Fold tiny helpers into the closest topic file in the same domain.
 
 ## Tests
 
+- Keep unit tests next to the code they exercise,
+  property tests in `tests/<crate>_property_tests.rs` or a root-level `test_*_properties` module,
+  and fuzz targets in `fuzz/fuzz_targets/`.
 - Never nest modules inside test modules.
   Every test module is a separate root-level `#[cfg(test)]` module, and none is wrapped in a parent `mod tests`.
 - When several files share test helpers, put them in a `#[cfg(test)]` gated module declared from `mod.rs`.
@@ -58,21 +88,26 @@ These rules apply to first-party Rust sources and shell scripts in the workspace
 
 ## Code style
 
-- Rust 2024 edition, with clippy pedantic and nursery lints enabled.
+- Rust 2024 edition, with clippy pedantic and nursery lints and the workspace restriction lints
+  (`unwrap_used`, `panic`, `indexing_slicing`, `string_slice`, and others in the root `Cargo.toml`) enabled.
+  `clippy.toml` relaxes the unwrap, panic, and indexing restrictions in tests.
 - No plain `unwrap` in non-test code. Use proper error handling, or `.expect()` in constants.
   Tests may use `unwrap()`, and use `.expect()` only when its message adds real diagnostic value.
 - Use `anyhow` with `Result<T>` return types for error handling.
+- Give every `#[allow]` or `#[expect]` a `reason = "..."` and prefer `#[expect]` for intentional exceptions.
 - Use `clap` derive macros. Every CLI argument has both a short and a long option.
 - Use descriptive names, no single character variables, and full names over abbreviations.
-- Prefer small structs with descriptive named fields over tuples in struct fields, return types,
-  parameters, and collections, unless the tuple is genuinely trivial or immediately obvious
-  (such as a `(start, end)` range or a standard `(key, value)` pair).
 - Performance targets are Apple Silicon NEON (M1 and newer) and x86-64 with AVX2 as the minimum.
   Memory use is not an optimization goal, so trade memory for speed freely. See "Performance targets" in `AGENTS.md`.
 
 ## Shell scripts
 
-- Keep scripts in separate files, formatted with `shfmt` and linted with `shellcheck -x`.
-- Source `common.sh` for shared helpers.
+- Keep scripts in separate files rather than embedding them in configuration files,
+  so they can be syntax-highlighted, formatted with `shfmt`, and linted with `shellcheck -x`.
+- Source `common.sh` for shared helpers and `REPO_ROOT`.
+  Use `BASH_PLATFORM` (`mac`, `windows`, or `linux`) from `common.sh` for platform checks
+  unless there is a clear reason for something else.
+- Give every option defined by a shell script both a short and a long form, and list both in its help text.
+- Always pass `--locked` to `cargo install`, including in setup instructions and error messages.
 - Start every script with a short comment explaining what it does,
   and put a brief doc comment above every function.
