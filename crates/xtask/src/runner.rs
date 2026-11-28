@@ -17,7 +17,7 @@ use crate::cli::{EnvSnapshot, RunOptions};
 use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, TaskConfig, TaskFile};
 use crate::flag_usage::flags_used_by;
-use crate::listing::{TaskListSection, group_title, print_task_lists};
+use crate::listing::{TaskListSection, print_task_lists};
 use crate::process::{CommandSpec, command_exists, require_command};
 use crate::scheduler::{
     SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, run_schedule, validate_graph,
@@ -228,13 +228,13 @@ fn list_sections(
 ) -> Result<Vec<TaskListSection>> {
     let scope = options.scope.as_deref();
     if !options.groups.is_empty() || !options.task_ids.is_empty() {
-        let names: Vec<String> = options
+        let mut title = options
             .groups
             .iter()
-            .map(|group| group_title(group))
-            .chain(options.task_ids.iter().cloned())
-            .collect();
-        let mut title = names.join(", ");
+            .chain(&options.task_ids)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         if let Some(scope) = scope {
             title.push_str(" in scope ");
             title.push_str(scope);
@@ -242,11 +242,9 @@ fn list_sections(
         let is_default = options.task_ids.is_empty()
             && options.groups.len() == 1
             && task_file.settings.default_group.as_ref() == options.groups.first();
-        return Ok(vec![TaskListSection {
-            title,
-            is_default,
-            tasks: plan(task_file, root, options, builtins, is_ci)?,
-        }]);
+        let selection = Selection::new(task_file, &options.groups, &options.task_ids, scope)?;
+        let tasks = plan(task_file, root, options, builtins, is_ci)?;
+        return Ok(vec![list_section(task_file, &selection, title, is_default, tasks)]);
     }
 
     let condition_context = ConditionContext {
@@ -264,22 +262,50 @@ fn list_sections(
         let selection = Selection::new(task_file, &[group.to_owned()], &[], scope)?;
         let tasks = plan_selection(task_file, root, &condition_context, builtins, &selection)
             .with_context(|| format!("Failed to resolve the tasks of group '{group}'"))?;
-        sections.push(TaskListSection {
-            title: group_title(group),
-            is_default: Some(group) == default_group,
-            tasks,
-        });
+        let is_default = Some(group) == default_group;
+        sections.push(list_section(task_file, &selection, group.to_owned(), is_default, tasks));
     }
     let ungrouped = Selection::ungrouped(task_file, scope)?;
     let tasks = plan_selection(task_file, root, &condition_context, builtins, &ungrouped)
         .context("Failed to resolve the tasks without a group")?;
-    sections.push(TaskListSection {
-        title: "Ungrouped tasks".to_owned(),
-        is_default: false,
+    sections.push(list_section(
+        task_file,
+        &ungrouped,
+        "Ungrouped tasks".to_owned(),
+        false,
         tasks,
-    });
-    sections.retain(|section| !section.tasks.is_empty());
+    ));
+    sections.retain(|section| !section.tasks.is_empty() || !section.left_out.is_empty());
     Ok(sections)
+}
+
+/// One `xtask list` section with the planned `tasks` of `selection`,
+/// the conditions of its tasks, and the tasks the selection takes but their conditions leave out.
+fn list_section(
+    task_file: &TaskFile,
+    selection: &Selection,
+    title: String,
+    is_default: bool,
+    tasks: Vec<TaskSpec>,
+) -> TaskListSection {
+    let planned: BTreeSet<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+    let candidates = selection.candidate_tasks(task_file);
+    let left_out: Vec<String> = candidates
+        .iter()
+        .filter(|task| task.when.is_some() && !planned.contains(task.id.as_str()))
+        .map(|task| task.id.clone())
+        .collect();
+    let conditions = candidates
+        .iter()
+        .filter_map(|task| task.when.as_ref().map(|when| (task.id.clone(), when.clone())))
+        .collect();
+    TaskListSection {
+        title,
+        is_default,
+        tasks,
+        conditions,
+        left_out,
+    }
 }
 
 /// Print a note to stderr for every flag given on the command line that the selected tasks do not use.

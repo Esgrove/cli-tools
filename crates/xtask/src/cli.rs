@@ -106,7 +106,7 @@ pub struct Args {
     #[arg(short = 'f', long)]
     pub fail_fast: bool,
 
-    /// Only run tasks tagged with this scope or a scope it includes
+    /// Only select tasks tagged with this scope or a scope it includes
     #[arg(short = 'S', long, value_name = "SCOPE", global = true)]
     pub scope: Option<String>,
 

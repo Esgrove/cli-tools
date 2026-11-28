@@ -814,6 +814,16 @@ fn collect_failure_tail(log_path: &Path, max_lines: usize) -> Vec<String> {
     cleaned.get(start..).unwrap_or_default().to_vec()
 }
 
+/// A task count with the noun in the right number, such as "1 task" or "6 tasks".
+#[must_use]
+pub fn task_count(count: usize) -> String {
+    if count == 1 {
+        "1 task".to_owned()
+    } else {
+        format!("{count} tasks")
+    }
+}
+
 #[cfg(test)]
 mod test_ui_config {
     use super::*;
