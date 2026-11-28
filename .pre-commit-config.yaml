@@ -12,14 +12,24 @@ repos:
         priority: 1
       - id: check-case-conflict
         priority: 1
+      - id: check-executables-have-shebangs
+        priority: 1
       - id: check-json
         priority: 1
       - id: check-merge-conflict
         priority: 1
+      - id: check-shebang-scripts-are-executable
+        priority: 1
+      - id: check-symlinks
+        priority: 1
       - id: check-toml
+        priority: 1
+      - id: check-xml
         priority: 1
       - id: check-yaml
         args: [--allow-multiple-documents]
+        priority: 1
+      - id: destroyed-symlinks
         priority: 1
       - id: end-of-file-fixer
         priority: 1
@@ -30,6 +40,23 @@ repos:
 
   - repo: local
     hooks:
+      - id: shfmt
+        name: shfmt format
+        description: Run shfmt on shell scripts included in the commit, with the .editorconfig settings.
+        entry: shfmt -w
+        types: [shell]
+        language: system
+        priority: 1
+
+      # After shfmt, so shellcheck inspects the formatted files.
+      - id: shellcheck
+        name: shellcheck lint
+        description: Run shellcheck on shell scripts included in the commit.
+        entry: shellcheck -x
+        types: [shell]
+        language: system
+        priority: 2
+
       - id: rust-fmt
         name: cargo fmt format
         description: Run cargo fmt on files included in the commit.
