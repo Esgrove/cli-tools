@@ -119,7 +119,7 @@ fn runs_selected_task_ids_with_prerequisites() {
     let output = run_xtask(repository.path(), &["list", "use-device"]);
     let text = stdout(&output);
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("use-device (2):"), "{text}");
+    assert!(text.contains("use-device (2 tasks):"), "{text}");
     assert!(text.contains("prepare"));
 
     let unknown = run_xtask(repository.path(), &["missing-task"]);
@@ -336,7 +336,7 @@ command = ["true"]
     for args in [&["list", "fmt"][..], &["--scope", "rust", "list"]] {
         let listed = run_xtask(repository.path(), args);
         assert!(listed.status.success(), "{listed:?}");
-        assert!(stdout(&listed).contains(" (1):"));
+        assert!(stdout(&listed).contains(" (1 task):"));
         assert!(stdout(&listed).contains("  fmt"));
     }
     #[cfg(unix)]
@@ -420,7 +420,7 @@ command = ["true"]
     }
     let output = run_xtask(repository.path(), &["list", "fmt"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(stdout(&output).contains("fmt (1):"));
+    assert!(stdout(&output).contains("fmt (1 task):"));
 }
 
 const GROUPED_TASK_FILE: &str = r#"
@@ -463,6 +463,7 @@ fn listed_task_ids(directory: &Path, args: &[&str]) -> Vec<String> {
     );
     text.lines()
         .skip(1)
+        .filter(|line| !line.trim_start().starts_with("Left out"))
         .filter_map(|line| line.split_whitespace().next())
         .map(ToOwned::to_owned)
         .collect()
@@ -492,7 +493,11 @@ fn list_without_names_shows_every_group_and_the_ungrouped_tasks() {
         .collect();
     assert_eq!(
         headers,
-        ["Test (2) [default]:", "Install (2):", "Ungrouped tasks (1):",],
+        [
+            "test (2 tasks, default):",
+            "install (2 tasks):",
+            "Ungrouped tasks (1 task):"
+        ],
         "{text}"
     );
 }
@@ -693,4 +698,16 @@ fn no_note_for_a_flag_used_only_by_a_task_its_condition_leaves_out() {
     let output = run_xtask(repository.path(), &["--dryrun", "-c", "commit-changes"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!stderr(&output).contains("Note:"), "{}", stderr(&output));
+}
+
+#[test]
+fn list_shows_the_tasks_their_conditions_leave_out() {
+    let repository = repository_with_tasks(FLAGGED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["list", "update"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(
+        text,
+        "update (1 task):\n  upgrade  Upgrade\n  Left out by their conditions: commit-changes (when commit)\n"
+    );
 }

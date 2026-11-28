@@ -941,7 +941,7 @@ Arguments:
 Options:
   -j, --jobs <N>         Maximum number of tasks to run concurrently [default: min(CPUs, 6)]
   -f, --fail-fast        Stop starting new tasks after the first failure
-  -S, --scope <SCOPE>    Only run tasks tagged with this scope or a scope it includes
+  -S, --scope <SCOPE>    Only select tasks tagged with this scope or a scope it includes
   -C, --config <PATH>    Path to the task file [default: xtask.toml in the current directory or a parent]
   -O, --output <OUTPUT>  Output style: interactive progress, CI log stream, or plain lines [possible values: auto, rich, ci, plain]
   -K, --color <COLOR>    When to use ANSI colors [possible values: auto, always, never]
