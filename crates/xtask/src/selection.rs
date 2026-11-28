@@ -34,6 +34,9 @@ pub struct Selection {
     pub scopes: Option<BTreeSet<String>>,
     /// Every group the task file knows, listed when a name is unknown.
     pub known_groups: Vec<String>,
+    /// The `when` condition of every task that has one, keyed by task ID,
+    /// named when a requested task is left out by its condition.
+    pub task_conditions: BTreeMap<String, String>,
 }
 
 impl SelectedNames {
@@ -80,6 +83,7 @@ impl Selection {
             task_ids: task_ids.to_vec(),
             scopes: resolve_scope(task_file, scope)?,
             known_groups: task_file.known_groups().into_iter().map(str::to_owned).collect(),
+            task_conditions: task_conditions(task_file),
         })
     }
 
@@ -95,6 +99,7 @@ impl Selection {
             task_ids: Vec::new(),
             scopes: resolve_scope(task_file, scope)?,
             known_groups: task_file.known_groups().into_iter().map(str::to_owned).collect(),
+            task_conditions: task_conditions(task_file),
         })
     }
 
@@ -157,13 +162,17 @@ impl Selection {
 ///
 /// # Errors
 ///
-/// Returns an error if a task ID is not one of the enabled tasks.
+/// Returns an error if a task ID is not one of the enabled tasks,
+/// naming the condition of a task that its `when` leaves out.
 pub fn filter_tasks(tasks: Vec<TaskSpec>, selection: &Selection) -> Result<Vec<TaskSpec>> {
     let by_id: BTreeMap<String, Vec<String>> = tasks.iter().map(|task| (task.id.clone(), task.deps.clone())).collect();
 
     let mut keep = BTreeSet::new();
     for id in &selection.task_ids {
         if !by_id.contains_key(id) {
+            if let Some(condition) = selection.task_conditions.get(id) {
+                bail!("Task '{id}' does not run with the current flags, it runs when: {condition}");
+            }
             let available: Vec<&str> = by_id.keys().map(String::as_str).collect();
             let groups = if selection.known_groups.is_empty() {
                 String::new()
@@ -201,6 +210,15 @@ pub fn with_prerequisites<'a>(task_file: &'a TaskFile, members: &BTreeSet<&'a st
     included
 }
 
+/// The `when` condition of every task in `task_file` that has one, keyed by task ID.
+fn task_conditions(task_file: &TaskFile) -> BTreeMap<String, String> {
+    task_file
+        .tasks
+        .iter()
+        .filter_map(|task| task.when.as_ref().map(|when| (task.id.clone(), when.clone())))
+        .collect()
+}
+
 /// Validate the requested scope and return it together with every scope it includes.
 fn resolve_scope(task_file: &TaskFile, scope: Option<&str>) -> Result<Option<BTreeSet<String>>> {
     let Some(scope) = scope.filter(|scope| *scope != "all") else {
@@ -208,10 +226,8 @@ fn resolve_scope(task_file: &TaskFile, scope: Option<&str>) -> Result<Option<BTr
     };
     let known = task_file.known_scopes();
     if !known.contains(scope) {
-        bail!(
-            "Unknown scope '{scope}'. Available: all, {}",
-            known.into_iter().collect::<Vec<_>>().join(", ")
-        );
+        let available: Vec<&str> = std::iter::once("all").chain(known.iter().map(AsRef::as_ref)).collect();
+        bail!("Unknown scope '{scope}'. Available: {}", available.join(", "));
     }
     Ok(Some(task_file.expand_scope(scope)))
 }
@@ -249,6 +265,8 @@ mod test_task_selection {
         [groups.install]
         tasks = ["copy"]
 
+        [flags.publish]
+
         [tasks.ungrouped]
         label = "Ungrouped"
         scopes = ["rust"]
@@ -271,6 +289,11 @@ mod test_task_selection {
         [tasks.copy]
         label = "Copy"
         deps = ["build"]
+        command = ["true"]
+
+        [tasks.upload]
+        label = "Upload"
+        when = "publish"
         command = ["true"]
     "#;
 
@@ -384,6 +407,25 @@ mod test_task_selection {
             "{error}"
         );
         assert!(error.contains("Tasks for the current flags: build, copy"), "{error}");
+    }
+
+    #[test]
+    fn task_left_out_by_its_condition_names_the_condition() {
+        let error = selected_ids(TASK_FILE, &["upload"], None).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Task 'upload' does not run with the current flags, it runs when: publish"
+        );
+    }
+
+    #[test]
+    fn unknown_scope_lists_the_known_scopes() {
+        let error = selected_ids(TASK_FILE, &[], Some("nope")).unwrap_err().to_string();
+        assert_eq!(error, "Unknown scope 'nope'. Available: all, checks, rust, web");
+
+        let without_scopes = "[[tasks]]\nid = \"a\"\nlabel = \"A\"\ncommand = [\"true\"]";
+        let error = selected_ids(without_scopes, &[], Some("nope")).unwrap_err().to_string();
+        assert_eq!(error, "Unknown scope 'nope'. Available: all");
     }
 
     #[test]
