@@ -16,7 +16,7 @@ help = "Skip fuzzing"
 
 [flags.commit]
 short = "c"
-help = "Commit the Cargo.toml and Cargo.lock changes of the bump and update groups once every step passes"
+help = "Commit the Cargo.toml and Cargo.lock changes once every step passes"
 
 [groups.test]
 help = "Check formatting, run clippy, all workspace tests, and every fuzz target"
