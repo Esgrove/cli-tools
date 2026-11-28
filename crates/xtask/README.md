@@ -63,6 +63,8 @@ An `after` entry must name a task in the file, but only orders tasks that are bo
 A skipped task blocks anything that needs it through `deps`.
 Tasks ordered with `after` can still run once it finishes.
 If you request a blocked task by ID, `xtask` exits unsuccessfully even if no task failed.
+A project flag given on the command line that none of the selected tasks use gets a note before the run,
+which catches a flag meant for another group, such as `xtask -c test`.
 
 Each task's outcome is printed once, when it finishes.
 The run then ends with the failure recap, followed by the totals, the log directory, and any notes:

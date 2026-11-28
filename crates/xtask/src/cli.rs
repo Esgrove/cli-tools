@@ -4,7 +4,7 @@
 //! Project flags come from the `[flags]` table of the task file and are added to the clap command at runtime,
 //! so the task file is located before the command line is parsed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -171,6 +171,8 @@ pub struct RunOptions {
     pub tail_lines: Option<usize>,
     /// Every project flag after applying `implies`, keyed by long name.
     pub flags: BTreeMap<String, bool>,
+    /// The project flags given on the command line, without the ones only turned on through `implies`.
+    pub given_flags: BTreeSet<String>,
     /// Command that re-runs a single task with the same flags, without the task ID.
     pub rerun_prefix: String,
 }
@@ -282,6 +284,12 @@ impl ParsedCli {
     /// and the smallest `jobs` applies when several groups set it.
     pub fn into_options(self, task_file: &TaskFile, user_config: &UserConfig, current_os: &str) -> Result<RunOptions> {
         let flags = resolve_flags(task_file, &self.flags, current_os)?;
+        let given_flags = self
+            .flags
+            .iter()
+            .filter(|(_, enabled)| **enabled)
+            .map(|(name, _)| name.clone())
+            .collect();
         let rerun_prefix = self.rerun_prefix(task_file);
         let args = self.args;
         let (names, list_tasks) = match args.command {
@@ -325,6 +333,7 @@ impl ParsedCli {
             color: args.color.or(user_config.color).unwrap_or_default(),
             tail_lines: args.tail_lines.or(user_config.tail_lines),
             flags,
+            given_flags,
             rerun_prefix,
         })
     }
