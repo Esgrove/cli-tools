@@ -18,6 +18,7 @@ use crate::cli::{Args, parse_args, project_flag_args};
 use crate::config::{CommandStepConfig, TaskConfig, TaskFile, TaskFileLocation};
 use crate::flag_usage::flags_used_by;
 use crate::process::shell_quote;
+use crate::selection::with_prerequisites;
 
 /// Help template with the details before the project flags.
 const TEMPLATE_WITH_FLAGS: &str = "{about-with-newline}\n{usage-heading} {usage}{after-help}\n\n{all-args}";
@@ -304,21 +305,6 @@ fn help_command(
         .args(flags)
         .after_help(details.trim_end().to_owned())
         .help_template(template)
-}
-
-/// The tasks in `members` and every task they need through `deps`, directly or indirectly.
-fn with_prerequisites<'a>(task_file: &'a TaskFile, members: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
-    let mut included: BTreeSet<&str> = BTreeSet::new();
-    let mut pending: Vec<&str> = members.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        let Some(task) = task_file.tasks.iter().find(|task| task.id == id) else {
-            continue;
-        };
-        if included.insert(task.id.as_str()) {
-            pending.extend(task.deps.iter().map(String::as_str));
-        }
-    }
-    included
 }
 
 /// A command step as a shell-like line, with its pipe and working directory.

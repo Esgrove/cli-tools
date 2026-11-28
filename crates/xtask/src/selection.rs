@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 
-use crate::config::TaskFile;
+use crate::config::{TaskConfig, TaskFile};
 use crate::scheduler::TaskSpec;
 
 /// Positional names split into the task groups and the task IDs they refer to.
@@ -114,18 +114,42 @@ impl Selection {
         }
     }
 
+    /// The tasks of `task_file` the selection takes whatever their `when` conditions, with their prerequisites.
+    ///
+    /// These are the tasks the flags of a run can change, in task file order.
+    #[must_use]
+    pub fn candidate_tasks<'a>(&self, task_file: &'a TaskFile) -> Vec<&'a TaskConfig> {
+        let selected: BTreeSet<&str> = task_file
+            .tasks
+            .iter()
+            .filter(|task| self.selects_tags(&task.groups, &task.scopes) || self.task_ids.contains(&task.id))
+            .map(|task| task.id.as_str())
+            .collect();
+        let included = with_prerequisites(task_file, &selected);
+        task_file
+            .tasks
+            .iter()
+            .filter(|task| included.contains(task.id.as_str()))
+            .collect()
+    }
+
     /// Whether `task` is selected through its groups and scopes.
     fn selects(&self, task: &TaskSpec) -> bool {
-        let in_group = if task.groups.is_empty() {
+        self.selects_tags(&task.groups, &task.scopes)
+    }
+
+    /// Whether a task in `groups` tagged with `scopes` is selected.
+    fn selects_tags(&self, groups: &[String], scopes: &[String]) -> bool {
+        let in_group = if groups.is_empty() {
             self.include_ungrouped
         } else {
-            task.groups.iter().any(|group| self.groups.contains(group))
+            groups.iter().any(|group| self.groups.contains(group))
         };
         in_group
             && self
                 .scopes
                 .as_ref()
-                .is_none_or(|selected| task.scopes.iter().any(|scope| selected.contains(scope)))
+                .is_none_or(|selected| scopes.iter().any(|scope| selected.contains(scope)))
     }
 }
 
@@ -160,6 +184,21 @@ pub fn filter_tasks(tasks: Vec<TaskSpec>, selection: &Selection) -> Result<Vec<T
     }
 
     Ok(tasks.into_iter().filter(|task| keep.contains(&task.id)).collect())
+}
+
+/// The tasks in `members` and every task they need through `deps`, directly or indirectly.
+pub fn with_prerequisites<'a>(task_file: &'a TaskFile, members: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let mut included: BTreeSet<&str> = BTreeSet::new();
+    let mut pending: Vec<&str> = members.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        let Some(task) = task_file.tasks.iter().find(|task| task.id == id) else {
+            continue;
+        };
+        if included.insert(task.id.as_str()) {
+            pending.extend(task.deps.iter().map(String::as_str));
+        }
+    }
+    included
 }
 
 /// Validate the requested scope and return it together with every scope it includes.

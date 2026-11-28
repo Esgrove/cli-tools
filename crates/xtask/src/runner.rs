@@ -16,13 +16,14 @@ use crate::builtin::Builtin;
 use crate::cli::{EnvSnapshot, RunOptions};
 use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, TaskConfig, TaskFile};
+use crate::flag_usage::flags_used_by;
 use crate::listing::{TaskListSection, group_title, print_task_lists};
 use crate::process::{CommandSpec, command_exists, require_command};
 use crate::scheduler::{
     SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, run_schedule, validate_graph,
 };
 use crate::selection::{Selection, filter_tasks};
-use crate::ui::{Reporter, UiConfig};
+use crate::ui::{Reporter, StylePalette, UiConfig};
 
 /// Default log directory relative to the project root.
 const DEFAULT_LOG_DIR: &str = "target/xtask-logs";
@@ -145,6 +146,8 @@ pub fn run(
     variables: BTreeMap<String, Vec<String>>,
 ) -> Result<bool> {
     let env = EnvSnapshot::from_process();
+    let ui_config = UiConfig::from_options(options, &env);
+    note_unused_flags(task_file, options, &StylePalette::new(ui_config.colors_enabled))?;
     if options.list_tasks {
         print_task_lists(list_sections(task_file, root, options, builtins, env.is_ci())?);
         return Ok(true);
@@ -158,7 +161,7 @@ pub fn run(
     let log_dir = root
         .join(task_file.settings.log_dir.as_deref().unwrap_or(DEFAULT_LOG_DIR))
         .join(run_id);
-    let reporter = Arc::new(Reporter::from_config(UiConfig::from_options(options, &env)));
+    let reporter = Arc::new(Reporter::from_config(ui_config));
     let context = TaskContext {
         repo_root: root.to_path_buf(),
         log_dir,
@@ -277,6 +280,33 @@ fn list_sections(
     });
     sections.retain(|section| !section.tasks.is_empty());
     Ok(sections)
+}
+
+/// Print a note to stderr for every flag given on the command line that the selected tasks do not use.
+///
+/// A flag counts as used when any task the selection could take uses it,
+/// also a task its own condition leaves out, since the flag may be what turns that task on.
+/// `xtask list` without names lists every group, so there every task counts.
+///
+/// # Errors
+///
+/// Returns an error if the scope is unknown.
+fn note_unused_flags(task_file: &TaskFile, options: &RunOptions, palette: &StylePalette) -> Result<()> {
+    if options.given_flags.is_empty() {
+        return Ok(());
+    }
+    let lists_every_group = options.list_tasks && options.groups.is_empty() && options.task_ids.is_empty();
+    let used = if lists_every_group {
+        flags_used_by(task_file, &task_file.tasks)
+    } else {
+        let selection = Selection::new(task_file, &options.groups, &options.task_ids, options.scope.as_deref())?;
+        flags_used_by(task_file, selection.candidate_tasks(task_file))
+    };
+    for flag in options.given_flags.iter().filter(|flag| !used.contains(*flag)) {
+        let note = format!("Note: --{flag} does not change the selected tasks");
+        eprintln!("{}", palette.slow.apply_to(note));
+    }
+    Ok(())
 }
 
 /// The enabled tasks that `selection` takes, with their prerequisites, in task file order.

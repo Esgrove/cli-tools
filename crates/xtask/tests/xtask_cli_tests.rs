@@ -606,3 +606,91 @@ fn help_for_an_unknown_name_fails() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
 }
+
+const FLAGGED_TASK_FILE: &str = r#"
+[settings]
+default_group = "test"
+
+[flags.commit]
+short = "c"
+help = "Commit the changes"
+
+[flags.all]
+short = "a"
+help = "Run everything"
+implies = ["web"]
+
+[flags.web]
+short = "w"
+help = "Run the web tests"
+
+[groups.test]
+tasks = ["unit-tests", "web-tests"]
+
+[groups.update]
+tasks = ["upgrade", "commit-changes"]
+
+[tasks.unit-tests]
+label = "Unit tests"
+command = ["true"]
+
+[tasks.web-tests]
+label = "Web tests"
+when = "web"
+command = ["true"]
+
+[tasks.upgrade]
+label = "Upgrade"
+command = ["true"]
+
+[tasks.commit-changes]
+label = "Commit"
+when = "commit"
+deps = ["upgrade"]
+command = ["true"]
+"#;
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn notes_a_given_flag_that_the_selected_tasks_do_not_use() {
+    let repository = repository_with_tasks(FLAGGED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["--dryrun", "-c", "test"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Note: --commit does not change the selected tasks"),
+        "{}",
+        stderr(&output)
+    );
+
+    let listed = run_xtask(repository.path(), &["list", "-c", "test"]);
+    assert!(
+        stderr(&listed).contains("Note: --commit does not change the selected tasks"),
+        "{}",
+        stderr(&listed)
+    );
+}
+
+#[test]
+fn no_note_for_flags_the_selected_tasks_use() {
+    let repository = repository_with_tasks(FLAGGED_TASK_FILE);
+    for args in [
+        ["--dryrun", "-c", "update"],
+        ["--dryrun", "-a", "test"],
+        ["--dryrun", "-w", "test"],
+    ] {
+        let output = run_xtask(repository.path(), &args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("Note:"), "{args:?}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn no_note_for_a_flag_used_only_by_a_task_its_condition_leaves_out() {
+    let repository = repository_with_tasks(FLAGGED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["--dryrun", "-c", "commit-changes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("Note:"), "{}", stderr(&output));
+}
