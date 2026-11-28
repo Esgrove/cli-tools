@@ -193,7 +193,7 @@ fn group_command(task_file: &TaskFile, name: &str, header: Style) -> clap::Comma
     }
     if !settings.is_empty() {
         details.push('\n');
-        details.push_str(&heading("Settings:", header));
+        details.push_str(&heading("Notes:", header));
         for setting in settings {
             let _ = writeln!(details, "  {setting}");
         }
@@ -247,7 +247,7 @@ fn task_command(task_file: &TaskFile, task: &TaskConfig, header: Style) -> clap:
     }
     let width = settings.iter().map(|(label, _)| label.len()).max().unwrap_or_default() + 1;
 
-    let mut details = heading("Settings:", header);
+    let mut details = heading("Details:", header);
     for (label, value) in settings {
         let _ = writeln!(details, "  {:<width$}  {value}", format!("{label}:"));
     }
@@ -441,7 +441,7 @@ mod test_named_help {
              \x20 unit-tests  Unit tests\n\
              \x20 lint        Lint (when !commit)\n\
              \x20 build       Build (prerequisite)\n\n\
-             Settings:\n\
+             Notes:\n\
              \x20 Runs when no task or group is named\n\
              \x20 Runs at most 2 tasks at once\n\
              \x20 Stops starting new tasks after the first failure\n\n\
@@ -455,12 +455,14 @@ mod test_named_help {
         let help = rendered("install");
         assert!(help.starts_with("The install task group\n"), "{help}");
         assert!(help.contains("  build  Build (prerequisite)"), "{help}");
-        assert!(!help.contains("Settings:"), "{help}");
+        assert!(!help.contains("Notes:"), "{help}");
     }
 
     #[test]
-    fn task_help_shows_settings_and_commands() {
+    fn task_help_shows_details_and_commands() {
         let help = rendered("unit-tests");
+        assert!(help.contains("Details:\n  Groups:"), "{help}");
+        assert!(!help.contains("Settings:"), "{help}");
         assert!(
             help.starts_with("Unit tests\n\nUsage: xtask [OPTIONS] unit-tests\n"),
             "{help}"

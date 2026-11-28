@@ -290,8 +290,9 @@ When several selected groups set `jobs`, the smallest applies.
 `--help` lists the groups with their help text and marks the default group.
 It leaves out the project flags, since they belong to specific tasks and groups.
 `-h` or `--help` after group names or task IDs shows their own help instead.
-A group lists its tasks with their `when` conditions, followed by the prerequisites they pull in and the group settings.
-A task shows its groups, prerequisites, locks, and the commands or builtin it runs.
+A group lists its tasks with their `when` conditions,
+followed by the prerequisites they pull in and the group settings under "Notes".
+A task shows its groups, prerequisites, and locks under "Details", followed by the commands or builtin it runs.
 Both end with the project flags.
 
 ### Variables
