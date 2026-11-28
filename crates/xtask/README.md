@@ -38,6 +38,10 @@ xtask test cargo-fmt
 # Show what would run
 xtask list
 xtask --dryrun -a
+
+# Show what a task group or task does
+xtask install -h
+xtask cargo-fmt -h
 ```
 
 Without a task file, a Rust project runs the [built-in Rust tasks](#built-in-rust-tasks).
@@ -278,6 +282,10 @@ The `jobs` and `fail_fast` of the selected groups, or of `default_group` when no
 take precedence over `[settings]` and the user config, and `--jobs` and `--fail-fast` still override them.
 When several selected groups set `jobs`, the smallest applies.
 `--help` lists the groups with their help text and marks the default group.
+`-h` or `--help` after group names or task IDs shows their own help instead.
+A group lists its tasks with their `when` conditions, followed by the prerequisites they pull in and the group settings.
+A task shows its groups, prerequisites, locks, and the commands or builtin it runs.
+Both end with the project flags.
 
 ### Variables
 
@@ -350,6 +358,7 @@ so plain `xtask` works in the project as well.
 - `preset/cargo_metadata.rs` - The workspace members, versions, and doc test targets from `cargo metadata`
 - `builtin.rs` - The `Builtin` trait for Rust tasks
 - `cli.rs` - Generic arguments, project flags added at runtime, and output mode detection
+- `help.rs` - The help of the task groups and tasks named before `-h` or `--help`
 - `config.rs` - Task file discovery, schema, and validation, including the task groups
 - `condition.rs` - The boolean expression parser for `when` and `[conditions]`
 - `runner.rs` - Turning the task file into scheduled tasks, variable expansion, and exports
