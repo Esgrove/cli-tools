@@ -35,8 +35,11 @@ xtask cargo-fmt cargo-clippy
 xtask install
 xtask test cargo-fmt
 
-# Show what would run
+# Show the tasks of every group, or of one group, in priority order
 xtask list
+xtask list test
+
+# Show what would run
 xtask --dryrun -a
 
 # Show what a task group or task does
@@ -51,6 +54,9 @@ and the tasks of `default_group`, both filtered by the flags and `--scope`.
 Naming a group runs only that group's tasks, plus the prerequisites they name in `deps` from any group.
 See [Task groups](#task-groups).
 
+`xtask list` without names lists every group, the default group first, followed by the tasks that belong to no group.
+Each list shows the tasks in the order the scheduler prefers them,
+lowest `priority` first among the tasks whose `deps` and `after` tasks come earlier.
 Both `list` and normal runs validate the selected tasks and their hard prerequisites.
 An `after` entry must name a task in the file, but only orders tasks that are both selected.
 

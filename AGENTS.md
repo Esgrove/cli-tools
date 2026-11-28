@@ -60,7 +60,7 @@ cargo llvm-cov nextest --workspace
 # Run formatting, clippy, all tests, and every fuzz target in parallel with the xtask test group, see ./test.sh -h
 ./test.sh
 
-# List the tasks of the test and install groups in xtask.toml
+# List the tasks of every group in priority order, or of only the install group
 cargo run --bin xtask -- list
 cargo run --bin xtask -- list install
 

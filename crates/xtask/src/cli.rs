@@ -25,10 +25,10 @@ const SHORT_OPTIONS_WITH_VALUES: &[char] = &['j', 'S', 'C', 'O', 'K', 'T'];
 /// Subcommands for `xtask`.
 #[derive(Debug, Subcommand)]
 pub enum XtaskCommand {
-    /// List the resolved tasks, dependencies, and resource locks without running them
+    /// List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
     #[command(name = "list")]
     List {
-        /// Task groups and task IDs to list with their prerequisites, instead of the default tasks
+        /// Task groups and task IDs to list with their prerequisites, instead of every group
         #[arg(value_name = "TASK|GROUP")]
         task_ids: Vec<String>,
     },
