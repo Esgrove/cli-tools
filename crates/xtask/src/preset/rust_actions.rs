@@ -153,9 +153,10 @@ pub(super) fn commit_cargo_files(
         return Ok(TaskActionResult::DryRun);
     }
     let root = &context.repo_root;
-    if changed_cargo_files(root)?.is_empty() {
+    let changed = changed_tracked_cargo_files(root)?;
+    if changed.is_empty() {
         return Ok(TaskActionResult::Skipped(
-            "No Cargo.toml or Cargo.lock changes to commit".to_owned(),
+            "No changes in tracked Cargo.toml or Cargo.lock files to commit".to_owned(),
         ));
     }
     let version = match context
@@ -166,11 +167,13 @@ pub(super) fn commit_cargo_files(
         None => CargoMetadata::load(root)?.version(),
     };
     let message = commit_message(message_template, version.as_deref())?;
-    // Committing with pathspecs commits only those paths, leaving anything else already staged in the index.
+    // Committing the changed paths commits only them, leaving anything else already staged in the index.
+    // Naming the files instead of the glob pathspecs keeps git from failing on a pattern that matches no tracked file,
+    // such as an untracked or ignored Cargo.lock.
     context.run_logged(
         &CommandSpec::new("git", root)
             .args(["commit", "--message", message.as_str(), "--"])
-            .args(CARGO_FILE_PATHSPECS.iter().copied()),
+            .args(changed.iter().map(String::as_str)),
         log_path,
     )?;
     context.add_note(format!("Committed: {message}"));
@@ -213,6 +216,29 @@ fn commit_message(template: &str, version: Option<&str>) -> Result<String> {
         );
     };
     Ok(template.replace(VERSION_PLACEHOLDER, version))
+}
+
+/// The changed tracked `Cargo.toml` and `Cargo.lock` files below `root`, staged or not, relative to `root`.
+///
+/// Untracked files are left out, since a pathspec commit can only include files git already knows.
+fn changed_tracked_cargo_files(root: &Path) -> Result<Vec<String>> {
+    let spec = CommandSpec::new("git", root)
+        .args(["diff", "--name-only", "--relative", "-z", "HEAD", "--"])
+        .args(CARGO_FILE_PATHSPECS.iter().copied());
+    let output = run_capture(&spec)?;
+    if !output.success {
+        bail!("git diff failed: {}", output.stderr.trim());
+    }
+    Ok(parse_null_separated_paths(&output.stdout))
+}
+
+/// The paths of NUL separated `git diff --name-only -z` output.
+fn parse_null_separated_paths(output: &str) -> Vec<String> {
+    output
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// The `git status --porcelain` lines of the changed `Cargo.toml` and `Cargo.lock` files below `root`.
@@ -278,5 +304,23 @@ mod test_commit_message {
     #[test]
     fn fails_without_a_single_version() {
         assert!(commit_message(DEFAULT_COMMIT_MESSAGE, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_null_separated_paths {
+    use super::*;
+
+    #[test]
+    fn splits_paths_and_drops_the_trailing_separator() {
+        assert_eq!(
+            parse_null_separated_paths("Cargo.lock\0crates/a b/Cargo.toml\0"),
+            ["Cargo.lock", "crates/a b/Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn empty_output_has_no_paths() {
+        assert_eq!(parse_null_separated_paths(""), [] as [std::string::String; 0]);
     }
 }
