@@ -98,7 +98,7 @@ Command line options override the task file `[settings]`, which override the use
 
 ## Built-in Rust tasks
 
-Every Rust project gets the `check` and `bump` task groups and their flags,
+Every Rust project gets the `check`, `bump`, and `update` task groups and their flags,
 so they work in any Rust repository without setting anything up.
 A Cargo workspace without a task file runs them alone, and plain `xtask` runs the `check` group there.
 With a task file next to a `Cargo.toml`, they are merged into the task file.
@@ -112,6 +112,9 @@ xtask bump
 
 # Bump the minor version and commit only the Cargo.toml and Cargo.lock changes
 xtask bump -nc
+
+# Upgrade the dependencies, update the lock file, run the checks and tests, and commit the Cargo file changes
+xtask update -c
 ```
 
 The `check` group runs these tasks one after another, like a chain of `&&` commands:
@@ -141,6 +144,14 @@ With `-c, --commit` it first checks that no `Cargo.toml` or `Cargo.lock` file ha
 and once the bump passes it commits only those files, leaving anything else already staged out of the commit.
 The bump sets the `VERSION` variable for later tasks.
 
+The `update` group upgrades the dependency requirements with `cargo upgrade --incompatible`
+from [cargo-edit](https://github.com/killercup/cargo-edit), updates the lock file with `cargo update`,
+and then runs the `check` tasks.
+Without `cargo upgrade` installed, the upgrade is skipped with a hint on how to install it,
+and the run continues with `cargo update`, which stays within the current version requirements.
+With `-c, --commit` it checks for uncommitted Cargo file changes first, like `bump`,
+and commits only the `Cargo.toml` and `Cargo.lock` files once the checks and tests pass.
+
 The project task file takes precedence over the built-in tasks:
 
 - Every built-in task is a Rust builtin named like the task,
@@ -162,6 +173,8 @@ The `[rust_preset]` table configures the built-in tasks:
 enabled = true
 # Commit message of the version bump, {version} is the new version (default: "Bump version to {version}")
 commit_message = "build: bump version to {version}"
+# Commit message of the dependency update (default: "cargo update")
+update_commit_message = "cargo update"
 ```
 
 ## Task file
@@ -371,7 +384,8 @@ so plain `xtask` works in the project as well.
 - `lib.rs` - The `Runner` builder and the public API
 - `preset/mod.rs` - Finding the Rust project and merging the built-in tasks into the task file
 - `preset/rust.rs` - The built-in Rust task groups, flags, and tasks, each run by a builtin of the same name
-- `preset/rust_actions.rs` - What the built-in Rust tasks run, from the cargo steps to the version bump and its commit
+- `preset/rust_actions.rs` - What the built-in Rust tasks run,
+  from the cargo steps to the version bump, the dependency upgrade, and their commits
 - `preset/version_bump.rs` - Bumping the workspace versions and path dependency requirements in the manifests
 - `preset/cargo_metadata.rs` - The workspace members, versions, and doc test targets from `cargo metadata`
 - `builtin.rs` - The `Builtin` trait for Rust tasks

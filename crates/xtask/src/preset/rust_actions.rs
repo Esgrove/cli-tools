@@ -1,9 +1,11 @@
-//! What the Rust preset tasks run: the cargo steps, the tests, the version bump, and its commit.
+//! What the Rust preset tasks run:
+//! the cargo steps, the tests, the version bump, the dependency upgrade, and their commits.
 //!
 //! The tests run with `cargo nextest` when it is installed, followed by the doc tests nextest does not run,
 //! and with `cargo test` otherwise.
-//! The version bump edits the manifests in `version_bump` and refreshes the lock file,
-//! and the commit includes only the `Cargo.toml` and `Cargo.lock` files.
+//! The version bump edits the manifests in `version_bump` and refreshes the lock file.
+//! The dependency upgrade runs `cargo upgrade` from cargo-edit, and is skipped with an install hint without it.
+//! The commits include only the `Cargo.toml` and `Cargo.lock` files.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +19,13 @@ use crate::scheduler::{TaskActionResult, TaskContext};
 
 /// Commit message of the version bump when the task file sets none.
 pub(super) const DEFAULT_COMMIT_MESSAGE: &str = "Bump version to {version}";
+
+/// Commit message of the dependency update when the task file sets none.
+pub(super) const DEFAULT_UPDATE_COMMIT_MESSAGE: &str = "cargo update";
+
+/// Skip reason of the dependency upgrade when `cargo upgrade` is not installed.
+const MISSING_CARGO_UPGRADE: &str = "cargo-upgrade not found, updating only within the version requirements. \
+                                     Install it with: cargo install --locked cargo-edit";
 
 /// Placeholder in the commit message that is replaced with the new version.
 const VERSION_PLACEHOLDER: &str = "{version}";
@@ -65,7 +74,7 @@ pub(super) fn run_tests(context: &TaskContext, log_path: &Path) -> Result<TaskAc
     Ok(TaskActionResult::Passed)
 }
 
-/// Fail when a `Cargo.toml` or `Cargo.lock` file has uncommitted changes that the bump commit would include.
+/// Fail when a `Cargo.toml` or `Cargo.lock` file has uncommitted changes that a later commit would include.
 pub(super) fn check_cargo_files_clean(context: &TaskContext, log_path: &Path) -> Result<TaskActionResult> {
     if context.dry_run {
         return Ok(TaskActionResult::DryRun);
@@ -116,8 +125,26 @@ pub(super) fn bump_version(context: &TaskContext, log_path: &Path) -> Result<Tas
     Ok(TaskActionResult::Passed)
 }
 
-/// Commit the changed `Cargo.toml` and `Cargo.lock` files, leaving every other change out of the commit.
-pub(super) fn commit_version(
+/// Upgrade the dependency requirements including incompatible versions with `cargo upgrade --incompatible`.
+///
+/// Without `cargo upgrade` the task is skipped with an install hint instead of failing,
+/// so the lock file update that follows it still runs.
+pub(super) fn upgrade_dependencies(context: &TaskContext, log_path: &Path) -> Result<TaskActionResult> {
+    if context.dry_run {
+        return Ok(TaskActionResult::DryRun);
+    }
+    if !command_exists("cargo-upgrade") {
+        context.log_note(log_path, MISSING_CARGO_UPGRADE)?;
+        return Ok(TaskActionResult::Skipped(MISSING_CARGO_UPGRADE.to_owned()));
+    }
+    run_cargo_steps(context, log_path, &[&["upgrade", "--incompatible"]])
+}
+
+/// Commit the changed `Cargo.toml` and `Cargo.lock` files with the message from `message_template`,
+/// leaving every other change out of the commit.
+///
+/// A `{version}` placeholder in the message is replaced with the version the bump set, or the workspace version.
+pub(super) fn commit_cargo_files(
     context: &TaskContext,
     log_path: &Path,
     message_template: &str,
