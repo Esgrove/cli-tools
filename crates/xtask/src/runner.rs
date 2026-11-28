@@ -16,10 +16,10 @@ use crate::builtin::Builtin;
 use crate::cli::{EnvSnapshot, RunOptions};
 use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, TaskConfig, TaskFile};
+use crate::listing::{TaskListSection, group_title, print_task_lists};
 use crate::process::{CommandSpec, command_exists, require_command};
 use crate::scheduler::{
-    SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, print_task_list, run_schedule,
-    validate_graph,
+    SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, run_schedule, validate_graph,
 };
 use crate::selection::{Selection, filter_tasks};
 use crate::ui::{Reporter, UiConfig};
@@ -145,14 +145,14 @@ pub fn run(
     variables: BTreeMap<String, Vec<String>>,
 ) -> Result<bool> {
     let env = EnvSnapshot::from_process();
+    if options.list_tasks {
+        print_task_lists(list_sections(task_file, root, options, builtins, env.is_ci())?);
+        return Ok(true);
+    }
+
     let tasks = plan(task_file, root, options, builtins, env.is_ci())?;
     let selection_label = Selection::new(task_file, &options.groups, &options.task_ids, options.scope.as_deref())?
         .label(options.scope.as_deref());
-
-    if options.list_tasks {
-        print_task_list(&tasks, &selection_label);
-        return Ok(true);
-    }
 
     let run_id = next_run_id();
     let log_dir = root
@@ -202,9 +202,93 @@ pub fn plan(
         dry_run: options.dry_run,
         is_ci,
     };
-    let enabled_tasks = build_tasks(task_file, &condition_context, root, builtins)?;
     let selection = Selection::new(task_file, &options.groups, &options.task_ids, options.scope.as_deref())?;
-    let mut selected = filter_tasks(enabled_tasks, &selection)?;
+    plan_selection(task_file, root, &condition_context, builtins, &selection)
+}
+
+/// The sections `xtask list` prints.
+///
+/// Named groups and task IDs make one section.
+/// Without names there is a section for every group, the default group first,
+/// followed by the tasks that belong to no group, and sections without tasks are left out.
+///
+/// # Errors
+///
+/// Returns an error if conditions cannot be evaluated, a task ID or scope is unknown,
+/// or the dependency graph of a section is invalid.
+fn list_sections(
+    task_file: &TaskFile,
+    root: &Path,
+    options: &RunOptions,
+    builtins: &BTreeMap<String, Arc<dyn Builtin>>,
+    is_ci: bool,
+) -> Result<Vec<TaskListSection>> {
+    let scope = options.scope.as_deref();
+    if !options.groups.is_empty() || !options.task_ids.is_empty() {
+        let names: Vec<String> = options
+            .groups
+            .iter()
+            .map(|group| group_title(group))
+            .chain(options.task_ids.iter().cloned())
+            .collect();
+        let mut title = names.join(", ");
+        if let Some(scope) = scope {
+            title.push_str(" in scope ");
+            title.push_str(scope);
+        }
+        let is_default = options.task_ids.is_empty()
+            && options.groups.len() == 1
+            && task_file.settings.default_group.as_ref() == options.groups.first();
+        return Ok(vec![TaskListSection {
+            title,
+            is_default,
+            tasks: plan(task_file, root, options, builtins, is_ci)?,
+        }]);
+    }
+
+    let condition_context = ConditionContext {
+        flags: &options.flags,
+        conditions: task_file.parsed_conditions()?,
+        dry_run: options.dry_run,
+        is_ci,
+    };
+    let default_group = task_file.settings.default_group.as_deref();
+    let mut groups: Vec<&str> = task_file.known_groups().into_iter().collect();
+    groups.sort_by_key(|group| Some(*group) != default_group);
+
+    let mut sections = Vec::new();
+    for group in groups {
+        let selection = Selection::new(task_file, &[group.to_owned()], &[], scope)?;
+        let tasks = plan_selection(task_file, root, &condition_context, builtins, &selection)
+            .with_context(|| format!("Failed to resolve the tasks of group '{group}'"))?;
+        sections.push(TaskListSection {
+            title: group_title(group),
+            is_default: Some(group) == default_group,
+            tasks,
+        });
+    }
+    let ungrouped = Selection::ungrouped(task_file, scope)?;
+    let tasks = plan_selection(task_file, root, &condition_context, builtins, &ungrouped)
+        .context("Failed to resolve the tasks without a group")?;
+    sections.push(TaskListSection {
+        title: "Ungrouped tasks".to_owned(),
+        is_default: false,
+        tasks,
+    });
+    sections.retain(|section| !section.tasks.is_empty());
+    Ok(sections)
+}
+
+/// The enabled tasks that `selection` takes, with their prerequisites, in task file order.
+fn plan_selection(
+    task_file: &TaskFile,
+    root: &Path,
+    condition_context: &ConditionContext,
+    builtins: &BTreeMap<String, Arc<dyn Builtin>>,
+    selection: &Selection,
+) -> Result<Vec<TaskSpec>> {
+    let enabled_tasks = build_tasks(task_file, condition_context, root, builtins)?;
+    let mut selected = filter_tasks(enabled_tasks, selection)?;
     resolve_selected_dependencies(task_file, &mut selected)?;
     validate_graph(&selected)?;
     Ok(selected)

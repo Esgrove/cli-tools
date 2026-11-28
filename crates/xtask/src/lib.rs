@@ -31,6 +31,7 @@ mod cli;
 mod condition;
 mod config;
 mod help;
+mod listing;
 mod preset;
 mod process;
 mod runner;

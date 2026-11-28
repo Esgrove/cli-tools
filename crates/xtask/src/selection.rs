@@ -83,6 +83,21 @@ impl Selection {
         })
     }
 
+    /// Build the selection of the tasks that belong to no group, filtered by the scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scope is unknown.
+    pub fn ungrouped(task_file: &TaskFile, scope: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            groups: BTreeSet::new(),
+            include_ungrouped: true,
+            task_ids: Vec::new(),
+            scopes: resolve_scope(task_file, scope)?,
+            known_groups: task_file.known_groups().into_iter().map(str::to_owned).collect(),
+        })
+    }
+
     /// Label describing the selection in the run header.
     ///
     /// This is the scope when one is given, otherwise the selected groups and task IDs, or "all" when there are none.

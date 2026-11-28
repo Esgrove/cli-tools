@@ -3,7 +3,6 @@
 //! Also defines the [`TaskContext`] passed to every task action and the state tasks share during a run.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -319,33 +318,6 @@ pub fn validate_graph(tasks: &[TaskSpec]) -> Result<()> {
         bail!("Task dependency graph contains a cycle.");
     }
     Ok(())
-}
-
-/// Print the resolved task graph without running it, headed by the selection label.
-pub fn print_task_list(tasks: &[TaskSpec], selection_label: &str) {
-    let _ = writeln!(io::stdout(), "Resolved tasks ({}) for {selection_label}:", tasks.len());
-    for task in tasks {
-        let deps = if task.deps.is_empty() {
-            "none".to_owned()
-        } else {
-            task.deps.join(", ")
-        };
-        let resources = if task.resources.is_empty() {
-            "none".to_owned()
-        } else {
-            task.resources
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let _ = writeln!(
-            io::stdout(),
-            "  {:<28} prio={:<3} deps=[{deps}] locks=[{resources}]",
-            task.id,
-            task.priority
-        );
-    }
 }
 
 /// Execute `tasks` concurrently while respecting DAG dependencies, resource locks, and `max_jobs`.

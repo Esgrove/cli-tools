@@ -931,7 +931,7 @@ Run a project's tasks from xtask.toml in parallel
 Usage: xtask [OPTIONS] [TASK|GROUP]... [COMMAND]
 
 Commands:
-  list        List the resolved tasks, dependencies, and resource locks without running them
+  list        List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 

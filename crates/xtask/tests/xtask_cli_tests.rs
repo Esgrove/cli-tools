@@ -119,7 +119,7 @@ fn runs_selected_task_ids_with_prerequisites() {
     let output = run_xtask(repository.path(), &["list", "use-device"]);
     let text = stdout(&output);
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("Resolved tasks (2) "));
+    assert!(text.contains("use-device (2):"), "{text}");
     assert!(text.contains("prepare"));
 
     let unknown = run_xtask(repository.path(), &["missing-task"]);
@@ -332,7 +332,7 @@ command = ["true"]
     for args in [&["list", "fmt"][..], &["--scope", "rust", "list"]] {
         let listed = run_xtask(repository.path(), args);
         assert!(listed.status.success(), "{listed:?}");
-        assert!(stdout(&listed).contains("Resolved tasks (1) "));
+        assert!(stdout(&listed).contains(" (1):"));
         assert!(stdout(&listed).contains("  fmt"));
     }
     #[cfg(unix)]
@@ -416,7 +416,7 @@ command = ["true"]
     }
     let output = run_xtask(repository.path(), &["list", "fmt"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(stdout(&output).contains("Resolved tasks (1) "));
+    assert!(stdout(&output).contains("fmt (1):"));
 }
 
 const GROUPED_TASK_FILE: &str = r#"
@@ -467,9 +467,64 @@ fn listed_task_ids(directory: &Path, args: &[&str]) -> Vec<String> {
 #[test]
 fn plain_run_takes_ungrouped_tasks_and_the_default_group() {
     let repository = repository_with_tasks(GROUPED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["--dryrun"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    for id in ["ungrouped", "unit-tests", "build"] {
+        assert!(text.contains(id), "{text}");
+    }
+    assert!(!text.contains("copy"), "{text}");
+}
+
+#[test]
+fn list_without_names_shows_every_group_and_the_ungrouped_tasks() {
+    let repository = repository_with_tasks(GROUPED_TASK_FILE);
+    let output = run_xtask(repository.path(), &["list"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    let headers: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(' '))
+        .collect();
     assert_eq!(
-        listed_task_ids(repository.path(), &[]),
-        ["ungrouped", "unit-tests", "build"]
+        headers,
+        ["Test (2) [default]:", "Install (2):", "Ungrouped tasks (1):",],
+        "{text}"
+    );
+}
+
+#[test]
+fn list_sorts_tasks_by_priority_after_their_prerequisites() {
+    let repository = repository_with_tasks(
+        r#"
+[groups.test]
+tasks = ["copy", "build", "lint", "fmt"]
+
+[tasks.copy]
+label = "Copy"
+priority = 1
+deps = ["build"]
+command = ["true"]
+
+[tasks.build]
+label = "Build"
+priority = 4
+command = ["true"]
+
+[tasks.lint]
+label = "Lint"
+priority = 2
+command = ["true"]
+
+[tasks.fmt]
+label = "Format"
+priority = 1
+command = ["true"]
+"#,
+    );
+    assert_eq!(
+        listed_task_ids(repository.path(), &["test"]),
+        ["fmt", "lint", "build", "copy"]
     );
 }
 
