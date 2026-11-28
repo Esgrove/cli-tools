@@ -17,7 +17,7 @@ so independent steps run in parallel.
 The `bump` and `update` groups maintain the workspace.
 `bump` is the built-in Rust bump of `xtask`, which edits the manifests itself,
 and `update` upgrades the dependencies with `cargo upgrade` from [cargo-edit](https://github.com/killercup/cargo-edit),
-telling how to install it when it is missing.
+which `./setup-dev.sh` installs.
 `-c, --commit` commits their Cargo.toml and Cargo.lock changes once every step passes.
 
 ```shell
@@ -985,7 +985,7 @@ Options:
 ### Required Tools
 
 `./setup-dev.sh` updates the Rust toolchains with `rustup update` and installs the development tools.
-It installs or upgrades cargo-fuzz, cargo-llvm-cov, cargo-nextest, and slb with `cargo install --locked`,
+It installs or upgrades cargo-edit, cargo-fuzz, cargo-llvm-cov, cargo-nextest, and slb with `cargo install --locked`,
 adds the nightly toolchain and the LLVM tools, installs the git hooks with prek,
 and on macOS installs bun, ffmpeg, jq, prek, shellcheck, shfmt, and uv with Homebrew when they are missing.
 
