@@ -1,6 +1,7 @@
 # Tasks of this repository for the xtask runner in crates/xtask, see crates/xtask/README.md.
 # Plain `xtask` runs the test group, and `xtask install` builds and installs every binary.
 # `xtask bump` bumps the workspace version and `xtask update` upgrades the dependencies, both committing with -c.
+# The check and bump groups, the bump flags -m, -n, and -p, and the rust-* tasks are the built-in Rust tasks of xtask.
 
 [settings]
 default_group = "test"
@@ -12,18 +13,6 @@ help = "Skip clippy"
 [flags.no-fuzz]
 short = "z"
 help = "Skip fuzzing"
-
-[flags.major]
-short = "m"
-help = "Bump the major version in the bump group"
-
-[flags.minor]
-short = "n"
-help = "Bump the minor version in the bump group"
-
-[flags.patch]
-short = "p"
-help = "Bump the patch version in the bump group, the default"
 
 [flags.commit]
 short = "c"
@@ -37,16 +26,17 @@ tasks = ["cargo-fmt", "cargo-clippy", "cargo-nextest", "doc-tests", "fuzz"]
 help = "Build every binary in one release build and copy them to the Cargo bin directory"
 tasks = ["cargo-build-release", "copy-binaries", "shell-completions"]
 
+# The built-in bump group, extended with the fuzz lock file, which records the versions of the workspace crates.
 [groups.bump]
 help = "Bump the workspace version, patch by default, and update the lock files"
-tasks = ["cargo-files-clean", "bump-version", "commit-version"]
+tasks = ["rust-cargo-files-clean", "rust-bump-version", "fuzz-lock-update", "rust-commit-version"]
 fail_fast = true
 
 # The checks run after the dependency updates, and fail fast keeps the commit from starting after a failure.
 [groups.update]
 help = "Upgrade the dependencies including incompatible versions, update the lock files, and run the checks and tests"
 tasks = [
-    "cargo-files-clean",
+    "rust-cargo-files-clean",
     "cargo-upgrade",
     "cargo-update",
     "cargo-fmt",
@@ -115,29 +105,26 @@ label = "Shell completions"
 deps = ["copy-binaries"]
 command = ["bash", "completions.sh", "--silent"]
 
-# Changing manifests with uncommitted changes would put those changes in the commit.
-[tasks.cargo-files-clean]
-label = "No uncommitted Cargo.toml or Cargo.lock changes"
-when = "commit"
-priority = 1
-command = ["bash", "commit-cargo-files.sh", "--check"]
+[rust_preset]
+commit_message = "build: bump version to {version}"
 
-[tasks.bump-version]
-label = "Bump the workspace version and update the lock files"
-after = ["cargo-files-clean"]
-locks = ["cargo-target"]
-require_commands = ["cargo", { name = "cargo-set-version", hint = "Install it with: cargo install --locked cargo-edit" }]
-command = ["bash", "bump-version.sh"]
+# The fuzz crate is its own workspace, so the built-in bump leaves its lock file alone.
+# Updating only the workspace packages refreshes their versions and keeps every other dependency locked.
+[tasks.fuzz-lock-update]
+label = "Update the workspace packages in the fuzz lock file"
+deps = ["rust-bump-version"]
+command = ["cargo", "update", "--workspace", "--manifest-path", "fuzz/Cargo.toml"]
 
-[tasks.commit-version]
+# Replaces the built-in commit task so the commit also waits for the fuzz lock file.
+[tasks.rust-commit-version]
 label = "Commit the version bump"
 when = "commit"
-deps = ["bump-version"]
-command = ["bash", "commit-cargo-files.sh", "build: bump version to {version}"]
+deps = ["fuzz-lock-update"]
+builtin = "rust-commit-version"
 
 [tasks.cargo-upgrade]
 label = "Upgrade dependencies including incompatible versions"
-after = ["cargo-files-clean"]
+after = ["rust-cargo-files-clean"]
 locks = ["cargo-target"]
 require_commands = ["cargo", { name = "cargo-upgrade", hint = "Install it with: cargo install --locked cargo-edit" }]
 commands = [
