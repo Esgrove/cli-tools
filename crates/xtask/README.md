@@ -40,6 +40,8 @@ xtask list
 xtask --dryrun -a
 ```
 
+Without a task file, a Rust project runs the [built-in Rust tasks](#built-in-rust-tasks).
+
 Without task IDs or group names, `xtask` runs the tasks that belong to no group
 and the tasks of `default_group`, both filtered by the flags and `--scope`.
 Naming a group runs only that group's tasks, plus the prerequisites they name in `deps` from any group.
@@ -78,6 +80,74 @@ In CI mode on GitHub Actions, failures are also emitted as `::error` annotations
 Defaults for `output`, `color`, `jobs`, `tail_lines`, and `fail_fast`
 can be set in the `[xtask]` section of `~/.config/cli-tools.toml`.
 Command line options override the task file `[settings]`, which override the user config.
+
+## Built-in Rust tasks
+
+Every Rust project gets the `check` and `bump` task groups and their flags,
+so they work in any Rust repository without setting anything up.
+A Cargo workspace without a task file runs them alone, and plain `xtask` runs the `check` group there.
+With a task file next to a `Cargo.toml`, they are merged into the task file.
+
+```shell
+# Format, apply clippy fixes, format again, build, and test, stopping at the first failure
+xtask check
+
+# Bump the patch version and update the workspace packages in the lock file
+xtask bump
+
+# Bump the minor version and commit only the Cargo.toml and Cargo.lock changes
+xtask bump -nc
+```
+
+The `check` group runs these tasks one after another, like a chain of `&&` commands:
+
+| Task              | Runs                                                                                    |
+|-------------------|-----------------------------------------------------------------------------------------|
+| `rust-fmt`        | `cargo fmt --all`                                                                       |
+| `rust-clippy-fix` | `cargo clippy --workspace --all-targets --no-deps --fix --allow-dirty`, `cargo fmt --all` |
+| `rust-build`      | `cargo build --workspace`                                                               |
+| `rust-test`       | `cargo nextest run --workspace` and the doc tests, or `cargo test --workspace`          |
+
+`rust-test` uses `cargo nextest` when it is installed, passing when the workspace has no tests,
+and then runs `cargo test --workspace --doc` when a workspace target has doc tests, since nextest does not run them.
+Without nextest it runs `cargo test --workspace`.
+
+The `bump` group bumps the version part that `-m, --major`, `-n, --minor`, or `-p, --patch` selects, patch by default,
+and then runs `cargo update --workspace` when there is a lock file.
+xtask edits the manifests itself, so no other tool is needed,
+and keeps their formatting and comments since only the edited values change.
+It bumps `workspace.package.version` and every member's own `package.version`,
+and members that inherit the workspace version follow it.
+Path dependencies on a bumped package get the new version as their `version` requirement,
+keeping its operator and precision, so `"0.3"` becomes `"0.4"` and `"=1.2.3"` becomes `"=1.2.4"`.
+A pre-release becomes its release when that is the version the bump would reach,
+so a minor bump of `1.2.0-rc.1` gives `1.2.0` and a patch bump of `1.2.3-rc.1` gives `1.2.3`.
+With `-c, --commit` it first checks that no `Cargo.toml` or `Cargo.lock` file has uncommitted changes,
+and once the bump passes it commits only those files, leaving anything else already staged out of the commit.
+The bump sets the `VERSION` variable for later tasks.
+
+The project task file takes precedence over the built-in tasks:
+
+- Every built-in task is a Rust builtin named like the task,
+  so a project runner that registers a builtin with that name replaces what the task runs.
+- A project flag, group, or task replaces the built-in one with the same name.
+  A project task with the ID of a built-in task replaces it inside the built-in group too,
+  for example a `rust-test` task that runs the project's own test script.
+- A built-in flag whose short option a project flag uses keeps only its long option.
+- A built-in group is left out when a project task has its name,
+  and built-in tasks that no group or task refers to any more are left out of the run.
+- Project groups and tasks can list or depend on the built-in tasks, for example `deps = ["rust-bump-version"]`.
+- A task file without tasks of its own and without `default_group` runs the `check` group by default.
+
+The `[rust_preset]` table configures the built-in tasks:
+
+```toml
+[rust_preset]
+# Merge the built-in Rust tasks into this task file (default: true)
+enabled = true
+# Commit message of the version bump, {version} is the new version (default: "Bump version to {version}")
+commit_message = "build: bump version to {version}"
+```
 
 ## Task file
 
@@ -273,6 +343,11 @@ so plain `xtask` works in the project as well.
 ## Library layout
 
 - `lib.rs` - The `Runner` builder and the public API
+- `preset/mod.rs` - Finding the Rust project and merging the built-in tasks into the task file
+- `preset/rust.rs` - The built-in Rust task groups, flags, and tasks, each run by a builtin of the same name
+- `preset/rust_actions.rs` - What the built-in Rust tasks run, from the cargo steps to the version bump and its commit
+- `preset/version_bump.rs` - Bumping the workspace versions and path dependency requirements in the manifests
+- `preset/cargo_metadata.rs` - The workspace members, versions, and doc test targets from `cargo metadata`
 - `builtin.rs` - The `Builtin` trait for Rust tasks
 - `cli.rs` - Generic arguments, project flags added at runtime, and output mode detection
 - `config.rs` - Task file discovery, schema, and validation, including the task groups

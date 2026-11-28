@@ -84,7 +84,8 @@ pub enum ColorMode {
     about = "Run a project's tasks from xtask.toml in parallel",
     long_about = "Run a project's tasks from xtask.toml in parallel.\n\n\
         The task file is searched for in the current directory and its parents up to the git repository root. \
-        Project specific flags declared in the task file are listed below the generic options."
+        Project specific flags declared in the task file are listed below the generic options. \
+        A Rust project gets the built-in check and bump task groups, even without a task file."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -446,6 +447,7 @@ impl EnvSnapshot {
 /// Build the clap command with the generic arguments and the project flags from `task_file`.
 ///
 /// `location` is shown in the help text when a task file was found.
+/// A task file without a location is the built-in Rust preset of a Cargo workspace without a task file.
 #[must_use]
 pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLocation>) -> clap::Command {
     let mut command = Args::command();
@@ -467,6 +469,8 @@ pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLoc
     if let Some(location) = location {
         after_help.push_str("Task file: ");
         after_help.push_str(&location.path.display().to_string());
+    } else if task_file.is_some() {
+        after_help.push_str("Task file: none, running the built-in Rust tasks");
     }
     if !after_help.is_empty() {
         command = command.after_help(after_help.trim_end().to_owned());
