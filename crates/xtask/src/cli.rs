@@ -10,11 +10,13 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
+use clap::builder::styling::Style;
 use clap::{Arg, ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use cli_tools_common::CompletionArgs;
 use serde::Deserialize;
 
 use crate::config::{GroupConfig, TaskFile, TaskFileLocation};
+use crate::help::heading;
 use crate::process::shell_quote;
 use crate::selection::SelectedNames;
 
@@ -460,7 +462,8 @@ pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLoc
             .map(|arg| arg.hide_short_help(true).hide_long_help(true));
         command = command.args(flags);
     }
-    let mut after_help = task_file.map_or_default(group_help);
+    let header = *command.get_styles().get_header();
+    let mut after_help = task_file.map_or_default(|task_file| group_help(task_file, header));
     if task_file.is_some_and(|task_file| !task_file.flags.is_empty()) {
         after_help.push_str("Run 'xtask <GROUP> -h' or 'xtask <TASK> -h' for its tasks and the project flags.\n\n");
     }
@@ -626,15 +629,16 @@ pub fn default_jobs() -> usize {
 
 /// The task group list shown in `--help`, with the help text of each group and the default group marked.
 ///
+/// The heading uses the `header` style of the clap help, so it matches the headings clap prints.
 /// Empty when the task file has no groups.
-fn group_help(task_file: &TaskFile) -> String {
+fn group_help(task_file: &TaskFile, header: Style) -> String {
     let groups = task_file.known_groups();
     let width = groups.iter().map(|name| name.len()).max().unwrap_or_default();
     let mut text = String::new();
     if groups.is_empty() {
         return text;
     }
-    text.push_str("Task groups:\n");
+    text.push_str(&heading("Task groups:", header));
     for name in groups {
         let mut description = task_file.group(name).help;
         if task_file.settings.default_group.as_deref() == Some(name) {
@@ -1085,9 +1089,9 @@ mod test_group_options {
     fn help_lists_groups_and_marks_the_default() {
         let task_file = TaskFile::from_toml_str(GROUPED_TASK_FILE).unwrap();
         assert_eq!(
-            group_help(&task_file),
+            group_help(&task_file, Style::new()),
             "Task groups:\n  install  Install the binaries\n  test     (default)\n\n"
         );
-        assert_eq!(group_help(&TaskFile::default()), "");
+        assert_eq!(group_help(&TaskFile::default(), Style::new()), "");
     }
 }

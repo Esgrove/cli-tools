@@ -329,7 +329,7 @@ fn step_line(step: &CommandStepConfig) -> String {
 }
 
 /// A section heading line in the help header style.
-fn heading(text: &str, header: Style) -> String {
+pub fn heading(text: &str, header: Style) -> String {
     format!("{header}{text}{header:#}\n")
 }
 
