@@ -383,7 +383,10 @@ impl Reporter {
             }
             ReporterBackend::Line(target) => {
                 let prefix = self.line_prefix(&self.palette.info, "PLAN ");
-                target.write_line(&format!("{prefix} {total_tasks} task(s) for {selection} (jobs={jobs})"));
+                target.write_line(&format!(
+                    "{prefix} {} for {selection} (jobs={jobs})",
+                    task_count(total_tasks)
+                ));
             }
         }
     }
@@ -908,6 +911,13 @@ mod test_style_palette {
 #[cfg(test)]
 mod test_formatting_helpers {
     use super::*;
+
+    #[test]
+    fn task_count_uses_the_singular_only_for_one() {
+        assert_eq!(task_count(0), "0 tasks");
+        assert_eq!(task_count(1), "1 task");
+        assert_eq!(task_count(6), "6 tasks");
+    }
 
     #[test]
     fn formats_timestamps_truncation_and_github_actions_escapes() {

@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use super::{Reporter, ReporterBackend, collect_failure_tail, display_relative_path};
+use super::{Reporter, ReporterBackend, collect_failure_tail, display_relative_path, task_count};
 use crate::scheduler::{RunSummary, TaskOutcome, TaskReport};
 
 impl Reporter {
@@ -64,7 +64,7 @@ impl Reporter {
 
         let mut lines = vec![String::new()];
         if dry_run {
-            lines.push(format!("Dry-run resolved {dry_count} task(s)."));
+            lines.push(format!("Dry run resolved {}.", task_count(dry_count)));
         } else {
             let wall = summary.wall_duration.as_secs_f64();
             let total = cumulative.as_secs_f64();
@@ -223,7 +223,7 @@ mod test_summary {
         reporter.finish_and_print_summary(&summary, &repo_root, false);
 
         let rendered = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
-        assert!(rendered.contains("PLAN  3 task(s) for rust (jobs=4)"));
+        assert!(rendered.contains("PLAN  3 tasks for rust (jobs=4)"));
         assert!(rendered.contains("WAIT  still running (2): cargo-clippy"));
         assert!(rendered.contains("CMD   cargo-clippy                 $ cargo clippy --workspace"));
         assert!(rendered.contains("::error title=cargo-clippy::Command exited with status 101%0Adetails"));
