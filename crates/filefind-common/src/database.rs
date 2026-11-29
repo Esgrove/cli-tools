@@ -324,6 +324,33 @@ impl Database {
             .context("Failed to look up file by path")
     }
 
+    /// Get the one entry whose path matches `path` when ASCII letter case is ignored.
+    ///
+    /// Windows paths are case-insensitive, so a tool can report a path spelled differently from the index.
+    /// The lookup goes through the case-insensitive name index,
+    /// and returns nothing when several entries differ only by case.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub fn get_file_by_path_ignoring_case(&self, path: &str) -> Result<Option<FileEntry>> {
+        let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare_cached(
+            r"
+            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
+            FROM files
+            WHERE name = ?1 COLLATE NOCASE AND full_path = ?2 COLLATE NOCASE
+            LIMIT 2
+            ",
+        )?;
+        let mut entries = statement
+            .query_map(rusqlite::params![name, path], row_to_file_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("Failed to look up file by path ignoring case")?;
+        Ok(if entries.len() == 1 { entries.pop() } else { None })
+    }
+
     /// Delete a file entry by its path.
     ///
     /// # Errors

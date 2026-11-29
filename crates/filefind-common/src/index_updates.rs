@@ -230,10 +230,20 @@ impl IndexUpdater {
     }
 
     /// Look up `path` directly in the index, falling back to aliased stored roots when absent.
+    ///
+    /// On Windows a path spelled with different letter case also matches its one indexed spelling.
     fn find_indexed_entry(&self, path: &str, stored_roots: &[String]) -> Result<Option<IndexedEntryMatch>> {
         if let Some(entry) = self.database.get_file_by_path(path)? {
             return Ok(Some(IndexedEntryMatch {
                 stored_path: path.to_string(),
+                entry,
+            }));
+        }
+        if cfg!(windows)
+            && let Some(entry) = self.database.get_file_by_path_ignoring_case(path)?
+        {
+            return Ok(Some(IndexedEntryMatch {
+                stored_path: entry.full_path.clone(),
                 entry,
             }));
         }
@@ -651,6 +661,40 @@ mod test_index_updater {
 
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(index.indexed(), vec!["indexed/b.txt"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_change_spelled_with_different_case_updates_the_indexed_entry() {
+        let index = TestIndex::new();
+        index.index(&["indexed/x.txt"]);
+        fs::write(index.path("indexed/y.txt"), "moved").unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            index.path("INDEXED/X.TXT"),
+            index.path("INDEXED/y.txt"),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        let indexed: Vec<String> = index.indexed().iter().map(|path| path.to_lowercase()).collect();
+        assert_eq!(indexed, vec!["indexed/y.txt"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_directory_move_spelled_with_different_case_moves_the_subtree() {
+        let index = TestIndex::new();
+        index.index(&["indexed/show/", "indexed/show/episode.mkv"]);
+        fs::create_dir_all(index.path("indexed/series")).unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_directory(
+            index.path("INDEXED/SHOW"),
+            index.path("INDEXED/series"),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        let indexed: Vec<String> = index.indexed().iter().map(|path| path.to_lowercase()).collect();
+        assert_eq!(indexed, vec!["indexed/series", "indexed/series/episode.mkv"]);
     }
 
     #[test]
