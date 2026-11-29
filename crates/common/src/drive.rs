@@ -1,0 +1,367 @@
+//! Network drive detection and free disk space queries.
+//!
+//! `is_network_path` recognizes UNC paths and mapped network drives,
+//! and `try_available_disk_space` asks the platform for the space left on the volume of a path.
+
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
+
+/// Windows API constant for remote/network drive type.
+#[cfg(windows)]
+const DRIVE_REMOTE: u32 = 4;
+
+/// Classification of a Windows path prefix for network drive detection.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsPathPrefix {
+    /// A UNC network share path such as `\\server\share`, `//server/share`, or `\\?\UNC\server\share`.
+    Unc,
+    /// A drive letter path such as `C:\...` or `\\?\C:\...`, whose drive type must be queried.
+    DriveLetter(u8),
+    /// A local or device path that is not a UNC share or drive letter.
+    Other,
+}
+
+/// Check if a path is on a network drive.
+/// On Windows, detects mapped network drives and UNC paths.
+/// On other platforms, always returns false.
+#[cfg(windows)]
+#[must_use]
+pub fn is_network_path(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    // A relative path lies on the drive of the current directory, which may itself be a network drive.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = absolute.to_string_lossy();
+    match classify_windows_path_prefix(&path_str) {
+        WindowsPathPrefix::Unc => true,
+        WindowsPathPrefix::DriveLetter(drive) => {
+            let root: [u16; 4] = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: GetDriveTypeW reads a valid null-terminated UTF-16 drive root string.
+            #[expect(unsafe_code, reason = "querying the drive type through the Win32 API")]
+            let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+            drive_type == DRIVE_REMOTE
+        }
+        WindowsPathPrefix::Other => false,
+    }
+}
+
+/// Check if a path is on a network drive.
+/// On Windows, detects mapped network drives and UNC paths.
+/// On other platforms, always returns false.
+#[cfg(not(windows))]
+#[must_use]
+pub const fn is_network_path(_path: &Path) -> bool {
+    false
+}
+
+/// Get the available disk space in bytes at `path`, returning an error when the probe fails.
+///
+/// On Windows, uses `GetDiskFreeSpaceExW`.
+/// On Apple platforms, uses the 64-bit `statfs` interface so volumes above 16 TiB do not truncate.
+/// On other Unix platforms, uses `statvfs` with `f_bavail * f_frsize`.
+///
+/// # Errors
+/// Returns an error if `path` cannot be encoded for the OS or the system call fails.
+#[cfg(windows)]
+pub fn try_available_disk_space(path: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+    let mut free_bytes_available: u64 = 0;
+    // SAFETY: GetDiskFreeSpaceExW reads the null-terminated path
+    // and writes the number of free bytes available to the caller into the out-parameter.
+    // The remaining out-parameters are null, which the API explicitly allows.
+    #[expect(unsafe_code, reason = "querying free disk space through the Win32 API")]
+    let result = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut free_bytes_available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+
+    if result == 0 {
+        anyhow::bail!(
+            "Failed to get disk space for {}. Error code: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok(free_bytes_available)
+}
+
+/// Get the available disk space in bytes at `path` using Apple's 64-bit `statfs`.
+///
+/// Apple's `statvfs` narrows block counts to 32-bit `fsblkcnt_t` fields,
+/// which truncates free space on volumes with more than 16 TiB available.
+/// Returns the space available to unprivileged processes (`f_bavail`, not `f_bfree`).
+///
+/// # Errors
+/// Returns an error if `path` contains an interior NUL byte or `statfs` fails.
+#[cfg(target_vendor = "apple")]
+pub fn try_available_disk_space(path: &Path) -> Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_cstr = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
+    // SAFETY: creating a zeroed `statfs` struct is valid because every field is plain data.
+    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statfs")]
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+
+    // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
+    #[expect(unsafe_code, reason = "calling statfs through libc")]
+    let call_result = unsafe { libc::statfs(path_cstr.as_ptr(), &raw mut stats) };
+    if call_result != 0 {
+        anyhow::bail!(
+            "Failed to get disk space for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok(stats.f_bavail.saturating_mul(u64::from(stats.f_bsize)))
+}
+
+/// Get the available disk space in bytes at `path` using `statvfs`.
+///
+/// Returns the space available to unprivileged processes (`f_bavail`, not `f_bfree`).
+///
+/// # Errors
+/// Returns an error if `path` contains an interior NUL byte or `statvfs` fails.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub fn try_available_disk_space(path: &Path) -> Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_cstr = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
+    // SAFETY: creating a zeroed `statvfs` struct is valid because every field is plain data.
+    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statvfs")]
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+
+    // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
+    #[expect(unsafe_code, reason = "calling statvfs through libc")]
+    let call_result = unsafe { libc::statvfs(path_cstr.as_ptr(), &raw mut stats) };
+    if call_result != 0 {
+        anyhow::bail!(
+            "Failed to get disk space for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    // Field widths differ across Unix targets (u32 vs u64), so widen both explicitly.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "the statvfs field types are u64 on some platforms only"
+    )]
+    let available = u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize));
+    Ok(available)
+}
+
+/// Get the available disk space in bytes at `path` on unsupported platforms.
+///
+/// # Errors
+/// Always returns an error on platforms that are neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
+pub fn try_available_disk_space(path: &Path) -> Result<u64> {
+    anyhow::bail!(
+        "Disk space queries are not supported on this platform: {}",
+        path.display()
+    )
+}
+
+/// Get the available disk space in bytes for the volume containing the given path.
+///
+/// When `path` is a file or does not exist yet,
+/// the space is measured for the volume of the nearest existing ancestor directory.
+/// Returns `None` if the available space could not be determined.
+#[must_use]
+pub fn available_disk_space(path: &Path) -> Option<u64> {
+    let directory = nearest_existing_directory(path);
+    try_available_disk_space(&directory).ok()
+}
+
+/// Classify a Windows path string as a UNC share, a drive letter, or another local path.
+///
+/// Verbatim local paths (`\\?\C:\...`) and device paths (`\\.\...`)
+/// are distinguished from UNC network shares (`\\server\share`, `//server/share`, and `\\?\UNC\server\share`).
+#[cfg(any(windows, test))]
+fn classify_windows_path_prefix(path_str: &str) -> WindowsPathPrefix {
+    let bytes = path_str.as_bytes();
+    let starts_with_double_sep = bytes.get(..2).is_some_and(|prefix| prefix == br"\\" || prefix == b"//");
+
+    if starts_with_double_sep {
+        let rest = path_str.get(2..).unwrap_or_default();
+        if let Some(after_prefix) = rest
+            .strip_prefix(r"?\")
+            .or_else(|| rest.strip_prefix("?/"))
+            .or_else(|| rest.strip_prefix(r".\"))
+            .or_else(|| rest.strip_prefix("./"))
+        {
+            if after_prefix
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"unc\") || prefix.eq_ignore_ascii_case("unc/"))
+            {
+                return WindowsPathPrefix::Unc;
+            }
+            if let Some(drive) = extract_drive_letter(after_prefix) {
+                return WindowsPathPrefix::DriveLetter(drive);
+            }
+            return WindowsPathPrefix::Other;
+        }
+        return WindowsPathPrefix::Unc;
+    }
+
+    if let Some(drive) = extract_drive_letter(path_str) {
+        return WindowsPathPrefix::DriveLetter(drive);
+    }
+
+    WindowsPathPrefix::Other
+}
+
+/// Extract an ASCII drive letter from a path beginning with `X:`.
+#[cfg(any(windows, test))]
+fn extract_drive_letter(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    let first = *bytes.first()?;
+    let second = *bytes.get(1)?;
+    (first.is_ascii_alphabetic() && second == b':').then_some(first.to_ascii_uppercase())
+}
+
+/// Walk up from `path` to find the nearest existing directory on disk.
+fn nearest_existing_directory(path: &Path) -> PathBuf {
+    let mut current = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
+
+    while !current.is_dir() {
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != current => {
+                current = parent.to_path_buf();
+            }
+            _ => return PathBuf::from("."),
+        }
+    }
+    current
+}
+
+#[cfg(test)]
+mod network_path_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn detects_unc_path() {
+        let path = Path::new(r"\\server\share\file.txt");
+        assert!(is_network_path(path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn local_path_is_not_network() {
+        let path = Path::new(r"C:\Users\test\file.txt");
+        // Local drives should not be detected as network paths
+        // (unless they are actually mapped network drives)
+        assert!(!is_network_path(path));
+    }
+
+    #[test]
+    fn classifies_verbatim_local_device_and_unc_prefixes() {
+        assert_eq!(
+            classify_windows_path_prefix(r"\\server\share\file.txt"),
+            WindowsPathPrefix::Unc
+        );
+        assert_eq!(
+            classify_windows_path_prefix("//server/share/file.txt"),
+            WindowsPathPrefix::Unc
+        );
+        assert_eq!(
+            classify_windows_path_prefix(r"\\?\UNC\server\share\file.txt"),
+            WindowsPathPrefix::Unc
+        );
+        assert_eq!(
+            classify_windows_path_prefix(r"\\?\C:\Users\test\file.txt"),
+            WindowsPathPrefix::DriveLetter(b'C')
+        );
+        assert_eq!(
+            classify_windows_path_prefix(r"\\.\C:\Users\test\file.txt"),
+            WindowsPathPrefix::DriveLetter(b'C')
+        );
+        assert_eq!(
+            classify_windows_path_prefix(r"\\.\PhysicalDrive0"),
+            WindowsPathPrefix::Other
+        );
+        assert_eq!(
+            classify_windows_path_prefix(r"d:\Media\video.mp4"),
+            WindowsPathPrefix::DriveLetter(b'D')
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn detects_forward_slash_and_verbatim_unc_paths() {
+        assert!(is_network_path(Path::new("//server/share/file.txt")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\server\share\file.txt")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn local_relative_and_temporary_paths_are_not_network() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!is_network_path(temp.path()));
+        assert!(!is_network_path(&temp.path().join("missing").join("file.txt")));
+        let current = std::env::current_dir().unwrap();
+        if !is_network_path(&current) {
+            assert!(!is_network_path(Path::new("relative/file.txt")));
+            assert!(!is_network_path(Path::new("file.txt")));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn verbatim_local_path_is_not_network() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(temp.path()).unwrap();
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!is_network_path(&canonical));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn non_windows_always_false() {
+        let path = Path::new("/home/user/file.txt");
+        assert!(!is_network_path(path));
+    }
+}
+
+#[cfg(test)]
+mod test_try_available_disk_space {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn probes_existing_directory_and_fails_on_missing_path() {
+        let temp = tempdir().unwrap();
+        let bytes = try_available_disk_space(temp.path()).unwrap();
+        assert!(bytes > 0);
+
+        let missing = temp.path().join("does-not-exist").join("nested");
+        assert!(try_available_disk_space(&missing).is_err());
+        assert!(available_disk_space(&missing).is_some_and(|space| space > 0));
+    }
+}

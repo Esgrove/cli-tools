@@ -14,7 +14,9 @@ The other filefind crates have their own `AGENTS.md`:
 - `lib.rs` - Library root, re-exports, path classification, and drive mapping helpers
 - `config.rs` - User configuration file handling (`clap` and `logging` adapters are optional Cargo features)
 - `database.rs` - `SQLite` index database operations
+- `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem
 - `database/schema.rs` - Versioned index schema, migrated as the `filefind_index` component of `cli-tools-db`
+- `database/search.rs` - Name, exact name, glob, regex, and path searches
 - `scope.rs` - Shared component-aware root ownership, `exclude`, `exclude_patterns`, hidden checks,
   and UTF-8 path validation
 - `index_updates.rs` - `IndexUpdater`, which applies the moves

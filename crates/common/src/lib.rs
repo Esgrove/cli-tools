@@ -14,7 +14,9 @@ pub mod config;
 pub mod date;
 #[cfg(feature = "diff")]
 pub mod diff;
+mod drive;
 pub mod file_handling;
+mod print;
 pub mod simd;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -27,12 +29,17 @@ pub use completion::{CompletionArgs, generate_shell_completion};
 pub use config::{load_user_config_section, load_user_config_section_at, parse_user_config_section};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
+pub use drive::{available_disk_space, is_network_path, try_available_disk_space};
 pub use file_handling::{
     CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RenameOutcome, TargetReservations,
     check_destination_parents, copy_dir_recursive, copy_file_with_times, directory_is_case_sensitive,
     is_case_only_change, move_file_by_copy, paths_refer_to_same_entry, paths_refer_to_same_file,
     remove_empty_directories, safe_move_file, safe_move_file_with_progress, safe_rename, unique_sibling_path,
     write_atomically,
+};
+pub use print::{
+    print_bold, print_cyan, print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_red_bold,
+    print_yellow, print_yellow_bold,
 };
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, find_command,
@@ -85,10 +92,6 @@ const GB: u64 = MB * 1024;
 /// Bytes per terabyte.
 const TB: u64 = GB * 1024;
 
-/// Windows API constant for remote/network drive type.
-#[cfg(windows)]
-const DRIVE_REMOTE: u32 = 4;
-
 /// System directories that should be skipped when iterating files.
 const SYSTEM_DIRECTORIES: &[&str] = &[
     // Windows
@@ -105,18 +108,6 @@ const SYSTEM_DIRECTORIES: &[&str] = &[
     // Serato DJ library metadata
     "_Serato_",
 ];
-
-/// Classification of a Windows path prefix for network drive detection.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowsPathPrefix {
-    /// A UNC network share path such as `\\server\share`, `//server/share`, or `\\?\UNC\server\share`.
-    Unc,
-    /// A drive letter path such as `C:\...` or `\\?\C:\...`, whose drive type must be queried.
-    DriveLetter(u8),
-    /// A local or device path that is not a UNC share or drive letter.
-    Other,
-}
 
 /// Byte range of a highlighted match in text.
 #[derive(Debug, Clone, Copy)]
@@ -357,25 +348,6 @@ pub fn get_user_confirmation(message: &str, default: bool) -> std::io::Result<bo
     read_confirmation(io::stdin().lock(), default)
 }
 
-/// Read one answer from the reader and decide what it means.
-///
-/// End of input returns `false` so closed stdin never auto-confirms a prompt.
-/// An empty line takes the default, "y" and "yes" are yes, and anything else is no.
-/// Taking the reader as an argument keeps the decision testable.
-fn read_confirmation(mut reader: impl io::BufRead, default: bool) -> std::io::Result<bool> {
-    let mut input = String::new();
-    if reader.read_line(&mut input)? == 0 {
-        return Ok(false);
-    }
-
-    let trimmed = input.trim().to_lowercase();
-    if trimmed.is_empty() {
-        Ok(default)
-    } else {
-        Ok(trimmed == "y" || trimmed == "yes")
-    }
-}
-
 /// Return the singular noun for a count of one and the plural for any other count, zero included.
 #[must_use]
 pub const fn pluralize(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
@@ -414,16 +386,6 @@ pub fn get_normalized_dir_name(path: &Path) -> Result<String> {
     let dir_name = os_str_to_string(path.file_name().context("Failed to get directory name")?);
 
     Ok(into_nfc(dir_name))
-}
-
-/// The text in Unicode NFC, returned as is when it already is, which every ASCII name is.
-fn into_nfc(text: String) -> String {
-    if text.is_ascii() || unicode_normalization::is_nfc_quick(text.chars()) == unicode_normalization::IsNormalized::Yes
-    {
-        text
-    } else {
-        text.nfc().collect()
-    }
 }
 
 /// Check if entry is a hidden file or directory (starts with '.')
@@ -481,240 +443,6 @@ pub fn is_system_directory_path(path: &Path) -> bool {
         let name = name.to_string_lossy();
         SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
     })
-}
-
-/// Classify a Windows path string as a UNC share, a drive letter, or another local path.
-///
-/// Verbatim local paths (`\\?\C:\...`) and device paths (`\\.\...`)
-/// are distinguished from UNC network shares (`\\server\share`, `//server/share`, and `\\?\UNC\server\share`).
-#[cfg(any(windows, test))]
-fn classify_windows_path_prefix(path_str: &str) -> WindowsPathPrefix {
-    let bytes = path_str.as_bytes();
-    let starts_with_double_sep = bytes.get(..2).is_some_and(|prefix| prefix == br"\\" || prefix == b"//");
-
-    if starts_with_double_sep {
-        let rest = path_str.get(2..).unwrap_or_default();
-        if let Some(after_prefix) = rest
-            .strip_prefix(r"?\")
-            .or_else(|| rest.strip_prefix("?/"))
-            .or_else(|| rest.strip_prefix(r".\"))
-            .or_else(|| rest.strip_prefix("./"))
-        {
-            if after_prefix
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"unc\") || prefix.eq_ignore_ascii_case("unc/"))
-            {
-                return WindowsPathPrefix::Unc;
-            }
-            if let Some(drive) = extract_drive_letter(after_prefix) {
-                return WindowsPathPrefix::DriveLetter(drive);
-            }
-            return WindowsPathPrefix::Other;
-        }
-        return WindowsPathPrefix::Unc;
-    }
-
-    if let Some(drive) = extract_drive_letter(path_str) {
-        return WindowsPathPrefix::DriveLetter(drive);
-    }
-
-    WindowsPathPrefix::Other
-}
-
-/// Extract an ASCII drive letter from a path beginning with `X:`.
-#[cfg(any(windows, test))]
-fn extract_drive_letter(text: &str) -> Option<u8> {
-    let bytes = text.as_bytes();
-    let first = *bytes.first()?;
-    let second = *bytes.get(1)?;
-    (first.is_ascii_alphabetic() && second == b':').then_some(first.to_ascii_uppercase())
-}
-
-/// Check if a path is on a network drive.
-/// On Windows, detects mapped network drives and UNC paths.
-/// On other platforms, always returns false.
-#[cfg(windows)]
-#[must_use]
-pub fn is_network_path(path: &Path) -> bool {
-    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-
-    // A relative path lies on the drive of the current directory, which may itself be a network drive.
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let path_str = absolute.to_string_lossy();
-    match classify_windows_path_prefix(&path_str) {
-        WindowsPathPrefix::Unc => true,
-        WindowsPathPrefix::DriveLetter(drive) => {
-            let root: [u16; 4] = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
-            // SAFETY: GetDriveTypeW reads a valid null-terminated UTF-16 drive root string.
-            #[expect(unsafe_code, reason = "querying the drive type through the Win32 API")]
-            let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
-            drive_type == DRIVE_REMOTE
-        }
-        WindowsPathPrefix::Other => false,
-    }
-}
-
-/// Check if a path is on a network drive.
-/// On Windows, detects mapped network drives and UNC paths.
-/// On other platforms, always returns false.
-#[cfg(not(windows))]
-#[must_use]
-pub const fn is_network_path(_path: &Path) -> bool {
-    false
-}
-
-/// Walk up from `path` to find the nearest existing directory on disk.
-fn nearest_existing_directory(path: &Path) -> PathBuf {
-    let mut current = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-    };
-
-    while !current.is_dir() {
-        match current.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() && parent != current => {
-                current = parent.to_path_buf();
-            }
-            _ => return PathBuf::from("."),
-        }
-    }
-    current
-}
-
-/// Get the available disk space in bytes at `path`, returning an error when the probe fails.
-///
-/// On Windows, uses `GetDiskFreeSpaceExW`.
-/// On Apple platforms, uses the 64-bit `statfs` interface so volumes above 16 TiB do not truncate.
-/// On other Unix platforms, uses `statvfs` with `f_bavail * f_frsize`.
-///
-/// # Errors
-/// Returns an error if `path` cannot be encoded for the OS or the system call fails.
-#[cfg(windows)]
-pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-
-    let mut free_bytes_available: u64 = 0;
-    // SAFETY: GetDiskFreeSpaceExW reads the null-terminated path
-    // and writes the number of free bytes available to the caller into the out-parameter.
-    // The remaining out-parameters are null, which the API explicitly allows.
-    #[expect(unsafe_code, reason = "querying free disk space through the Win32 API")]
-    let result = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &raw mut free_bytes_available,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-
-    if result == 0 {
-        anyhow::bail!(
-            "Failed to get disk space for {}. Error code: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-
-    Ok(free_bytes_available)
-}
-
-/// Get the available disk space in bytes at `path` using Apple's 64-bit `statfs`.
-///
-/// Apple's `statvfs` narrows block counts to 32-bit `fsblkcnt_t` fields,
-/// which truncates free space on volumes with more than 16 TiB available.
-/// Returns the space available to unprivileged processes (`f_bavail`, not `f_bfree`).
-///
-/// # Errors
-/// Returns an error if `path` contains an interior NUL byte or `statfs` fails.
-#[cfg(target_vendor = "apple")]
-pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path_cstr = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
-    // SAFETY: creating a zeroed `statfs` struct is valid because every field is plain data.
-    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statfs")]
-    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
-
-    // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
-    #[expect(unsafe_code, reason = "calling statfs through libc")]
-    let call_result = unsafe { libc::statfs(path_cstr.as_ptr(), &raw mut stats) };
-    if call_result != 0 {
-        anyhow::bail!(
-            "Failed to get disk space for {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-
-    Ok(stats.f_bavail.saturating_mul(u64::from(stats.f_bsize)))
-}
-
-/// Get the available disk space in bytes at `path` using `statvfs`.
-///
-/// Returns the space available to unprivileged processes (`f_bavail`, not `f_bfree`).
-///
-/// # Errors
-/// Returns an error if `path` contains an interior NUL byte or `statvfs` fails.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path_cstr = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
-    // SAFETY: creating a zeroed `statvfs` struct is valid because every field is plain data.
-    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statvfs")]
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-
-    // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
-    #[expect(unsafe_code, reason = "calling statvfs through libc")]
-    let call_result = unsafe { libc::statvfs(path_cstr.as_ptr(), &raw mut stats) };
-    if call_result != 0 {
-        anyhow::bail!(
-            "Failed to get disk space for {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-
-    // Field widths differ across Unix targets (u32 vs u64), so widen both explicitly.
-    #[allow(
-        clippy::useless_conversion,
-        reason = "the statvfs field types are u64 on some platforms only"
-    )]
-    let available = u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize));
-    Ok(available)
-}
-
-/// Get the available disk space in bytes at `path` on unsupported platforms.
-///
-/// # Errors
-/// Always returns an error on platforms that are neither Unix nor Windows.
-#[cfg(not(any(unix, windows)))]
-pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    anyhow::bail!(
-        "Disk space queries are not supported on this platform: {}",
-        path.display()
-    )
-}
-
-/// Get the available disk space in bytes for the volume containing the given path.
-///
-/// When `path` is a file or does not exist yet,
-/// the space is measured for the volume of the nearest existing ancestor directory.
-/// Returns `None` if the available space could not be determined.
-#[must_use]
-pub fn available_disk_space(path: &Path) -> Option<u64> {
-    let directory = nearest_existing_directory(path);
-    try_available_disk_space(&directory).ok()
 }
 
 /// Check if entry should be skipped (hidden or system directory).
@@ -879,41 +607,6 @@ pub fn resolve_required_input_path_str(path: &str) -> Result<PathBuf> {
     resolve_required_input_path(Path::new(path))
 }
 
-/// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
-///
-/// Existing paths with leading or trailing spaces are kept intact,
-/// and paths that are not valid UTF-8 are returned unchanged.
-fn trim_path(path: &Path) -> PathBuf {
-    if !path.as_os_str().is_empty() && path.exists() {
-        return path.to_path_buf();
-    }
-    path.to_str()
-        .map_or_else(|| path.to_path_buf(), |text| PathBuf::from(text.trim()))
-}
-
-/// Check that a path exists and return its absolute form.
-fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
-    if !filepath.exists() {
-        anyhow::bail!(
-            "Input path does not exist or is not accessible: '{}'",
-            filepath.display()
-        );
-    }
-
-    let absolute_input_path = dunce::canonicalize(&filepath)?;
-
-    // Canonicalize fails for network drives on Windows :(
-    if path_to_string(&absolute_input_path).starts_with(r"\\?") && !path_to_string(&filepath).starts_with(r"\\?") {
-        if filepath.is_absolute() {
-            Ok(filepath)
-        } else {
-            Ok(env::current_dir()?.join(filepath))
-        }
-    } else {
-        Ok(absolute_input_path)
-    }
-}
-
 /// Resolves the provided output path relative to an absolute input path.
 ///
 /// If `path` is provided, it is used directly.
@@ -1034,178 +727,6 @@ pub fn format_timestamp(timestamp: i64) -> String {
     )
 }
 
-/// Print an error message prefixed with "Error: " in red to stderr.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_error("something went wrong");
-/// ```
-#[inline]
-pub fn print_error(message: &str) {
-    eprintln!("{}", format!("Error: {message}").red());
-}
-
-#[macro_export]
-macro_rules! print_error {
-    ($($arg:tt)*) => {
-        $crate::print_error(&format!($($arg)*))
-    };
-}
-
-/// Print a message in yellow to stderr.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_yellow("this might be a problem");
-/// ```
-#[inline]
-pub fn print_yellow(message: &str) {
-    eprintln!("{}", message.yellow());
-}
-
-#[macro_export]
-macro_rules! print_yellow {
-    ($($arg:tt)*) => {
-        $crate::print_yellow(&format!($($arg)*))
-    };
-}
-
-/// Print a message in green to stdout.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_green("operation completed");
-/// ```
-#[inline]
-pub fn print_green(message: &str) {
-    println!("{}", message.green());
-}
-
-#[macro_export]
-macro_rules! print_green {
-    ($($arg:tt)*) => {
-        $crate::print_green(&format!($($arg)*))
-    };
-}
-
-/// Print a message in magenta to stdout.
-#[inline]
-pub fn print_magenta(message: &str) {
-    println!("{}", message.magenta());
-}
-
-#[macro_export]
-macro_rules! print_magenta {
-    ($($arg:tt)*) => {
-        $crate::print_magenta(&format!($($arg)*))
-    };
-}
-
-/// Print a message in bold magenta to stdout.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_magenta_bold("highlighted info");
-/// ```
-#[inline]
-pub fn print_magenta_bold(message: &str) {
-    println!("{}", message.magenta().bold());
-}
-
-#[macro_export]
-macro_rules! print_magenta_bold {
-    ($($arg:tt)*) => {
-        $crate::print_magenta_bold(&format!($($arg)*))
-    };
-}
-
-/// Print a message in cyan to stdout.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_cyan("indexing files...");
-/// ```
-#[inline]
-pub fn print_cyan(message: &str) {
-    println!("{}", message.cyan());
-}
-
-#[macro_export]
-macro_rules! print_cyan {
-    ($($arg:tt)*) => {
-        $crate::print_cyan(&format!($($arg)*))
-    };
-}
-
-/// Print a message in bold yellow to stdout.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_yellow_bold("important notice");
-/// ```
-#[inline]
-pub fn print_yellow_bold(message: &str) {
-    println!("{}", message.yellow().bold());
-}
-
-#[macro_export]
-macro_rules! print_yellow_bold {
-    ($($arg:tt)*) => {
-        $crate::print_yellow_bold(&format!($($arg)*))
-    };
-}
-
-/// Print a message in bold red to stdout.
-///
-/// # Examples
-///
-/// ```
-/// cli_tools_common::print_red_bold("critical error");
-/// ```
-#[inline]
-pub fn print_red_bold(message: &str) {
-    println!("{}", message.red().bold());
-}
-
-#[macro_export]
-macro_rules! print_red_bold {
-    ($($arg:tt)*) => {
-        $crate::print_red_bold(&format!($($arg)*))
-    };
-}
-
-/// Print a message in bold to stdout.
-#[inline]
-pub fn print_bold(message: &str) {
-    println!("{}", message.bold());
-}
-
-#[macro_export]
-macro_rules! print_bold {
-    ($($arg:tt)*) => {
-        $crate::print_bold(&format!($($arg)*))
-    };
-}
-
-/// Print a message dimmed to stdout.
-#[inline]
-pub fn print_dimmed(message: &str) {
-    println!("{}", message.dimmed());
-}
-
-#[macro_export]
-macro_rules! print_dimmed {
-    ($($arg:tt)*) => {
-        $crate::print_dimmed(&format!($($arg)*))
-    };
-}
-
 /// Move a file or directory to the system trash.
 ///
 /// On macOS, uses `NSFileManager` directly instead of scripting Finder,
@@ -1256,6 +777,70 @@ pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
 #[must_use]
 pub fn create_semaphore_for_io_bound() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(num_cpus::get_physical() * 2))
+}
+
+/// Read one answer from the reader and decide what it means.
+///
+/// End of input returns `false` so closed stdin never auto-confirms a prompt.
+/// An empty line takes the default, "y" and "yes" are yes, and anything else is no.
+/// Taking the reader as an argument keeps the decision testable.
+fn read_confirmation(mut reader: impl io::BufRead, default: bool) -> std::io::Result<bool> {
+    let mut input = String::new();
+    if reader.read_line(&mut input)? == 0 {
+        return Ok(false);
+    }
+
+    let trimmed = input.trim().to_lowercase();
+    if trimmed.is_empty() {
+        Ok(default)
+    } else {
+        Ok(trimmed == "y" || trimmed == "yes")
+    }
+}
+
+/// The text in Unicode NFC, returned as is when it already is, which every ASCII name is.
+fn into_nfc(text: String) -> String {
+    if text.is_ascii() || unicode_normalization::is_nfc_quick(text.chars()) == unicode_normalization::IsNormalized::Yes
+    {
+        text
+    } else {
+        text.nfc().collect()
+    }
+}
+
+/// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
+///
+/// Existing paths with leading or trailing spaces are kept intact,
+/// and paths that are not valid UTF-8 are returned unchanged.
+fn trim_path(path: &Path) -> PathBuf {
+    if !path.as_os_str().is_empty() && path.exists() {
+        return path.to_path_buf();
+    }
+    path.to_str()
+        .map_or_else(|| path.to_path_buf(), |text| PathBuf::from(text.trim()))
+}
+
+/// Check that a path exists and return its absolute form.
+fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
+    if !filepath.exists() {
+        anyhow::bail!(
+            "Input path does not exist or is not accessible: '{}'",
+            filepath.display()
+        );
+    }
+
+    let absolute_input_path = dunce::canonicalize(&filepath)?;
+
+    // Canonicalize fails for network drives on Windows :(
+    if path_to_string(&absolute_input_path).starts_with(r"\\?") && !path_to_string(&filepath).starts_with(r"\\?") {
+        if filepath.is_absolute() {
+            Ok(filepath)
+        } else {
+            Ok(env::current_dir()?.join(filepath))
+        }
+    } else {
+        Ok(absolute_input_path)
+    }
 }
 
 /// Path to the sample config fixture used as the user config during tests.
@@ -2361,95 +1946,6 @@ mod trash_or_delete_tests {
 }
 
 #[cfg(test)]
-mod network_path_tests {
-    use super::*;
-
-    #[test]
-    #[cfg(windows)]
-    fn detects_unc_path() {
-        let path = Path::new(r"\\server\share\file.txt");
-        assert!(is_network_path(path));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn local_path_is_not_network() {
-        let path = Path::new(r"C:\Users\test\file.txt");
-        // Local drives should not be detected as network paths
-        // (unless they are actually mapped network drives)
-        assert!(!is_network_path(path));
-    }
-
-    #[test]
-    fn classifies_verbatim_local_device_and_unc_prefixes() {
-        assert_eq!(
-            classify_windows_path_prefix(r"\\server\share\file.txt"),
-            WindowsPathPrefix::Unc
-        );
-        assert_eq!(
-            classify_windows_path_prefix("//server/share/file.txt"),
-            WindowsPathPrefix::Unc
-        );
-        assert_eq!(
-            classify_windows_path_prefix(r"\\?\UNC\server\share\file.txt"),
-            WindowsPathPrefix::Unc
-        );
-        assert_eq!(
-            classify_windows_path_prefix(r"\\?\C:\Users\test\file.txt"),
-            WindowsPathPrefix::DriveLetter(b'C')
-        );
-        assert_eq!(
-            classify_windows_path_prefix(r"\\.\C:\Users\test\file.txt"),
-            WindowsPathPrefix::DriveLetter(b'C')
-        );
-        assert_eq!(
-            classify_windows_path_prefix(r"\\.\PhysicalDrive0"),
-            WindowsPathPrefix::Other
-        );
-        assert_eq!(
-            classify_windows_path_prefix(r"d:\Media\video.mp4"),
-            WindowsPathPrefix::DriveLetter(b'D')
-        );
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn detects_forward_slash_and_verbatim_unc_paths() {
-        assert!(is_network_path(Path::new("//server/share/file.txt")));
-        assert!(is_network_path(Path::new(r"\\?\UNC\server\share\file.txt")));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn local_relative_and_temporary_paths_are_not_network() {
-        let temp = tempfile::tempdir().unwrap();
-        assert!(!is_network_path(temp.path()));
-        assert!(!is_network_path(&temp.path().join("missing").join("file.txt")));
-        let current = std::env::current_dir().unwrap();
-        if !is_network_path(&current) {
-            assert!(!is_network_path(Path::new("relative/file.txt")));
-            assert!(!is_network_path(Path::new("file.txt")));
-        }
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn verbatim_local_path_is_not_network() {
-        let temp = tempfile::tempdir().unwrap();
-        let canonical = std::fs::canonicalize(temp.path()).unwrap();
-        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
-        assert!(!is_network_path(&canonical));
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn non_windows_always_false() {
-        let path = Path::new("/home/user/file.txt");
-        assert!(!is_network_path(path));
-    }
-}
-
-#[cfg(test)]
 mod additional_path_utility_tests {
     use super::*;
     use tempfile::tempdir;
@@ -2524,51 +2020,6 @@ mod additional_path_utility_tests {
         let path = Path::new("/dir/subdir/file.txt");
         let result = insert_suffix_before_extension(path, ".backup");
         assert_eq!(result, PathBuf::from("/dir/subdir/file.backup.txt"));
-    }
-}
-
-#[cfg(test)]
-mod print_function_tests {
-    use super::*;
-
-    #[test]
-    fn print_error_does_not_panic() {
-        print_error("test error message");
-    }
-
-    #[test]
-    fn print_yellow_does_not_panic() {
-        print_yellow("test warning message");
-    }
-
-    #[test]
-    fn print_green_does_not_panic() {
-        print_green("test green message");
-    }
-
-    #[test]
-    fn print_magenta_does_not_panic() {
-        print_magenta("test magenta message");
-    }
-
-    #[test]
-    fn print_magenta_bold_does_not_panic() {
-        print_magenta_bold("test magenta bold message");
-    }
-
-    #[test]
-    fn print_cyan_does_not_panic() {
-        print_cyan("test cyan message");
-    }
-
-    #[test]
-    fn print_bold_does_not_panic() {
-        print_bold("test bold message");
-    }
-
-    #[test]
-    fn print_dimmed_does_not_panic() {
-        print_dimmed("test dimmed message");
     }
 }
 
@@ -2787,23 +2238,5 @@ mod test_core_bugfixes {
             Some(Path::new("/tmp/target/tmp")),
             Some(unit_test_exe),
         ));
-    }
-}
-
-#[cfg(test)]
-mod test_try_available_disk_space {
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[test]
-    fn probes_existing_directory_and_fails_on_missing_path() {
-        let temp = tempdir().unwrap();
-        let bytes = try_available_disk_space(temp.path()).unwrap();
-        assert!(bytes > 0);
-
-        let missing = temp.path().join("does-not-exist").join("nested");
-        assert!(try_available_disk_space(&missing).is_err());
-        assert!(available_disk_space(&missing).is_some_and(|space| space > 0));
     }
 }
