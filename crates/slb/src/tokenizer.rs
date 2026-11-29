@@ -75,6 +75,18 @@ pub(super) static RE_LOWERCASE_WORD: LazyLock<Regex> =
 static RE_MARKDOWN_STRUCTURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[-+*>|]|#+|\d+[.)]|```.*|~~~.*)$").expect("Invalid Markdown structure regex"));
 
+/// Start of an HTML block that can interrupt a Markdown paragraph (`CommonMark` HTML block types 1 to 6).
+///
+/// A continuation line starting with one of them would turn the rest of the paragraph into raw HTML.
+static RE_HTML_BLOCK_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:<!|<\?|<(?:script|pre|style|textarea)(?:[\s>]|$)|</?(?:",
+        "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul",
+        r")(?:[\s/>]|$))"
+    ))
+    .expect("Invalid HTML block start regex")
+});
+
 /// Tokenize one content line into words and atoms.
 ///
 /// When `normalize_dashes` is set, em dashes attached to words are separated into standalone dash tokens
@@ -137,6 +149,7 @@ pub(super) fn starts_markdown_structure(token: &Token<'_>) -> bool {
     let can_be_structure = text
         .starts_with(|character: char| matches!(character, '-' | '+' | '*' | '>' | '|' | '#' | '`' | '~' | '0'..='9'));
     can_be_structure && (RE_MARKDOWN_STRUCTURE.is_match(&text) || text.starts_with('#'))
+        || text.starts_with('<') && RE_HTML_BLOCK_START.is_match(&text)
         || text.chars().all(is_trailing_closer)
 }
 

@@ -1538,6 +1538,36 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn reflow_never_starts_a_markdown_line_with_an_html_block() {
+        let options = FormatOptions {
+            max_width: 60,
+            ..FormatOptions::default()
+        };
+        for (sentence, tag) in [
+            (
+                "The first part of this sentence is long enough to need a break, <table> elements then follow it here.",
+                "<table>",
+            ),
+            (
+                "The first part of this sentence is long enough to need a break, </div> closes the block right here.",
+                "</div>",
+            ),
+            (
+                "The first part of this sentence is long enough to need a break, <!-- note --> sits right here too.",
+                "<!--",
+            ),
+        ] {
+            let text = format!("{sentence}\n");
+            let result = format(&text, FileKind::Markdown, &options);
+            let fixed = result.fixed_text.unwrap_or(text);
+            assert!(
+                fixed.lines().all(|line| !line.starts_with(tag)),
+                "{tag} starts a line:\n{fixed}"
+            );
+        }
+    }
+
+    #[test]
     fn a_word_ending_in_e_before_a_quote_is_not_an_escape_string() {
         let text = format!("SELECT name'\\';\n-- {LONG_LINE}\n");
         let result = format(&text, FileKind::Sql, &narrow());
