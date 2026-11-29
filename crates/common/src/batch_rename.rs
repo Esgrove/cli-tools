@@ -4,8 +4,11 @@
 //! naive sequential renaming fails with false collisions or overwrites inputs before they move.
 //! `BatchRenamer` stages colliding sources into temporary sibling paths first,
 //! moves them into their final targets in a second phase, and rolls back staged files if phase one fails.
+//! Two entries with the same target are rejected before anything moves,
+//! and restoring a staged file never replaces another file.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -44,6 +47,15 @@ pub struct BatchRenameOutcome {
     pub status: BatchRenameStatus,
 }
 
+/// Failure of a batch, with the entries that were already renamed before it stopped.
+#[derive(Debug)]
+pub struct BatchRenameError {
+    /// The error that stopped the batch.
+    pub error: io::Error,
+    /// Entries renamed before the error, so callers can still record those changes.
+    pub completed: Vec<BatchRenameOutcome>,
+}
+
 /// Internal tracking for a staged entry during two-phase execution.
 struct StagedEntry {
     index: usize,
@@ -66,6 +78,39 @@ impl BatchRenameEntry {
     }
 }
 
+impl BatchRenameError {
+    /// The kind of the underlying I/O error.
+    #[must_use]
+    pub fn kind(&self) -> io::ErrorKind {
+        self.error.kind()
+    }
+}
+
+impl fmt::Display for BatchRenameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.error)?;
+        if !self.completed.is_empty() {
+            write!(formatter, " after renaming {} entries", self.completed.len())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BatchRenameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<io::Error> for BatchRenameError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            completed: Vec::new(),
+        }
+    }
+}
+
 impl BatchRenamer {
     /// Create a batch renamer with the given overwrite policy for pre-existing external targets.
     #[must_use]
@@ -76,9 +121,10 @@ impl BatchRenamer {
     /// Execute all planned renames in two phases so chains and swap cycles succeed without clobbering.
     ///
     /// # Errors
-    /// Returns an error if a required source is missing, an external target conflicts under
-    /// [`OverwritePolicy::Error`], or a filesystem rename fails.
-    pub fn execute(&self, entries: &[BatchRenameEntry]) -> io::Result<Vec<BatchRenameOutcome>> {
+    /// Returns an error if two entries share a target, a required source is missing,
+    /// an external target conflicts under [`OverwritePolicy::Error`], or a filesystem rename fails.
+    /// The error lists the entries that were already renamed when it happened.
+    pub fn execute(&self, entries: &[BatchRenameEntry]) -> Result<Vec<BatchRenameOutcome>, BatchRenameError> {
         let mut outcomes: Vec<Option<BatchRenameOutcome>> = vec![None; entries.len()];
         let mut active_indices: Vec<usize> = Vec::with_capacity(entries.len());
 
@@ -98,6 +144,18 @@ impl BatchRenamer {
             }
             source_keys.insert(path_key(&entry.source));
             active_indices.push(index);
+        }
+
+        // Two entries with the same target would leave one of them nowhere to go.
+        let mut target_keys: HashSet<String> = HashSet::with_capacity(active_indices.len());
+        for entry in active_indices.iter().filter_map(|&index| entries.get(index)) {
+            if !target_keys.insert(path_key(&entry.target)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Several entries rename to the same target: {}", entry.target.display()),
+                )
+                .into());
+            }
         }
 
         // Filter out entries whose external targets already exist when policy is Skip or Error.
@@ -124,7 +182,8 @@ impl BatchRenamer {
                         return Err(io::Error::new(
                             io::ErrorKind::AlreadyExists,
                             format!("Target already exists: {}", entry.target.display()),
-                        ));
+                        )
+                        .into());
                     }
                     OverwritePolicy::Overwrite => {}
                 }
@@ -133,7 +192,14 @@ impl BatchRenamer {
         }
 
         let staged = Self::stage_entries(entries, &planned_indices)?;
-        self.commit_staged_entries(&staged, &mut outcomes)?;
+        if let Err(error) = self.commit_staged_entries(&staged, &mut outcomes) {
+            let completed = outcomes
+                .into_iter()
+                .flatten()
+                .filter(|outcome| outcome.status == BatchRenameStatus::Renamed)
+                .collect();
+            return Err(BatchRenameError { error, completed });
+        }
 
         Ok(outcomes.into_iter().flatten().collect())
     }
@@ -179,7 +245,7 @@ impl BatchRenamer {
                 }
                 Ok(RenameOutcome::SkippedExisting) => {
                     // Restore original source when a concurrent file appeared at target.
-                    let _ = fs::rename(&item.temporary_path, &item.original_source);
+                    restore_staged(item)?;
                     if let Some(slot) = outcomes.get_mut(item.index) {
                         *slot = Some(BatchRenameOutcome {
                             source: item.original_source.clone(),
@@ -210,9 +276,28 @@ impl BatchRenamer {
 }
 
 /// Restore staged temporary files back to their original source paths in reverse order.
+///
+/// A restore never replaces another file, so a file that cannot go back stays at its temporary path.
 fn rollback_staged(staged: &[StagedEntry]) {
     for item in staged.iter().rev() {
-        let _ = fs::rename(&item.temporary_path, &item.original_source);
+        let _ = restore_staged(item);
+    }
+}
+
+/// Move one staged file back to its original source path without replacing anything there.
+///
+/// Returns an error naming the temporary path when the original path is taken.
+fn restore_staged(item: &StagedEntry) -> io::Result<()> {
+    match safe_rename(&item.temporary_path, &item.original_source, OverwritePolicy::Skip)? {
+        RenameOutcome::SkippedExisting => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Could not restore {} because the path is taken, the file is kept at {}",
+                item.original_source.display(),
+                item.temporary_path.display()
+            ),
+        )),
+        RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => Ok(()),
     }
 }
 
@@ -266,6 +351,36 @@ mod test_batch_renamer {
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&b).unwrap(), "one");
         assert_eq!(fs::read_to_string(&c).unwrap(), "two");
+    }
+
+    #[test]
+    fn rejects_two_entries_with_the_same_target_before_moving_anything() {
+        for policy in [OverwritePolicy::Skip, OverwritePolicy::Error] {
+            let dir = TempDir::new().unwrap();
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            let c = dir.path().join("c.txt");
+            let x = dir.path().join("x.txt");
+            fs::write(&a, "A").unwrap();
+            fs::write(&b, "B").unwrap();
+            fs::write(&x, "X").unwrap();
+
+            let entries = vec![
+                BatchRenameEntry::new(a.clone(), b.clone()),
+                BatchRenameEntry::new(x.clone(), c.clone()),
+                BatchRenameEntry::new(b.clone(), c.clone()),
+            ];
+            let error = BatchRenamer::new(policy)
+                .execute(&entries)
+                .expect_err("two entries with the same target should fail");
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.completed, Vec::new());
+            assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+            assert_eq!(fs::read_to_string(&x).unwrap(), "X");
+            assert!(!c.exists());
+        }
     }
 
     #[test]
