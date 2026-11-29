@@ -5,7 +5,8 @@
 //! destination reservations for detecting collisions within one batch,
 //! atomic file writes, and a recursive directory copy that refuses to copy a directory into itself.
 //! Cross device moves can report their copy progress through [`CopyProgress`].
-//! Completed moves and removals can be recorded as [`PathChange`] values for updating file indexes.
+//! Completed moves and removals can be recorded as [`PathChange`] values for updating file indexes,
+//! and [`file_reference`] reads the NTFS file reference those indexes store.
 
 use std::collections::HashSet;
 use std::fs;
@@ -19,6 +20,10 @@ mod progress_copy;
 
 pub use path_change::PathChange;
 pub use progress_copy::CopyProgress;
+
+/// Mask of the 48-bit MFT record number in an NTFS file reference, without the 16-bit sequence number.
+#[cfg(windows)]
+const FILE_REFERENCE_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Planned destination paths for one batch of renames or moves.
 ///
@@ -525,6 +530,27 @@ pub fn unique_sibling_path(path: &Path, extension: &str) -> PathBuf {
         counter = next;
     }
     candidate
+}
+
+/// Return the NTFS file reference of an existing path, the MFT record number the filefind index stores.
+///
+/// The 16-bit sequence number is masked out,
+/// matching the references the USN journal and the MFT enumeration report.
+/// A final symbolic link is not followed.
+/// Returns `None` when the path cannot be opened, and on platforms other than Windows.
+#[must_use]
+pub fn file_reference(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows_file_identity(path, false).map(|((_, index_high, index_low), _)| {
+            ((u64::from(index_high) << 32) | u64::from(index_low)) & FILE_REFERENCE_MASK
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Check whether two existing paths name the same directory entry without following a final symbolic link.
@@ -1771,5 +1797,47 @@ mod test_write_atomically {
             fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
             0o750
         );
+    }
+}
+
+#[cfg(test)]
+mod test_file_reference {
+    use super::*;
+    use crate::test_support::TempTree;
+
+    #[test]
+    #[cfg(windows)]
+    fn reference_is_kept_by_a_rename_and_differs_between_files() {
+        let tree = TempTree::new();
+        let video = tree.file("Movies/Inbox/movie.mkv");
+        let other = tree.file("Movies/Inbox/other.mkv");
+        let reference = file_reference(&video).unwrap();
+        assert_ne!(file_reference(&other), Some(reference));
+
+        let renamed = tree.dir("Movies/Sorted").join("Movie.2024.mkv");
+        fs::rename(&video, &renamed).unwrap();
+        assert_eq!(file_reference(&renamed), Some(reference));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn directories_have_references_without_the_sequence_number() {
+        let tree = TempTree::new();
+        let folder = tree.dir("Photos/Trip");
+        let reference = file_reference(&folder).unwrap();
+        assert_eq!(reference >> 48, 0);
+    }
+
+    #[test]
+    fn missing_path_has_no_reference() {
+        let tree = TempTree::new();
+        assert_eq!(file_reference(&tree.join("missing.mp4")), None);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn other_platforms_have_no_references() {
+        let tree = TempTree::new();
+        assert_eq!(file_reference(&tree.file("movie.mkv")), None);
     }
 }

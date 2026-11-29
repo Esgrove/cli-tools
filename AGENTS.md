@@ -223,7 +223,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `file_handling.rs` - Same file detection, collision aware and case only renames,
       batch target reservations, atomic file writes, recursive directory copy,
       and cross device moves that report copy progress in `file_handling/progress_copy.rs`,
-      and `PathChange` records of completed moves and removals
+      `PathChange` records of completed moves and removals, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)
     - `date.rs` - Date parsing and formatting utilities
     - `simd.rs` - SIMD byte scanning kernels on `fearless_simd`, precomputed `ByteSet` classes, and `ByteBitmap`
