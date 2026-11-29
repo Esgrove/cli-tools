@@ -37,9 +37,18 @@ fn main() {
 /// Rerun the build script when the checked out commit changes.
 ///
 /// Watches `HEAD`, the loose ref of the current branch, and `packed-refs`.
+/// A commit on a branch whose ref is only packed creates the loose ref,
+/// which was not watched before it existed, so the `HEAD` reflog is watched too,
+/// since every commit and checkout appends to it.
+/// The `reftable` table list covers repositories that store refs in reftable.
 /// A file that does not exist is skipped, since Cargo would rerun the script on every build for it.
 fn emit_git_rerun_triggers() {
-    let mut watched = vec!["HEAD".to_string(), "packed-refs".to_string()];
+    let mut watched = vec![
+        "HEAD".to_string(),
+        "packed-refs".to_string(),
+        "logs/HEAD".to_string(),
+        "reftable/tables.list".to_string(),
+    ];
     let symbolic_ref = git_output(&["symbolic-ref", "--quiet", "HEAD"]);
     if !symbolic_ref.is_empty() {
         watched.push(symbolic_ref);
