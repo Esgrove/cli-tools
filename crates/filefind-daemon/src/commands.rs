@@ -160,6 +160,16 @@ pub fn detect_drives(config: &Config) {
                 println!("    {letter}:\\");
             }
         }
+        let network_drives: Vec<char> = ('A'..='Z')
+            .filter(|letter| cli_tools_common::is_network_path(Path::new(&format!("{letter}:\\"))))
+            .collect();
+        if !network_drives.is_empty() {
+            println!();
+            println!("  Network drives (directory walking and file watcher):");
+            for letter in &network_drives {
+                println!("    {letter}:\\");
+            }
+        }
 
         println!();
         print_cyan!("Run 'filefindd scan' to index all detected NTFS volumes");

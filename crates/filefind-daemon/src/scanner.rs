@@ -36,15 +36,6 @@ use crate::pruner::prune_multiple_volumes;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::scan_directory_with_scope;
 
-/// A configured mapped network drive letter paired with its path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MappedDrivePath {
-    /// Uppercase Windows drive letter.
-    drive_letter: char,
-    /// Full configured path on that mapped drive.
-    path: PathBuf,
-}
-
 /// Output of a synchronous NTFS MFT scan before database ingestion.
 struct NtfsScanOutput {
     /// Volume metadata read from the NTFS volume.
@@ -61,8 +52,8 @@ struct CategorizedPaths {
     ntfs_drive_roots: Vec<char>,
     /// Local directories on NTFS drives, grouped by drive letter for filtered MFT scans.
     local_paths_by_drive: HashMap<char, Vec<String>>,
-    /// Mapped network drives, which try an MFT scan first and fall back to walking.
-    mapped_network_drives: Vec<MappedDrivePath>,
+    /// Mapped network drives, scanned with directory walking since a share has no readable MFT.
+    mapped_network_drives: Vec<PathBuf>,
     /// UNC network paths, scanned with directory walking.
     unc_paths: Vec<PathBuf>,
     /// Local directories without a drive letter (Unix paths).
@@ -183,11 +174,9 @@ pub async fn scan_single_path(database: &mut Database, scan_path: &Path, config:
             }
         }
         PathType::MappedNetworkDrive => {
-            // Try MFT scanner for mapped network drives - some NAS devices support it
-            let drive_letter = extract_drive_letter(scan_path).expect("MappedNetworkDrive should have a drive letter");
-
-            debug!("Attempting MFT scanner for mapped network drive");
-            try_mft_with_fallback(database, drive_letter, &[], scan_path, &scope, clean_scan).await?
+            // A share has no readable MFT, even when its server reports NTFS.
+            debug!("Using directory scanner for mapped network drive");
+            scan_directory_to_db_with_scope(database, scan_path, &scope, clean_scan).await?
         }
         PathType::UncPath => {
             // Use directory scanner for UNC paths (no drive letter for MFT)
@@ -538,52 +527,6 @@ async fn scan_local_directories(drive_letter: char, paths: Vec<String>, scope: A
     }
 }
 
-/// Scan a mapped network drive using MFT, fallback to directory walking.
-async fn scan_mapped_drive(drive_letter: char, scan_path: PathBuf, scope: Arc<IndexScope>) -> ScanResult {
-    let label = scan_path.to_string_lossy().into_owned();
-    let start = Instant::now();
-
-    // Try MFT scan first
-    match scan_ntfs_volume_sync(drive_letter, &[]) {
-        Ok(output) => ScanResult::Success {
-            label,
-            volume_info: output.volume_info,
-            entries: filter_excluded_entries(output.entries, &scope),
-            elapsed: start.elapsed(),
-            current_usn: output.current_usn,
-        },
-        Err(mft_error) => {
-            // Fallback to directory walking
-            debug!(
-                "{}: MFT scan failed ({}), falling back to directory scan",
-                label, mft_error
-            );
-
-            match scan_directory_with_scope(&scan_path, &scope).await {
-                Ok(scan_entries) => {
-                    let volume_info = create_directory_volume_info(&scan_path);
-                    let entries = filter_entries_owned_by_root(
-                        scan_entries.into_iter().map(|entry| entry.into_file_entry(0)).collect(),
-                        &volume_info.mount_point,
-                        &scope,
-                    );
-                    ScanResult::Success {
-                        label,
-                        volume_info,
-                        entries,
-                        elapsed: start.elapsed(),
-                        current_usn: None,
-                    }
-                }
-                Err(error) => ScanResult::Failed {
-                    label,
-                    error: error.to_string(),
-                },
-            }
-        }
-    }
-}
-
 /// Try MFT scan, falling back to directory scan on failure.
 async fn try_mft_with_fallback(
     database: &mut Database,
@@ -742,7 +685,7 @@ fn create_directory_volume_info(path: &Path) -> IndexedVolume {
 fn categorize_paths(paths_to_scan: Vec<String>) -> CategorizedPaths {
     let mut ntfs_drive_roots: Vec<char> = Vec::new();
     let mut local_paths_by_drive: HashMap<char, Vec<String>> = HashMap::new();
-    let mut mapped_network_drives: Vec<MappedDrivePath> = Vec::new();
+    let mut mapped_network_drives: Vec<PathBuf> = Vec::new();
     let mut unc_paths: Vec<PathBuf> = Vec::new();
     let mut plain_directories: Vec<PathBuf> = Vec::new();
     let mut inaccessible_paths: Vec<String> = Vec::new();
@@ -771,12 +714,7 @@ fn categorize_paths(paths_to_scan: Vec<String>) -> CategorizedPaths {
                 }
             }
             PathType::MappedNetworkDrive => {
-                if let Some(drive_letter) = extract_drive_letter(&scan_path) {
-                    mapped_network_drives.push(MappedDrivePath {
-                        drive_letter,
-                        path: scan_path,
-                    });
-                }
+                mapped_network_drives.push(scan_path);
             }
             PathType::UncPath => {
                 unc_paths.push(scan_path);
@@ -855,14 +793,12 @@ fn spawn_scan_tasks(
         }));
     }
 
-    for mapped in categorized.mapped_network_drives {
-        let scope = Arc::clone(scope);
-        tasks.push(tokio::spawn(async move {
-            vec![scan_mapped_drive(mapped.drive_letter, mapped.path, scope).await]
-        }));
-    }
-
-    for scan_path in categorized.unc_paths.into_iter().chain(categorized.plain_directories) {
+    let walked = categorized
+        .mapped_network_drives
+        .into_iter()
+        .chain(categorized.unc_paths)
+        .chain(categorized.plain_directories);
+    for scan_path in walked {
         let label = scan_path.to_string_lossy().into_owned();
         let scope = Arc::clone(scope);
         tasks.push(tokio::spawn(async move {
@@ -1426,10 +1362,7 @@ mod tests {
         let paths = CategorizedPaths {
             ntfs_drive_roots: vec!['C'],
             local_paths_by_drive: local,
-            mapped_network_drives: vec![MappedDrivePath {
-                drive_letter: 'Z',
-                path: PathBuf::from("Z:\\"),
-            }],
+            mapped_network_drives: vec![PathBuf::from("Z:\\")],
             unc_paths: vec![PathBuf::from("\\\\server\\share")],
             plain_directories: Vec::new(),
             inaccessible_paths: Vec::new(),
@@ -1462,7 +1395,7 @@ mod tests {
         assert_eq!(categorized.task_count(), 0);
         assert_eq!(categorized.ntfs_drive_roots, [] as [char; 0]);
         assert!(categorized.local_paths_by_drive.is_empty());
-        assert_eq!(categorized.mapped_network_drives, [] as [MappedDrivePath; 0]);
+        assert_eq!(categorized.mapped_network_drives, [] as [PathBuf; 0]);
         assert_eq!(categorized.unc_paths, [] as [std::path::PathBuf; 0]);
     }
 
@@ -1502,7 +1435,7 @@ mod tests {
         // It should not end up in any other category either
         assert_eq!(categorized.ntfs_drive_roots, [] as [char; 0]);
         assert!(categorized.local_paths_by_drive.is_empty());
-        assert_eq!(categorized.mapped_network_drives, [] as [MappedDrivePath; 0]);
+        assert_eq!(categorized.mapped_network_drives, [] as [PathBuf; 0]);
     }
 
     #[test]
@@ -2618,7 +2551,7 @@ mod tests {
         assert_eq!(categorized.task_count(), 1);
         assert_eq!(categorized.ntfs_drive_roots, [] as [char; 0]);
         assert_eq!(categorized.unc_paths, [] as [std::path::PathBuf; 0]);
-        assert_eq!(categorized.mapped_network_drives, [] as [MappedDrivePath; 0]);
+        assert_eq!(categorized.mapped_network_drives, [] as [PathBuf; 0]);
     }
 
     #[test]
@@ -2632,7 +2565,7 @@ mod tests {
         assert_eq!(categorized.task_count(), 0);
         assert_eq!(categorized.ntfs_drive_roots, [] as [char; 0]);
         assert!(categorized.local_paths_by_drive.is_empty());
-        assert_eq!(categorized.mapped_network_drives, [] as [MappedDrivePath; 0]);
+        assert_eq!(categorized.mapped_network_drives, [] as [PathBuf; 0]);
         assert_eq!(categorized.unc_paths, [] as [std::path::PathBuf; 0]);
     }
 
@@ -2697,16 +2630,7 @@ mod tests {
         let paths = CategorizedPaths {
             ntfs_drive_roots: vec!['E', 'F', 'G'],
             local_paths_by_drive: local,
-            mapped_network_drives: vec![
-                MappedDrivePath {
-                    drive_letter: 'X',
-                    path: PathBuf::from("X:\\"),
-                },
-                MappedDrivePath {
-                    drive_letter: 'Y',
-                    path: PathBuf::from("Y:\\"),
-                },
-            ],
+            mapped_network_drives: vec![PathBuf::from("X:\\"), PathBuf::from("Y:\\")],
             unc_paths: vec![
                 PathBuf::from("\\\\server1\\share"),
                 PathBuf::from("\\\\server2\\share"),
@@ -2737,10 +2661,7 @@ mod tests {
         let paths = CategorizedPaths {
             ntfs_drive_roots: Vec::new(),
             local_paths_by_drive: HashMap::new(),
-            mapped_network_drives: vec![MappedDrivePath {
-                drive_letter: 'Z',
-                path: PathBuf::from("Z:\\"),
-            }],
+            mapped_network_drives: vec![PathBuf::from("Z:\\")],
             unc_paths: Vec::new(),
             plain_directories: Vec::new(),
             inaccessible_paths: Vec::new(),

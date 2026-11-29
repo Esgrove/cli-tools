@@ -59,7 +59,9 @@ and the root `AGENTS.md` for the general workspace rules.
 
 - **Drive roots** like "C:" and "D:" use fast MFT scanning of the whole drive.
 - **Local directories** like "C:\Users\Documents" use MFT scanning filtered to the path.
-- **Mapped network drives** like "Z:" try MFT scanning first and fall back to walking.
+- **Mapped network drives** like "Z:" are walked and watched.
+  A Samba share reports its file system as "NTFS" by default whatever it serves,
+  so a drive Windows reports as remote never counts as NTFS.
 - **UNC paths** like "\\server\share" are walked, since they have no drive letter.
 
 ## IPC server
