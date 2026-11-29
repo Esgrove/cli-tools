@@ -528,3 +528,40 @@ fn two_directories_with_the_same_name_end_up_merged_into_one() {
         );
     }
 }
+
+#[test]
+fn create_mode_dryrun_does_not_offer_files_a_custom_mapping_already_took() {
+    let tree = TempTree::new();
+    for number in 1..=3 {
+        tree.file_with(&format!("Library/Alpha.Beta.Clip{number}.mkv"), "clip");
+    }
+    let home = TempTree::new();
+    let arguments = ["--create", "--auto", "--map", "alpha:Mapped"];
+
+    let dryrun = run_dirmove(
+        home.path(),
+        &[&arguments[..], &["--print"]].concat(),
+        &tree.join("Library"),
+    );
+
+    assert_success(&dryrun);
+    let printed = stdout(&dryrun);
+    assert!(printed.contains("(custom mapping)"), "{printed}");
+    assert_eq!(
+        printed.matches("Alpha.Beta.Clip1.mkv").count(),
+        1,
+        "the dry run offered a prefix group for files the custom mapping took:\n{printed}"
+    );
+
+    let real = run_dirmove(home.path(), &arguments, &tree.join("Library"));
+
+    assert_success(&real);
+    assert_eq!(
+        stdout(&real).matches("Alpha.Beta.Clip1.mkv").count(),
+        1,
+        "{}",
+        stdout(&real)
+    );
+    assert_eq!(tree.files().len(), 3);
+    assert!(tree.exists("Library/Mapped/Alpha.Beta.Clip1.mkv"));
+}
