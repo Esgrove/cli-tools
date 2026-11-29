@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap_complete::Shell;
+use cli_tools_common::path_to_slash_string;
 
 pub use crate::builtin::Builtin;
 pub use crate::cli::RunOptions;
@@ -182,7 +183,7 @@ impl Runner {
         let Some(project) = project else {
             anyhow::bail!(
                 "No {TASK_FILE_NAME} or Cargo project found in {} or its parents up to the git repository root",
-                current_dir.display()
+                path_to_slash_string(&current_dir)
             );
         };
 
@@ -223,7 +224,7 @@ impl Runner {
         let project = preset::apply_presets(location, task_file, &current_dir).with_context(|| {
             format!(
                 "No {TASK_FILE_NAME} or Cargo project found in {}",
-                current_dir.display()
+                path_to_slash_string(&current_dir)
             )
         })?;
         let builtins = self.builtins_with_presets(&project);

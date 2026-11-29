@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::builder::styling::Style;
 use clap::{Arg, ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use cli_tools_common::CompletionArgs;
+use cli_tools_common::{CompletionArgs, path_to_slash_string};
 use serde::Deserialize;
 
 use crate::config::{GroupConfig, TaskFile, TaskFileLocation};
@@ -354,7 +354,7 @@ impl ParsedCli {
         }
         if let Some(config) = &self.args.config {
             parts.push("--config".to_owned());
-            parts.push(shell_quote(&config.to_string_lossy()));
+            parts.push(shell_quote(&path_to_slash_string(config)));
         }
         parts.join(" ")
     }
@@ -479,7 +479,7 @@ pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLoc
     }
     if let Some(location) = location {
         after_help.push_str("Task file: ");
-        after_help.push_str(&location.path.display().to_string());
+        after_help.push_str(&path_to_slash_string(&location.path));
     } else if task_file.is_some() {
         after_help.push_str("Task file: none, running the built-in Rust tasks");
     }

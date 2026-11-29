@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use cli_tools_common::path_to_slash_string;
 
 use super::cargo_metadata::CargoMetadata;
 use super::version_bump::{BumpLevel, bump_workspace};
@@ -100,7 +101,7 @@ pub(super) fn bump_version(context: &TaskContext, log_path: &Path) -> Result<Tas
     let metadata = CargoMetadata::load(root)?;
     let old_version = metadata.version();
     for manifest in bump_workspace(&metadata, level)? {
-        context.log_note(log_path, &format!("Updated {}", manifest.display()))?;
+        context.log_note(log_path, &format!("Updated {}", path_to_slash_string(&manifest)))?;
     }
     // Updating only the workspace packages records their new versions and keeps every other dependency locked.
     if Path::new(&metadata.workspace_root).join("Cargo.lock").is_file() {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use cli_tools_common::path_to_slash_string;
 use console::{Style, Term, truncate_str};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget};
 
@@ -802,8 +803,9 @@ pub fn escape_gha_property(value: &str) -> String {
     escape_gha_data(value).replace(':', "%3A").replace(',', "%2C")
 }
 
+/// Path relative to `repo_root` when it is inside it, with forward slash separators.
 fn display_relative_path(path: &Path, repo_root: &Path) -> String {
-    path.strip_prefix(repo_root).unwrap_or(path).display().to_string()
+    path_to_slash_string(path.strip_prefix(repo_root).unwrap_or(path))
 }
 
 fn collect_failure_tail(log_path: &Path, max_lines: usize) -> Vec<String> {
