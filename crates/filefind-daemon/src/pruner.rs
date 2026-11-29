@@ -319,7 +319,8 @@ fn filter_online_volume_entries(
 
     let mut volumes_with_root_entries: HashSet<i64> = HashSet::new();
     for entry in &entries {
-        if let Some(volume) = volumes.get(&entry.volume_id)
+        if !volumes_with_root_entries.contains(&entry.volume_id)
+            && let Some(volume) = volumes.get(&entry.volume_id)
             && path_is_within_mount(&entry.full_path, &volume.mount_point)
         {
             volumes_with_root_entries.insert(entry.volume_id);
@@ -452,9 +453,7 @@ fn check_volume_entries_with_probe(
             continue;
         }
 
-        let parent = Path::new(&entry.full_path)
-            .parent()
-            .map(|path| path.to_string_lossy().to_string());
+        let parent = Path::new(&entry.full_path).parent().map(Path::to_string_lossy);
 
         let parent_presence = parent.as_deref().map_or(PathPresence::Present, |parent_path| {
             probe_cached_parent(
