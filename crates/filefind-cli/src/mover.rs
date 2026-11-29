@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use cli_tools_common::{file_reference, format_size, print_error, print_green, print_yellow, try_available_disk_space};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
@@ -628,6 +628,10 @@ fn execute_candidate_moves(
     context: &MoveContext<'_>,
 ) -> MoveSummary {
     let progress_bar = ProgressBar::new(total_size);
+    // Unit tests run in a terminal, where a visible bar would mix into the test output
+    if cfg!(test) {
+        progress_bar.set_draw_target(ProgressDrawTarget::hidden());
+    }
     progress_bar.set_style(
         ProgressStyle::default_bar()
             .template("{spinner:.green} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta}) {msg}")
