@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use cli_tools_common::path_to_filename_string;
 
 /// Information about a directory used for matching files to move.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DirectoryInfo {
     /// Absolute path to the directory.
     pub path: PathBuf,
