@@ -334,11 +334,11 @@ pub fn find_prefix_candidates_indexed<'a>(
             if seen_normalized.contains(&three_part_normalized) {
                 continue;
             }
-            seen_normalized.insert(three_part_normalized.clone());
 
             let prefix_parts: Vec<&str> = three_part.split('.').collect();
             let prefix_combined = prefix_parts.join("").to_lowercase();
             index.matching_files(&three_part_normalized, &mut matches);
+            seen_normalized.insert(three_part_normalized);
             let match_count = contiguous_count(&matches, &prefix_parts, &prefix_combined);
             if match_count >= min_group_size {
                 candidates.push(PrefixCandidate::new(
@@ -363,11 +363,11 @@ pub fn find_prefix_candidates_indexed<'a>(
             if seen_normalized.contains(&two_part_normalized) {
                 continue;
             }
-            seen_normalized.insert(two_part_normalized.clone());
 
             let prefix_parts: Vec<&str> = two_part.split('.').collect();
             let prefix_combined = prefix_parts.join("").to_lowercase();
             index.matching_files(&two_part_normalized, &mut matches);
+            seen_normalized.insert(two_part_normalized);
             let match_count = contiguous_count(&matches, &prefix_parts, &prefix_combined);
             if match_count >= min_group_size {
                 candidates.push(PrefixCandidate::new(Cow::Borrowed(two_part), match_count, 2, position));
@@ -386,9 +386,9 @@ pub fn find_prefix_candidates_indexed<'a>(
             if seen_normalized.contains(&single_part_normalized) {
                 continue;
             }
-            seen_normalized.insert(single_part_normalized.clone());
 
             index.matching_files(&single_part_normalized, &mut matches);
+            seen_normalized.insert(single_part_normalized);
             let match_count = matches.len();
             if match_count >= min_group_size {
                 candidates.push(PrefixCandidate::new(
