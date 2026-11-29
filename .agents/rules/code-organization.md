@@ -62,7 +62,12 @@ The order details that the lists leave open:
 - `use`, `mod`, and `extern crate` items stay at the top, before the constants.
 - Traits, unions, and type aliases sort with the structs.
 - Impl blocks for types defined elsewhere follow the impl blocks of the file's own types.
-- Item-level macro calls such as `criterion_group!` and `proptest!` go after the private functions.
+- Item-level macro calls that close a file, `criterion_group!`, `criterion_main!`, and `proptest!`,
+  go after the private functions.
+- Macro calls that define statics, `thread_local!` and `lazy_static!`, sort with the statics.
+  Macro calls that define a struct, `bitflags!` and the objc2 class macros, sort with the structs.
+- Every other macro call, such as `compile_error!` or `include!`, keeps its place,
+  and the items before and after it are ordered separately.
 - A `macro_rules!` definition stays directly after the item it follows.
 - Items behind different `#[cfg]` gates keep their relative order within the same position.
 - Trait implementation members are not reordered.

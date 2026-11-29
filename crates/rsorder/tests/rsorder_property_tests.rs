@@ -22,6 +22,9 @@ enum ItemTemplate {
     PublicFunction,
     PrivateFunction,
     MacroCall,
+    StaticMacro,
+    StructMacro,
+    OtherMacro,
 }
 
 /// One generated inherent impl member.
@@ -47,7 +50,18 @@ fn render_item(template: ItemTemplate, index: usize, documented: bool) -> String
         ItemTemplate::PrivateEnum => format!("enum State{index} {{\n    Idle,\n}}"),
         ItemTemplate::PublicFunction => format!("pub fn entry_{index}() -> usize {{\n    {index}\n}}"),
         ItemTemplate::PrivateFunction => format!("fn helper_{index}() {{}}"),
-        ItemTemplate::MacroCall => format!("declare!(item_{index});"),
+        ItemTemplate::MacroCall => format!("criterion_main!(benches_{index});"),
+        ItemTemplate::StaticMacro => format!(
+            "thread_local! {{
+    static CACHE_{index}: u8 = 0;
+}}"
+        ),
+        ItemTemplate::StructMacro => format!(
+            "bitflags! {{
+    pub struct Flags{index}: u8 {{}}
+}}"
+        ),
+        ItemTemplate::OtherMacro => format!("declare!(item_{index});"),
     };
     if documented {
         format!("/// Item {index}.\n{code}")
@@ -85,6 +99,9 @@ fn item_template() -> impl Strategy<Value = ItemTemplate> {
         Just(ItemTemplate::PublicFunction),
         Just(ItemTemplate::PrivateFunction),
         Just(ItemTemplate::MacroCall),
+        Just(ItemTemplate::StaticMacro),
+        Just(ItemTemplate::StructMacro),
+        Just(ItemTemplate::OtherMacro),
     ]
 }
 
