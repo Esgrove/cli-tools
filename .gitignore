@@ -24,3 +24,10 @@
 /vstats
 /vtag
 /xtask
+
+# Python environment and caches of the uv managed scripts
+/.venv
+__pycache__/
+
+# Raw NTFS captures hold real file names, only the sanitized fixtures are committed
+/crates/filefind-daemon/tests/fixtures/capture/captures/

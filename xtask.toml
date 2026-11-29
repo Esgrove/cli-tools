@@ -21,7 +21,7 @@ help = "Commit the Cargo.toml and Cargo.lock changes once every step passes"
 
 [groups.test]
 help = "Check formatting, item order, clippy, all workspace tests, and every fuzz target"
-tasks = ["cargo-fmt", "rsorder", "cargo-clippy", "cargo-nextest", "doc-tests", "fuzz"]
+tasks = ["cargo-fmt", "rsorder", "python-checks", "cargo-clippy", "cargo-nextest", "doc-tests", "fuzz"]
 
 [groups.install]
 help = "Build every binary in one release build and copy them to the Cargo bin directory"
@@ -99,6 +99,18 @@ priority = 4
 after = ["cargo-update"]
 locks = ["cargo-target"]
 command = ["cargo", "test", "--workspace", "--doc"]
+
+# The Python scripts that build the filefind-daemon fixtures use the ruff and ty versions locked in uv.lock.
+[tasks.python-checks]
+label = "Python formatting, lints, and types"
+when = "!no-lint"
+priority = 1
+skip_if_missing = { name = "uv", hint = "Install it from https://docs.astral.sh/uv/ to check the Python scripts" }
+commands = [
+    { argv = ["uv", "run", "--frozen", "ruff", "format", "--check"] },
+    { argv = ["uv", "run", "--frozen", "ruff", "check"] },
+    { argv = ["uv", "run", "--frozen", "ty", "check"] },
+]
 
 # The fuzz crate is its own workspace with its own target directory, so it runs next to the cargo tasks.
 # FUZZ_SECONDS and FUZZ_REQUIRED from the environment set the time per target and whether a missing toolchain fails.

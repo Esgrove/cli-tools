@@ -83,3 +83,30 @@ repos:
         types: [file, rust]
         language: system
         priority: 2
+
+      - id: ruff-format
+        name: ruff format
+        description: Run ruff format on Python files included in the commit, with the pyproject.toml settings.
+        entry: uv run --frozen ruff format --force-exclude
+        types: [python]
+        language: system
+        priority: 1
+
+      # After ruff format, because both rewrite the same Python files.
+      - id: ruff-check
+        name: ruff check lint
+        description: Run ruff check with fixes on Python files included in the commit.
+        entry: uv run --frozen ruff check --fix --force-exclude
+        types: [python]
+        language: system
+        priority: 2
+
+      # After ruff check, so ty inspects the formatted and lint-fixed files.
+      - id: ty-check
+        name: ty type check
+        description: Run ty across the Python scripts with the pyproject.toml settings.
+        entry: uv run --frozen ty check --force-exclude
+        pass_filenames: false
+        files: '\.py$|^pyproject\.toml$|^uv\.lock$'
+        language: system
+        priority: 3
