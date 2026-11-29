@@ -14,11 +14,15 @@
     reason = "the builders return the created path for convenience, and most callers only need the side effect"
 )]
 
+mod fake_tool;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use walkdir::WalkDir;
+
+pub use fake_tool::{fake_tool, unstartable_tool};
 
 /// Temporary directory tree that is removed when dropped.
 #[derive(Debug)]

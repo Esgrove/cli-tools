@@ -460,6 +460,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   and skip the index in code that runs in process under `cfg(test)`.
 - CLI tests set `CLI_TOOLS_CONFIG` for every binary run, to an empty string or a temporary config file,
   since Windows ignores `HOME` and the binary would otherwise read the user's `cli-tools.toml`.
+- CLI tests fake `ffprobe`, `ffmpeg`, and other external tools with `cli_tools_common::test_support::fake_tool`.
+  The fake tool directory goes on `PATH` for the binary run.
+  On Windows the script runs in Git Bash, so a pattern matching a path separator accepts both "/" and "\".
 - **NEVER use nested modules inside test modules** - all test modules must be separate root-level `#[cfg(test)]` modules
 - Do NOT wrap test modules in a single parent `mod tests` module
 - When a split leaves several files sharing test helpers,
