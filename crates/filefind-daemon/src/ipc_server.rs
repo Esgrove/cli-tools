@@ -88,6 +88,10 @@ pub struct IpcServerState {
 }
 
 /// IPC server that handles client connections.
+///
+/// Cloning shares the state, the command channel, and the shutdown signal,
+/// so each connected client can be served on its own thread.
+#[derive(Clone)]
 pub struct IpcServer {
     /// Shared state for reporting daemon status.
     state: Arc<IpcServerState>,
@@ -317,7 +321,11 @@ impl IpcServer {
             // Create the next instance before serving this client, so a client connecting meanwhile finds the pipe.
             let next_handle = create_pipe_instance(&pipe_path_wide, &security_attributes, false);
 
-            self.serve_windows_client(pipe_handle);
+            // Each client is served on its own thread,
+            // so a client that connects and never writes cannot keep the next one, or a stop command, waiting.
+            let server = self.clone();
+            let raw_handle = pipe_handle.0 as usize;
+            std::thread::spawn(move || server.serve_windows_client(HANDLE(raw_handle as *mut std::ffi::c_void)));
 
             pipe_handle = match next_handle {
                 Ok(handle) => handle,
@@ -1660,6 +1668,31 @@ mod tests {
     }
 
     // --- Ping / Pong ---
+
+    #[test]
+    #[cfg(windows)]
+    fn test_integration_a_silent_client_does_not_block_the_next_one() {
+        let (pipe_path, _state, shutdown, _receiver) = start_test_server("silent_client");
+        let silent = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_path)
+            .expect("the silent client should connect");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ping_path = pipe_path.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(send_command_retry(&test_client(&ping_path), DaemonCommand::Ping, 3));
+        });
+        let response = receiver.recv_timeout(std::time::Duration::from_secs(5));
+
+        drop(silent);
+        assert!(
+            matches!(response, Ok(Ok(DaemonResponse::Pong))),
+            "a client that never writes blocked the server: {response:?}"
+        );
+        stop_test_server(&shutdown, &pipe_path);
+    }
 
     #[test]
     fn test_integration_server_ping_pong() {

@@ -12,8 +12,12 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+#[cfg(windows)]
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -364,29 +368,34 @@ impl IpcClient {
         let pipe_path = self.pipe_path();
 
         // Try to connect to the named pipe
-        let mut pipe = OpenOptions::new()
+        let pipe = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(pipe_path)
             .context("Failed to connect to daemon - is it running?")?;
 
-        // Wrap in a struct that implements timeout via polling
-        // Windows named pipes don't support set_read_timeout directly,
-        // but we can use the timeout for overall operation timing
-        let start = std::time::Instant::now();
+        // Named pipes have no read or write timeouts, so the exchange runs on a worker thread.
+        // When the daemon does not answer in time, its pending I/O is cancelled and the worker returns.
+        let pipe = Arc::new(pipe);
+        let worker_pipe = Arc::clone(&pipe);
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut stream = &*worker_pipe;
+            let result = command
+                .write_to(&mut stream)
+                .and_then(|()| stream.flush().context("Failed to flush IPC command"))
+                .and_then(|()| DaemonResponse::read_from(&mut stream));
+            let _ = sender.send(result);
+        });
 
-        // Serialize and send command
-        command.write_to(&mut pipe)?;
-        pipe.flush()?;
-
-        // Check timeout before reading
-        if start.elapsed() > self.timeout {
-            anyhow::bail!("IPC operation timed out");
+        if let Ok(result) = receiver.recv_timeout(self.timeout) {
+            let _ = worker.join();
+            return result;
         }
-
-        // Read response
-        DaemonResponse::read_from(&mut pipe)
+        cancel_pipe_io(&pipe);
+        let _ = worker.join();
+        anyhow::bail!("IPC operation timed out after {:?}", self.timeout)
     }
 
     #[cfg(not(windows))]
@@ -502,6 +511,19 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; len];
     reader.read_exact(&mut buffer)?;
     Ok(buffer)
+}
+
+/// Cancel every pending read and write on a named pipe, so a thread blocked on it returns an error.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "CancelIoEx is a plain Win32 call on a handle the caller keeps open"
+)]
+fn cancel_pipe_io(pipe: &std::fs::File) {
+    // SAFETY: The handle stays valid while `pipe` is borrowed, and a null OVERLAPPED cancels all its I/O.
+    unsafe {
+        windows_sys::Win32::System::IO::CancelIoEx(pipe.as_raw_handle(), std::ptr::null());
+    }
 }
 
 #[cfg(test)]
@@ -1682,5 +1704,76 @@ mod tests {
             DaemonResponse::Error(msg) => assert_eq!(msg, long_error),
             other => panic!("Expected Error, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_windows_client_timeout {
+    use std::io::Read;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    };
+
+    use super::*;
+
+    /// Serve one client on a new pipe that reads the command and never answers.
+    #[allow(unsafe_code, reason = "creating and connecting a raw named pipe server for the test")]
+    fn spawn_silent_server(pipe_path: &Path) -> mpsc::Receiver<()> {
+        let wide: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: The name is a NUL terminated wide string and no security attributes are passed.
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert!(
+                handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                "CreateNamedPipeW failed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: The handle was just created and is owned here.
+            let pipe = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+            ready_sender.send(()).unwrap();
+            // SAFETY: The pipe handle is valid for the lifetime of `pipe`.
+            unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
+            let mut command = [0_u8; 16];
+            let _ = (&pipe).read(&mut command);
+            std::thread::sleep(Duration::from_secs(10));
+            drop(pipe);
+        });
+        ready_receiver
+    }
+
+    #[test]
+    fn a_server_that_never_answers_times_out() {
+        let pipe_path = PathBuf::from(format!(r"\\.\pipe\filefind-test-silent-{}", std::process::id()));
+        spawn_silent_server(&pipe_path).recv().unwrap();
+        let client = IpcClient::with_timeout(Duration::from_millis(300)).with_pipe_path(pipe_path);
+
+        let (sender, receiver) = mpsc::channel();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            let _ = sender.send(client.send_command(DaemonCommand::Ping));
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5));
+
+        assert!(matches!(result, Ok(Err(_))), "the client did not time out: {result:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
