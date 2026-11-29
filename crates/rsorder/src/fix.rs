@@ -323,6 +323,16 @@ mod test_fix_source {
     }
 
     #[test]
+    fn crlf_after_inner_doc_comments_is_kept_when_the_first_item_moves() {
+        let code =
+            "//! Module.\r\n\r\npub enum Kind {\r\n    First,\r\n}\r\n\r\nstruct Holder {\r\n    value: u8,\r\n}\r\n";
+        assert_eq!(
+            fixed(code),
+            "//! Module.\r\n\r\nstruct Holder {\r\n    value: u8,\r\n}\r\n\r\npub enum Kind {\r\n    First,\r\n}\r\n"
+        );
+    }
+
+    #[test]
     fn test_modules_and_later_items_stay_as_written() {
         let code = "fn a() {}\n\npub fn b() {}\n\n#[cfg(test)]\nmod tests {\n    fn c() {}\n    pub fn d() {}\n}\n";
         assert_eq!(
