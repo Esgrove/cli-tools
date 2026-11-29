@@ -99,7 +99,7 @@ impl FFProbeResult {
         let label = self.resolution.label();
         let (name, extension) = cli_tools_common::get_normalized_file_name_and_extension(&self.file)?;
 
-        let without_dimensions = self.resolution.dimension_regex()?.replace_all(&name, "").into_owned();
+        let without_dimensions = self.resolution.remove_dimensions(&name)?;
         let relabeled = Self::replace_labels(&without_dimensions, &label);
         let new_name = RE_REPEATED_VERTICAL.replace_all(&relabeled, "Vertical");
         if new_name == name {
@@ -1646,6 +1646,33 @@ mod test_label_replacement {
             relabeled("Show.1904x800.mp4", 1904, 800),
             relabeled("Show.mp4", 1904, 800)
         );
+    }
+
+    #[test]
+    fn a_non_standard_size_named_with_its_own_full_resolution_gets_its_label() {
+        let expected = relabeled("clip.mp4", 1920, 800);
+        assert_eq!(expected, "clip.1920x800.mp4");
+        assert_eq!(relabeled("clip.1920x800.mp4", 1920, 800), expected);
+        assert_eq!(relabeled("clip.800x1920.mp4", 1920, 800), expected);
+        assert_eq!(relabeled("clip.800x1920.x265.mp4", 1920, 800), "clip.1920x800.x265.mp4");
+    }
+
+    #[test]
+    fn a_non_standard_size_without_any_full_resolution_gets_its_label() {
+        assert_eq!(
+            relabeled("clip.2024.x265.mp4", 1920, 800),
+            "clip.2024.1920x800.x265.mp4"
+        );
+        assert_eq!(relabeled("clip.1080p.mp4", 1920, 800), "clip.1920x800.mp4");
+    }
+
+    #[test]
+    fn a_non_standard_size_replaces_another_full_resolution() {
+        assert_eq!(
+            relabeled("clip.2560x1440.Group.mp4", 1920, 800),
+            "clip.1920x800.Group.mp4"
+        );
+        assert_eq!(relabeled("clip.2560x1440.800x1920.mp4", 1920, 800), "clip.1920x800.mp4");
     }
 
     #[test]
