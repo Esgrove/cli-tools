@@ -254,6 +254,8 @@ pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<P
         .context("Failed to get max path length")?;
 
     let mut failed_count = 0usize;
+    // Destinations claimed earlier in this run, so a dry run reports the same collisions as a real run.
+    let mut reservations = TargetReservations::new();
     for directory in directories {
         let new_path = directory.path.with_file_name(directory.new_name.clone());
         println!(
@@ -262,6 +264,16 @@ pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<P
             directory.new_name,
             width = max_chars
         );
+        let taken_on_disk = config.dryrun
+            && std::fs::symlink_metadata(&new_path).is_ok()
+            && !cli_tools_common::paths_refer_to_same_entry(&directory.path, &new_path);
+        if !reservations.reserve(&new_path) || taken_on_disk {
+            eprintln!(
+                "{}",
+                format!("Directory already exists: {}", new_path.display()).yellow()
+            );
+            continue;
+        }
         if !config.dryrun {
             // An existing directory is never replaced, so a name taken by another directory is skipped.
             match cli_tools_common::safe_rename(&directory.path, &new_path, OverwritePolicy::Skip) {
