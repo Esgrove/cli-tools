@@ -1,21 +1,20 @@
 //! Exit status of thumbnail runs with isolated media tools.
 
-#![cfg(unix)]
-
-use std::fs::{Permissions, set_permissions};
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, fake_tool};
 
 /// Run the CLI with fake tools and no user configuration.
 fn run(tree: &TempTree, arguments: &[&str]) -> Output {
-    let probe = tree.file_with(
-        "bin/ffprobe",
+    let bin = tree.dir("bin");
+    fake_tool(
+        &bin,
+        "ffprobe",
         "#!/bin/sh\nprintf 'codec_name=h264\nwidth=1920\nheight=1080\nduration=100\n'\n",
     );
-    let encoder = tree.file_with(
-        "bin/ffmpeg",
+    fake_tool(
+        &bin,
+        "ffmpeg",
         r#"#!/bin/sh
 input=""
 prev=""
@@ -33,13 +32,10 @@ case $input in
 esac
 "#,
     );
-    for tool in [probe, encoder] {
-        set_permissions(tool, Permissions::from_mode(0o755)).expect("fake media tool should be executable");
-    }
     Command::new(env!("CARGO_BIN_EXE_thumbs"))
         .arg(tree.dir("videos"))
         .args(arguments)
-        .env("PATH", tree.join("bin"))
+        .env("PATH", bin)
         .env("HOME", tree.dir("home"))
         .env("CLI_TOOLS_DB", tree.join("cli-tools.db"))
         .env("CLI_TOOLS_CONFIG", "")

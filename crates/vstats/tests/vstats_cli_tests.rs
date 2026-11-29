@@ -1,26 +1,22 @@
 //! Exit status of video statistics runs with an isolated `ffprobe`.
 
-#![cfg(unix)]
-
-use std::fs::{Permissions, set_permissions};
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, fake_tool};
 
 /// Run the CLI with fake tools and no user configuration.
 fn run(tree: &TempTree) -> Output {
-    let probe = tree.file_with(
-        "bin/ffprobe",
+    fake_tool(
+        &tree.dir("bin"),
+        "ffprobe",
         r"#!/bin/sh
 for argument; do input=$argument; done
 case $input in
-    */good.mp4) printf 'codec_name=h264\nwidth=1920\nheight=1080\nduration=10\n';;
+    *[/\\]good.mp4) printf 'codec_name=h264\nwidth=1920\nheight=1080\nduration=10\n';;
     *) echo 'test probe failure' >&2; exit 1;;
 esac
 ",
     );
-    set_permissions(probe, Permissions::from_mode(0o755)).expect("fake ffprobe should be executable");
     Command::new(env!("CARGO_BIN_EXE_vstats"))
         .arg(tree.dir("videos"))
         .env("PATH", tree.join("bin"))
