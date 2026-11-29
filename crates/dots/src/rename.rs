@@ -713,6 +713,11 @@ impl DotRename {
         sources: &HashMap<String, Vec<(usize, &Path)>>,
         reservations: &TargetReservations,
     ) -> RenameTarget {
+        // A destination claimed earlier in this batch is a conflict whether or not the rename already happened,
+        // so a dry run, where nothing exists yet, classifies it the same way as a real run.
+        if reservations.contains(target) {
+            return RenameTarget::Conflict;
+        }
         if let Ok(metadata) = fs::symlink_metadata(target)
             && !cli_tools_common::paths_refer_to_same_entry(source, target)
         {
@@ -734,11 +739,7 @@ impl DotRename {
             }
         }
 
-        if reservations.contains(target) {
-            RenameTarget::Conflict
-        } else {
-            RenameTarget::Available
-        }
+        RenameTarget::Available
     }
 
     /// Group possible aliases of a source by case and Unicode spelling.
@@ -2157,6 +2158,27 @@ mod test_directory_merge {
         let content = std::fs::read_to_string(target.join("same.txt")).expect("the file should exist");
         assert_eq!(content, "from source", "the moved file should win");
         assert!(!source.exists(), "the emptied source directory should be removed");
+    }
+
+    #[test]
+    fn a_directory_renamed_in_the_same_run_does_not_receive_a_merge() {
+        let temporary = temporary_directory();
+        write(&directory(temporary.path(), "a.b"), "one.txt");
+        write(&directory(temporary.path(), "a_b"), "two.txt");
+
+        dots(temporary.path(), config(), false)
+            .run()
+            .expect("the run should succeed");
+
+        let directories = entries(temporary.path());
+        assert_eq!(
+            directories.len(),
+            2,
+            "two unrelated directories were merged: {directories:?}"
+        );
+        for name in directories {
+            assert_eq!(entries(&temporary.path().join(name)).len(), 1);
+        }
     }
 
     #[test]
