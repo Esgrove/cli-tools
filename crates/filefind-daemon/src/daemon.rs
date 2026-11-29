@@ -240,15 +240,14 @@ impl Daemon {
         }
 
         // Arm the file watcher before walking so changes during startup scans are buffered and replayed.
-        let non_ntfs_paths = self.get_non_ntfs_paths();
-        if !non_ntfs_paths.is_empty()
-            && let Err(error) = self.start_file_watcher(non_ntfs_paths)
-        {
+        // Drives that get a USN monitor after the scan are left to their journal.
+        let watched_paths = self.startup_watched_paths(&detect_ntfs_volumes());
+        let has_walked_roots = !watched_paths.is_empty();
+        if has_walked_roots && let Err(error) = self.start_file_watcher(watched_paths) {
             warn!("Failed to start file watcher before initial scan: {error:#}");
         }
 
         // Perform initial scan if requested, if the database is empty, or to reconcile walked roots on restart.
-        let has_walked_roots = !self.get_non_ntfs_paths().is_empty();
         if self.options.rescan || self.should_perform_initial_scan()? || has_walked_roots {
             info!("Performing scan");
             self.ipc_state.state.store(DaemonStateInfo::Scanning);
@@ -508,12 +507,20 @@ impl Daemon {
             }
         }
 
-        // Start file watcher for non-NTFS paths if not already armed before the initial scan.
-        if self.file_watcher.is_none() {
-            let non_ntfs_paths = self.get_non_ntfs_paths();
-            if !non_ntfs_paths.is_empty()
-                && let Err(error) = self.start_file_watcher(non_ntfs_paths)
-            {
+        // Start the file watcher for the paths without a USN monitor if it was not armed before the initial scan,
+        // and widen it when a planned USN monitor failed to start, so that drive is still followed.
+        let non_ntfs_paths = self.get_non_ntfs_paths();
+        let watcher_covers_paths = self
+            .file_watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.watches_exactly(&non_ntfs_paths));
+        if !watcher_covers_paths && !non_ntfs_paths.is_empty() {
+            if let Some(watcher) = self.file_watcher.take() {
+                info!("Watching the paths of drives whose USN monitor did not start");
+                watcher.stop();
+                self.watcher_receiver = None;
+            }
+            if let Err(error) = self.start_file_watcher(non_ntfs_paths) {
                 warn!("File watcher could not start, will retry: {error:#}");
                 self.recovery_pending = true;
             }
@@ -592,8 +599,28 @@ impl Daemon {
     }
 
     /// Get paths that are not on NTFS volumes.
+    /// The configured paths to watch when the daemon starts, before any USN monitor runs.
+    ///
+    /// Configured drives among the `detected_ntfs` local NTFS volumes get a USN monitor,
+    /// so only the other paths need the file watcher.
+    fn startup_watched_paths(&self, detected_ntfs: &[char]) -> Vec<PathBuf> {
+        let journal_drives: Vec<char> = self
+            .get_configured_drives()
+            .into_iter()
+            .filter(|drive| detected_ntfs.contains(drive))
+            .collect();
+        self.paths_without_journal(&journal_drives)
+    }
+
+    /// The configured paths that no running USN monitor covers.
     fn get_non_ntfs_paths(&self) -> Vec<PathBuf> {
-        let ntfs_drives: Vec<char> = self.volume_monitors.keys().copied().collect();
+        let monitored_drives: Vec<char> = self.volume_monitors.keys().copied().collect();
+        self.paths_without_journal(&monitored_drives)
+    }
+
+    /// The configured paths outside `journal_drives`, which the file watcher follows instead of a USN journal.
+    fn paths_without_journal(&self, journal_drives: &[char]) -> Vec<PathBuf> {
+        let ntfs_drives = journal_drives;
 
         self.config
             .daemon
@@ -1943,6 +1970,33 @@ mod tests {
     }
 
     // --- get_non_ntfs_paths() tests ---
+
+    #[test]
+    fn test_startup_watches_only_paths_without_a_journal() {
+        let mut config = Config::default();
+        config.daemon.paths = [
+            "B:",
+            "G:\\Convert",
+            "G:\\Data",
+            "M:",
+            "X:",
+            "Z:\\DATA",
+            "\\\\192.168.1.106\\Home",
+        ]
+        .map(String::from)
+        .to_vec();
+        let daemon = Daemon::new(config, DaemonOptions::default());
+        let detected_ntfs = ['B', 'C', 'G', 'M', 'N', 'P', 'S'];
+
+        assert_eq!(
+            daemon.startup_watched_paths(&detected_ntfs),
+            [
+                PathBuf::from("X:"),
+                PathBuf::from("Z:\\DATA"),
+                PathBuf::from("\\\\192.168.1.106\\Home")
+            ]
+        );
+    }
 
     #[test]
     fn test_get_non_ntfs_paths_empty_config() {

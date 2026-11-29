@@ -49,6 +49,9 @@ and the root `AGENTS.md` for the general workspace rules.
 ## File watcher on non-NTFS and network drives
 
 - Falls back to the `notify` crate, which uses `ReadDirectoryChangesW` on Windows.
+- Watches only the configured paths that no USN monitor covers.
+  At startup, before the monitors run, configured drives among the detected local NTFS volumes are left out.
+  When a USN monitor then fails to start, the watcher is replaced by one that also watches that drive.
 - Walks the directories for the initial scan.
 - Receives change notifications in real time, debounced before they reach the daemon.
 - Renames become a single rename change when both the old and the new name are known.
