@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 
-use cli_tools_common::TargetReservations;
+use cli_tools_common::{NameFilter, TargetReservations};
 
 use crate::ffmpeg::{movie_stream_processing_required, probe_video_info};
 use crate::options::ConvertOptions;
@@ -356,7 +356,31 @@ fn into_output_conflict(result: AnalysisResult, path: PathBuf) -> AnalysisResult
 }
 
 /// Return whether a video file should be included for analysis.
+#[must_use]
 pub fn should_include_file(options: &ConvertOptions, file: &VideoFile) -> bool {
+    let name_filter = NameFilter::new(&options.include, &options.exclude).ok();
+    should_include_file_with_filter(options, name_filter.as_ref(), file)
+}
+
+/// Return whether `path` has one of the extensions in `options.extensions`.
+///
+/// This is the extension check of `should_include_file`,
+/// which lets discovery skip other files before reading their metadata.
+pub(crate) fn has_included_extension(options: &ConvertOptions, path: &Path) -> bool {
+    let extension = cli_tools_common::path_to_file_extension_string(path);
+    options.extensions.iter().any(|included| included == &extension)
+}
+
+/// Return whether a video file should be included for analysis, with a prebuilt name filter.
+///
+/// `name_filter` is the `NameFilter` of `options.include` and `options.exclude`,
+/// or `None` when those patterns do not compile.
+/// The patterns then match as case-sensitive substrings of the file stem.
+pub(crate) fn should_include_file_with_filter(
+    options: &ConvertOptions,
+    name_filter: Option<&NameFilter>,
+    file: &VideoFile,
+) -> bool {
     // In normal mode, skip files already marked with a target codec suffix.
     // Movie mode still analyzes them because loose subtitle sidecars may need muxing.
     if !options.movie_mode
@@ -370,7 +394,7 @@ pub fn should_include_file(options: &ConvertOptions, file: &VideoFile) -> bool {
         return false;
     }
 
-    if let Ok(filter) = cli_tools_common::NameFilter::new(&options.include, &options.exclude) {
+    if let Some(filter) = name_filter {
         let filename = cli_tools_common::path_to_filename_string(&file.path);
         return filter.matches_name(&filename);
     }
