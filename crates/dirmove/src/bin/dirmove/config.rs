@@ -21,7 +21,6 @@ use crate::DirMoveArgs;
 /// The run flags control prompting, printing, and whether anything is moved,
 /// and the library option types hold the matching and grouping rules.
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     /// Confirm every prompt automatically.
     pub auto: bool,

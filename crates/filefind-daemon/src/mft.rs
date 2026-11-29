@@ -9,7 +9,7 @@
 //! - Does NOT work on network drives, even if they report as NTFS.
 
 // The Windows MFT reading calls raw Win32 APIs throughout this module.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "reading the NTFS master file table calls the Win32 API")]
 
 use std::collections::HashMap;
 #[cfg(windows)]

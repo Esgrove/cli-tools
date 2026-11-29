@@ -1,6 +1,6 @@
 //! Integration tests for persistent scan and file hash caching.
 
-#![allow(clippy::panic_in_result_fn)]
+#![expect(clippy::panic_in_result_fn, reason = "tests return Result and use assertions")]
 
 use cli_tools_media::Resolution;
 use cli_tools_media::file_hash::{fingerprint_file, hash_file};

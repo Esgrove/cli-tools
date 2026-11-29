@@ -6,7 +6,7 @@
 //! Uses postcard binary serialization for efficient, compact messages.
 
 // The Windows named pipe server calls raw Win32 APIs throughout this module.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "the Windows named pipe server calls the Win32 API")]
 
 #[cfg(not(windows))]
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};

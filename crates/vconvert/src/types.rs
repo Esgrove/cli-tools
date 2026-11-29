@@ -314,7 +314,7 @@ impl AnalysisResult {
 
 impl VideoInfo {
     /// Parse `VideoInfo` from ffprobe output.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "parsing reads every ffprobe field in one pass")]
     pub(crate) fn from_ffprobe_output(stdout: &str, stderr: &str, path: &Path) -> anyhow::Result<Self> {
         let mut codec = String::new();
         let mut bitrate_kbps: Option<u64> = None;

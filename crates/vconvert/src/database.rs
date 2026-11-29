@@ -3,7 +3,10 @@
 //! Stores pending files that need conversion, remuxing, or subtitle processing.
 //! The scanned file cache lives in the `scanned_files` submodule.
 
-#![allow(clippy::cast_possible_wrap)]
+#![expect(
+    clippy::cast_possible_wrap,
+    reason = "SQLite stores sizes and timestamps as i64, which they fit"
+)]
 
 mod scanned_files;
 
@@ -117,7 +120,7 @@ pub struct PendingFile {
     /// Unix timestamp (seconds) when the current lease was taken or refreshed.
     pub claimed_at: Option<i64>,
     /// When the entry was added to the database.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the column is stored and read back but not used")]
     pub created_time: i64,
     /// File modification time in whole seconds since the Unix epoch, if recorded.
     pub modified_time: Option<i64>,
@@ -2063,7 +2066,7 @@ mod test_database {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "the test covers every file action in one scenario")]
     fn test_duration_filter_does_not_exclude_remux_files() {
         let database = Database::open_in_memory().expect("Failed to open database");
 

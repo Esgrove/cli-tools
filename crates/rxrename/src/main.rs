@@ -272,7 +272,7 @@ fn process_file(
 /// Process a single file ending in `_1` without replacing other sources or earlier destinations in the batch.
 ///
 /// Keep an existing unsuffixed file recoverable until the replacement succeeds.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each file needs the shared batch state")]
 fn process_file_in_batch(
     root: &Path,
     file_with_suffix: &Path,

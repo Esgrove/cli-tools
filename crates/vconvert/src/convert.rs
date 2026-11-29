@@ -348,7 +348,10 @@ impl<'a> VideoConvert<'a> {
     }
 
     /// Process files, coordinating via `active_locks` and `pending_files` claims, and update `database`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the run passes every file group and its observer"
+    )]
     fn process_files_with_db_cleanup(
         &self,
         batch: Batch<'a>,

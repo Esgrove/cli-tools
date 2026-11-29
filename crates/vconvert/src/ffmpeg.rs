@@ -99,7 +99,10 @@ impl<'a> ConversionOptions<'a> {
     }
 
     /// Create conversion command options for a specific hardware encoder selection.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the encoder command takes every encoding parameter"
+    )]
     pub(crate) const fn with_encoder(
         input: &'a Path,
         output: &'a Path,
@@ -248,9 +251,7 @@ pub fn build_conversion_command(options: &ConversionOptions<'_>) -> Result<Comma
 #[must_use]
 pub fn videotoolbox_quality(cq_level: u8) -> u8 {
     let mapped = f64::from(cq_level).mul_add(-1.4, 100.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let clamped = mapped.round().clamp(1.0, 100.0) as u8;
-    clamped
+    mapped.round().clamp(1.0, 100.0) as u8
 }
 
 /// Build an ffmpeg command that embeds external subtitles without converting video.

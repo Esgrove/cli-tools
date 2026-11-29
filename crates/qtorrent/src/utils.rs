@@ -84,7 +84,10 @@ impl TorrentInfo {
     }
 
     /// Get the display name for this torrent (`rename_to` or internal name).
-    #[allow(clippy::option_if_let_else)]
+    #[expect(
+        clippy::option_if_let_else,
+        reason = "the if let reads more clearly than map_or_else"
+    )]
     #[must_use]
     pub fn display_name(&self) -> Cow<'_, str> {
         if let Some(ref name) = self.rename_to {
@@ -103,7 +106,10 @@ impl TorrentInfo {
     ///
     /// If `ignore_filename_patterns` is provided and the torrent filename contains any of these strings,
     /// the filename is ignored and the internal name is used instead.
-    #[allow(clippy::option_if_let_else)]
+    #[expect(
+        clippy::option_if_let_else,
+        reason = "the if let reads more clearly than map_or_else"
+    )]
     #[must_use]
     pub fn suggested_name_raw(&self, ignore_filename_patterns: &[String]) -> Cow<'_, str> {
         // Try to get name from torrent filename first, unless it matches ignore patterns

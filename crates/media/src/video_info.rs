@@ -431,7 +431,6 @@ impl VideoStats {
         let min_size = *self.file_sizes.iter().min().expect("non-empty");
         let max_size = *self.file_sizes.iter().max().expect("non-empty");
         let average = self.file_sizes.iter().sum::<u64>() as f64 / self.file_sizes.len() as f64;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let average_u64 = average as u64;
         let median = compute_median_u64(&self.file_sizes);
         let total: u64 = self.file_sizes.iter().sum();

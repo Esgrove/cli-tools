@@ -158,7 +158,7 @@ pub fn is_mapped_network_drive(path: &Path) -> bool {
 
             // SAFETY: GetDriveTypeW is a safe Windows API call
             // that only reads the null-terminated string to determine drive type
-            #[allow(unsafe_code)]
+            #[expect(unsafe_code, reason = "querying the drive type through the Win32 API")]
             let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
             return drive_type == DRIVE_REMOTE;
         }
@@ -381,7 +381,7 @@ pub fn get_unc_for_drive(drive_letter: char) -> Option<String> {
 
     // SAFETY: `WNetGetConnectionW` is a safe Windows API call
     // that reads the null-terminated local name string and writes the remote name into the buffer.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "resolving a mapped network drive through the Win32 API")]
     let result = unsafe { WNetGetConnectionW(local_name.as_ptr(), buffer.as_mut_ptr(), &raw mut buffer_len) };
 
     if result != NO_ERROR {
@@ -441,7 +441,7 @@ pub fn get_persistent_drive_mapping(drive_letter: char) -> Option<String> {
 
     // SAFETY: `RegOpenKeyExW` is a safe Windows API call that opens a registry key for reading.
     // The key handle is closed below with `RegCloseKey`.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "opening a registry key through the Win32 API")]
     let result = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_path.as_ptr(), 0, KEY_READ, &raw mut hkey) };
 
     if result != ERROR_SUCCESS {
@@ -454,7 +454,7 @@ pub fn get_persistent_drive_mapping(drive_letter: char) -> Option<String> {
 
     // SAFETY: `RegQueryValueExW` reads a registry value into the provided buffer.
     // The buffer is sized appropriately and `buffer_size` is set to the byte length.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "reading a registry value through the Win32 API")]
     let result = unsafe {
         RegQueryValueExW(
             hkey,
@@ -467,7 +467,7 @@ pub fn get_persistent_drive_mapping(drive_letter: char) -> Option<String> {
     };
 
     // SAFETY: `RegCloseKey` releases the registry key handle.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "closing a registry key through the Win32 API")]
     unsafe {
         RegCloseKey(hkey);
     }

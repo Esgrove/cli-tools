@@ -5,7 +5,10 @@
 //! Files already probed or hashed by one tool are reused immediately by every other tool
 //! as long as their file size and modification timestamp remain unchanged.
 
-#![allow(clippy::cast_possible_wrap)]
+#![expect(
+    clippy::cast_possible_wrap,
+    reason = "SQLite stores sizes and timestamps as i64, which they fit"
+)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

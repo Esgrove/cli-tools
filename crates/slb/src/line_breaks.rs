@@ -147,7 +147,6 @@ impl LineWidths {
 }
 
 /// Overflow tolerance for the given width, zero when `strict` asks for a hard cap at the width.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub(super) fn soft_overflow(max_width: usize, strict: bool) -> usize {
     if strict {
         0
@@ -161,7 +160,6 @@ pub(super) fn soft_overflow(max_width: usize, strict: bool) -> usize {
 /// A line the formatter chose stops short of the limit,
 /// so the text on it has room to grow before the next edit has to rewrap it.
 #[must_use]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub(super) fn comfortable_fill(budget: usize) -> usize {
     (budget as f64 * COMFORTABLE_FILL_FRACTION) as usize
 }

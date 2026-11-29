@@ -457,7 +457,10 @@ fn starts_with_continuation_marker(line: &str, continuation: &str) -> bool {
 }
 
 /// Add regions for a block comment starting at `index` and return the index after it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scanning needs the lines and the comment syntax"
+)]
 fn block_comment_regions(
     lines: &[&str],
     index: usize,

@@ -78,7 +78,7 @@ pub struct DiskSpaceShortage {
 ///
 /// Every method has an empty default, so an implementation only handles the events it needs.
 /// Analysis runs ffprobe on several threads, so implementations must be `Sync`.
-#[allow(unused_variables)]
+#[expect(unused_variables, reason = "the default methods ignore their event data")]
 pub trait ConvertObserver: Sync {
     /// Input files were gathered from the input paths.
     fn files_gathered(&self, file_count: usize, duration: Duration) {}

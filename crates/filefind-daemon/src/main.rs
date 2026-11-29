@@ -307,7 +307,7 @@ fn run_prune(config: &Config) -> Result<()> {
 /// Calling `FreeConsole` releases the process's association with its console,
 /// which causes Windows to close the console window.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "hiding the console window through the Win32 API")]
 fn hide_console_window() {
     unsafe {
         // FreeConsole returns an error if the process is not attached to a console, which is harmless.

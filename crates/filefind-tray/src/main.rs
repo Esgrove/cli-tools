@@ -134,7 +134,7 @@ fn init_logging_file(filter: LevelFilter) -> Result<()> {
 
 /// Check if this process has a console attached.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "checking for a console window through the Win32 API")]
 fn has_console() -> bool {
     unsafe { !GetConsoleWindow().is_null() }
 }

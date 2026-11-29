@@ -3,7 +3,7 @@
 //! These benchmarks measure the performance of filename formatting operations including replacements,
 //! date reordering, special character removal, and prefix/suffix application.
 
-#![allow(clippy::string_slice)]
+#![expect(clippy::string_slice, reason = "benchmarks slice generated test data")]
 
 use std::hint::black_box;
 

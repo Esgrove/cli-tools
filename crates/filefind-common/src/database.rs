@@ -1507,7 +1507,10 @@ fn row_to_file_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
 }
 
 /// Convert a `SystemTime` to a Unix timestamp.
-#[allow(clippy::cast_possible_wrap)]
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "Unix timestamps in seconds stay far below i64::MAX"
+)]
 fn system_time_to_unix(time: SystemTime) -> i64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64)

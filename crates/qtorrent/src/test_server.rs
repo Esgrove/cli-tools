@@ -3,7 +3,10 @@
 //! The library and the binary tests both include this file,
 //! and each uses a different part of it.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "the library and binary tests each use a different part of this file"
+)]
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
