@@ -204,7 +204,9 @@ and the binary in `src/bin/<name>/main.rs`.
 A binary only crate keeps its binary in `src/main.rs`.
 
 - `crates/common/` → `cli-tools-common` - Shared helpers used by every tool:
-    - `lib.rs` - Print macros like `print_error!`, path resolution, formatting, user config path, shell completion
+    - `lib.rs` - Path resolution, formatting, hidden and system directory checks, user config path, and the re-exports
+    - `print.rs` - Coloured print functions and their macros like `print_error!`
+    - `drive.rs` - Network drive detection and free disk space queries
     - `utils.rs` - Shared path and text helpers (path to display string, relative paths, glob to regex)
     - `file_handling.rs` - Same file detection, collision aware and case only renames,
       batch target reservations, atomic file writes, recursive directory copy,
@@ -416,7 +418,7 @@ Order the remaining methods by visibility first, then by receiver:
 - Every CLI argument must provide both a short and a long option
 - Use `colored` crate for terminal output coloring
 - Common helper functions and macros like `print_error!`
-  and `print_yellow!` are defined in `crates/common/src/lib.rs`
+  and `print_yellow!` are defined in `crates/common/src/print.rs`
 - Use descriptive variable and function names. No single character variables.
 - Prefer full names over abbreviations. For example: `directories` instead of `dirs`.
 - Prefer small structs with descriptive named fields over tuples in struct fields, return types,

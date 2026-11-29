@@ -2,6 +2,7 @@
 //!
 //! This daemon monitors file systems and keeps the file index up to date.
 
+mod commands;
 mod daemon;
 mod ipc_server;
 mod mft;
@@ -27,6 +28,23 @@ use windows::Win32::System::Console::FreeConsole;
 
 use cli_tools_common::{format_number, print_cyan, print_green};
 use filefind_common::{Config, LogLevel, get_log_directory};
+
+/// Background file indexing daemon for filefind
+#[derive(Parser)]
+#[command(about, author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"))]
+struct DaemonCli {
+    /// Subcommand to execute
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Set the log level
+    #[arg(short = 'l', long = "log", value_enum, global = true)]
+    log_level: Option<LogLevel>,
+
+    /// Print verbose output
+    #[arg(short, long, global = true)]
+    verbose: bool,
+}
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -97,23 +115,6 @@ enum Command {
     },
 }
 
-/// Background file indexing daemon for filefind
-#[derive(Parser)]
-#[command(about, author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"))]
-struct DaemonCli {
-    /// Subcommand to execute
-    #[command(subcommand)]
-    command: Option<Command>,
-
-    /// Set the log level
-    #[arg(short = 'l', long = "log", value_enum, global = true)]
-    log_level: Option<LogLevel>,
-
-    /// Print verbose output
-    #[arg(short, long, global = true)]
-    verbose: bool,
-}
-
 fn main() -> Result<()> {
     let args = DaemonCli::parse();
 
@@ -160,18 +161,18 @@ fn main() -> Result<()> {
                 rescan,
                 ..Default::default()
             };
-            daemon::start_daemon(&options, &config)
+            commands::start_daemon(&options, &config)
         }
         Some(Command::Stop) => {
-            daemon::stop_daemon();
+            commands::stop_daemon();
             Ok(())
         }
-        Some(Command::Status) => daemon::show_status(&config),
+        Some(Command::Status) => commands::show_status(&config),
         Some(Command::Scan { path, .. }) => tokio::runtime::Runtime::new()?.block_on(scanner::run_scan(path, &config)),
-        Some(Command::Stats) => daemon::show_stats(&config),
-        Some(Command::Volumes { detailed }) => daemon::list_volumes(&config.database_path(), detailed),
+        Some(Command::Stats) => commands::show_stats(&config),
+        Some(Command::Volumes { detailed }) => commands::list_volumes(&config.database_path(), detailed),
         Some(Command::Detect) => {
-            daemon::detect_drives(&config);
+            commands::detect_drives(&config);
             Ok(())
         }
         Some(Command::Reset { force }) => reset_database(&config.database_path(), force),
@@ -179,7 +180,7 @@ fn main() -> Result<()> {
         Some(Command::Completion { .. }) => unreachable!("Handled above"),
         None => {
             // Default: show status.
-            daemon::show_status(&config)
+            commands::show_status(&config)
         }
     }
 }
