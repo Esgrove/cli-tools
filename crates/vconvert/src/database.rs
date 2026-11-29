@@ -392,9 +392,10 @@ impl Database {
             return Ok(0);
         }
 
-        // Collect all filesystem stat calls before taking the SQLite write lock.
+        // Collect all filesystem stat calls in parallel before taking the SQLite write lock.
+        // The collected entries keep the input order.
         let prepared: Vec<PreparedPendingEntry<'_>> = entries
-            .iter()
+            .par_iter()
             .filter_map(|&(path, extension, info, action)| {
                 let path_str = path.to_str()?;
                 let (modified_time, modified_time_ns, disk_size_bytes) = read_file_disk_metadata(path);
@@ -3189,6 +3190,49 @@ mod test_unified_db_and_leasing {
         assert_eq!(row.bit_depth, 10);
         assert_eq!(row.action, PendingAction::Convert);
         assert!(legacy_path.is_file());
+    }
+}
+
+#[cfg(test)]
+mod test_batch_pending_disk_metadata {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn each_row_records_the_disk_metadata_of_its_own_file() {
+        let tree = TempTree::new();
+        let mut paths: Vec<PathBuf> = (0..40)
+            .map(|number| tree.file_with(&format!("group{}/clip{number}.mkv", number % 4), "x".repeat(number + 1)))
+            .collect();
+        paths.push(tree.join("missing.mkv"));
+        let info = VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 8_000,
+            size_bytes: 1_000,
+            duration: 60.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            warning: None,
+        };
+        let entries: Vec<(&Path, &str, &VideoInfo, PendingAction)> = paths
+            .iter()
+            .map(|path| (path.as_path(), "MKV", &info, PendingAction::Convert))
+            .collect();
+        let mut database = Database::open_in_memory().unwrap();
+
+        assert_eq!(database.batch_upsert_pending_files(&entries).unwrap(), 41);
+
+        for path in &paths {
+            let row = database.get_pending_file(path).unwrap().unwrap();
+            let expected_size = std::fs::metadata(path).ok().map(|metadata| metadata.len());
+            assert_eq!(row.disk_size_bytes, expected_size, "{}", path.display());
+            assert_eq!(row.modified_time_ns, file_modified_time_ns(path), "{}", path.display());
+            assert_eq!(row.extension, "mkv");
+            assert!(!row.is_changed_on_disk(), "{}", path.display());
+        }
     }
 }
 
