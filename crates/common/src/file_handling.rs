@@ -317,12 +317,11 @@ pub fn move_file_by_copy(
         let _ = fs::remove_file(&temp_path);
         let mut visited = HashSet::new();
         copy_symlink(source, &temp_path, &mut visited)?;
-        if let Err(error) = safe_rename(&temp_path, destination, policy) {
+        let publish_result = publish_copy(&temp_path, source, destination, policy);
+        if publish_result.is_err() {
             let _ = fs::remove_file(&temp_path);
-            return Err(error);
         }
-        fs::remove_file(source)?;
-        return Ok(MoveResult::CopiedAndRemoved);
+        return publish_result;
     }
 
     let (temp_file, temp_path) = create_unique_sibling_file(destination, "move-tmp", None)?;
@@ -332,21 +331,34 @@ pub fn move_file_by_copy(
         if let Some(verify) = verify_copy {
             verify(source, &temp_path)?;
         }
-        match safe_rename(&temp_path, destination, policy)? {
-            RenameOutcome::SkippedExisting => {
-                let _ = fs::remove_file(&temp_path);
-                Ok(MoveResult::SkippedExisting)
-            }
-            RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => {
-                fs::remove_file(source)?;
-                Ok(MoveResult::CopiedAndRemoved)
-            }
-        }
+        publish_copy(&temp_path, source, destination, policy)
     })();
     if copy_result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
     copy_result
+}
+
+/// Publish a finished copy at `destination` respecting `policy`, and remove `source` once it is published.
+///
+/// When a destination appeared since the copy started and `policy` skips it,
+/// the copy is discarded and the source is kept.
+fn publish_copy(
+    temp_path: &Path,
+    source: &Path,
+    destination: &Path,
+    policy: OverwritePolicy,
+) -> io::Result<MoveResult> {
+    match safe_rename(temp_path, destination, policy)? {
+        RenameOutcome::SkippedExisting => {
+            let _ = fs::remove_file(temp_path);
+            Ok(MoveResult::SkippedExisting)
+        }
+        RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => {
+            fs::remove_file(source)?;
+            Ok(MoveResult::CopiedAndRemoved)
+        }
+    }
 }
 
 /// Recursively remove empty subdirectories beneath `root` without following symlinks or deleting `root`.
@@ -1379,6 +1391,27 @@ mod test_move_file_by_copy {
         assert!(!source.exists());
         assert_eq!(fs::metadata(&destination).unwrap().len(), 3 * 1024 * 1024 + 17);
         assert_eq!(tree.files(), vec!["target/video.mkv"]);
+    }
+
+    #[test]
+    fn publishing_over_a_destination_that_appeared_keeps_the_source() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/link.txt", "source");
+        let copy = tree.file_with("target/link.txt.move-tmp", "copy");
+        let destination = tree.file_with("target/link.txt", "appeared meanwhile");
+
+        let result = publish_copy(&copy, &source, &destination, OverwritePolicy::Skip).unwrap();
+
+        assert_eq!(result, MoveResult::SkippedExisting);
+        assert_eq!(
+            tree.snapshot(),
+            vec![
+                "source/",
+                "source/link.txt: source",
+                "target/",
+                "target/link.txt: appeared meanwhile",
+            ]
+        );
     }
 
     #[test]
