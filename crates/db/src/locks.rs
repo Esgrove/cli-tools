@@ -200,10 +200,10 @@ impl ActiveLockStore {
         let tx = sqlite::immediate_transaction(&mut connection)?;
         prune_stale_locks(&tx, now, &self.hostname)?;
 
+        // A path held by another guard of this same store is locked too.
+        // Guards release their rows by owner and path, so granting it twice would let one release unlock the other.
         for key in &normalized_paths {
-            if let Some(existing) = query_lock(&tx, key)?
-                && existing.owner_id != self.owner_id
-            {
+            if let Some(existing) = query_lock(&tx, key)? {
                 tx.commit().context("Failed to commit stale-lock cleanup")?;
                 return Ok(AcquireOutcome::AlreadyLocked(existing));
             }
@@ -713,6 +713,32 @@ mod test_active_locks {
         assert!(owner_two.is_locked_by_other(&file).unwrap().is_none());
         let acquired_after = owner_two.try_acquire(&[file], "rename").unwrap();
         assert!(matches!(acquired_after, AcquireOutcome::Acquired(_)));
+    }
+
+    #[test]
+    fn guards_of_one_store_exclude_each_other() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cli-tools.db");
+        let shared = dir.path().join("shared.mp4");
+        let other = dir.path().join("other.jpg");
+        std::fs::write(&shared, b"video").unwrap();
+        let store = ActiveLockStore::open_at(db_path.clone(), "thumbs").unwrap();
+        let other_tool = ActiveLockStore::open_at(db_path, "vres").unwrap();
+
+        let first = match store.try_acquire(std::slice::from_ref(&shared), "thumbnail").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(info) => panic!("unexpected lock: {info:?}"),
+        };
+        let second = store.try_acquire(&[shared.clone(), other], "thumbnail").unwrap();
+        assert!(
+            matches!(second, AcquireOutcome::AlreadyLocked(_)),
+            "a second overlapping guard of the same store must not be granted"
+        );
+        drop(second);
+
+        assert!(other_tool.is_locked_by_other(&shared).unwrap().is_some());
+        drop(first);
+        assert!(other_tool.is_locked_by_other(&shared).unwrap().is_none());
     }
 
     #[test]
