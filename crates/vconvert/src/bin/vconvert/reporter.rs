@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cli_tools_common::{PathChange, print_error, print_yellow};
@@ -24,6 +24,10 @@ use crate::logger::FileLogger;
 const PROGRESS_BAR_CHARS: &str = "=>-";
 const PROGRESS_BAR_TEMPLATE: &str = "[{elapsed_precise}] {bar:80.magenta/blue} {pos}/{len} {percent}%";
 
+/// Completed renames and removals of a run, shared with the Ctrl+C handler
+/// so a forced exit can still apply them to the filefind index.
+pub type SharedPathChanges = Arc<Mutex<Vec<PathChange>>>;
+
 /// Prints the progress of a run and writes it to the log file.
 pub struct Reporter {
     verbose: bool,
@@ -34,32 +38,31 @@ pub struct Reporter {
     /// Sources whose output already exists, listed after the analysis in verbose mode.
     duplicate_pairs: Mutex<Vec<(PathBuf, PathBuf)>>,
     /// Completed renames and removals, applied to the filefind index after the run.
-    path_changes: Mutex<Vec<PathChange>>,
+    path_changes: SharedPathChanges,
 }
 
 impl Reporter {
-    /// Reporter for the run configured by `config`, logging to `logger`.
-    pub(crate) const fn new(config: &Config, logger: FileLogger) -> Self {
+    /// Reporter for the run configured by `config`, logging to `logger` and recording changes in `path_changes`.
+    pub(crate) const fn new(config: &Config, logger: FileLogger, path_changes: SharedPathChanges) -> Self {
         Self {
             verbose: config.verbose,
             dry_run: config.options.dry_run,
             logger,
             progress_bar: Mutex::new(None),
             duplicate_pairs: Mutex::new(Vec::new()),
-            path_changes: Mutex::new(Vec::new()),
+            path_changes,
         }
     }
 
     /// Take the completed renames and removals reported so far.
+    #[cfg(test)]
     pub(crate) fn take_path_changes(&self) -> Vec<PathChange> {
-        std::mem::take(&mut *self.path_changes.lock().unwrap_or_else(PoisonError::into_inner))
+        take_shared_path_changes(&self.path_changes)
     }
 
     /// Apply the completed renames and removals to the user's filefind index.
     pub(crate) fn update_filefind_index(&self) {
-        for warning in filefind_common::update_default_index(&self.take_path_changes()) {
-            print_yellow!("Could not update the filefind index: {warning}");
-        }
+        apply_path_changes(&self.path_changes);
     }
 
     /// Log the run statistics, and print why processing stopped early and the run summary.
@@ -588,6 +591,17 @@ fn print_run_summary(stats: &RunStats) {
     );
 }
 
+/// Take the changes recorded so far, leaving the shared list empty.
+fn take_shared_path_changes(path_changes: &Mutex<Vec<PathChange>>) -> Vec<PathChange> {
+    std::mem::take(&mut *path_changes.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Apply the recorded renames and removals to the user's filefind index and print any warnings.
+pub fn apply_path_changes(path_changes: &Mutex<Vec<PathChange>>) {
+    for warning in filefind_common::update_default_index(&take_shared_path_changes(path_changes)) {
+        print_yellow!("Could not update the filefind index: {warning}");
+    }
+}
 #[cfg(test)]
 mod test_summary_branches {
     use super::*;
@@ -688,7 +702,7 @@ mod test_reporter_events {
             verbose,
             ..Config::default()
         };
-        (log_file, Reporter::new(&config, logger))
+        (log_file, Reporter::new(&config, logger, SharedPathChanges::default()))
     }
 
     fn processable() -> ProcessableFile {
@@ -816,6 +830,21 @@ mod test_reporter_events {
                 PathChange::moved_file("Movie.mkv", "Movie.x265.mkv"),
                 PathChange::removed_file("Original.avi"),
             ]
+        );
+        assert_eq!(reporter.take_path_changes(), Vec::new());
+    }
+
+    #[test]
+    fn changes_are_visible_through_the_shared_handle_for_a_forced_exit() {
+        let (_log_file, logger) = FileLogger::temporary();
+        let shared = SharedPathChanges::default();
+        let reporter = Reporter::new(&Config::default(), logger, Arc::clone(&shared));
+
+        reporter.file_renamed(Path::new("Movie.mkv"), Path::new("Movie.x265.mkv"));
+
+        assert_eq!(
+            take_shared_path_changes(&shared),
+            vec![PathChange::moved_file("Movie.mkv", "Movie.x265.mkv")]
         );
         assert_eq!(reporter.take_path_changes(), Vec::new());
     }

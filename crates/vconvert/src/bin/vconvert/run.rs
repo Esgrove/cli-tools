@@ -12,12 +12,13 @@ use colored::Colorize;
 use crate::cli::{DatabaseMode, clean_scan_cache, clear_database, list_extensions, show_database_contents};
 use crate::config::Config;
 use crate::logger::FileLogger;
-use crate::reporter::Reporter;
+use crate::reporter::{Reporter, SharedPathChanges};
 
 /// Run the mode selected by the config.
 ///
 /// Setting the abort flag stops a conversion run after the current file.
-pub fn run(config: &Config, abort_flag: &AtomicBool) -> Result<()> {
+/// Completed renames and removals are recorded in `path_changes` until they are applied to the filefind index.
+pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathChanges) -> Result<()> {
     match config.database_mode {
         Some(DatabaseMode::Clear) => Database::open_default().and_then(|database| clear_database(&database)),
         Some(DatabaseMode::Show) => {
@@ -33,11 +34,11 @@ pub fn run(config: &Config, abort_flag: &AtomicBool) -> Result<()> {
         }
         Some(DatabaseMode::Process) => {
             let logger = create_logger(config)?;
-            run_from_database(config, logger, abort_flag)
+            run_from_database(config, logger, abort_flag, path_changes)
         }
         None => {
             let logger = create_logger(config)?;
-            run_scan(config, logger, abort_flag)
+            run_scan(config, logger, abort_flag, path_changes)
         }
     }
 }
@@ -53,7 +54,12 @@ fn create_logger(config: &Config) -> Result<FileLogger> {
 }
 
 /// Scan the input paths and process the files found.
-fn run_scan(config: &Config, logger: FileLogger, abort_flag: &AtomicBool) -> Result<()> {
+fn run_scan(
+    config: &Config,
+    logger: FileLogger,
+    abort_flag: &AtomicBool,
+    path_changes: &SharedPathChanges,
+) -> Result<()> {
     let mut database = if config.options.dry_run {
         match Database::open_read_only()? {
             Some(existing) => existing,
@@ -66,7 +72,7 @@ fn run_scan(config: &Config, logger: FileLogger, abort_flag: &AtomicBool) -> Res
         println!("Database: {}", Database::path().display());
     }
 
-    let reporter = Reporter::new(config, logger);
+    let reporter = Reporter::new(config, logger, std::sync::Arc::clone(path_changes));
     let converter = VideoConvert::new(config.options.clone(), &reporter);
     let result = converter.run(&mut database, abort_flag);
     reporter.update_filefind_index();
@@ -80,7 +86,12 @@ fn run_scan(config: &Config, logger: FileLogger, abort_flag: &AtomicBool) -> Res
 }
 
 /// Process the pending files stored in the database, then show what remains there.
-fn run_from_database(config: &Config, logger: FileLogger, abort_flag: &AtomicBool) -> Result<()> {
+fn run_from_database(
+    config: &Config,
+    logger: FileLogger,
+    abort_flag: &AtomicBool,
+    path_changes: &SharedPathChanges,
+) -> Result<()> {
     let mut database = if config.options.dry_run {
         let Some(existing) = Database::open_read_only()? else {
             println!("No pending files in database matching filters");
@@ -91,7 +102,7 @@ fn run_from_database(config: &Config, logger: FileLogger, abort_flag: &AtomicBoo
         Database::open_default()?
     };
 
-    let reporter = Reporter::new(config, logger);
+    let reporter = Reporter::new(config, logger, std::sync::Arc::clone(path_changes));
     let converter = VideoConvert::new(config.options.clone(), &reporter);
     let result = converter.run_from_database(&mut database, abort_flag);
     reporter.update_filefind_index();
