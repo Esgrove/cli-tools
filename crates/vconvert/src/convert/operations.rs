@@ -70,7 +70,7 @@ impl VideoConvert<'_> {
         position: FilePosition,
         abort_flag: &AtomicBool,
     ) -> (ProcessResult, Option<VideoInfo>) {
-        if self.options.movie_mode {
+        if file.movie_mode {
             return self.mux_movie_streams(file, position, Operation::Remux, abort_flag);
         }
         let input = &file.file.path;
@@ -154,7 +154,7 @@ impl VideoConvert<'_> {
         let info = &file.info;
         let extension = &file.file.extension;
 
-        let quality_level = if self.options.movie_mode {
+        let quality_level = if file.movie_mode {
             info.quality_level().saturating_sub(2)
         } else {
             info.quality_level()
@@ -174,7 +174,7 @@ impl VideoConvert<'_> {
                 Err(error) => return (failed(format!("Failed to stage conversion output: {error}")), None),
             }
         };
-        let subtitle_files = if self.options.movie_mode {
+        let subtitle_files = if file.movie_mode {
             file.subtitle_files.as_slice()
         } else {
             &[]
@@ -185,7 +185,7 @@ impl VideoConvert<'_> {
                 command_output,
                 quality_level,
                 copy_audio,
-                self.options.movie_mode,
+                file.movie_mode,
                 subtitle_files,
                 info.bit_depth,
                 self.options.encoder,
@@ -239,7 +239,7 @@ impl VideoConvert<'_> {
             );
         }
 
-        if self.options.movie_mode
+        if file.movie_mode
             && let Err(error) = validate_movie_subtitles(input, staged.path(), subtitle_files)
         {
             return (failed(error.to_string()), None);
@@ -417,7 +417,7 @@ impl VideoConvert<'_> {
                 .map_err(|error| format!("Failed to execute ffmpeg (retry): {error}"))?;
         }
 
-        if !status.success() && conversion_options.copy_audio() && !self.options.movie_mode {
+        if !status.success() && conversion_options.copy_audio() && !conversion_options.movie_mode() {
             if abort_flag.load(Ordering::SeqCst) {
                 return Err("Conversion aborted".to_string());
             }

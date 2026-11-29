@@ -128,12 +128,10 @@ impl<'a> ClassificationRequest<'a> {
         if self.output_exists(&file, &output_path) {
             return self.output_exists_result(file, output_path);
         }
-        AnalysisResult::NeedsSubtitleMux(ProcessableFile::new(
-            file,
-            self.info.clone(),
-            output_path,
-            self.subtitle_files,
-        ))
+        AnalysisResult::NeedsSubtitleMux(
+            ProcessableFile::new(file, self.info.clone(), output_path, self.subtitle_files)
+                .with_movie_mode(self.movie_mode),
+        )
     }
 
     /// Return the target-container result when the file is already in a target codec.
@@ -221,7 +219,8 @@ impl<'a> ClassificationRequest<'a> {
             return self.output_exists_result(file, output_path);
         }
 
-        let processable = ProcessableFile::new(file, self.info.clone(), output_path, self.subtitle_files);
+        let processable = ProcessableFile::new(file, self.info.clone(), output_path, self.subtitle_files)
+            .with_movie_mode(self.movie_mode);
         if is_target_codec {
             AnalysisResult::NeedsRemux(processable)
         } else {

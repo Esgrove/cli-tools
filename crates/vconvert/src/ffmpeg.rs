@@ -125,6 +125,11 @@ impl<'a> ConversionOptions<'a> {
         self.copy_audio
     }
 
+    /// Return whether the conversion keeps the movie mode streams.
+    pub(crate) const fn movie_mode(&self) -> bool {
+        self.movie_mode
+    }
+
     /// Return options configured for CPU filtering instead of CUDA filtering.
     pub(crate) const fn without_cuda_filters(mut self) -> Self {
         self.use_cuda_filters = false;
