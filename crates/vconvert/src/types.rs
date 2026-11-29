@@ -458,6 +458,20 @@ impl VideoInfo {
         })
     }
 
+    /// Return whether every field that a fresh ffprobe result must have is present.
+    ///
+    /// A cache entry written by another tool can lack a duration or a bitrate,
+    /// which the probe of `vconvert` would reject and which disables the output duration check.
+    pub(crate) fn has_complete_metadata(&self) -> bool {
+        !self.codec.is_empty()
+            && self.bitrate_kbps > 0
+            && self.duration > 0.0
+            && self.width > 0
+            && self.height > 0
+            && self.bit_depth >= 8
+            && (1.0..=240.0).contains(&self.frames_per_second)
+    }
+
     /// Determine quality level based on equivalent 16:9 height and bitrate.
     /// Quality level 1 to 51, lower is better quality and bigger file size.
     pub(crate) fn quality_level(&self) -> u8 {

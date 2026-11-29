@@ -189,8 +189,57 @@ impl VideoConvert<'_> {
 /// Return whether a cached scan entry is complete and still matches `file`'s size and modification time.
 fn is_usable_scan_cache_entry(cached_info: &VideoInfo, cached_mtime: i64, file: &VideoFile) -> bool {
     cached_info.size_bytes == file.size_bytes
-        && cached_info.bit_depth >= 8
-        && (1.0..=240.0).contains(&cached_info.frames_per_second)
+        && cached_info.has_complete_metadata()
         && cached_mtime != 0
         && cached_mtime == file_modified_time_ns(&file.path)
+}
+
+#[cfg(test)]
+mod test_scan_cache_entry {
+    use super::*;
+
+    /// A complete cached entry for the given file.
+    fn complete_info(size_bytes: u64) -> VideoInfo {
+        VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 8_000,
+            size_bytes,
+            duration: 60.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn entries_missing_metadata_that_a_probe_requires_are_not_used() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mkv");
+        std::fs::write(&path, b"video").unwrap();
+        let file = VideoFile::new_with_metadata(&path);
+        let mtime = file_modified_time_ns(&path);
+        assert!(is_usable_scan_cache_entry(
+            &complete_info(file.size_bytes),
+            mtime,
+            &file
+        ));
+
+        let incomplete: [fn(&mut VideoInfo); 5] = [
+            |info| info.duration = 0.0,
+            |info| info.bitrate_kbps = 0,
+            |info| info.codec.clear(),
+            |info| info.width = 0,
+            |info| info.height = 0,
+        ];
+        for (number, make_incomplete) in incomplete.iter().enumerate() {
+            let mut info = complete_info(file.size_bytes);
+            make_incomplete(&mut info);
+            assert!(
+                !is_usable_scan_cache_entry(&info, mtime, &file),
+                "incomplete entry {number} was used"
+            );
+        }
+    }
 }
