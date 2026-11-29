@@ -35,6 +35,7 @@ windows = { workspace = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+serde_json = { workspace = true }
 dunce = { workspace = true }
 tempfile = { workspace = true }
 

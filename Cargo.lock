@@ -1615,6 +1615,7 @@ dependencies = [
  "futures",
  "notify",
  "rayon",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
