@@ -1,14 +1,12 @@
-//! End to end tests for the `vconvert` binary with fake `ffmpeg` and `ffprobe` scripts.
+//! End to end tests for the `vconvert` binary with fake `ffmpeg` and `ffprobe` tools.
 //!
-//! The scripts are put first on the child process `PATH` and `HOME` points at a temporary directory,
+//! The fake tools are put first on the child process `PATH` and `HOME` points at a temporary directory,
 //! so the tests never touch real media, the user config, or the user database.
-#![cfg(unix)]
-
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use cli_tools_common::test_support::{fake_tool, unstartable_tool};
 use tempfile::TempDir;
 
 /// Fake `ffprobe` that reports HEVC for files containing "hevc" and fails for empty files.
@@ -62,9 +60,7 @@ impl Sandbox {
     }
 
     fn write_script(&self, name: &str, contents: &str) {
-        let path = self.root.path().join("bin").join(name);
-        fs::write(&path, contents).expect("write script");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make script executable");
+        fake_tool(&self.root.path().join("bin"), name, contents);
     }
 
     /// Run `vconvert` with the fake tools first on `PATH`.
@@ -185,7 +181,8 @@ fn a_remux_with_an_empty_output_keeps_the_original() {
 
 #[test]
 fn a_forced_remux_that_cannot_start_preserves_the_existing_output() {
-    let sandbox = Sandbox::new("#!/no-such-vconvert-test-interpreter\n");
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    unstartable_tool(&sandbox.root.path().join("bin"), "ffmpeg");
     let original = sandbox.videos().join("show.mkv");
     let prior_output = sandbox.videos().join("show.x265.mp4");
     fs::write(&original, b"hevc new source").unwrap();
@@ -297,11 +294,14 @@ fn non_movie_conversion_in_mixed_database_queue_keeps_its_sidecars() {
     for sidecar in [&movie_sidecar, &english, &finnish] {
         fs::write(sidecar, b"unembedded subtitle data").unwrap();
     }
-    let scan = sandbox.run(&["--movie", "--skip-remux", "--skip-convert"]);
-    assert!(scan.status.success());
+    let movie_scan = sandbox.run(&["--movie", "--skip-remux", "--skip-convert", "--include", "Film"]);
+    assert!(movie_scan.status.success(), "{movie_scan:?}");
+    let normal_scan = sandbox.run(&["--skip-remux", "--skip-convert", "--include", "Show"]);
+    assert!(normal_scan.status.success(), "{normal_scan:?}");
 
-    let replay = sandbox.run(&["--from-db", "--delete"]);
-    assert!(replay.status.success());
+    // Each row keeps the mode of the scan that saved it, whatever the replay command line says.
+    let replay = sandbox.run(&["--from-db", "--movie", "--delete"]);
+    assert!(replay.status.success(), "{replay:?}");
     assert!(sandbox.videos().join("Show.x265.mp4").exists());
     assert_eq!(
         fs::read(english).ok().as_deref(),
@@ -315,6 +315,29 @@ fn non_movie_conversion_in_mixed_database_queue_keeps_its_sidecars() {
     assert_eq!(
         fs::read_to_string(sandbox.videos().join("Film.x265.mkv")).unwrap(),
         "hevc\nsubtitle=eng\n"
+    );
+}
+
+#[test]
+fn a_saved_movie_conversion_embeds_its_sidecars_in_a_database_run() {
+    let sandbox = Sandbox::new(MOVIE_FFMPEG);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+    let original = sandbox.videos().join("Film.mkv");
+    let english = sandbox.videos().join("Film.English.srt");
+    let finnish = sandbox.videos().join("Film.Finnish.srt");
+    fs::write(&original, b"h264 original video with plenty of data to compress").unwrap();
+    fs::write(&english, b"English subtitles").unwrap();
+    fs::write(&finnish, b"Finnish subtitles").unwrap();
+    let scan = sandbox.run(&["--movie", "--skip-remux", "--skip-convert"]);
+    assert!(scan.status.success(), "{scan:?}");
+
+    let replay = sandbox.run(&["--from-db", "--delete"]);
+
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(file_names(&sandbox.videos()), ["Film.x265.mkv"]);
+    assert_eq!(
+        fs::read_to_string(sandbox.videos().join("Film.x265.mkv")).unwrap(),
+        "hevc\nsubtitle=eng\nsubtitle=fin\n"
     );
 }
 
@@ -354,6 +377,8 @@ fn opt_in_duplicate_deletion_accepts_a_closely_matching_duration_and_refuses_tru
     );
 }
 
+/// Sends SIGINT with `kill`, which has no Windows counterpart for a child process.
+#[cfg(unix)]
 #[test]
 fn forced_abort_during_retry_leaves_pending_work_retryable() {
     use std::io::{BufRead, BufReader};
