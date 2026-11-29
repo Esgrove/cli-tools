@@ -329,9 +329,26 @@ pub fn sanitize_log_line(raw: &str) -> String {
     strip_ansi_codes(last_segment).trim_end().to_owned()
 }
 
+/// Resolve the executable to spawn for `program`.
+///
+/// On Windows, `Command::new` searches the system directories before `PATH`,
+/// so a bare `bash` starts the WSL launcher in `System32` instead of the Git Bash that `PATH` lists first.
+/// A bare name is therefore looked up on `PATH` in order,
+/// falling back to the name itself so a missing program still fails with the usual spawn error.
+/// Other platforms already search `PATH` in order and use `program` as is.
+pub fn resolve_program(program: &str) -> PathBuf {
+    #[cfg(windows)]
+    if Path::new(program).components().count() == 1
+        && let Some(found) = find_command(program)
+    {
+        return found;
+    }
+    PathBuf::from(program)
+}
+
 /// Build a `Command` from `spec` with its working directory and environment overrides applied.
 fn build_command(spec: &CommandSpec) -> Command {
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(resolve_program(&spec.program));
     cmd.args(&spec.args).current_dir(&spec.cwd);
     for &key in CARGO_RUN_ENV_VARS {
         cmd.env_remove(key);
@@ -347,7 +364,7 @@ fn build_command(spec: &CommandSpec) -> Command {
 
 /// Build the `pipe_through` child command inheriting `spec`'s working directory and environment overrides.
 fn build_pipe_command(pipe_program: &str, pipe_args: &[String], spec: &CommandSpec) -> Command {
-    let mut pipe_cmd = Command::new(pipe_program);
+    let mut pipe_cmd = Command::new(resolve_program(pipe_program));
     pipe_cmd
         .args(pipe_args)
         .current_dir(&spec.cwd)
@@ -622,5 +639,36 @@ mod test_read_log_tail {
         let tail = read_log_tail(&path, 2);
 
         assert_eq!(tail, vec!["bad \u{fffd} byte".to_string(), "last line".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod test_resolve_program {
+    use super::*;
+
+    #[test]
+    fn keeps_a_path_with_separators_as_is() {
+        let program = Path::new("scripts").join("tool.sh");
+
+        let resolved = resolve_program(&program.to_string_lossy());
+
+        assert_eq!(resolved, program);
+    }
+
+    #[test]
+    fn keeps_a_missing_bare_name_so_the_spawn_error_names_it() {
+        assert_eq!(
+            resolve_program("xtask-missing-program-name"),
+            PathBuf::from("xtask-missing-program-name")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_a_bare_name_to_the_first_match_on_path() {
+        let resolved = resolve_program("cargo");
+
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert_eq!(Some(resolved), find_command("cargo"));
     }
 }
