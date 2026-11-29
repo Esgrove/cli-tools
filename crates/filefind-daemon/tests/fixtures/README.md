@@ -19,6 +19,8 @@ uv run --script usn_capture.py info G captures/info_G.bin
 uv run --script usn_capture.py enumerate G captures/enum_G.bin
 uv run --script usn_capture.py journal G captures/usn_G.bin
 uv run --script usn_capture.py journal C captures/usn_C_v3.bin --max-version 3
+# Watcher events of shares while files are moved, from the repository root, for 15 minutes
+cargo run --example watch_capture -- --output crates/filefind-daemon/tests/fixtures/capture/captures/watch.jsonl --seconds 900 Z:\DATA
 # Report same-drive and cross-drive moves to choose selections from
 uv run --script find_moves.py --captures captures G M S
 # Build every fixture, or only some with --only
@@ -41,7 +43,7 @@ from the repository root, or with `cargo run --bin xtask -- python-checks`.
 
 ## Format
 
-Each file is a sequence of buffers.
+Each `.bin` file is a sequence of buffers.
 Every buffer is stored as its little-endian `u32` byte length followed by the bytes `DeviceIoControl` returned:
 an 8-byte header and the packed records.
 
@@ -61,6 +63,29 @@ repacked into buffers of at most 64 KiB whose header is the USN after their last
 The cross-drive move is a copy followed by a delete, as every move between volumes is:
 on the destination each photo is created, extended, given its original timestamps, and closed,
 and the source deletes follow about five minutes later, the contents before their folders.
+
+## TeraCopy moves and rename batches
+
+Videos moved with `TeraCopy` between two local drives and a Samba share,
+and renamed in batches on a local drive and on the share, captured the same evening.
+
+| File                                | Source                                  | Contents                                                                  |
+|-------------------------------------|-----------------------------------------|---------------------------------------------------------------------------|
+| `usn_s_videos_moved_to_g.bin`       | `FSCTL_READ_USN_JOURNAL` on the second drive | 106 records: 35 videos deleted after their copy to the photo drive   |
+| `usn_g_videos_moved_from_s.bin`     | `FSCTL_READ_USN_JOURNAL` on the photo drive  | 226 records: the same videos copied in                               |
+| `usn_s_videos_moved_to_z.bin`       | `FSCTL_READ_USN_JOURNAL` on the second drive | 103 records: 23 videos deleted after their copy to the share         |
+| `watch_z_videos_moved_from_s.jsonl` | `watch_capture` on the share            | 173 events: the same videos created and written on the share             |
+| `watch_z_renames.jsonl`             | `watch_capture` on the share            | 400 consecutive events of a batch of in-place renames, with a folder renamed only in letter case |
+| `usn_s_video_renames.bin`           | `FSCTL_READ_USN_JOURNAL` on the second drive | 129 records: 40 videos renamed within their folders, many three times |
+
+`TeraCopy` creates each copy under its final name, writes it, sets its timestamps,
+and on the second drive also writes an alternate data stream, before it deletes the source.
+NTFS reuses the MFT record of each deleted source at once for the next file copied onto that drive,
+so the delete and the create of one reference often land in the same journal read.
+The watcher files are JSON lines of the `watch_capture` example, one event per line,
+with the time in milliseconds after the first event, the event kind, and the paths.
+A Samba share of a second NAS, mapped as another drive letter,
+rejected change notifications with Win32 error 58, so it has no watcher capture.
 
 ## Journal and enumeration files
 

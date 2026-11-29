@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import struct
 import sys
 import tomllib
@@ -31,6 +32,7 @@ from ntfs_records import (
     USN_REASON_FILE_CREATE,
     USN_REASON_FILE_DELETE,
     USN_REASON_RENAME_NEW_NAME,
+    USN_REASON_RENAME_OLD_NAME,
     UsnRecord,
     ancestors,
     capture_buffers,
@@ -40,6 +42,7 @@ from ntfs_records import (
     resolve_path,
     split_records,
     subtree,
+    units_to_text,
     write_fixture,
 )
 from sanitize import KEPT_NAMES, NameSanitizer
@@ -54,6 +57,9 @@ BUFFER_LIMIT = 64 * 1024
 # References of the `$Extend` directory and of `$Extend\$Deleted`, which enumeration never returns.
 METADATA_PARENTS = (11, 29)
 JOURNAL_DATA_FRAME = 1
+# NTFS timestamps count 100 nanosecond intervals.
+FILETIME_PER_SECOND = 10_000_000
+VIDEO_EXTENSIONS = ["mp4", "mkv", "avi", "mov", "m4v", "wmv", "webm"]
 
 FILE_ATTRIBUTE_HIDDEN = 0x2
 FILE_ATTRIBUTE_SYSTEM = 0x4
@@ -267,14 +273,147 @@ def mft_sample(context: BuildContext, spec: dict[str, Any]) -> list[bytes]:
     return pack_records(records, next_reference_header, context.sanitizer)
 
 
-BUILDERS: dict[str, Callable[[BuildContext, dict[str, Any]], list[bytes]]] = {
+def window_records(context: BuildContext, capture: str, window_minutes: int | None) -> list[UsnRecord]:
+    """The journal records of a capture, only those of the last `window_minutes` before its end when given."""
+    records = capture_records(context.capture(capture))
+    if not records or window_minutes is None:
+        return records
+    end = records[-1].timestamp
+    return [record for record in records if end - record.timestamp < window_minutes * 60 * FILETIME_PER_SECOND]
+
+
+def has_extension(name: str, extensions: list[str]) -> bool:
+    """Return whether `name` ends with one of the `extensions`, ignoring case."""
+    return "." in name and name.rsplit(".", 1)[-1].casefold() in extensions
+
+
+def file_name(path: str) -> str:
+    """The last component of a watcher event path."""
+    return path.replace("/", "\\").rsplit("\\", 1)[-1]
+
+
+def read_watch_events(path: Path) -> list[dict[str, Any]]:
+    """The events of a watcher capture written by the `watch_capture` example."""
+    with path.open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def moved_names(context: BuildContext, spec: dict[str, Any], *, arriving: bool) -> set[str]:
+    """Names of files that arrive on, or leave, the other side of a move, folded to lower case."""
+    extensions = spec.get("extensions", VIDEO_EXTENSIONS)
+    other = spec["other"]
+    if other.endswith(".jsonl"):
+        kind = "create" if arriving else "remove"
+        return {
+            file_name(path).casefold()
+            for event in read_watch_events(context.capture(other))
+            if event["kind"] == kind
+            for path in event["paths"]
+            if has_extension(file_name(path), extensions)
+        }
+    reason = USN_REASON_FILE_CREATE if arriving else USN_REASON_FILE_DELETE
+    return {
+        record.name.casefold()
+        for record in window_records(context, other, spec.get("window_minutes"))
+        if record.has_reason(reason) and has_extension(record.name, extensions)
+    }
+
+
+def journal_moved_files(context: BuildContext, spec: dict[str, Any]) -> list[bytes]:
+    """
+    Every journal record of the files moved between this drive and `other`, matched by name.
+
+    The source side holds the files deleted here and created on the other side,
+    and the target side the files created here and deleted on the other side.
+    """
+    extensions = spec.get("extensions", VIDEO_EXTENSIONS)
+    records = window_records(context, spec["capture"], spec.get("window_minutes"))
+    leaving = spec["side"] == "source"
+    reason = USN_REASON_FILE_DELETE if leaving else USN_REASON_FILE_CREATE
+    own = {
+        record.name.casefold(): record.file_reference
+        for record in records
+        if record.has_reason(reason) and has_extension(record.name, extensions)
+    }
+    matched = sorted(set(own) & moved_names(context, spec, arriving=leaving))
+    references = {own[name] for name in matched[: spec.get("limit", len(matched))]}
+    selected = [record for record in records if record.file_reference in references]
+    return pack_records(selected, next_usn_header, context.sanitizer)
+
+
+def journal_renamed_files(context: BuildContext, spec: dict[str, Any]) -> list[bytes]:
+    """Every journal record of the first `limit` files renamed within their folder, in journal order."""
+    extensions = spec.get("extensions", VIDEO_EXTENSIONS)
+    records = window_records(context, spec["capture"], spec.get("window_minutes"))
+    old_parents: dict[int, int] = {}
+    renamed: list[int] = []
+    for record in records:
+        if record.has_reason(USN_REASON_RENAME_OLD_NAME) and has_extension(record.name, extensions):
+            old_parents[record.file_reference] = record.parent_reference
+        elif (
+            record.has_reason(USN_REASON_RENAME_NEW_NAME)
+            and old_parents.get(record.file_reference) == record.parent_reference
+            and record.file_reference not in renamed
+        ):
+            renamed.append(record.file_reference)
+    references = set(renamed[: spec.get("limit", len(renamed))])
+    selected = [record for record in records if record.file_reference in references]
+    return pack_records(selected, next_usn_header, context.sanitizer)
+
+
+def sanitize_path(sanitizer: NameSanitizer, path: str) -> str:
+    """Sanitize every component of a watcher event path except the drive."""
+    drive, *components = path.replace("/", "\\").split("\\")
+    sanitized = []
+    for component in components:
+        units = struct.unpack(
+            f"<{len(component.encode('utf-16-le', 'surrogatepass')) // 2}H",
+            component.encode("utf-16-le", "surrogatepass"),
+        )
+        sanitized.append(units_to_text(sanitizer.sanitize_units(units)) if component else component)
+    return "\\".join([drive, *sanitized])
+
+
+def watcher_events(context: BuildContext, spec: dict[str, Any]) -> str:
+    """Watcher events as JSON lines, a contiguous slice or the events of files that moved here, with sanitized paths."""
+    events = read_watch_events(context.capture(spec["capture"]))
+    if "event_range" in spec:
+        start, end = spec["event_range"]
+        selected = events[start:end]
+    else:
+        names = moved_names(context, spec, arriving=False)
+        selected = [event for event in events if any(file_name(path).casefold() in names for path in event["paths"])]
+    selected = [event for event in selected if event["kind"] != "error"]
+    if not selected:
+        message = "no watcher events selected"
+        raise ValueError(message)
+    first = selected[0]["milliseconds"]
+    lines = [
+        json.dumps(
+            {
+                "milliseconds": event["milliseconds"] - first,
+                "kind": event["kind"],
+                "paths": [sanitize_path(context.sanitizer, path) for path in event["paths"]],
+                "need_rescan": event.get("need_rescan", False),
+            },
+            ensure_ascii=False,
+        )
+        for event in selected
+    ]
+    return "\n".join(lines) + "\n"
+
+
+BUILDERS: dict[str, Callable[[BuildContext, dict[str, Any]], list[bytes] | str]] = {
     "journal-reads": journal_reads,
     "journal-records": journal_records,
     "journal-copy": journal_copy,
     "journal-delete": journal_delete,
     "journal-info": journal_info,
+    "journal-moved-files": journal_moved_files,
+    "journal-renamed-files": journal_renamed_files,
     "mft-trees": mft_trees,
     "mft-sample": mft_sample,
+    "watcher-events": watcher_events,
 }
 
 
@@ -297,13 +436,17 @@ def main() -> None:
     arguments.output.mkdir(parents=True, exist_ok=True)
     for fixture in fixtures:
         try:
-            buffers = BUILDERS[fixture["kind"]](context, fixture)
+            content = BUILDERS[fixture["kind"]](context, fixture)
         except (FileNotFoundError, ValueError, IndexError) as error:
             sys.exit(f"{fixture['file']}: {error}")
         path = arguments.output / fixture["file"]
-        write_fixture(path, buffers)
-        records = sum(len(list(split_records(buffer))) for buffer in buffers)
-        print(f"{path.name}: {len(buffers)} buffers, {records} records, {path.stat().st_size} bytes")
+        if isinstance(content, str):
+            path.write_text(content, encoding="utf-8", newline="\n")
+            print(f"{path.name}: {content.count(chr(10))} events, {path.stat().st_size} bytes")
+            continue
+        write_fixture(path, content)
+        records = sum(len(list(split_records(buffer))) for buffer in content)
+        print(f"{path.name}: {len(content)} buffers, {records} records, {path.stat().st_size} bytes")
 
 
 if __name__ == "__main__":

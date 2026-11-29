@@ -52,6 +52,53 @@ kind = "journal-delete"
 capture = "usn_G.bin"
 top = 5157
 
+# Videos moved with TeraCopy and renamed in batches, captured on 2026-11-29 within the last 70 minutes.
+# The watch.jsonl capture comes from the watch_capture example watching Z:\DATA.
+
+[[fixture]]
+file = "usn_s_videos_moved_to_g.bin"
+kind = "journal-moved-files"
+capture = "usn_S.bin"
+side = "source"
+other = "usn_G.bin"
+window_minutes = 70
+
+[[fixture]]
+file = "usn_g_videos_moved_from_s.bin"
+kind = "journal-moved-files"
+capture = "usn_G.bin"
+side = "target"
+other = "usn_S.bin"
+window_minutes = 70
+
+[[fixture]]
+file = "usn_s_videos_moved_to_z.bin"
+kind = "journal-moved-files"
+capture = "usn_S.bin"
+side = "source"
+other = "watch.jsonl"
+window_minutes = 70
+
+[[fixture]]
+file = "watch_z_videos_moved_from_s.jsonl"
+kind = "watcher-events"
+capture = "watch.jsonl"
+other = "usn_S.bin"
+window_minutes = 70
+
+[[fixture]]
+file = "watch_z_renames.jsonl"
+kind = "watcher-events"
+capture = "watch.jsonl"
+event_range = [6187, 6587]
+
+[[fixture]]
+file = "usn_s_video_renames.bin"
+kind = "journal-renamed-files"
+capture = "usn_S.bin"
+window_minutes = 70
+limit = 40
+
 # Enumeration samples.
 
 [[fixture]]
