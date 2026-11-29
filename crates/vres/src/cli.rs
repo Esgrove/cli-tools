@@ -417,8 +417,17 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
     let mut results = Vec::with_capacity(files.len());
     let mut cache_misses: Vec<ProbeCandidate> = Vec::new();
 
-    for path in files {
-        let fingerprint = fingerprint_file(&path).ok();
+    // Fingerprint every file in parallel first, since each fingerprint reads file metadata.
+    // The collected list keeps the input order for the cache lookup below.
+    let fingerprinted: Vec<ProbeCandidate> = files
+        .into_par_iter()
+        .map(|path| ProbeCandidate {
+            fingerprint: fingerprint_file(&path).ok(),
+            path,
+        })
+        .collect();
+
+    for ProbeCandidate { path, fingerprint } in fingerprinted {
         if let (Some(path_str), Some(fingerprint)) = (path.to_str(), fingerprint)
             && let Some(cached) = cached_entries.get(path_str)
             && cached.is_current(&fingerprint)
