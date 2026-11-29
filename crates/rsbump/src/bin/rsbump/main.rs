@@ -2,14 +2,17 @@
 //!
 //! Reads the command line arguments and the user config,
 //! bumps the Rust projects under the given paths with the `cli_tools_rsbump` library,
+//! shows the live progress of the running projects,
 //! and prints each project report as it finishes and a summary at the end.
 
 #![cfg_attr(test, allow(clippy::panic_in_result_fn))]
 
 mod config;
+mod progress;
 mod report;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -18,7 +21,7 @@ use cli_tools_common::{CompletionArgs, count_label, print_bold, print_yellow};
 use cli_tools_rsbump::{RustVersion, bump_projects, check_tools, ensure_none_failed, find_projects};
 
 use crate::config::Config;
-use crate::report::ReportPrinter;
+use crate::progress::ProgressPrinter;
 
 #[derive(Parser)]
 #[command(
@@ -120,10 +123,13 @@ fn run(config: &Config) -> Result<()> {
     println!();
 
     let working_directory = std::env::current_dir().ok();
-    let printer = ReportPrinter::new(working_directory.as_deref(), config.verbose);
-    let reports = bump_projects(&roots, toolchain.target, config.options, config.jobs, &printer)?;
+    let start = Instant::now();
+    let printer = ProgressPrinter::new(roots.len(), working_directory.as_deref(), config.verbose);
+    let reports = bump_projects(&roots, toolchain.target, config.options, config.jobs, &printer);
+    printer.finish();
+    let reports = reports?;
 
-    report::print_summary(&reports, working_directory.as_deref());
+    report::print_summary(&reports, working_directory.as_deref(), start.elapsed());
     ensure_none_failed(&reports)
 }
 

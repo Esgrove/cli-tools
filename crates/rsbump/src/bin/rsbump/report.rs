@@ -1,44 +1,41 @@
-//! Printing `rsbump` project reports and the run summary.
+//! Formatting `rsbump` project reports and printing the run summary.
 //!
-//! `ReportPrinter` prints each project report as one block as soon as the project is done,
-//! turning the recorded steps into coloured lines,
+//! `format_report` turns the recorded steps of one project into a block of coloured lines,
 //! and `print_summary` prints the totals and the projects that need attention.
 
-use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use colored::Colorize;
 
-use cli_tools_common::{diff_lines, path_to_string_relative_to, print_bold};
+use cli_tools_common::{diff_lines, format_duration_seconds, path_to_string_relative_to, print_bold};
 use cli_tools_rsbump::manifest::FieldLocation;
-use cli_tools_rsbump::{BumpObserver, Outcome, Report, ReportEntry};
+use cli_tools_rsbump::{Outcome, Report, ReportEntry};
 
-/// Prints each project report when its project finishes.
-pub struct ReportPrinter<'a> {
-    /// Directory that project paths are shown relative to.
-    working_directory: Option<&'a Path>,
-    /// Whether to print the output of successful commands and the steps that changed nothing.
-    verbose: bool,
-}
+/// Steps that run at least this many seconds have their duration highlighted.
+const SLOW_STEP_SECONDS: f64 = 30.0;
 
-impl<'a> ReportPrinter<'a> {
-    /// Create a printer that shows project paths relative to `working_directory`.
-    pub const fn new(working_directory: Option<&'a Path>, verbose: bool) -> Self {
-        Self {
-            working_directory,
-            verbose,
-        }
+/// Format one project report as a single block, so parallel reports do not interleave.
+pub fn format_report(report: &Report, working_directory: Option<&Path>, verbose: bool) -> String {
+    let status = match &report.outcome {
+        Outcome::Updated => "updated".green(),
+        Outcome::Unchanged => "unchanged".dimmed(),
+        Outcome::SkippedDirty => "skipped".yellow(),
+        Outcome::Failed(_) => "failed".red(),
+    };
+    let mut block = format!(
+        "{} {status}\n",
+        display_path(&report.root, working_directory).bold().magenta()
+    );
+    for line in report_lines(report, verbose) {
+        block.push_str(&line);
+        block.push('\n');
     }
+    block
 }
 
-impl BumpObserver for ReportPrinter<'_> {
-    fn on_project_finished(&self, report: &Report) {
-        print_report(report, self.working_directory, self.verbose);
-    }
-}
-
-/// Print the totals and the projects that need attention.
-pub fn print_summary(reports: &[Report], working_directory: Option<&Path>) {
+/// Print the totals, the projects that need attention, and how long the run took.
+pub fn print_summary(reports: &[Report], working_directory: Option<&Path>, elapsed: Duration) {
     let count = |predicate: fn(&Report) -> bool| reports.iter().filter(|report| predicate(report)).count();
     let updated = count(|report| report.outcome == Outcome::Updated);
     let unchanged = count(|report| report.outcome == Outcome::Unchanged);
@@ -71,27 +68,17 @@ pub fn print_summary(reports: &[Report], working_directory: Option<&Path>) {
         report.outcome == Outcome::SkippedDirty
     });
     list(&"Failed:".red().to_string(), &|report| report.is_failed());
+    println!(
+        "  {} {}",
+        "Took:".dimmed(),
+        format_duration_seconds(elapsed.as_secs_f64())
+    );
 }
 
-/// Print one project report as a single block, so parallel reports do not interleave.
-fn print_report(report: &Report, working_directory: Option<&Path>, verbose: bool) {
-    let status = match &report.outcome {
-        Outcome::Updated => "updated".green(),
-        Outcome::Unchanged => "unchanged".dimmed(),
-        Outcome::SkippedDirty => "skipped".yellow(),
-        Outcome::Failed(_) => "failed".red(),
-    };
-    let mut block = format!(
-        "{} {status}\n",
-        display_path(&report.root, working_directory).bold().magenta()
-    );
-    for line in report_lines(report, verbose) {
-        block.push_str(&line);
-        block.push('\n');
-    }
-    let mut stdout = std::io::stdout().lock();
-    // Printing is best effort, a closed stdout should not abort the remaining projects.
-    let _ = writeln!(stdout, "{block}");
+/// Project path relative to the working directory, or "." for the working directory itself.
+pub fn display_path(path: &Path, working_directory: Option<&Path>) -> String {
+    let display = path_to_string_relative_to(path, working_directory);
+    if display.is_empty() { ".".to_string() } else { display }
 }
 
 /// Turn the recorded steps of a report into indented output lines.
@@ -145,16 +132,21 @@ fn report_lines(report: &Report, verbose: bool) -> Vec<String> {
                 label,
                 output,
                 output_is_result,
+                duration,
             } => {
-                push(format!("{} {label}", "✓".green()));
+                push(format!("{} {label} {}", "✓".green(), styled_duration(*duration)));
                 if verbose || *output_is_result {
                     for line in indented_output(output) {
                         push(line);
                     }
                 }
             }
-            ReportEntry::StepFailed { label, output } => {
-                push(format!("{} {label} failed", "✗".red()));
+            ReportEntry::StepFailed {
+                label,
+                output,
+                duration,
+            } => {
+                push(format!("{} {label} failed {}", "✗".red(), styled_duration(*duration)));
                 for line in indented_output(output) {
                     push(line);
                 }
@@ -184,6 +176,17 @@ fn indented_output(output: &str) -> impl Iterator<Item = String> + '_ {
         .map(|line| format!("  {line}"))
 }
 
+/// Step duration in parentheses, dimmed unless the step was slow.
+fn styled_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs_f64();
+    let text = format!("({})", format_duration_seconds(seconds));
+    if seconds >= SLOW_STEP_SECONDS {
+        text.yellow().to_string()
+    } else {
+        text.dimmed().to_string()
+    }
+}
+
 /// Shorten a digest in an image reference for display.
 fn shorten_digest(reference: &str) -> String {
     reference.split_once("@sha256:").map_or_else(
@@ -193,12 +196,6 @@ fn shorten_digest(reference: &str) -> String {
             format!("{image}@sha256:{short}…")
         },
     )
-}
-
-/// Project path relative to the working directory, or "." for the working directory itself.
-fn display_path(path: &Path, working_directory: Option<&Path>) -> String {
-    let display = path_to_string_relative_to(path, working_directory);
-    if display.is_empty() { ".".to_string() } else { display }
 }
 
 #[cfg(test)]
@@ -304,13 +301,18 @@ mod test_report_lines {
             label: "cargo update".to_string(),
             output: "Updating crates\n\n  Locking 1 package\n".to_string(),
             output_is_result,
+            duration: Duration::from_millis(1500),
         };
 
         assert_eq!(
             plain_lines(&report_with(vec![step(false)]), false),
-            ["  ✓ cargo update"]
+            ["  ✓ cargo update (1.5s)"]
         );
-        let shown = ["  ✓ cargo update", "    Updating crates", "      Locking 1 package"];
+        let shown = [
+            "  ✓ cargo update (1.5s)",
+            "    Updating crates",
+            "      Locking 1 package",
+        ];
         assert_eq!(plain_lines(&report_with(vec![step(false)]), true), shown);
         assert_eq!(plain_lines(&report_with(vec![step(true)]), false), shown);
     }
@@ -320,11 +322,12 @@ mod test_report_lines {
         let report = report_with(vec![ReportEntry::StepFailed {
             label: "cargo test --workspace".to_string(),
             output: "test failed".to_string(),
+            duration: Duration::from_secs(42),
         }]);
 
         assert_eq!(
             plain_lines(&report, false),
-            ["  ✗ cargo test --workspace failed", "    test failed"]
+            ["  ✗ cargo test --workspace failed (42.0s)", "    test failed"]
         );
     }
 

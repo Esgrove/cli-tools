@@ -4,12 +4,15 @@
 //! then runs the optional cargo and git steps in order.
 //! Each step is recorded as a [`ReportEntry`] in the project's [`Report`],
 //! so projects processed in parallel do not interleave and callers decide how to show them.
+//! A [`BumpObserver`] also hears when each step starts and every line its command prints,
+//! so callers can show live progress for long running commands.
 
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{BufRead, BufReader, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -51,6 +54,8 @@ pub struct RunContext<'a> {
     pub roots: &'a [PathBuf],
     /// Serializes git commits, since projects can share a repository.
     pub commit_lock: &'a Mutex<()>,
+    /// Hears the progress of each project.
+    pub observer: &'a dyn BumpObserver,
 }
 
 /// Git state of a project, read before any project is changed.
@@ -77,11 +82,20 @@ pub struct Report {
     pub entries: Vec<ReportEntry>,
 }
 
-/// Receives each project report as soon as the project is done.
+/// Receives the progress of each project and its report as soon as the project is done.
 ///
-/// Projects are processed in parallel, so the method can be called from several threads at once.
-/// The method does nothing by default, and `()` reports nothing.
+/// Projects are processed in parallel, so the methods can be called from several threads at once.
+/// Every method does nothing by default, and `()` reports nothing.
 pub trait BumpObserver: Sync {
+    /// Processing a project started.
+    fn on_project_started(&self, _root: &Path) {}
+
+    /// A step of a project started, such as a command or a Docker Hub lookup.
+    fn on_step_started(&self, _root: &Path, _label: &str) {}
+
+    /// The command of the current step printed a line on stdout or stderr.
+    fn on_step_output(&self, _root: &Path, _line: &str) {}
+
     /// One project finished.
     fn on_project_finished(&self, _report: &Report) {}
 }
@@ -170,8 +184,10 @@ pub enum ReportEntry {
         label: String,
         /// Combined stdout and stderr.
         output: String,
-        /// The output is the point of the step, as for a dry run dependency upgrade.
+        /// The output is the point of the step, as for a dry run dependency upgrade or a commit.
         output_is_result: bool,
+        /// How long the command ran.
+        duration: Duration,
     },
     /// A command ran and failed.
     StepFailed {
@@ -179,6 +195,8 @@ pub enum ReportEntry {
         label: String,
         /// Combined stdout and stderr.
         output: String,
+        /// How long the command ran.
+        duration: Duration,
     },
     /// A step could not be done.
     Failed(String),
@@ -263,17 +281,38 @@ impl Report {
         self.outcome = Outcome::Failed(message);
     }
 
-    /// Run a command as a step, recording its result.
+    /// Run a command as a step labelled with its command line, recording its result.
     ///
     /// Returns whether the step succeeded.
-    fn run_step(&mut self, program: &str, args: &[&str], output_is_result: bool) -> bool {
+    fn run_step(&mut self, observer: &dyn BumpObserver, program: &str, args: &[&str], output_is_result: bool) -> bool {
         let label = format!("{program} {}", args.join(" "));
-        match run_command(&self.root.clone(), program, args) {
+        self.run_labelled_step(observer, label, program, args, output_is_result)
+    }
+
+    /// Run a command as a step with the given label, recording its result.
+    ///
+    /// The observer hears when the step starts and every line the command prints.
+    /// Returns whether the step succeeded.
+    fn run_labelled_step(
+        &mut self,
+        observer: &dyn BumpObserver,
+        label: String,
+        program: &str,
+        args: &[&str],
+        output_is_result: bool,
+    ) -> bool {
+        let root = self.root.clone();
+        observer.on_step_started(&root, &label);
+        let start = Instant::now();
+        let result = run_command_streaming(&root, program, args, &|line| observer.on_step_output(&root, line));
+        let duration = start.elapsed();
+        match result {
             Ok(result) if result.success => {
                 self.push(ReportEntry::StepSucceeded {
                     label,
                     output: result.combined_output(),
                     output_is_result,
+                    duration,
                 });
                 true
             }
@@ -282,6 +321,7 @@ impl Report {
                 self.push(ReportEntry::StepFailed {
                     label,
                     output: result.combined_output(),
+                    duration,
                 });
                 false
             }
@@ -381,6 +421,7 @@ pub fn bump_projects(
         resolver: &resolver,
         roots,
         commit_lock: &commit_lock,
+        observer,
     };
 
     Ok(pool.install(|| {
@@ -388,6 +429,7 @@ pub fn bump_projects(
             .par_iter()
             .zip(projects.par_iter())
             .map(|(root, project)| {
+                observer.on_project_started(root);
                 let report = match project {
                     Ok((scope, git)) => process_scope(root, *git, &context, scope),
                     Err(error) => {
@@ -457,7 +499,7 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
         report.outcome = Outcome::Updated;
     }
 
-    if !run_cargo_steps(&mut report, options) {
+    if !run_cargo_steps(&mut report, options, context.observer) {
         return report;
     }
 
@@ -570,7 +612,11 @@ fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[P
     let root = report.root.clone();
     let resolve = |tag: &str| context.resolver.resolve(tag);
     let mut changed = false;
-    for path in find_dockerfiles(&root, nested_roots) {
+    let dockerfiles = find_dockerfiles(&root, nested_roots);
+    if !dockerfiles.is_empty() {
+        context.observer.on_step_started(&root, "Pinning rust Docker images");
+    }
+    for path in dockerfiles {
         let original = fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
         let update = update_dockerfile(&original, context.target, &resolve);
         let display = get_relative_path_or_filename(&path, &root);
@@ -622,7 +668,7 @@ fn write_or_record_diff(
 ///
 /// In a dry run, the update step only reports what would change, and the other steps are listed.
 /// Returns whether all steps succeeded.
-fn run_cargo_steps(report: &mut Report, options: Options) -> bool {
+fn run_cargo_steps(report: &mut Report, options: Options, observer: &dyn BumpObserver) -> bool {
     if options.update {
         let (upgrade_args, update_args): (&[&str], &[&str]) = if options.dry_run {
             (
@@ -632,8 +678,8 @@ fn run_cargo_steps(report: &mut Report, options: Options) -> bool {
         } else {
             (&["upgrade", "--incompatible", "allow"], &["update"])
         };
-        if !report.run_step("cargo", upgrade_args, options.dry_run)
-            || !report.run_step("cargo", update_args, options.dry_run)
+        if !report.run_step(observer, "cargo", upgrade_args, options.dry_run)
+            || !report.run_step(observer, "cargo", update_args, options.dry_run)
         {
             return false;
         }
@@ -649,7 +695,7 @@ fn run_cargo_steps(report: &mut Report, options: Options) -> bool {
         return true;
     }
 
-    if options.clean && !report.run_step("cargo", &["clean"], false) {
+    if options.clean && !report.run_step(observer, "cargo", &["clean"], false) {
         return false;
     }
     if options.check {
@@ -661,7 +707,8 @@ fn run_cargo_steps(report: &mut Report, options: Options) -> bool {
             "--workspace",
             "--all-targets",
         ];
-        if !report.run_step("cargo", &clippy_args, false) || !report.run_step("cargo", &["test", "--workspace"], false)
+        if !report.run_step(observer, "cargo", &clippy_args, false)
+            || !report.run_step(observer, "cargo", &["test", "--workspace"], false)
         {
             return false;
         }
@@ -686,6 +733,7 @@ fn commit_changes(
         return;
     }
 
+    context.observer.on_step_started(&report.root, "Waiting to commit");
     let Ok(_guard) = context.commit_lock.lock() else {
         report.fail("Commit lock poisoned");
         return;
@@ -708,7 +756,8 @@ fn commit_changes(
     let mut commit_args = vec!["commit", "--only", "--message", message.as_str(), "--"];
     commit_args.extend(pathspecs.iter().map(String::as_str));
 
-    if report.run_step("git", &commit_args, false) {
+    let label = format!("git commit \"{message}\"");
+    if report.run_labelled_step(context.observer, label, "git", &commit_args, true) {
         report.committed = true;
     }
 }
@@ -751,6 +800,49 @@ fn pathspecs(root: &Path, roots: &[PathBuf]) -> Vec<String> {
 
 /// Run a command in the given directory, capturing stdout and stderr separately.
 fn run_command(directory: &Path, program: &str, args: &[&str]) -> Result<CommandResult> {
+    let output = build_command(directory, program, args)
+        .output()
+        .with_context(|| format!("Failed to run {program} {}", args.join(" ")))?;
+    Ok(CommandResult {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Run a command in the given directory, capturing stdout and stderr separately
+/// and passing each line to `on_line` as soon as the command prints it.
+fn run_command_streaming(
+    directory: &Path,
+    program: &str,
+    args: &[&str],
+    on_line: &(dyn Fn(&str) + Sync),
+) -> Result<CommandResult> {
+    let mut child = build_command(directory, program, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to run {program} {}", args.join(" ")))?;
+    let stdout = child.stdout.take().context("Command stdout was not captured")?;
+    let stderr = child.stderr.take().context("Command stderr was not captured")?;
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let stderr_reader = scope.spawn(|| read_lines(stderr, on_line));
+        let stdout = read_lines(stdout, on_line);
+        (stdout, stderr_reader.join().unwrap_or_default())
+    });
+    let status = child
+        .wait()
+        .with_context(|| format!("Failed to wait for {program} {}", args.join(" ")))?;
+    Ok(CommandResult {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+/// Create a command for the given directory with the environment that rsbump commands need.
+fn build_command(directory: &Path, program: &str, args: &[&str]) -> Command {
     let mut command = Command::new(program);
     command.args(args).current_dir(directory);
     if program == "git" {
@@ -760,14 +852,35 @@ fn run_command(directory: &Path, program: &str, args: &[&str]) -> Result<Command
     if program == "cargo" && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
         command.env("CARGO_TERM_COLOR", "always");
     }
-    let output = command
-        .output()
-        .with_context(|| format!("Failed to run {program} {}", args.join(" ")))?;
-    Ok(CommandResult {
-        success: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    command
+}
+
+/// Read a stream to the end, passing each non-empty line to `on_line`, and return the whole text.
+///
+/// A line redrawn with carriage returns, as progress output is, passes only its last state.
+fn read_lines(stream: impl Read, on_line: &(dyn Fn(&str) + Sync)) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut text = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                text.extend_from_slice(&line);
+                let decoded = String::from_utf8_lossy(&line);
+                if let Some(latest) = decoded
+                    .trim_end()
+                    .rsplit('\r')
+                    .next()
+                    .filter(|latest| !latest.trim().is_empty())
+                {
+                    on_line(latest);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&text).into_owned()
 }
 
 #[cfg(test)]
@@ -801,6 +914,47 @@ mod test_pathspecs {
             PathBuf::from("/dev/other"),
         ];
         assert_eq!(pathspecs(&root, &roots), vec![".", ":(exclude)office/docker"]);
+    }
+}
+
+#[cfg(test)]
+mod test_streaming_output {
+    use super::*;
+
+    /// Collect the lines `read_lines` passes on, with the returned text.
+    fn collect(input: &str) -> (Vec<String>, String) {
+        let lines = Mutex::new(Vec::new());
+        let text = read_lines(input.as_bytes(), &|line| lines.lock().unwrap().push(line.to_string()));
+        (lines.into_inner().unwrap(), text)
+    }
+
+    #[test]
+    fn passes_each_non_empty_line_and_keeps_the_whole_text() {
+        let input = "Updating index\n\n  Locking 2 packages\n";
+        let (lines, text) = collect(input);
+        assert_eq!(lines, ["Updating index", "  Locking 2 packages"]);
+        assert_eq!(text, input);
+    }
+
+    #[test]
+    fn passes_the_last_state_of_a_redrawn_line() {
+        let (lines, _) = collect("Building 1/3\rBuilding 2/3\rBuilding 3/3\r\nDone");
+        assert_eq!(lines, ["Building 3/3", "Done"]);
+    }
+
+    #[test]
+    fn streams_command_output_to_the_observer() {
+        let directory = tempfile::tempdir().unwrap();
+        let lines = Mutex::new(Vec::new());
+        let result = run_command_streaming(directory.path(), "git", &["--version"], &|line| {
+            lines.lock().unwrap().push(line.to_string());
+        })
+        .unwrap();
+        assert!(result.success);
+        let lines = lines.into_inner().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("git version"), "{lines:?}");
+        assert_eq!(result.stdout.trim_end(), lines[0]);
     }
 }
 
@@ -861,6 +1015,7 @@ mod test_git_state {
             resolver: &resolver,
             roots: &roots,
             commit_lock: &commit_lock,
+            observer: &(),
         };
         let mut report = Report::new(root.clone());
         commit_changes(
@@ -913,6 +1068,7 @@ mod test_bump_manifest {
             resolver: &resolver,
             roots: std::slice::from_ref(&root),
             commit_lock: &Mutex::new(()),
+            observer: &(),
         };
 
         let report = process_project(&root, GitState::default(), &context);
@@ -956,6 +1112,7 @@ mod test_bump_manifest {
             resolver: &resolver,
             roots: &roots,
             commit_lock: &commit_lock,
+            observer: &(),
         };
 
         let report = process_project(&root, GitState::default(), &context);
