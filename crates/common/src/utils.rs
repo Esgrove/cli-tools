@@ -292,89 +292,7 @@ pub fn nearest_containing_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<
 /// Convert an editorconfig glob into an anchored regular expression.
 #[must_use]
 pub fn glob_to_regex(glob: &str) -> Option<Regex> {
-    let mut pattern = String::from("^");
-    let chars: Vec<char> = glob.chars().collect();
-    let mut index = 0;
-    let mut brace_depth: usize = 0;
-    let mut in_class = false;
-    let mut class_start = 0;
-    let mut class_negated = false;
-
-    while let Some(&character) = chars.get(index) {
-        if in_class {
-            let at_class_open = index == class_start;
-            let at_negated_first = class_negated && index == class_start + 1;
-            if at_class_open && (character == '!' || character == '^') {
-                class_negated = true;
-                pattern.push_str("^/");
-            } else if character == ']' && !at_class_open && !at_negated_first {
-                in_class = false;
-                class_negated = false;
-                pattern.push(']');
-            } else if character == '\\' {
-                let escaped = *chars.get(index + 1)?;
-                pattern.push_str(&regex::escape(&escaped.to_string()));
-                index += 2;
-                continue;
-            } else if matches!(character, '[' | ']' | '^' | '&' | '~')
-                || (character == '-' && chars.get(index + 1) == Some(&'-'))
-            {
-                pattern.push('\\');
-                pattern.push(character);
-            } else {
-                pattern.push(character);
-            }
-            index += 1;
-            continue;
-        }
-
-        match character {
-            '\\' => {
-                let escaped = *chars.get(index + 1)?;
-                pattern.push_str(&regex::escape(&escaped.to_string()));
-                index += 2;
-                continue;
-            }
-            '*' if chars.get(index + 1) == Some(&'*') => {
-                if chars.get(index + 2) == Some(&'/') {
-                    pattern.push_str("(?:(?s:.*)/)?");
-                    index += 3;
-                } else {
-                    pattern.push_str("(?s:.*)");
-                    index += 2;
-                }
-                continue;
-            }
-            '*' => pattern.push_str("[^/]*"),
-            '?' => pattern.push_str("[^/]"),
-            '{' => {
-                brace_depth += 1;
-                pattern.push_str("(?:");
-            }
-            '}' => {
-                if brace_depth == 0 {
-                    return None;
-                }
-                brace_depth -= 1;
-                pattern.push(')');
-            }
-            ',' if brace_depth > 0 => pattern.push('|'),
-            '[' => {
-                in_class = true;
-                class_start = index + 1;
-                class_negated = false;
-                pattern.push('[');
-            }
-            _ => pattern.push_str(&regex::escape(&character.to_string())),
-        }
-        index += 1;
-    }
-
-    if in_class || brace_depth > 0 {
-        return None;
-    }
-    pattern.push('$');
-    Regex::new(&pattern).ok()
+    glob_to_regex_source(glob).and_then(|source| Regex::new(&source).ok())
 }
 
 /// Return whether `name` resolves to an executable on `PATH`, or is an executable path itself.
@@ -630,18 +548,109 @@ fn compile_filter_patterns(patterns: &[String]) -> Result<Vec<Regex>> {
             continue;
         }
         let has_glob_meta = trimmed.contains(['*', '?', '[', '{']);
-        let regex_source = if has_glob_meta {
-            let Some(regex) = glob_to_regex(trimmed) else {
+        let regex = if has_glob_meta {
+            let Some(regex) =
+                glob_to_regex_source(trimmed).and_then(|source| Regex::new(&format!("(?i){source}")).ok())
+            else {
                 bail!("Invalid glob pattern: '{trimmed}'");
             };
-            format!("(?i){}", regex.as_str())
+            regex
         } else {
-            format!("(?i){}", regex::escape(trimmed))
+            let regex_source = format!("(?i){}", regex::escape(trimmed));
+            Regex::new(&regex_source).with_context(|| format!("Invalid filter pattern: '{trimmed}'"))?
         };
-        let regex = Regex::new(&regex_source).with_context(|| format!("Invalid filter pattern: '{trimmed}'"))?;
         compiled.push(regex);
     }
     Ok(compiled)
+}
+
+/// Translate an editorconfig glob into the source of an anchored regular expression.
+///
+/// Returns `None` when the glob has an unbalanced brace or character class, or a trailing escape.
+fn glob_to_regex_source(glob: &str) -> Option<String> {
+    let mut pattern = String::from("^");
+    let chars: Vec<char> = glob.chars().collect();
+    let mut index = 0;
+    let mut brace_depth: usize = 0;
+    let mut in_class = false;
+    let mut class_start = 0;
+    let mut class_negated = false;
+
+    while let Some(&character) = chars.get(index) {
+        if in_class {
+            let at_class_open = index == class_start;
+            let at_negated_first = class_negated && index == class_start + 1;
+            if at_class_open && (character == '!' || character == '^') {
+                class_negated = true;
+                pattern.push_str("^/");
+            } else if character == ']' && !at_class_open && !at_negated_first {
+                in_class = false;
+                class_negated = false;
+                pattern.push(']');
+            } else if character == '\\' {
+                let escaped = *chars.get(index + 1)?;
+                pattern.push_str(&regex::escape(&escaped.to_string()));
+                index += 2;
+                continue;
+            } else if matches!(character, '[' | ']' | '^' | '&' | '~')
+                || (character == '-' && chars.get(index + 1) == Some(&'-'))
+            {
+                pattern.push('\\');
+                pattern.push(character);
+            } else {
+                pattern.push(character);
+            }
+            index += 1;
+            continue;
+        }
+
+        match character {
+            '\\' => {
+                let escaped = *chars.get(index + 1)?;
+                pattern.push_str(&regex::escape(&escaped.to_string()));
+                index += 2;
+                continue;
+            }
+            '*' if chars.get(index + 1) == Some(&'*') => {
+                if chars.get(index + 2) == Some(&'/') {
+                    pattern.push_str("(?:(?s:.*)/)?");
+                    index += 3;
+                } else {
+                    pattern.push_str("(?s:.*)");
+                    index += 2;
+                }
+                continue;
+            }
+            '*' => pattern.push_str("[^/]*"),
+            '?' => pattern.push_str("[^/]"),
+            '{' => {
+                brace_depth += 1;
+                pattern.push_str("(?:");
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+                pattern.push(')');
+            }
+            ',' if brace_depth > 0 => pattern.push('|'),
+            '[' => {
+                in_class = true;
+                class_start = index + 1;
+                class_negated = false;
+                pattern.push('[');
+            }
+            _ => pattern.push_str(&regex::escape(&character.to_string())),
+        }
+        index += 1;
+    }
+
+    if in_class || brace_depth > 0 {
+        return None;
+    }
+    pattern.push('$');
+    Some(pattern)
 }
 
 /// Whether the path is a regular file with an executable permission bit.
@@ -740,6 +749,86 @@ mod test_unification_helpers {
         let mut expected = vec![visible, nested_file];
         expected.sort();
         assert_eq!(deep, expected);
+    }
+}
+
+#[cfg(test)]
+mod test_name_filter_compilation {
+    use super::*;
+
+    fn patterns(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn glob_and_substring_match_case_insensitively() {
+        let filter = NameFilter::new(&patterns(&["*.MKV", "Trailer"]), &[]).unwrap();
+
+        assert!(filter.matches_name("movie.mkv"));
+        assert!(filter.matches_name("MOVIE.MKV"));
+        assert!(filter.matches_name("the.TRAILER.mp4"));
+        assert!(!filter.matches_name("movie.mp4"));
+    }
+
+    #[test]
+    fn glob_is_anchored_but_substring_is_not() {
+        let filter = NameFilter::new(&patterns(&["a*.txt"]), &patterns(&["tmp"])).unwrap();
+
+        assert!(filter.matches_name("Alpha.TXT"));
+        assert!(!filter.matches_name("beta.txt"));
+        assert!(!filter.matches_name("alpha.txt.bak"));
+        assert!(!filter.matches_name("aTMPb.txt"));
+    }
+
+    #[test]
+    fn brace_and_class_globs_match() {
+        let filter = NameFilter::new(&patterns(&["*.{mp4,mkv}", "[ab]?.txt"]), &[]).unwrap();
+
+        assert!(filter.matches_name("Clip.MP4"));
+        assert!(filter.matches_name("clip.mkv"));
+        assert!(filter.matches_name("A1.txt"));
+        assert!(filter.matches_name("b2.TXT"));
+        assert!(!filter.matches_name("c1.txt"));
+        assert!(!filter.matches_name("clip.avi"));
+    }
+
+    #[test]
+    fn substring_with_regex_characters_is_literal() {
+        let filter = NameFilter::new(&patterns(&["a.b(1)"]), &[]).unwrap();
+
+        assert!(filter.matches_name("xA.B(1)y"));
+        assert!(!filter.matches_name("axb(1)"));
+    }
+
+    #[test]
+    fn invalid_glob_reports_pattern() {
+        let error = NameFilter::new(&patterns(&["*foo}.txt", "[x"]), &[]).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid glob pattern: '*foo}.txt'");
+
+        let unbalanced = NameFilter::new(&patterns(&["foo}.txt"]), &[]).unwrap();
+        assert!(
+            unbalanced.matches_name("A.FOO}.TXT"),
+            "a closing brace alone is a substring pattern"
+        );
+
+        let exclude_error = NameFilter::new(&[], &patterns(&["  {a,b  "])).unwrap_err();
+        assert_eq!(exclude_error.to_string(), "Invalid glob pattern: '{a,b'");
+    }
+
+    #[test]
+    fn empty_and_whitespace_patterns_are_skipped() {
+        let filter = NameFilter::new(&patterns(&["", "   "]), &patterns(&["\t"])).unwrap();
+
+        assert!(filter.is_empty());
+        assert!(filter.matches_name("anything"));
+    }
+
+    #[test]
+    fn patterns_are_trimmed() {
+        let filter = NameFilter::new(&patterns(&["  *.rs  "]), &patterns(&[" test "])).unwrap();
+
+        assert!(filter.matches_name("main.rs"));
+        assert!(!filter.matches_name("main_test.rs"));
     }
 }
 
