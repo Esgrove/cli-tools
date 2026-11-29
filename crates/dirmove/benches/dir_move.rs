@@ -18,7 +18,7 @@ use cli_tools_dirmove::name_filter::is_unwanted_directory;
 use cli_tools_dirmove::utils::{filter_numeric_resolution_and_glue_parts, normalize_name};
 use cli_tools_dirmove::{
     CustomMapping, DirectoryInfo, DirectoryMatcher, FileInfo, FilteredParts, GroupingOptions, NameFilter,
-    PrefixGrouper, PrefixIndex, Roots,
+    PrefixGrouper, PrefixIndex, Roots, ScanOptions,
 };
 
 // ---------------------------------------------------------------------------
@@ -946,6 +946,7 @@ fn bench_matching_and_grouping_scaled(c: &mut Criterion) {
         .collect();
     let grouping_options = GroupingOptions::new(3, 4, ["episode", "part"], Vec::<String>::new());
     let grouper = PrefixGrouper::new(&grouping_options, &name_filter);
+    let scan_options = ScanOptions::new(["*.mkv", "*.mp4", "alpha"], ["*sample*", "x265", "*.part.?.*"], false);
     let mut group = c.benchmark_group("dir_move/scaled");
     group.sample_size(10);
     for count in [500, 5_000] {
@@ -968,6 +969,14 @@ fn bench_matching_and_grouping_scaled(c: &mut Criterion) {
         });
         group.bench_with_input(BenchmarkId::new("match_custom_mappings", count), &paths, |b, paths| {
             b.iter(|| matcher.match_custom_mappings(black_box(paths), &directories));
+        });
+        group.bench_with_input(BenchmarkId::new("scan_name_filters", count), &names, |b, names| {
+            b.iter(|| {
+                names
+                    .iter()
+                    .filter(|name| scan_options.matches_name_filters(black_box(name)))
+                    .count()
+            });
         });
         group.bench_with_input(
             BenchmarkId::new("collect_all_prefix_groups", count),
