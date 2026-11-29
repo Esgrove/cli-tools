@@ -27,6 +27,8 @@ esac
         .arg(input)
         .env("PATH", tree.join("bin"))
         .env("HOME", tree.dir("home"))
+        // Skip the user config, since Windows resolves the home directory without HOME.
+        .env("CLI_TOOLS_CONFIG", "")
         // Windows resolves the data directory from the known folder API and ignores HOME.
         .env("CLI_TOOLS_DB", tree.join("home/cli-tools.db"))
         .env("FILEFIND_DB", tree.join("home/filefind.db"))

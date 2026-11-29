@@ -458,6 +458,8 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   since Windows ignores `HOME` for the config and data directories.
   Use `filefind_common::test_support::IndexFixture` to seed an index and check it afterwards,
   and skip the index in code that runs in process under `cfg(test)`.
+- CLI tests set `CLI_TOOLS_CONFIG` for every binary run, to an empty string or a temporary config file,
+  since Windows ignores `HOME` and the binary would otherwise read the user's `cli-tools.toml`.
 - **NEVER use nested modules inside test modules** - all test modules must be separate root-level `#[cfg(test)]` modules
 - Do NOT wrap test modules in a single parent `mod tests` module
 - When a split leaves several files sharing test helpers,

@@ -38,6 +38,8 @@ fn dupefind_with_environment(arguments: &[&str], environment: &[(&str, OsString)
             "CLI_TOOLS_DB",
             Path::new(env!("CARGO_TARGET_TMPDIR")).join("dupefind-cli-tests/cli-tools.db"),
         )
+        // Skip the user config, since Windows resolves the home directory without HOME.
+        .env("CLI_TOOLS_CONFIG", "")
         .envs(environment.iter().map(|(key, value)| (*key, value)))
         .output()
         .expect("dupefind should run")

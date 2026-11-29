@@ -17,6 +17,8 @@ fn run_flipdate(tree: &TempTree, args: &[&str]) -> Output {
         .args(args)
         .current_dir(tree.path())
         .env("HOME", tree.path())
+        // Skip the user config, since Windows resolves the home directory without HOME.
+        .env("CLI_TOOLS_CONFIG", "")
         .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))
         .env("NO_COLOR", "1")
         .env("FILEFIND_DB", tree.join("home/filefind.db"))

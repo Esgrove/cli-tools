@@ -16,6 +16,8 @@ fn assert_workbook_and_sibling_csv(output_name: &str) {
         .current_dir(tree.path())
         .env_remove("CARGO_MANIFEST_DIR")
         .env("HOME", tree.path())
+        // Skip the user config, since Windows resolves the home directory without HOME.
+        .env("CLI_TOOLS_CONFIG", "")
         .env("USERPROFILE", tree.path())
         .output()
         .unwrap();

@@ -83,6 +83,8 @@ impl Sandbox {
         command
             .env("PATH", path)
             .env("HOME", self.root.path().join("home"))
+            // Skip the user config, since Windows resolves the home directory without HOME.
+            .env("CLI_TOOLS_CONFIG", "")
             // Windows resolves the data directory from the known folder API and ignores HOME.
             .env("CLI_TOOLS_DB", self.root.path().join("home/cli-tools.db"))
             .env("FILEFIND_DB", self.root.path().join("home/filefind.db"))
