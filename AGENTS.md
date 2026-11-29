@@ -83,7 +83,8 @@ cargo nextest run --workspace
 # Run tests with coverage report (text output)
 cargo llvm-cov nextest --workspace
 
-# Run formatting, clippy, all tests, and every fuzz target in parallel with the xtask test group, see ./test.sh -h
+# Run formatting, the item order check, clippy, all tests, and every fuzz target in parallel with the xtask test group,
+# see ./test.sh -h
 ./test.sh
 
 # List the tasks of every group in priority order, or of only the install group

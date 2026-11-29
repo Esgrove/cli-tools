@@ -742,6 +742,7 @@ in inline modules, and in inherent impl blocks, and exits with 1 when it finds a
 `--fix` moves the items into place, keeping the comments and attributes above each item with it,
 and only writes a file when the result parses, holds the same items and lines, and passes the check.
 Everything from the first `#[cfg(test)]` module onward is left as written.
+The pre-commit hook runs it in fix mode on the staged Rust files, and the xtask test group and CI run the check.
 
 ```console
 Check and fix the order of items in Rust source files
@@ -1043,7 +1044,8 @@ cargo test --workspace
 # Run tests for a single crate
 cargo test -p cli-tools-slb
 
-# Run clippy, every test, and each fuzz target for 30 seconds through the xtask test group
+# Run the format and item order checks, clippy, every test, and each fuzz target for 30 seconds
+# through the xtask test group
 ./test.sh
 
 # Deeper property tests and longer fuzzing, or skip fuzzing

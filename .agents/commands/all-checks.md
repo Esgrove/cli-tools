@@ -49,7 +49,8 @@ The current files are authoritative if this checklist becomes stale.
    Preserve exit codes when capturing logs (use `set -o pipefail` when piping).
 4. Use isolated test runners and temporary directories only.
    Never modify user data, user configuration, or a real filefind index from a test run.
-   `./test.sh` runs the non-autofixing xtask test group (formatting check, clippy, nextest, doc tests, and fuzzing).
+   `./test.sh` runs the non-autofixing xtask test group
+   (formatting check, item order check, clippy, nextest, doc tests, and fuzzing).
    `cargo run --bin xtask -- check` formats and applies clippy fixes, so do not use it in `check-only` mode.
 
 ## Formatting and shared tooling
@@ -57,6 +58,8 @@ The current files are authoritative if this checklist becomes stale.
 Run from the repository root, scoped to the selected area:
 
 - **Rust formatting**: `cargo fmt --all --check` (or `cargo fmt --all` when fixing).
+- **Rust item order**: `cargo run --bin rsorder -- -x crates/slb/tests/fixtures crates fuzz`,
+  with `-f` added when fixing.
 - **Shell scripts**: `shfmt -d` (check-only) or `shfmt -w` (fix), and `shellcheck -x`, on the root `*.sh` files.
 - **Semantic line breaks**: `slb` (check-only) or `slb -f` (fix) on touched Markdown and sources,
   including `.agents/commands/` and `.agents/rules/`.

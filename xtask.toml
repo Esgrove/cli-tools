@@ -20,8 +20,8 @@ short = "c"
 help = "Commit the Cargo.toml and Cargo.lock changes once every step passes"
 
 [groups.test]
-help = "Check formatting, run clippy, all workspace tests, and every fuzz target"
-tasks = ["cargo-fmt", "cargo-clippy", "cargo-nextest", "doc-tests", "fuzz"]
+help = "Check formatting, item order, clippy, all workspace tests, and every fuzz target"
+tasks = ["cargo-fmt", "rsorder", "cargo-clippy", "cargo-nextest", "doc-tests", "fuzz"]
 
 [groups.install]
 help = "Build every binary in one release build and copy them to the Cargo bin directory"
@@ -53,6 +53,25 @@ label = "Rust formatting"
 priority = 1
 after = ["cargo-update"]
 command = ["cargo", "fmt", "--all", "--check"]
+
+[tasks.rsorder]
+label = "Rust item order"
+priority = 1
+after = ["cargo-update"]
+locks = ["cargo-target"]
+command = [
+    "cargo",
+    "run",
+    "--quiet",
+    "--bin",
+    "rsorder",
+    "--",
+    "--quiet",
+    "--exclude",
+    "crates/slb/tests/fixtures",
+    "crates",
+    "fuzz",
+]
 
 # The cargo tasks share the workspace target directory, where cargo would make them wait on its build lock anyway.
 [tasks.cargo-clippy]

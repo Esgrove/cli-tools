@@ -93,6 +93,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --check --verbose
 
+      - name: Check item order
+        if: runner.os == 'Linux'
+        run: cargo run --bin rsorder -- --exclude crates/slb/tests/fixtures crates fuzz
+
       - name: Check minimal library features
         if: runner.os == 'Linux'
         run: cargo check -p filefind-common --no-default-features
