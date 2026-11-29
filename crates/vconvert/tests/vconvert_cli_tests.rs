@@ -489,3 +489,49 @@ printf 'hevc converted video data\n' > "$last"
     assert!(!sandbox.videos().join("broken.x265.mp4").exists());
     assert_eq!(index.indexed_paths(), vec!["videos/Clip.x265.mp4", "videos/broken.mkv"]);
 }
+
+/// Remove a fake tool from the sandbox, including its Windows launcher.
+fn remove_tool(sandbox: &Sandbox, name: &str) {
+    for file in [name.to_string(), format!("{name}.exe")] {
+        let _ = fs::remove_file(sandbox.root.path().join("bin").join(file));
+    }
+}
+
+#[test]
+fn a_missing_ffprobe_stops_scan_and_database_runs() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    remove_tool(&sandbox, "ffprobe");
+    let original = sandbox.videos().join("show.mkv");
+    fs::write(&original, "h264 video data").unwrap();
+
+    for arguments in [&["--delete"][..], &["--delete", "--from-db"][..]] {
+        let output = sandbox.run(arguments);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("ffprobe not found"),
+            "{output:?}"
+        );
+    }
+    assert_eq!(file_names(&sandbox.videos()), ["show.mkv"]);
+}
+
+#[test]
+fn a_missing_ffmpeg_stops_a_real_run_but_not_a_dry_run() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    remove_tool(&sandbox, "ffmpeg");
+    fs::write(sandbox.videos().join("show.mkv"), "h264 video data").unwrap();
+
+    let dry_run = sandbox.run(&["--print"]);
+    assert!(
+        !String::from_utf8_lossy(&dry_run.stderr).contains("not found"),
+        "{dry_run:?}"
+    );
+
+    let output = sandbox.run(&["--delete"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ffmpeg not found"),
+        "{output:?}"
+    );
+    assert_eq!(file_names(&sandbox.videos()), ["show.mkv"]);
+}

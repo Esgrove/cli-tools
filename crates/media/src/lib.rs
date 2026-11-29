@@ -80,6 +80,29 @@ pub fn discover_video_files(root: &Path, recurse: bool) -> Result<Vec<PathBuf>> 
     Ok(video_files)
 }
 
+/// Return an error unless the media tool `name`, such as "ffprobe" or "ffmpeg", can be started from `PATH`.
+///
+/// Tools check this before any work, so a missing tool stops the run with one clear error
+/// instead of failing every file.
+///
+/// # Errors
+/// Returns an error naming the tool when no executable of that name is on `PATH`.
+pub fn require_media_tool(name: &str) -> Result<()> {
+    let path_variable = std::env::var_os("PATH").unwrap_or_default();
+    if find_media_tool_in(name, &path_variable).is_none() {
+        anyhow::bail!("{name} not found. Install ffmpeg, which includes ffprobe, and make sure it is on PATH");
+    }
+    Ok(())
+}
+
+/// Find the executable that `Command::new(name)` would start from the directories in `path_variable`.
+///
+/// On Windows that is only `name.exe`, since a batch file or script is never started by name.
+fn find_media_tool_in(name: &str, path_variable: &std::ffi::OsStr) -> Option<PathBuf> {
+    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    cli_tools_common::find_command_in(&executable, path_variable)
+}
+
 #[cfg(test)]
 mod test_video_extensions {
     use super::*;
@@ -150,5 +173,43 @@ mod test_discover_video_files {
 
         let found = discover_video_files(&root, true).unwrap();
         assert_eq!(found, vec![root.join("real.mp4")]);
+    }
+}
+
+#[cfg(test)]
+mod test_require_media_tool {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_tool_in_a_path_directory_is_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = directory
+            .path()
+            .join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&tool, "").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(find_media_tool_in("ffprobe", directory.path().as_os_str()), Some(tool));
+    }
+
+    #[test]
+    fn a_missing_tool_is_not_found() {
+        let directory = tempfile::tempdir().unwrap();
+
+        assert_eq!(find_media_tool_in("ffprobe", directory.path().as_os_str()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_file_is_not_a_media_tool() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("ffprobe.cmd"), "@echo off").unwrap();
+
+        assert_eq!(find_media_tool_in("ffprobe", directory.path().as_os_str()), None);
     }
 }

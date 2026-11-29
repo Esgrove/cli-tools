@@ -109,6 +109,7 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     if config.debug {
         print_fuzzy_resolution_ranges();
     }
+    cli_tools_media::require_media_tool("ffprobe")?;
 
     let files = gather_video_files(&config.path, config.recurse)?;
 

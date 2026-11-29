@@ -273,13 +273,8 @@ impl ThumbnailCreator {
 
     /// Check that required dependencies (ffmpeg, ffprobe) are available on `PATH`.
     fn check_dependencies() -> Result<()> {
-        if !cli_tools_common::command_exists("ffprobe") {
-            anyhow::bail!("ffprobe not found. Install ffmpeg first and make sure it is in PATH");
-        }
-        if !cli_tools_common::command_exists("ffmpeg") {
-            anyhow::bail!("ffmpeg not found. Install ffmpeg first and make sure it is in PATH");
-        }
-        Ok(())
+        cli_tools_media::require_media_tool("ffprobe")?;
+        cli_tools_media::require_media_tool("ffmpeg")
     }
 
     /// Gather all video files from the input path.
