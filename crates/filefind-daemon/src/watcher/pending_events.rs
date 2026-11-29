@@ -26,6 +26,8 @@ struct PendingChange {
     event: FileChangeEvent,
     /// Timestamp when this path first entered the debounce window.
     first_seen: Instant,
+    /// Arrival order of the change that `event` holds, used to emit changes in the order they happened.
+    sequence: u64,
 }
 
 /// Old name of an unpaired rename waiting for its destination event.
@@ -35,6 +37,8 @@ struct PendingRenameSource {
     path: PathBuf,
     /// Timestamp when the old-name event was observed.
     seen_at: Instant,
+    /// Arrival order of the old-name event.
+    sequence: u64,
 }
 
 /// Changes waiting for their debounce period, keyed by the path they apply to.
@@ -44,6 +48,8 @@ pub(super) struct PendingEvents {
     changes: HashMap<PathBuf, PendingChange>,
     /// Old names of renames whose new name has not arrived yet, oldest first.
     rename_sources: VecDeque<PendingRenameSource>,
+    /// Sequence number given to the next recorded change.
+    next_sequence: u64,
 }
 
 impl PendingEvents {
@@ -77,8 +83,12 @@ impl PendingEvents {
             EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                 for path in event.paths {
                     if !is_excluded(&path) {
-                        self.rename_sources
-                            .push_back(PendingRenameSource { path, seen_at: now });
+                        let sequence = self.next_sequence();
+                        self.rename_sources.push_back(PendingRenameSource {
+                            path,
+                            seen_at: now,
+                            sequence,
+                        });
                     }
                 }
             }
@@ -135,35 +145,40 @@ impl PendingEvents {
     /// Remove and return the changes that have waited at least `debounce`.
     ///
     /// A rename whose new name never arrived within the debounce period becomes a delete of the old name.
+    /// Changes come out in the order they arrived.
     pub(super) fn take_due(&mut self, now: Instant, debounce: Duration) -> Vec<FileChangeEvent> {
-        let mut due = Vec::new();
+        let mut due: Vec<(u64, FileChangeEvent)> = Vec::new();
         while let Some(pending) = self.rename_sources.front() {
             if now.duration_since(pending.seen_at) < debounce {
                 break;
             }
-            due.push(FileChangeEvent::Deleted(pending.path.clone()));
+            due.push((pending.sequence, FileChangeEvent::Deleted(pending.path.clone())));
             self.rename_sources.pop_front();
         }
         self.changes.retain(|_path, pending| {
             if now.duration_since(pending.first_seen) >= debounce {
-                due.push(pending.event.clone());
+                due.push((pending.sequence, pending.event.clone()));
                 false
             } else {
                 true
             }
         });
-        due
+        in_arrival_order(due)
     }
 
     /// Remove and return every pending change, for example when the watcher stops.
     pub(super) fn take_all(&mut self) -> Vec<FileChangeEvent> {
-        let mut all: Vec<FileChangeEvent> = self
+        let mut all: Vec<(u64, FileChangeEvent)> = self
             .rename_sources
             .drain(..)
-            .map(|pending| FileChangeEvent::Deleted(pending.path))
+            .map(|pending| (pending.sequence, FileChangeEvent::Deleted(pending.path)))
             .collect();
-        all.extend(self.changes.drain().map(|(_, pending)| pending.event));
-        all
+        all.extend(
+            self.changes
+                .drain()
+                .map(|(_, pending)| (pending.sequence, pending.event)),
+        );
+        in_arrival_order(all)
     }
 
     /// Record a rename, folding it into any pending change of the old path.
@@ -178,11 +193,20 @@ impl PendingEvents {
             },
             _ => FileChangeEvent::Renamed { from, to: to.clone() },
         };
-        self.changes.insert(to, PendingChange { event, first_seen: now });
+        let sequence = self.next_sequence();
+        self.changes.insert(
+            to,
+            PendingChange {
+                event,
+                first_seen: now,
+                sequence,
+            },
+        );
     }
 
     /// Record a change for `path`, keeping a pending create, rename, or delete when a stale modify arrives afterwards.
     fn insert(&mut self, path: PathBuf, change: FileChangeEvent, now: Instant) {
+        let sequence = self.next_sequence();
         self.changes
             .entry(path)
             .and_modify(|pending| {
@@ -197,13 +221,28 @@ impl PendingEvents {
                 };
                 if !keeps_existing {
                     pending.event = change.clone();
+                    pending.sequence = sequence;
                 }
             })
             .or_insert(PendingChange {
                 event: change,
                 first_seen: now,
+                sequence,
             });
     }
+
+    /// Take the sequence number for a newly recorded change.
+    const fn next_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        sequence
+    }
+}
+
+/// Sort changes by arrival, so a rename is applied before a new file that takes the old name, for example.
+fn in_arrival_order(mut changes: Vec<(u64, FileChangeEvent)>) -> Vec<FileChangeEvent> {
+    changes.sort_unstable_by_key(|(sequence, _)| *sequence);
+    changes.into_iter().map(|(_, change)| change).collect()
 }
 
 #[cfg(test)]
@@ -237,6 +276,11 @@ mod test_pending_events {
         let mut described: Vec<String> = changes.iter().map(ToString::to_string).collect();
         described.sort();
         described
+    }
+
+    /// Describe changes in the order they are emitted.
+    fn in_order(changes: &[FileChangeEvent]) -> Vec<String> {
+        changes.iter().map(ToString::to_string).collect()
     }
 
     fn take_after_debounce(pending: &mut PendingEvents, start: Instant) -> Vec<String> {
@@ -488,5 +532,47 @@ mod test_pending_events {
             ])
         );
         assert!(pending.take_all().is_empty());
+    }
+
+    #[test]
+    fn log_rotation_emits_the_rename_before_the_new_file() {
+        let start = Instant::now();
+        for number in 0..64 {
+            let current = format!("app{number}.log");
+            let rotated = format!("app{number}.log.1");
+            let mut pending = PendingEvents::new();
+
+            pending.ingest(rename(RenameMode::Both, &[&current, &rotated]), &[], start);
+            pending.ingest(event(EventKind::Create(CreateKind::File), &[&current]), &[], start);
+
+            assert_eq!(
+                in_order(&pending.take_due(start + DEBOUNCE, DEBOUNCE)),
+                in_order(&[
+                    renamed(&current, &rotated),
+                    FileChangeEvent::Created(PathBuf::from(&current))
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn take_all_keeps_the_order_changes_arrived_in() {
+        for number in 0..64 {
+            let current = format!("app{number}.log");
+            let rotated = format!("app{number}.log.1");
+            let mut pending = PendingEvents::new();
+            let start = Instant::now();
+
+            pending.ingest(rename(RenameMode::Both, &[&current, &rotated]), &[], start);
+            pending.ingest(event(EventKind::Create(CreateKind::File), &[&current]), &[], start);
+
+            assert_eq!(
+                in_order(&pending.take_all()),
+                in_order(&[
+                    renamed(&current, &rotated),
+                    FileChangeEvent::Created(PathBuf::from(&current))
+                ])
+            );
+        }
     }
 }
