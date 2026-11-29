@@ -122,96 +122,6 @@ pub enum DaemonStateInfo {
     Stopping,
 }
 
-impl DaemonCommand {
-    /// Read and deserialize a command from a reader.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reading or deserialization fails.
-    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let data = read_message(reader)?;
-        Self::deserialize(&data)
-    }
-
-    /// Deserialize a command from bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if deserialization fails.
-    pub fn deserialize(bytes: &[u8]) -> Result<Self> {
-        postcard::from_bytes(bytes).context("Failed to deserialize command")
-    }
-    /// Serialize this command to bytes for transmission.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization fails.
-    pub fn serialize(&self) -> Result<Vec<u8>> {
-        postcard::to_stdvec(self).context("Failed to serialize command")
-    }
-
-    /// Serialize and write this command to a writer with length framing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization or writing fails.
-    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        let data = self.serialize()?;
-        write_message(writer, &data)
-    }
-}
-
-impl DaemonResponse {
-    /// Read and deserialize a response from a reader.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reading or deserialization fails.
-    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let data = read_message(reader)?;
-        Self::deserialize(&data)
-    }
-
-    /// Deserialize a response from bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if deserialization fails.
-    pub fn deserialize(bytes: &[u8]) -> Result<Self> {
-        postcard::from_bytes(bytes).context("Failed to deserialize response")
-    }
-    /// Serialize and write this response to a writer with length framing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization or writing fails.
-    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        let data = self.serialize()?;
-        write_message(writer, &data)
-    }
-
-    /// Serialize this response to bytes for transmission.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization fails.
-    pub fn serialize(&self) -> Result<Vec<u8>> {
-        postcard::to_stdvec(self).context("Failed to serialize response")
-    }
-}
-
-impl std::fmt::Display for DaemonStateInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stopped => write!(f, "stopped"),
-            Self::Starting => write!(f, "starting"),
-            Self::Running => write!(f, "running"),
-            Self::Scanning => write!(f, "scanning"),
-            Self::Stopping => write!(f, "stopping"),
-        }
-    }
-}
-
 impl Default for DaemonStatus {
     fn default() -> Self {
         Self {
@@ -417,6 +327,96 @@ impl IpcClient {
 impl Default for IpcClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl DaemonCommand {
+    /// Read and deserialize a command from a reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or deserialization fails.
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
+        let data = read_message(reader)?;
+        Self::deserialize(&data)
+    }
+
+    /// Deserialize a command from bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if deserialization fails.
+    pub fn deserialize(bytes: &[u8]) -> Result<Self> {
+        postcard::from_bytes(bytes).context("Failed to deserialize command")
+    }
+    /// Serialize this command to bytes for transmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        postcard::to_stdvec(self).context("Failed to serialize command")
+    }
+
+    /// Serialize and write this command to a writer with length framing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization or writing fails.
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let data = self.serialize()?;
+        write_message(writer, &data)
+    }
+}
+
+impl DaemonResponse {
+    /// Read and deserialize a response from a reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or deserialization fails.
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
+        let data = read_message(reader)?;
+        Self::deserialize(&data)
+    }
+
+    /// Deserialize a response from bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if deserialization fails.
+    pub fn deserialize(bytes: &[u8]) -> Result<Self> {
+        postcard::from_bytes(bytes).context("Failed to deserialize response")
+    }
+    /// Serialize and write this response to a writer with length framing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization or writing fails.
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let data = self.serialize()?;
+        write_message(writer, &data)
+    }
+
+    /// Serialize this response to bytes for transmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        postcard::to_stdvec(self).context("Failed to serialize response")
+    }
+}
+
+impl std::fmt::Display for DaemonStateInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => write!(f, "stopped"),
+            Self::Starting => write!(f, "starting"),
+            Self::Running => write!(f, "running"),
+            Self::Scanning => write!(f, "scanning"),
+            Self::Stopping => write!(f, "stopping"),
+        }
     }
 }
 

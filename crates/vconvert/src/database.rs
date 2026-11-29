@@ -210,33 +210,6 @@ pub enum PendingDiskState {
     Current(std::fs::Metadata),
 }
 
-impl PendingAction {
-    /// Parse action from string.
-    fn from_str(value: &str) -> Self {
-        match value {
-            "remux" => Self::Remux,
-            "subtitle_mux" => Self::SubtitleMux,
-            // Default to Convert for unknown values
-            _ => Self::Convert,
-        }
-    }
-
-    /// Convert action to string for database storage.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Convert => "convert",
-            Self::Remux => "remux",
-            Self::SubtitleMux => "subtitle_mux",
-        }
-    }
-}
-
-impl std::fmt::Display for PendingAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
-
 impl Database {
     /// Open or create the unified `cli-tools.db` database at the default path.
     ///
@@ -982,6 +955,33 @@ impl std::fmt::Display for ExtensionStats {
             self.count,
             cli_tools_common::format_size(self.total_size)
         )
+    }
+}
+
+impl PendingAction {
+    /// Parse action from string.
+    fn from_str(value: &str) -> Self {
+        match value {
+            "remux" => Self::Remux,
+            "subtitle_mux" => Self::SubtitleMux,
+            // Default to Convert for unknown values
+            _ => Self::Convert,
+        }
+    }
+
+    /// Convert action to string for database storage.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Convert => "convert",
+            Self::Remux => "remux",
+            Self::SubtitleMux => "subtitle_mux",
+        }
+    }
+}
+
+impl std::fmt::Display for PendingAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
     }
 }
 

@@ -156,6 +156,20 @@ impl AddAssign<Self> for RunStats {
     }
 }
 
+impl AddAssign<&Self> for RunStats {
+    fn add_assign(&mut self, other: &Self) {
+        self.files_converted += other.files_converted;
+        self.files_remuxed += other.files_remuxed;
+        self.files_subtitle_muxed += other.files_subtitle_muxed;
+        self.files_renamed += other.files_renamed;
+        self.duplicates_deleted += other.duplicates_deleted;
+        self.files_failed += other.files_failed;
+        self.total_original_size += other.total_original_size;
+        self.total_converted_size += other.total_converted_size;
+        self.total_duration += other.total_duration;
+    }
+}
+
 impl ConversionStats {
     /// Create conversion stats with original and converted file sizes and bitrates.
     #[must_use]
@@ -199,20 +213,6 @@ impl std::fmt::Display for ConversionStats {
             self.converted_bitrate_kbps as f64 / 1000.0,
             self.change_percentage(),
         )
-    }
-}
-
-impl AddAssign<&Self> for RunStats {
-    fn add_assign(&mut self, other: &Self) {
-        self.files_converted += other.files_converted;
-        self.files_remuxed += other.files_remuxed;
-        self.files_subtitle_muxed += other.files_subtitle_muxed;
-        self.files_renamed += other.files_renamed;
-        self.duplicates_deleted += other.duplicates_deleted;
-        self.files_failed += other.files_failed;
-        self.total_original_size += other.total_original_size;
-        self.total_converted_size += other.total_converted_size;
-        self.total_duration += other.total_duration;
     }
 }
 

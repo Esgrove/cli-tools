@@ -26,38 +26,6 @@ use cli_tools_qtorrent::SortOrder;
 
 use crate::add::QTorrent;
 
-/// Subcommands for qtorrent.
-#[derive(Subcommand)]
-enum Command {
-    /// Show info and statistics for existing torrents in qBittorrent
-    #[command(name = "info")]
-    Info {
-        /// Sort torrents
-        #[arg(short = 's', long, value_enum, default_value_t = SortArgument::Name)]
-        sort: SortArgument,
-
-        /// Print one line per torrent
-        #[arg(short = 'l', long)]
-        list: bool,
-    },
-
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
-/// Sort order for the info subcommand torrent listing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-enum SortArgument {
-    /// Sort alphabetically by torrent name
-    #[default]
-    Name,
-    /// Sort by total size (largest first)
-    Size,
-    /// Sort by save path
-    Path,
-}
-
 #[expect(clippy::doc_markdown, reason = "the help text names qBittorrent, which is not code")]
 /// Add torrents to qBittorrent with automatic file renaming.
 ///
@@ -168,6 +136,38 @@ pub struct QtorrentArgs {
     /// Print verbose output
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
+}
+
+/// Subcommands for qtorrent.
+#[derive(Subcommand)]
+enum Command {
+    /// Show info and statistics for existing torrents in qBittorrent
+    #[command(name = "info")]
+    Info {
+        /// Sort torrents
+        #[arg(short = 's', long, value_enum, default_value_t = SortArgument::Name)]
+        sort: SortArgument,
+
+        /// Print one line per torrent
+        #[arg(short = 'l', long)]
+        list: bool,
+    },
+
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
+}
+
+/// Sort order for the info subcommand torrent listing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum SortArgument {
+    /// Sort alphabetically by torrent name
+    #[default]
+    Name,
+    /// Sort by total size (largest first)
+    Size,
+    /// Sort by save path
+    Path,
 }
 
 impl From<SortArgument> for SortOrder {

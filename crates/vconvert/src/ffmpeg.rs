@@ -104,33 +104,6 @@ impl<'a> ConversionOptions<'a> {
         self
     }
 
-    /// Return the resolved hardware encoder for these options.
-    pub(crate) const fn encoder(&self) -> ResolvedEncoder {
-        self.encoder
-    }
-
-    /// Return whether audio stream copy is currently enabled.
-    pub(crate) const fn copy_audio(&self) -> bool {
-        self.copy_audio
-    }
-
-    /// Return whether the conversion keeps the movie mode streams.
-    pub(crate) const fn movie_mode(&self) -> bool {
-        self.movie_mode
-    }
-
-    /// Return options configured for CPU filtering instead of CUDA filtering.
-    pub(crate) const fn without_cuda_filters(mut self) -> Self {
-        self.use_cuda_filters = false;
-        self
-    }
-
-    /// Return options transcoding audio to AAC instead of stream-copying.
-    pub(crate) const fn without_copy_audio(mut self) -> Self {
-        self.copy_audio = false;
-        self
-    }
-
     /// Create conversion command options for a specific hardware encoder selection.
     #[expect(
         clippy::too_many_arguments,
@@ -158,6 +131,33 @@ impl<'a> ConversionOptions<'a> {
             bit_depth,
             encoder: resolved,
         }
+    }
+
+    /// Return the resolved hardware encoder for these options.
+    pub(crate) const fn encoder(&self) -> ResolvedEncoder {
+        self.encoder
+    }
+
+    /// Return whether audio stream copy is currently enabled.
+    pub(crate) const fn copy_audio(&self) -> bool {
+        self.copy_audio
+    }
+
+    /// Return whether the conversion keeps the movie mode streams.
+    pub(crate) const fn movie_mode(&self) -> bool {
+        self.movie_mode
+    }
+
+    /// Return options configured for CPU filtering instead of CUDA filtering.
+    pub(crate) const fn without_cuda_filters(mut self) -> Self {
+        self.use_cuda_filters = false;
+        self
+    }
+
+    /// Return options transcoding audio to AAC instead of stream-copying.
+    pub(crate) const fn without_copy_audio(mut self) -> Self {
+        self.copy_audio = false;
+        self
     }
 }
 
