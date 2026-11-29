@@ -70,6 +70,7 @@ cli-tools-dirmove = { git = "https://github.com/Esgrove/cli-tools", default-feat
 | [`cli-tools-dupefind`](./crates/dupefind) | `dupefind` | Name normalization and duplicate grouping                  |
 | [`cli-tools-qtorrent`](./crates/qtorrent) | `qtorrent` | Torrent parsing, naming, tagging, and the qBittorrent API  |
 | [`cli-tools-rsbump`](./crates/rsbump)     | `rsbump`   | Rust version bumps for manifests and Dockerfiles           |
+| [`cli-tools-rsorder`](./crates/rsorder)   | `rsorder`  | Rust item order checking and fixing                        |
 | [`cli-tools-slb`](./crates/slb)           | `slb`      | Semantic line break checking and formatting                |
 | [`cli-tools-vconvert`](./crates/vconvert) | `vconvert` | Video analysis, conversion runs, and the pending database  |
 | [`cli-tools-xtask`](./crates/xtask)       | `xtask`    | Parallel task runner with project specific builtins        |
@@ -730,6 +731,38 @@ Options:
   -v, --verbose        Print the output of successful commands too
   -h, --help           Print help
   -V, --version        Print version
+```
+
+## Rsorder
+
+Check and fix the order of items in Rust source files,
+following the rule in [`.agents/rules/code-organization.md`](./.agents/rules/code-organization.md).
+Reports every item that comes after an item it should precede, at file scope,
+in inline modules, and in inherent impl blocks, and exits with 1 when it finds any.
+`--fix` moves the items into place, keeping the comments and attributes above each item with it,
+and only writes a file when the result parses, holds the same items and lines, and passes the check.
+Everything from the first `#[cfg(test)]` module onward is left as written.
+
+```console
+Check and fix the order of items in Rust source files
+
+Usage: rsorder [OPTIONS] [PATHS]... [COMMAND]
+
+Commands:
+  completion  Generate shell completion script
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PATHS]...  Rust files or directories to check. Defaults to the current directory
+
+Options:
+  -f, --fix             Move misplaced items into place
+  -x, --exclude <PATH>  Skip paths containing this directory or file path, in addition to "target"
+  -n, --no-ignore       Do not skip paths ignored by git
+  -q, --quiet           Only print the summary
+  -v, --verbose         Print every processed file
+  -h, --help            Print help
+  -V, --version         Print version
 ```
 
 ## Rxrename

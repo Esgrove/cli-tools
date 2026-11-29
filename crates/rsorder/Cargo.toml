@@ -12,12 +12,48 @@ readme = "README.md"
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "rsorder"
+path = "src/bin/rsorder/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# Dependencies of the rsorder binary, left out by library users with `default-features = false`.
+cli = [
+    "cli-tools-common/completion",
+    "cli-tools-common/config",
+    "dep:clap",
+    "dep:clap_complete",
+    "dep:cli-tools-version",
+    "dep:colored",
+    "dep:ignore",
+    "dep:rayon",
+    "dep:serde",
+]
+
 [dependencies]
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }
+
+clap = { workspace = true, optional = true }
+clap_complete = { workspace = true, optional = true }
+cli-tools-version = { workspace = true, optional = true }
+colored = { workspace = true, optional = true }
+ignore = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
+toml = { workspace = true }
+
+[[test]]
+name = "rsorder_cli_tests"
+required-features = ["cli"]
 
 [lints]
 workspace = true

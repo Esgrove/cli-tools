@@ -68,6 +68,7 @@ The order details that the lists leave open:
 - Trait implementation members are not reordered.
 - Everything from the first `#[cfg(test)]` module onward is left as written.
 
+`rsorder` reports items that break this order, and `rsorder -f` moves them into place.
 Declaration sorting is subordinate to correctness and lifetime or initialization dependencies.
 
 - Keep visibility as narrow as possible.

@@ -294,6 +294,16 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `dockerfile.rs` - Pinning `rust` images in Dockerfiles
     - `registry.rs` - Docker Hub digest lookup
     - `project.rs` - The per-project steps, recorded as report entries, and processing projects in parallel
+- `crates/rsorder/` → `rsorder` - Check and fix the order of items in Rust source files.
+  The order follows the rule in `.agents/rules/code-organization.md`.
+  The binary holds the CLI arguments, the run config, the file walk, and printing.
+  The library modules:
+    - `source.rs` - Parsing with `syn`, byte offsets of spans, and checked slicing
+    - `rank.rs` - Rank classes of items and impl members, and the item labels
+    - `layout.rs` - The ordered regions of a file and their units with sort keys
+    - `check.rs` - Finding items that come after an item they should precede
+    - `fix.rs` - Rewriting regions into order, and the safety checks on the result
+    - `violation.rs` - The violation records the checker reports
 - `crates/qtorrent/` → `qtorrent` - Add torrents to qBittorrent with automatic file renaming, show torrent stats.
   The binary holds the CLI arguments, the user config, the interactive add workflow with its prompts,
   moving and trashing torrent files, the info subcommand, and all printing.

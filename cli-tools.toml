@@ -470,6 +470,16 @@ replace = [
 # Maximum directory depth when searching for projects (default: 5)
 # max_depth = 5
 
+[rsorder]
+# Paths to skip, matched against consecutive path components, in addition to "target"
+# exclude = ["tests/fixtures"]
+
+# Do not skip paths ignored by git
+# no_ignore = false
+
+# Print every processed file
+# verbose = false
+
 [visaparse]
 # Only print information without writing to file
 # print = false

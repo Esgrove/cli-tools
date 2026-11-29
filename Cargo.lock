@@ -723,10 +723,18 @@ name = "cli-tools-rsorder"
 version = "14.0.0"
 dependencies = [
  "anyhow",
+ "clap",
+ "clap_complete",
  "cli-tools-common",
+ "cli-tools-version",
+ "colored",
+ "ignore",
  "proc-macro2",
  "quote",
+ "rayon",
+ "serde",
  "syn 3.0.10",
+ "toml",
 ]
 
 [[package]]
