@@ -332,7 +332,7 @@ fn delegate(runner: &[String], argv: &[OsString], location: &TaskFileLocation) -
     let resolved_program = if program_path.is_relative() && program_path.components().count() > 1 {
         location.root.join(program_path)
     } else {
-        program_path.to_path_buf()
+        process::resolve_program(program)
     };
     let status = std::process::Command::new(&resolved_program)
         .args(runner_args)
