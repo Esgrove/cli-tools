@@ -152,10 +152,16 @@ pub struct VideoInfoCache {
 /// A video file with its analyzed info, ready for processing.
 #[derive(Debug)]
 pub struct ProcessableFile {
+    /// The input video file.
     pub file: VideoFile,
+    /// Analyzed metadata of the input.
     pub info: VideoInfo,
+    /// Path the processed output is written to.
     pub output_path: PathBuf,
+    /// Subtitle sidecars embedded into a movie mode output.
     pub subtitle_files: Vec<SubtitleFile>,
+    /// Whether the file is processed in movie mode, keeping subtitles and chapters and using a higher quality.
+    pub movie_mode: bool,
 }
 
 /// A subtitle sidecar file that can be embedded into a movie-mode output file.
@@ -689,6 +695,7 @@ impl ProcessableFile {
             info,
             output_path,
             subtitle_files,
+            movie_mode: false,
         }
     }
 
@@ -701,7 +708,14 @@ impl ProcessableFile {
             !subtitle_files.is_empty(),
             info.bit_depth,
         );
-        Self::new(file, info, output_path, subtitle_files)
+        Self::new(file, info, output_path, subtitle_files).with_movie_mode(movie_mode)
+    }
+
+    /// Set whether the file is processed in movie mode.
+    #[must_use]
+    pub(crate) const fn with_movie_mode(mut self, movie_mode: bool) -> Self {
+        self.movie_mode = movie_mode;
+        self
     }
 }
 

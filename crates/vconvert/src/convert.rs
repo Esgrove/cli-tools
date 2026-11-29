@@ -212,8 +212,7 @@ impl<'a> VideoConvert<'a> {
         let video_files: Vec<VideoFile> = pending_files
             .iter()
             .filter(|file| {
-                file.action == PendingAction::SubtitleMux
-                    || (file.action == PendingAction::Convert && self.options.movie_mode)
+                file.action == PendingAction::SubtitleMux || (file.action == PendingAction::Convert && file.movie_mode)
             })
             .map(|file| VideoFile::new_with_metadata(&file.full_path))
             .collect();
@@ -231,7 +230,8 @@ impl<'a> VideoConvert<'a> {
                 }));
             }
             let is_subtitle_mux = pending_file.action == PendingAction::SubtitleMux;
-            let effective_movie_mode = self.options.movie_mode || is_subtitle_mux;
+            // The row was classified and its output path chosen in the mode of the run that saved it.
+            let effective_movie_mode = pending_file.movie_mode || is_subtitle_mux;
             let video_file = VideoFile::new_with_metadata(&pending_file.full_path);
             let subtitles = subtitle_matches.remove(&video_file.path).unwrap_or_default();
             let info = if pending_file.bit_depth >= 8 {
@@ -783,6 +783,70 @@ mod test_process_files_with_db_cleanup {
             2,
             "dry-run must not remove pending rows from the database"
         );
+    }
+
+    #[test]
+    fn from_db_converts_a_movie_mode_row_in_movie_mode() {
+        /// Collects the arguments of every command a dry run would execute.
+        #[derive(Default)]
+        struct CommandRecorder(std::sync::Mutex<Vec<Vec<String>>>);
+
+        impl ConvertObserver for CommandRecorder {
+            fn dry_run_command(&self, command: &std::process::Command) {
+                let arguments = command
+                    .get_args()
+                    .map(|argument| argument.to_string_lossy().into_owned())
+                    .collect();
+                self.0.lock().unwrap().push(arguments);
+            }
+        }
+
+        /// Dry run one movie mode Convert row and return the recorded commands.
+        fn dry_run_commands(movie_mode_option: bool) -> Vec<Vec<String>> {
+            let directory = tempfile::tempdir().unwrap();
+            let movie = directory.path().join("Movie.2020.mkv");
+            // Movie mode reads the streams of the input, so the file must be a real video.
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .args(["color=c=black:s=64x64:d=1", "-c:v", "mpeg4", "-y"])
+                .arg(&movie)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ffmpeg should generate a tiny sample video");
+            let mut database = Database::open_in_memory().unwrap();
+            database
+                .upsert_pending_file_with_mode(&movie, "mkv", &video_info("h264"), PendingAction::Convert, true)
+                .unwrap();
+            let recorder = CommandRecorder::default();
+            let options = ConvertOptions {
+                dry_run: true,
+                movie_mode: movie_mode_option,
+                ..ConvertOptions::default()
+            };
+            VideoConvert::new(options, &recorder)
+                .run_from_database(&mut database, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap();
+            let commands = recorder.0.into_inner().unwrap();
+            let prefix = directory.path().to_string_lossy().into_owned();
+            commands
+                .into_iter()
+                .map(|arguments| {
+                    arguments
+                        .into_iter()
+                        .map(|argument| argument.replace(&prefix, ""))
+                        .collect()
+                })
+                .collect()
+        }
+
+        if !cli_tools_common::command_exists("ffmpeg") || !cli_tools_common::command_exists("ffprobe") {
+            return;
+        }
+        let reference = dry_run_commands(true);
+        assert!(!reference.is_empty(), "the movie mode run should build a command");
+
+        assert_eq!(dry_run_commands(false), reference);
     }
 
     #[test]
