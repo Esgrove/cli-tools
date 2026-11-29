@@ -124,6 +124,7 @@ pub fn scan_lines(lines: &[&str], kind: FileKind) -> LineScan {
                 || matches!(
                     state,
                     ScanState::InString(_)
+                        | ScanState::InEscapedString
                         | ScanState::InTripleQuote(_)
                         | ScanState::InRawString(_)
                         | ScanState::InDelimitedString(_)

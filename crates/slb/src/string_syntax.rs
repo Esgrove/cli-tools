@@ -40,6 +40,10 @@ pub struct StringSyntax {
     pub(super) backslash_escapes: bool,
     /// Whether backslash escapes quotes inside single quoted strings.
     pub(super) single_quote_escapes: bool,
+    /// Characters that, right before a single quote, open a string where backslash escapes quotes,
+    /// such as the shell `$'...'` and the SQL `E'...'`.
+    /// A letter prefix only counts at the start of a word.
+    pub(super) escaped_single_quote_prefixes: &'static [char],
     /// Whether a doubled quote escapes itself inside a string.
     pub(super) doubled_quote_escape: bool,
     /// Whether plain double quoted strings may span lines.
@@ -159,6 +163,7 @@ const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
     bracket_strings: false,
     backslash_escapes: true,
     single_quote_escapes: true,
+    escaped_single_quote_prefixes: &[],
     doubled_quote_escape: false,
     multiline_strings: false,
     marker_needs_leading_space: false,
@@ -216,6 +221,7 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         },
         FileKind::Shell => StringSyntax {
             single_quote_escapes: false,
+            escaped_single_quote_prefixes: &['$'],
             multiline_strings: true,
             marker_needs_leading_space: true,
             heredoc: true,
@@ -239,6 +245,7 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
             single_quote: SingleQuote::String,
             backslash_escapes: false,
             single_quote_escapes: false,
+            escaped_single_quote_prefixes: &['E', 'e'],
             doubled_quote_escape: true,
             multiline_strings: true,
             dollar_quotes: true,
