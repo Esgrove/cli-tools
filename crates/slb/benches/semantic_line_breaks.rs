@@ -237,10 +237,20 @@ fn semicolon_paragraph(stray: bool) -> Paragraph {
 }
 
 fn paragraph() -> Paragraph {
-    let lines: Vec<String> = LONG_SENTENCE
-        .split(", ")
-        .map(std::string::ToString::to_string)
-        .collect();
+    paragraph_from_clauses(LONG_SENTENCE)
+}
+
+/// One paragraph of many clauses with a single sentence end at the very end,
+/// so every line start has a long run ahead of it and no sentence end within its budget.
+fn long_paragraph() -> Paragraph {
+    let clause = LONG_SENTENCE.trim_end_matches('.');
+    let text = format!("{}.", vec![clause; 40].join(", then "));
+    paragraph_from_clauses(&text)
+}
+
+/// A `///` comment paragraph with one line per comma separated clause of the text.
+fn paragraph_from_clauses(text: &str) -> Paragraph {
+    let lines: Vec<String> = text.split(", ").map(std::string::ToString::to_string).collect();
     let hard_breaks = vec![HardBreak::None; lines.len()];
     Paragraph {
         start_line: 0,
@@ -344,6 +354,10 @@ fn bench_reflow(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("reflow_paragraph");
     group.bench_function("clauses_to_lines", |bencher| {
         bencher.iter(|| reflow_paragraph(black_box(&paragraph), &options, true));
+    });
+    let long_paragraph = long_paragraph();
+    group.bench_function("long_paragraph", |bencher| {
+        bencher.iter(|| reflow_paragraph(black_box(&long_paragraph), &options, true));
     });
     group.finish();
 }
