@@ -36,7 +36,9 @@ pub struct TorrentInfo {
     pub torrent: Torrent,
     /// Raw torrent file bytes.
     pub bytes: Vec<u8>,
-    /// Info hash calculated from raw bytes (lowercase hex).
+    /// Hash qBittorrent identifies the torrent by, calculated from the raw bytes (lowercase hex).
+    ///
+    /// It is the v1 info hash, or the v2 info hash truncated to 40 characters for a hybrid torrent.
     pub info_hash: String,
     /// Whether the original torrent has multiple files.
     pub original_is_multi_file: bool,
