@@ -180,8 +180,9 @@ impl Torrent {
     /// Get the hash qBittorrent identifies the torrent by, as lowercase hex.
     ///
     /// A v1 torrent is identified by its SHA-1 info hash.
-    /// A hybrid v1 and v2 torrent, marked with "meta version" 2, is identified by its SHA-256 v2 info hash
-    /// truncated to the 40 characters of a v1 hash, and the API does not accept the v1 hash for it.
+    /// A hybrid v1 and v2 torrent, marked with "meta version" 2,
+    /// is identified by its SHA-256 v2 info hash truncated to the 40 characters of a v1 hash,
+    /// and the API does not accept the v1 hash for it.
     ///
     /// # Errors
     /// Returns an error if the info dictionary cannot be found.
