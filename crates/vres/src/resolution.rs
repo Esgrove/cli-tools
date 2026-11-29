@@ -16,6 +16,10 @@ static RE_CODEC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(10[.\-_\s]*bit|x265|x264|h\.?264|h\.?265|av1|hevc)\b").expect("Failed to create codec regex")
 });
 
+/// Two or more `Vertical` words in a row, such as `Vertical.Vertical`, ignoring case.
+static RE_REPEATED_VERTICAL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bVertical(?:\.Vertical)+\b").expect("Failed to create repeated vertical regex"));
+
 /// Result from running ffprobe on a video file.
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq)]
 pub struct FFProbeResult {
@@ -68,13 +72,13 @@ impl FFProbeResult {
 
     /// Returns `Some(new_path)` if file needs renaming, `None` if already up-to-date or unprobed (`0x0`).
     ///
-    /// Handles three cases:
-    /// 1. File has no label and no full resolution → adds the label
-    /// 2. File has a full resolution pattern (e.g. `1080x1920`) → replaces with label
-    /// 3. File has both a full resolution and a label (duplicate) → removes the full resolution
+    /// The new name carries exactly one resolution label, the one matching the probed resolution:
+    /// 1. A full resolution of this video, such as `1080x1920`, is removed.
+    /// 2. A matching label is kept where it is, with its spelling, and any other labels are removed.
+    /// 3. Without a matching label, the first wrong label is replaced with the right one and the rest are removed.
+    /// 4. Without any label, the label is added before a codec label such as x265, or at the end.
     ///
-    /// If the filename ends with a codec label (x265, x264, av1, hevc),
-    /// the resolution label is inserted before the codec label.
+    /// Repeated `Vertical` words, such as `Vertical.Vertical.720p`, are collapsed into one.
     pub(crate) fn new_path_if_needed(&self) -> anyhow::Result<Option<PathBuf>> {
         if self.resolution.width == 0 || self.resolution.height == 0 {
             return Ok(None);
@@ -82,53 +86,47 @@ impl FFProbeResult {
         let label = self.resolution.label();
         let (name, extension) = cli_tools_common::get_normalized_file_name_and_extension(&self.file)?;
 
-        // Remove existing full resolution patterns for THIS specific resolution (WxH or HxW)
-        // with optional "Vertical" prefix (dot optional). Uses cached regex for known resolutions.
-        // For example, for a 1920x1080 video, removes "1920x1080", "1080x1920",
-        // "Vertical.1080x1920", "Vertical1920x1080", etc., but NOT other resolutions like "2560x1440".
-        let re = self.resolution.dimension_regex()?;
-        let cleaned_name = re.replace_all(&name, "").into_owned();
-
-        let label_regex = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&label)))?;
-        if label_regex.is_match(&cleaned_name) {
-            // Label already present at a word boundary in the cleaned name
-            if cleaned_name == name {
-                // No full resolution was removed, file is already correct
-                Ok(None)
-            } else {
-                // Full resolution was removed but label already exists. Fix duplicate
-                let mut new_file_name = format!("{cleaned_name}.{extension}");
-                remove_extra_dots(&mut new_file_name);
-                let new_path = self.file.with_file_name(&new_file_name);
-                if new_path == self.file {
-                    return Ok(None);
-                }
-                Ok(Some(new_path))
-            }
-        } else if let Some(bare_label) = label.strip_prefix("Vertical.")
-            && let Ok(bare_regex) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(bare_label)))
-            && bare_regex.is_match(&cleaned_name)
-        {
-            // Vertical video already had a bare p-label (for example `clip.1080p.mp4`): upgrade it to `Vertical.1080p`.
-            let upgraded = bare_regex.replace(&cleaned_name, label.as_ref()).into_owned();
-            let mut new_file_name = format!("{upgraded}.{extension}");
-            remove_extra_dots(&mut new_file_name);
-            let new_path = self.file.with_file_name(&new_file_name);
-            if new_path == self.file {
-                return Ok(None);
-            }
-            Ok(Some(new_path))
-        } else {
-            // Label not present, add it (before codec or 10bit label if present)
-            let new_name = Self::insert_label_before_codec(&cleaned_name, &label);
-            let mut new_file_name = format!("{new_name}.{extension}");
-            remove_extra_dots(&mut new_file_name);
-            let new_path = self.file.with_file_name(&new_file_name);
-            if new_path == self.file {
-                return Ok(None);
-            }
-            Ok(Some(new_path))
+        // Other full resolutions, such as "2560x1440" on a 1080p video, are left in the name.
+        let without_dimensions = self.resolution.dimension_regex()?.replace_all(&name, "").into_owned();
+        let relabeled = Self::replace_labels(&without_dimensions, &label);
+        let new_name = RE_REPEATED_VERTICAL.replace_all(&relabeled, "Vertical");
+        if new_name == name {
+            return Ok(None);
         }
+
+        let mut new_file_name = format!("{new_name}.{extension}");
+        remove_extra_dots(&mut new_file_name);
+        let new_path = self.file.with_file_name(&new_file_name);
+        Ok((new_path != self.file).then_some(new_path))
+    }
+
+    /// Leave exactly one resolution label in `name`, which is `label`.
+    ///
+    /// A label already equal to `label`, ignoring case, keeps its place and spelling.
+    /// Otherwise the first label is replaced, or `label` is inserted when the name has none.
+    fn replace_labels(name: &str, label: &str) -> String {
+        let label_regex = Resolution::p_label_regex();
+        let mut existing_labels = label_regex.find_iter(name).peekable();
+        if existing_labels.peek().is_none() {
+            return Self::insert_label_before_codec(name, label);
+        }
+        let has_matching_label = existing_labels.any(|existing| existing.as_str().eq_ignore_ascii_case(label));
+
+        let mut placed = false;
+        label_regex
+            .replace_all(name, |captures: &regex::Captures| {
+                let existing = captures.get(0).map_or("", |matched| matched.as_str());
+                if placed || (has_matching_label && !existing.eq_ignore_ascii_case(label)) {
+                    return String::new();
+                }
+                placed = true;
+                if has_matching_label {
+                    existing.to_string()
+                } else {
+                    label.to_string()
+                }
+            })
+            .into_owned()
     }
 
     /// Insert the resolution label before any codec label, or at the end if no codec.
@@ -1599,5 +1597,69 @@ mod ffprobe_result_tests {
             resolution: Resolution::new(1920, 1080),
         };
         assert!(partial_result.new_path_if_needed().unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod test_label_replacement {
+    use super::*;
+
+    /// The file name vres picks for `name` at the given resolution, or `name` when no rename is needed.
+    fn relabeled(name: &str, width: u32, height: u32) -> String {
+        let result = FFProbeResult {
+            file: PathBuf::from(name),
+            resolution: Resolution::new(width, height),
+        };
+        result
+            .new_path_if_needed()
+            .expect("the target should be computed")
+            .map_or_else(|| name.to_string(), |path| path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_wrong_label_is_replaced_in_place() {
+        assert_eq!(
+            relabeled("Show.S01E01.1080p.Group.mp4", 1280, 720),
+            "Show.S01E01.720p.Group.mp4"
+        );
+        assert_eq!(relabeled("Movie.2160p.x265.mkv", 1920, 1080), "Movie.1080p.x265.mkv");
+    }
+
+    #[test]
+    fn a_second_label_left_by_an_earlier_run_is_removed() {
+        assert_eq!(relabeled("Show.1080p.720p.mp4", 1280, 720), "Show.720p.mp4");
+        assert_eq!(relabeled("Show.1080p.720p.mp4", 1920, 1080), "Show.1080p.mp4");
+    }
+
+    #[test]
+    fn a_correct_label_keeps_its_case_and_position() {
+        assert_eq!(relabeled("Show.1080P.Group.mp4", 1920, 1080), "Show.1080P.Group.mp4");
+        assert_eq!(relabeled("clip.Vertical.720p.mp4", 720, 1280), "clip.Vertical.720p.mp4");
+    }
+
+    #[test]
+    fn a_vertical_label_on_a_landscape_video_loses_the_vertical_prefix() {
+        assert_eq!(relabeled("clip.Vertical.720p.mp4", 1280, 720), "clip.720p.mp4");
+    }
+
+    #[test]
+    fn a_vertical_word_in_the_name_is_not_doubled() {
+        assert_eq!(relabeled("clip.Vertical.mp4", 720, 1280), "clip.Vertical.720p.mp4");
+        assert_eq!(
+            relabeled("clip.Vertical.1080x1920.mp4", 1080, 1920),
+            "clip.Vertical.1080p.mp4"
+        );
+    }
+
+    #[test]
+    fn a_doubled_vertical_prefix_is_collapsed() {
+        assert_eq!(
+            relabeled("clip.Vertical.Vertical.720p.mp4", 720, 1280),
+            "clip.Vertical.720p.mp4"
+        );
+        assert_eq!(
+            relabeled("clip.vertical.Vertical.1080p.mp4", 720, 1280),
+            "clip.Vertical.720p.mp4"
+        );
     }
 }

@@ -1210,6 +1210,68 @@ mod test_add_resolution_labels {
 }
 
 #[cfg(test)]
+mod test_existing_labels {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    fn config_for(tree: &TempTree, delete_limit: Option<u32>) -> Config {
+        Config {
+            debug: false,
+            delete_limit,
+            no_cache: true,
+            dryrun: false,
+            overwrite: true,
+            path: tree.path().to_path_buf(),
+            recurse: true,
+            verbose: false,
+        }
+    }
+
+    #[test]
+    fn a_wrong_label_is_replaced_with_the_probed_one() {
+        let tree = TempTree::with_entries(&["Show.S01E01.1080p.x265.mp4"]);
+        let probed = FFProbeResult {
+            file: tree.join("Show.S01E01.1080p.x265.mp4"),
+            resolution: Resolution::new(1280, 720),
+        };
+
+        let renamed = add_resolution_labels(&config_for(&tree, Some(500)), vec![probed], None, None);
+
+        assert_eq!(renamed.succeeded, 1);
+        assert_eq!(tree.files(), ["Show.S01E01.720p.x265.mp4"]);
+    }
+
+    #[test]
+    fn a_full_resolution_in_the_name_is_still_replaced() {
+        let tree = TempTree::with_entries(&["Show.1920x1080.mp4"]);
+        let probed = FFProbeResult {
+            file: tree.join("Show.1920x1080.mp4"),
+            resolution: Resolution::new(1920, 1080),
+        };
+
+        let renamed = add_resolution_labels(&config_for(&tree, Some(500)), vec![probed], None, None);
+
+        assert_eq!(renamed.succeeded, 1);
+        assert!(tree.exists("Show.1080p.mp4"));
+    }
+
+    #[test]
+    fn an_unlabelled_file_in_a_labelled_directory_is_labelled() {
+        let tree = TempTree::with_entries(&["Season.1080p/Show.S01E01.mp4"]);
+        let probed = FFProbeResult {
+            file: tree.join("Season.1080p/Show.S01E01.mp4"),
+            resolution: Resolution::new(1280, 720),
+        };
+
+        let renamed = add_resolution_labels(&config_for(&tree, Some(500)), vec![probed], None, None);
+
+        assert_eq!(renamed.succeeded, 1);
+        assert!(tree.exists("Season.1080p/Show.S01E01.720p.mp4"));
+    }
+}
+
+#[cfg(test)]
 mod test_delete_low_resolution_files {
     use super::*;
 
