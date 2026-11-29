@@ -5,6 +5,7 @@
 mod daemon;
 mod ipc_server;
 mod mft;
+mod path_cache;
 mod pruner;
 mod scanner;
 mod usn;

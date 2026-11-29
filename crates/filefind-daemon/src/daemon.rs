@@ -31,6 +31,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::ipc_server::{IpcServerState, IpcToDaemon, spawn_ipc_server};
 use crate::mft::detect_ntfs_volumes;
+use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
 use crate::scanner::{deleted_references, run_scan, validate_configured_roots};
 use crate::usn::{UsnChange, UsnMonitor};
@@ -53,15 +54,6 @@ pub enum DaemonState {
     Running,
     /// Daemon is shutting down.
     Stopping,
-}
-
-/// Cache key identifying an indexed NTFS directory by drive letter and MFT reference number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DirectoryCacheKey {
-    /// Uppercase Windows drive letter.
-    drive_letter: char,
-    /// MFT file reference number on that drive.
-    mft_reference: u64,
 }
 
 /// Batch of raw USN journal changes read from one NTFS drive.
@@ -122,7 +114,7 @@ pub struct Daemon {
     watcher_receiver: Option<mpsc::Receiver<FileChangeEvent>>,
 
     /// Cache of MFT file reference to full path (for path resolution).
-    path_cache: HashMap<DirectoryCacheKey, String>,
+    path_cache: DirectoryPathCache,
 
     /// Cached volume mounts for component-aware volume lookup.
     volume_mounts: Vec<VolumeMount>,
@@ -195,7 +187,7 @@ impl Daemon {
             volume_monitors: HashMap::new(),
             file_watcher: None,
             watcher_receiver: None,
-            path_cache: HashMap::new(),
+            path_cache: DirectoryPathCache::default(),
             volume_mounts: Vec::new(),
             ipc_state: Arc::new(IpcServerState::new()),
             ipc_receiver: None,
@@ -685,7 +677,7 @@ impl Daemon {
                             drive_letter,
                             mft_reference: change.file_reference,
                         };
-                        let path = self.path_cache.get(&key).cloned().or_else(|| {
+                        let path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
                             let volume_id = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:")))?;
                             self.database
                                 .as_ref()?
@@ -758,7 +750,7 @@ impl Daemon {
                 mft_reference: change.file_reference,
             };
             if change.is_rename_new()
-                && let Some(old_path) = self.path_cache.get(&key).cloned()
+                && let Some(old_path) = self.path_cache.get(&key).map(str::to_string)
             {
                 if let Some(ref database) = self.database
                     && let Err(error) = database.delete_files_under_path(&old_path)
@@ -766,7 +758,7 @@ impl Daemon {
                     warn!("Could not remove directory moved out of scope: {error:#}");
                     return false;
                 }
-                self.rebase_cached_paths(drive_letter, &old_path, &path);
+                self.path_cache.rebase_subtree(drive_letter, &old_path, &path);
             }
             self.path_cache.insert(key, path);
         } else if change.is_rename_new()
@@ -912,11 +904,9 @@ impl Daemon {
                 error!("Failed to remove deleted directory subtree {}: {}", path, error);
                 return false;
             }
-            self.path_cache.retain(|cached_key, cached_path| {
-                cached_key.drive_letter != drive_letter || !Self::path_is_within(cached_path, path)
-            });
+            self.path_cache.remove_subtree(drive_letter, path);
         } else if change.is_rename_new() {
-            let old_path = self.path_cache.get(&key).cloned().or_else(|| {
+            let old_path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
                 let volume_id = self.get_volume_id_for_path(Path::new(path))?;
                 self.database
                     .as_ref()?
@@ -933,7 +923,7 @@ impl Daemon {
                     error!("Failed to rebase renamed directory {}: {}", old_path, error);
                     return false;
                 }
-                self.rebase_cached_paths(drive_letter, &old_path, path);
+                self.path_cache.rebase_subtree(drive_letter, &old_path, path);
                 if moved_into_scope {
                     self.path_cache.insert(key, path.to_string());
                     return false;
@@ -944,24 +934,6 @@ impl Daemon {
             self.path_cache.insert(key, path.to_string());
         }
         true
-    }
-
-    fn path_is_within(candidate: &str, parent: &str) -> bool {
-        candidate == parent
-            || candidate
-                .strip_prefix(parent)
-                .is_some_and(|suffix| suffix.starts_with(['\\', '/']))
-    }
-
-    fn rebase_cached_paths(&mut self, drive_letter: char, old_path: &str, new_path: &str) {
-        for (cached_key, cached_path) in &mut self.path_cache {
-            if cached_key.drive_letter == drive_letter
-                && Self::path_is_within(cached_path, old_path)
-                && let Some(suffix) = cached_path.strip_prefix(old_path)
-            {
-                *cached_path = format!("{new_path}{suffix}");
-            }
-        }
     }
 
     fn should_index_path(&self, path: &str) -> bool {
@@ -1723,13 +1695,10 @@ mod tests {
 
         assert!(daemon.handle_out_of_scope_change('C', &change, "C:\\Other\\Old".into()));
         assert_eq!(
-            daemon
-                .path_cache
-                .get(&DirectoryCacheKey {
-                    drive_letter: 'C',
-                    mft_reference: 42,
-                })
-                .map(String::as_str),
+            daemon.path_cache.get(&DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 42,
+            }),
             Some("C:\\Other\\Old")
         );
         let database = daemon.database.as_ref().expect("database");
@@ -2588,10 +2557,15 @@ mod tests {
 
         directory.reason = 0x0000_0200;
         daemon.update_directory_index('C', &directory, "C:\\new");
-        assert!(!daemon.path_cache.contains_key(&DirectoryCacheKey {
-            drive_letter: 'C',
-            mft_reference: 200,
-        }));
+        assert!(
+            daemon
+                .path_cache
+                .get(&DirectoryCacheKey {
+                    drive_letter: 'C',
+                    mft_reference: 200,
+                })
+                .is_none()
+        );
         let database = daemon.database.as_ref().expect("database");
         assert!(
             database
@@ -3070,19 +3044,24 @@ mod tests {
                 drive_letter: 'C',
                 mft_reference: 100,
             }),
-            Some(&"C:\\Users".to_string())
+            Some("C:\\Users")
         );
         assert_eq!(
             daemon.path_cache.get(&DirectoryCacheKey {
                 drive_letter: 'C',
                 mft_reference: 200,
             }),
-            Some(&"C:\\Users\\Documents".to_string())
+            Some("C:\\Users\\Documents")
         );
-        assert!(!daemon.path_cache.contains_key(&DirectoryCacheKey {
-            drive_letter: 'C',
-            mft_reference: 300,
-        }));
+        assert!(
+            daemon
+                .path_cache
+                .get(&DirectoryCacheKey {
+                    drive_letter: 'C',
+                    mft_reference: 300,
+                })
+                .is_none()
+        );
     }
 
     #[test]
