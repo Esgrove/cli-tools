@@ -69,6 +69,10 @@ mod reason_flags {
 #[cfg_attr(not(windows), allow(dead_code))]
 const USN_BUFFER_SIZE: usize = 64 * 1024;
 
+/// Most journal reads in one poll, about 35 000 records, so a large copy is followed over several polls.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_READS_PER_POLL: usize = 64;
+
 /// File attribute flag for directories.
 #[cfg_attr(not(windows), allow(dead_code))]
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -148,6 +152,15 @@ pub struct UsnJournalInfo {
 
     /// Allocation delta for journal growth.
     pub allocation_delta: u64,
+}
+
+/// The changes of one or more consecutive journal reads and the USN to continue from.
+#[derive(Debug)]
+struct JournalRead {
+    /// The changes in journal order.
+    changes: Vec<UsnChange>,
+    /// The USN after the last change, where the next read starts.
+    next_usn: i64,
 }
 
 /// A wrapper around Windows HANDLE that is Send + Sync.
@@ -236,86 +249,28 @@ impl UsnMonitor {
         bail!("USN Journal monitoring is only supported on Windows");
     }
 
-    /// Read changes from the USN Journal since the last processed USN.
+    /// Read changes from the USN Journal since the last processed USN, at most one poll's worth.
+    ///
+    /// Reads stop at the end of the journal or after [`MAX_READS_PER_POLL`] reads,
+    /// so a large copy is followed over several polls while the daemon stays responsive.
     ///
     /// # Returns
     /// A vector of changes and the new last USN value.
     ///
-    /// # Note
-    /// Returns `Result` for cross-platform API consistency - the non-Windows stub returns an error
-    /// since USN Journal only exists on Windows/NTFS.
+    /// # Errors
+    /// Returns an error when the journal was reset, the cursor expired, or a read fails.
     #[cfg(windows)]
     pub fn read_changes(&mut self) -> Result<(Vec<UsnChange>, i64)> {
-        let mut changes = Vec::new();
-        let mut buffer = vec![0u8; USN_BUFFER_SIZE];
-        let mut current_usn = self.last_usn;
+        self.read_changes_up_to(Some(MAX_READS_PER_POLL))
+    }
 
-        let journal_info = self.query_journal()?;
-        if Self::journal_position_invalid(&journal_info, self.journal_id, current_usn) {
-            bail!(
-                "USN Journal reset or expired for {}: full rescan required",
-                self.drive_letter
-            );
-        }
-
-        // Prepare read request
-        let mut read_data = READ_USN_JOURNAL_DATA_V0 {
-            StartUsn: current_usn,
-            // Subscribe to all USN reasons.
-            ReasonMask: 0xFFFF_FFFF,
-            ReturnOnlyOnClose: 0,
-            Timeout: 0,
-            BytesToWaitFor: 0,
-            UsnJournalID: self.journal_id,
-        };
-
-        loop {
-            let mut bytes_returned: u32 = 0;
-
-            let success = unsafe {
-                DeviceIoControl(
-                    self.volume_handle.get(),
-                    FSCTL_READ_USN_JOURNAL,
-                    Some((&raw const read_data).cast()),
-                    std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                    Some(buffer.as_mut_ptr().cast()),
-                    buffer.len() as u32,
-                    Some(&raw mut bytes_returned),
-                    None,
-                )
-                .is_ok()
-            };
-
-            if !success {
-                bail!(
-                    "Failed to read USN Journal for {}: full rescan required",
-                    self.drive_letter
-                );
-            }
-
-            if bytes_returned < 8 {
-                break;
-            }
-
-            let (new_changes, next_usn) = Self::parse_usn_buffer(&buffer, bytes_returned as usize);
-
-            if next_usn == current_usn {
-                // No more records
-                break;
-            }
-
-            changes.extend(new_changes);
-            current_usn = next_usn;
-            read_data.StartUsn = next_usn;
-
-            // If we got fewer bytes than the buffer, we've read all available records
-            if bytes_returned < buffer.len() as u32 {
-                break;
-            }
-        }
-
-        self.last_usn = current_usn;
-        Ok((changes, current_usn))
+    /// Read every change from the USN Journal since the last processed USN up to the end of the journal.
+    ///
+    /// # Errors
+    /// Returns an error when the journal was reset, the cursor expired, or a read fails.
+    #[cfg(windows)]
+    pub fn read_all_changes(&mut self) -> Result<(Vec<UsnChange>, i64)> {
+        self.read_changes_up_to(None)
     }
 
     /// Read changes from the USN Journal (non-Windows stub).
@@ -326,6 +281,17 @@ impl UsnMonitor {
     )]
     #[cfg(not(windows))]
     pub fn read_changes(&mut self) -> Result<(Vec<UsnChange>, i64)> {
+        bail!("USN Journal monitoring is only supported on Windows");
+    }
+
+    /// Read every change from the USN Journal (non-Windows stub).
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "signature mirrors the Windows implementation"
+    )]
+    #[cfg(not(windows))]
+    pub fn read_all_changes(&mut self) -> Result<(Vec<UsnChange>, i64)> {
         bail!("USN Journal monitoring is only supported on Windows");
     }
 
@@ -408,6 +374,55 @@ impl UsnMonitor {
         (changes, next_usn)
     }
 
+    /// Read changes since the last processed USN, stopping after `max_reads` reads when it is given.
+    #[cfg(windows)]
+    fn read_changes_up_to(&mut self, max_reads: Option<usize>) -> Result<(Vec<UsnChange>, i64)> {
+        let journal_info = self.query_journal()?;
+        if Self::journal_position_invalid(&journal_info, self.journal_id, self.last_usn) {
+            bail!(
+                "USN Journal reset or expired for {}: full rescan required",
+                self.drive_letter
+            );
+        }
+
+        let mut buffer = vec![0u8; USN_BUFFER_SIZE];
+        let handle = self.volume_handle.get();
+        let journal_id = self.journal_id;
+        let drive_letter = self.drive_letter;
+        let read = Self::read_journal(self.last_usn, max_reads, |start_usn| {
+            let read_data = READ_USN_JOURNAL_DATA_V0 {
+                StartUsn: start_usn,
+                // Subscribe to all USN reasons.
+                ReasonMask: 0xFFFF_FFFF,
+                ReturnOnlyOnClose: 0,
+                Timeout: 0,
+                BytesToWaitFor: 0,
+                UsnJournalID: journal_id,
+            };
+            let mut bytes_returned: u32 = 0;
+            let success = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_READ_USN_JOURNAL,
+                    Some((&raw const read_data).cast()),
+                    std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                    Some(buffer.as_mut_ptr().cast()),
+                    buffer.len() as u32,
+                    Some(&raw mut bytes_returned),
+                    None,
+                )
+                .is_ok()
+            };
+            if !success {
+                bail!("Failed to read USN Journal for {drive_letter}: full rescan required");
+            }
+            Ok(buffer.get(..bytes_returned as usize).unwrap_or_default().to_vec())
+        })?;
+
+        self.last_usn = read.next_usn;
+        Ok((read.changes, read.next_usn))
+    }
+
     /// Query USN Journal information (static helper).
     #[cfg(windows)]
     fn query_usn_journal_static(handle: HANDLE) -> Result<USN_JOURNAL_DATA_V0> {
@@ -439,6 +454,38 @@ impl UsnMonitor {
     #[cfg_attr(not(windows), allow(dead_code))]
     const fn journal_position_invalid(info: &UsnJournalInfo, journal_id: u64, last_usn: i64) -> bool {
         info.journal_id != journal_id || last_usn != 0 && (last_usn < info.lowest_valid_usn || last_usn > info.next_usn)
+    }
+
+    /// Read the journal from `start_usn` with `read_buffer`, which returns the output buffer of one read.
+    ///
+    /// Reading stops at the end of the journal or after `max_reads` reads when it is given.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn read_journal(
+        start_usn: i64,
+        max_reads: Option<usize>,
+        mut read_buffer: impl FnMut(i64) -> Result<Vec<u8>>,
+    ) -> Result<JournalRead> {
+        let mut changes = Vec::new();
+        let mut current_usn = start_usn;
+        let mut reads = 0;
+        while max_reads.is_none_or(|limit| reads < limit) {
+            let buffer = read_buffer(current_usn)?;
+            reads += 1;
+            if buffer.len() < 8 {
+                break;
+            }
+            let (new_changes, next_usn) = Self::parse_usn_buffer(&buffer, buffer.len());
+            if next_usn == current_usn {
+                break;
+            }
+            // A read returns as many whole records as fit, so a read shorter than the buffer is not the end.
+            changes.extend(new_changes);
+            current_usn = next_usn;
+        }
+        Ok(JournalRead {
+            changes,
+            next_usn: current_usn,
+        })
     }
 
     /// Parse a USN record from raw bytes.
@@ -633,6 +680,25 @@ mod tests {
         let drive = temp.path().to_string_lossy().chars().next().expect("drive letter");
         let mut journal = UsnMonitor::new(drive, i64::MAX).expect("open elevated NTFS journal");
         assert!(journal.read_changes().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires elevated access to an NTFS USN journal"]
+    fn test_live_reads_the_whole_journal_to_its_end() {
+        let drive = std::env::temp_dir()
+            .to_string_lossy()
+            .chars()
+            .next()
+            .expect("drive letter");
+        let mut journal = UsnMonitor::new(drive, 0).expect("open elevated NTFS journal");
+        let end = journal.query_journal().expect("query journal").next_usn;
+        let (changes, next_usn) = journal.read_all_changes().expect("read the journal");
+        assert!(next_usn >= end, "stopped at {next_usn} before the journal end {end}");
+        assert!(
+            changes.len() > 1000,
+            "a whole system drive journal holds thousands of records"
+        );
     }
 
     #[cfg(windows)]
@@ -2056,5 +2122,60 @@ mod test_real_journal_fixtures {
         assert_eq!(buffers[0].next_usn, 65_709_096);
         assert!(buffers[1].changes.is_empty());
         assert_eq!(buffers[1].next_usn, buffers[0].next_usn);
+    }
+}
+
+#[cfg(test)]
+mod test_read_journal {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::test_fixtures::{USN_JOURNAL_V2, fixture_buffers};
+
+    /// USN of the first record of the captured consecutive reads.
+    const FIRST_USN: i64 = 174_400_206_960;
+
+    /// USN after the last record of the captured consecutive reads, where the journal ends.
+    const END_USN: i64 = 174_400_339_912;
+
+    /// Serve the captured consecutive reads by their start USN, and the header-only read at the end of the journal.
+    fn captured_journal() -> HashMap<i64, Vec<u8>> {
+        let buffers = fixture_buffers(USN_JOURNAL_V2);
+        let mut reads = HashMap::from([(FIRST_USN, buffers[0].clone())]);
+        let second_start = i64::from_le_bytes(buffers[0][..8].try_into().unwrap());
+        reads.insert(second_start, buffers[1].clone());
+        reads.insert(END_USN, END_USN.to_le_bytes().to_vec());
+        reads
+    }
+
+    #[test]
+    fn reads_every_record_until_the_journal_ends() {
+        let journal = captured_journal();
+        let mut starts = Vec::new();
+        let read = UsnMonitor::read_journal(FIRST_USN, None, |start| {
+            starts.push(start);
+            Ok(journal[&start].clone())
+        })
+        .unwrap();
+
+        assert_eq!(read.changes.len(), 1115);
+        assert_eq!(read.next_usn, END_USN);
+        assert_eq!(starts.len(), 3);
+    }
+
+    #[test]
+    fn stops_after_the_read_limit_and_continues_from_there() {
+        let journal = captured_journal();
+        let first = UsnMonitor::read_journal(FIRST_USN, Some(1), |start| Ok(journal[&start].clone())).unwrap();
+        assert_eq!(first.changes.len(), 600);
+        let rest = UsnMonitor::read_journal(first.next_usn, Some(1), |start| Ok(journal[&start].clone())).unwrap();
+        assert_eq!(rest.changes.len(), 515);
+        assert_eq!(rest.next_usn, END_USN);
+    }
+
+    #[test]
+    fn read_error_is_returned() {
+        let result = UsnMonitor::read_journal(FIRST_USN, None, |_| anyhow::bail!("ERROR_JOURNAL_ENTRY_DELETED"));
+        assert!(result.is_err());
     }
 }

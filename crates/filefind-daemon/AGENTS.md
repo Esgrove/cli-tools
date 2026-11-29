@@ -30,6 +30,9 @@ and the root `AGENTS.md` for the general workspace rules.
 - Tracks file system changes, so the daemon asks what changed since a USN instead of rescanning.
 - Handles creates, deletes, renames, and modifications, including renames made by other programs.
 - Also used for incremental stale entry cleanup after scans.
+- A read returns as many whole records as fit in its buffer, so reading continues until the journal end.
+  A poll reads at most 64 buffers so a large copy is followed over several polls,
+  and the cleanup after a scan reads to the end.
 - Every indexed directory resolves through the path cache or by its MFT reference in the index,
   so a record whose parent does not resolve is outside the index and needs no rescan.
   A create there is ignored, and a rename there removes what was indexed under that reference,
