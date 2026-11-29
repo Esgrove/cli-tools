@@ -420,6 +420,30 @@ pub fn probe_video_info(path: &Path) -> Result<VideoInfo> {
     VideoInfo::from_ffprobe_output(&stdout, &stderr, path)
 }
 
+/// Check that an output is not shorter than its input beyond the allowed ratio and allowance.
+///
+/// An input without a known duration fails, since a truncated output could not be told apart.
+///
+/// # Errors
+/// Returns an error describing the unknown input duration or the shortfall.
+pub(crate) fn check_output_duration(
+    input_duration: f64,
+    output_duration: f64,
+    min_ratio: f64,
+    allowance_secs: f64,
+) -> Result<()> {
+    if input_duration.is_nan() || input_duration <= 0.0 {
+        anyhow::bail!("Original duration is unknown, so the output length cannot be validated");
+    }
+    if output_duration + allowance_secs < input_duration * min_ratio {
+        anyhow::bail!(
+            "Output duration {output_duration:.1}s is less than {:.0}% of original {input_duration:.1}s",
+            min_ratio * 100.0
+        );
+    }
+    Ok(())
+}
+
 /// Probe unique language tags for one ffmpeg stream type.
 ///
 /// # Errors
@@ -498,14 +522,8 @@ pub fn movie_stream_processing_required(input: &Path) -> Result<bool> {
 /// Returns an error describing why the output cannot replace the input.
 pub fn validate_mux_output(input: &Path, output: &Path, input_info: &VideoInfo) -> Result<VideoInfo> {
     let output_info = probe_video_info(output).context("Failed to get subtitle mux output info")?;
-    if output_info.duration < input_info.duration * MIN_MUX_DURATION_RATIO {
-        anyhow::bail!(
-            "Muxed output duration {:.1}s is less than {:.0}% of original {:.1}s",
-            output_info.duration,
-            MIN_MUX_DURATION_RATIO * 100.0,
-            input_info.duration
-        );
-    }
+    check_output_duration(input_info.duration, output_info.duration, MIN_MUX_DURATION_RATIO, 0.0)
+        .context("Muxed output failed duration validation")?;
 
     let input_audio_streams = probe_stream_count(input, "a")?;
     if input_audio_streams > 0 {
@@ -735,6 +753,22 @@ mod test_helpers {
     /// Return whether adjacent command arguments contain an option and value pair.
     pub fn has_arg_pair(args: &[String], option: &str, value: &str) -> bool {
         args.windows(2).any(|pair| pair[0] == option && pair[1] == value)
+    }
+}
+
+#[cfg(test)]
+mod test_output_duration {
+    use super::*;
+
+    #[test]
+    fn an_unknown_input_duration_fails_validation() {
+        assert!(check_output_duration(0.0, 30.0, 0.98, 0.5).is_err());
+    }
+
+    #[test]
+    fn a_truncated_output_fails_and_a_complete_one_passes() {
+        assert!(check_output_duration(60.0, 30.0, 0.98, 0.5).is_err());
+        assert!(check_output_duration(60.0, 59.5, 0.98, 0.5).is_ok());
     }
 }
 

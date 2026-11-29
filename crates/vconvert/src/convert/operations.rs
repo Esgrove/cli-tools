@@ -12,8 +12,8 @@ use tempfile::TempPath;
 
 use super::VideoConvert;
 use crate::ffmpeg::{
-    ConversionOptions, build_conversion_command, build_movie_mux_command, build_remux_command, probe_video_info,
-    register_staged_path, run_command_isolated, unregister_staged_path, validate_audio_preserved,
+    ConversionOptions, build_conversion_command, build_movie_mux_command, build_remux_command, check_output_duration,
+    probe_video_info, register_staged_path, run_command_isolated, unregister_staged_path, validate_audio_preserved,
     validate_movie_subtitles, validate_mux_output,
 };
 use crate::observer::{FilePosition, Operation, Retry};
@@ -220,16 +220,13 @@ impl VideoConvert<'_> {
         };
 
         // Validate output duration (require within 2% or 0.5s for tiny clips).
-        if output_info.duration + MIN_DURATION_ALLOWANCE_SECS < info.duration * MIN_DURATION_RATIO {
-            return (
-                failed(format!(
-                    "Output duration {:.1}s is less than {:.0}% of original {:.1}s",
-                    output_info.duration,
-                    MIN_DURATION_RATIO * 100.0,
-                    info.duration
-                )),
-                None,
-            );
+        if let Err(error) = check_output_duration(
+            info.duration,
+            output_info.duration,
+            MIN_DURATION_RATIO,
+            MIN_DURATION_ALLOWANCE_SECS,
+        ) {
+            return (failed(error.to_string()), None);
         }
 
         if let Err(error) = validate_audio_preserved(input, staged.path()) {
