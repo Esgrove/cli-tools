@@ -139,6 +139,9 @@ impl Torrent {
     /// Returns an error if the bytes cannot be parsed as a torrent.
     /// The error message includes the path to the field where parsing failed, for example "info.files[3].path".
     pub fn from_buffer(buffer: &[u8]) -> Result<Self> {
+        // The deserializer recurses without a depth limit, even through fields it skips,
+        // so nesting is checked first to turn a hostile file into an error instead of a stack overflow.
+        bencode_value_length(buffer).context("Failed to parse torrent file")?;
         let mut deserializer = serde_bencode::de::Deserializer::new(buffer);
         let torrent: Self =
             serde_path_to_error::deserialize(&mut deserializer).context("Failed to parse torrent file")?;
@@ -1506,6 +1509,16 @@ mod test_extract_info_dict_bytes {
     fn deeply_nested_torrent_fails_to_parse_instead_of_overflowing_the_stack() {
         let mut data = b"d4:info".to_vec();
         data.extend(std::iter::repeat_n(b'l', 100_000));
+        assert!(Torrent::from_buffer(&data).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_unknown_field_fails_to_parse_instead_of_overflowing_the_stack() {
+        let mut data = b"d5:extra".to_vec();
+        data.extend(std::iter::repeat_n(b'l', 100_000));
+        data.extend(std::iter::repeat_n(b'e', 100_000));
+        data.extend_from_slice(b"4:infod6:lengthi1e4:name1:a12:piece lengthi1e6:pieces0:ee");
+
         assert!(Torrent::from_buffer(&data).is_err());
     }
 }
