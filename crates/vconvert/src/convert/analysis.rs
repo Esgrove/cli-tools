@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use rayon::iter::Either;
 use rayon::prelude::*;
 
 use super::{DuplicateOutcome, VideoConvert};
@@ -20,6 +21,14 @@ use crate::types::{
     AnalysisFilter, AnalysisOutput, AnalysisResult, ProcessableFileSliceExt, SkipReason, SubtitleFile, VideoFile,
     VideoInfo, VideoInfoCache,
 };
+
+/// A gathered file with the subtitle sidecars matched to it.
+struct FileWithSubtitles {
+    /// The video file to classify.
+    file: VideoFile,
+    /// Subtitle sidecars matched to the video file.
+    subtitles: Vec<SubtitleFile>,
+}
 
 impl VideoConvert<'_> {
     /// Analyze files in parallel to determine which need processing.
@@ -39,28 +48,35 @@ impl VideoConvert<'_> {
         let filter = AnalysisFilter::from(&self.options);
         let movie_mode = self.options.movie_mode;
 
-        // Phase 1 (sequential): bulk-load the scan cache into a HashMap for O(1) lookups,
-        // then split files into cache hits (classified immediately) and cache misses.
+        // Phase 1: bulk-load the scan cache into a HashMap for O(1) lookups,
+        // pair each file with its subtitles, and split the files into cache hits and misses in parallel.
+        // Cache hits are classified right away, which checks the output paths
+        // and runs the movie mode stream probe for target codec files.
+        // After an abort a hit is still counted but no longer classified.
+        // The partition keeps the input order of both lists.
         let scan_cache: HashMap<String, (VideoInfo, i64)> =
             database.get_all_scanned_files_with_mtime().unwrap_or_default();
-        let mut cache_results: Vec<AnalysisResult> = Vec::new();
-        let mut cache_misses: Vec<(VideoFile, Vec<SubtitleFile>)> = Vec::new();
+        let files_with_subtitles: Vec<FileWithSubtitles> = files
+            .into_iter()
+            .map(|file| {
+                let subtitles = subtitle_matches.remove(&file.path).unwrap_or_default();
+                FileWithSubtitles { file, subtitles }
+            })
+            .collect();
+        let (cache_hits, cache_misses): (Vec<Option<AnalysisResult>>, Vec<FileWithSubtitles>) = files_with_subtitles
+            .into_par_iter()
+            .partition_map(
+                |FileWithSubtitles { file, subtitles }| match usable_cached_info(&scan_cache, &file) {
+                    Some(_) if abort_flag.load(Ordering::SeqCst) => Either::Left(None),
+                    Some(cached_info) => Either::Left(Some(
+                        ClassificationRequest::new(&filter, cached_info, movie_mode, subtitles).classify(file),
+                    )),
+                    None => Either::Right(FileWithSubtitles { file, subtitles }),
+                },
+            );
 
-        for file in files {
-            let subtitles = subtitle_matches.remove(&file.path).unwrap_or_default();
-            if let Some(path_key) = file.path.to_str()
-                && let Some((cached_info, cached_mtime)) = scan_cache.get(path_key)
-                && is_usable_scan_cache_entry(cached_info, *cached_mtime, &file)
-            {
-                cache_results
-                    .push(ClassificationRequest::new(&filter, cached_info, movie_mode, subtitles).classify(file));
-            } else {
-                cache_misses.push((file, subtitles));
-            }
-        }
-
-        self.observer
-            .scan_cache_checked(cache_results.len(), cache_misses.len());
+        self.observer.scan_cache_checked(cache_hits.len(), cache_misses.len());
+        let cache_results: Vec<AnalysisResult> = cache_hits.into_iter().flatten().collect();
 
         // Phase 2 (parallel): run ffprobe only on cache misses, stopping early on abort.
         let probe_results: Vec<VideoInfoCache> = if cache_misses.is_empty() {
@@ -69,7 +85,7 @@ impl VideoConvert<'_> {
             self.observer.probing_started(cache_misses.len());
             let results: Vec<VideoInfoCache> = cache_misses
                 .into_par_iter()
-                .filter_map(|(file, subtitles)| {
+                .filter_map(|FileWithSubtitles { file, subtitles }| {
                     if abort_flag.load(Ordering::SeqCst) {
                         return None;
                     }
@@ -186,6 +202,15 @@ impl VideoConvert<'_> {
     }
 }
 
+/// Return the cached scan entry of `file` when it is complete and still matches the file on disk.
+fn usable_cached_info<'cache>(
+    scan_cache: &'cache HashMap<String, (VideoInfo, i64)>,
+    file: &VideoFile,
+) -> Option<&'cache VideoInfo> {
+    let (cached_info, cached_mtime) = scan_cache.get(file.path.to_str()?)?;
+    is_usable_scan_cache_entry(cached_info, *cached_mtime, file).then_some(cached_info)
+}
+
 /// Return whether a cached scan entry is complete and still matches `file`'s size and modification time.
 fn is_usable_scan_cache_entry(cached_info: &VideoInfo, cached_mtime: i64, file: &VideoFile) -> bool {
     cached_info.size_bytes == file.size_bytes
@@ -241,5 +266,121 @@ mod test_scan_cache_entry {
                 "incomplete entry {number} was used"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_analyze_cached_files {
+    use std::sync::Mutex;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::super::test_helpers::video_info;
+    use super::*;
+    use crate::observer::ConvertObserver;
+    use crate::options::ConvertOptions;
+
+    /// Hit and miss counts reported by one scan cache check.
+    #[derive(Debug, PartialEq, Eq)]
+    struct CacheCheck {
+        hits: usize,
+        misses: usize,
+    }
+
+    /// Observer that records the scan cache checks and the skipped files with their reasons.
+    #[derive(Default)]
+    struct RecordingObserver {
+        cache_checks: Mutex<Vec<CacheCheck>>,
+        skipped: Mutex<Vec<String>>,
+    }
+
+    impl ConvertObserver for RecordingObserver {
+        fn scan_cache_checked(&self, hits: usize, misses: usize) {
+            self.cache_checks.lock().unwrap().push(CacheCheck { hits, misses });
+        }
+
+        fn file_skipped(&self, path: &Path, reason: &SkipReason) {
+            let name = cli_tools_common::path_to_filename_string(path);
+            self.skipped.lock().unwrap().push(format!("{name}: {reason:?}"));
+        }
+    }
+
+    /// Write the files into the tree with a current H.264 scan cache entry each, in the given order.
+    fn cached_files(tree: &TempTree, database: &mut Database, names: &[&str]) -> Vec<VideoFile> {
+        names
+            .iter()
+            .map(|name| {
+                let path = tree.file_with(name, b"h264 video");
+                let file = VideoFile::new_with_metadata(&path);
+                let info = VideoInfo {
+                    size_bytes: file.size_bytes,
+                    ..video_info("h264")
+                };
+                database.batch_upsert_scanned_files(&[(path.as_path(), &info)]).unwrap();
+                file
+            })
+            .collect()
+    }
+
+    /// File names of the processable files, sorted.
+    fn names(files: &[crate::types::ProcessableFile]) -> Vec<String> {
+        let mut names: Vec<String> = files
+            .iter()
+            .map(|file| cli_tools_common::path_to_filename_string(&file.file.path))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn cache_hits_wanting_one_output_resolve_by_input_path() {
+        let tree = TempTree::new();
+        let mut database = Database::open_in_memory().unwrap();
+        let files = cached_files(
+            &tree,
+            &mut database,
+            &["show.mp4", "season/b.mkv", "show.mkv", "season/a.mkv"],
+        );
+        let observer = RecordingObserver::default();
+        let converter = VideoConvert::new(ConvertOptions::default(), &observer);
+
+        let (output, _) = converter.analyze_files(files, &mut database, HashMap::new(), &AtomicBool::new(false));
+
+        assert_eq!(names(&output.conversions), ["a.mkv", "b.mkv", "show.mkv"]);
+        assert_eq!(
+            *observer.cache_checks.lock().unwrap(),
+            [CacheCheck { hits: 4, misses: 0 }]
+        );
+        assert_eq!(
+            *observer.skipped.lock().unwrap(),
+            [format!(
+                "show.mp4: {:?}",
+                SkipReason::OutputConflict {
+                    path: tree.join("show.x265.mp4")
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn abort_before_analysis_counts_the_hits_and_selects_nothing() {
+        let tree = TempTree::new();
+        let mut database = Database::open_in_memory().unwrap();
+        let files = cached_files(&tree, &mut database, &["one.mkv", "nested/two.mkv", "three.mp4"]);
+        let observer = RecordingObserver::default();
+        let converter = VideoConvert::new(ConvertOptions::default(), &observer);
+
+        let (output, stats) = converter.analyze_files(files, &mut database, HashMap::new(), &AtomicBool::new(true));
+
+        assert!(output.conversions.is_empty());
+        assert!(output.remuxes.is_empty());
+        assert!(output.renames.is_empty());
+        assert!(output.subtitle_muxes.is_empty());
+        assert_eq!(stats.files_failed, 0);
+        assert_eq!(
+            *observer.cache_checks.lock().unwrap(),
+            [CacheCheck { hits: 3, misses: 0 }]
+        );
+        assert!(observer.skipped.lock().unwrap().is_empty());
     }
 }

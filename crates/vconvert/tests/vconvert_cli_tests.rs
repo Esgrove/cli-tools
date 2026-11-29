@@ -380,6 +380,48 @@ fn movie_mode_reprocesses_a_converted_file_only_for_unwanted_embedded_subtitles(
 }
 
 #[test]
+fn a_cache_hit_and_a_probed_file_wanting_one_output_resolve_by_input_path() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    let cached = sandbox.videos().join("show.mkv");
+    let probed = sandbox.videos().join("show.mp4");
+    fs::write(&cached, b"h264 cached video with plenty of data to compress").unwrap();
+    let scan = sandbox.run(&["--skip-convert"]);
+    assert!(scan.status.success(), "{scan:?}");
+    fs::write(&probed, b"h264 probed video with plenty of data to compress").unwrap();
+
+    let output = sandbox.run(&["--delete"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(file_names(&sandbox.videos()), ["show.mp4", "show.x265.mp4"]);
+    assert_eq!(
+        fs::read(probed).unwrap(),
+        b"h264 probed video with plenty of data to compress"
+    );
+}
+
+#[test]
+fn movie_mode_classifies_cached_converted_files_by_their_embedded_subtitles() {
+    let sandbox = Sandbox::new(MOVIE_FFMPEG);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+    let kept = sandbox.videos().join("Kept.x265.mkv");
+    let cleaned = sandbox.videos().join("Cleaned.x265.mkv");
+    fs::write(&kept, b"hevc original video\nsubtitle=eng\nsubtitle=FIN\n").unwrap();
+    fs::write(&cleaned, b"hevc original video\nsubtitle=eng\nsubtitle=ger\n").unwrap();
+    let scan = sandbox.run(&["--skip-remux"]);
+    assert!(scan.status.success(), "{scan:?}");
+
+    let output = sandbox.run(&["--movie", "--delete"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(file_names(&sandbox.videos()), ["Cleaned.x265.mkv", "Kept.x265.mkv"]);
+    assert_eq!(
+        fs::read_to_string(kept).unwrap(),
+        "hevc original video\nsubtitle=eng\nsubtitle=FIN\n"
+    );
+    assert_eq!(fs::read_to_string(cleaned).unwrap(), "hevc\nsubtitle=eng\n");
+}
+
+#[test]
 fn opt_in_duplicate_deletion_accepts_a_closely_matching_duration_and_refuses_truncated() {
     let sandbox = Sandbox::new(FAKE_FFMPEG);
     let close_original = sandbox.videos().join("Interview.mkv");
