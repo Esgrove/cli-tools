@@ -784,6 +784,7 @@ dependencies = [
  "cli-tools-media",
  "cli-tools-version",
  "colored",
+ "criterion",
  "ctrlc",
  "dirs",
  "filefind-common",

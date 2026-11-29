@@ -2,6 +2,7 @@
 //!
 //! Defines media metadata, file actions, processing results, subtitle sidecars, and output path rules.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,7 @@ use regex::Regex;
 
 use crate::bitrate_limit::MinimumBitrate;
 use crate::classification::{RE_10BIT, RE_AV1, RE_SOURCE_CODEC, RE_X265};
+use crate::observer::SubtitleMatchProblem;
 use crate::options::{ConvertOptions, SortOrder, TARGET_EXTENSION};
 use crate::stats::ConversionStats;
 
@@ -183,6 +185,22 @@ pub struct AnalysisOutput {
     pub renames: Vec<ProcessableFile>,
     /// Files that only need external subtitle sidecars muxed in.
     pub subtitle_muxes: Vec<ProcessableFile>,
+}
+
+/// A known video file with the normalized title tokens of its stem.
+struct TokenizedVideo<'video> {
+    /// The video file the tokens belong to.
+    video_file: &'video VideoFile,
+    /// Normalized title tokens of the video file stem.
+    tokens: Vec<String>,
+}
+
+/// A video file with its subtitle match score.
+struct ScoredVideo<'video> {
+    /// Match score of the subtitle against this video.
+    score: usize,
+    /// The scored video file.
+    video_file: &'video VideoFile,
 }
 
 /// Sorting operations for a slice of processable files.
@@ -858,9 +876,18 @@ impl SubtitleFile {
 /// Return a match score when a subtitle sidecar stem appears to belong to a video stem.
 #[must_use]
 pub fn movie_subtitle_match_score(video_stem: &str, subtitle_stem: &str) -> Option<usize> {
-    let video_tokens = normalized_movie_tokens(video_stem);
-    let subtitle_tokens = normalized_movie_tokens(subtitle_stem);
+    movie_subtitle_match_score_for_tokens(
+        &normalized_movie_tokens(video_stem),
+        &normalized_movie_tokens(subtitle_stem),
+    )
+}
 
+/// Return a match score for the normalized title tokens of a video stem and a subtitle stem.
+///
+/// The tokens come from `normalized_movie_tokens`,
+/// so a caller that scores one stem against many others tokenizes each stem only once.
+#[must_use]
+pub fn movie_subtitle_match_score_for_tokens(video_tokens: &[String], subtitle_tokens: &[String]) -> Option<usize> {
     if video_tokens.is_empty() || subtitle_tokens.is_empty() {
         return None;
     }
@@ -869,19 +896,73 @@ pub fn movie_subtitle_match_score(video_stem: &str, subtitle_stem: &str) -> Opti
         return Some(10_000 + video_tokens.len());
     }
 
-    if contains_tokens(&subtitle_tokens, &video_tokens) {
+    if contains_tokens(subtitle_tokens, video_tokens) {
         return Some(5_000 + video_tokens.len());
     }
 
-    if subtitle_tokens.len() >= 2 && contains_tokens(&video_tokens, &subtitle_tokens) {
+    if subtitle_tokens.len() >= 2 && contains_tokens(video_tokens, subtitle_tokens) {
         return Some(2_000 + subtitle_tokens.len());
     }
 
     None
 }
 
+/// Match each subtitle sidecar to the one best scoring video in its own directory.
+///
+/// Returns one outcome per subtitle path, in order.
+/// A subtitle without any matching video in its directory gets `SubtitleMatchProblem::NoMatchingVideo`,
+/// and one with several equally good matches gets `SubtitleMatchProblem::Ambiguous`.
+/// The videos are indexed by directory and tokenized once,
+/// and each subtitle stem is tokenized once.
+#[must_use]
+pub fn match_subtitles_to_videos<'video, 'subtitle>(
+    videos: &'video [VideoFile],
+    subtitle_paths: impl IntoIterator<Item = &'subtitle Path>,
+) -> Vec<Result<&'video VideoFile, SubtitleMatchProblem>> {
+    let mut videos_by_directory: HashMap<Option<&Path>, Vec<TokenizedVideo<'video>>> = HashMap::new();
+    for video_file in videos {
+        videos_by_directory
+            .entry(video_file.path.parent())
+            .or_default()
+            .push(TokenizedVideo {
+                video_file,
+                tokens: normalized_movie_tokens(&video_file.name),
+            });
+    }
+
+    subtitle_paths
+        .into_iter()
+        .map(|subtitle_path| {
+            let subtitle_tokens = normalized_movie_tokens(&cli_tools_common::path_to_file_stem_string(subtitle_path));
+            let mut best: Option<ScoredVideo<'video>> = None;
+            let mut best_count = 0;
+            for video in videos_by_directory.get(&subtitle_path.parent()).into_iter().flatten() {
+                let Some(score) = movie_subtitle_match_score_for_tokens(&video.tokens, &subtitle_tokens) else {
+                    continue;
+                };
+                match &best {
+                    Some(current) if score < current.score => {}
+                    Some(current) if score == current.score => best_count += 1,
+                    _ => {
+                        best = Some(ScoredVideo {
+                            score,
+                            video_file: video.video_file,
+                        });
+                        best_count = 1;
+                    }
+                }
+            }
+            match best {
+                None => Err(SubtitleMatchProblem::NoMatchingVideo),
+                Some(_) if best_count > 1 => Err(SubtitleMatchProblem::Ambiguous),
+                Some(best) => Ok(best.video_file),
+            }
+        })
+        .collect()
+}
+
 /// Split a movie filename stem into lowercase alphanumeric tokens, dropping release metadata tokens.
-fn normalized_movie_tokens(stem: &str) -> Vec<String> {
+pub(crate) fn normalized_movie_tokens(stem: &str) -> Vec<String> {
     stem.to_lowercase()
         .replace("h.264", "h264")
         .replace("h.265", "h265")
@@ -1896,5 +1977,63 @@ mod movie_subtitle_match_score_tests {
         let score = movie_subtitle_match_score("1080p.x265", "English.x265");
 
         assert_eq!(score, None);
+    }
+}
+
+#[cfg(test)]
+mod test_movie_subtitle_token_scores {
+    use super::*;
+
+    /// Video and subtitle stem pairs from the scoring tests, covering every score tier and no match.
+    const SCORING_CASES: [(&str, &str); 10] = [
+        ("Movie.Title.2024.1080p.x265", "movie-title-2024-English"),
+        ("Alien.1979", "Alien.1979.Directors.Cut"),
+        ("Alien.Directors.Cut.1979", "Directors.Cut"),
+        ("Alien.Directors.Cut.1979", "Alien"),
+        ("1080p.x265", "English.x265"),
+        (
+            "Last.Night.in.Soho.2021.1080p.x265",
+            "Last.Night.in.Soho.2021.English.1080p.x265",
+        ),
+        (
+            "Dangerous.Liasons.1988.1080p.x264",
+            "Dangerous.Liasons.1988.Finnish.1080p.x264",
+        ),
+        ("Movie.Title.2024.1080p.x265", "Different.Movie.2024.English"),
+        ("Film.H.264.2020", "film.h264.2020"),
+        ("", "Movie"),
+    ];
+
+    #[test]
+    fn token_scores_agree_with_string_scores() {
+        for (video_stem, subtitle_stem) in SCORING_CASES {
+            let video_tokens = normalized_movie_tokens(video_stem);
+            let subtitle_tokens = normalized_movie_tokens(subtitle_stem);
+
+            assert_eq!(
+                movie_subtitle_match_score_for_tokens(&video_tokens, &subtitle_tokens),
+                movie_subtitle_match_score(video_stem, subtitle_stem),
+                "{video_stem} against {subtitle_stem}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_scores_keep_the_score_tiers() {
+        let tokens = |stem: &str| normalized_movie_tokens(stem);
+
+        assert_eq!(
+            movie_subtitle_match_score_for_tokens(&tokens("Alien.1979"), &tokens("Alien.1979.English")),
+            Some(10_002)
+        );
+        assert_eq!(
+            movie_subtitle_match_score_for_tokens(&tokens("Alien.1979"), &tokens("Alien.1979.Directors.Cut")),
+            Some(5_002)
+        );
+        assert_eq!(
+            movie_subtitle_match_score_for_tokens(&tokens("Alien.Directors.Cut.1979"), &tokens("Directors.Cut")),
+            Some(2_002)
+        );
+        assert_eq!(movie_subtitle_match_score_for_tokens(&[], &tokens("Alien")), None);
     }
 }

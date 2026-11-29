@@ -10,9 +10,8 @@ use walkdir::WalkDir;
 
 use super::VideoConvert;
 use crate::helpers::path_without_extension;
-use crate::observer::SubtitleMatchProblem;
 use crate::options::ALL_EXTENSIONS;
-use crate::types::{SubtitleFile, VideoFile, movie_subtitle_match_score};
+use crate::types::{SubtitleFile, VideoFile, match_subtitles_to_videos};
 
 impl VideoConvert<'_> {
     /// Gather subtitle sidecars from the directories containing the given video files.
@@ -44,33 +43,17 @@ impl VideoConvert<'_> {
     ) -> HashMap<PathBuf, Vec<SubtitleFile>> {
         let active_paths: HashSet<PathBuf> = video_files.iter().map(|video| video.path.clone()).collect();
         let all_videos = Self::collect_all_sibling_videos(video_files);
+        let outcomes = match_subtitles_to_videos(&all_videos, subtitle_files.iter().map(|file| file.path.as_path()));
         let mut matches: HashMap<PathBuf, Vec<SubtitleFile>> = HashMap::new();
 
-        for subtitle_file in subtitle_files {
-            let subtitle_stem = cli_tools_common::path_to_file_stem_string(&subtitle_file.path);
-            let mut candidates: Vec<(usize, &VideoFile)> = all_videos
-                .iter()
-                .filter(|video_file| video_file.path.parent() == subtitle_file.path.parent())
-                .filter_map(|video_file| {
-                    movie_subtitle_match_score(&video_file.name, &subtitle_stem).map(|score| (score, video_file))
-                })
-                .collect();
-
-            candidates.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
-            let Some((best_score, best_video)) = candidates.first() else {
-                self.observer
-                    .subtitle_not_matched(&subtitle_file.path, SubtitleMatchProblem::NoMatchingVideo);
-                continue;
-            };
-
-            if candidates.iter().filter(|(score, _)| score == best_score).count() > 1 {
-                self.observer
-                    .subtitle_not_matched(&subtitle_file.path, SubtitleMatchProblem::Ambiguous);
-                continue;
-            }
-
-            if active_paths.contains(&best_video.path) {
-                matches.entry(best_video.path.clone()).or_default().push(subtitle_file);
+        for (subtitle_file, outcome) in subtitle_files.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(best_video) => {
+                    if active_paths.contains(&best_video.path) {
+                        matches.entry(best_video.path.clone()).or_default().push(subtitle_file);
+                    }
+                }
+                Err(problem) => self.observer.subtitle_not_matched(&subtitle_file.path, problem),
             }
         }
 
@@ -316,6 +299,73 @@ mod test_subtitle_matching {
         assert!(
             matches.is_empty(),
             "subtitle belonging to sibling video outside the active batch must not be stolen: {matches:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_subtitle_matching_directories {
+    use super::super::test_helpers::converter;
+    use super::*;
+    use crate::observer::SubtitleMatchProblem;
+    use crate::options::ConvertOptions;
+
+    #[test]
+    fn same_named_videos_in_sibling_directories_keep_their_own_subtitles() {
+        let first = VideoFile::new(Path::new("movies/first/Movie.Title.2024.mkv"), 0);
+        let second = VideoFile::new(Path::new("movies/second/Movie.Title.2024.mkv"), 0);
+        let first_subtitle = SubtitleFile::new(Path::new("movies/first/Movie.Title.2024.English.srt"), None);
+        let second_subtitle = SubtitleFile::new(Path::new("movies/second/Movie.Title.2024.Finnish.srt"), None);
+
+        let matches = converter(ConvertOptions::default()).match_subtitle_files(
+            &[first.clone(), second.clone()],
+            vec![second_subtitle.clone(), first_subtitle.clone()],
+        );
+
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches.get(&first.path), Some(&vec![first_subtitle]));
+        assert_eq!(matches.get(&second.path), Some(&vec![second_subtitle]));
+    }
+
+    #[test]
+    fn a_subtitle_is_not_matched_to_a_same_named_video_in_another_directory() {
+        let first = VideoFile::new(Path::new("movies/first/Movie.Title.2024.mkv"), 0);
+        let second_subtitle = SubtitleFile::new(Path::new("movies/second/Movie.Title.2024.srt"), None);
+        let nested_subtitle = SubtitleFile::new(Path::new("movies/first/nested/Movie.Title.2024.srt"), None);
+
+        let matches =
+            converter(ConvertOptions::default()).match_subtitle_files(&[first], vec![second_subtitle, nested_subtitle]);
+
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn outcomes_follow_the_subtitle_order_across_directories() {
+        let videos = [
+            VideoFile::new(Path::new("first/Movie.Title.2024.2160p.mkv"), 0),
+            VideoFile::new(Path::new("second/Other.Film.1999.mkv"), 0),
+            VideoFile::new(Path::new("first/Movie.Title.2024.1080p.mp4"), 0),
+            VideoFile::new(Path::new("second/Other.Film.1999.Extended.mkv"), 0),
+        ];
+        let subtitles = [
+            Path::new("second/Other.Film.1999.English.srt"),
+            Path::new("first/Movie.Title.2024.srt"),
+            Path::new("first/Unrelated.srt"),
+            Path::new("second/Other.Film.1999.Extended.Finnish.srt"),
+            Path::new("third/Other.Film.1999.srt"),
+        ];
+
+        let outcomes = match_subtitles_to_videos(&videos, subtitles);
+
+        assert_eq!(
+            outcomes,
+            [
+                Ok(&videos[1]),
+                Err(SubtitleMatchProblem::Ambiguous),
+                Err(SubtitleMatchProblem::NoMatchingVideo),
+                Ok(&videos[3]),
+                Err(SubtitleMatchProblem::NoMatchingVideo),
+            ]
         );
     }
 }
