@@ -1,0 +1,480 @@
+//! Rank classes of items and inherent impl members, and the labels that name them in reports.
+//!
+//! `classify_item` places a file or module item, and `classify_impl_item` places an inherent impl member.
+//! Impl blocks get their final position from the order of the types they implement,
+//! which `layout` resolves once every type of the region is known.
+
+use std::fmt;
+
+use quote::ToTokens;
+use syn::{
+    Attribute, FnArg, GenericArgument, ImplItem, ImplItemFn, Item, ItemImpl, ItemMod, Meta, PathArguments, ReturnType,
+    Type, Visibility,
+};
+
+/// The documented position class of an item or inherent impl member.
+///
+/// File and module items use the classes from `Header` to `MacroCall`,
+/// and impl members use the classes from `AssociatedItem` to `PrivateAssociatedFunction`.
+/// The two sets are never compared with each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RankClass {
+    /// A `use`, `mod`, or `extern crate` item.
+    Header,
+    /// A constant or static.
+    Constant,
+    /// A public struct, union, trait, or type alias.
+    PublicType,
+    /// A private struct, union, trait, or type alias.
+    PrivateType,
+    /// A public enum.
+    PublicEnum,
+    /// A private enum.
+    PrivateEnum,
+    /// A trait implementation or inherent impl block.
+    Impl,
+    /// A public function.
+    PublicFunction,
+    /// A private function.
+    PrivateFunction,
+    /// An item-level macro call such as `criterion_group!`.
+    MacroCall,
+    /// An associated constant or type in an impl block.
+    AssociatedItem,
+    /// A constructor or factory in an impl block.
+    Constructor,
+    /// A public method with a `self` receiver.
+    PublicMethod,
+    /// A public associated function without a `self` receiver.
+    PublicAssociatedFunction,
+    /// A private method with a `self` receiver.
+    PrivateMethod,
+    /// A private associated function without a `self` receiver.
+    PrivateAssociatedFunction,
+}
+
+/// How an item takes part in the ordering, before impl blocks know the position of their type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemClass {
+    /// An item with a fixed rank class.
+    Ranked(RankClass),
+    /// An impl block for the named type, or for a type without a plain name.
+    Impl {
+        /// Last path segment of the implemented type.
+        type_name: Option<String>,
+    },
+    /// An item that keeps its place and splits the surrounding items into separately ordered runs.
+    Barrier,
+    /// A `macro_rules!` definition, which stays directly after the item before it.
+    FollowPrevious,
+}
+
+impl RankClass {
+    /// Return the plain description used in reports.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Header => "use or mod item",
+            Self::Constant => "constant or static",
+            Self::PublicType => "public type",
+            Self::PrivateType => "private type",
+            Self::PublicEnum => "public enum",
+            Self::PrivateEnum => "private enum",
+            Self::Impl => "impl block",
+            Self::PublicFunction => "public function",
+            Self::PrivateFunction => "private function",
+            Self::MacroCall => "macro call",
+            Self::AssociatedItem => "associated constant or type",
+            Self::Constructor => "constructor or factory",
+            Self::PublicMethod => "public method",
+            Self::PublicAssociatedFunction => "public associated function",
+            Self::PrivateMethod => "private method",
+            Self::PrivateAssociatedFunction => "private associated function",
+        }
+    }
+
+    /// Return whether the class holds type definitions that impl blocks are ordered by.
+    pub(crate) const fn is_type_definition(self) -> bool {
+        matches!(
+            self,
+            Self::PublicType | Self::PrivateType | Self::PublicEnum | Self::PrivateEnum
+        )
+    }
+}
+
+impl fmt::Display for RankClass {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.description())
+    }
+}
+
+/// Classify a file or module item, returning its class and the label that names it.
+pub fn classify_item(item: &Item) -> (ItemClass, String) {
+    let ranked = |public_class, private_class, visibility: &Visibility| {
+        ItemClass::Ranked(if is_public(visibility) {
+            public_class
+        } else {
+            private_class
+        })
+    };
+    match item {
+        Item::Use(_) => (ItemClass::Ranked(RankClass::Header), "use".to_string()),
+        Item::Mod(module) => (ItemClass::Ranked(RankClass::Header), format!("mod {}", module.ident)),
+        Item::ExternCrate(krate) => (
+            ItemClass::Ranked(RankClass::Header),
+            format!("extern crate {}", krate.ident),
+        ),
+        Item::Const(constant) => (
+            ItemClass::Ranked(RankClass::Constant),
+            format!("const {}", constant.ident),
+        ),
+        Item::Static(statik) => (
+            ItemClass::Ranked(RankClass::Constant),
+            format!("static {}", statik.ident),
+        ),
+        Item::Struct(structure) => (
+            ranked(RankClass::PublicType, RankClass::PrivateType, &structure.vis),
+            format!("struct {}", structure.ident),
+        ),
+        Item::Union(union) => (
+            ranked(RankClass::PublicType, RankClass::PrivateType, &union.vis),
+            format!("union {}", union.ident),
+        ),
+        Item::Trait(definition) => (
+            ranked(RankClass::PublicType, RankClass::PrivateType, &definition.vis),
+            format!("trait {}", definition.ident),
+        ),
+        Item::TraitAlias(alias) => (
+            ranked(RankClass::PublicType, RankClass::PrivateType, &alias.vis),
+            format!("trait {}", alias.ident),
+        ),
+        Item::Type(alias) => (
+            ranked(RankClass::PublicType, RankClass::PrivateType, &alias.vis),
+            format!("type {}", alias.ident),
+        ),
+        Item::Enum(enumeration) => (
+            ranked(RankClass::PublicEnum, RankClass::PrivateEnum, &enumeration.vis),
+            format!("enum {}", enumeration.ident),
+        ),
+        Item::Impl(implementation) => (
+            ItemClass::Impl {
+                type_name: type_name(&implementation.self_ty),
+            },
+            impl_label(implementation),
+        ),
+        Item::Fn(function) => (
+            ranked(RankClass::PublicFunction, RankClass::PrivateFunction, &function.vis),
+            format!("fn {}", function.sig.ident),
+        ),
+        Item::Macro(call) if call.mac.path.is_ident("macro_rules") => {
+            let name = call.ident.as_ref().map_or_default(ToString::to_string);
+            (ItemClass::FollowPrevious, format!("macro_rules! {name}"))
+        }
+        Item::Macro(call) => (
+            ItemClass::Ranked(RankClass::MacroCall),
+            format!("{}!", path_name(&call.mac.path)),
+        ),
+        _ => (ItemClass::Barrier, "item".to_string()),
+    }
+}
+
+/// Classify an inherent impl member, returning its class, or `None` for a member that keeps its place.
+pub fn classify_impl_item(item: &ImplItem) -> (Option<RankClass>, String) {
+    match item {
+        ImplItem::Const(constant) => (Some(RankClass::AssociatedItem), format!("const {}", constant.ident)),
+        ImplItem::Type(alias) => (Some(RankClass::AssociatedItem), format!("type {}", alias.ident)),
+        ImplItem::Fn(function) => (Some(method_class(function)), format!("fn {}", function.sig.ident)),
+        _ => (None, "member".to_string()),
+    }
+}
+
+/// Return whether a module is an inline `#[cfg(test)]` module, where the ordered part of a region ends.
+pub fn is_test_module(module: &ItemMod) -> bool {
+    module.content.is_some() && module.attrs.iter().any(is_cfg_test)
+}
+
+/// Return whether attributes include an inner attribute, which makes the region start ambiguous.
+pub fn has_inner_attribute(attributes: &[Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| matches!(attribute.style, syn::AttrStyle::Inner(_)))
+}
+
+/// Return the rank class of an inherent impl method or associated function.
+fn method_class(function: &ImplItemFn) -> RankClass {
+    let signature = &function.sig;
+    let name = signature.ident.to_string();
+    let has_receiver = signature
+        .inputs
+        .first()
+        .is_some_and(|argument| matches!(argument, FnArg::Receiver(_)));
+    let returns_self = returns_self(&signature.output);
+    if name == "new"
+        || name == "default"
+        || name.starts_with("from_")
+        || (returns_self && (!has_receiver || name.starts_with("with_")))
+    {
+        return RankClass::Constructor;
+    }
+    match (is_public(&function.vis), has_receiver) {
+        (true, true) => RankClass::PublicMethod,
+        (true, false) => RankClass::PublicAssociatedFunction,
+        (false, true) => RankClass::PrivateMethod,
+        (false, false) => RankClass::PrivateAssociatedFunction,
+    }
+}
+
+/// Return whether a function returns `Self`, or `Self` inside a `Result` or an `Option`.
+fn returns_self(output: &ReturnType) -> bool {
+    let ReturnType::Type(_, returned) = output else {
+        return false;
+    };
+    if is_self_type(returned) {
+        return true;
+    }
+    let Type::Path(type_path) = returned.as_ref() else {
+        return false;
+    };
+    let Some(last) = type_path.path.segments.last() else {
+        return false;
+    };
+    if last.ident != "Result" && last.ident != "Option" {
+        return false;
+    }
+    let PathArguments::AngleBracketed(arguments) = &last.arguments else {
+        return false;
+    };
+    matches!(arguments.args.first(), Some(GenericArgument::Type(inner)) if is_self_type(inner))
+}
+
+/// Return whether a type is the plain `Self` type.
+fn is_self_type(candidate: &Type) -> bool {
+    matches!(candidate, Type::Path(path) if path.qself.is_none() && path.path.is_ident("Self"))
+}
+
+/// Return whether a visibility counts as public, which every `pub` form does.
+const fn is_public(visibility: &Visibility) -> bool {
+    !matches!(visibility, Visibility::Inherited)
+}
+
+/// Return whether an attribute is `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
+fn is_cfg_test(attribute: &Attribute) -> bool {
+    if !attribute.path().is_ident("cfg") {
+        return false;
+    }
+    let Meta::List(list) = &attribute.meta else {
+        return false;
+    };
+    let condition: String = list
+        .tokens
+        .to_string()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    condition == "test" || condition.starts_with("all(test,")
+}
+
+/// Return the last path segment of a type, through references and generic arguments.
+fn type_name(implemented: &Type) -> Option<String> {
+    match implemented {
+        Type::Path(path) => path.path.segments.last().map(|segment| segment.ident.to_string()),
+        Type::Reference(reference) => type_name(&reference.elem),
+        Type::Slice(slice) => type_name(&slice.elem),
+        Type::Array(array) => type_name(&array.elem),
+        Type::Ptr(pointer) => type_name(&pointer.elem),
+        Type::Paren(inner) => type_name(&inner.elem),
+        Type::Group(inner) => type_name(&inner.elem),
+        _ => None,
+    }
+}
+
+/// Return the label of an impl block, such as "impl Display for Report".
+fn impl_label(implementation: &ItemImpl) -> String {
+    let type_label = implementation
+        .self_ty
+        .to_token_stream()
+        .to_string()
+        .replace(" < ", "<")
+        .replace(" >", ">")
+        .replace("[ ", "[")
+        .replace(" ]", "]");
+    match &implementation.trait_ {
+        Some((path, _)) => format!("impl {} for {type_label}", path_name(path)),
+        None => format!("impl {type_label}"),
+    }
+}
+
+/// Return the last segment of a path as a string.
+fn path_name(path: &syn::Path) -> String {
+    path.segments.last().map_or_default(|segment| segment.ident.to_string())
+}
+
+#[cfg(test)]
+mod test_classify_item {
+    use super::*;
+
+    fn class_of(code: &str) -> ItemClass {
+        classify_item(&syn::parse_str::<Item>(code).unwrap()).0
+    }
+
+    #[test]
+    fn every_pub_form_counts_as_public() {
+        assert_eq!(class_of("pub struct A;"), ItemClass::Ranked(RankClass::PublicType));
+        assert_eq!(
+            class_of("pub(crate) struct A;"),
+            ItemClass::Ranked(RankClass::PublicType)
+        );
+        assert_eq!(
+            class_of("pub(super) fn a() {}"),
+            ItemClass::Ranked(RankClass::PublicFunction)
+        );
+        assert_eq!(class_of("struct A;"), ItemClass::Ranked(RankClass::PrivateType));
+        assert_eq!(class_of("fn a() {}"), ItemClass::Ranked(RankClass::PrivateFunction));
+    }
+
+    #[test]
+    fn traits_unions_and_type_aliases_sort_with_structs() {
+        assert_eq!(class_of("pub trait A {}"), ItemClass::Ranked(RankClass::PublicType));
+        assert_eq!(class_of("union A { a: u8 }"), ItemClass::Ranked(RankClass::PrivateType));
+        assert_eq!(class_of("pub type A = u8;"), ItemClass::Ranked(RankClass::PublicType));
+    }
+
+    #[test]
+    fn header_constant_enum_and_macro_classes() {
+        assert_eq!(class_of("use std::fs;"), ItemClass::Ranked(RankClass::Header));
+        assert_eq!(class_of("mod a;"), ItemClass::Ranked(RankClass::Header));
+        assert_eq!(class_of("const A: u8 = 1;"), ItemClass::Ranked(RankClass::Constant));
+        assert_eq!(class_of("static A: u8 = 1;"), ItemClass::Ranked(RankClass::Constant));
+        assert_eq!(class_of("pub enum A { B }"), ItemClass::Ranked(RankClass::PublicEnum));
+        assert_eq!(class_of("enum A { B }"), ItemClass::Ranked(RankClass::PrivateEnum));
+        assert_eq!(
+            class_of("criterion_main!(benches);"),
+            ItemClass::Ranked(RankClass::MacroCall)
+        );
+        assert_eq!(class_of("macro_rules! a { () => {}; }"), ItemClass::FollowPrevious);
+        assert_eq!(class_of("extern \"C\" { fn a(); }"), ItemClass::Barrier);
+    }
+
+    #[test]
+    fn impl_blocks_name_their_type() {
+        assert_eq!(
+            class_of("impl std::fmt::Display for crate::Report { }"),
+            ItemClass::Impl {
+                type_name: Some("Report".to_string())
+            }
+        );
+        assert_eq!(
+            class_of("impl Ext for [File] { }"),
+            ItemClass::Impl {
+                type_name: Some("File".to_string())
+            }
+        );
+        assert_eq!(
+            class_of("impl Observer for () { }"),
+            ItemClass::Impl { type_name: None }
+        );
+    }
+
+    #[test]
+    fn labels_name_the_item() {
+        let label = |code: &str| classify_item(&syn::parse_str::<Item>(code).unwrap()).1;
+        assert_eq!(label("impl fmt::Display for Report {}"), "impl Display for Report");
+        assert_eq!(label("impl Report {}"), "impl Report");
+        assert_eq!(label("impl Observer for () {}"), "impl Observer for ()");
+        assert_eq!(label("impl Ext for [File] {}"), "impl Ext for [File]");
+        assert_eq!(label("pub fn run() {}"), "fn run");
+        assert_eq!(
+            label("macro_rules! print_error { () => {}; }"),
+            "macro_rules! print_error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_classify_impl_item {
+    use super::*;
+
+    fn class_of(code: &str) -> Option<RankClass> {
+        classify_impl_item(&syn::parse_str::<ImplItem>(code).unwrap()).0
+    }
+
+    #[test]
+    fn constructors_and_factories() {
+        assert_eq!(class_of("fn new() -> Self { todo!() }"), Some(RankClass::Constructor));
+        assert_eq!(
+            class_of("pub fn default() -> Self { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn from_path(path: &Path) -> Config { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn open_at(path: PathBuf) -> Result<Self> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn load(path: &Path) -> anyhow::Result<Self> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("fn parse(text: &str) -> Option<Self> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub const fn with_limit(mut self, limit: usize) -> Self { self }"),
+            Some(RankClass::Constructor)
+        );
+    }
+
+    #[test]
+    fn methods_returning_self_without_the_builder_prefix_are_methods() {
+        assert_eq!(
+            class_of("pub fn normalized(&self) -> Self { todo!() }"),
+            Some(RankClass::PublicMethod)
+        );
+    }
+
+    #[test]
+    fn methods_by_visibility_and_receiver() {
+        assert_eq!(class_of("pub fn run(&self) {}"), Some(RankClass::PublicMethod));
+        assert_eq!(
+            class_of("pub fn count() -> usize { 0 }"),
+            Some(RankClass::PublicAssociatedFunction)
+        );
+        assert_eq!(class_of("fn step(&mut self) {}"), Some(RankClass::PrivateMethod));
+        assert_eq!(
+            class_of("fn helper(value: u8) -> u8 { value }"),
+            Some(RankClass::PrivateAssociatedFunction)
+        );
+        assert_eq!(
+            class_of("pub(crate) fn into_parts(self) {}"),
+            Some(RankClass::PublicMethod)
+        );
+    }
+
+    #[test]
+    fn associated_items_and_macros() {
+        assert_eq!(class_of("const LIMIT: usize = 1;"), Some(RankClass::AssociatedItem));
+        assert_eq!(class_of("type Output = u8;"), Some(RankClass::AssociatedItem));
+        assert_eq!(class_of("delegate!(run);"), None);
+    }
+}
+
+#[cfg(test)]
+mod test_is_test_module {
+    use super::*;
+
+    fn is_test(code: &str) -> bool {
+        is_test_module(&syn::parse_str::<ItemMod>(code).unwrap())
+    }
+
+    #[test]
+    fn only_inline_cfg_test_modules_end_the_region() {
+        assert!(is_test("#[cfg(test)] mod tests { }"));
+        assert!(is_test("#[cfg(all(test, unix))] mod tests { }"));
+        assert!(!is_test("#[cfg(test)] mod test_helpers;"));
+        assert!(!is_test("#[cfg(not(test))] mod real { }"));
+        assert!(!is_test("mod inline { }"));
+    }
+}

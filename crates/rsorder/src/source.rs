@@ -1,0 +1,131 @@
+//! Source text access: parsing with `syn` and byte offsets of spans.
+//!
+//! `syn` reports token positions as line and character column pairs,
+//! and `LineIndex` turns them into byte offsets of the original text.
+//! `with_parsed` parses one source text and releases the span data of `proc-macro2` afterwards,
+//! so checking many files does not grow the thread's span table without bound.
+
+use std::ops::Range;
+
+use anyhow::{Result, anyhow, bail};
+use proc_macro2::{LineColumn, Span};
+
+/// Byte offsets where each line of a source text starts.
+pub struct LineIndex<'source> {
+    text: &'source str,
+    line_starts: Vec<usize>,
+}
+
+impl<'source> LineIndex<'source> {
+    /// Index the line starts of `text`.
+    pub(crate) fn new(text: &'source str) -> Self {
+        let mut line_starts = vec![0];
+        line_starts.extend(text.match_indices('\n').map(|(index, _)| index + 1));
+        Self { text, line_starts }
+    }
+
+    /// Return the byte range a span covers.
+    pub(crate) fn range(&self, span: Span) -> Range<usize> {
+        self.offset(span.start())..self.offset(span.end())
+    }
+
+    /// Return the 1-based line number of a byte offset.
+    pub(crate) fn line_number(&self, offset: usize) -> usize {
+        self.line_starts.partition_point(|&start| start <= offset)
+    }
+
+    /// Return the length of the indexed text in bytes.
+    pub(crate) const fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// Return the byte offset of a 1-based line and 0-based character column.
+    fn offset(&self, position: LineColumn) -> usize {
+        let Some(&line_start) = self.line_starts.get(position.line.saturating_sub(1)) else {
+            return self.text.len();
+        };
+        let line = self.text.get(line_start..).unwrap_or_default();
+        line_start
+            + line
+                .char_indices()
+                .nth(position.column)
+                .map_or(line.len(), |(index, _)| index)
+    }
+}
+
+/// Parse `text` as a Rust file, run `operation` on the syntax tree, and release the span data afterwards.
+///
+/// Files that start with a byte order mark or a shebang line are rejected,
+/// since `syn` strips those before parsing and its positions would no longer match the text.
+pub fn with_parsed<T>(text: &str, operation: impl FnOnce(&syn::File, &LineIndex<'_>) -> Result<T>) -> Result<T> {
+    if text.starts_with('\u{feff}') {
+        bail!("files that start with a byte order mark are not supported");
+    }
+    if text.starts_with("#!") && !text.starts_with("#![") {
+        bail!("files that start with a shebang line are not supported");
+    }
+    let result = match syn::parse_file(text) {
+        Ok(file) => operation(&file, &LineIndex::new(text)),
+        Err(error) => {
+            let start = error.span().start();
+            Err(anyhow!(
+                "parse error at line {} column {}: {error}",
+                start.line,
+                start.column + 1
+            ))
+        }
+    };
+    proc_macro2::extra::invalidate_current_thread_spans();
+    result
+}
+
+#[cfg(test)]
+mod test_line_index {
+    use super::*;
+
+    #[test]
+    fn offsets_count_characters_not_bytes() {
+        let text = "ä = 1;\nlet b = 2;\n";
+        let index = LineIndex::new(text);
+        assert_eq!(index.offset(LineColumn { line: 1, column: 1 }), 2);
+        assert_eq!(index.offset(LineColumn { line: 2, column: 4 }), 12);
+    }
+
+    #[test]
+    fn positions_past_the_end_clamp_to_the_text_length() {
+        let text = "fn main() {}";
+        let index = LineIndex::new(text);
+        assert_eq!(index.offset(LineColumn { line: 1, column: 50 }), text.len());
+        assert_eq!(index.offset(LineColumn { line: 9, column: 0 }), text.len());
+    }
+
+    #[test]
+    fn line_numbers_are_one_based() {
+        let index = LineIndex::new("a\nb\nc");
+        assert_eq!(index.line_number(0), 1);
+        assert_eq!(index.line_number(2), 2);
+        assert_eq!(index.line_number(4), 3);
+    }
+}
+
+#[cfg(test)]
+mod test_with_parsed {
+    use super::*;
+
+    #[test]
+    fn reports_parse_errors_with_their_position() {
+        let error = with_parsed("fn main( {}\n", |_, _| Ok(())).unwrap_err();
+        assert!(error.to_string().starts_with("parse error at line 1"), "{error}");
+    }
+
+    #[test]
+    fn rejects_byte_order_marks_and_shebang_lines() {
+        assert!(with_parsed("\u{feff}fn main() {}\n", |_, _| Ok(())).is_err());
+        assert!(with_parsed("#!/usr/bin/env run-cargo-script\nfn main() {}\n", |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn accepts_inner_attributes_at_the_start() {
+        assert!(with_parsed("#![allow(dead_code)]\nfn main() {}\n", |_, _| Ok(())).is_ok());
+    }
+}
