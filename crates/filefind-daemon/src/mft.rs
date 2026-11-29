@@ -204,38 +204,17 @@ impl MftScanner {
         let mft_entries = self.enumerate_mft_entries();
         debug!("Read {} MFT entries", mft_entries.len());
 
-        // Build directory tree and resolve full paths
-        let file_entries = self.resolve_paths(&mft_entries);
+        // Resolve full paths, dropping ignored and filtered out entries before reading file sizes
+        let lowercase_filters: Vec<String> = path_filters.iter().map(|filter| filter.to_lowercase()).collect();
+        let file_entries = self.resolve_entries(&mft_entries, &lowercase_filters, Self::get_file_size);
         debug!("Resolved {} file entries with paths", file_entries.len());
 
-        // Filter out system directories that should never be indexed
-        let file_entries: Vec<FileEntry> = file_entries
-            .into_iter()
-            .filter(|entry| {
-                !IGNORED_PATH_PATTERNS
-                    .iter()
-                    .any(|pattern| entry.full_path.contains(pattern))
-            })
-            .collect();
-
-        // Filter entries if path filters are specified
         if path_filters.is_empty() {
             debug!("{}: Found {} file entries", self.drive_letter, file_entries.len());
-            Ok(file_entries)
         } else {
-            let filtered: Vec<FileEntry> = file_entries
-                .into_iter()
-                .filter(|entry| {
-                    let path_lower = entry.full_path.to_lowercase();
-                    path_filters
-                        .iter()
-                        .any(|filter| path_lower.starts_with(&filter.to_lowercase()))
-                })
-                .collect();
-
-            debug!("{}: Filtered to {} file entries", self.drive_letter, filtered.len());
-            Ok(filtered)
+            debug!("{}: Filtered to {} file entries", self.drive_letter, file_entries.len());
         }
+        Ok(file_entries)
     }
 
     /// Scan the MFT with path filters (non-Windows stub).
@@ -543,9 +522,19 @@ impl MftScanner {
         }
     }
 
-    /// Resolve full paths for all MFT entries.
-    #[cfg(windows)]
-    fn resolve_paths(&self, mft_entries: &[MftEntry]) -> Vec<FileEntry> {
+    /// Resolve full paths for all MFT entries and build the file entries to index.
+    ///
+    /// Entries under an ignored path such as the recycle bin are dropped,
+    /// and so are entries outside `lowercase_filters` when it is not empty.
+    /// The filters are lowercase path prefixes matched against the lowercased full path.
+    /// `file_size` is only called for the files that are kept.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn resolve_entries(
+        &self,
+        mft_entries: &[MftEntry],
+        lowercase_filters: &[String],
+        file_size: impl Fn(&str) -> u64,
+    ) -> Vec<FileEntry> {
         // Root directory reference number is 5
         const ROOT_REF: u64 = 5;
 
@@ -567,12 +556,23 @@ impl MftScanner {
             // Build full path by walking up the directory tree
             let full_path = self.build_full_path(entry, &ref_to_entry, ROOT_REF);
 
+            // Skip system directories that should never be indexed
+            if IGNORED_PATH_PATTERNS.iter().any(|pattern| full_path.contains(pattern)) {
+                continue;
+            }
+
+            if !lowercase_filters.is_empty() {
+                let lowercase_path = full_path.to_lowercase();
+                if !lowercase_filters
+                    .iter()
+                    .any(|filter| lowercase_path.starts_with(filter.as_str()))
+                {
+                    continue;
+                }
+            }
+
             // Get actual file size for non-directories
-            let size = if entry.is_directory {
-                0
-            } else {
-                Self::get_file_size(&full_path)
-            };
+            let size = if entry.is_directory { 0 } else { file_size(&full_path) };
 
             let file_entry = FileEntry {
                 id: None,
@@ -598,14 +598,14 @@ impl MftScanner {
     fn build_full_path(&self, entry: &MftEntry, ref_map: &HashMap<u64, &MftEntry>, root_ref: u64) -> String {
         const MAX_DEPTH: usize = 256;
 
-        let mut path_parts = vec![entry.name.clone()];
+        let mut path_parts: Vec<&str> = vec![entry.name.as_str()];
         let mut current_ref = entry.parent_reference;
         let mut depth = 0;
 
         while current_ref != root_ref && depth < MAX_DEPTH {
             if let Some(parent) = ref_map.get(&current_ref) {
                 if !parent.name.is_empty() {
-                    path_parts.push(parent.name.clone());
+                    path_parts.push(parent.name.as_str());
                 }
                 current_ref = parent.parent_reference;
             } else {
@@ -614,8 +614,18 @@ impl MftScanner {
             depth += 1;
         }
 
-        path_parts.reverse();
-        format!("{}:\\{}", self.drive_letter, path_parts.join("\\"))
+        // The drive letter and ":\\" prefix, the parts, and one separator between each pair of parts
+        let parts_length: usize = path_parts.iter().map(|part| part.len()).sum();
+        let mut full_path = String::with_capacity(self.drive_letter.len_utf8() + 2 + parts_length + path_parts.len());
+        full_path.push(self.drive_letter);
+        full_path.push_str(":\\");
+        for (index, part) in path_parts.iter().rev().enumerate() {
+            if index > 0 {
+                full_path.push('\\');
+            }
+            full_path.push_str(part);
+        }
+        full_path
     }
 }
 
@@ -685,7 +695,7 @@ mod tests {
     }
 
     /// Create a test-only `MftScanner` without opening a real volume handle.
-    fn make_test_scanner(drive_letter: char) -> MftScanner {
+    pub(super) fn make_test_scanner(drive_letter: char) -> MftScanner {
         MftScanner {
             drive_letter,
             #[cfg(windows)]
@@ -840,7 +850,7 @@ mod tests {
     }
 
     /// Create a test `MftEntry` with common defaults.
-    fn make_entry(file_ref: u64, parent_ref: u64, name: &str, is_directory: bool) -> MftEntry {
+    pub(super) fn make_entry(file_ref: u64, parent_ref: u64, name: &str, is_directory: bool) -> MftEntry {
         MftEntry {
             file_reference: file_ref,
             parent_reference: parent_ref,
@@ -1830,5 +1840,106 @@ mod tests {
         // $Recycle.Bin and its child should be excluded
         assert_eq!(filtered.len(), 1);
         assert!(filtered[0].ends_with("important.doc"));
+    }
+}
+
+#[cfg(test)]
+mod test_resolve_entries {
+    use std::cell::RefCell;
+
+    use super::tests::{make_entry, make_test_scanner};
+    use super::*;
+
+    /// Resolve entries with a fake size lookup that records every path it was asked about.
+    fn resolve_recording_sizes(
+        drive_letter: char,
+        entries: &[MftEntry],
+        filters: &[&str],
+    ) -> (Vec<FileEntry>, Vec<String>) {
+        let scanner = make_test_scanner(drive_letter);
+        let lowercase_filters: Vec<String> = filters.iter().map(|filter| filter.to_lowercase()).collect();
+        let size_requests = RefCell::new(Vec::new());
+        let resolved = scanner.resolve_entries(entries, &lowercase_filters, |path| {
+            size_requests.borrow_mut().push(path.to_string());
+            7
+        });
+        (resolved, size_requests.into_inner())
+    }
+
+    fn paths(entries: &[FileEntry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.full_path.as_str()).collect()
+    }
+
+    #[test]
+    fn resolves_nested_paths_in_input_order() {
+        let entries = vec![
+            make_entry(30, 5, "Users", true),
+            make_entry(40, 30, "John", true),
+            make_entry(100, 40, "notes.txt", false),
+        ];
+        let (resolved, sizes) = resolve_recording_sizes('C', &entries, &[]);
+        assert_eq!(
+            paths(&resolved),
+            vec!["C:\\Users", "C:\\Users\\John", "C:\\Users\\John\\notes.txt"]
+        );
+        assert_eq!(sizes, vec!["C:\\Users\\John\\notes.txt"]);
+        assert_eq!(resolved[2].size, 7);
+        assert_eq!(resolved[0].size, 0);
+        assert_eq!(resolved[2].mft_reference, Some(100));
+        assert_eq!(resolved[2].name, "notes.txt");
+    }
+
+    #[test]
+    fn missing_parent_stops_at_the_entry_name() {
+        let entries = vec![make_entry(100, 999, "orphan.txt", false)];
+        let (resolved, _) = resolve_recording_sizes('D', &entries, &[]);
+        assert_eq!(paths(&resolved), vec!["D:\\orphan.txt"]);
+    }
+
+    #[test]
+    fn filter_differing_only_in_case_matches() {
+        let entries = vec![
+            make_entry(30, 5, "Users", true),
+            make_entry(100, 30, "a.txt", false),
+            make_entry(200, 5, "Other", true),
+            make_entry(300, 200, "b.txt", false),
+        ];
+        let (resolved, sizes) = resolve_recording_sizes('C', &entries, &["c:\\USERS"]);
+        assert_eq!(paths(&resolved), vec!["C:\\Users", "C:\\Users\\a.txt"]);
+        assert_eq!(sizes, vec!["C:\\Users\\a.txt"]);
+    }
+
+    #[test]
+    fn filter_is_a_plain_prefix_match() {
+        let entries = vec![make_entry(30, 5, "Users", true), make_entry(31, 5, "UsersBackup", true)];
+        let (resolved, _) = resolve_recording_sizes('C', &entries, &["C:\\Users"]);
+        assert_eq!(paths(&resolved), vec!["C:\\Users", "C:\\UsersBackup"]);
+    }
+
+    #[test]
+    fn recycle_bin_entries_are_dropped_before_reading_sizes() {
+        let entries = vec![
+            make_entry(30, 5, "$Recycle.Bin", true),
+            make_entry(100, 30, "deleted.txt", false),
+            make_entry(40, 5, "#Recycle", true),
+            make_entry(200, 5, "keep.txt", false),
+        ];
+        let (resolved, sizes) = resolve_recording_sizes('C', &entries, &[]);
+        assert_eq!(paths(&resolved), vec!["C:\\keep.txt"]);
+        assert_eq!(sizes, vec!["C:\\keep.txt"]);
+    }
+
+    #[test]
+    fn empty_names_are_skipped() {
+        let entries = vec![make_entry(30, 5, "", true), make_entry(100, 30, "file.txt", false)];
+        let (resolved, _) = resolve_recording_sizes('C', &entries, &[]);
+        assert_eq!(paths(&resolved), vec!["C:\\file.txt"]);
+    }
+
+    #[test]
+    fn non_ascii_names_keep_their_bytes() {
+        let entries = vec![make_entry(30, 5, "Över", true), make_entry(100, 30, "日本.txt", false)];
+        let (resolved, _) = resolve_recording_sizes('C', &entries, &["c:\\över"]);
+        assert_eq!(paths(&resolved), vec!["C:\\Över", "C:\\Över\\日本.txt"]);
     }
 }
