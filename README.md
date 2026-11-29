@@ -737,7 +737,7 @@ Options:
 
 Check and fix the order of items in Rust source files,
 following the rule in [`.agents/rules/code-organization.md`](./.agents/rules/code-organization.md).
-Reports every item that comes after an item it should precede, at file scope,
+Reports each misplaced item once, naming the item it belongs before or after, at file scope,
 in inline modules, and in inherent impl blocks, and exits with 1 when it finds any.
 `--fix` moves the items into place, keeping the comments and attributes above each item with it,
 and only writes a file when the result parses, holds the same items and lines, and passes the check.

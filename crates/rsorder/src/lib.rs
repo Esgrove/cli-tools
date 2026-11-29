@@ -25,7 +25,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 pub use rank::RankClass;
-pub use violation::{ItemLabel, Violation};
+pub use violation::{ItemLabel, Relation, Violation};
 
 /// Return the order violations of a Rust source text, sorted by line.
 ///
@@ -90,11 +90,18 @@ pub fn fix_file(path: &Path) -> Result<bool> {
 mod test_check_source {
     use super::*;
 
-    fn misplaced(code: &str) -> Vec<(usize, String, String)> {
+    /// Return each violation as its line and "item relation other", such as "fn entry before fn helper".
+    fn misplaced(code: &str) -> Vec<(usize, String)> {
         check_source(code)
             .unwrap()
             .into_iter()
-            .map(|violation| (violation.line, violation.item.name, violation.before.name))
+            .map(|violation| {
+                let description = format!(
+                    "{} {} {}",
+                    violation.item.name, violation.relation, violation.other.name
+                );
+                (violation.line, description)
+            })
             .collect()
     }
 
@@ -132,19 +139,13 @@ mod tests {
     pub fn after() {}
 }
 ";
-        assert_eq!(
-            misplaced(code),
-            [] as [(usize, std::string::String, std::string::String); 0]
-        );
+        assert_eq!(misplaced(code), [] as [(usize, String); 0]);
     }
 
     #[test]
     fn reports_a_public_function_after_a_private_one() {
         let code = "fn helper() {}\n\n/// Entry.\npub fn entry() {}\n";
-        assert_eq!(
-            misplaced(code),
-            vec![(3, "fn entry".to_string(), "fn helper".to_string())]
-        );
+        assert_eq!(misplaced(code), vec![(3, "fn entry before fn helper".to_string())]);
     }
 
     #[test]
@@ -153,9 +154,33 @@ mod tests {
         assert_eq!(
             misplaced(code),
             vec![
-                (2, "struct S".to_string(), "fn a".to_string()),
-                (3, "const C".to_string(), "fn a".to_string()),
+                (2, "struct S before fn a".to_string()),
+                (3, "const C before fn a".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn one_early_item_is_reported_once_and_not_the_items_after_it() {
+        let code = r"struct A;
+
+impl A {
+    pub fn new() -> Self { Self }
+    pub fn count(path: &str) -> usize { 0 }
+    pub fn first(&self) {}
+    pub fn second(&self) {}
+    pub fn third(&self) {}
+}
+";
+        assert_eq!(misplaced(code), vec![(5, "fn count after fn third".to_string())]);
+    }
+
+    #[test]
+    fn a_foreign_impl_before_local_impls_is_the_only_report() {
+        let code = "pub struct A;\nimpl Display for Vec<u8> {}\nimpl A {}\nimpl Clone for A {}\n";
+        assert_eq!(
+            misplaced(code),
+            vec![(2, "impl Display for Vec<u8> after impl Clone for A".to_string())]
         );
     }
 
@@ -177,8 +202,8 @@ impl Clone for A {
         assert_eq!(
             misplaced(code),
             vec![
-                (5, "fn run".to_string(), "fn helper".to_string()),
-                (6, "fn open".to_string(), "fn helper".to_string()),
+                (5, "fn run before fn helper".to_string()),
+                (6, "fn open before fn helper".to_string()),
             ]
         );
     }
@@ -186,22 +211,19 @@ impl Clone for A {
     #[test]
     fn impl_blocks_follow_the_order_of_their_types() {
         let code = "pub struct A;\npub struct B;\nimpl B {}\nimpl A {}\n";
-        assert_eq!(misplaced(code), vec![(4, "impl A".to_string(), "impl B".to_string())]);
+        assert_eq!(misplaced(code), vec![(4, "impl A before impl B".to_string())]);
     }
 
     #[test]
     fn inline_modules_are_checked_but_test_modules_are_not() {
         let code = "mod inner {\n    fn a() {}\n    pub fn b() {}\n}\n\n#[cfg(test)]\nmod tests {\n    fn c() {}\n    pub fn d() {}\n}\n";
-        assert_eq!(misplaced(code), vec![(3, "fn b".to_string(), "fn a".to_string())]);
+        assert_eq!(misplaced(code), vec![(3, "fn b before fn a".to_string())]);
     }
 
     #[test]
     fn items_after_the_first_test_module_are_not_checked() {
         let code = "#[cfg(test)]\nmod tests {}\n\nfn late() {}\npub fn later() {}\n";
-        assert_eq!(
-            misplaced(code),
-            [] as [(usize, std::string::String, std::string::String); 0]
-        );
+        assert_eq!(misplaced(code), [] as [(usize, String); 0]);
     }
 
     #[test]
@@ -219,10 +241,7 @@ pub fn path_separator() -> char { '\\' }
 #[cfg(not(windows))]
 pub fn path_separator() -> char { '/' }
 ";
-        assert_eq!(
-            misplaced(code),
-            [] as [(usize, std::string::String, std::string::String); 0]
-        );
+        assert_eq!(misplaced(code), [] as [(usize, String); 0]);
     }
 
     #[test]
@@ -230,7 +249,7 @@ pub fn path_separator() -> char { '/' }
         let code = "criterion_main!(benches);\nfn bench() {}\nextern \"C\" { fn native(); }\npub fn entry() {}\n";
         assert_eq!(
             misplaced(code),
-            vec![(2, "fn bench".to_string(), "criterion_main!".to_string())]
+            vec![(2, "fn bench before criterion_main!".to_string())]
         );
     }
 
@@ -248,10 +267,7 @@ fn fake() {
 )]
 pub fn entry() {}
 "##;
-        assert_eq!(
-            misplaced(code),
-            [] as [(usize, std::string::String, std::string::String); 0]
-        );
+        assert_eq!(misplaced(code), [] as [(usize, String); 0]);
     }
 
     #[test]
