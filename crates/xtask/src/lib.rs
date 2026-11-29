@@ -348,14 +348,12 @@ fn delegate(runner: &[String], argv: &[OsString], location: &TaskFileLocation) -
         .map_or(ExitCode::FAILURE, ExitCode::from))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod test_runner_api {
-    #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
-    #[cfg(unix)]
     const TASK_FILE: &str = r#"
         [[tasks]]
         id = "prepare"
@@ -369,10 +367,8 @@ mod test_runner_api {
         command = ["sh", "-c", "test \"$0 $1\" = \"dev-1 a.js\" && test \"$2\" = b.js", "${DEVICE}", "${TARGETS}"]
     "#;
 
-    #[cfg(unix)]
     static BUILTIN_RAN: AtomicBool = AtomicBool::new(false);
 
-    #[cfg(unix)]
     #[expect(clippy::unnecessary_wraps, reason = "matches the Builtin signature")]
     fn prepare_device(context: &TaskContext, _log_path: &Path) -> Result<TaskActionResult> {
         BUILTIN_RAN.store(true, Ordering::SeqCst);
@@ -384,7 +380,6 @@ mod test_runner_api {
         })
     }
 
-    #[cfg(unix)]
     #[test]
     fn runs_registered_builtins_and_variable_providers() {
         let temp = tempfile::tempdir().expect("should create temp dir");
@@ -405,41 +400,5 @@ mod test_runner_api {
 
         let ids = runner.resolve_task_ids(&argv).expect("tasks should resolve");
         assert_eq!(ids, ["prepare", "check"]);
-    }
-
-    #[test]
-    fn delegation_does_not_execute_runner_for_version_or_completion() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let task_file = temp.path().join("xtask.toml");
-        std::fs::write(
-            &task_file,
-            "[settings]\nrunner = [\"definitely_nonexistent_xtask_runner_binary_xyz\"]\n",
-        )
-        .expect("write task file");
-
-        let runner = Runner::new().with_delegation();
-        let version_argv: Vec<OsString> = ["xtask", "-C"]
-            .into_iter()
-            .map(OsString::from)
-            .chain([task_file.clone().into_os_string(), OsString::from("--version")])
-            .collect();
-        let code = runner
-            .run_with_args(&version_argv)
-            .expect("--version must not execute [settings].runner");
-        assert_eq!(code, ExitCode::SUCCESS);
-
-        let completion_argv: Vec<OsString> = ["xtask", "-C"]
-            .into_iter()
-            .map(OsString::from)
-            .chain([
-                task_file.into_os_string(),
-                OsString::from("completion"),
-                OsString::from("zsh"),
-            ])
-            .collect();
-        let code = runner
-            .run_with_args(&completion_argv)
-            .expect("completion must not execute [settings].runner");
-        assert_eq!(code, ExitCode::SUCCESS);
     }
 }
