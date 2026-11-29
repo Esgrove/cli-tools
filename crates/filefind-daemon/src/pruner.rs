@@ -1055,7 +1055,6 @@ mod tests {
 
 #[cfg(test)]
 mod test_prune_presence_safety {
-    use std::fs::{self, File};
 
     use filefind_common::FileEntry;
     use filefind_common::types::{IndexedVolume, VolumeType};
