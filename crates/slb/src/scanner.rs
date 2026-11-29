@@ -727,6 +727,13 @@ fn scan_quote(chars: LineChars<'_>, cursor: &mut Cursor, syntax: &StringSyntax, 
         cursor.index += 3;
         return NormalStep::Continue(ScanState::InTripleQuote(quote));
     }
+    if syntax.python_expressions
+        && has_format_string_prefix(chars, index)
+        && let Some(end) = find_format_string_end(chars, index + 1, quote, 0)
+    {
+        cursor.index = end;
+        return NormalStep::Continue(ScanState::Normal);
+    }
     let escapes = if quote == '"' {
         syntax.backslash_escapes
     } else {
@@ -747,6 +754,80 @@ fn scan_quote(chars: LineChars<'_>, cursor: &mut Cursor, syntax: &StringSyntax, 
         }
         None => NormalStep::Uncertain,
     }
+}
+
+/// Whether the quote at `index` opens a Python format string, an f-string or a template string.
+///
+/// The prefix is up to two letters such as `f`, `rf`, or `Fr` right before the quote,
+/// and has to start a word, so a name like `elf` before a quote is not a prefix.
+fn has_format_string_prefix(chars: LineChars<'_>, index: usize) -> bool {
+    let mut start = index;
+    while index - start < 2
+        && let Some(previous) = start.checked_sub(1)
+        && char_at(chars, previous).is_some_and(|character| "fFrRbBuUtT".contains(character))
+    {
+        start = previous;
+    }
+    let prefix_has_format =
+        (start..index).any(|position| char_at(chars, position).is_some_and(|character| "fFtT".contains(character)));
+    let starts_word = start
+        .checked_sub(1)
+        .and_then(|before| char_at(chars, before))
+        .is_none_or(|before| !(before.is_alphanumeric() || before == '_'));
+    prefix_has_format && starts_word
+}
+
+/// Index one past the closing quote of a single line format string whose text starts at `start`.
+///
+/// Replacement fields in braces may hold strings with any quote, including the closing one since Python 3.12,
+/// and doubled braces are literal text.
+/// Returns `None` when the string does not close on the line or nests too deeply.
+fn find_format_string_end(chars: LineChars<'_>, start: usize, quote: char, depth: usize) -> Option<usize> {
+    let mut index = start;
+    while let Some((_, character)) = chars.get(index) {
+        match character {
+            '\\' => index += 2,
+            '{' if char_at(chars, index + 1) == Some('{') => index += 2,
+            '{' => index = find_replacement_field_end(chars, index + 1, depth)?,
+            _ if character == quote => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Index one past the brace that closes a format string replacement field whose code starts at `start`.
+fn find_replacement_field_end(chars: LineChars<'_>, start: usize, depth: usize) -> Option<usize> {
+    /// Deepest nesting of format strings inside replacement fields that is followed.
+    const MAX_FORMAT_STRING_DEPTH: usize = 16;
+
+    if depth >= MAX_FORMAT_STRING_DEPTH {
+        return None;
+    }
+    let mut index = start;
+    let mut open_brackets: usize = 0;
+    while let Some((_, character)) = chars.get(index) {
+        match character {
+            '"' | '\'' => {
+                index = if has_format_string_prefix(chars, index) {
+                    find_format_string_end(chars, index + 1, character, depth + 1)?
+                } else {
+                    find_string_end(chars, index + 1, character, true, false)?
+                };
+            }
+            '{' | '(' | '[' => {
+                open_brackets += 1;
+                index += 1;
+            }
+            '}' if open_brackets == 0 => return Some(index + 1),
+            '}' | ')' | ']' => {
+                open_brackets = open_brackets.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 /// Whether the single quote at `index` follows a prefix that makes backslash escape quotes in the string.
