@@ -23,7 +23,7 @@ OPTIONS: All options are optional
     -p | --push
         Push tags to remote.
 
-    --verbose
+    -v | --verbose
         Display commands being executed.
 "
 
@@ -55,6 +55,9 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+# The history and the manifest are read from the repository root, wherever the script runs from.
+cd "$REPO_ROOT"
 
 current_tag=""
 for commit_hash in $(git log --format="%H" --reverse -- Cargo.toml); do
