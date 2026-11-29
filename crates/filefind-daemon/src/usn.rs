@@ -453,7 +453,14 @@ impl UsnMonitor {
     /// Return whether the saved journal ID or USN cursor is no longer valid for the current journal.
     #[cfg_attr(not(windows), allow(dead_code))]
     const fn journal_position_invalid(info: &UsnJournalInfo, journal_id: u64, last_usn: i64) -> bool {
-        info.journal_id != journal_id || last_usn != 0 && (last_usn < info.lowest_valid_usn || last_usn > info.next_usn)
+        // Records below the first USN are purged while the lowest valid USN often stays zero,
+        // so a cursor below either one has lost changes.
+        let oldest_usn = if info.first_usn > info.lowest_valid_usn {
+            info.first_usn
+        } else {
+            info.lowest_valid_usn
+        };
+        info.journal_id != journal_id || last_usn != 0 && (last_usn < oldest_usn || last_usn > info.next_usn)
     }
 
     /// Read the journal from `start_usn` with `read_buffer`, which returns the output buffer of one read.
@@ -1993,15 +2000,16 @@ mod test_real_journal_fixtures {
     }
 
     #[test]
-    fn purged_cursor_passes_the_position_check() {
+    fn purged_cursor_is_invalid() {
         // Records below the first USN are purged while the lowest valid USN stays zero,
-        // so only the journal read itself rejects such a cursor, with ERROR_JOURNAL_ENTRY_DELETED.
+        // so the first USN decides whether the changes since the cursor are still in the journal.
         for journal in captured_journals() {
-            assert!(!UsnMonitor::journal_position_invalid(
+            assert!(UsnMonitor::journal_position_invalid(
                 &journal,
                 journal.journal_id,
                 journal.first_usn - 8
             ));
+            assert!(UsnMonitor::journal_position_invalid(&journal, journal.journal_id, 1));
         }
     }
 

@@ -43,6 +43,9 @@ and the root `AGENTS.md` for the general workspace rules.
 
 - **Incremental mode**, the default, scans and upserts entries, then cleans up stale entries.
   NTFS volumes use the USN journal to find deleted and renamed files.
+  When the journal no longer holds every change since the previous scan,
+  because the cursor is below its first USN or the journal was recreated,
+  the new scan replaces every entry of that volume instead.
   Non-NTFS volumes run the volume pruner after the scan.
 - **Clean mode**, from `--force` or `force_clean_scan`,
   deletes all existing entries of a volume before inserting new ones.

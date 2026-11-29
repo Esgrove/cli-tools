@@ -859,6 +859,19 @@ fn filter_entries_owned_by_root(entries: Vec<FileEntry>, root: &str, scope: &Ind
 /// * `clean_scan` - If true, deletes existing entries before inserting new ones.
 ///   If false, performs incremental update with stale entry cleanup.
 fn process_scan_result(database: &mut Database, result: ScanResult, clean_scan: bool) -> Result<usize> {
+    process_scan_result_with(database, result, clean_scan, read_stale_references_usn)
+}
+
+/// Process a scan result, finding the entries deleted since the previous scan with `read_stale_references`.
+///
+/// `read_stale_references` receives the drive letter and the USN stored by the previous scan,
+/// and returns the MFT references of the entries deleted since then.
+fn process_scan_result_with(
+    database: &mut Database,
+    result: ScanResult,
+    clean_scan: bool,
+    read_stale_references: impl FnOnce(char, i64) -> Result<Vec<u64>>,
+) -> Result<usize> {
     match result {
         ScanResult::Success {
             label,
@@ -889,9 +902,21 @@ fn process_scan_result(database: &mut Database, result: ScanResult, clean_scan: 
 
             if !clean_scan && let (Some(prev_usn), Some(_)) = (previous_usn, current_usn) {
                 let drive_letter = volume_info.mount_point.chars().next().unwrap_or('C');
-                let stale_removed = cleanup_stale_entries_usn(database, volume_id, drive_letter, prev_usn)?;
-                if stale_removed > 0 {
-                    debug!("{} - Removed {} stale entries via USN journal", label, stale_removed);
+                match read_stale_references(drive_letter, prev_usn) {
+                    Ok(stale_references) => {
+                        let stale_removed = database.delete_files_by_mft_references(volume_id, &stale_references)?;
+                        if stale_removed > 0 {
+                            debug!("{} - Removed {} stale entries via USN journal", label, stale_removed);
+                        }
+                    }
+                    Err(error) => {
+                        // The journal no longer holds every change since the previous scan, for example
+                        // after the daemon was stopped longer than the journal keeps changes,
+                        // so the new scan replaces every entry of the volume.
+                        warn!("{label} - Replacing the indexed entries, the USN journal is unusable: {error:#}");
+                        database.delete_files_for_volume(volume_id)?;
+                        database.insert_files_batch(&entries)?;
+                    }
                 }
             }
 
@@ -915,38 +940,20 @@ fn process_scan_result(database: &mut Database, result: ScanResult, clean_scan: 
     }
 }
 
-/// Clean up stale database entries using USN journal changes.
+/// Read the MFT references of the entries deleted since `last_usn` from the USN journal of `drive_letter`.
 ///
-/// Reads USN changes since `last_usn` and removes entries that were deleted
-/// or renamed (old name) from the database.
-fn cleanup_stale_entries_usn(database: &Database, volume_id: i64, drive_letter: char, last_usn: i64) -> Result<usize> {
-    // Create USN monitor starting from the last known USN
+/// Fails when the journal cannot be opened or read, including when `last_usn` was already purged.
+fn read_stale_references_usn(drive_letter: char, last_usn: i64) -> Result<Vec<u64>> {
     let mut usn_monitor = UsnMonitor::new(drive_letter, last_usn)?;
-
-    // Read changes since last scan
     let (changes, _new_usn) = usn_monitor.read_all_changes()?;
-
-    if changes.is_empty() {
-        return Ok(0);
-    }
-
-    let stale_refs = deleted_references(&changes);
-
-    if stale_refs.is_empty() {
-        return Ok(0);
-    }
-
+    let stale_references = deleted_references(&changes);
     debug!(
         "{}: Found {} stale entries from USN journal ({} total changes)",
         drive_letter,
-        stale_refs.len(),
+        stale_references.len(),
         changes.len()
     );
-
-    // Delete stale entries from database by MFT reference
-    let deleted = database.delete_files_by_mft_references(volume_id, &stale_refs)?;
-
-    Ok(deleted)
+    Ok(stale_references)
 }
 
 /// Run volume pruning for non-NTFS volumes after incremental scan.
@@ -2730,5 +2737,90 @@ mod test_unix_root_validation {
                 .is_some(),
             "readable root must still be indexed"
         );
+    }
+}
+
+#[cfg(test)]
+mod test_stale_entry_cleanup {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// USN stored by the previous scan of the photo drive.
+    const PREVIOUS_USN: i64 = 100;
+
+    /// USN at the start of the new scan.
+    const CURRENT_USN: i64 = 900;
+
+    /// A photo drive index from a previous scan, holding a deleted and a kept video.
+    fn previous_index() -> Database {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("PHOTO-DRIVE".into(), "G:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database.update_volume_usn(volume_id, PREVIOUS_USN).unwrap();
+        for (path, reference) in [("G:\\Data\\deleted.mkv", 10), ("G:\\Data\\kept.mkv", 11)] {
+            let mut entry = FileEntry::new(volume_id, path.rsplit('\\').next().unwrap().into(), path.into(), false);
+            entry.mft_reference = Some(reference);
+            database.insert_file(&entry).unwrap();
+        }
+        database
+    }
+
+    /// The new scan of the photo drive, which no longer finds the deleted video.
+    fn new_scan() -> ScanResult {
+        let entries = [("G:\\Data\\kept.mkv", 11), ("G:\\Data\\added.mkv", 12)]
+            .map(|(path, reference)| {
+                let mut entry = FileEntry::new(0, path.rsplit('\\').next().unwrap().into(), path.into(), false);
+                entry.mft_reference = Some(reference);
+                entry
+            })
+            .to_vec();
+        ScanResult::Success {
+            label: "G:\\Data".into(),
+            volume_info: IndexedVolume::new("PHOTO-DRIVE".into(), "G:".into(), VolumeType::Ntfs),
+            entries,
+            elapsed: std::time::Duration::from_millis(5),
+            current_usn: Some(CURRENT_USN),
+        }
+    }
+
+    /// Every indexed path, sorted.
+    fn indexed_paths(database: &Database) -> Vec<String> {
+        database
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect()
+    }
+
+    #[test]
+    fn deleted_references_from_the_journal_remove_stale_entries() {
+        let mut database = previous_index();
+        let read_cursor = Cell::new(None);
+        let count = process_scan_result_with(&mut database, new_scan(), false, |drive_letter, last_usn| {
+            read_cursor.set(Some((drive_letter, last_usn)));
+            Ok(vec![10])
+        })
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(read_cursor.get(), Some(('G', PREVIOUS_USN)));
+        assert_eq!(indexed_paths(&database), ["G:\\Data\\added.mkv", "G:\\Data\\kept.mkv"]);
+        assert_eq!(database.get_volume_last_usn('G').unwrap(), Some(CURRENT_USN));
+    }
+
+    #[test]
+    fn unreadable_journal_replaces_the_volume_entries_with_the_new_scan() {
+        let mut database = previous_index();
+        let count = process_scan_result_with(&mut database, new_scan(), false, |_, _| {
+            anyhow::bail!("Failed to read USN Journal for G: full rescan required")
+        })
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(indexed_paths(&database), ["G:\\Data\\added.mkv", "G:\\Data\\kept.mkv"]);
+        assert_eq!(database.get_volume_last_usn('G').unwrap(), Some(CURRENT_USN));
     }
 }
