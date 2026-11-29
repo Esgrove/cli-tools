@@ -42,6 +42,10 @@ use filefind_common::types::VolumeType;
 
 use crate::usn_buffer;
 
+/// Win32 error code `FSCTL_ENUM_USN_DATA` returns after the last MFT entry.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ERROR_HANDLE_EOF: u32 = 38;
+
 /// Size of the buffer for reading MFT records.
 #[cfg_attr(not(windows), allow(dead_code))]
 const MFT_BUFFER_SIZE: usize = 64 * 1024;
@@ -227,7 +231,7 @@ impl MftScanner {
         debug!("MFT contains approximately {} records", total_mft_records);
 
         // Read all MFT entries
-        let mft_entries = self.enumerate_mft_entries();
+        let mft_entries = self.enumerate_mft_entries()?;
         debug!("Read {} MFT entries", mft_entries.len());
 
         // Resolve full paths, dropping ignored and filtered out entries before reading file sizes
@@ -329,7 +333,7 @@ impl MftScanner {
 
     /// Enumerate all MFT entries using `FSCTL_ENUM_USN_DATA`.
     #[cfg(windows)]
-    fn enumerate_mft_entries(&self) -> Vec<MftEntry> {
+    fn enumerate_mft_entries(&self) -> Result<Vec<MftEntry>> {
         // Input structure for FSCTL_ENUM_USN_DATA
         #[repr(C)]
         struct MftEnumData {
@@ -340,21 +344,17 @@ impl MftScanner {
             max_major_version: u16,
         }
 
-        let mut entries = Vec::new();
         let mut buffer = vec![0u8; MFT_BUFFER_SIZE];
-
-        let mut enum_data = MftEnumData {
-            start_file_reference_number: 0,
-            low_usn: 0,
-            high_usn: i64::MAX,
-            min_major_version: 2,
-            max_major_version: 3,
-        };
-
-        loop {
+        Self::collect_enumeration(|start_reference| {
+            let enum_data = MftEnumData {
+                start_file_reference_number: start_reference,
+                low_usn: 0,
+                high_usn: i64::MAX,
+                min_major_version: 2,
+                max_major_version: 3,
+            };
             let mut bytes_returned: u32 = 0;
-
-            let success = unsafe {
+            let result = unsafe {
                 DeviceIoControl(
                     self.volume_handle,
                     FSCTL_ENUM_USN_DATA,
@@ -365,31 +365,13 @@ impl MftScanner {
                     Some(&raw mut bytes_returned),
                     None,
                 )
-                .is_ok()
             };
-
-            if !success || bytes_returned == 0 {
-                break;
+            match result {
+                Ok(()) => Ok(buffer.get(..bytes_returned as usize).unwrap_or_default().to_vec()),
+                // The HRESULT of a Win32 error holds the Win32 error code in its low 16 bits.
+                Err(error) => Err(u32::from_ne_bytes(error.code().0.to_ne_bytes()) & 0xFFFF),
             }
-
-            // First 8 bytes contain the next starting reference number
-            if bytes_returned < 8 {
-                break;
-            }
-
-            let (new_entries, next_ref) = Self::parse_mft_buffer(&buffer, bytes_returned as usize);
-            entries.extend(new_entries);
-
-            // Continue from the next reference number
-            enum_data.start_file_reference_number = next_ref;
-
-            // Log progress periodically
-            if entries.len() % 100_000 == 0 && !entries.is_empty() {
-                debug!("Read {} MFT entries so far...", entries.len());
-            }
-        }
-
-        entries
+        })
     }
 
     /// Resolve full paths for all MFT entries and build the file entries to index.
@@ -533,6 +515,31 @@ impl MftScanner {
 
         let is_remote = cli_tools_common::is_network_path(std::path::Path::new(&format!("{drive_letter}:/")));
         Ok(is_local_ntfs(&fs_name, is_remote))
+    }
+
+    /// Enumerate every MFT entry with `read_buffer`, which returns the output of one `FSCTL_ENUM_USN_DATA` call
+    /// for a start file reference, or the Win32 error code of a failed call.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn collect_enumeration(mut read_buffer: impl FnMut(u64) -> Result<Vec<u8>, u32>) -> Result<Vec<MftEntry>> {
+        let mut entries = Vec::new();
+        let mut start_reference = 0;
+        loop {
+            let buffer = match read_buffer(start_reference) {
+                Ok(buffer) => buffer,
+                Err(ERROR_HANDLE_EOF) => break,
+                Err(error) => bail!(
+                    "MFT enumeration failed with Win32 error {error} after {} entries",
+                    entries.len()
+                ),
+            };
+            if buffer.len() < 8 {
+                break;
+            }
+            let (new_entries, next_reference) = Self::parse_mft_buffer(&buffer, buffer.len());
+            entries.extend(new_entries);
+            start_reference = next_reference;
+        }
+        Ok(entries)
     }
 
     /// Parse a buffer of MFT entries returned by `FSCTL_ENUM_USN_DATA`.
@@ -1054,6 +1061,20 @@ mod tests {
         // Most Windows systems have at least C: as NTFS
         assert!(!volumes.is_empty(), "Should detect at least one NTFS volume");
         assert!(volumes.contains(&'C'), "C: drive should be NTFS");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires elevated access to an NTFS volume"]
+    fn test_live_enumeration_ends_at_the_last_entry_without_an_error() {
+        let drive = std::env::temp_dir()
+            .to_string_lossy()
+            .chars()
+            .next()
+            .expect("drive letter");
+        let scanner = MftScanner::new(drive).expect("open elevated NTFS volume");
+        let entries = scanner.enumerate_mft_entries().expect("enumerate the MFT");
+        assert!(entries.len() > 1000, "a system drive holds thousands of entries");
     }
 
     #[test]
@@ -2652,5 +2673,54 @@ mod test_real_mft_fixtures {
         assert!(recycle_bin.is_directory);
         let hidden_system = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
         assert_eq!(recycle_bin.attributes & hidden_system, hidden_system);
+    }
+}
+
+#[cfg(test)]
+mod test_collect_enumeration {
+    use super::*;
+    use crate::test_fixtures::{MFT_ENUM_PHOTO_DRIVE, fixture_buffers};
+
+    /// Win32 error code of access denied.
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    /// Win32 error code of a device that is not ready, as when a drive is disconnected.
+    const ERROR_NOT_READY: u32 = 21;
+
+    /// Serve the captured enumeration buffers in order, then `final_error`.
+    fn captured_enumeration(final_error: u32) -> impl FnMut(u64) -> Result<Vec<u8>, u32> {
+        let mut buffers = fixture_buffers(MFT_ENUM_PHOTO_DRIVE).into_iter();
+        move |_| buffers.next().ok_or(final_error)
+    }
+
+    #[test]
+    fn end_of_enumeration_returns_every_entry() {
+        let entries = MftScanner::collect_enumeration(captured_enumeration(ERROR_HANDLE_EOF)).unwrap();
+        assert_eq!(entries.len(), 302);
+    }
+
+    #[test]
+    fn failing_first_call_fails_the_enumeration() {
+        let result = MftScanner::collect_enumeration(|_| Err(ERROR_ACCESS_DENIED));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn failing_later_call_fails_the_enumeration() {
+        let result = MftScanner::collect_enumeration(captured_enumeration(ERROR_NOT_READY));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn start_references_follow_the_buffer_headers() {
+        let mut starts = Vec::new();
+        let mut buffers = fixture_buffers(MFT_ENUM_PHOTO_DRIVE).into_iter();
+        MftScanner::collect_enumeration(|start| {
+            starts.push(start);
+            buffers.next().ok_or(ERROR_HANDLE_EOF)
+        })
+        .unwrap();
+        let header = fixture_buffers(MFT_ENUM_PHOTO_DRIVE)[0][..8].try_into().unwrap();
+        assert_eq!(starts, [0, u64::from_le_bytes(header)]);
     }
 }
