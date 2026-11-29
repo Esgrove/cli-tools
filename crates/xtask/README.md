@@ -239,6 +239,7 @@ after = ["cargo-fmt"]       # ordering that only applies when both tasks run
 locks = ["cargo-target"]    # no other task holding the same lock runs at the same time
 scopes = ["rust"]
 when = "all"                # condition expression, the task always runs when unset
+platforms = ["unix"]        # macos, linux, windows, or unix for both macos and linux, every platform when unset
 flags = ["web"]             # flags the commands read through XTASK_FLAG_<NAME>, shown in the help
 env_profile = "offline"
 env = { RUSTFLAGS = "-Dwarnings" }
@@ -257,6 +258,36 @@ commands = [
 ```
 
 Tasks can also be written as a `[[tasks]]` array of tables, each with its own `id`.
+
+### Platform specific tasks
+
+`platforms` limits a task to the listed operating systems: `macos`, `linux`, `windows`,
+or `unix` for both macOS and Linux.
+On other platforms the task is left out, like a task whose `when` condition is off.
+Flags take the same `platforms` list, and using a flag on another platform is an error.
+
+```toml
+[tasks.shellcheck]
+label = "Shell script lints"
+platforms = ["unix"]
+command = ["shellcheck", "-x", "build.sh"]
+
+[tasks.msvc-build]
+label = "MSVC build"
+platforms = ["windows"]
+command = ["msbuild", "app.sln"]
+
+[tasks.ios-ui-tests]
+label = "iOS UI tests"
+platforms = ["macos"]
+when = "all"
+command = ["bash", "ios-ui-tests.sh"]
+```
+
+Several platforms are alternatives, and a task with both `platforms` and `when` needs both to hold.
+The platform names are also built-in conditions,
+so `platforms = ["macos", "linux"]` with `when = "all"` is the same as `when = "(macos || linux) && all"`,
+which is how `xtask list` and the task help show the combined condition.
 
 ### Optional tasks
 

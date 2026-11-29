@@ -321,7 +321,7 @@ fn list_section(
     let candidates = selection.candidate_tasks(task_file);
     let disabled = candidates
         .iter()
-        .filter(|task| task.when.is_some() && !planned.contains(task.id.as_str()))
+        .filter(|task| task.condition().is_some() && !planned.contains(task.id.as_str()))
         .map(|task| ListedTask::disabled_from_config(task));
     let mut listed: Vec<ListedTask> = tasks.iter().map(ListedTask::from_spec).chain(disabled).collect();
     // Task file order breaks priority ties, so a disabled task keeps its place among the planned ones.
@@ -334,7 +334,7 @@ fn list_section(
     listed.sort_by_key(|task| file_order.get(task.id.as_str()).copied().unwrap_or(usize::MAX));
     let conditions = candidates
         .iter()
-        .filter_map(|task| task.when.as_ref().map(|when| (task.id.clone(), when.clone())))
+        .filter_map(|task| task.condition().map(|condition| (task.id.clone(), condition)))
         .collect();
     TaskListSection {
         title,
@@ -404,8 +404,8 @@ fn build_tasks(
     let mut specs = Vec::new();
     for task in &task_file.tasks {
         let is_enabled = conditions
-            .is_enabled(task.when.as_deref())
-            .with_context(|| format!("Failed to evaluate 'when' of task '{}'", task.id))?;
+            .is_enabled(task.condition().as_deref())
+            .with_context(|| format!("Failed to evaluate the 'when' and 'platforms' of task '{}'", task.id))?;
         if !is_enabled {
             continue;
         }
@@ -938,6 +938,55 @@ mod test_builtin_command_checks {
         );
         assert_eq!(outcome, TaskOutcome::DryRun);
         assert!(called);
+    }
+}
+
+#[cfg(test)]
+mod test_platform_tasks {
+    use super::*;
+
+    const TASK_FILE: &str = "[flags.all]\n\
+                             [tasks.everywhere]\nlabel = 'Everywhere'\ncommand = ['true']\n\
+                             [tasks.mac]\nlabel = 'Mac'\nplatforms = ['macos']\ncommand = ['true']\n\
+                             [tasks.linux]\nlabel = 'Linux'\nplatforms = ['linux']\ncommand = ['true']\n\
+                             [tasks.windows]\nlabel = 'Windows'\nplatforms = ['windows']\ncommand = ['true']\n\
+                             [tasks.unix]\nlabel = 'Unix'\nplatforms = ['unix']\ncommand = ['true']\n\
+                             [tasks.desktop]\nlabel = 'Desktop'\nplatforms = ['macos', 'windows']\ncommand = ['true']\n\
+                             [tasks.unix-all]\nlabel = 'Unix all'\nplatforms = ['unix']\nwhen = 'all'\ncommand = ['true']\n";
+
+    /// IDs of the tasks a run would plan on this machine, with the `all` flag set to `all`.
+    fn planned_ids(all: bool) -> Vec<String> {
+        let task_file = TaskFile::from_toml_str(TASK_FILE).unwrap();
+        let options = RunOptions {
+            flags: BTreeMap::from([("all".to_owned(), all)]),
+            ..RunOptions::default()
+        };
+        plan(&task_file, Path::new("."), &options, &BTreeMap::new(), false)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect()
+    }
+
+    /// The tasks of `TASK_FILE` that run on the operating system `os`.
+    fn expected_ids(os: &str, all: bool) -> Vec<&'static str> {
+        match os {
+            "macos" if all => vec!["everywhere", "mac", "unix", "desktop", "unix-all"],
+            "macos" => vec!["everywhere", "mac", "unix", "desktop"],
+            "linux" if all => vec!["everywhere", "linux", "unix", "unix-all"],
+            "linux" => vec!["everywhere", "linux", "unix"],
+            _ => vec!["everywhere", "windows", "desktop"],
+        }
+    }
+
+    #[test]
+    fn plans_only_the_tasks_of_the_current_platform() {
+        assert_eq!(planned_ids(false), expected_ids(current_os(), false));
+    }
+
+    #[test]
+    fn platforms_and_when_must_both_hold() {
+        assert_eq!(planned_ids(true), expected_ids(current_os(), true));
     }
 }
 

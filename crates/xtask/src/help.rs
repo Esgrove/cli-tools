@@ -174,8 +174,8 @@ fn group_command(task_file: &TaskFile, name: &str, header: Style) -> clap::Comma
     let mut details = heading("Tasks:", header);
     for task in &tasks {
         let mut notes = Vec::new();
-        if let Some(when) = &task.when {
-            notes.push(format!("when {when}"));
+        if let Some(condition) = task.condition() {
+            notes.push(format!("when {condition}"));
         }
         if !members.contains(task.id.as_str()) {
             notes.push("prerequisite".to_owned());
@@ -220,6 +220,9 @@ fn task_command(task_file: &TaskFile, task: &TaskConfig, header: Style) -> clap:
     let mut settings: Vec<(&str, String)> = Vec::new();
     if let Some(when) = &task.when {
         settings.push(("Runs when", when.clone()));
+    }
+    if !task.platforms.is_empty() {
+        settings.push(("Platforms", task.platforms.join(", ")));
     }
     let groups = if task.groups.is_empty() {
         "none, runs when no task or group is named".to_owned()
