@@ -1174,16 +1174,22 @@ impl Daemon {
             }
         }
 
-        for entry in &batch {
-            if let Err(error) = db.insert_file(entry) {
+        if let Err(failure) = db.insert_files_until_error(&batch) {
+            if let Some(failed_path) = failure.failed_path {
                 error!(
                     "Failed to index descendant {} of incoming directory {}: {}",
-                    entry.full_path,
+                    failed_path,
                     root_dir.display(),
-                    error
+                    failure.error
                 );
-                return false;
+            } else {
+                error!(
+                    "Failed to index descendants of incoming directory {}: {:#}",
+                    root_dir.display(),
+                    failure.error
+                );
             }
+            return false;
         }
         ok
     }

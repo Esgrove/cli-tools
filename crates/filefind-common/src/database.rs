@@ -54,6 +54,15 @@ pub struct VolumeStats {
     pub total_size: u64,
 }
 
+/// A failed [`Database::insert_files_until_error`] call.
+#[derive(Debug)]
+pub struct BatchInsertError {
+    /// Full path of the entry whose insert failed, or `None` when the transaction could not begin or commit.
+    pub failed_path: Option<String>,
+    /// The database error.
+    pub error: anyhow::Error,
+}
+
 impl Database {
     /// Open or create a database at the specified path.
     ///
@@ -261,6 +270,46 @@ impl Database {
             .context("Failed to insert file")?;
 
         Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Insert file entries one at a time in a single transaction, stopping at the first failed insert.
+    ///
+    /// The entries inserted before a failure are committed, as with a series of [`Self::insert_file`] calls,
+    /// and the entries after it are not inserted.
+    /// Returns the number of inserted entries.
+    ///
+    /// # Errors
+    /// Returns a [`BatchInsertError`] naming the entry that failed,
+    /// or without a path when the transaction cannot begin or commit.
+    pub fn insert_files_until_error(&self, files: &[FileEntry]) -> std::result::Result<usize, BatchInsertError> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|error| BatchInsertError {
+                failed_path: None,
+                error: anyhow::Error::new(error).context("Failed to begin the insert transaction"),
+            })?;
+
+        for file in files {
+            if let Err(error) = self.insert_file(file) {
+                if let Err(commit_error) = transaction.commit() {
+                    debug!(
+                        "Failed to commit the entries inserted before {}: {commit_error}",
+                        file.full_path
+                    );
+                }
+                return Err(BatchInsertError {
+                    failed_path: Some(file.full_path.clone()),
+                    error,
+                });
+            }
+        }
+
+        transaction.commit().map_err(|error| BatchInsertError {
+            failed_path: None,
+            error: anyhow::Error::new(error).context("Failed to commit the inserted files"),
+        })?;
+        Ok(files.len())
     }
 
     /// Insert multiple file entries in a single transaction.
@@ -5000,5 +5049,85 @@ mod test_reconcile_moved_directory {
         assert!(result.is_err());
         assert!(database.get_file_by_path(r"C:\dir").unwrap().is_some());
         assert!(database.get_file_by_path(r"C:\dir\a.txt").unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod test_insert_files_until_error {
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    fn database_with_volume() -> (Database, i64) {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "/data".into(), VolumeType::Local))
+            .unwrap();
+        (database, volume_id)
+    }
+
+    fn entry(volume_id: i64, path: &str) -> FileEntry {
+        let name = path.rsplit('/').next().unwrap().to_string();
+        FileEntry::new(volume_id, name, path.to_string(), false)
+    }
+
+    #[test]
+    fn inserts_every_entry() {
+        let (database, volume_id) = database_with_volume();
+        let files = vec![entry(volume_id, "/data/a.txt"), entry(volume_id, "/data/sub/b.txt")];
+        assert_eq!(database.insert_files_until_error(&files).unwrap(), 2);
+        assert!(database.get_file_by_path("/data/a.txt").unwrap().is_some());
+        assert!(database.get_file_by_path("/data/sub/b.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn empty_batch_inserts_nothing() {
+        let (database, _) = database_with_volume();
+        assert_eq!(database.insert_files_until_error(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn keeps_entries_before_the_failure_and_skips_the_rest() {
+        let (database, volume_id) = database_with_volume();
+        let missing_volume = volume_id + 100;
+        let files = vec![
+            entry(volume_id, "/data/first.txt"),
+            entry(missing_volume, "/data/broken.txt"),
+            entry(volume_id, "/data/after.txt"),
+        ];
+        let failure = database.insert_files_until_error(&files).unwrap_err();
+        assert_eq!(failure.failed_path.as_deref(), Some("/data/broken.txt"));
+        assert!(database.get_file_by_path("/data/first.txt").unwrap().is_some());
+        assert!(database.get_file_by_path("/data/broken.txt").unwrap().is_none());
+        assert!(database.get_file_by_path("/data/after.txt").unwrap().is_none());
+
+        // The connection is usable again after the failed batch
+        database.insert_file(&entry(volume_id, "/data/later.txt")).unwrap();
+        assert!(database.get_file_by_path("/data/later.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn matches_a_series_of_single_inserts() {
+        let (batched, volume_id) = database_with_volume();
+        let (single, _) = database_with_volume();
+        let files = vec![
+            entry(volume_id, "/data/one.txt"),
+            entry(volume_id, "/data/one.txt"),
+            entry(volume_id + 7, "/data/bad.txt"),
+            entry(volume_id, "/data/two.txt"),
+        ];
+        let _ = batched.insert_files_until_error(&files);
+        for file in &files {
+            if single.insert_file(file).is_err() {
+                break;
+            }
+        }
+        for file in &files {
+            assert_eq!(
+                batched.get_file_by_path(&file.full_path).unwrap().is_some(),
+                single.get_file_by_path(&file.full_path).unwrap().is_some(),
+                "{}",
+                file.full_path
+            );
+        }
     }
 }
