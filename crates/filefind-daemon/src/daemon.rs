@@ -789,7 +789,9 @@ impl Daemon {
         };
         match database.get_path_by_mft_reference(volume_id, change.file_reference) {
             Ok(Some(old_path)) if old_path != path => {
-                if let Err(error) = database.update_file_path(&old_path, path, &change.name) {
+                // A rename over an existing file replaces it, and its delete record is only applied
+                // at the end of the batch, so the destination row is replaced in the same transaction.
+                if let Err(error) = database.reconcile_moved_file(&old_path, path, &change.name, true) {
                     error!("Failed to move indexed path {}: {}", old_path, error);
                     return false;
                 }
@@ -1633,6 +1635,53 @@ mod tests {
         assert!(!daemon.should_index_path("C:\\Documents\\report.txt"));
         assert!(!daemon.should_index_path("C:\\Docs\\draft.tmp"));
         assert!(!daemon.should_index_path("D:\\Docs\\report.txt"));
+    }
+
+    #[test]
+    fn test_usn_rename_over_an_indexed_file_replaces_it_without_a_rescan() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["C:\\Docs".into()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().expect("open database");
+        let volume = IndexedVolume::new("USN-REPLACE".into(), "C:".into(), VolumeType::Ntfs);
+        let volume_id = database.upsert_volume(&volume).expect("insert volume");
+        for (name, path, reference) in [
+            ("new.txt", "C:\\Docs\\new.txt", 100),
+            ("saved.txt", "C:\\Docs\\saved.txt", 200),
+        ] {
+            let mut entry = FileEntry::new(volume_id, name.into(), path.into(), false);
+            entry.mft_reference = Some(reference);
+            database.insert_file(&entry).expect("insert entry");
+        }
+        daemon.database = Some(database);
+        let change = UsnChange {
+            usn: 1,
+            file_reference: 100,
+            parent_reference: 5,
+            name: "saved.txt".into(),
+            reason: 0x0000_2000,
+            attributes: 0x20,
+            is_directory: false,
+        };
+
+        assert!(
+            daemon.update_renamed_file(&change, "C:\\Docs\\saved.txt"),
+            "a rename over an indexed file must not request a rescan"
+        );
+        let database = daemon.database.as_ref().expect("database");
+        assert!(
+            database
+                .search_by_path("C:\\Docs\\new.txt", 1)
+                .expect("search")
+                .is_empty()
+        );
+        assert_eq!(
+            database
+                .search_by_path("C:\\Docs\\saved.txt", 10)
+                .expect("search")
+                .len(),
+            1
+        );
     }
 
     #[test]
