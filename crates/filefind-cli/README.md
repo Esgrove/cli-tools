@@ -22,7 +22,7 @@ This is the main user-facing tool for searching files indexed by the filefind da
 ## Usage
 
 ```
-Command-line interface for filefind file search
+Search the filefind index from the command line and move matching files
 
 Usage: filefind [OPTIONS] [PATTERNS]... [COMMAND]
 
