@@ -1,6 +1,8 @@
 //! Subprocess execution and per-task log streaming helpers.
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use console::strip_ansi_codes;
 
+#[cfg(windows)]
+use cli_tools_common::utils::find_command_in;
 pub use cli_tools_common::utils::{command_exists, find_command};
 
 /// Read buffer size for streaming child process output.
@@ -159,6 +163,22 @@ impl CommandSpec {
             parts.push(format!("2>&1 | {}", pipe.join(" ")));
         }
         parts.join(" ")
+    }
+
+    /// The `PATH` this command sets for its child, if it sets one.
+    ///
+    /// Windows treats variable names case-insensitively, so a `Path` key counts as well.
+    fn path_override(&self) -> Option<&str> {
+        self.env_set
+            .iter()
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.eq_ignore_ascii_case("PATH")
+                } else {
+                    key.as_str() == "PATH"
+                }
+            })
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -337,18 +357,30 @@ pub fn sanitize_log_line(raw: &str) -> String {
 /// falling back to the name itself so a missing program still fails with the usual spawn error.
 /// Other platforms already search `PATH` in order and use `program` as is.
 pub fn resolve_program(program: &str) -> PathBuf {
+    resolve_program_with_path(program, None)
+}
+
+/// Resolve the executable to spawn for `program` like [`resolve_program`],
+/// searching `path_variable` instead of the runner's `PATH` when a task sets its own.
+pub fn resolve_program_with_path(program: &str, path_variable: Option<&str>) -> PathBuf {
     #[cfg(windows)]
-    if Path::new(program).components().count() == 1
-        && let Some(found) = find_command(program)
-    {
-        return found;
+    if Path::new(program).components().count() == 1 {
+        let found = path_variable.map_or_else(
+            || find_command(program),
+            |path_variable| find_command_in(program, OsStr::new(path_variable)),
+        );
+        if let Some(found) = found {
+            return found;
+        }
     }
+    #[cfg(not(windows))]
+    let _ = path_variable;
     PathBuf::from(program)
 }
 
 /// Build a `Command` from `spec` with its working directory and environment overrides applied.
 fn build_command(spec: &CommandSpec) -> Command {
-    let mut cmd = Command::new(resolve_program(&spec.program));
+    let mut cmd = Command::new(resolve_program_with_path(&spec.program, spec.path_override()));
     cmd.args(&spec.args).current_dir(&spec.cwd);
     for &key in CARGO_RUN_ENV_VARS {
         cmd.env_remove(key);
@@ -364,7 +396,7 @@ fn build_command(spec: &CommandSpec) -> Command {
 
 /// Build the `pipe_through` child command inheriting `spec`'s working directory and environment overrides.
 fn build_pipe_command(pipe_program: &str, pipe_args: &[String], spec: &CommandSpec) -> Command {
-    let mut pipe_cmd = Command::new(resolve_program(pipe_program));
+    let mut pipe_cmd = Command::new(resolve_program_with_path(pipe_program, spec.path_override()));
     pipe_cmd
         .args(pipe_args)
         .current_dir(&spec.cwd)
@@ -661,6 +693,21 @@ mod test_resolve_program {
             resolve_program("xtask-missing-program-name"),
             PathBuf::from("xtask-missing-program-name")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_task_path_is_searched_instead_of_the_runner_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = directory.path().join("xtask-task-path-probe.cmd");
+        std::fs::write(&tool, "@echo off\r\n").unwrap();
+        let mut spec = CommandSpec::new("xtask-task-path-probe", directory.path());
+        spec.env_set
+            .insert("PATH".to_string(), directory.path().to_string_lossy().into_owned());
+
+        let command = build_command(&spec);
+
+        assert_eq!(Path::new(command.get_program()), tool);
     }
 
     #[cfg(windows)]

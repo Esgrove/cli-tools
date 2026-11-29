@@ -392,8 +392,20 @@ pub fn find_command(name: &str) -> Option<PathBuf> {
     if candidate.components().count() > 1 {
         return find_executable_with_extensions(candidate);
     }
-    let path_variable = env::var_os("PATH")?;
-    for directory in env::split_paths(&path_variable) {
+    find_command_in(name, &env::var_os("PATH")?)
+}
+
+/// Locate an executable by name in the directories of `path_variable`, a value in the format of `PATH`.
+///
+/// Use it when a child process gets its own `PATH`, so the program is found where that child would find it.
+/// On Windows, extensions from `PATHEXT` are checked like in [`find_command`].
+#[must_use]
+pub fn find_command_in(name: &str, path_variable: &OsStr) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.components().count() > 1 {
+        return find_executable_with_extensions(candidate);
+    }
+    for directory in env::split_paths(path_variable) {
         let full = directory.join(name);
         if let Some(found) = find_executable_with_extensions(&full) {
             return Some(found);
