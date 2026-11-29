@@ -559,6 +559,13 @@ pub fn parse_frame_rate(value: &str) -> Option<f64> {
     (1.0..=240.0).contains(&fps).then_some(fps)
 }
 
+/// Return whether a stream rotation in degrees turns the picture sideways,
+/// so its displayed width and height are the coded height and width.
+#[must_use]
+pub fn is_quarter_turn(degrees: f64) -> bool {
+    (degrees.rem_euclid(180.0) - 90.0).abs() < 1.0
+}
+
 /// Parse coded resolution, normalized rotation degrees, and display resolution from ffprobe output.
 fn parse_resolution_and_rotation(output: &str) -> (Option<Resolution>, Option<i32>, Option<Resolution>) {
     let mut width: Option<u32> = None;
@@ -577,7 +584,7 @@ fn parse_resolution_and_rotation(output: &str) -> (Option<Resolution>, Option<i3
     }
     let coded = Resolution::from_options(width, height);
     let normalized_rotation = rotation.map(|degrees| degrees.rem_euclid(360.0).round() as i32 % 360);
-    let quarter_turn = rotation.is_some_and(|degrees| (degrees.rem_euclid(180.0) - 90.0).abs() < 1.0);
+    let quarter_turn = rotation.is_some_and(is_quarter_turn);
     let display = coded.map(|resolution| {
         if quarter_turn {
             Resolution::new(resolution.height, resolution.width)

@@ -402,7 +402,7 @@ pub fn probe_video_info(path: &Path) -> Result<VideoInfo> {
             "-select_streams",
             "V:0",
             "-show_entries",
-            "stream=codec_name,bit_rate,width,height,r_frame_rate,avg_frame_rate,pix_fmt,bits_per_raw_sample:stream_tags=BPS,BPS-eng:format=bit_rate,size,duration",
+            "stream=codec_name,bit_rate,width,height,r_frame_rate,avg_frame_rate,pix_fmt,bits_per_raw_sample:stream_tags=BPS,BPS-eng,rotate:stream_side_data=rotation:format=bit_rate,size,duration",
             "-output_format",
             "default=nokey=0:noprint_wrappers=1",
             "-i",
@@ -772,6 +772,39 @@ mod test_ffprobe_output_parsing {
     fn counts_only_non_empty_stream_lines() {
         assert_eq!(count_stream_lines("1\n2\n\n  \n3\n"), 3);
         assert_eq!(count_stream_lines(""), 0);
+    }
+
+    #[test]
+    fn probing_a_rotated_video_reports_the_same_size_as_the_shared_probe() {
+        if !cli_tools_common::command_exists("ffmpeg") || !cli_tools_common::command_exists("ffprobe") {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("portrait.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-display_rotation",
+                "90",
+                "-f",
+                "lavfi",
+            ])
+            .args(["-i", "color=c=black:s=320x180:d=1", "-c:v", "mpeg4", "-y"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg should generate a rotated sample video");
+
+        let info = probe_video_info(&video).unwrap();
+        let shared = cli_tools_media::video_info::VideoInfo::from_path(&video)
+            .unwrap()
+            .resolution
+            .unwrap();
+
+        assert_eq!((info.width, info.height), (shared.width, shared.height));
+        assert_eq!((info.width, info.height), (180, 320));
     }
 }
 
