@@ -3,10 +3,11 @@
 //! Implements `DotFormat`, the pipeline that normalizes separators, brackets, dates,
 //! and capitalization into the dot separated naming style.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, Replacer};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use unicode_segmentation::UnicodeSegmentation;
@@ -97,7 +98,7 @@ impl DotFormat<'_> {
         let mut new_name = String::from(file_name);
 
         for (pattern, replacement) in &self.config.pre_replace {
-            new_name = new_name.replace(pattern, replacement);
+            replace_literal(&mut new_name, pattern, replacement);
         }
 
         Self::apply_replacements(&mut new_name);
@@ -161,7 +162,7 @@ impl DotFormat<'_> {
 
             if !skip_reorder {
                 for (regex, replacement) in &self.config.regex_replace_after {
-                    new_name = regex.replace_all(&new_name, replacement).into_owned();
+                    replace_regex(&mut new_name, regex, replacement);
                 }
             }
         }
@@ -182,7 +183,7 @@ impl DotFormat<'_> {
         let mut new_name = String::from(file_name);
 
         for (pattern, replacement) in &self.config.pre_replace {
-            new_name = new_name.replace(pattern, replacement);
+            replace_literal(&mut new_name, pattern, replacement);
         }
 
         Self::apply_replacements(&mut new_name);
@@ -319,11 +320,11 @@ impl DotFormat<'_> {
     /// Apply user-configured replacements from args and config file.
     fn apply_config_replacements(&self, name: &mut String) {
         for (pattern, replacement) in &self.config.replace {
-            *name = name.replace(pattern, replacement);
+            replace_literal(name, pattern, replacement);
         }
 
         for (regex, replacement) in &self.config.regex_replace {
-            *name = regex.replace_all(name, replacement).into_owned();
+            replace_regex(name, regex, replacement);
         }
     }
 
@@ -428,32 +429,40 @@ impl DotFormat<'_> {
 
     /// Apply titlecase formatting.
     fn apply_titlecase(name: &mut String) {
-        *name = name.trim_start_matches('.').trim_end_matches('.').to_string();
+        let trimmed = name.trim_matches('.');
+        if trimmed.len() != name.len() {
+            *name = trimmed.to_string();
+        }
         // Temporarily convert dots back to whitespace so titlecase works
-        *name = name.replace('.', " ");
+        if name.contains('.') {
+            *name = name.replace('.', " ");
+        }
         *name = titlecase::titlecase(name);
         // Case conversion can decompose a letter, for example "İ" into "I" and a combining dot,
         // so compose it again to keep names in the same normalized form as the input.
         if !name.is_ascii() {
             *name = name.nfc().collect();
         }
-        *name = name.replace(' ', ".");
+        if name.contains(' ') {
+            *name = name.replace(' ', ".");
+        }
         // Fix encoding capitalization
-        *name = name.replace("X265", "x265").replace("X264", "x264");
+        replace_literal(name, "X265", "x265");
+        replace_literal(name, "X264", "x264");
     }
 
     /// Apply static and pre-configured replacements to a filename.
     fn apply_replacements(name: &mut String) {
         // Apply static replacements
         for (pattern, replacement) in REPLACE {
-            *name = name.replace(pattern, replacement);
+            replace_literal(name, pattern, replacement);
         }
 
-        *name = RE_BRACKETS.replace_all(name, ".").into_owned();
-        *name = RE_DOTCOM.replace_all(name, ".").into_owned();
-        *name = RE_EXCLAMATION.replace_all(name, ".").into_owned();
-        *name = RE_WHITESPACE.replace_all(name, ".").into_owned();
-        *name = RE_CONSECUTIVE_DOTS.replace_all(name, ".").into_owned();
+        replace_regex(name, &RE_BRACKETS, ".");
+        replace_regex(name, &RE_DOTCOM, ".");
+        replace_regex(name, &RE_EXCLAMATION, ".");
+        replace_regex(name, &RE_WHITESPACE, ".");
+        replace_regex(name, &RE_CONSECUTIVE_DOTS, ".");
         Self::replace_separated_ampersands(name);
     }
 
@@ -471,7 +480,7 @@ impl DotFormat<'_> {
     /// For example, "Some.Name.Some.Name.File" with pattern "Some.Name." becomes "Some.Name.File"
     fn remove_consecutive_duplicates(name: &mut String, patterns: &[(Regex, String)]) {
         for (regex, replacement) in patterns {
-            *name = regex.replace_all(name, replacement.as_str()).into_owned();
+            replace_regex(name, regex, replacement.as_str());
         }
     }
 
@@ -564,6 +573,20 @@ pub fn normalize_extension(extension: &str) -> String {
     match lowered.as_str() {
         "jpeg" => "jpg".to_string(),
         _ => lowered,
+    }
+}
+
+/// Replace every occurrence of `pattern` in `name`, allocating only when it occurs.
+fn replace_literal(name: &mut String, pattern: &str, replacement: &str) {
+    if name.contains(pattern) {
+        *name = name.replace(pattern, replacement);
+    }
+}
+
+/// Replace every match of `regex` in `name`, allocating only when it matches.
+fn replace_regex(name: &mut String, regex: &Regex, replacement: impl Replacer) {
+    if let Cow::Owned(replaced) = regex.replace_all(name, replacement) {
+        *name = replaced;
     }
 }
 
@@ -1565,5 +1588,63 @@ mod test_idempotent_formatting {
         let _ = formatter.format_name("Auguſt 15 2020");
         let _ = formatter.format_name("15 ſep 2020");
         let _ = formatter.format_name("15 Auguſt 2020");
+    }
+}
+
+#[cfg(test)]
+mod test_names_without_replacements {
+    use regex::Regex;
+
+    use super::*;
+
+    #[test]
+    fn already_formatted_name_is_unchanged() {
+        let config = DotRenameConfig::default();
+        let formatter = DotFormat::new(&config);
+
+        assert_eq!(formatter.format_name("Plain.Name.2024.01.15"), "Plain.Name.2024.01.15");
+        assert_eq!(formatter.format_name("Word"), "Word");
+    }
+
+    #[test]
+    fn configured_replacements_that_do_not_match_leave_the_name_unchanged() {
+        let config = DotRenameConfig {
+            pre_replace: vec![("zzz".to_string(), "y".to_string())],
+            replace: vec![("qqq".to_string(), "w".to_string())],
+            regex_replace: vec![(Regex::new("[0-9]{9}").unwrap(), "n".to_string())],
+            regex_replace_after: vec![(Regex::new("^Nothing[0-9]").unwrap(), "x".to_string())],
+            deduplicate_patterns: vec![(Regex::new(r"(Plain\.){2,}").unwrap(), "Plain.".to_string())],
+            ..Default::default()
+        };
+        let formatter = DotFormat::new(&config);
+
+        assert_eq!(formatter.format_name("Plain.Name.Here"), "Plain.Name.Here");
+        assert_eq!(
+            formatter.format_name_without_prefix_suffix("Plain.Name.Here"),
+            "Plain.Name.Here"
+        );
+    }
+
+    #[test]
+    fn matching_replacements_still_apply() {
+        let config = DotRenameConfig {
+            pre_replace: vec![("Old".to_string(), "New".to_string())],
+            replace: vec![("Name".to_string(), "Title".to_string())],
+            regex_replace: vec![(Regex::new("[0-9]{3}").unwrap(), "Num".to_string())],
+            regex_replace_after: vec![(Regex::new(r"^(\w+)\.(\w+)").unwrap(), "$2.$1".to_string())],
+            ..Default::default()
+        };
+        let formatter = DotFormat::new(&config);
+
+        assert_eq!(formatter.format_name("Old Name 123"), "Title.New.Num");
+    }
+
+    #[test]
+    fn trimmed_and_encoding_names_format_as_before() {
+        let config = DotRenameConfig::default();
+        let formatter = DotFormat::new(&config);
+
+        assert_eq!(formatter.format_name(".Show.X265."), "Show.x265");
+        assert_eq!(formatter.format_name("show x264 X265"), "Show.x264.x265");
     }
 }
