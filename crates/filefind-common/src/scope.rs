@@ -4,6 +4,7 @@
 //! share these rules so every writer agrees on which volume owns a path,
 //! which paths fall inside configured roots, and which entries are excluded.
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::path::Path;
 
@@ -14,6 +15,10 @@ use crate::extract_drive_letter_from_str;
 use crate::types::IndexedVolume;
 
 /// Combined root and exclusion policy shared across all filefind index writers.
+///
+/// The roots and rules are normalized once when the scope is built,
+/// so build a scope with [`IndexScope::new`] or [`IndexScope::from_daemon_config`]
+/// instead of changing the public fields afterwards.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexScope {
     /// Configured index roots. An empty list accepts any indexed volume.
@@ -22,6 +27,12 @@ pub struct IndexScope {
     pub exclude: Vec<String>,
     /// Filename glob exclusions from `[daemon].exclude_patterns`.
     pub exclude_patterns: Vec<String>,
+    /// The `roots` in the normalized forms the root checks compare, in the same order.
+    prepared_roots: Vec<PreparedRoot>,
+    /// The non-empty `exclude` rules in their normalized matching forms.
+    prepared_exclude: Vec<PreparedExcludeRule>,
+    /// The non-empty `exclude_patterns` in their normalized matching forms.
+    prepared_globs: Vec<PreparedGlob>,
 }
 
 /// An indexed volume's database ID paired with its stored mount point string.
@@ -42,33 +53,125 @@ pub struct RootSpecificity {
     pub length: usize,
 }
 
+/// One configured root normalized for the checks of [`is_path_within_root`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedRoot {
+    /// Whether the root string is empty, which never contains a path.
+    is_empty: bool,
+    /// Whether the root uses a Windows drive letter or UNC prefix.
+    is_windows_style: bool,
+    /// Lowercase root with backslash separators and no trailing backslash.
+    windows_form: String,
+    /// Root without trailing forward slashes, compared case-sensitively for Unix paths.
+    unix_form: String,
+    /// Whether the root starts with a forward slash.
+    starts_with_slash: bool,
+    /// Ranking used to choose the most specific root.
+    specificity: RootSpecificity,
+}
+
+/// One `[daemon].exclude` rule in both of its normalized forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedExcludeRule {
+    /// Whether the rule keeps forward slashes and literal backslashes when matching a Unix path.
+    allows_unix_form: bool,
+    /// Matcher for Unix paths, built from the lowercase rule.
+    unix_matcher: ExcludeMatcher,
+    /// Matcher for every other path, built from the lowercase rule with backslash separators.
+    windows_matcher: ExcludeMatcher,
+}
+
+/// One `[daemon].exclude_patterns` glob in both of its normalized forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedGlob {
+    /// Whether the glob contains a path separator and matches the full path instead of the file name.
+    has_separator: bool,
+    /// Whether the glob keeps forward slashes and literal backslashes when matching a Unix path.
+    allows_unix_form: bool,
+    /// Lowercase glob characters.
+    lowercase: Vec<char>,
+    /// Lowercase glob characters with backslash separators.
+    lowercase_backslash: Vec<char>,
+}
+
+/// A path being checked, with its normalized forms computed once on first use.
+struct PathForms<'a> {
+    /// The path as given.
+    path: &'a str,
+    /// Whether the path uses a Windows drive letter or UNC prefix.
+    is_windows_style: bool,
+    /// Lowercase path.
+    lowercase: OnceCell<String>,
+    /// Lowercase path with backslash separators.
+    lowercase_backslash: OnceCell<String>,
+    /// Characters of the lowercase path.
+    lowercase_chars: OnceCell<Vec<char>>,
+    /// Characters of the lowercase path with backslash separators.
+    lowercase_backslash_chars: OnceCell<Vec<char>>,
+    /// Characters of the lowercase final entry name.
+    file_name_chars: OnceCell<Vec<char>>,
+}
+
+/// How a normalized exclude rule matches a normalized path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExcludeMatcher {
+    /// `*suffix` matches paths ending with the suffix.
+    Suffix(String),
+    /// `*inner*` matches paths containing the inner text.
+    Contains(String),
+    /// `prefix*` matches paths starting with the prefix.
+    Prefix(String),
+    /// Any other rule matches a run of whole path components, stored without outer separators.
+    Components {
+        /// The rule without leading or trailing separators.
+        run: String,
+        /// The separator of this form.
+        separator: char,
+    },
+}
+
 impl IndexScope {
     /// Create a scope with explicit roots, directory exclusions, and filename glob patterns.
     #[must_use]
-    pub const fn new(roots: Vec<String>, exclude: Vec<String>, exclude_patterns: Vec<String>) -> Self {
+    pub fn new(roots: Vec<String>, exclude: Vec<String>, exclude_patterns: Vec<String>) -> Self {
+        let prepared_roots = roots.iter().map(|root| PreparedRoot::new(root)).collect();
+        let prepared_exclude = exclude
+            .iter()
+            .filter_map(|pattern| PreparedExcludeRule::new(pattern))
+            .collect();
+        let prepared_globs = exclude_patterns
+            .iter()
+            .filter_map(|pattern| PreparedGlob::new(pattern))
+            .collect();
         Self {
             roots,
             exclude,
             exclude_patterns,
+            prepared_roots,
+            prepared_exclude,
+            prepared_globs,
         }
     }
 
     /// Build an [`IndexScope`] from the daemon section of a user configuration.
     #[must_use]
     pub fn from_daemon_config(config: &DaemonConfig) -> Self {
-        Self {
-            roots: config.paths.clone(),
-            exclude: config.exclude.clone(),
-            exclude_patterns: config.exclude_patterns.clone(),
-        }
+        Self::new(
+            config.paths.clone(),
+            config.exclude.clone(),
+            config.exclude_patterns.clone(),
+        )
     }
 
     /// Return whether `path` is excluded by hidden-component rules, directory exclusions, or filename globs.
     #[must_use]
     pub fn is_excluded(&self, path: &str, matched_root: Option<&str>) -> bool {
-        has_hidden_component_within_root(path, matched_root)
-            || matches_exclude_rules(path, &self.exclude)
-            || matches_exclude_globs(path, &self.exclude_patterns)
+        if has_hidden_component_within_root(path, matched_root) {
+            return true;
+        }
+        let forms = PathForms::new(path);
+        self.prepared_exclude.iter().any(|rule| rule.matches(&forms))
+            || self.prepared_globs.iter().any(|glob| glob.matches(&forms))
     }
 
     /// Return whether `path` is inside configured roots (when non-empty) and not excluded.
@@ -88,11 +191,180 @@ impl IndexScope {
     /// Return the most specific configured root containing `path`, if any.
     #[must_use]
     pub fn most_specific_root(&self, path: &str) -> Option<&str> {
+        let forms = PathForms::new(path);
         self.roots
             .iter()
-            .filter(|root| is_path_within_root(path, root))
-            .max_by_key(|root| (root_specificity(root), root.len()))
-            .map(String::as_str)
+            .zip(&self.prepared_roots)
+            .filter(|(_, prepared)| prepared.contains(&forms))
+            .max_by_key(|(root, prepared)| (prepared.specificity, root.len()))
+            .map(|(root, _)| root.as_str())
+    }
+}
+
+impl PreparedRoot {
+    /// Normalize `root` for repeated containment checks.
+    fn new(root: &str) -> Self {
+        let lowercase_backslash = root.replace('/', "\\").to_lowercase();
+        Self {
+            is_empty: root.is_empty(),
+            is_windows_style: is_windows_style_path(root),
+            windows_form: lowercase_backslash.trim_end_matches('\\').to_string(),
+            unix_form: root.trim_end_matches('/').to_string(),
+            starts_with_slash: root.starts_with('/'),
+            specificity: root_specificity(root),
+        }
+    }
+
+    /// Return whether the path equals this root or lies inside it, with the rules of [`is_path_within_root`].
+    fn contains(&self, path: &PathForms<'_>) -> bool {
+        if self.is_empty {
+            return false;
+        }
+
+        if self.is_windows_style || path.is_windows_style {
+            if self.windows_form.is_empty() {
+                return false;
+            }
+            return is_within_normalized_root(path.lowercase_backslash(), &self.windows_form, '\\');
+        }
+
+        if cfg!(windows) {
+            let normalized_path = path.lowercase_backslash();
+            if self.windows_form.is_empty() {
+                return normalized_path.starts_with('\\');
+            }
+            return is_within_normalized_root(normalized_path, &self.windows_form, '\\');
+        }
+
+        if self.unix_form.is_empty() {
+            return self.starts_with_slash && path.path.starts_with('/');
+        }
+        is_within_normalized_root(path.path, &self.unix_form, '/')
+    }
+}
+
+impl PreparedExcludeRule {
+    /// Normalize a `[daemon].exclude` rule, returning `None` for an empty rule that never matches.
+    fn new(pattern: &str) -> Option<Self> {
+        if pattern.is_empty() {
+            return None;
+        }
+        Some(Self {
+            allows_unix_form: !is_windows_style_path(pattern) && !pattern.contains('\\'),
+            unix_matcher: ExcludeMatcher::new(&pattern.to_lowercase(), '/'),
+            windows_matcher: ExcludeMatcher::new(&pattern.replace('/', "\\").to_lowercase(), '\\'),
+        })
+    }
+
+    /// Return whether the rule matches the path.
+    ///
+    /// A Unix path keeps its literal backslashes unless the rule itself is Windows style or contains a backslash.
+    fn matches(&self, path: &PathForms<'_>) -> bool {
+        if self.allows_unix_form && path.path.starts_with('/') {
+            self.unix_matcher.matches(path.lowercase())
+        } else {
+            self.windows_matcher.matches(path.lowercase_backslash())
+        }
+    }
+}
+
+impl PreparedGlob {
+    /// Normalize a `[daemon].exclude_patterns` glob, returning `None` for an empty glob that never matches.
+    fn new(pattern: &str) -> Option<Self> {
+        if pattern.is_empty() {
+            return None;
+        }
+        Some(Self {
+            has_separator: pattern.contains('/') || pattern.contains('\\'),
+            allows_unix_form: !is_windows_style_path(pattern) && !pattern.contains('\\'),
+            lowercase: pattern.to_lowercase().chars().collect(),
+            lowercase_backslash: pattern.replace('/', "\\").to_lowercase().chars().collect(),
+        })
+    }
+
+    /// Return whether the glob matches the file name, or the full path when the glob has a separator.
+    fn matches(&self, path: &PathForms<'_>) -> bool {
+        if !self.has_separator {
+            return glob_matches(path.file_name_chars(), &self.lowercase);
+        }
+        let unix_path = path.path.starts_with('/') && !path.is_windows_style;
+        if unix_path && self.allows_unix_form {
+            glob_matches(path.lowercase_chars(), &self.lowercase)
+        } else {
+            glob_matches(path.lowercase_backslash_chars(), &self.lowercase_backslash)
+        }
+    }
+}
+
+impl<'a> PathForms<'a> {
+    /// Start a path check, computing only whether the path is Windows style.
+    fn new(path: &'a str) -> Self {
+        Self {
+            path,
+            is_windows_style: is_windows_style_path(path),
+            lowercase: OnceCell::new(),
+            lowercase_backslash: OnceCell::new(),
+            lowercase_chars: OnceCell::new(),
+            lowercase_backslash_chars: OnceCell::new(),
+            file_name_chars: OnceCell::new(),
+        }
+    }
+
+    /// Lowercase path.
+    fn lowercase(&self) -> &str {
+        self.lowercase.get_or_init(|| self.path.to_lowercase())
+    }
+
+    /// Lowercase path with backslash separators.
+    fn lowercase_backslash(&self) -> &str {
+        self.lowercase_backslash
+            .get_or_init(|| self.path.replace('/', "\\").to_lowercase())
+    }
+
+    /// Characters of the lowercase path.
+    fn lowercase_chars(&self) -> &[char] {
+        self.lowercase_chars.get_or_init(|| self.lowercase().chars().collect())
+    }
+
+    /// Characters of the lowercase path with backslash separators.
+    fn lowercase_backslash_chars(&self) -> &[char] {
+        self.lowercase_backslash_chars
+            .get_or_init(|| self.lowercase_backslash().chars().collect())
+    }
+
+    /// Characters of the lowercase final entry name.
+    fn file_name_chars(&self) -> &[char] {
+        self.file_name_chars
+            .get_or_init(|| extract_entry_name(self.path).to_lowercase().chars().collect())
+    }
+}
+
+impl ExcludeMatcher {
+    /// Classify a normalized rule by its leading and trailing `*` wildcards.
+    fn new(normalized_pattern: &str, separator: char) -> Self {
+        if let Some(rest) = normalized_pattern.strip_prefix('*') {
+            return rest.strip_suffix('*').map_or_else(
+                || Self::Suffix(rest.to_string()),
+                |inner| Self::Contains(inner.to_string()),
+            );
+        }
+        if let Some(prefix) = normalized_pattern.strip_suffix('*') {
+            return Self::Prefix(prefix.to_string());
+        }
+        Self::Components {
+            run: normalized_pattern.trim_matches(separator).to_string(),
+            separator,
+        }
+    }
+
+    /// Return whether the matcher matches a path normalized the same way as the rule.
+    fn matches(&self, normalized_path: &str) -> bool {
+        match self {
+            Self::Suffix(suffix) => normalized_path.ends_with(suffix.as_str()),
+            Self::Contains(inner) => normalized_path.contains(inner.as_str()),
+            Self::Prefix(prefix) => normalized_path.starts_with(prefix.as_str()),
+            Self::Components { run, separator } => contains_component_run(normalized_path, run, *separator),
+        }
     }
 }
 
@@ -238,7 +510,11 @@ pub fn matches_exclude_rules(path: &str, exclude: &[String]) -> bool {
     if exclude.is_empty() {
         return false;
     }
-    exclude.iter().any(|pattern| matches_single_exclude_rule(path, pattern))
+    let forms = PathForms::new(path);
+    exclude
+        .iter()
+        .filter_map(|pattern| PreparedExcludeRule::new(pattern))
+        .any(|rule| rule.matches(&forms))
 }
 
 /// Check whether `path` matches any glob pattern from `[daemon].exclude_patterns`.
@@ -250,28 +526,11 @@ pub fn matches_exclude_globs(path: &str, exclude_patterns: &[String]) -> bool {
     if exclude_patterns.is_empty() {
         return false;
     }
-    let file_name = extract_entry_name(path);
-    let unix_path = path.starts_with('/') && !is_windows_style_path(path);
-
-    exclude_patterns.iter().any(|pattern| {
-        if pattern.is_empty() {
-            return false;
-        }
-        let has_separator = pattern.contains('/') || pattern.contains('\\');
-        if has_separator {
-            let (haystack, needle) = if unix_path && !is_windows_style_path(pattern) && !pattern.contains('\\') {
-                (path.to_lowercase(), pattern.to_lowercase())
-            } else {
-                (
-                    path.replace('/', "\\").to_lowercase(),
-                    pattern.replace('/', "\\").to_lowercase(),
-                )
-            };
-            glob_matches(&haystack, &needle)
-        } else {
-            glob_matches(&file_name.to_lowercase(), &pattern.to_lowercase())
-        }
-    })
+    let forms = PathForms::new(path);
+    exclude_patterns
+        .iter()
+        .filter_map(|pattern| PreparedGlob::new(pattern))
+        .any(|glob| glob.matches(&forms))
 }
 
 /// Return whether `path` has a dot-prefixed hidden component inside `matched_root`.
@@ -305,42 +564,6 @@ pub fn has_hidden_component_within_root(path: &str, matched_root: Option<&str>) 
         .any(|component| component.starts_with('.') && !component.starts_with(".tmp"))
 }
 
-/// Check a single `[daemon].exclude` pattern against `path`.
-fn matches_single_exclude_rule(path: &str, pattern: &str) -> bool {
-    if pattern.is_empty() {
-        return false;
-    }
-
-    let preserve_unix_backslash = path.starts_with('/') && !is_windows_style_path(pattern) && !pattern.contains('\\');
-    let separator = if preserve_unix_backslash { '/' } else { '\\' };
-
-    let normalized_path = if preserve_unix_backslash {
-        path.to_lowercase()
-    } else {
-        path.replace('/', "\\").to_lowercase()
-    };
-    let normalized_pattern = if preserve_unix_backslash {
-        pattern.to_lowercase()
-    } else {
-        pattern.replace('/', "\\").to_lowercase()
-    };
-
-    if let Some(rest) = normalized_pattern.strip_prefix('*') {
-        return rest.strip_suffix('*').map_or_else(
-            || normalized_path.ends_with(rest),
-            |inner| normalized_path.contains(inner),
-        );
-    }
-
-    if let Some(prefix) = normalized_pattern.strip_suffix('*') {
-        return normalized_path.starts_with(prefix);
-    }
-
-    let bounded_path = format!("{separator}{}{separator}", normalized_path.trim_matches(separator));
-    let bounded_pattern = format!("{separator}{}{separator}", normalized_pattern.trim_matches(separator));
-    bounded_path.contains(&bounded_pattern)
-}
-
 /// Extract the final entry name from `path`, respecting platform separators.
 #[must_use]
 pub fn extract_entry_name(path: &str) -> &str {
@@ -368,10 +591,48 @@ fn relative_suffix_after_root<'a>(path: &'a str, root: &str) -> &'a str {
         .trim_start_matches('/')
 }
 
-/// Match `text` against a simple `*` and `?` glob `pattern`.
-fn glob_matches(text: &str, pattern: &str) -> bool {
-    let text_chars: Vec<char> = text.chars().collect();
-    let pattern_chars: Vec<char> = pattern.chars().collect();
+/// Return whether `path` equals `root` or continues past it with `separator`.
+///
+/// Both strings are already normalized the same way, and `root` has no trailing separator.
+fn is_within_normalized_root(path: &str, root: &str, separator: char) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|remainder| remainder.starts_with(separator))
+}
+
+/// Return whether `run` appears in `path` as a sequence of whole components separated by `separator`.
+///
+/// Gives the same result as adding one separator at each end of both strings,
+/// then checking whether the bounded path contains the bounded run.
+/// Overlapping occurrences are checked, so a run that repeats a component still finds a later bounded match.
+fn contains_component_run(path: &str, run: &str, separator: char) -> bool {
+    let trimmed_path = path.trim_matches(separator);
+    if run.is_empty() {
+        let doubled_separator = if separator == '/' { "//" } else { "\\\\" };
+        return trimmed_path.is_empty() || trimmed_path.contains(doubled_separator);
+    }
+
+    let mut search_start = 0;
+    while let Some(offset) = trimmed_path.get(search_start..).and_then(|rest| rest.find(run)) {
+        let start = search_start + offset;
+        let end = start + run.len();
+        let bounded_before = trimmed_path
+            .get(..start)
+            .is_some_and(|before| before.is_empty() || before.ends_with(separator));
+        let bounded_after = trimmed_path
+            .get(end..)
+            .is_some_and(|after| after.is_empty() || after.starts_with(separator));
+        if bounded_before && bounded_after {
+            return true;
+        }
+        search_start = start + run.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Match `text` against a simple `*` and `?` glob `pattern`, both given as characters.
+fn glob_matches(text_chars: &[char], pattern_chars: &[char]) -> bool {
     let mut text_index = 0;
     let mut pattern_index = 0;
     let mut star_pattern_index: Option<usize> = None;
@@ -536,5 +797,208 @@ mod test_scope_exclusions {
         let bad_path = Path::new(OsStr::from_bytes(b"/data/bad-\xff-name.txt"));
         assert!(path_to_utf8(bad_path).is_err());
         assert_eq!(path_to_utf8(Path::new("/data/valid.txt")).unwrap(), "/data/valid.txt");
+    }
+}
+
+#[cfg(test)]
+mod test_scope_prepared_rules {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    fn build_scope(roots: &[&str], exclude: &[&str], exclude_patterns: &[&str]) -> IndexScope {
+        IndexScope::new(strings(roots), strings(exclude), strings(exclude_patterns))
+    }
+
+    #[test]
+    fn roots_match_mixed_separators() {
+        let scope = build_scope(&[r"C:\Users\me"], &[], &[]);
+        assert_eq!(scope.most_specific_root("C:/Users/me/file.txt"), Some(r"C:\Users\me"));
+        assert_eq!(
+            scope.most_specific_root(r"C:\Users/me\sub/file.txt"),
+            Some(r"C:\Users\me")
+        );
+        let forward_root = scope_with_root("C:/Data/Sub");
+        assert_eq!(forward_root.most_specific_root(r"C:\Data\Sub\x"), Some("C:/Data/Sub"));
+    }
+
+    fn scope_with_root(root: &str) -> IndexScope {
+        build_scope(&[root], &[], &[])
+    }
+
+    #[test]
+    fn roots_match_case_insensitively_on_windows_paths() {
+        let scope = build_scope(&[r"C:\Users\Me", r"\\NAS\Share"], &[], &[]);
+        assert_eq!(scope.most_specific_root(r"c:\users\me\a.txt"), Some(r"C:\Users\Me"));
+        assert_eq!(scope.most_specific_root(r"\\nas\share\movie.mkv"), Some(r"\\NAS\Share"));
+        assert_eq!(scope.most_specific_root(r"c:\users\meta\a.txt"), None);
+    }
+
+    #[test]
+    fn roots_with_trailing_separators_match_their_subtree() {
+        let scope = build_scope(&[r"D:\Media\", "E:/Photos/"], &[], &[]);
+        assert_eq!(scope.most_specific_root(r"D:\Media"), Some(r"D:\Media\"));
+        assert_eq!(scope.most_specific_root(r"D:\Media\film.mkv"), Some(r"D:\Media\"));
+        assert_eq!(scope.most_specific_root(r"D:\MediaExtra\film.mkv"), None);
+        assert_eq!(scope.most_specific_root(r"E:\Photos\a.jpg"), Some("E:/Photos/"));
+    }
+
+    #[test]
+    fn deepest_root_wins_and_ties_keep_the_longest() {
+        let scope = build_scope(&["C:", r"C:\Users", r"C:\Users\me", r"c:\users\me\"], &[], &[]);
+        assert_eq!(scope.most_specific_root(r"C:\Users\me\a.txt"), Some(r"c:\users\me\"));
+        assert_eq!(scope.most_specific_root(r"C:\Users\other\a.txt"), Some(r"C:\Users"));
+        assert_eq!(scope.most_specific_root(r"C:\Windows\a.txt"), Some("C:"));
+        assert_eq!(scope.most_specific_root(r"D:\a.txt"), None);
+    }
+
+    #[test]
+    fn empty_and_separator_only_roots() {
+        let scope = build_scope(&["", r"\"], &[], &[]);
+        assert_eq!(scope.most_specific_root(r"C:\a.txt"), None);
+        let unix = scope_with_root("/");
+        assert_eq!(unix.most_specific_root("/data/a.txt"), Some("/"));
+    }
+
+    #[test]
+    fn unix_roots_respect_component_boundaries() {
+        let scope = build_scope(&["/data/a", "/data/a/b/"], &[], &[]);
+        assert_eq!(scope.most_specific_root("/data/a/file.txt"), Some("/data/a"));
+        assert_eq!(scope.most_specific_root("/data/a/b/file.txt"), Some("/data/a/b/"));
+        assert_eq!(scope.most_specific_root("/data/a-extra/file.txt"), None);
+    }
+
+    #[test]
+    fn bounded_exclusions_match_whole_components_only() {
+        let scope = build_scope(&[], &["foo", r"C:\Data\Skip", "multi/part"], &[]);
+        assert!(scope.is_excluded(r"C:\x\foo\bar.txt", None));
+        assert!(scope.is_excluded(r"C:\x\FOO", None));
+        assert!(!scope.is_excluded(r"C:\x\foobar\a.txt", None));
+        assert!(!scope.is_excluded(r"C:\x\barfoo\a.txt", None));
+        assert!(scope.is_excluded(r"c:/data/skip/a.txt", None));
+        assert!(!scope.is_excluded(r"C:\Data\Skipped\a.txt", None));
+        assert!(scope.is_excluded(r"C:\multi\part\a.txt", None));
+        assert!(!scope.is_excluded(r"C:\multi\partial\a.txt", None));
+        assert!(scope.is_excluded("/home/foo/a.txt", None));
+        assert!(!scope.is_excluded("/home/foobar/a.txt", None));
+        assert!(scope.is_excluded("/home/multi/part/a.txt", None));
+    }
+
+    #[test]
+    fn bounded_exclusions_find_overlapping_occurrences() {
+        let scope = build_scope(&[], &[r"a\a"], &[]);
+        assert!(scope.is_excluded(r"C:\ba\a\a", None));
+        assert!(!scope.is_excluded(r"C:\ba\ab", None));
+    }
+
+    #[test]
+    fn separator_only_exclusion_matches_doubled_separators() {
+        let scope = build_scope(&[], &[r"\"], &[]);
+        assert!(scope.is_excluded(r"C:\a\\b", None));
+        assert!(!scope.is_excluded(r"C:\a\b", None));
+        assert!(scope.is_excluded(r"\", None));
+    }
+
+    #[test]
+    fn wildcard_exclusions_match_prefix_suffix_and_contains() {
+        let scope = build_scope(&[], &["*.bak", "c:/temp*", "*cache*"], &[]);
+        assert!(scope.is_excluded(r"C:\x\file.BAK", None));
+        assert!(scope.is_excluded(r"C:\Temp\file.txt", None));
+        assert!(scope.is_excluded(r"C:\TempFiles", None));
+        assert!(scope.is_excluded(r"C:\x\MyCache\a", None));
+        assert!(!scope.is_excluded(r"C:\x\file.txt", None));
+        let star = scope_with_exclude("*");
+        assert!(star.is_excluded(r"C:\anything", None));
+        let double_star = scope_with_exclude("**");
+        assert!(double_star.is_excluded(r"C:\anything", None));
+    }
+
+    fn scope_with_exclude(pattern: &str) -> IndexScope {
+        build_scope(&[], &[pattern], &[])
+    }
+
+    #[test]
+    fn unix_exclusions_keep_literal_backslashes() {
+        let scope = build_scope(&[], &["foo"], &[]);
+        assert!(!scope.is_excluded("/data/foo\\bar", None));
+        let backslash_rule = scope_with_exclude(r"foo\bar");
+        assert!(backslash_rule.is_excluded("/data/foo/bar/x", None));
+    }
+
+    #[test]
+    fn glob_patterns_match_names_and_paths() {
+        let scope = build_scope(
+            &[],
+            &[],
+            &["*.tmp", "~$*", "Thumbs.db", r"*\build\*.o", "data?.csv", ""],
+        );
+        assert!(scope.is_excluded(r"C:\x\DRAFT.TMP", None));
+        assert!(scope.is_excluded(r"C:\x\~$report.docx", None));
+        assert!(scope.is_excluded(r"C:\x\thumbs.DB", None));
+        assert!(scope.is_excluded(r"C:\proj\build\main.o", None));
+        assert!(scope.is_excluded("C:/proj/BUILD/main.o", None));
+        assert!(!scope.is_excluded(r"C:\proj\src\main.o", None));
+        assert!(scope.is_excluded(r"C:\x\data1.csv", None));
+        assert!(!scope.is_excluded(r"C:\x\data12.csv", None));
+        assert!(!scope.is_excluded(r"C:\x\notes.txt", None));
+        assert!(scope.is_excluded("/proj/build/main.o", None));
+        let unix_glob = build_scope(&[], &[], &["*/build/*.o"]);
+        assert!(unix_glob.is_excluded("/proj/Build/x.o", None));
+        assert!(unix_glob.is_excluded(r"C:\proj\build\x.o", None));
+        assert!(!unix_glob.is_excluded("/proj/build\\x.o", None));
+    }
+
+    #[test]
+    fn non_ascii_names_match_case_insensitively() {
+        let scope = build_scope(&[r"C:\Ääkköset"], &["ÖVERSIKT", "*.ΣΑΣ"], &["Ünï*.txt"]);
+        assert_eq!(scope.most_specific_root(r"c:\ääkköset\a.txt"), Some(r"C:\Ääkköset"));
+        assert!(scope.is_excluded(r"C:\Ääkköset\översikt\a.txt", None));
+        assert!(scope.is_excluded(r"C:\x\file.σας", None));
+        assert!(scope.is_excluded(r"C:\x\ÜNÏCODE.TXT", None));
+        assert!(!scope.is_included(r"C:\Ääkköset\Översikt\a.txt", None));
+        assert!(scope.is_included(r"C:\Ääkköset\Other\a.txt", None));
+    }
+
+    #[test]
+    fn is_included_uses_the_matched_root_for_hidden_checks() {
+        let scope = build_scope(&[r"C:\Users\.me\work"], &[], &[]);
+        assert!(scope.is_included(r"C:\Users\.me\work\main.rs", None));
+        assert!(!scope.is_included(r"C:\Users\.me\work\.git\config", None));
+        assert!(!scope.is_included(r"C:\Users\.me\other\main.rs", None));
+        let any_volume = IndexScope::default();
+        assert!(any_volume.is_included(r"C:\data\.tmp123\a.txt", Some("C:")));
+        assert!(!any_volume.is_included(r"C:\data\.cache\a.txt", Some("C:")));
+    }
+
+    #[test]
+    fn public_rule_helpers_match_the_scope() {
+        let exclude = strings(&["foo", "*.bak", "c:/temp*", "*cache*", r"a\a", r"\"]);
+        let patterns = strings(&["*.tmp", r"*\build\*.o", "Thumbs.db"]);
+        let scope = IndexScope::new(Vec::new(), exclude.clone(), patterns.clone());
+        for path in [
+            r"C:\x\foo\a",
+            r"C:\x\foobar",
+            r"C:\x\a.bak",
+            r"C:\temp\b",
+            r"C:\x\cachedir",
+            r"C:\ba\a\a",
+            r"C:\a\\b",
+            r"C:\x\a.tmp",
+            r"C:\p\build\m.o",
+            "/data/foo/a",
+            "/data/foo\\bar",
+            "/p/build/m.o",
+            r"C:\x\plain.txt",
+        ] {
+            assert_eq!(
+                scope.is_excluded(path, None),
+                matches_exclude_rules(path, &exclude)
+                    || matches_exclude_globs(path, &patterns)
+                    || has_hidden_component_within_root(path, None),
+                "{path}"
+            );
+        }
     }
 }

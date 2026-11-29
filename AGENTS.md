@@ -173,6 +173,7 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/dupefind/benches/dupe_find.rs` - Stem normalization, duplicate grouping, regex matching,
   and the full matcher on 1000 and 10000 generated files
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
+- `crates/filefind-common/benches/scope.rs` - Index scope root, exclusion, and glob checks on generated paths
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/slb/benches/semantic_line_breaks.rs` - Prose tokenizing, boundary detection, paragraph reflow,
   comment scanning, whole file checking and formatting, and checking every source of this repository

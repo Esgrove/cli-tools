@@ -54,5 +54,9 @@ tempfile = { workspace = true }
 name = "database"
 harness = false
 
+[[bench]]
+name = "scope"
+harness = false
+
 [lints]
 workspace = true
