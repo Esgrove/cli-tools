@@ -335,7 +335,7 @@ impl CommandResult {
 /// Returns an error naming the missing tool and how to install it.
 pub fn check_tools(options: Options) -> Result<()> {
     if options.update && !command_exists("cargo-upgrade") {
-        anyhow::bail!("cargo upgrade not found, install it with: cargo install cargo-edit");
+        anyhow::bail!("cargo upgrade not found, install it with: cargo install --locked cargo-edit");
     }
     Ok(())
 }

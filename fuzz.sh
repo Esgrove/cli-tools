@@ -65,7 +65,7 @@ fuzzing_available() {
 
 if ! fuzzing_available; then
     if [ "$FUZZ_REQUIRED" = true ]; then
-        print_error_and_exit "Fuzzing needs the nightly toolchain and cargo-fuzz: rustup toolchain install nightly && cargo install cargo-fuzz"
+        print_error_and_exit "Fuzzing needs the nightly toolchain and cargo-fuzz: rustup toolchain install nightly && cargo install --locked cargo-fuzz"
     fi
     print_yellow "Skipping fuzzing: install the nightly toolchain and cargo-fuzz to run it"
     exit 0
