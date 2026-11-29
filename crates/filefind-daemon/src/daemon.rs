@@ -789,8 +789,9 @@ impl Daemon {
         };
         match database.get_path_by_mft_reference(volume_id, change.file_reference) {
             Ok(Some(old_path)) if old_path != path => {
-                // A rename over an existing file replaces it, and its delete record is only applied
-                // at the end of the batch, so the destination row is replaced in the same transaction.
+                // A rename over an existing file replaces it,
+                // and its delete record is only applied at the end of the batch,
+                // so the destination row is replaced in the same transaction.
                 if let Err(error) = database.reconcile_moved_file(&old_path, path, &change.name, true) {
                     error!("Failed to move indexed path {}: {}", old_path, error);
                     return false;
