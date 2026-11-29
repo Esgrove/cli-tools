@@ -8,8 +8,10 @@ use std::time::Instant;
 use anyhow::Result;
 use walkdir::WalkDir;
 
+use cli_tools_common::NameFilter;
+
 use super::VideoConvert;
-use crate::classification::should_include_file;
+use crate::classification::{has_included_extension, should_include_file_with_filter};
 use crate::types::VideoFile;
 
 impl VideoConvert<'_> {
@@ -19,11 +21,14 @@ impl VideoConvert<'_> {
         let max_depth = if self.options.recurse { usize::MAX } else { 1 };
         let mut files = Vec::new();
         let mut seen_paths = HashSet::new();
+        let name_filter = NameFilter::new(&self.options.include, &self.options.exclude).ok();
 
         for path in &self.options.paths {
             if path.is_file() {
                 let file = VideoFile::new_with_metadata(path);
-                if should_include_file(&self.options, &file) && seen_paths.insert(file.path.clone()) {
+                if should_include_file_with_filter(&self.options, name_filter.as_ref(), &file)
+                    && seen_paths.insert(file.path.clone())
+                {
                     files.push(file);
                 }
                 continue;
@@ -39,9 +44,9 @@ impl VideoConvert<'_> {
                     .into_iter()
                     .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
                     .filter_map(std::result::Result::ok)
-                    .filter(|entry| entry.file_type().is_file())
+                    .filter(|entry| entry.file_type().is_file() && has_included_extension(&self.options, entry.path()))
                     .map(VideoFile::from)
-                    .filter(|file| should_include_file(&self.options, file))
+                    .filter(|file| should_include_file_with_filter(&self.options, name_filter.as_ref(), file))
                     .filter(|file| seen_paths.insert(file.path.clone())),
             );
         }
@@ -211,5 +216,115 @@ mod test_gather_files {
         let converter = converter(options_for(&directory.path().join("missing"), false));
 
         assert!(converter.gather_files_to_process().is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_gather_files_filters {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::super::test_helpers::converter;
+    use crate::options::ConvertOptions;
+
+    /// A nested tree of videos, a subtitle, notes, and an uppercase extension.
+    fn video_tree() -> TempTree {
+        TempTree::with_entries(&[
+            "Keep.Show.mkv",
+            "notes.txt",
+            "Keep.Show.srt",
+            "season/Keep.Episode.MKV",
+            "season/Sample.Keep.mp4",
+            "season/Other.mp4",
+            "season/deep/a[keep.mkv",
+            "season/deep/cover.jpg",
+        ])
+    }
+
+    /// Recursive options for the tree with the given include and exclude patterns.
+    fn options_for(tree: &TempTree, include: &[&str], exclude: &[&str]) -> ConvertOptions {
+        ConvertOptions {
+            paths: vec![tree.path().to_path_buf()],
+            recurse: true,
+            extensions: vec!["mkv".to_string(), "mp4".to_string()],
+            include: include.iter().map(ToString::to_string).collect(),
+            exclude: exclude.iter().map(ToString::to_string).collect(),
+            ..ConvertOptions::default()
+        }
+    }
+
+    /// File names of the gathered files, sorted.
+    fn gathered_names(options: ConvertOptions) -> Vec<String> {
+        let mut names: Vec<String> = converter(options)
+            .gather_files_to_process()
+            .expect("Failed to gather files")
+            .into_iter()
+            .map(|file| cli_tools_common::path_to_filename_string(&file.path))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn non_video_files_are_ignored_and_uppercase_extensions_are_kept() {
+        let tree = video_tree();
+
+        assert_eq!(
+            gathered_names(options_for(&tree, &[], &[])),
+            vec![
+                "Keep.Episode.MKV",
+                "Keep.Show.mkv",
+                "Other.mp4",
+                "Sample.Keep.mp4",
+                "a[keep.mkv"
+            ]
+        );
+    }
+
+    #[test]
+    fn include_patterns_match_names_ignoring_case() {
+        let tree = video_tree();
+
+        assert_eq!(
+            gathered_names(options_for(&tree, &["keep"], &[])),
+            vec!["Keep.Episode.MKV", "Keep.Show.mkv", "Sample.Keep.mp4", "a[keep.mkv"]
+        );
+        assert_eq!(
+            gathered_names(options_for(&tree, &["keep.*"], &[])),
+            vec!["Keep.Episode.MKV", "Keep.Show.mkv"]
+        );
+    }
+
+    #[test]
+    fn exclude_patterns_remove_matching_names() {
+        let tree = video_tree();
+
+        assert_eq!(
+            gathered_names(options_for(&tree, &["keep"], &["sample"])),
+            vec!["Keep.Episode.MKV", "Keep.Show.mkv", "a[keep.mkv"]
+        );
+        assert_eq!(
+            gathered_names(options_for(&tree, &[], &["*.mp4"])),
+            vec!["Keep.Episode.MKV", "Keep.Show.mkv", "a[keep.mkv"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_pattern_falls_back_to_case_sensitive_stem_substrings() {
+        let tree = video_tree();
+
+        assert_eq!(gathered_names(options_for(&tree, &["[keep"], &[])), vec!["a[keep.mkv"]);
+        assert_eq!(
+            gathered_names(options_for(&tree, &["Keep", "[x"], &["Sample"])),
+            vec!["Keep.Episode.MKV", "Keep.Show.mkv"]
+        );
+    }
+
+    #[test]
+    fn a_single_uppercase_file_path_is_gathered() {
+        let tree = video_tree();
+        let mut options = options_for(&tree, &[], &[]);
+        options.paths = vec![tree.join("season/Keep.Episode.MKV")];
+
+        assert_eq!(gathered_names(options), vec!["Keep.Episode.MKV"]);
     }
 }
