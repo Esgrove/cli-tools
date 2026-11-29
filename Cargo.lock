@@ -728,13 +728,16 @@ dependencies = [
  "cli-tools-common",
  "cli-tools-version",
  "colored",
+ "criterion",
  "ignore",
  "proc-macro2",
+ "proptest",
  "quote",
  "rayon",
  "serde",
  "syn 3.0.10",
  "toml",
+ "walkdir",
 ]
 
 [[package]]

@@ -49,11 +49,18 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+criterion = { workspace = true }
+proptest = { workspace = true }
 toml = { workspace = true }
+walkdir = { workspace = true }
 
 [[test]]
 name = "rsorder_cli_tests"
 required-features = ["cli"]
+
+[[bench]]
+name = "rsorder"
+harness = false
 
 [lints]
 workspace = true

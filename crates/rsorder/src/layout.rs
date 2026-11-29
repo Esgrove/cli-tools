@@ -68,7 +68,7 @@ pub fn file_region(file: &syn::File, index: &LineIndex<'_>) -> Region {
         .map(|attribute| index.range(attribute.span()).end)
         .max()
         .unwrap_or(0);
-    item_region(&file.items, start, index.len(), index)
+    item_region(&file.items, index.before_carriage_return(start), index.len(), index)
 }
 
 /// Build the region of a list of file or module items, ending at the first inline test module.
@@ -160,7 +160,7 @@ fn module_region(module: &ItemMod, index: &LineIndex<'_>) -> Option<Region> {
         .map(|attribute| index.range(attribute.span()).end)
         .fold(open, usize::max);
     let end = index.range(brace.span.close()).start;
-    Some(item_region(items, start, end, index))
+    Some(item_region(items, index.before_carriage_return(start), end, index))
 }
 
 /// Build the region of an inherent impl block body, or `None` for a trait implementation.

@@ -34,6 +34,18 @@ impl<'source> LineIndex<'source> {
         self.line_starts.partition_point(|&start| start <= offset)
     }
 
+    /// Return `offset`, moved back before a carriage return that it directly follows.
+    ///
+    /// The span of a line comment such as `//!` includes the carriage return of a CRLF line break,
+    /// and a region that started after it would split the line break in two.
+    pub fn before_carriage_return(&self, offset: usize) -> usize {
+        if self.text.get(..offset).is_some_and(|before| before.ends_with('\r')) {
+            offset - 1
+        } else {
+            offset
+        }
+    }
+
     /// Return the length of the indexed text in bytes.
     pub(crate) const fn len(&self) -> usize {
         self.text.len()

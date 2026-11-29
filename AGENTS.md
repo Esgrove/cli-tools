@@ -127,6 +127,7 @@ cargo bench --bench dupe_find
 cargo bench --bench format
 cargo bench --bench lib
 cargo bench --bench resolution
+cargo bench --bench rsorder
 cargo bench --bench semantic_line_breaks
 cargo bench --bench simd
 cargo bench --bench subtitle_matching
@@ -175,6 +176,8 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
 - `crates/filefind-common/benches/scope.rs` - Index scope root, exclusion, and glob checks on generated paths
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
+- `crates/rsorder/benches/rsorder.rs` - Checking every Rust source of this repository,
+  and fixing a generated file with its items in reverse order
 - `crates/slb/benches/semantic_line_breaks.rs` - Prose tokenizing, boundary detection, paragraph reflow,
   comment scanning, whole file checking and formatting, and checking every source of this repository
 - `crates/vconvert/benches/subtitle_matching.rs` - Movie subtitle scoring,
