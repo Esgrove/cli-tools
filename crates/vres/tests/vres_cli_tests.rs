@@ -1,28 +1,24 @@
 //! Exit status of resolution labeling runs with an isolated `ffprobe`.
 
-#![cfg(unix)]
-
-use std::fs::{Permissions, set_permissions};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, fake_tool};
 use filefind_common::test_support::IndexFixture;
 
 /// Run the CLI with a fake probe and no user configuration.
 fn run(tree: &TempTree, input: &Path) -> Output {
-    let probe = tree.file_with(
-        "bin/ffprobe",
+    fake_tool(
+        &tree.dir("bin"),
+        "ffprobe",
         r"#!/bin/sh
 for argument; do input=$argument; done
 case $input in
-    */bad.mp4) echo 'test probe failure' >&2; exit 1;;
+    *[/\\]bad.mp4) echo 'test probe failure' >&2; exit 1;;
     *) printf 'width=1920\nheight=1080\n';;
 esac
 ",
     );
-    set_permissions(probe, Permissions::from_mode(0o755)).expect("fake ffprobe should be executable");
     Command::new(env!("CARGO_BIN_EXE_vres"))
         .arg(input)
         .env("PATH", tree.join("bin"))
