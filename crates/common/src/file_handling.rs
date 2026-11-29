@@ -421,7 +421,10 @@ pub fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<(
             #[cfg(windows)]
             if permissions.readonly() {
                 let mut writable = permissions.clone();
-                #[allow(clippy::permissions_set_readonly_false)]
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "clearing the read-only flag is intended here"
+                )]
                 writable.set_readonly(false);
                 let _ = fs::set_permissions(&target, writable);
             }
@@ -433,7 +436,10 @@ pub fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<(
         if let Ok(metadata) = fs::metadata(&temporary) {
             let mut permissions = metadata.permissions();
             if permissions.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "clearing the read-only flag is intended here"
+                )]
                 permissions.set_readonly(false);
                 let _ = fs::set_permissions(&temporary, permissions);
             }
@@ -612,7 +618,10 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
         && !paths_refer_to_same_file(source, target)
     {
         let mut writable = target_meta.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "clearing the read-only flag is intended here"
+        )]
         writable.set_readonly(false);
         fs::set_permissions(target, writable)?;
     }
@@ -938,7 +947,7 @@ fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u3
 
     // SAFETY: The path buffer is null terminated and lives for the duration of the calls.
     // The handle returned by CreateFileW is closed before returning when it is valid.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "opening a file handle through the Win32 API")]
     unsafe {
         let handle = CreateFileW(
             path_wide.as_ptr(),
@@ -965,7 +974,7 @@ fn windows_file_information(handle: std::os::windows::io::RawHandle) -> io::Resu
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
     // SAFETY: Callers keep the handle open for the call, and the output points to a writable structure.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "reading file information through the Win32 API")]
     let information = unsafe {
         let mut information = std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>();
         if GetFileInformationByHandle(handle, &raw mut information) == 0 {
@@ -1655,7 +1664,10 @@ mod test_copy_dir_recursive {
 
         // Restore write permission so TempDir cleanup succeeds on all platforms.
         let mut writable = copied_meta.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "clearing the read-only flag is intended here"
+        )]
         writable.set_readonly(false);
         let _ = fs::set_permissions(&copied, writable.clone());
         let _ = fs::set_permissions(&source_file, writable);

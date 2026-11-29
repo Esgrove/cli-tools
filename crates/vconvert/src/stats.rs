@@ -122,7 +122,7 @@ impl RunStats {
 
     /// Calculate total space saved (negative if size increased).
     #[must_use]
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap, reason = "file sizes stay far below i64::MAX")]
     pub const fn space_saved(&self) -> i64 {
         self.total_original_size as i64 - self.total_converted_size as i64
     }
@@ -181,7 +181,7 @@ impl ConversionStats {
     }
 
     /// Calculate the size difference
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap, reason = "file sizes stay far below i64::MAX")]
     const fn size_difference(&self) -> i64 {
         self.converted_size as i64 - self.original_size as i64
     }

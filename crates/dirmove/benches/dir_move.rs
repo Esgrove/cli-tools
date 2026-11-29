@@ -2,7 +2,11 @@
 //!
 //! Uses the algorithmic types and functions extracted to the `cli_tools_dirmove` library module.
 
-#![allow(clippy::indexing_slicing, clippy::string_slice)]
+#![expect(
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    reason = "benchmarks slice generated test data"
+)]
 
 use std::hint::black_box;
 use std::path::PathBuf;

@@ -12,7 +12,6 @@ const GLUE_WORDS: &[&str] = &[
 
 /// Normalize a name for comparison by lowercasing and removing spaces and dots.
 /// This allows matching variations like "Jane Doe", "`JaneDoe`", and "Jane.Doe".
-#[allow(clippy::doc_markdown)]
 #[must_use]
 pub fn normalize_name(name: &str) -> String {
     name.to_lowercase().replace([' ', '.'], "")

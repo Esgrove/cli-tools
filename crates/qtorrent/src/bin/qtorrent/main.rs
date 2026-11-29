@@ -58,7 +58,7 @@ enum SortArgument {
     Path,
 }
 
-#[allow(clippy::doc_markdown)]
+#[expect(clippy::doc_markdown, reason = "the help text names qBittorrent, which is not code")]
 /// Add torrents to qBittorrent with automatic file renaming.
 ///
 /// Parses `.torrent` files and adds them to qBittorrent,

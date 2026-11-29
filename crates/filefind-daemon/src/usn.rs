@@ -8,7 +8,7 @@
 //! - Only works on NTFS-formatted volumes.
 
 // The Windows USN journal reading calls raw Win32 APIs throughout this module.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "reading the USN journal calls the Win32 API")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,7 +245,6 @@ impl UsnMonitor {
     /// Returns `Result` for cross-platform API consistency - the non-Windows stub returns an error
     /// since USN Journal only exists on Windows/NTFS.
     #[cfg(windows)]
-    #[allow(clippy::unnecessary_wraps)]
     pub fn read_changes(&mut self) -> Result<(Vec<UsnChange>, i64)> {
         let mut changes = Vec::new();
         let mut buffer = vec![0u8; USN_BUFFER_SIZE];

@@ -197,7 +197,6 @@ impl Database {
     }
 
     /// Get the stored display name for a directory name when its normalized form matches exactly.
-    #[allow(clippy::doc_markdown)]
     pub fn exact_match_display_name(&self, directory_name: &str) -> Option<String> {
         if !sqlite::table_exists(&self.connection, "main", "directory_names").ok()? {
             return None;
@@ -236,7 +235,6 @@ impl Database {
             .query_row("SELECT COUNT(*) FROM directory_names", [], |row| row.get(0))
             .context("Failed to count entries")?;
 
-        #[allow(clippy::cast_sign_loss)]
         Ok(count as u64)
     }
 
@@ -451,7 +449,10 @@ mod test_database {
         assert!(read_only.upsert("Blocked Write").is_err());
 
         let mut restore = std::fs::metadata(&db_path).expect("meta").permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "clearing the read-only flag is intended here"
+        )]
         restore.set_readonly(false);
         let _ = std::fs::set_permissions(&db_path, restore);
     }

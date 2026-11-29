@@ -328,7 +328,6 @@ pub fn format_duration_seconds(seconds: f64) -> String {
     // Ensure non-negative value before converting to avoid sign loss
     let seconds = seconds.max(0.0);
     // Round sub-minute values that would otherwise format as "60.0s" up into the minute branch.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let secs = if (59.95..60.0).contains(&seconds) {
         60
     } else {
@@ -547,7 +546,7 @@ pub fn is_network_path(path: &Path) -> bool {
         WindowsPathPrefix::DriveLetter(drive) => {
             let root: [u16; 4] = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
             // SAFETY: GetDriveTypeW reads a valid null-terminated UTF-16 drive root string.
-            #[allow(unsafe_code)]
+            #[expect(unsafe_code, reason = "querying the drive type through the Win32 API")]
             let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
             drive_type == DRIVE_REMOTE
         }
@@ -604,7 +603,7 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
     // SAFETY: GetDiskFreeSpaceExW reads the null-terminated path
     // and writes the number of free bytes available to the caller into the out-parameter.
     // The remaining out-parameters are null, which the API explicitly allows.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "querying free disk space through the Win32 API")]
     let result = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -641,11 +640,11 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
     let path_cstr = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
     // SAFETY: creating a zeroed `statfs` struct is valid because every field is plain data.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statfs")]
     let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
 
     // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "calling statfs through libc")]
     let call_result = unsafe { libc::statfs(path_cstr.as_ptr(), &raw mut stats) };
     if call_result != 0 {
         anyhow::bail!(
@@ -672,11 +671,11 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
     let path_cstr = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
     // SAFETY: creating a zeroed `statvfs` struct is valid because every field is plain data.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statvfs")]
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
 
     // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "calling statvfs through libc")]
     let call_result = unsafe { libc::statvfs(path_cstr.as_ptr(), &raw mut stats) };
     if call_result != 0 {
         anyhow::bail!(
@@ -687,7 +686,10 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
     }
 
     // Field widths differ across Unix targets (u32 vs u64), so widen both explicitly.
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "the statvfs field types are u64 on some platforms only"
+    )]
     let available = u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize));
     Ok(available)
 }

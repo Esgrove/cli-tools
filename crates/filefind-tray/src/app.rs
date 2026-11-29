@@ -146,7 +146,7 @@ fn run_macos() -> Result<()> {
 
             let until = NSDate::dateWithTimeIntervalSinceNow(EVENT_POLL_INTERVAL.as_secs_f64());
             // SAFETY: `NSDefaultRunLoopMode` is an immutable AppKit/Foundation constant on the main thread.
-            #[allow(unsafe_code)]
+            #[expect(unsafe_code, reason = "reading the AppKit default run loop mode")]
             let mode = unsafe { NSDefaultRunLoopMode };
             if let Some(event) =
                 application.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true)
@@ -164,7 +164,7 @@ fn run_macos() -> Result<()> {
 
 /// Run the Windows system tray message pump.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "running the Win32 message loop")]
 fn run_windows() -> Result<()> {
     let (tray_icon, menu_items) = create_tray_icon()?;
     let worker = spawn_ipc_worker();
@@ -425,7 +425,7 @@ const fn menu_enabled_states(state: DaemonStateInfo) -> MenuEnabledStates {
 }
 
 /// Apply a daemon status snapshot to the tray icon, tooltip, and menu items on the UI thread.
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, reason = "the result is fallible on some platforms only")]
 fn apply_tray_status(
     tray_icon: &TrayIcon,
     menu_items: &MenuItems,
@@ -559,7 +559,7 @@ fn start_daemon() -> Result<()> {
 
     // SAFETY: `ShellExecuteW` is a standard Windows API call.
     // All string pointers are valid null-terminated UTF-16 buffers that outlive the call.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "opening a path through the Win32 shell API")]
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),

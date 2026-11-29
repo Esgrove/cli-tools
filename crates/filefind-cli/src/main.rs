@@ -22,7 +22,6 @@ use filefind_common::database::Database;
 
 use crate::config::CliConfig;
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Parser)]
 #[command(
     author,

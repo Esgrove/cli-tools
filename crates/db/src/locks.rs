@@ -426,7 +426,7 @@ pub fn is_process_alive(pid: u32) -> bool {
             return false;
         };
         // SAFETY: `kill(pid, 0)` performs existence and permission checks without delivering a signal.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "checking process liveness with kill signal 0")]
         let result = unsafe { libc::kill(pid_i32, 0) };
         if result == 0 {
             return true;
@@ -443,7 +443,7 @@ pub fn is_process_alive(pid: u32) -> bool {
         const STILL_ACTIVE: u32 = 259;
 
         // SAFETY: `OpenProcess` and `GetExitCodeProcess` read process state and `CloseHandle` releases the handle.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "checking process liveness through the Win32 API")]
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {

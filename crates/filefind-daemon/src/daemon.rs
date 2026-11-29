@@ -199,7 +199,7 @@ impl Daemon {
 
     /// Get the current daemon state.
     #[must_use]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the tests read the daemon state")]
     pub const fn state(&self) -> DaemonState {
         self.state
     }
@@ -212,7 +212,7 @@ impl Daemon {
 
     /// Check if the daemon is running.
     #[must_use]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the tests check whether the daemon is running")]
     pub const fn is_running(&self) -> bool {
         matches!(self.state, DaemonState::Running)
     }

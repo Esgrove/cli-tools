@@ -1,6 +1,6 @@
 //! Integration tests for duplicate discovery through public hashing APIs.
 
-#![allow(clippy::panic_in_result_fn)]
+#![expect(clippy::panic_in_result_fn, reason = "tests return Result and use assertions")]
 
 use cli_tools_dupefind::DupeFileInfo;
 use cli_tools_dupefind::hash::{calculate_file_hash, collect_hash_candidates, group_hash_matches};

@@ -441,7 +441,7 @@ fn format_file_detail_lines(
 }
 
 /// Render the TUI
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "rendering needs every part of the UI state")]
 fn render_ui(
     frame: &mut Frame,
     key: &str,

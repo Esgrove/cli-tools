@@ -110,7 +110,10 @@ impl QTorrent {
     }
 
     /// Execute the torrent add loop while recording completed local `.torrent` moves and removals.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the loop handles every outcome of one torrent in order"
+    )]
     async fn process_torrents_with_handlers(
         &self,
         torrents: Vec<TorrentInfo>,

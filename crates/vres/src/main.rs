@@ -39,7 +39,10 @@ pub struct Args {
 
     /// Delete files with width or height smaller than limit (default: 500)
     #[arg(short = 'x', long)]
-    #[allow(clippy::option_option)]
+    #[expect(
+        clippy::option_option,
+        reason = "a missing flag, a bare flag, and a flag with a value differ"
+    )]
     delete: Option<Option<u32>>,
 
     /// Overwrite existing files

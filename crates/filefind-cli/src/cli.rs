@@ -1417,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
+    #[expect(clippy::similar_names, reason = "the test compares several similarly named values")]
     fn test_list_volumes_multiple_volumes_sorted() {
         let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
         let temp_root = tempfile::tempdir().expect("Failed to create temp directory root");

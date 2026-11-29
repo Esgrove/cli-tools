@@ -18,7 +18,6 @@ use crate::{Command, FileFindCli, OutputFormatArg, SortBy};
 /// Combined configuration from user config and CLI arguments.
 ///
 /// CLI arguments take precedence over user config.
-#[allow(clippy::struct_excessive_bools)]
 pub struct CliConfig {
     /// Subcommand to execute
     pub command: Option<Command>,
