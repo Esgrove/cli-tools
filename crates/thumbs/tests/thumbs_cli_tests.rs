@@ -68,3 +68,27 @@ fn skips_dry_runs_and_partial_success_are_successful() {
     assert!(output.status.success(), "{output:?}");
     assert!(tree.exists("videos/Screens/good.jpg"));
 }
+
+#[test]
+fn a_missing_ffmpeg_stops_the_run_with_one_error() {
+    let tree = TempTree::with_entries(&["videos/good.mp4"]);
+    fake_tool(&tree.dir("bin"), "ffprobe", "#!/bin/sh\nexit 0\n");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_thumbs"))
+        .arg(tree.dir("videos"))
+        .env("PATH", tree.dir("bin"))
+        .env("HOME", tree.dir("home"))
+        .env("CLI_TOOLS_DB", tree.join("cli-tools.db"))
+        .env("CLI_TOOLS_CONFIG", "")
+        .env_remove("CARGO_MANIFEST_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("thumbs should start and exit");
+
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ffmpeg not found"),
+        "{output:?}"
+    );
+    assert!(!tree.exists("videos/Screens"));
+}

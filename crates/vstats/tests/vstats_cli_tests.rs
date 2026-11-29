@@ -17,18 +17,37 @@ case $input in
 esac
 ",
     );
-    Command::new(env!("CARGO_BIN_EXE_vstats"))
+    isolated_vstats(tree).output().expect("vstats should start and exit")
+}
+
+/// A vstats command for the "videos" directory with only the tree's "bin" directory on `PATH`.
+fn isolated_vstats(tree: &TempTree) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vstats"));
+    command
         .arg(tree.dir("videos"))
-        .env("PATH", tree.join("bin"))
+        .env("PATH", tree.dir("bin"))
         .env("HOME", tree.dir("home"))
         // Skip the user config, since Windows resolves the home directory without HOME.
         .env("CLI_TOOLS_CONFIG", "")
         // Windows resolves the data directory from the known folder API and ignores HOME.
         .env("CLI_TOOLS_DB", tree.join("home/cli-tools.db"))
         .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("vstats should start and exit")
+        .env_remove("XDG_CONFIG_HOME");
+    command
+}
+
+#[test]
+fn a_missing_ffprobe_stops_the_run_with_one_error() {
+    let tree = TempTree::with_entries(&["videos/movie.mp4"]);
+
+    let output = isolated_vstats(&tree).output().expect("vstats should start and exit");
+
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ffprobe not found"),
+        "{output:?}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("could not be probed"));
 }
 
 #[test]

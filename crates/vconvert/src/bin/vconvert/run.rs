@@ -33,14 +33,27 @@ pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathCh
             Database::open_default().and_then(|mut database| clean_scan_cache(&mut database, config.verbose))
         }
         Some(DatabaseMode::Process) => {
+            require_media_tools(config)?;
             let logger = create_logger(config)?;
             run_from_database(config, logger, abort_flag, path_changes)
         }
         None => {
+            require_media_tools(config)?;
             let logger = create_logger(config)?;
             run_scan(config, logger, abort_flag, path_changes)
         }
     }
+}
+
+/// Stop before any work when a media tool the run needs is not on `PATH`.
+///
+/// Every run probes files with ffprobe, and only a real run starts ffmpeg.
+fn require_media_tools(config: &Config) -> Result<()> {
+    cli_tools_media::require_media_tool("ffprobe")?;
+    if !config.options.dry_run {
+        cli_tools_media::require_media_tool("ffmpeg")?;
+    }
+    Ok(())
 }
 
 /// Create a file logger for real runs, or a no-op logger for dry-run previews.

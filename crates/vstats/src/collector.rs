@@ -79,8 +79,9 @@ impl StatsCollector {
     /// Run the stats collection process.
     ///
     /// # Errors
-    /// Returns an error if video files cannot be gathered or all probes fail.
+    /// Returns an error if ffprobe is not on `PATH`, video files cannot be gathered, or all probes fail.
     pub fn run(&self) -> Result<()> {
+        cli_tools_media::require_media_tool("ffprobe")?;
         let video_files = self.gather_video_files()?;
 
         if video_files.is_empty() {
