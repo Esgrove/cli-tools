@@ -16,6 +16,18 @@ static RE_CODEC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(10[.\-_\s]*bit|x265|x264|h\.?264|h\.?265|av1|hevc)\b").expect("Failed to create codec regex")
 });
 
+/// A short resolution label such as `720p` or a full resolution such as `2560x1440`, either with a `Vertical` prefix.
+///
+/// The full resolution comes first, so `Vertical.1080x1920` matches as a whole.
+static RE_ANY_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        "{}|{}",
+        Resolution::full_resolution_regex().as_str(),
+        Resolution::p_label_regex().as_str()
+    ))
+    .expect("Failed to create resolution label regex")
+});
+
 /// Two or more `Vertical` words in a row, such as `Vertical.Vertical`, ignoring case.
 static RE_REPEATED_VERTICAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bVertical(?:\.Vertical)+\b").expect("Failed to create repeated vertical regex"));
@@ -75,6 +87,7 @@ impl FFProbeResult {
     /// The new name carries exactly one resolution label, the one matching the probed resolution:
     /// 1. A full resolution of this video, such as `1080x1920`, is removed.
     /// 2. A matching label is kept where it is, with its spelling, and any other labels are removed.
+    ///    A full resolution of another size, such as `2560x1440` on a 1080p video, counts as a wrong label.
     /// 3. Without a matching label, the first wrong label is replaced with the right one and the rest are removed.
     /// 4. Without any label, the label is added before a codec label such as x265, or at the end.
     ///
@@ -86,7 +99,6 @@ impl FFProbeResult {
         let label = self.resolution.label();
         let (name, extension) = cli_tools_common::get_normalized_file_name_and_extension(&self.file)?;
 
-        // Other full resolutions, such as "2560x1440" on a 1080p video, are left in the name.
         let without_dimensions = self.resolution.dimension_regex()?.replace_all(&name, "").into_owned();
         let relabeled = Self::replace_labels(&without_dimensions, &label);
         let new_name = RE_REPEATED_VERTICAL.replace_all(&relabeled, "Vertical");
@@ -102,10 +114,11 @@ impl FFProbeResult {
 
     /// Leave exactly one resolution label in `name`, which is `label`.
     ///
+    /// Both short labels such as `720p` and full resolutions such as `2560x1440` count as labels.
     /// A label already equal to `label`, ignoring case, keeps its place and spelling.
     /// Otherwise the first label is replaced, or `label` is inserted when the name has none.
     fn replace_labels(name: &str, label: &str) -> String {
-        let label_regex = Resolution::p_label_regex();
+        let label_regex = &*RE_ANY_LABEL;
         let mut existing_labels = label_regex.find_iter(name).peekable();
         if existing_labels.peek().is_none() {
             return Self::insert_label_before_codec(name, label);
@@ -1407,70 +1420,27 @@ mod ffprobe_result_tests {
     }
 
     #[test]
-    fn new_path_if_needed_does_not_remove_other_resolutions() {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        // Filename contains multiple resolutions - only the matching one should be removed
-        let file_path = temp_dir.path().join("video.2560x1440.or.1920x1080.mp4");
-        std::fs::File::create(&file_path).expect("Failed to create file");
-
+    fn new_path_if_needed_replaces_other_resolutions_with_the_label() {
         let result = FFProbeResult {
-            file: file_path,
-            resolution: Resolution {
-                width: 1920,
-                height: 1080,
-            },
+            file: PathBuf::from("video.2560x1440.or.1920x1080.mp4"),
+            resolution: Resolution::new(1920, 1080),
         };
 
-        let new_path = result.new_path_if_needed().unwrap();
-        assert!(new_path.is_some());
-        let new_path = new_path.unwrap();
-        // Should remove "1920x1080" but NOT "2560x1440"
-        assert!(
-            new_path.to_string_lossy().contains("2560x1440"),
-            "Should preserve '2560x1440' (different resolution), got: {}",
-            new_path.display()
-        );
-        assert!(
-            !new_path.to_string_lossy().contains("1920x1080"),
-            "Should remove '1920x1080' (matching resolution), got: {}",
-            new_path.display()
-        );
-        assert!(
-            new_path.to_string_lossy().contains("1080p"),
-            "Should add '1080p' label, got: {}",
-            new_path.display()
-        );
+        let new_path = result.new_path_if_needed().unwrap().unwrap();
+
+        assert_eq!(new_path, PathBuf::from("video.1080p.or.mp4"));
     }
 
     #[test]
-    fn new_path_if_needed_720p_does_not_remove_2560x1440() {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        // Processing 720p video, filename has 2560x1440 - should NOT be removed
-        let file_path = temp_dir.path().join("upscaled.2560x1440.mp4");
-        std::fs::File::create(&file_path).expect("Failed to create file");
-
+    fn new_path_if_needed_replaces_a_larger_resolution_of_a_720p_video() {
         let result = FFProbeResult {
-            file: file_path,
-            resolution: Resolution {
-                width: 1280,
-                height: 720,
-            },
+            file: PathBuf::from("upscaled.2560x1440.mp4"),
+            resolution: Resolution::new(1280, 720),
         };
 
-        let new_path = result.new_path_if_needed().unwrap();
-        assert!(new_path.is_some());
-        let new_path = new_path.unwrap();
-        // "2560x1440" should be preserved - it's a different resolution
-        assert!(
-            new_path.to_string_lossy().contains("2560x1440"),
-            "Should preserve '2560x1440' (different resolution), got: {}",
-            new_path.display()
-        );
-        assert!(
-            new_path.to_string_lossy().contains("720p"),
-            "Should add '720p' label, got: {}",
-            new_path.display()
-        );
+        let new_path = result.new_path_if_needed().unwrap().unwrap();
+
+        assert_eq!(new_path, PathBuf::from("upscaled.720p.mp4"));
     }
 
     #[test]
@@ -1648,6 +1618,33 @@ mod test_label_replacement {
         assert_eq!(
             relabeled("clip.Vertical.1080x1920.mp4", 1080, 1920),
             "clip.Vertical.1080p.mp4"
+        );
+    }
+
+    #[test]
+    fn a_full_resolution_of_another_size_is_replaced_in_place() {
+        assert_eq!(
+            relabeled("Show.2560x1440.Group.mp4", 1920, 1080),
+            "Show.1080p.Group.mp4"
+        );
+        assert_eq!(relabeled("Show.1280X720.x265.mkv", 1920, 1080), "Show.1080p.x265.mkv");
+        assert_eq!(
+            relabeled("clip.Vertical.1080x1920.mp4", 720, 1280),
+            "clip.Vertical.720p.mp4"
+        );
+    }
+
+    #[test]
+    fn a_full_resolution_of_another_size_next_to_a_correct_label_is_removed() {
+        assert_eq!(relabeled("Show.2560x1440.1080p.mp4", 1920, 1080), "Show.1080p.mp4");
+        assert_eq!(relabeled("Show.1080p.2560x1440.720p.mp4", 1920, 1080), "Show.1080p.mp4");
+    }
+
+    #[test]
+    fn an_unlabelled_size_keeps_its_own_full_resolution() {
+        assert_eq!(
+            relabeled("Show.1904x800.mp4", 1904, 800),
+            relabeled("Show.mp4", 1904, 800)
         );
     }
 
