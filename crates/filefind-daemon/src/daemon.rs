@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{print_cyan, print_green};
+use cli_tools_common::{file_reference, print_cyan, print_green};
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
     Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, VolumeMount,
@@ -676,10 +676,9 @@ impl Daemon {
                                 .get_path_by_mft_reference(volume_id, change.file_reference)
                                 .ok()?
                         });
+                        // A deleted directory that is neither cached nor indexed was outside the index.
                         if let Some(path) = path {
                             needs_rescan |= !self.update_directory_index(drive_letter, change, &path);
-                        } else {
-                            needs_rescan = true;
                         }
                     }
                     debug!("File deleted: {} (MFT ref {})", change.name, change.file_reference);
@@ -707,9 +706,13 @@ impl Daemon {
                     if let Some(event) = Self::usn_change_to_event(change, &path) {
                         needs_rescan |= !self.handle_change_event_with_reference(event, Some(change.file_reference));
                     }
-                } else if change.is_create() || change.is_rename_new() {
-                    warn!("Cannot resolve USN path for {}, requesting rescan", change.name);
-                    needs_rescan = true;
+                } else if change.is_rename_new() {
+                    // Every indexed directory resolves through the path cache or the index,
+                    // so an unresolvable parent is outside the index,
+                    // such as an unindexed folder or `$Extend\$Deleted` during a POSIX delete.
+                    needs_rescan |= !self.remove_moved_out_of_index(drive_letter, change);
+                } else if change.is_create() {
+                    trace!("Ignoring {} created outside the index", change.name);
                 }
             }
             deletions_by_drive.insert(drive_letter, deleted_references(&batch.changes));
@@ -732,6 +735,42 @@ impl Daemon {
         }
 
         needs_rescan
+    }
+
+    /// Remove an entry renamed into a directory outside the index, and its subtree for a directory.
+    ///
+    /// Returns false when removing the indexed entries failed.
+    fn remove_moved_out_of_index(&mut self, drive_letter: char, change: &UsnChange) -> bool {
+        let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))) else {
+            return true;
+        };
+        let Some(ref database) = self.database else {
+            return false;
+        };
+        if change.is_directory {
+            let key = DirectoryCacheKey {
+                drive_letter,
+                mft_reference: change.file_reference,
+            };
+            let old_path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
+                database
+                    .get_path_by_mft_reference(volume_id, change.file_reference)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(old_path) = old_path {
+                if let Err(error) = database.delete_files_under_path(&old_path) {
+                    warn!("Could not remove directory moved out of the index: {error:#}");
+                    return false;
+                }
+                debug!("Directory moved out of the index: {old_path}");
+                self.path_cache.remove_subtree(drive_letter, &old_path);
+            }
+        } else if let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
+            warn!("Could not remove file moved out of the index: {error:#}");
+            return false;
+        }
+        true
     }
 
     fn handle_out_of_scope_change(&mut self, drive_letter: char, change: &UsnChange, path: String) -> bool {
@@ -1060,6 +1099,9 @@ impl Daemon {
         let mut stack = vec![root_dir.to_path_buf()];
         let mut batch = Vec::new();
         let mut ok = true;
+        // Walked entries on NTFS store their file references,
+        // so journal records of changes inside walked folders resolve their parent through the index.
+        let reads_references = db.is_on_ntfs_volume(&root_dir.to_string_lossy()).unwrap_or(false);
 
         while let Some(current_dir) = stack.pop() {
             let entries = match std::fs::read_dir(&current_dir) {
@@ -1091,7 +1133,11 @@ impl Daemon {
                     continue;
                 };
                 let is_dir = metadata.is_dir();
-                batch.push(FileEntry::from_metadata(volume_id, &child_path, &metadata));
+                let mut entry = FileEntry::from_metadata(volume_id, &child_path, &metadata);
+                if reads_references {
+                    entry.mft_reference = file_reference(&child_path);
+                }
+                batch.push(entry);
                 if is_dir {
                     stack.push(child_path);
                 }
@@ -3709,7 +3755,6 @@ mod test_usn_journal_replay {
     }
 
     #[test]
-    #[ignore = "a rename into the unresolvable $Deleted directory of $Extend requests a full rescan"]
     fn posix_delete_through_the_deleted_directory_replays_without_a_rescan() {
         let (changes, next_usn) = captured_changes(USN_JOURNAL_POSIX_DELETE);
         let old_name = changes
@@ -3750,6 +3795,97 @@ mod test_usn_journal_replay {
             "replay requested a rescan"
         );
         assert_eq!(indexed_paths(&daemon), ["C:\\Work\\A", "C:\\Work\\B"]);
+    }
+
+    /// Reference of a folder on drive C that no indexed root contains.
+    const UNINDEXED_FOLDER: u64 = 900_001;
+
+    /// Reference of an indexed folder below [`INDEXED_ROOT`].
+    const INDEXED_FOLDER: u64 = 900_002;
+
+    /// Reference of an indexed video below [`INDEXED_ROOT`].
+    const INDEXED_VIDEO: u64 = 900_003;
+
+    /// Build a journal record of drive C.
+    fn change(reference: u64, parent: u64, name: &str, reason: u32, is_directory: bool) -> UsnChange {
+        UsnChange {
+            usn: 1,
+            file_reference: reference,
+            parent_reference: parent,
+            name: name.into(),
+            reason,
+            attributes: if is_directory { 0x10 } else { 0x20 },
+            is_directory,
+        }
+    }
+
+    /// Replay `changes` on a daemon that indexes [`INDEXED_ROOT`] with an indexed folder and video in it.
+    fn replay_outside_index(changes: Vec<UsnChange>) -> Daemon {
+        let indexed = [
+            SeedEntry {
+                reference: INDEXED_FOLDER,
+                path: format!("{INDEXED_ROOT}\\Photos"),
+                is_directory: true,
+            },
+            SeedEntry {
+                reference: 900_004,
+                path: format!("{INDEXED_ROOT}\\Photos\\beach.jpg"),
+                is_directory: false,
+            },
+            SeedEntry {
+                reference: INDEXED_VIDEO,
+                path: format!("{INDEXED_ROOT}\\movie.mkv"),
+                is_directory: false,
+            },
+        ];
+        let cached = [SeedEntry {
+            reference: NESTED_PARENT,
+            path: INDEXED_ROOT.into(),
+            is_directory: true,
+        }];
+        let mut daemon = replay_daemon(&indexed, &cached);
+        let batch = DriveUsnBatch {
+            drive_letter: 'C',
+            changes,
+            next_usn: 2,
+        };
+        assert!(
+            !daemon.apply_usn_batches(vec![batch], false),
+            "a change outside the indexed root requested a rescan"
+        );
+        daemon
+    }
+
+    #[test]
+    fn video_created_in_an_unindexed_folder_needs_no_rescan() {
+        let daemon = replay_outside_index(vec![
+            change(900_010, UNINDEXED_FOLDER, "clip.mp4", 0x0000_0100, false),
+            change(900_010, UNINDEXED_FOLDER, "clip.mp4", 0x8000_0102, false),
+        ]);
+        assert_eq!(indexed_paths(&daemon).len(), 3);
+    }
+
+    #[test]
+    fn indexed_folder_moved_to_an_unindexed_folder_leaves_the_index() {
+        let daemon = replay_outside_index(vec![
+            change(INDEXED_FOLDER, NESTED_PARENT, "Photos", 0x0000_1000, true),
+            change(INDEXED_FOLDER, UNINDEXED_FOLDER, "Photos", 0x0000_2000, true),
+            change(INDEXED_FOLDER, UNINDEXED_FOLDER, "Photos", 0x8000_2000, true),
+        ]);
+        assert_eq!(indexed_paths(&daemon), ["C:\\Work\\movie.mkv"]);
+    }
+
+    #[test]
+    fn indexed_video_moved_to_an_unindexed_folder_leaves_the_index() {
+        let daemon = replay_outside_index(vec![
+            change(INDEXED_VIDEO, NESTED_PARENT, "movie.mkv", 0x0000_1000, false),
+            change(INDEXED_VIDEO, UNINDEXED_FOLDER, "movie.mkv", 0x0000_2000, false),
+            change(INDEXED_VIDEO, UNINDEXED_FOLDER, "movie.mkv", 0x8000_2000, false),
+        ]);
+        assert_eq!(
+            indexed_paths(&daemon),
+            ["C:\\Work\\Photos", "C:\\Work\\Photos\\beach.jpg"]
+        );
     }
 }
 
@@ -4462,5 +4598,58 @@ mod test_media_move_replay {
         let entries = indexed(&daemon);
         assert!(entries.iter().all(|entry| !entry.full_path.starts_with(source_root)));
         assert_tree_indexed(&daemon, &destination_folder, &source.tree, target_volume);
+    }
+
+    #[test]
+    fn photo_created_in_a_walked_subfolder_of_a_copied_folder_is_indexed() {
+        let destination = TempTree::new();
+        let photos = destination.dir("Photos").to_string_lossy().into_owned();
+        let drive_letter = photos.chars().next().unwrap().to_ascii_uppercase();
+        let trip = destination.dir(r"Photos\Trip");
+        let day = destination.dir(r"Photos\Trip\Day 1");
+        destination.file(r"Photos\Trip\Day 1\beach.jpg");
+        let mut daemon = media_daemon(&[&photos]);
+        let volume_id = add_volume(&daemon, "LOCAL-DRIVE", &format!("{drive_letter}:"), VolumeType::Ntfs);
+        cache(&mut daemon, drive_letter, COPY_PARENT, &photos);
+        let reference = |path: &Path| cli_tools_common::file_reference(path).unwrap();
+        let record = |file_reference: u64, parent_reference: u64, name: &str, is_directory: bool| UsnChange {
+            usn: 1,
+            file_reference,
+            parent_reference,
+            name: name.into(),
+            reason: 0x8000_0100,
+            attributes: if is_directory { 0x10 } else { 0x20 },
+            is_directory,
+        };
+
+        let copy = DriveUsnBatch {
+            drive_letter,
+            changes: vec![record(reference(&trip), COPY_PARENT, "Trip", true)],
+            next_usn: 2,
+        };
+        assert!(
+            !daemon.apply_usn_batches(vec![copy], false),
+            "copy replay requested a rescan"
+        );
+        let hike = destination.file(r"Photos\Trip\Day 1\hike.jpg");
+        let later = DriveUsnBatch {
+            drive_letter,
+            changes: vec![record(reference(&hike), reference(&day), "hike.jpg", false)],
+            next_usn: 3,
+        };
+        assert!(
+            !daemon.apply_usn_batches(vec![later], false),
+            "create replay requested a rescan"
+        );
+
+        let indexed_hike = daemon
+            .database
+            .as_ref()
+            .unwrap()
+            .get_file_by_path(&hike.to_string_lossy())
+            .unwrap()
+            .unwrap_or_else(|| panic!("{} is not indexed", hike.display()));
+        assert_eq!(indexed_hike.volume_id, volume_id);
+        assert_eq!(indexed_hike.mft_reference, Some(reference(&hike)));
     }
 }
