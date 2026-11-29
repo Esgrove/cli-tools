@@ -249,7 +249,7 @@ pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<P
 
     let max_chars: usize = directories
         .iter()
-        .map(|r| r.filename.chars().count())
+        .map(|directory| directory.filename.chars().count())
         .max()
         .context("Failed to get max path length")?;
 
@@ -320,15 +320,16 @@ fn files_to_rename(path: &PathBuf, file_extensions: &[String], recurse: bool) ->
             .min_depth(1)
             .max_depth(if recurse { usize::MAX } else { 1 })
             .into_iter()
-            .filter_entry(|e| !cli_tools_common::should_skip_entry(e))
+            .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
             .filter_map(std::result::Result::ok)
             .filter(|entry| entry.file_type().is_file())
             .map(walkdir::DirEntry::into_path)
             .filter(|path| {
                 path.extension().is_some_and(|ext| {
-                    file_extensions
-                        .iter()
-                        .any(|e| ext.to_str().is_some_and(|ext_str| e.eq_ignore_ascii_case(ext_str)))
+                    file_extensions.iter().any(|extension| {
+                        ext.to_str()
+                            .is_some_and(|ext_str| extension.eq_ignore_ascii_case(ext_str))
+                    })
                 })
             })
             .collect();
@@ -347,7 +348,7 @@ fn directories_to_rename(path: PathBuf, recurse: bool) -> Result<Vec<RenameItem>
 
     for entry in walker
         .into_iter()
-        .filter_entry(|e| !cli_tools_common::should_skip_entry(e))
+        .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
     {
         let entry = entry.context("Failed to read directory entry")?;
         if entry.path().is_dir() {

@@ -192,12 +192,15 @@ impl DirMove {
                 return Ok(());
             }
             let summary = match (unwanted_count, unpack_count) {
-                (u, 0) => format!("Trash {}", count_label(u, "unwanted directory", "unwanted directories")),
-                (0, p) => format!("Unpack {}", count_label(p, "directory", "directories")),
-                (u, p) => format!(
+                (unwanted, 0) => format!(
+                    "Trash {}",
+                    count_label(unwanted, "unwanted directory", "unwanted directories")
+                ),
+                (0, unpack) => format!("Unpack {}", count_label(unpack, "directory", "directories")),
+                (unwanted, unpack) => format!(
                     "Trash {} and unpack {}",
-                    count_label(u, "unwanted directory", "unwanted directories"),
-                    count_label(p, "directory", "directories")
+                    count_label(unwanted, "unwanted directory", "unwanted directories"),
+                    count_label(unpack, "directory", "directories")
                 ),
             };
             if !cli_tools_common::get_user_confirmation(&format!("{summary}?"), true)? {
@@ -636,7 +639,11 @@ impl DirMove {
         let mut group_number: usize = 0;
 
         for (prefix, group) in groups_to_process {
-            let available_files: Vec<_> = group.files.into_iter().filter(|f| !moved_files.contains(f)).collect();
+            let available_files: Vec<_> = group
+                .files
+                .into_iter()
+                .filter(|file| !moved_files.contains(file))
+                .collect();
             if available_files.len() < self.config.grouping.min_group_size() {
                 continue;
             }

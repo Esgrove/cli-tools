@@ -391,7 +391,11 @@ impl TaskFile {
     fn validate_flags(&self) -> Result<()> {
         let mut shorts = BTreeMap::new();
         for (name, flag) in &self.flags {
-            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || name.starts_with('-')
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+                || name.starts_with('-')
             {
                 bail!("Flag name '{name}' must contain only letters, digits, and dashes");
             }
@@ -585,7 +589,11 @@ impl TaskFile {
     fn validate_groups(&self) -> Result<()> {
         let task_ids: BTreeSet<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
         for name in self.known_groups() {
-            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || name.starts_with('-')
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+                || name.starts_with('-')
             {
                 bail!("Group name '{name}' must contain only letters, digits, and dashes, and not start with a dash");
             }

@@ -142,10 +142,14 @@ pub fn list_extensions(database: Option<&Database>, verbose: bool) -> Result<()>
         println!("No files in database");
     } else {
         // Calculate column widths for right-alignment
-        let max_count_width = ext_stats.iter().map(|e| e.count.to_string().len()).max().unwrap_or(1);
+        let max_count_width = ext_stats
+            .iter()
+            .map(|stat| stat.count.to_string().len())
+            .max()
+            .unwrap_or(1);
         let max_size_width = ext_stats
             .iter()
-            .map(|e| cli_tools_common::format_size(e.total_size).len())
+            .map(|stat| cli_tools_common::format_size(stat.total_size).len())
             .max()
             .unwrap_or(1);
 
@@ -157,8 +161,8 @@ pub fn list_extensions(database: Option<&Database>, verbose: bool) -> Result<()>
             );
         }
         println!();
-        let total_files: u64 = ext_stats.iter().map(|e| e.count).sum();
-        let total_size: u64 = ext_stats.iter().map(|e| e.total_size).sum();
+        let total_files: u64 = ext_stats.iter().map(|stat| stat.count).sum();
+        let total_size: u64 = ext_stats.iter().map(|stat| stat.total_size).sum();
         println!(
             "{:<5} {:>max_count_width$} files  {:>max_size_width$}",
             "Total",
@@ -195,7 +199,11 @@ pub fn show_database_contents(database: Option<&Database>, config: &Config) -> R
             println!("{}", "File extensions:".bold());
 
             // Calculate column widths for right-alignment
-            let max_count_width = ext_stats.iter().map(|e| e.count.to_string().len()).max().unwrap_or(1);
+            let max_count_width = ext_stats
+                .iter()
+                .map(|stat| stat.count.to_string().len())
+                .max()
+                .unwrap_or(1);
 
             for ext in &ext_stats {
                 println!(

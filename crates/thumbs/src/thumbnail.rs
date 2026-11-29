@@ -461,7 +461,7 @@ impl ThumbnailCreator {
     /// The landscape grid is used when the resolution is unknown,
     /// and a one second interval when the duration is unknown or zero.
     fn thumbnail_params(&self, filename: &str, video_info: &VideoInfo) -> ThumbnailParams {
-        let is_landscape = video_info.resolution.is_none_or(|r| r.is_landscape());
+        let is_landscape = video_info.resolution.is_none_or(|resolution| resolution.is_landscape());
         let (cols, rows, padding) = if is_landscape {
             (
                 self.config.cols_landscape,

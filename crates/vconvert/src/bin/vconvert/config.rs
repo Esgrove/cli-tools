@@ -206,7 +206,7 @@ impl Config {
 
     /// Convert a slice of strings to lowercase.
     fn lowercase_vec(slice: &[impl AsRef<str>]) -> Vec<String> {
-        slice.iter().map(|s| s.as_ref().to_lowercase()).collect()
+        slice.iter().map(|item| item.as_ref().to_lowercase()).collect()
     }
 
     /// Normalize file extensions to lowercase without leading dots.

@@ -297,7 +297,9 @@ pub fn run_logged(spec: &CommandSpec, log_path: &Path, sink: Option<&OutputSink>
     })?;
 
     if !status.success() {
-        let code = status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        let code = status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |exit_code| exit_code.to_string());
         bail!("Command exited with status {code}: {display}");
     }
     Ok(())
@@ -499,13 +501,13 @@ fn run_piped(spec: &CommandSpec, log_path: &Path, sink: Option<&OutputSink>) -> 
     if !main_status.success() {
         let code = main_status
             .code()
-            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            .map_or_else(|| "signal".to_owned(), |exit_code| exit_code.to_string());
         bail!("Command exited with status {code}: {}", spec.display_line());
     }
     if !pipe_status.success() {
         let code = pipe_status
             .code()
-            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            .map_or_else(|| "signal".to_owned(), |exit_code| exit_code.to_string());
         bail!(
             "Pipe command '{pipe_program}' exited with status {code}: {}",
             spec.display_line()
@@ -565,9 +567,9 @@ const fn is_utf8_continuation(byte: u8) -> bool {
 #[must_use]
 pub fn shell_quote(value: &str) -> String {
     if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b'@' | b'+'))
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b'@' | b'+')
+        })
     {
         return value.to_owned();
     }

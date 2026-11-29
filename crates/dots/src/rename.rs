@@ -245,7 +245,7 @@ impl DotRename {
         let paths: Vec<PathBuf> = WalkDir::new(&self.root)
             .max_depth(max_depth)
             .into_iter()
-            .filter_entry(|e| !cli_tools_common::should_skip_entry(e))
+            .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
             .filter_map(Result::ok)
             .map(walkdir::DirEntry::into_path)
             .collect();
@@ -297,10 +297,10 @@ impl DotRename {
         let paths: Vec<PathBuf> = WalkDir::new(&self.root)
             .max_depth(max_depth)
             .into_iter()
-            .filter_entry(|e| !cli_tools_common::should_skip_entry(e))
+            .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
             .filter_map(Result::ok)
             .map(walkdir::DirEntry::into_path)
-            .filter(|p| p.is_file())
+            .filter(|path| path.is_file())
             .collect();
 
         let progress_bar = Self::create_progress_bar(paths.len() as u64);
@@ -349,7 +349,7 @@ impl DotRename {
         // Collect all directory paths first
         let paths: Vec<PathBuf> = walker
             .into_iter()
-            .filter_entry(|e| !cli_tools_common::should_skip_entry(e))
+            .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
             .filter_map(Result::ok)
             .filter(|entry| entry.path().is_dir())
             .map(walkdir::DirEntry::into_path)
@@ -388,7 +388,7 @@ impl DotRename {
         for entry in WalkDir::new(source_dir)
             .into_iter()
             .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_type().is_file())
+            .filter(|entry| entry.file_type().is_file())
         {
             let source_file = entry.path();
             let relative_path = source_file.strip_prefix(source_dir)?;
@@ -432,7 +432,7 @@ impl DotRename {
         for entry in WalkDir::new(dir)
             .into_iter()
             .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_type().is_dir())
+            .filter(|entry| entry.file_type().is_dir())
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -464,7 +464,10 @@ impl DotRename {
     fn rename_paths(&self, paths: &[(PathBuf, PathBuf)]) -> usize {
         let mut num_renamed: usize = 0;
         let max_items = paths.len();
-        let max_chars = paths.len().checked_ilog10().map_or(1, |d| d as usize + 1);
+        let max_chars = paths
+            .len()
+            .checked_ilog10()
+            .map_or(1, |magnitude| magnitude as usize + 1);
         // Track destinations claimed earlier in this batch so --force never overwrites
         // another renamed source and dry-run reports the same collision outcomes as a real run.
         let mut reservations = TargetReservations::new();

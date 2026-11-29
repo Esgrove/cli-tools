@@ -57,7 +57,7 @@ impl VideoInfo {
     ///
     /// Returns an error if ffprobe cannot be executed or cannot read the file.
     pub fn from_path(path: &Path) -> anyhow::Result<Self> {
-        let size_bytes = std::fs::metadata(path).map(|m| m.len()).ok();
+        let size_bytes = std::fs::metadata(path).map(|metadata| metadata.len()).ok();
 
         let input_path = ffmpeg_input_path(path);
         let output = Command::new("ffprobe")
@@ -287,12 +287,12 @@ impl VideoStats {
         let smallest = self
             .resolutions
             .keys()
-            .min_by_key(|r| r.pixel_count())
+            .min_by_key(|resolution| resolution.pixel_count())
             .expect("non-empty");
         let biggest = self
             .resolutions
             .keys()
-            .max_by_key(|r| r.pixel_count())
+            .max_by_key(|resolution| resolution.pixel_count())
             .expect("non-empty");
 
         let mut lines = vec![format!("  {}: {smallest} — {biggest}", "Resolutions".bold())];
@@ -388,7 +388,7 @@ impl VideoStats {
         }
 
         let mut sorted_codecs: Vec<_> = self.codecs.iter().collect();
-        sorted_codecs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        sorted_codecs.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
 
         let codec_summary: Vec<String> = if sorted_codecs.len() == 1 {
             sorted_codecs.iter().map(|(codec, _)| (*codec).clone()).collect()

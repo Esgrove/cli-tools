@@ -200,7 +200,7 @@ fn interactive_loop(
         let group = duplicates
             .get(group_index)
             .with_context(|| format!("Duplicate group index {group_index} is out of bounds"))?;
-        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|f| &f.path).collect();
+        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
 
         let action = handle_duplicate_group(
             terminal,
@@ -606,7 +606,7 @@ fn apply_actions_with(
 ) -> anyhow::Result<()> {
     let actionable: Vec<&GroupAction> = actions
         .iter()
-        .filter(|a| !matches!(a.action, DuplicateAction::Skip | DuplicateAction::Quit))
+        .filter(|group_action| !matches!(group_action.action, DuplicateAction::Skip | DuplicateAction::Quit))
         .collect();
     let total = actionable.len();
 
@@ -630,7 +630,7 @@ fn apply_actions_with(
             ));
             continue;
         };
-        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|f| &f.path).collect();
+        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
 
         println!(
             "{}",
