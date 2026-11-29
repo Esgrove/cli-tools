@@ -620,12 +620,27 @@ fn scan_normal(
     NormalStep::Continue(ScanState::Normal)
 }
 
-/// Recognize Ruby's noninterpolating percent string and its matching delimiter.
+/// Recognize a Ruby percent literal and its matching delimiter.
+///
+/// The typed forms such as `%q`, `%Q`, `%w`, `%i`, `%x`, and `%r` are always literals.
+/// A bare `%(...)` is a literal only where a value is expected,
+/// since after a value it is the modulo operator, as in `total %(count)`.
 fn open_ruby_percent(chars: LineChars<'_>, cursor: &mut Cursor) -> Option<ScanState> {
-    if char_at(chars, cursor.index + 1) != Some('q') {
+    /// Letters that select a percent literal type.
+    const TYPE_LETTERS: [char; 9] = ['q', 'Q', 'w', 'W', 'i', 'I', 'x', 's', 'r'];
+
+    let index = cursor.index;
+    let next = char_at(chars, index + 1)?;
+    let (open_index, open) = if TYPE_LETTERS.contains(&next) {
+        (index + 2, char_at(chars, index + 2)?)
+    } else if ruby_value_expected_before(chars, index) {
+        (index + 1, next)
+    } else {
+        return None;
+    };
+    if !open.is_ascii_punctuation() {
         return None;
     }
-    let open = char_at(chars, cursor.index + 2).filter(char::is_ascii_punctuation)?;
     let close = match open {
         '(' => ')',
         '[' => ']',
@@ -633,8 +648,21 @@ fn open_ruby_percent(chars: LineChars<'_>, cursor: &mut Cursor) -> Option<ScanSt
         '<' => '>',
         _ => open,
     };
-    cursor.index += 3;
+    cursor.index = open_index + 1;
     Some(ScanState::InRubyPercent(open, close, 1))
+}
+
+/// Whether the code before `index` ends where Ruby expects a value, so a bare `%` starts a literal.
+fn ruby_value_expected_before(chars: LineChars<'_>, index: usize) -> bool {
+    let mut position = index;
+    while let Some(previous) = position.checked_sub(1) {
+        match char_at(chars, previous) {
+            Some(character) if character.is_whitespace() => position = previous,
+            Some(character) => return "=([{,;:!&|?+-*/<>~".contains(character),
+            None => return true,
+        }
+    }
+    true
 }
 
 /// Skip regex literals without mistaking division operators or ordinary paths for their contents.

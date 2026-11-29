@@ -1492,6 +1492,34 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn every_ruby_percent_literal_is_a_string() {
+        for (open, close) in [
+            ("SQL = %Q{", "}"),
+            ("text = %(", ")"),
+            ("words = %w[", "]"),
+            ("words = %W<", ">"),
+            ("symbols = %i(", ")"),
+            ("command = %x|", "|"),
+            ("call(%[", "])"),
+        ] {
+            let text = format!("{open}\n# {LONG_LINE}\n{close}\n");
+            assert_unchanged(&text, FileKind::Ruby);
+        }
+    }
+
+    #[test]
+    fn a_ruby_modulo_before_a_parenthesis_is_not_a_percent_literal() {
+        for code in ["remainder = total % (count)", "remainder = total%(count)"] {
+            let text = format!("{code}\n# {LONG_LINE}\n");
+            let result = format(&text, FileKind::Ruby, &narrow());
+            assert!(
+                result.fixed_text.is_some(),
+                "{code}: the real comment should be reflowed"
+            );
+        }
+    }
+
+    #[test]
     fn a_word_ending_in_e_before_a_quote_is_not_an_escape_string() {
         let text = format!("SELECT name'\\';\n-- {LONG_LINE}\n");
         let result = format(&text, FileKind::Sql, &narrow());
