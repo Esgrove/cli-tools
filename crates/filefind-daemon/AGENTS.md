@@ -10,6 +10,7 @@ and the root `AGENTS.md` for the general workspace rules.
 - `daemon.rs` - Core daemon logic and lifecycle
 - `ipc_server.rs` - IPC server handling the client commands
 - `mft.rs` - NTFS MFT reading
+- `path_cache.rs` - Directory path cache keyed by MFT reference, with a sorted path index for subtree updates
 - `pruner.rs` - Database pruning for stale entries
 - `scanner.rs` - File scanning with MFT reads and directory walking
 - `usn.rs` - USN journal monitoring
