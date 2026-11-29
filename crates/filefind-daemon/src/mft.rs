@@ -415,10 +415,16 @@ impl MftScanner {
 
         let mut file_entries = Vec::with_capacity(mft_entries.len());
         let volume_id = 0i64;
+        let mut orphaned_directories = HashMap::with_capacity(directory_count);
 
         for entry in mft_entries {
             // Skip entries without names
             if entry.name.is_empty() {
+                continue;
+            }
+
+            // Skip entries below NTFS metadata directories, which enumeration does not return
+            if ends_at_missing_parent(&ref_to_entry, entry.parent_reference, &mut orphaned_directories) {
                 continue;
             }
 
@@ -813,6 +819,38 @@ pub const fn detect_ntfs_volumes() -> Vec<char> {
 #[cfg_attr(not(windows), allow(dead_code))]
 const fn is_local_ntfs(file_system_name: &str, is_remote: bool) -> bool {
     !is_remote && file_system_name.eq_ignore_ascii_case("NTFS")
+}
+
+/// Return whether the parent chain from the directory `start` ends at a reference that was not enumerated.
+///
+/// Enumeration never returns the NTFS metadata directories such as `$Extend` and `$Extend\$Deleted`,
+/// so their entries have such a chain and must not be indexed as if they were at the drive root.
+/// A chain that reaches the root, loops, or runs deeper than the depth limit does not end at a missing parent.
+/// Results are memoized for every directory on the walk.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ends_at_missing_parent(ref_map: &HashMap<u64, &MftEntry>, start: u64, memo: &mut HashMap<u64, bool>) -> bool {
+    let mut walked = Vec::new();
+    let mut current = start;
+    let result = loop {
+        if current == ROOT_REFERENCE {
+            break false;
+        }
+        if let Some(&known) = memo.get(&current) {
+            break known;
+        }
+        let Some(entry) = ref_map.get(&current) else {
+            break true;
+        };
+        if walked.len() > MAX_PATH_DEPTH || walked.contains(&current) {
+            break false;
+        }
+        walked.push(current);
+        current = entry.parent_reference;
+    };
+    for reference in walked {
+        memo.insert(reference, result);
+    }
+    result
 }
 
 /// Join the drive prefix, an ancestor path without the drive, and an entry name with backslashes.
@@ -2056,10 +2094,16 @@ mod test_resolve_entries {
     }
 
     #[test]
-    fn missing_parent_stops_at_the_entry_name() {
-        let entries = vec![make_entry(100, 999, "orphan.txt", false)];
-        let (resolved, _) = resolve_recording_sizes('D', &entries, &[]);
-        assert_eq!(paths(&resolved), vec!["D:\\orphan.txt"]);
+    fn entries_below_a_missing_parent_are_dropped_without_reading_sizes() {
+        let entries = vec![
+            make_entry(100, 999, "metadata", true),
+            make_entry(101, 100, "log.blf", false),
+            make_entry(102, 998, "orphan.txt", false),
+            make_entry(103, 5, "movie.mkv", false),
+        ];
+        let (resolved, size_requests) = resolve_recording_sizes('D', &entries, &[]);
+        assert_eq!(paths(&resolved), vec!["D:\\movie.mkv"]);
+        assert_eq!(size_requests, vec!["D:\\movie.mkv"]);
     }
 
     #[test]
@@ -2526,8 +2570,9 @@ mod test_real_mft_fixtures {
     fn recycle_bin_and_system_folder_entries_are_dropped_on_the_system_drive() {
         let entries = parse_fixture(MFT_ENUM_SYSTEM_DRIVE);
         let paths = resolve_fixture(MFT_ENUM_SYSTEM_DRIVE, 'C', &[]);
-        // 48 recycle bin entries and 12 System Volume Information entries.
-        assert_eq!(entries.len() - paths.len(), 60);
+        // 48 recycle bin entries, 12 System Volume Information entries,
+        // and 23 entries below the never enumerated $Extend and $Extend\$Deleted directories.
+        assert_eq!(entries.len() - paths.len(), 83);
         assert!(paths.iter().all(|path| !path.contains("$Recycle.Bin")));
         assert!(paths.iter().all(|path| !path.contains("System Volume Information")));
     }
@@ -2564,10 +2609,31 @@ mod test_real_mft_fixtures {
     }
 
     #[test]
+    fn entries_below_unenumerated_metadata_directories_are_dropped() {
+        let paths = resolve_fixture(MFT_ENUM_SYSTEM_DRIVE, 'C', &[]);
+        let root_names: Vec<&str> = paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("C:\\"))
+            .filter(|relative| !relative.contains('\\'))
+            .collect();
+        assert!(!root_names.contains(&"$RmMetadata"), "{root_names:?}");
+        let hex_names: Vec<&&str> = root_names
+            .iter()
+            .filter(|name| name.len() == 24 && name.chars().all(|character| character.is_ascii_hexdigit()))
+            .collect();
+        assert!(
+            hex_names.is_empty(),
+            "$Extend\\$Deleted entries resolved at the root: {hex_names:?}"
+        );
+        assert!(paths.iter().all(|path| !path.contains("$TxfLog")));
+    }
+
+    #[test]
     fn uppercase_recycle_bin_and_system_folder_are_dropped_on_the_data_drive() {
         let paths = resolve_fixture(MFT_ENUM_DATA_DRIVE, 'D', &[]);
-        // 121 records without the 40 entries of the recycle bin and the System Volume Information folder.
-        assert_eq!(paths.len(), 80);
+        // 121 records without the 40 entries of the recycle bin, the System Volume Information folder,
+        // and $RmMetadata below the never enumerated $Extend directory.
+        assert_eq!(paths.len(), 79);
         for path in &paths {
             let folded = path.to_lowercase();
             assert!(!folded.contains("$recycle.bin"), "{path}");
