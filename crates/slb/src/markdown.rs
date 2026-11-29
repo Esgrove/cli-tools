@@ -248,6 +248,14 @@ fn split_paragraphs_with(
         let Some(line) = lines.get(index) else {
             break;
         };
+        // A doctest in a comment or docstring runs to the next blank line,
+        // and its expected output must match exactly, so the whole example stays as it is.
+        if !is_document && is_doctest_prompt(line) {
+            let end = doctest_end(lines, index);
+            regions.push(verbatim(start_line, index, end));
+            index = end;
+            continue;
+        }
         let next = lines.get(index + 1).copied();
         let class = classify(line, next);
         if line.contains(IGNORE_MARKER) && !matches!(class, LineClass::Text | LineClass::Field | LineClass::ListItem(_))
@@ -704,6 +712,22 @@ fn collect_text(lines: &[&str], index: usize, code_indent: usize) -> (usize, boo
         end += 1;
     }
     (end, false)
+}
+
+/// Whether a line starts a Python doctest example with the `>>>` prompt.
+fn is_doctest_prompt(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix(">>>")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// End index of a doctest example starting at `index`, which ends before the next blank line.
+fn doctest_end(lines: &[&str], index: usize) -> usize {
+    let mut end = index + 1;
+    while lines.get(end).is_some_and(|line| !line.trim().is_empty()) {
+        end += 1;
+    }
+    end
 }
 
 /// Reason a content line marks its paragraph as code-like, aligned, or box drawn, when it does.

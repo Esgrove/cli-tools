@@ -1520,6 +1520,24 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn doctest_expected_output_in_a_docstring_is_kept() {
+        let text = format!(
+            "def f():\n    \"\"\"\n    Summary line.\n\n    >>> print(\"output\")\n    {LONG_LINE}\n    ... continued\n    {LONG_LINE}\n    \"\"\"\n"
+        );
+        assert_unchanged(&text, FileKind::Python);
+    }
+
+    #[test]
+    fn prose_after_a_doctest_is_still_formatted() {
+        let text = format!("def f():\n    \"\"\"\n    >>> run()\n    done\n\n    {LONG_LINE}\n    \"\"\"\n");
+        let result = format(&text, FileKind::Python, &narrow());
+        assert!(
+            result.fixed_text.is_some(),
+            "the prose after the blank line should be reflowed"
+        );
+    }
+
+    #[test]
     fn a_word_ending_in_e_before_a_quote_is_not_an_escape_string() {
         let text = format!("SELECT name'\\';\n-- {LONG_LINE}\n");
         let result = format(&text, FileKind::Sql, &narrow());
