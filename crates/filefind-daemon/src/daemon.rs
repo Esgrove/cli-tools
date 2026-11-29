@@ -100,6 +100,9 @@ pub struct Daemon {
     /// Configuration.
     config: Config,
 
+    /// Index scope built once from the daemon section of `config`.
+    scope: IndexScope,
+
     /// Daemon options.
     options: DaemonOptions,
 
@@ -181,9 +184,11 @@ impl Daemon {
     /// Create a new daemon instance.
     #[must_use]
     pub fn new(config: Config, options: DaemonOptions) -> Self {
+        let scope = IndexScope::from_daemon_config(&config.daemon);
         Self {
             state: DaemonState::Stopped,
             config,
+            scope,
             options,
             database: None,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -568,12 +573,7 @@ impl Daemon {
 
     /// Start file watcher for non-NTFS paths.
     fn start_file_watcher(&mut self, paths: Vec<PathBuf>) -> Result<()> {
-        let watcher = FileWatcher::with_scope(
-            paths,
-            IndexScope::from_daemon_config(&self.config.daemon),
-            self.options.watcher_debounce_ms,
-            true,
-        );
+        let watcher = FileWatcher::with_scope(paths, self.scope.clone(), self.options.watcher_debounce_ms, true);
         let watched_paths = watcher.watched_paths();
 
         info!("Starting file watcher for {} paths", watched_paths.len());
@@ -965,10 +965,9 @@ impl Daemon {
     }
 
     fn should_index_path(&self, path: &str) -> bool {
-        let scope = IndexScope::from_daemon_config(&self.config.daemon);
         let volume_mount =
             find_most_specific_volume(path, &self.volume_mounts).map(|volume| volume.mount_point.as_str());
-        scope.is_included(path, volume_mount)
+        self.scope.is_included(path, volume_mount)
     }
 
     /// Handle a file change event by updating the database.
