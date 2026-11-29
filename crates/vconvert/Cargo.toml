@@ -62,6 +62,7 @@ jiff = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 
 [dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
 filefind-common = { workspace = true, features = ["test-support"] }
 toml = { workspace = true }
 
