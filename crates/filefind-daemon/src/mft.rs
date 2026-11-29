@@ -2312,3 +2312,237 @@ mod test_directory_path_memo {
         assert!(paths.last().unwrap().starts_with("C:\\d0\\"));
     }
 }
+
+#[cfg(test)]
+mod test_real_mft_fixtures {
+    use std::collections::HashSet;
+
+    use super::tests::make_test_scanner;
+    use super::*;
+    use crate::test_fixtures::{
+        MFT_ENUM_DATA_DRIVE, MFT_ENUM_PHOTO_DRIVE, MFT_ENUM_SYSTEM_DRIVE, MFT_ENUM_VIDEO_DRIVE, fixture_buffers,
+    };
+
+    /// The two photo folders on the photo drive, each holding two subfolders of photos.
+    const PHOTO_FOLDERS: [u64; 2] = [77_687, 77_839];
+
+    /// The folder on the photo drive that holds both photo folders.
+    const PHOTO_PARENT: u64 = 77_685;
+
+    /// A video folder at the root of the video drive.
+    const VIDEO_FOLDER: u64 = 1_616;
+
+    /// A video file in a folder at the root of the video drive.
+    const VIDEO_FILE: u64 = 1_408;
+
+    /// File attribute flag for system files.
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x04;
+
+    /// MFT reference of the `$Extend` metadata directory, which enumeration never returns.
+    const EXTEND_REFERENCE: u64 = 11;
+
+    /// MFT reference of the `$Extend\$Deleted` directory on the captured system drive.
+    const DELETED_DIRECTORY_REFERENCE: u64 = 29;
+
+    /// Parse every buffer of an MFT enumeration fixture.
+    fn parse_fixture(name: &str) -> Vec<MftEntry> {
+        fixture_buffers(name)
+            .iter()
+            .flat_map(|buffer| MftScanner::parse_mft_buffer(buffer, buffer.len()).0)
+            .collect()
+    }
+
+    /// Resolve the full paths of a fixture's entries with the given path filters.
+    fn resolve_fixture(name: &str, drive_letter: char, filters: &[&str]) -> Vec<String> {
+        let entries = parse_fixture(name);
+        let lowercase_filters: Vec<String> = filters.iter().map(|filter| filter.to_lowercase()).collect();
+        make_test_scanner(drive_letter)
+            .resolve_entries(&entries, &lowercase_filters, |_| 1)
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect()
+    }
+
+    #[test]
+    fn parses_every_record_of_each_buffer() {
+        let counts: Vec<usize> = fixture_buffers(MFT_ENUM_SYSTEM_DRIVE)
+            .iter()
+            .map(|buffer| MftScanner::parse_mft_buffer(buffer, buffer.len()).0.len())
+            .collect();
+        assert_eq!(counts, [297]);
+    }
+
+    /// Resolve the full path of every entry of a fixture by MFT reference.
+    fn paths_by_reference(name: &str, drive_letter: char) -> std::collections::HashMap<u64, String> {
+        let entries = parse_fixture(name);
+        make_test_scanner(drive_letter)
+            .resolve_entries(&entries, &[], |_| 1)
+            .into_iter()
+            .map(|entry| (entry.mft_reference.unwrap(), entry.full_path))
+            .collect()
+    }
+
+    /// How many paths are below a directory, and how many levels deep the deepest one is.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Descendants {
+        count: usize,
+        deepest: usize,
+    }
+
+    /// Count the paths under `directory`, and the deepest level below it.
+    fn descendants<'a>(paths: impl Iterator<Item = &'a String>, directory: &str) -> Descendants {
+        let prefix = format!("{directory}\\");
+        let depth = directory.matches('\\').count();
+        paths
+            .filter(|path| path.starts_with(&prefix))
+            .fold(Descendants { count: 0, deepest: 0 }, |found, path| Descendants {
+                count: found.count + 1,
+                deepest: found.deepest.max(path.matches('\\').count() - depth),
+            })
+    }
+
+    /// Return whether `path` has the file extension `extension`, ignoring case.
+    fn has_extension(path: &str, extension: &str) -> bool {
+        std::path::Path::new(path)
+            .extension()
+            .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+    }
+
+    #[test]
+    fn photo_folders_resolve_with_their_nested_photos() {
+        let paths = paths_by_reference(MFT_ENUM_PHOTO_DRIVE, 'G');
+        assert_eq!(paths.len(), 302);
+        for folder in PHOTO_FOLDERS {
+            let folder_path = &paths[&folder];
+            assert_eq!(
+                descendants(paths.values(), folder_path),
+                Descendants { count: 147, deepest: 2 }
+            );
+            let photos = paths
+                .values()
+                .filter(|path| path.starts_with(&format!("{folder_path}\\")) && has_extension(path, "jpg"))
+                .count();
+            assert_eq!(photos, 145);
+        }
+        assert_eq!(
+            descendants(paths.values(), &paths[&PHOTO_PARENT]),
+            Descendants { count: 296, deepest: 3 }
+        );
+    }
+
+    #[test]
+    fn path_filter_keeps_the_media_root() {
+        let paths = resolve_fixture(MFT_ENUM_PHOTO_DRIVE, 'G', &["g:\\DATA"]);
+        assert_eq!(paths.len(), 300);
+        assert!(paths.iter().all(|path| path.starts_with("G:\\Data")));
+    }
+
+    #[test]
+    fn video_folder_and_video_file_resolve() {
+        let paths = paths_by_reference(MFT_ENUM_VIDEO_DRIVE, 'M');
+        assert_eq!(paths.len(), 91);
+        assert_eq!(
+            descendants(paths.values(), &paths[&VIDEO_FOLDER]),
+            Descendants { count: 85, deepest: 1 }
+        );
+        assert!(
+            paths
+                .values()
+                .filter(|path| path.starts_with(&format!("{}\\", paths[&VIDEO_FOLDER])))
+                .all(|path| has_extension(path, "mp4"))
+        );
+        let video = &paths[&VIDEO_FILE];
+        assert!(has_extension(video, "mp4"));
+        assert_eq!(video.matches('\\').count(), 2);
+    }
+
+    #[test]
+    fn references_increase_and_the_next_reference_is_past_the_buffer() {
+        let mut previous = 0;
+        for buffer in fixture_buffers(MFT_ENUM_SYSTEM_DRIVE) {
+            let (entries, next_reference) = MftScanner::parse_mft_buffer(&buffer, buffer.len());
+            for entry in &entries {
+                assert!(entry.file_reference > previous);
+                previous = entry.file_reference;
+            }
+            assert!(next_reference > previous);
+        }
+    }
+
+    #[test]
+    fn sequence_numbers_are_masked_from_references() {
+        let entries = parse_fixture(MFT_ENUM_SYSTEM_DRIVE);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.file_reference >> 48 == 0 && entry.parent_reference >> 48 == 0)
+        );
+    }
+
+    #[test]
+    fn ntfs_metadata_directories_are_never_enumerated() {
+        let entries = parse_fixture(MFT_ENUM_SYSTEM_DRIVE);
+        let references: HashSet<u64> = entries.iter().map(|entry| entry.file_reference).collect();
+        let missing_parents: HashSet<u64> = entries
+            .iter()
+            .map(|entry| entry.parent_reference)
+            .filter(|parent| *parent != ROOT_REFERENCE && !references.contains(parent))
+            .collect();
+        assert_eq!(
+            missing_parents,
+            HashSet::from([EXTEND_REFERENCE, DELETED_DIRECTORY_REFERENCE])
+        );
+    }
+
+    #[test]
+    fn recycle_bin_entries_are_dropped_on_the_system_drive() {
+        let entries = parse_fixture(MFT_ENUM_SYSTEM_DRIVE);
+        let paths = resolve_fixture(MFT_ENUM_SYSTEM_DRIVE, 'C', &[]);
+        assert_eq!(entries.len() - paths.len(), 48);
+        assert!(paths.iter().all(|path| !path.contains("$Recycle.Bin")));
+    }
+
+    #[test]
+    fn every_path_is_absolute_without_empty_components() {
+        for path in resolve_fixture(MFT_ENUM_SYSTEM_DRIVE, 'C', &[]) {
+            assert!(path.starts_with("C:\\"), "{path}");
+            assert!(!path.contains("\\\\"), "{path}");
+            assert!(!path.ends_with('\\'), "{path}");
+        }
+    }
+
+    #[test]
+    fn unpaired_surrogate_name_decodes_with_a_replacement_character() {
+        let entries = parse_fixture(MFT_ENUM_SYSTEM_DRIVE);
+        let entry = entries.iter().find(|entry| entry.file_reference == 28235).unwrap();
+        assert!(entry.name.contains(char::REPLACEMENT_CHARACTER));
+    }
+
+    #[test]
+    fn supplementary_plane_names_and_long_names_decode() {
+        let paths = resolve_fixture(MFT_ENUM_SYSTEM_DRIVE, 'C', &[]);
+        let supplementary = paths
+            .iter()
+            .filter(|path| path.chars().any(|character| u32::from(character) > 0xFFFF))
+            .count();
+        assert_eq!(supplementary, 43);
+        let longest = parse_fixture(MFT_ENUM_SYSTEM_DRIVE)
+            .iter()
+            .map(|entry| entry.name.encode_utf16().count())
+            .max();
+        assert_eq!(longest, Some(211));
+    }
+
+    #[test]
+    fn data_drive_recycle_bin_is_uppercase() {
+        let entries = parse_fixture(MFT_ENUM_DATA_DRIVE);
+        assert_eq!(entries.len(), 121);
+        let recycle_bin = entries
+            .iter()
+            .find(|entry| entry.parent_reference == ROOT_REFERENCE && entry.name == "$RECYCLE.BIN")
+            .unwrap();
+        assert!(recycle_bin.is_directory);
+        let hidden_system = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        assert_eq!(recycle_bin.attributes & hidden_system, hidden_system);
+    }
+}

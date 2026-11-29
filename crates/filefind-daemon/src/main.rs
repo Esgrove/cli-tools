@@ -9,6 +9,8 @@ mod mft;
 mod path_cache;
 mod pruner;
 mod scanner;
+#[cfg(test)]
+mod test_fixtures;
 mod usn;
 mod usn_buffer;
 mod watcher;
