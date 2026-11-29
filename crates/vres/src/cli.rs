@@ -110,7 +110,7 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         print_fuzzy_resolution_ranges();
     }
 
-    let files = gather_video_files(&config.path, config.recurse, config.delete_limit)?;
+    let files = gather_video_files(&config.path, config.recurse)?;
 
     if files.is_empty() {
         if config.verbose {
@@ -361,17 +361,10 @@ fn is_supported_extension(extension: &str) -> bool {
     cli_tools_media::is_video_extension(extension)
 }
 
-/// Return whether a filename's existing resolution label allows skipping probing during discovery.
-fn should_skip_labeled_filename(filename: &str, delete_limit: Option<u32>) -> bool {
-    delete_limit.is_none()
-        && !Resolution::full_resolution_regex().is_match(filename)
-        && Resolution::p_label_regex().is_match(filename)
-}
-
 /// Gathers video files for processing without following symlinks.
-/// In delete mode, filename labels are not bounds on the actual dimensions, so they cannot skip probing.
-/// In rename-only mode, skips files that already have a word-bounded resolution label and no full dimensions.
-fn gather_video_files(path: &Path, recurse: bool, delete_limit: Option<u32>) -> anyhow::Result<Vec<PathBuf>> {
+/// Files that already have a resolution label are gathered too,
+/// so a label that does not match the probed resolution gets fixed.
+fn gather_video_files(path: &Path, recurse: bool) -> anyhow::Result<Vec<PathBuf>> {
     if !path.exists() {
         anyhow::bail!("Path does not exist: {}", path.display());
     }
@@ -404,10 +397,7 @@ fn gather_video_files(path: &Path, recurse: bool, delete_limit: Option<u32>) -> 
         let entry_path = entry.path();
         if let Some(ext) = entry_path.extension().and_then(|s| s.to_str())
             && is_supported_extension(ext)
-            && entry_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|filename| !should_skip_labeled_filename(filename, delete_limit))
+            && entry_path.file_name().and_then(|name| name.to_str()).is_some()
         {
             files.push(entry_path.to_path_buf());
         }
@@ -1002,7 +992,7 @@ mod test_gather_video_files {
         let directory = temporary_directory();
         let file = write(directory.path(), "clip.mp4");
 
-        let files = gather_video_files(&file, false, None).expect("a single file should be accepted");
+        let files = gather_video_files(&file, false).expect("a single file should be accepted");
 
         assert_eq!(files, vec![file]);
     }
@@ -1015,20 +1005,24 @@ mod test_gather_video_files {
         write(directory.path(), "notes.txt");
         write(directory.path(), "cover.jpg");
 
-        let files = gather_video_files(directory.path(), false, None).expect("gathering should succeed");
+        let files = gather_video_files(directory.path(), false).expect("gathering should succeed");
 
         assert_eq!(names(&files), vec!["clip.mkv", "movie.mp4"]);
     }
 
     #[test]
-    fn a_file_that_already_has_a_resolution_label_is_skipped() {
+    fn a_labelled_file_is_gathered_so_a_wrong_label_can_be_fixed() {
         let directory = temporary_directory();
         write(directory.path(), "movie.mp4");
         write(directory.path(), "labelled.1080p.mp4");
+        write(directory.path(), "clip.Vertical.Vertical.720p.mp4");
 
-        let files = gather_video_files(directory.path(), false, None).expect("gathering should succeed");
+        let files = gather_video_files(directory.path(), false).expect("gathering should succeed");
 
-        assert_eq!(names(&files), vec!["movie.mp4"]);
+        assert_eq!(
+            names(&files),
+            vec!["clip.Vertical.Vertical.720p.mp4", "labelled.1080p.mp4", "movie.mp4"]
+        );
     }
 
     #[test]
@@ -1036,7 +1030,7 @@ mod test_gather_video_files {
         let directory = temporary_directory();
         write(directory.path(), "movie.1920x1080.mp4");
 
-        let files = gather_video_files(directory.path(), false, None).expect("gathering should succeed");
+        let files = gather_video_files(directory.path(), false).expect("gathering should succeed");
 
         assert_eq!(names(&files), vec!["movie.1920x1080.mp4"]);
     }
@@ -1047,7 +1041,7 @@ mod test_gather_video_files {
         write(directory.path(), "small.480p.mp4");
         write(directory.path(), "large.1080p.mp4");
 
-        let files = gather_video_files(directory.path(), false, Some(500)).expect("gathering should succeed");
+        let files = gather_video_files(directory.path(), false).expect("gathering should succeed");
 
         assert_eq!(names(&files), vec!["large.1080p.mp4", "small.480p.mp4"]);
     }
@@ -1058,10 +1052,10 @@ mod test_gather_video_files {
         write(directory.path(), "clip.720p.MP4");
         write(directory.path(), "movie.1080p.MOV");
 
-        let files = gather_video_files(directory.path(), false, Some(1080)).expect("gathering should succeed");
+        let files = gather_video_files(directory.path(), false).expect("gathering should succeed");
         assert_eq!(names(&files), vec!["clip.720p.MP4", "movie.1080p.MOV"]);
 
-        let single = gather_video_files(&directory.path().join("movie.1080p.MOV"), false, None)
+        let single = gather_video_files(&directory.path().join("movie.1080p.MOV"), false)
             .expect("uppercase single file should be accepted");
         assert_eq!(names(&single), vec!["movie.1080p.MOV"]);
     }
@@ -1106,8 +1100,8 @@ mod test_gather_video_files {
         write(directory.path(), "top.mp4");
         write(directory.path(), "nested/deep.mp4");
 
-        let shallow = gather_video_files(directory.path(), false, None).expect("gathering should succeed");
-        let deep = gather_video_files(directory.path(), true, None).expect("gathering should succeed");
+        let shallow = gather_video_files(directory.path(), false).expect("gathering should succeed");
+        let deep = gather_video_files(directory.path(), true).expect("gathering should succeed");
 
         assert_eq!(names(&shallow), vec!["top.mp4"]);
         assert_eq!(names(&deep), vec!["deep.mp4", "top.mp4"]);
@@ -1119,8 +1113,8 @@ mod test_gather_video_files {
         write(directory.path(), "movie.mp4");
         write(directory.path(), ".hidden.mp4");
 
-        let shallow = gather_video_files(directory.path(), false, None).expect("gathering should succeed");
-        let deep = gather_video_files(directory.path(), true, None).expect("gathering should succeed");
+        let shallow = gather_video_files(directory.path(), false).expect("gathering should succeed");
+        let deep = gather_video_files(directory.path(), true).expect("gathering should succeed");
 
         assert_eq!(names(&shallow), vec!["movie.mp4"]);
         assert_eq!(names(&deep), vec!["movie.mp4"]);
@@ -1130,7 +1124,7 @@ mod test_gather_video_files {
     fn a_missing_directory_is_an_error_without_recursing() {
         let directory = temporary_directory();
 
-        let result = gather_video_files(&directory.path().join("missing"), false, None);
+        let result = gather_video_files(&directory.path().join("missing"), false);
 
         assert!(result.is_err());
     }
@@ -1139,7 +1133,7 @@ mod test_gather_video_files {
     fn an_empty_directory_gathers_nothing() {
         let directory = temporary_directory();
 
-        let files = gather_video_files(directory.path(), true, None).expect("gathering should succeed");
+        let files = gather_video_files(directory.path(), true).expect("gathering should succeed");
 
         assert_eq!(files, [] as [PathBuf; 0]);
     }
@@ -1395,8 +1389,8 @@ mod test_gather_nested_trees {
 
     /// Gather from the tree root in both modes and return the relative paths as (shallow, recursive).
     fn gather_both(tree: &TempTree) -> (Vec<String>, Vec<String>) {
-        let shallow = gather_video_files(tree.path(), false, None).expect("shallow gathering should succeed");
-        let deep = gather_video_files(tree.path(), true, None).expect("recursive gathering should succeed");
+        let shallow = gather_video_files(tree.path(), false).expect("shallow gathering should succeed");
+        let deep = gather_video_files(tree.path(), true).expect("recursive gathering should succeed");
         (relative(tree, &shallow), relative(tree, &deep))
     }
 
@@ -1492,19 +1486,22 @@ mod test_gather_nested_trees {
 
         for (root, recurse) in [(tree.join("nested"), false), (tree.path().to_path_buf(), true)] {
             assert_eq!(
-                gather_video_files(&root, recurse, Some(720)).unwrap(),
+                gather_video_files(&root, recurse).unwrap(),
                 std::slice::from_ref(&video)
             );
         }
     }
 
     #[test]
-    fn labelled_files_are_skipped_in_nested_directories_too() {
+    fn labelled_files_are_gathered_in_nested_directories_too() {
         let tree = TempTree::with_entries(&["a/b/c/plain.mp4", "a/b/c/done.1080p.mp4", "a/b/vertical.1080x1920.mp4"]);
 
         let (_, deep) = gather_both(&tree);
 
-        assert_eq!(deep, vec!["a/b/c/plain.mp4", "a/b/vertical.1080x1920.mp4"]);
+        assert_eq!(
+            deep,
+            vec!["a/b/c/done.1080p.mp4", "a/b/c/plain.mp4", "a/b/vertical.1080x1920.mp4"]
+        );
     }
 
     #[test]
@@ -1556,8 +1553,8 @@ mod test_gather_nested_trees {
     fn a_root_that_is_a_non_video_file_is_an_error() {
         let tree = TempTree::with_entries(&["notes.txt"]);
 
-        let shallow = gather_video_files(&tree.join("notes.txt"), false, None);
-        let deep = gather_video_files(&tree.join("notes.txt"), true, None);
+        let shallow = gather_video_files(&tree.join("notes.txt"), false);
+        let deep = gather_video_files(&tree.join("notes.txt"), true);
 
         assert!(shallow.is_err());
         assert!(deep.is_err());
@@ -1568,7 +1565,7 @@ mod test_gather_nested_trees {
         let tree = TempTree::with_entries(&["a/b/c/clip.mp4", "a/b/c/other.mp4"]);
         let file = tree.join("a/b/c/clip.mp4");
 
-        let files = gather_video_files(&file, true, None).expect("a single video file should be accepted");
+        let files = gather_video_files(&file, true).expect("a single video file should be accepted");
 
         assert_eq!(files, vec![file]);
     }
