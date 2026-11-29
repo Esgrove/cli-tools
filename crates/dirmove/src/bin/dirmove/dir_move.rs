@@ -739,17 +739,18 @@ impl DirMove {
                 &highlighted_names,
             );
 
-            if let Some(prompt_result) = self.offer_new_directory(&dir_name, None)? {
-                match prompt_result {
-                    PromptResult::Confirmed(target_path) => {
-                        let file_paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
-                        self.move_group(&target_path, &file_paths, moved_files);
-                    }
-                    PromptResult::SaveToIgnored => Self::save_ignored_group_name(&dir_name, runtime_ignored),
-                    PromptResult::Skipped => {}
-                }
-                println!();
+            let file_paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+            let Some(prompt_result) = self.offer_new_directory(&dir_name, None)? else {
+                // In dry-run mode, mark files as consumed so prefix groups match real runs.
+                moved_files.extend(file_paths);
+                continue;
+            };
+            match prompt_result {
+                PromptResult::Confirmed(target_path) => self.move_group(&target_path, &file_paths, moved_files),
+                PromptResult::SaveToIgnored => Self::save_ignored_group_name(&dir_name, runtime_ignored),
+                PromptResult::Skipped => {}
             }
+            println!();
         }
 
         Ok(())
