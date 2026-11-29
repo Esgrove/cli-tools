@@ -5,7 +5,7 @@
 //! The decision is made from the code before the slash,
 //! and the scanner is told the line is uncertain when neither reading can be ruled out.
 
-use super::scanner::{Backtick, Cursor, LineChars, NormalStep, RE_BLOCK_SCALAR, ScanState, rest_starts_with};
+use super::scanner::{Backtick, Cursor, LineChars, NormalStep, ScanState, opens_block_scalar, rest_starts_with};
 use super::string_syntax::StringSyntax;
 
 /// Preserve subsequent source when an unsupported regex may hide a multiline construct.
@@ -22,7 +22,7 @@ pub(super) fn uncertain_regex(
             && has_unclosed_quote(rest, '"', syntax.backslash_escapes, syntax.doubled_quote_escape)
         || syntax.triple_quotes && (rest.contains("\"\"\"") || rest.contains("'''"))
         || syntax.heredoc && (rest.contains("<<") || !cursor.pending_heredocs.is_empty())
-        || syntax.block_scalars && RE_BLOCK_SCALAR.is_match(rest)
+        || syntax.block_scalars && opens_block_scalar(rest)
     {
         cursor.index = line_length;
         cursor.uncertain = true;

@@ -65,6 +65,9 @@ impl<'a> Docstring<'a> {
     /// Parse the docstring opening on line `index` using the lexical context recorded by `scan`.
     pub(super) fn at_scanned(lines: &[&'a str], index: usize, scan: &LineScan) -> Option<Self> {
         let line = lines.get(index)?;
+        if !may_open_docstring(line) {
+            return None;
+        }
         let captures = RE_DOCSTRING_OPEN.captures(line)?;
         if scan.starts_inside_expression(index) || !starts_statement(lines, index, scan) {
             return None;
@@ -163,6 +166,14 @@ fn starts_statement(lines: &[&str], index: usize, scan: &LineScan) -> bool {
         .map(|(line_index, line)| strip_python_comment(line, line_index, scan))
         .find(|code| !code.trim_start().is_empty());
     previous_code.is_none_or(|code| !code.ends_with(EXPRESSION_CONTINUATIONS) && !code.ends_with(['"', '\'']))
+}
+
+/// Whether the line could open a docstring, checked before running `RE_DOCSTRING_OPEN`.
+///
+/// A docstring opener starts with a string prefix or a quote after its indentation,
+/// so most code lines are ruled out by their first visible character.
+fn may_open_docstring(line: &str) -> bool {
+    line.trim_start().starts_with(['"', '\'', 'r', 'R', 'u', 'U'])
 }
 
 /// Build the replacement line pairs that move docstring quotes sharing a line with prose onto their own line.
@@ -614,5 +625,90 @@ mod test_docstring_quotes {
         assert!(replacements[0].is_some());
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].kind, ViolationKind::DocstringQuotes);
+    }
+}
+
+#[cfg(test)]
+mod test_docstring_openers {
+    use super::*;
+
+    /// The prefix, quote, and indent of the docstring opening on the first of two lines.
+    fn opener(opening: &str) -> Option<(String, String, String)> {
+        let quote = if opening.contains("'''") { "'''" } else { "\"\"\"" };
+        let closing = format!("    {quote}");
+        let lines = [opening, "    More body.", closing.as_str()];
+        Docstring::at(&lines, 0).map(|docstring| {
+            (
+                docstring.indent.to_string(),
+                docstring.string_prefix.to_string(),
+                docstring.quote.to_string(),
+            )
+        })
+    }
+
+    #[test]
+    fn every_string_prefix_opens_a_docstring_with_both_quote_styles() {
+        for prefix in ["", "r", "R", "u", "U"] {
+            for quote in ["\"\"\"", "'''"] {
+                let opening = format!("{prefix}{quote}Summary line.");
+                assert_eq!(
+                    opener(&opening),
+                    Some((String::new(), prefix.to_string(), quote.to_string())),
+                    "{opening:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indented_openers_keep_their_indent() {
+        assert_eq!(
+            opener("    r\"\"\"Summary line."),
+            Some(("    ".to_string(), "r".to_string(), "\"\"\"".to_string()))
+        );
+        assert_eq!(
+            opener("\t\tU'''Summary line."),
+            Some(("\t\t".to_string(), "U".to_string(), "'''".to_string()))
+        );
+        assert_eq!(
+            opener("  \"\"\""),
+            Some(("  ".to_string(), String::new(), "\"\"\"".to_string()))
+        );
+    }
+
+    #[test]
+    fn the_prefilter_accepts_every_line_the_regex_accepts() {
+        let alphabet = ['"', '\'', 'r', 'U', 'b', ' ', '\t', '\u{a0}', 'x', '#'];
+        let mut lines = vec![String::new()];
+        for _ in 0..5 {
+            let longer: Vec<String> = lines
+                .iter()
+                .flat_map(|line| alphabet.iter().map(move |character| format!("{line}{character}")))
+                .collect();
+            for line in &longer {
+                if RE_DOCSTRING_OPEN.is_match(line) {
+                    assert!(may_open_docstring(line), "{line:?}");
+                }
+            }
+            lines = longer;
+        }
+    }
+
+    #[test]
+    fn near_misses_do_not_open_a_docstring() {
+        for opening in [
+            "b\"\"\"Bytes are not a docstring.",
+            "f\"\"\"Neither is a format string.",
+            "rb'''Nor a raw bytes string.",
+            "ur\"\"\"Nor two prefixes.",
+            "\"\"Two quotes only.",
+            "''Two quotes only.",
+            "x = \"\"\"Assigned value.",
+            "# \"\"\" in a comment",
+            "r \"\"\"Space after the prefix.",
+            "",
+        ] {
+            assert_eq!(opener(opening), None, "{opening:?}");
+        }
     }
 }
