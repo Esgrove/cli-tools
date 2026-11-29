@@ -56,6 +56,14 @@ cargo clippy --workspace --all-targets -- -Dwarnings
 cargo test --workspace
 ```
 
+After changing the Python scripts, run the ruff and ty versions locked in `uv.lock` from the repository root:
+
+```shell
+uv run --frozen ruff format
+uv run --frozen ruff check --fix
+uv run --frozen ty check
+```
+
 ### Other commands
 
 ```shell
@@ -364,7 +372,9 @@ A binary only crate keeps its binary in `src/main.rs`.
   - `types.rs` - File entries, volumes, and file change events
     - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, and move matching files
     - `crates/filefind-daemon/` → `filefindd` - Background indexer using NTFS MFT reads, the USN journal,
-      and a file system watcher for other drives
+      and a file system watcher for other drives.
+      Its tests replay sanitized real NTFS data from `tests/fixtures`,
+      which the uv managed Python scripts in `tests/fixtures/capture` capture read-only and build
     - `crates/filefind-tray/` → `filefind-tray` - System tray application that controls the daemon
 - Binary only crates:
     - `crates/div/` → `div` - Print divider comments
