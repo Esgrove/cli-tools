@@ -1297,6 +1297,16 @@ mod test_trailing_other_languages {
     }
 
     #[test]
+    fn shell_backtick_substitution_hides_hashes() {
+        assert_eq!(
+            replacement("echo `date # in backticks` # after", FileKind::Shell),
+            Some(pair("# after", "echo `date # in backticks`"))
+        );
+        let lines = ["x=`printf '%s'", "# inside the substitution`", "y=1 # c"];
+        assert_eq!(replaced_indices(&lines, FileKind::Shell), vec![2]);
+    }
+
+    #[test]
     fn shell_single_quotes_have_no_escapes() {
         assert_eq!(
             replacement("echo 'a\\' # c", FileKind::Shell),

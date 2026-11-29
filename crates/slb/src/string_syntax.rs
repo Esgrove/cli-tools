@@ -222,6 +222,8 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         FileKind::Shell => StringSyntax {
             single_quote_escapes: false,
             escaped_single_quote_prefixes: &['$'],
+            // A backtick command substitution may hold a hash, so it is read as an opaque span.
+            backtick: Backtick::RawString,
             multiline_strings: true,
             marker_needs_leading_space: true,
             heredoc: true,
