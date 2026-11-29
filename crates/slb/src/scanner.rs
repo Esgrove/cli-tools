@@ -37,7 +37,7 @@ const TEMPLATE_SET: ByteSet = ByteSet::new(b"\\`$");
 const BACKTICK_RAW_SET: ByteSet = ByteSet::new(b"`");
 
 /// Matches a YAML block scalar header, including tag and anchor properties.
-pub(super) static RE_BLOCK_SCALAR: LazyLock<Regex> = LazyLock::new(|| {
+static RE_BLOCK_SCALAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|:|(?:^|:\s*)\s*-)\s*(?:(?:!<[^>]+>|[!&][^\s]+)\s+)*[|>](?:[-+]?[1-9]?|[1-9][-+]?)\s*$")
         .expect("Invalid block scalar regex")
 });
@@ -230,6 +230,16 @@ pub(super) fn scan_line_buffered(
     scan_characters(line, state, syntax, characters, true, expression_depth)
 }
 
+/// Whether the text ends in a YAML block scalar header that `RE_BLOCK_SCALAR` matches.
+///
+/// Every header ends in `|` or `>` with an optional indentation and chomping indicator,
+/// so text ending in any other character is ruled out without running the regex.
+pub(super) fn opens_block_scalar(text: &str) -> bool {
+    text.trim_end()
+        .ends_with(|character: char| matches!(character, '|' | '>' | '-' | '+' | '1'..='9'))
+        && RE_BLOCK_SCALAR.is_match(text)
+}
+
 /// Scan the line character by character, starting in a state the line level checks left in place.
 ///
 /// With `skip_ahead`, the cursor jumps over characters that cannot change the state,
@@ -291,7 +301,7 @@ fn scan_characters(
 
 /// State after a line that ends in code, which opens a YAML block scalar when the line introduces one.
 fn normal_line_end_state(line: &str, syntax: &StringSyntax) -> ScanState {
-    if syntax.block_scalars && RE_BLOCK_SCALAR.is_match(line) {
+    if syntax.block_scalars && opens_block_scalar(line) {
         ScanState::InBlockScalar(leading_whitespace(line).chars().count())
     } else {
         ScanState::Normal
@@ -1308,5 +1318,96 @@ mod test_line_chars {
         assert_eq!(view.get(3), Some((3, 'é')));
         assert_eq!(view.get(4), Some((5, ' ')));
         assert_eq!(view.index_at_byte(0, 6), 5);
+    }
+}
+
+#[cfg(test)]
+mod test_block_scalar_openers {
+    use super::super::file_kind::FileKind;
+    use super::super::string_syntax::string_syntax;
+    use super::*;
+
+    /// Lines that open a YAML block scalar, with the indent the scalar is measured from.
+    const OPENERS: [(&str, usize); 16] = [
+        ("key: |", 0),
+        ("key: >", 0),
+        ("|-", 0),
+        ("|", 0),
+        (">2+", 0),
+        ("|+1", 0),
+        ("|+1   ", 0),
+        ("|+1\t", 0),
+        ("|+1 \t ", 0),
+        ("key: |9-", 0),
+        ("  nested: >-", 2),
+        ("    - |", 4),
+        ("- >", 0),
+        ("key: !tag |", 0),
+        ("key: &anchor >+", 0),
+        ("key:|\u{a0}", 0),
+    ];
+
+    /// Lines that look close to a block scalar opener without being one.
+    const NEAR_MISSES: [&str; 14] = [
+        "key: value",
+        "key: |x",
+        "key: | text",
+        "key: |0",
+        "key: |10",
+        "key: |++",
+        "a | b |c",
+        "value || other",
+        "key: >>",
+        "plain text -",
+        "key: -1",
+        "key: 'quoted |'",
+        "",
+        "   ",
+    ];
+
+    fn end_state(line: &str) -> ScanState {
+        let syntax = string_syntax(FileKind::Yaml).expect("YAML should have a string syntax");
+        normal_line_end_state(line, &syntax)
+    }
+
+    #[test]
+    fn block_scalar_openers_open_a_block_scalar() {
+        for (line, indent) in OPENERS {
+            assert_eq!(end_state(line), ScanState::InBlockScalar(indent), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn near_misses_stay_normal() {
+        for line in NEAR_MISSES {
+            assert_eq!(end_state(line), ScanState::Normal, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_prefilter_agrees_with_the_regex() {
+        for line in OPENERS.iter().map(|(line, _)| *line).chain(NEAR_MISSES) {
+            assert_eq!(opens_block_scalar(line), RE_BLOCK_SCALAR.is_match(line), "{line:?}");
+        }
+        let alphabet = [':', '|', '>', '-', '+', '1', '0', ' ', '\t', 'a', '!', '\u{a0}'];
+        let mut lines = vec![String::new()];
+        for _ in 0..4 {
+            let longer: Vec<String> = lines
+                .iter()
+                .flat_map(|line| alphabet.iter().map(move |character| format!("{line}{character}")))
+                .collect();
+            for line in &longer {
+                assert_eq!(opens_block_scalar(line), RE_BLOCK_SCALAR.is_match(line), "{line:?}");
+            }
+            lines = longer;
+        }
+    }
+
+    #[test]
+    fn languages_without_block_scalars_stay_normal() {
+        let syntax = string_syntax(FileKind::Python).expect("Python should have a string syntax");
+        for (line, _) in OPENERS {
+            assert_eq!(normal_line_end_state(line, &syntax), ScanState::Normal, "{line:?}");
+        }
     }
 }
