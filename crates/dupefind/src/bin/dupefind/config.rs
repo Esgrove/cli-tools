@@ -43,19 +43,30 @@ pub struct DupeConfig {
 /// Final config created from CLI arguments and user config file.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Print debug output such as the extensions and patterns in use.
     pub(crate) debug: bool,
+    /// Only print the changes without moving files.
     pub(crate) dryrun: bool,
+    /// Normalized file extensions to include.
     pub(crate) extensions: Vec<String>,
+    /// Compare file contents using BLAKE3 hashes.
     pub(crate) hash_compare: bool,
+    /// Group duplicates only by exact BLAKE3 content hash.
     pub(crate) hash_only: bool,
+    /// Skip the shared scan and hash caches.
     pub(crate) no_cache: bool,
     /// Pattern match texts to ignore (case-insensitive).
     /// Groups whose display name matches any of these strings will be skipped.
     pub(crate) ignore_matches: Vec<String>,
+    /// Move every duplicate except the best file of each group to a "Duplicates" directory.
     pub(crate) move_files: bool,
+    /// Compiled identifier patterns from the config file and the command line.
     pub(crate) patterns: Vec<Regex>,
+    /// Lowercased prefixes to ignore when matching file names.
     pub(crate) prefix_ignores: Vec<String>,
+    /// Recurse into subdirectories.
     pub(crate) recurse: bool,
+    /// Print verbose output.
     pub(crate) verbose: bool,
 }
 

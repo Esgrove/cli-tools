@@ -74,12 +74,21 @@ pub struct VideoConvertConfig {
 pub struct Config {
     /// Options passed to the converter.
     pub(crate) options: ConvertOptions,
+    /// Convert every known video type, from `--all` or the `convert_all_types` config option.
     pub(crate) convert_all: bool,
+    /// Convert only the non-MP4 video types, from `--other` or the `convert_other_types` config option.
     pub(crate) convert_other: bool,
+    /// Whether the extensions were chosen on the command line or in the config file,
+    /// so the pending file listing filters by them.
     pub(crate) explicit_extensions: bool,
+    /// Whether input paths were given on the command line,
+    /// so the pending file listing filters by them.
     pub(crate) explicit_paths: bool,
+    /// Database command to run instead of a conversion run.
     pub(crate) database_mode: Option<DatabaseMode>,
+    /// Maximum number of pending files to list.
     pub(crate) display_limit: Option<usize>,
+    /// Print verbose output.
     pub(crate) verbose: bool,
 }
 

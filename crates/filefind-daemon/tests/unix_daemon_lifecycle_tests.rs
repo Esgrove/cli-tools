@@ -24,10 +24,15 @@ struct ChildGuard {
 struct DaemonSandbox {
     /// Short private directory under `/tmp` so Unix domain socket paths stay well under 104 bytes on macOS.
     runtime_dir: TempDir,
+    /// First indexed root.
     root_a: TempTree,
+    /// Second indexed root, kept separate from the first.
     root_b: TempTree,
+    /// Private `filefind.toml` passed to the daemon.
     config_path: PathBuf,
+    /// Private index database passed to the daemon.
     database_path: PathBuf,
+    /// Private IPC socket path inside the runtime directory.
     socket_path: PathBuf,
 }
 

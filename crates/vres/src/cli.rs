@@ -32,7 +32,9 @@ const PROGRESS_BAR_TEMPLATE: &str = "[{elapsed_precise}] {bar:80.magenta/blue} {
 /// Counts of successful and failed operations, excluding intentional skips.
 #[derive(Default)]
 struct OperationCounts {
+    /// Number of operations that succeeded.
     succeeded: usize,
+    /// Number of operations that failed.
     failed: usize,
     /// Completed renames and deletions, for updating file indexes afterwards.
     changes: Vec<PathChange>,
@@ -150,8 +152,6 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Rename video files to include their resolution label in the filename.
-///
 /// Parse the displayed resolution from ffprobe `key=value` output such as "width=1920\nheight=1080\n".
 ///
 /// A rotated video reports its stored dimensions with a rotation, which is applied here.
@@ -164,6 +164,8 @@ pub fn parse_ffprobe_output(output: &[u8]) -> anyhow::Result<Resolution> {
     parse_display_resolution(&text).ok_or_else(|| anyhow!("Missing width or height in ffprobe output: {text:?}"))
 }
 
+/// Rename video files to include their resolution label in the filename.
+///
 /// Files that already have the correct label or are actively locked by another tool are skipped.
 /// Errors during renaming are printed and do not stop processing of remaining files.
 fn add_resolution_labels(

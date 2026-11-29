@@ -70,8 +70,11 @@ pub struct ThumbnailConfig {
 /// Final config combined from CLI arguments and user config file.
 #[derive(Debug)]
 pub struct Config {
+    /// Number of grid columns for landscape videos.
     pub(crate) cols_landscape: u32,
+    /// Number of grid columns for portrait videos.
     pub(crate) cols_portrait: u32,
+    /// Print the commands without running them.
     pub(crate) dryrun: bool,
     /// Optional custom font file path overriding the OS default.
     pub(crate) font: Option<PathBuf>,
@@ -81,14 +84,23 @@ pub struct Config {
     pub(crate) jobs: usize,
     /// Skip reading or writing the shared scan cache.
     pub(crate) no_cache: bool,
+    /// Overwrite existing thumbnail files.
     pub(crate) overwrite: bool,
+    /// Padding between tiles in pixels for landscape videos.
     pub(crate) padding_landscape: u32,
+    /// Padding between tiles in pixels for portrait videos.
     pub(crate) padding_portrait: u32,
+    /// JPEG quality from 1 to 31, where lower is better.
     pub(crate) quality: u32,
+    /// Recurse into subdirectories.
     pub(crate) recurse: bool,
+    /// Number of grid rows for landscape videos.
     pub(crate) rows_landscape: u32,
+    /// Number of grid rows for portrait videos.
     pub(crate) rows_portrait: u32,
+    /// Thumbnail tile width in pixels.
     pub(crate) scale_width: u32,
+    /// Print verbose output.
     pub(crate) verbose: bool,
 }
 
