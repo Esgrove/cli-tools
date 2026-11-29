@@ -129,6 +129,7 @@ cargo bench --bench lib
 cargo bench --bench resolution
 cargo bench --bench semantic_line_breaks
 cargo bench --bench simd
+cargo bench --bench subtitle_matching
 
 # Run benchmarks matching a filter pattern.
 # Criterion arguments need --bench, since the library test harnesses reject them.
@@ -175,6 +176,8 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/slb/benches/semantic_line_breaks.rs` - Prose tokenizing, boundary detection, paragraph reflow,
   comment scanning, whole file checking and formatting, and checking every source of this repository
+- `crates/vconvert/benches/subtitle_matching.rs` - Movie subtitle scoring,
+  and matching 500 generated subtitles to 5000 generated videos in 100 directories
 
 ### SIMD benchmarks
 

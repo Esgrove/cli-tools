@@ -63,12 +63,17 @@ toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+criterion = { workspace = true }
 filefind-common = { workspace = true, features = ["test-support"] }
 toml = { workspace = true }
 
 [[test]]
 name = "vconvert_cli_tests"
 required-features = ["cli"]
+
+[[bench]]
+name = "subtitle_matching"
+harness = false
 
 [lints]
 workspace = true
