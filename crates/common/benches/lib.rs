@@ -7,8 +7,8 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 use cli_tools_common::{
-    append_extension_to_path, color_diff, colorize_bool, format_duration, format_duration_seconds, format_size,
-    get_normalized_dir_name, get_normalized_file_name_and_extension, insert_suffix_before_extension,
+    NameFilter, append_extension_to_path, color_diff, colorize_bool, format_duration, format_duration_seconds,
+    format_size, get_normalized_dir_name, get_normalized_file_name_and_extension, insert_suffix_before_extension,
     is_system_directory_path, show_diff,
 };
 
@@ -248,6 +248,24 @@ fn bench_is_system_directory_path(criterion: &mut Criterion) {
     group.finish();
 }
 
+fn bench_name_filter(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("name_filter");
+    let include: Vec<String> = ["*.mp4", "*.{mkv,avi}", "[ab]?_clip*", "trailer"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let exclude: Vec<String> = ["*sample*", "draft", "*.part"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+
+    group.bench_function("new_globs_and_substrings", |bencher| {
+        bencher.iter(|| NameFilter::new(black_box(&include), black_box(&exclude)));
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_format_size,
@@ -260,6 +278,7 @@ criterion_group!(
     bench_get_normalized_file_name_and_extension,
     bench_get_normalized_dir_name,
     bench_is_system_directory_path,
+    bench_name_filter,
 );
 
 criterion_main!(benches);
