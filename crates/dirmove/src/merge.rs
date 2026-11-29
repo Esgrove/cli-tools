@@ -294,7 +294,15 @@ fn move_directory_with(
         None
     };
 
-    if rename_source(source, target).is_err() {
+    if let Err(rename_error) = rename_source(source, target) {
+        // Only a move to another device needs a copy.
+        // Any other failure, such as a file held open by another program, leaves everything in place.
+        if !crate::mover::is_cross_device_error(&rename_error) {
+            if let Some(backup_path) = backup {
+                let _ = std::fs::rename(&backup_path, target);
+            }
+            return Err(rename_error.into());
+        }
         // Copy into a fresh temporary sibling directory so a failed copy never deletes an existing target.
         let temp_target = cli_tools_common::unique_sibling_path(target, "dirmove-copy-tmp");
         if let Err(error) = cli_tools_common::copy_dir_recursive(source, &temp_target) {
@@ -1206,6 +1214,36 @@ mod test_directory_move_cleanup {
             io::ErrorKind::NotFound
         );
         assert_eq!(tree.snapshot(), ["target: previous destination"]);
+    }
+
+    #[test]
+    fn only_copies_when_the_rename_crosses_devices() {
+        for overwrite in [false, true] {
+            let tree = TempTree::new();
+            tree.file_with("source/locked.mkv", "held open by another program");
+            if overwrite {
+                tree.file_with("target", "previous destination");
+            }
+
+            let error = move_directory_with(
+                &tree.join("source"),
+                &tree.join("target"),
+                overwrite,
+                |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+                |_| panic!("the source must not be removed after a failed rename"),
+            )
+            .expect_err("a rename that is denied should fail the move");
+
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let mut expected = vec!["source/", "source/locked.mkv: held open by another program"];
+            if overwrite {
+                expected.push("target: previous destination");
+            }
+            assert_eq!(tree.snapshot(), expected);
+        }
     }
 
     #[test]

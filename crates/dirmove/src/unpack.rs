@@ -435,7 +435,7 @@ impl Unpacker {
 
     /// Move an entire directory to a new location.
     ///
-    /// Tries a rename first, and falls back to a recursive copy and removal for cross-device moves.
+    /// Tries a rename first, and falls back to a recursive copy and removal only for cross-device moves.
     /// The parent of the source is recorded in `touched_directories`.
     fn move_directory(
         &self,
@@ -467,7 +467,7 @@ impl Unpacker {
 
     /// Move a single file, creating the target directory if needed.
     ///
-    /// Tries a rename first, and falls back to a copy and removal for cross-device moves.
+    /// Tries a rename first, and falls back to a copy and removal only for cross-device moves.
     /// The source and target parents are recorded in `touched_directories`.
     fn move_file(
         &self,
@@ -492,7 +492,10 @@ impl Unpacker {
             touched_directories.insert(source_parent.to_path_buf());
         }
 
-        if std::fs::rename(source, target).is_err() {
+        if let Err(rename_error) = std::fs::rename(source, target) {
+            if !crate::mover::is_cross_device_error(&rename_error) {
+                return Err(rename_error.into());
+            }
             copy_file_via_temp_and_remove(source, target)?;
         }
 
