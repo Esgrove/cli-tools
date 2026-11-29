@@ -5,7 +5,7 @@
 //! `NormalizedFilename` maps a normalized name match back to the byte range in the original file name,
 //! so callers can highlight the matched part.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -284,7 +284,8 @@ impl<'a> DirectoryMatcher<'a> {
     ///
     /// When several destination directories match, the same priority as file matching is used:
     /// deeper nested output directories first, then longer directory names.
-    /// A source directory never matches itself.
+    /// A source directory never matches itself,
+    /// and a directory that is merged away never also receives a merge in the same pass.
     /// Returns each matched destination with its source directories, sorted by destination name.
     ///
     /// # Errors
@@ -296,16 +297,26 @@ impl<'a> DirectoryMatcher<'a> {
     ) -> Result<Vec<(&'directories DirectoryInfo, Vec<PathBuf>)>> {
         let directory_indices = self.sorted_directory_indices(directories);
         let mut matches: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
+        // A directory is either merged away or receives merges, never both,
+        // so two directories with the same name merge in one direction only.
+        let mut merge_sources: HashSet<PathBuf> = HashSet::new();
+        let mut merge_targets: HashSet<PathBuf> = HashSet::new();
 
         for source_directory in source_directories {
+            if merge_targets.contains(&source_directory) {
+                continue;
+            }
             let source_name = DirectoryInfo::new(source_directory.clone()).name;
             for &directory_index in &directory_indices {
                 let target_directory = directories
                     .get(directory_index)
                     .ok_or_else(|| anyhow::anyhow!("Directory match index {directory_index} is out of bounds"))?;
                 if source_name == target_directory.name
+                    && !merge_sources.contains(&target_directory.path)
                     && !cli_tools_common::paths_refer_to_same_file(&source_directory, &target_directory.path)
                 {
+                    merge_targets.insert(target_directory.path.clone());
+                    merge_sources.insert(source_directory.clone());
                     matches.entry(directory_index).or_default().push(source_directory);
                     break;
                 }
@@ -1136,6 +1147,26 @@ mod test_match_input_directories {
             .unwrap();
 
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn two_directories_with_the_same_name_merge_in_one_direction_only() {
+        let temp_directory = tempfile::TempDir::new().unwrap();
+        let dotted = temp_directory.path().join("Show.Name");
+        let spaced = temp_directory.path().join("Show Name");
+        std::fs::create_dir_all(&dotted).unwrap();
+        std::fs::create_dir_all(&spaced).unwrap();
+        let directories = vec![DirectoryInfo::new(dotted.clone()), DirectoryInfo::new(spaced.clone())];
+
+        let groups = Fixture::default()
+            .matcher()
+            .match_input_directories(vec![dotted, spaced], &directories)
+            .unwrap();
+
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let (target, sources) = &groups[0];
+        assert_eq!(sources.len(), 1);
+        assert_ne!(sources[0], target.path);
     }
 
     #[test]

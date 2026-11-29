@@ -321,9 +321,19 @@ impl DirMove {
             return Ok(());
         }
 
-        if !self.config.files_only {
+        let remaining_directories: Vec<DirectoryInfo>;
+        let directories = if self.config.files_only {
+            directories
+        } else {
             self.move_input_directories_to_matching_output(directories)?;
-        }
+            // Merged source directories are removed, so files must not be matched to them anymore.
+            remaining_directories = directories
+                .iter()
+                .filter(|directory| self.config.dryrun || directory.path.is_dir())
+                .cloned()
+                .collect();
+            &remaining_directories
+        };
 
         let files_in_root = self.scanner().collect_files()?;
         if files_in_root.is_empty() {

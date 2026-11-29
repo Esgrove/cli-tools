@@ -502,3 +502,29 @@ fn force_move_of_hard_linked_file_removes_source_and_updates_index() {
         vec!["Library/Show Alpha", "Library/Show Alpha/Show.Alpha.S01E01.mkv",]
     );
 }
+
+#[test]
+fn two_directories_with_the_same_name_end_up_merged_into_one() {
+    let tree = TempTree::new();
+    tree.file_with("Library/Show.Name/a.mkv", "a");
+    tree.file_with("Library/Show Name/b.mkv", "b");
+    tree.file_with("Library/Show.Name.S01E01.mkv", "episode");
+    let home = TempTree::new();
+
+    let output = run_dirmove(home.path(), &["--auto"], &tree.join("Library"));
+
+    assert_success(&output);
+    let snapshot = tree.snapshot();
+    let directories: Vec<&String> = snapshot
+        .iter()
+        .filter(|entry| entry.ends_with('/') && entry.as_str() != "Library/")
+        .collect();
+    assert_eq!(directories.len(), 1, "{snapshot:?}\n{}", stdout(&output));
+    let show = directories[0];
+    for content in ["a.mkv: a", "b.mkv: b", "Show.Name.S01E01.mkv: episode"] {
+        assert!(
+            snapshot.contains(&format!("{show}{content}")),
+            "{content} missing from {show}: {snapshot:?}"
+        );
+    }
+}
