@@ -760,7 +760,7 @@ Options:
   -f, --fix             Move misplaced items into place
   -x, --exclude <PATH>  Skip paths containing this directory or file path, in addition to "target"
   -n, --no-ignore       Do not skip paths ignored by git
-  -q, --quiet           Only print the summary
+  -q, --quiet           Only print violations and errors
   -v, --verbose         Print every processed file
   -h, --help            Print help
   -V, --version         Print version

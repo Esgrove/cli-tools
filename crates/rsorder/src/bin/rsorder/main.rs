@@ -45,7 +45,7 @@ pub struct Args {
     #[arg(short, long)]
     no_ignore: bool,
 
-    /// Only print the summary
+    /// Only print violations and errors
     #[arg(short, long, conflicts_with = "verbose")]
     quiet: bool,
 

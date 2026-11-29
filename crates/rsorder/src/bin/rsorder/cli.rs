@@ -29,6 +29,7 @@ enum FileOutcome {
 
 /// Check or fix every Rust file under the configured paths and print the results.
 ///
+/// Quiet mode prints only the violations and the errors, without the summary or the fixed files.
 /// Returns exit code 1 when the check finds violations or any file fails, and success otherwise.
 ///
 /// # Errors
@@ -51,10 +52,8 @@ pub fn run(config: &Config) -> Result<ExitCode> {
                     files_with_violations += 1;
                     violation_count += violations.len();
                 }
-                if !config.quiet {
-                    for violation in violations {
-                        println!("{}:{}: {violation}", display_path.bold(), violation.line);
-                    }
+                for violation in violations {
+                    println!("{}:{}: {violation}", display_path.bold(), violation.line);
                 }
             }
             FileOutcome::Fixed(changed) => {
@@ -71,8 +70,35 @@ pub fn run(config: &Config) -> Result<ExitCode> {
             }
         }
     }
-    let checked = count_label(files.len(), "file", "files");
-    if config.fix {
+    if !config.quiet {
+        print_summary(
+            files.len(),
+            violation_count,
+            files_with_violations,
+            fixed_count,
+            config.fix,
+        );
+        if failed_count > 0 {
+            print_error!("{} could not be processed", count_label(failed_count, "file", "files"));
+        }
+    }
+    Ok(if failed_count > 0 || violation_count > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// Print the summary line of a check or fix run.
+fn print_summary(
+    file_count: usize,
+    violation_count: usize,
+    files_with_violations: usize,
+    fixed_count: usize,
+    fix: bool,
+) {
+    let checked = count_label(file_count, "file", "files");
+    if fix {
         println!("Checked {checked}, fixed {}", count_label(fixed_count, "file", "files"));
     } else if violation_count == 0 {
         println!("{}", format!("Checked {checked}, no violations").green());
@@ -87,14 +113,6 @@ pub fn run(config: &Config) -> Result<ExitCode> {
             .red()
         );
     }
-    if failed_count > 0 {
-        print_error!("{} could not be processed", count_label(failed_count, "file", "files"));
-    }
-    Ok(if failed_count > 0 || violation_count > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
 }
 
 /// Check or fix one file.
