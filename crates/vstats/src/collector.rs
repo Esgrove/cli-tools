@@ -218,9 +218,23 @@ fn probe_files_with_cache(files: Vec<PathBuf>, root: &Path, cache: Option<&mut S
     let mut probed_files = Vec::with_capacity(files.len());
     let mut cache_misses: Vec<ProbeCandidate> = Vec::new();
 
-    for path in files {
-        let name = cli_tools_common::get_relative_path_or_filename(&path, root);
-        let fingerprint = fingerprint_file(&path).ok();
+    // Fingerprint every file and build its display name in parallel first, since each fingerprint reads file metadata.
+    // The collected list keeps the input order for the cache lookup below.
+    let fingerprinted: Vec<ProbeCandidate> = files
+        .into_par_iter()
+        .map(|path| ProbeCandidate {
+            display_name: cli_tools_common::get_relative_path_or_filename(&path, root),
+            fingerprint: fingerprint_file(&path).ok(),
+            path,
+        })
+        .collect();
+
+    for ProbeCandidate {
+        path,
+        display_name: name,
+        fingerprint,
+    } in fingerprinted
+    {
         if let (Some(path_str), Some(fingerprint)) = (path.to_str(), fingerprint)
             && let Some(cached) = cached_entries.get(path_str)
             && cached.is_current(&fingerprint)
