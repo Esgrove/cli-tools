@@ -61,6 +61,14 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 #[cfg_attr(not(test), allow(dead_code))]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x02;
 
+/// MFT file reference number of the volume root directory.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ROOT_REFERENCE: u64 = 5;
+
+/// Maximum number of ancestors visited while building one full path.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_PATH_DEPTH: usize = 256;
+
 /// MFT scanner for indexing NTFS volumes.
 pub struct MftScanner {
     /// Drive letter (e.g., "C").
@@ -97,6 +105,31 @@ struct MftEntry {
 
     /// Whether this is a directory.
     is_directory: bool,
+}
+
+/// Memo of resolved directory paths used to build the full path of every MFT entry.
+///
+/// Each parent directory is resolved once, so building a path is one lookup and one concatenation
+/// instead of a walk over every ancestor.
+/// The paths match [`MftScanner::build_full_path`], which stays the fallback for cycles and over deep chains.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct DirectoryPathMemo<'a> {
+    /// Every MFT entry by file reference number.
+    ref_map: &'a HashMap<u64, &'a MftEntry>,
+    /// Resolved ancestor path by directory reference number, or `None` when the chain never reaches the root.
+    resolved: HashMap<u64, Option<ResolvedDirectory>>,
+    /// Directory references waiting to be resolved, reused between lookups.
+    pending: Vec<u64>,
+}
+
+/// The ancestor path of one directory as [`MftScanner::build_full_path`] would build it for a child.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ResolvedDirectory {
+    /// The non-empty names from the root down to this directory joined with backslashes, without the drive prefix.
+    path: String,
+    /// Number of ancestors a child walks through this directory until its chain ends.
+    walk_length: usize,
 }
 
 impl MftScanner {
@@ -535,14 +568,13 @@ impl MftScanner {
         lowercase_filters: &[String],
         file_size: impl Fn(&str) -> u64,
     ) -> Vec<FileEntry> {
-        // Root directory reference number is 5
-        const ROOT_REF: u64 = 5;
-
         // Build a map of file reference -> entry for path resolution
         let mut ref_to_entry: HashMap<u64, &MftEntry> = HashMap::with_capacity(mft_entries.len());
         for entry in mft_entries {
             ref_to_entry.insert(entry.file_reference, entry);
         }
+        let directory_count = mft_entries.iter().filter(|entry| entry.is_directory).count();
+        let mut path_memo = DirectoryPathMemo::new(&ref_to_entry, directory_count);
 
         let mut file_entries = Vec::with_capacity(mft_entries.len());
         let volume_id = 0i64;
@@ -553,8 +585,8 @@ impl MftScanner {
                 continue;
             }
 
-            // Build full path by walking up the directory tree
-            let full_path = self.build_full_path(entry, &ref_to_entry, ROOT_REF);
+            // Build full path from the memoized parent directory path
+            let full_path = path_memo.full_path(self, entry);
 
             // Skip system directories that should never be indexed
             if IGNORED_PATH_PATTERNS.iter().any(|pattern| full_path.contains(pattern)) {
@@ -596,13 +628,11 @@ impl MftScanner {
     /// Build the full path for an entry by walking up the directory tree.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn build_full_path(&self, entry: &MftEntry, ref_map: &HashMap<u64, &MftEntry>, root_ref: u64) -> String {
-        const MAX_DEPTH: usize = 256;
-
         let mut path_parts: Vec<&str> = vec![entry.name.as_str()];
         let mut current_ref = entry.parent_reference;
         let mut depth = 0;
 
-        while current_ref != root_ref && depth < MAX_DEPTH {
+        while current_ref != root_ref && depth < MAX_PATH_DEPTH {
             if let Some(parent) = ref_map.get(&current_ref) {
                 if !parent.name.is_empty() {
                     path_parts.push(parent.name.as_str());
@@ -626,6 +656,101 @@ impl MftScanner {
             full_path.push_str(part);
         }
         full_path
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<'a> DirectoryPathMemo<'a> {
+    /// Create an empty memo over `ref_map` with room for `directory_count` directories.
+    fn new(ref_map: &'a HashMap<u64, &'a MftEntry>, directory_count: usize) -> Self {
+        Self {
+            ref_map,
+            resolved: HashMap::with_capacity(directory_count),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Build the full path of `entry`, identical to [`MftScanner::build_full_path`] with the root reference.
+    fn full_path(&mut self, scanner: &MftScanner, entry: &MftEntry) -> String {
+        let parent_reference = entry.parent_reference;
+        if parent_reference == ROOT_REFERENCE || !self.ref_map.contains_key(&parent_reference) {
+            return join_drive_path(scanner.drive_letter, "", &entry.name);
+        }
+        let ref_map = self.ref_map;
+        self.resolve(parent_reference)
+            .filter(|parent| parent.walk_length <= MAX_PATH_DEPTH)
+            .map_or_else(
+                || scanner.build_full_path(entry, ref_map, ROOT_REFERENCE),
+                |parent| join_drive_path(scanner.drive_letter, &parent.path, &entry.name),
+            )
+    }
+
+    /// Resolve the ancestor path of the directory `reference`, which must be in the reference map.
+    ///
+    /// Walks up iteratively until it reaches the root, a missing parent, or a resolved directory,
+    /// then resolves every directory on the way back down.
+    /// A cycle marks every directory on the walk unresolvable,
+    /// and a walk longer than the depth limit gives up without memoizing anything.
+    fn resolve(&mut self, reference: u64) -> Option<&ResolvedDirectory> {
+        if !self.resolved.contains_key(&reference) {
+            self.resolve_uncached(reference);
+        }
+        self.resolved.get(&reference).and_then(Option::as_ref)
+    }
+
+    /// Walk up from the unresolved directory `reference` and memoize the directories on the walk.
+    fn resolve_uncached(&mut self, reference: u64) {
+        self.pending.clear();
+        let mut current = reference;
+        let base = loop {
+            if current == ROOT_REFERENCE {
+                break Some(ResolvedDirectory {
+                    path: String::new(),
+                    walk_length: 0,
+                });
+            }
+            if let Some(resolved) = self.resolved.get(&current) {
+                break resolved.clone();
+            }
+            let Some(entry) = self.ref_map.get(&current) else {
+                break Some(ResolvedDirectory {
+                    path: String::new(),
+                    walk_length: 0,
+                });
+            };
+            if self.pending.contains(&current) {
+                break None;
+            }
+            if self.pending.len() > MAX_PATH_DEPTH {
+                return;
+            }
+            self.pending.push(current);
+            current = entry.parent_reference;
+        };
+
+        let mut parent = base;
+        while let Some(directory_reference) = self.pending.pop() {
+            let resolved = parent.as_ref().and_then(|parent_directory| {
+                let name = self.ref_map.get(&directory_reference)?.name.as_str();
+                let path = if name.is_empty() {
+                    parent_directory.path.clone()
+                } else if parent_directory.path.is_empty() {
+                    name.to_string()
+                } else {
+                    let mut path = String::with_capacity(parent_directory.path.len() + 1 + name.len());
+                    path.push_str(&parent_directory.path);
+                    path.push('\\');
+                    path.push_str(name);
+                    path
+                };
+                Some(ResolvedDirectory {
+                    path,
+                    walk_length: parent_directory.walk_length + 1,
+                })
+            });
+            self.resolved.insert(directory_reference, resolved.clone());
+            parent = resolved;
+        }
     }
 }
 
@@ -681,6 +806,20 @@ pub fn detect_ntfs_volumes() -> Vec<char> {
 #[cfg(not(windows))]
 pub const fn detect_ntfs_volumes() -> Vec<char> {
     Vec::new()
+}
+
+/// Join the drive prefix, an ancestor path without the drive, and an entry name with backslashes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn join_drive_path(drive_letter: char, ancestor_path: &str, name: &str) -> String {
+    let mut full_path = String::with_capacity(drive_letter.len_utf8() + 3 + ancestor_path.len() + name.len());
+    full_path.push(drive_letter);
+    full_path.push_str(":\\");
+    if !ancestor_path.is_empty() {
+        full_path.push_str(ancestor_path);
+        full_path.push('\\');
+    }
+    full_path.push_str(name);
+    full_path
 }
 
 #[cfg(test)]
@@ -1941,5 +2080,235 @@ mod test_resolve_entries {
         let entries = vec![make_entry(30, 5, "Över", true), make_entry(100, 30, "日本.txt", false)];
         let (resolved, _) = resolve_recording_sizes('C', &entries, &["c:\\över"]);
         assert_eq!(paths(&resolved), vec!["C:\\Över", "C:\\Över\\日本.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod test_full_path_walk_limits {
+    use super::tests::{make_entry, make_test_scanner};
+    use super::*;
+
+    pub(super) fn reference_map(entries: &[MftEntry]) -> HashMap<u64, &MftEntry> {
+        entries.iter().map(|entry| (entry.file_reference, entry)).collect()
+    }
+
+    /// A chain of `length` directories under the root, named "d0" to "d{length - 1}", with references from 1000.
+    pub(super) fn directory_chain(length: u64) -> Vec<MftEntry> {
+        (0..length)
+            .map(|index| {
+                let parent = if index == 0 { 5 } else { 1000 + index - 1 };
+                make_entry(1000 + index, parent, &format!("d{index}"), true)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_node_cycle_walks_until_the_depth_limit() {
+        let scanner = make_test_scanner('C');
+        let entries = vec![
+            make_entry(10, 11, "a", true),
+            make_entry(11, 10, "b", true),
+            make_entry(100, 10, "file.txt", false),
+        ];
+        let map = reference_map(&entries);
+        let path = scanner.build_full_path(&entries[2], &map, 5);
+        assert!(path.starts_with("C:\\"));
+        assert!(path.ends_with("\\a\\file.txt"));
+        assert_eq!(path.matches('\\').count(), 1 + 256);
+    }
+
+    #[test]
+    fn chain_deeper_than_the_limit_is_truncated_at_the_top() {
+        let scanner = make_test_scanner('C');
+        let mut entries = directory_chain(300);
+        entries.push(make_entry(1, 1299, "leaf.txt", false));
+        let map = reference_map(&entries);
+        let path = scanner.build_full_path(entries.last().unwrap(), &map, 5);
+        assert!(path.starts_with("C:\\d44\\d45\\"));
+        assert!(path.ends_with("\\d299\\leaf.txt"));
+    }
+
+    #[test]
+    fn chain_at_the_limit_is_complete() {
+        let scanner = make_test_scanner('C');
+        let mut entries = directory_chain(256);
+        entries.push(make_entry(1, 1255, "leaf.txt", false));
+        let map = reference_map(&entries);
+        let path = scanner.build_full_path(entries.last().unwrap(), &map, 5);
+        assert!(path.starts_with("C:\\d0\\d1\\"));
+        assert!(path.ends_with("\\d255\\leaf.txt"));
+    }
+}
+
+#[cfg(test)]
+mod test_directory_path_memo {
+    use super::test_full_path_walk_limits::{directory_chain, reference_map};
+    use super::tests::{make_entry, make_test_scanner};
+    use super::*;
+
+    /// Build every entry path through the memo and assert it equals the uncached walk.
+    fn memoized_paths(drive_letter: char, entries: &[MftEntry]) -> Vec<String> {
+        let scanner = make_test_scanner(drive_letter);
+        let map = reference_map(entries);
+        let mut memo = DirectoryPathMemo::new(&map, entries.len());
+        entries
+            .iter()
+            .map(|entry| {
+                let memoized = memo.full_path(&scanner, entry);
+                assert_eq!(
+                    memoized,
+                    scanner.build_full_path(entry, &map, ROOT_REFERENCE),
+                    "reference {}",
+                    entry.file_reference
+                );
+                memoized
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deep_nesting() {
+        let mut entries = directory_chain(40);
+        entries.push(make_entry(1, 1039, "leaf.txt", false));
+        let paths = memoized_paths('C', &entries);
+        assert!(paths.last().unwrap().starts_with("C:\\d0\\d1\\d2\\"));
+        assert!(paths.last().unwrap().ends_with("\\d39\\leaf.txt"));
+    }
+
+    #[test]
+    fn siblings_share_their_parents() {
+        let entries = vec![
+            make_entry(30, 5, "Users", true),
+            make_entry(40, 30, "John", true),
+            make_entry(100, 40, "a.txt", false),
+            make_entry(101, 40, "b.txt", false),
+            make_entry(41, 30, "Jane", true),
+            make_entry(102, 41, "c.txt", false),
+            make_entry(103, 5, "top.txt", false),
+        ];
+        let paths = memoized_paths('D', &entries);
+        assert_eq!(
+            paths,
+            vec![
+                "D:\\Users",
+                "D:\\Users\\John",
+                "D:\\Users\\John\\a.txt",
+                "D:\\Users\\John\\b.txt",
+                "D:\\Users\\Jane",
+                "D:\\Users\\Jane\\c.txt",
+                "D:\\top.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn children_resolved_before_their_parents_entry() {
+        let entries = vec![
+            make_entry(100, 40, "a.txt", false),
+            make_entry(40, 30, "John", true),
+            make_entry(30, 5, "Users", true),
+        ];
+        let paths = memoized_paths('C', &entries);
+        assert_eq!(paths, vec!["C:\\Users\\John\\a.txt", "C:\\Users\\John", "C:\\Users"]);
+    }
+
+    #[test]
+    fn missing_parent_ends_the_walk() {
+        let entries = vec![
+            make_entry(30, 999, "Lost", true),
+            make_entry(100, 30, "a.txt", false),
+            make_entry(101, 998, "orphan.txt", false),
+        ];
+        let paths = memoized_paths('C', &entries);
+        assert_eq!(paths, vec!["C:\\Lost", "C:\\Lost\\a.txt", "C:\\orphan.txt"]);
+    }
+
+    #[test]
+    fn empty_named_parent_is_skipped() {
+        let entries = vec![
+            make_entry(30, 5, "Top", true),
+            make_entry(31, 30, "", true),
+            make_entry(32, 31, "Inner", true),
+            make_entry(100, 32, "a.txt", false),
+            make_entry(101, 31, "b.txt", false),
+        ];
+        let paths = memoized_paths('C', &entries);
+        assert_eq!(paths[3], "C:\\Top\\Inner\\a.txt");
+        assert_eq!(paths[4], "C:\\Top\\b.txt");
+        assert_eq!(paths[1], "C:\\Top\\");
+    }
+
+    #[test]
+    fn two_node_cycle_falls_back_to_the_walk() {
+        let entries = vec![
+            make_entry(10, 11, "a", true),
+            make_entry(11, 10, "b", true),
+            make_entry(100, 10, "file.txt", false),
+            make_entry(101, 11, "other.txt", false),
+            make_entry(102, 5, "fine.txt", false),
+        ];
+        let paths = memoized_paths('C', &entries);
+        assert_eq!(paths[4], "C:\\fine.txt");
+    }
+
+    #[test]
+    fn self_parent_falls_back_to_the_walk() {
+        let entries = vec![make_entry(10, 10, "loop", true), make_entry(100, 10, "x.txt", false)];
+        memoized_paths('C', &entries);
+    }
+
+    #[test]
+    fn chain_deeper_than_the_limit_falls_back_to_the_walk() {
+        let mut entries = directory_chain(300);
+        entries.push(make_entry(1, 1299, "leaf.txt", false));
+        entries.push(make_entry(2, 1100, "middle.txt", false));
+        entries.push(make_entry(3, 1254, "edge.txt", false));
+        entries.push(make_entry(4, 1255, "over.txt", false));
+        memoized_paths('C', &entries);
+    }
+
+    #[test]
+    fn chain_deeper_than_the_limit_resolved_from_the_bottom_first() {
+        let mut entries = vec![make_entry(1, 1299, "leaf.txt", false)];
+        entries.extend(directory_chain(300).into_iter().rev());
+        memoized_paths('C', &entries);
+    }
+
+    #[test]
+    fn random_graphs_match_the_walk() {
+        let mut state: u64 = 7;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for _ in 0..20 {
+            let count = 50 + next(400);
+            let entries: Vec<MftEntry> = (0..count)
+                .map(|index| {
+                    let parent = match next(10) {
+                        0 => 5,
+                        1 => 100_000 + next(10),
+                        _ => 10 + next(count),
+                    };
+                    let name = if next(8) == 0 {
+                        String::new()
+                    } else {
+                        format!("n{index}")
+                    };
+                    make_entry(10 + index, parent, &name, next(2) == 0)
+                })
+                .collect();
+            memoized_paths('E', &entries);
+        }
+    }
+
+    #[test]
+    fn chain_at_the_limit_uses_the_memo() {
+        let mut entries = directory_chain(256);
+        entries.push(make_entry(1, 1255, "leaf.txt", false));
+        let paths = memoized_paths('C', &entries);
+        assert!(paths.last().unwrap().starts_with("C:\\d0\\"));
     }
 }
