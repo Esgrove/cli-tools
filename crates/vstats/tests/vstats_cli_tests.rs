@@ -36,6 +36,68 @@ fn isolated_vstats(tree: &TempTree) -> Command {
     command
 }
 
+/// Write a fake probe that reports the given size, the duration stored in the file, and fails for "bad.mp4".
+fn fake_sized_probe(tree: &TempTree, width: u32, height: u32) {
+    fake_tool(
+        &tree.dir("bin"),
+        "ffprobe",
+        &format!(
+            r"#!/bin/sh
+for argument; do input=$argument; done
+case $input in
+    *[/\\]bad.mp4) echo 'test probe failure' >&2; exit 1;;
+esac
+printf 'codec_name=h264\nwidth={width}\nheight={height}\nduration=%s\n' $(/usr/bin/cat $input)
+"
+        ),
+    );
+}
+
+#[test]
+fn cached_stale_uncached_and_unreadable_files_keep_their_order_and_cache_use() {
+    let tree = TempTree::new();
+    tree.file_with("videos/current.mp4", "30");
+    tree.file_with("videos/nested/stale.mp4", "20");
+    tree.file_with("videos/nested/deep/tied.mp4", "30");
+    fake_sized_probe(&tree, 1280, 720);
+    let first = isolated_vstats(&tree)
+        .args(["--recurse", "--verbose"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+
+    tree.file_with("videos/nested/stale.mp4", "40");
+    tree.file_with("videos/nested/uncached.mp4", "30");
+    tree.file_with("videos/nested/bad.mp4", "10");
+    fake_sized_probe(&tree, 1920, 1080);
+    let second = isolated_vstats(&tree)
+        .args(["--recurse", "--verbose"])
+        .output()
+        .unwrap();
+
+    assert!(second.status.success(), "{second:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout).replace('\\', "/");
+    let rows: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(".mp4 |"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "nested/stale.mp4 | 40.0s | 1920x1080 | h264 | 2 B",
+            "nested/uncached.mp4 | 30.0s | 1920x1080 | h264 | 2 B",
+            "current.mp4 | 30.0s | 1280x720 | h264 | 2 B",
+            "nested/deep/tied.mp4 | 30.0s | 1280x720 | h264 | 2 B",
+        ]
+    );
+    assert!(stdout.contains("1 file could not be probed"), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("test probe failure"),
+        "{second:?}"
+    );
+}
+
 #[test]
 fn a_missing_ffprobe_stops_the_run_with_one_error() {
     let tree = TempTree::with_entries(&["videos/movie.mp4"]);
