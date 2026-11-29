@@ -209,6 +209,25 @@ let value = {index};
     document
 }
 
+/// A Markdown document of quoted sections, each with a nested blockquote inside it.
+fn blockquote_markdown() -> String {
+    let mut document = String::new();
+    for index in 0..200 {
+        write!(
+            document,
+            "> Quoted section {index} carries a sentence that runs on for a while,
+> and a second line that continues the same thought.
+>
+> > A nested quote {index} answers it with a line of its own,
+> > followed by another line in the same nested quote.
+
+"
+        )
+        .expect("writing to a string cannot fail");
+    }
+    document
+}
+
 /// A paragraph of many short clauses joined with semicolons.
 ///
 /// Every semicolon is a candidate for rewording,
@@ -528,6 +547,11 @@ fn bench_split_paragraphs(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("split_paragraphs");
     group.bench_function("large_markdown_file", |bencher| {
         bencher.iter(|| split_paragraphs(black_box(&lines), "", 0, true));
+    });
+    let quoted = blockquote_markdown();
+    let quoted_lines: Vec<&str> = quoted.lines().collect();
+    group.bench_function("nested_blockquotes", |bencher| {
+        bencher.iter(|| split_paragraphs(black_box(&quoted_lines), "", 0, true));
     });
     group.finish();
 }
