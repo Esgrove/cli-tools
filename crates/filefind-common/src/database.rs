@@ -230,7 +230,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn insert_file(&self, file: &FileEntry) -> Result<i64> {
         self.connection
-            .execute(
+            .prepare_cached(
                 r"
                 INSERT INTO files (volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -244,7 +244,9 @@ impl Database {
                     modified_time = excluded.modified_time,
                     mft_reference = excluded.mft_reference
                 ",
-                rusqlite::params![
+            )
+            .and_then(|mut statement| {
+                statement.execute(rusqlite::params![
                     file.volume_id,
                     file.parent_id,
                     file.name,
@@ -254,8 +256,8 @@ impl Database {
                     file.created_time.map(system_time_to_unix),
                     file.modified_time.map(system_time_to_unix),
                     file.mft_reference.map(|reference| i64::try_from(reference).unwrap_or(i64::MAX)),
-                ],
-            )
+                ])
+            })
             .context("Failed to insert file")?;
 
         Ok(self.connection.last_insert_rowid())
@@ -311,15 +313,14 @@ impl Database {
     /// Returns an error if the database query fails.
     pub fn get_file_by_path(&self, path: &str) -> Result<Option<FileEntry>> {
         self.connection
-            .query_row(
+            .prepare_cached(
                 r"
                 SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
                 FROM files
                 WHERE full_path = ?1
                 ",
-                rusqlite::params![path],
-                row_to_file_entry,
             )
+            .and_then(|mut statement| statement.query_row(rusqlite::params![path], row_to_file_entry))
             .optional()
             .context("Failed to look up file by path")
     }
@@ -358,7 +359,8 @@ impl Database {
     pub fn delete_file_by_path(&self, path: &str) -> Result<bool> {
         let rows_affected = self
             .connection
-            .execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![path])
+            .prepare_cached("DELETE FROM files WHERE full_path = ?1")
+            .and_then(|mut statement| statement.execute(rusqlite::params![path]))
             .context("Failed to delete file")?;
 
         Ok(rows_affected > 0)
@@ -608,11 +610,8 @@ impl Database {
     pub fn get_path_by_mft_reference(&self, volume_id: i64, reference: u64) -> Result<Option<String>> {
         let reference = i64::try_from(reference).context("MFT reference exceeds SQLite integer range")?;
         self.connection
-            .query_row(
-                "SELECT full_path FROM files WHERE volume_id = ?1 AND mft_reference = ?2 LIMIT 1",
-                rusqlite::params![volume_id, reference],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT full_path FROM files WHERE volume_id = ?1 AND mft_reference = ?2 LIMIT 1")
+            .and_then(|mut statement| statement.query_row(rusqlite::params![volume_id, reference], |row| row.get(0)))
             .optional()
             .context("Failed to look up MFT reference")
     }
