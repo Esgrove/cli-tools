@@ -16,7 +16,7 @@ use cli_tools_vconvert::{
     SubtitleMatchProblem,
 };
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use crate::config::Config;
 use crate::logger::FileLogger;
@@ -144,6 +144,10 @@ impl ConvertObserver for Reporter {
 
     fn probing_started(&self, file_count: usize) {
         let progress_bar = ProgressBar::new(file_count as u64);
+        // Unit tests run in a terminal, where a visible bar would mix into the test output
+        if cfg!(test) {
+            progress_bar.set_draw_target(ProgressDrawTarget::hidden());
+        }
         progress_bar.set_style(
             ProgressStyle::default_bar()
                 .template(PROGRESS_BAR_TEMPLATE)
