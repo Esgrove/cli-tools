@@ -23,7 +23,7 @@ pub struct Config {
     pub exclude: Vec<String>,
     /// Skip the paths that git ignores.
     pub use_gitignore: bool,
-    /// Only print the summary.
+    /// Only print violations and errors.
     pub quiet: bool,
     /// Print every processed file.
     pub verbose: bool,

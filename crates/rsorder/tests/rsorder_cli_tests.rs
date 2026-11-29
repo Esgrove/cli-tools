@@ -121,12 +121,34 @@ mod test_check_mode {
     }
 
     #[test]
-    fn quiet_prints_only_the_summary() {
+    fn quiet_prints_only_the_violations() {
         let tree = TempTree::new();
         tree.file_with("src/lib.rs", MISPLACED);
-        let text = stdout(&run(tree.path(), &["-q"]));
-        assert!(!text.contains("should come before"), "{text}");
-        assert!(text.contains("found 1 violation"), "{text}");
+        let output = run(tree.path(), &["-q"]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = stdout(&output);
+        assert!(text.contains("src/lib.rs:3:"), "{text}");
+        assert!(!text.contains("Checked"), "{text}");
+    }
+
+    #[test]
+    fn quiet_prints_nothing_when_files_are_ordered() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", ORDERED);
+        let output = run(tree.path(), &["-q"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(output.stdout.is_empty(), "{}", stdout(&output));
+        assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    }
+
+    #[test]
+    fn quiet_fix_prints_nothing() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", MISPLACED);
+        let output = run(tree.path(), &["-q", "-f"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(output.stdout.is_empty(), "{}", stdout(&output));
+        assert_eq!(tree.read("src/lib.rs"), FIXED);
     }
 }
 
