@@ -1,0 +1,109 @@
+# The filefind-daemon test fixtures, the capture each one is built from, and how its records are selected.
+# build_fixtures.py reads this file, see README.md for the capture commands.
+# References, read indexes, and USN ranges belong to the captures of 2026-11-29 on the original machine.
+# A new capture needs new selections, which find_moves.py helps to choose.
+
+[settings]
+# Folder names kept as captured, since the media tests use them as indexed roots.
+kept_names = ["Data", "Convert"]
+
+# Media moves.
+
+[[fixture]]
+file = "mft_enum_g_photos.bin"
+kind = "mft-trees"
+capture = "enum_G.bin"
+# The two photo folders and the recycle bin folder of the user.
+tops = [77687, 77839]
+references = [43]
+
+[[fixture]]
+file = "mft_enum_m_videos.bin"
+kind = "mft-trees"
+capture = "enum_M.bin"
+# The video folder, the video file, and the folders they move between.
+tops = [1616]
+references = [1408, 229, 52, 1073, 1076]
+
+[[fixture]]
+file = "usn_g_photo_folder_move.bin"
+kind = "journal-records"
+capture = "usn_G.bin"
+# A temporary file, the wrapper folder, and the two photo folders moved out of it,
+# then the wrapper recycled, and its permanent delete when the recycle bin is emptied.
+references = [253, 77686, 77687, 77839]
+usn_ranges = [[558706024, 558707456], [561066960, 561066960]]
+
+[[fixture]]
+file = "usn_m_video_moves.bin"
+kind = "journal-records"
+capture = "usn_M.bin"
+references = [1408, 1616]
+
+[[fixture]]
+file = "usn_s_photo_folder_copy_in.bin"
+kind = "journal-copy"
+capture = "usn_S.bin"
+top = 124153
+
+[[fixture]]
+file = "usn_g_photo_folder_delete_out.bin"
+kind = "journal-delete"
+capture = "usn_G.bin"
+top = 5157
+
+# Enumeration samples.
+
+[[fixture]]
+file = "mft_enum_c.bin"
+kind = "mft-sample"
+capture = "enum_C.bin"
+exclude_prefixes = ['Windows\']
+subtree_limits = { "$Recycle.Bin" = 48, "System Volume Information" = 12 }
+features = { supplementary_plane = 43, non_ascii = 40, unpaired_surrogate = 5, cloud_placeholder = 10, reparse_point = 12, sparse = 5, short_name = 6, hidden_system = 6 }
+longest_names = 3
+
+[[fixture]]
+file = "mft_enum_d.bin"
+kind = "mft-sample"
+capture = "enum_D.bin"
+subtree_limits = { "$RECYCLE.BIN" = 40 }
+features = { non_ascii = 40 }
+
+# Journal reads, kept whole with their real headers.
+
+[[fixture]]
+file = "usn_journal_c_v2.bin"
+kind = "journal-reads"
+capture = "usn_C.bin"
+reads = [394, 395]
+
+[[fixture]]
+file = "usn_journal_c_v3.bin"
+kind = "journal-reads"
+capture = "usn_C_v3.bin"
+reads = [16]
+
+[[fixture]]
+file = "usn_journal_c_nested.bin"
+kind = "journal-reads"
+capture = "usn_C.bin"
+reads = [33]
+
+[[fixture]]
+file = "usn_journal_c_posix_delete.bin"
+kind = "journal-reads"
+capture = "usn_C.bin"
+reads = [83]
+
+[[fixture]]
+file = "usn_journal_n_tail.bin"
+kind = "journal-reads"
+capture = "usn_N.bin"
+# The last read with records and the header-only read that ends the journal.
+reads = [-2, -1]
+
+[[fixture]]
+file = "usn_journal_info.bin"
+kind = "journal-info"
+captures = ["info_B.bin", "info_C.bin", "info_D.bin", "info_G.bin", "info_M.bin", "info_N.bin", "info_P.bin", "info_S.bin"]
