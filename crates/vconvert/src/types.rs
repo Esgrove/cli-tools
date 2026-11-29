@@ -96,9 +96,9 @@ pub struct VideoInfo {
     pub size_bytes: u64,
     /// Duration in seconds
     pub duration: f64,
-    /// Video width in pixels
+    /// Displayed video width in pixels, after applying the stream rotation
     pub width: u32,
-    /// Video height in pixels
+    /// Displayed video height in pixels, after applying the stream rotation
     pub height: u32,
     /// Framerate in frames per second
     pub frames_per_second: f64,
@@ -304,6 +304,7 @@ impl VideoInfo {
         let mut duration: Option<f64> = None;
         let mut width: Option<u32> = None;
         let mut height: Option<u32> = None;
+        let mut rotation: Option<f64> = None;
         let mut frames_per_second: Option<f64> = None;
         let mut average_frames_per_second: Option<f64> = None;
         let mut bits_per_raw_sample: Option<u8> = None;
@@ -363,6 +364,13 @@ impl VideoInfo {
                             height = Some(h);
                         }
                     }
+                    "rotation" | "TAG:rotate" => {
+                        if rotation.is_none()
+                            && let Ok(degrees) = value.parse::<f64>()
+                        {
+                            rotation = Some(degrees);
+                        }
+                    }
                     "bits_per_raw_sample" => {
                         if bits_per_raw_sample.is_none()
                             && let Ok(depth) = value.parse::<u8>()
@@ -414,6 +422,13 @@ impl VideoInfo {
         };
         let Some(height) = height else {
             anyhow::bail!("failed to detect video height");
+        };
+        // Width and height describe the displayed picture, as in the shared scan cache,
+        // so a video stored sideways reports its coded height as the width.
+        let (width, height) = if rotation.is_some_and(cli_tools_media::video_info::is_quarter_turn) {
+            (height, width)
+        } else {
+            (width, height)
         };
         let Some(frames_per_second) = frames_per_second.or(average_frames_per_second) else {
             anyhow::bail!("failed to detect framerate");
@@ -1136,6 +1151,26 @@ mod video_info_tests {
         assert!((info.frames_per_second - 30.0).abs() < 0.01);
         assert_eq!(info.bit_depth, 8);
         assert!(info.warning.is_none());
+    }
+
+    #[test]
+    fn from_ffprobe_output_reports_the_displayed_size_of_a_rotated_video() {
+        for rotation_line in ["rotation=-90", "TAG:rotate=90", "rotation=270"] {
+            let output = format!("{}\n{rotation_line}\n", sample_ffprobe_output());
+
+            let info = VideoInfo::from_ffprobe_output(&output, "", Path::new("portrait.mp4")).unwrap();
+
+            assert_eq!((info.width, info.height), (1080, 1920), "{rotation_line}");
+        }
+    }
+
+    #[test]
+    fn from_ffprobe_output_keeps_the_size_of_an_upside_down_video() {
+        let output = format!("{}\nrotation=180\n", sample_ffprobe_output());
+
+        let info = VideoInfo::from_ffprobe_output(&output, "", Path::new("upside down.mp4")).unwrap();
+
+        assert_eq!((info.width, info.height), (1920, 1080));
     }
 
     #[test]

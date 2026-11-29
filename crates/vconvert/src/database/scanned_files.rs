@@ -19,6 +19,9 @@ use crate::types::VideoInfo;
 impl Database {
     /// Insert or update a single scanned file cache entry.
     ///
+    /// Width and height are the displayed size, so the coded size is recorded as unknown
+    /// and the rotation as none, which readers turn back into the same displayed size.
+    ///
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn upsert_scanned_file(&self, path: &Path, info: &VideoInfo) -> Result<()> {
@@ -36,7 +39,7 @@ impl Database {
                     coded_width, coded_height, rotation, frames_per_second, bit_depth,
                     scanned_time, modified_time_ns
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9, ?10, ?11)
                 ON CONFLICT(full_path) DO UPDATE SET
                     size_bytes = excluded.size_bytes,
                     codec = excluded.codec,
@@ -46,6 +49,7 @@ impl Database {
                     height = excluded.height,
                     coded_width = excluded.coded_width,
                     coded_height = excluded.coded_height,
+                    rotation = excluded.rotation,
                     frames_per_second = excluded.frames_per_second,
                     bit_depth = excluded.bit_depth,
                     scanned_time = excluded.scanned_time,
@@ -57,8 +61,6 @@ impl Database {
                     info.codec,
                     info.bitrate_kbps as i64,
                     info.duration,
-                    info.width,
-                    info.height,
                     info.width,
                     info.height,
                     info.frames_per_second,
@@ -109,7 +111,7 @@ impl Database {
                         coded_width, coded_height, rotation, frames_per_second, bit_depth,
                         scanned_time, modified_time_ns
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9, ?10, ?11)
                     ON CONFLICT(full_path) DO UPDATE SET
                         size_bytes = excluded.size_bytes,
                         codec = excluded.codec,
@@ -119,6 +121,7 @@ impl Database {
                         height = excluded.height,
                         coded_width = excluded.coded_width,
                         coded_height = excluded.coded_height,
+                        rotation = excluded.rotation,
                         frames_per_second = excluded.frames_per_second,
                         bit_depth = excluded.bit_depth,
                         scanned_time = excluded.scanned_time,
@@ -130,8 +133,6 @@ impl Database {
                         info.codec,
                         info.bitrate_kbps as i64,
                         info.duration,
-                        info.width,
-                        info.height,
                         info.width,
                         info.height,
                         info.frames_per_second,
