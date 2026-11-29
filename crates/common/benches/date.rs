@@ -128,6 +128,25 @@ fn bench_replace_file_date_with_directory_date(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_convert_written_dates(c: &mut Criterion) {
+    let mut group = c.benchmark_group("date_convert_written");
+
+    let test_cases = [
+        ("no_written_date", "Some.Show.S01E02.2024.01.15.1080p.mkv"),
+        ("month_day_year", "Some.Show.Jan.15.2024.mkv"),
+        ("day_month_year", "Some.Show.15.January.2024.mkv"),
+        ("year_month_day", "Some.Show.2024.Jan.15.mkv"),
+    ];
+
+    for (name, input) in &test_cases {
+        group.bench_with_input(BenchmarkId::new("convert", name), input, |b, input| {
+            b.iter(|| Date::convert_written_dates(black_box(input)));
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_reorder_filename_date,
@@ -135,5 +154,6 @@ criterion_group!(
     bench_swap_year,
     bench_date_struct_operations,
     bench_replace_file_date_with_directory_date,
+    bench_convert_written_dates,
 );
 criterion_main!(benches);

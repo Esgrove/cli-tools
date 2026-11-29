@@ -162,35 +162,45 @@ impl Date {
     /// Invalid calendar dates such as `Feb.31.2020` are left untouched.
     #[must_use]
     pub fn convert_written_dates(name: &str) -> String {
-        let replace_written = |text: &str, regex: &Regex| -> String {
-            regex
-                .replace_all(text, |captures: &Captures<'_>| {
-                    let Some(month) = captures
-                        .name("month")
-                        .and_then(|matched| parse_month_name(matched.as_str()))
-                    else {
-                        return captures[0].to_string();
-                    };
-                    let Some(day) = captures
-                        .name("day")
-                        .and_then(|matched| matched.as_str().parse::<i32>().ok())
-                    else {
-                        return captures[0].to_string();
-                    };
-                    let Some(year) = captures
-                        .name("year")
-                        .and_then(|matched| matched.as_str().parse::<i32>().ok())
-                    else {
-                        return captures[0].to_string();
-                    };
-                    Self::try_from(year, month, day).map_or_else(|| captures[0].to_string(), |date| date.dot_format())
-                })
-                .into_owned()
+        let replace_written = |text: &str, regex: &Regex| -> Option<String> {
+            let replaced = regex.replace_all(text, |captures: &Captures<'_>| {
+                let Some(month) = captures
+                    .name("month")
+                    .and_then(|matched| parse_month_name(matched.as_str()))
+                else {
+                    return captures[0].to_string();
+                };
+                let Some(day) = captures
+                    .name("day")
+                    .and_then(|matched| matched.as_str().parse::<i32>().ok())
+                else {
+                    return captures[0].to_string();
+                };
+                let Some(year) = captures
+                    .name("year")
+                    .and_then(|matched| matched.as_str().parse::<i32>().ok())
+                else {
+                    return captures[0].to_string();
+                };
+                Self::try_from(year, month, day).map_or_else(|| captures[0].to_string(), |date| date.dot_format())
+            });
+            match replaced {
+                Cow::Owned(converted) => Some(converted),
+                Cow::Borrowed(_) => None,
+            }
         };
 
-        let result = replace_written(name, &RE_WRITTEN_MONTH_DAY_YEAR);
-        let result = replace_written(&result, &RE_WRITTEN_DAY_MONTH_YEAR);
-        replace_written(&result, &RE_WRITTEN_YEAR_MONTH_DAY)
+        let mut result = Cow::Borrowed(name);
+        for regex in [
+            &*RE_WRITTEN_MONTH_DAY_YEAR,
+            &*RE_WRITTEN_DAY_MONTH_YEAR,
+            &*RE_WRITTEN_YEAR_MONTH_DAY,
+        ] {
+            if let Some(converted) = replace_written(&result, regex) {
+                result = Cow::Owned(converted);
+            }
+        }
+        result.into_owned()
     }
 
     /// Check if filename contains a matching date and reorder it.
@@ -1946,6 +1956,44 @@ mod test_bugfix_regressions {
         assert_eq!(Date::convert_written_dates("15.September.2020.Trip"), "2020.09.15.Trip");
         assert_eq!(Date::convert_written_dates("2024.Feb.5.Log"), "2024.02.05.Log");
         assert_eq!(Date::convert_written_dates("Feb.31.2020.Fake"), "Feb.31.2020.Fake");
+    }
+}
+
+#[cfg(test)]
+mod test_written_date_conversion {
+    use super::*;
+
+    #[test]
+    fn name_without_written_date_is_unchanged() {
+        assert_eq!(
+            Date::convert_written_dates("Some.File.2024.01.15.mp4"),
+            "Some.File.2024.01.15.mp4"
+        );
+        assert_eq!(Date::convert_written_dates("Plain Name"), "Plain Name");
+        assert_eq!(Date::convert_written_dates(""), "");
+    }
+
+    #[test]
+    fn each_written_pattern_converts() {
+        assert_eq!(Date::convert_written_dates("Show.Dec.25.2023"), "Show.2023.12.25");
+        assert_eq!(Date::convert_written_dates("Show.25.December.2023"), "Show.2023.12.25");
+        assert_eq!(Date::convert_written_dates("Show.2023.Dec.25"), "Show.2023.12.25");
+    }
+
+    #[test]
+    fn several_patterns_in_one_name_all_convert() {
+        assert_eq!(
+            Date::convert_written_dates("A.Jan.2.2020.B.3.March.2021.C.2022.Apr.4"),
+            "A.2020.01.02.B.2021.03.03.C.2022.04.04"
+        );
+    }
+
+    #[test]
+    fn invalid_written_date_next_to_valid_one_is_kept() {
+        assert_eq!(
+            Date::convert_written_dates("Feb.30.2020.and.Mar.1.2020"),
+            "Feb.30.2020.and.2020.03.01"
+        );
     }
 }
 
