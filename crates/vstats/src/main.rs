@@ -17,17 +17,10 @@ use cli_tools_common::CompletionArgs;
 use crate::collector::StatsCollector;
 use crate::config::Config;
 
-/// Subcommands for vstats.
-#[derive(Subcommand)]
-enum VideoStatsCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Collect and print video file statistics")]
 pub(crate) struct VideoStatsArgs {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<VideoStatsCommand>,
 
@@ -46,6 +39,14 @@ pub(crate) struct VideoStatsArgs {
     /// Print verbose per-file output
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for vstats.
+#[derive(Subcommand)]
+enum VideoStatsCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> Result<()> {

@@ -18,6 +18,12 @@ pub const BUILTIN_CONDITIONS: &[&str] = &["macos", "linux", "windows", "unix", "
 /// so the cap turns a runaway expression into an error instead of a stack overflow.
 const MAX_TOKENS: usize = 1024;
 
+/// Recursive descent parser over the token list.
+struct Parser {
+    tokens: Vec<Token>,
+    position: usize,
+}
+
 /// Parsed boolean condition expression.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Condition {
@@ -42,10 +48,52 @@ enum Token {
     Close,
 }
 
-/// Recursive descent parser over the token list.
-struct Parser {
-    tokens: Vec<Token>,
-    position: usize,
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.position)
+    }
+
+    fn advance(&mut self) -> Option<Token> {
+        let token = self.tokens.get(self.position).cloned();
+        self.position = self.position.saturating_add(1);
+        token
+    }
+
+    fn parse_or(&mut self) -> Result<Condition> {
+        let mut left = self.parse_and()?;
+        while self.peek() == Some(&Token::Or) {
+            self.advance();
+            let right = self.parse_and()?;
+            left = Condition::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Condition> {
+        let mut left = self.parse_unary()?;
+        while self.peek() == Some(&Token::And) {
+            self.advance();
+            let right = self.parse_unary()?;
+            left = Condition::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Condition> {
+        match self.advance() {
+            Some(Token::Not) => Ok(Condition::Not(Box::new(self.parse_unary()?))),
+            Some(Token::Open) => {
+                let inner = self.parse_or()?;
+                if self.advance() != Some(Token::Close) {
+                    bail!("Missing closing parenthesis in condition");
+                }
+                Ok(inner)
+            }
+            Some(Token::Identifier(name)) => Ok(Condition::Identifier(name)),
+            Some(token) => bail!("Unexpected {token:?} in condition"),
+            None => bail!("Condition ends unexpectedly"),
+        }
+    }
 }
 
 impl Condition {
@@ -103,54 +151,6 @@ impl Condition {
                 left.collect_identifiers(names);
                 right.collect_identifiers(names);
             }
-        }
-    }
-}
-
-impl Parser {
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.position)
-    }
-
-    fn advance(&mut self) -> Option<Token> {
-        let token = self.tokens.get(self.position).cloned();
-        self.position = self.position.saturating_add(1);
-        token
-    }
-
-    fn parse_or(&mut self) -> Result<Condition> {
-        let mut left = self.parse_and()?;
-        while self.peek() == Some(&Token::Or) {
-            self.advance();
-            let right = self.parse_and()?;
-            left = Condition::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> Result<Condition> {
-        let mut left = self.parse_unary()?;
-        while self.peek() == Some(&Token::And) {
-            self.advance();
-            let right = self.parse_unary()?;
-            left = Condition::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self) -> Result<Condition> {
-        match self.advance() {
-            Some(Token::Not) => Ok(Condition::Not(Box::new(self.parse_unary()?))),
-            Some(Token::Open) => {
-                let inner = self.parse_or()?;
-                if self.advance() != Some(Token::Close) {
-                    bail!("Missing closing parenthesis in condition");
-                }
-                Ok(inner)
-            }
-            Some(Token::Identifier(name)) => Ok(Condition::Identifier(name)),
-            Some(token) => bail!("Unexpected {token:?} in condition"),
-            None => bail!("Condition ends unexpectedly"),
         }
     }
 }

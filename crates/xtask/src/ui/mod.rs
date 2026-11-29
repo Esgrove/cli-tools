@@ -43,20 +43,6 @@ const INTERACTIVE_DRAW_HZ: u8 = 15;
 const FAST_DURATION_SECS: f64 = 10.0;
 const SLOW_DURATION_SECS: f64 = 30.0;
 
-enum ReporterBackend {
-    Interactive(Box<InteractiveState>),
-    Line(LineTarget),
-}
-
-#[derive(Clone, Debug)]
-enum LineTarget {
-    Stdout,
-    #[cfg(test)]
-    Buffer(Arc<Mutex<Vec<u8>>>),
-    #[cfg(test)]
-    Silent,
-}
-
 /// Resolved UI configuration driving terminal rendering, color styling, and failure hints.
 #[derive(Clone, Debug)]
 pub struct UiConfig {
@@ -125,6 +111,20 @@ struct ActiveTask {
     started_at: Instant,
     buffer: TaskLineBuffer,
     bar: Option<ProgressBar>,
+}
+
+enum ReporterBackend {
+    Interactive(Box<InteractiveState>),
+    Line(LineTarget),
+}
+
+#[derive(Clone, Debug)]
+enum LineTarget {
+    Stdout,
+    #[cfg(test)]
+    Buffer(Arc<Mutex<Vec<u8>>>),
+    #[cfg(test)]
+    Silent,
 }
 
 impl UiConfig {
@@ -302,24 +302,6 @@ impl Reporter {
                 backend: ReporterBackend::Line(LineTarget::Silent),
             }),
         }
-    }
-
-    /// Construct a buffer-backed line reporter for deterministic unit tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn line_to_buffer(config: UiConfig) -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let sink = Arc::new(Mutex::new(Vec::new()));
-        let palette = StylePalette::new(config.colors_enabled);
-        let reporter = Self {
-            config,
-            palette,
-            started_at: Instant::now(),
-            inner: Mutex::new(ReporterInner {
-                active: BTreeMap::new(),
-                backend: ReporterBackend::Line(LineTarget::Buffer(Arc::clone(&sink))),
-            }),
-        };
-        (reporter, sink)
     }
 
     /// Construct an interactive reporter backed by a hidden draw target for non-TTY unit tests.
@@ -597,6 +579,24 @@ impl Reporter {
         guard.backend.emit_line(&line);
     }
 
+    /// Construct a buffer-backed line reporter for deterministic unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn line_to_buffer(config: UiConfig) -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let palette = StylePalette::new(config.colors_enabled);
+        let reporter = Self {
+            config,
+            palette,
+            started_at: Instant::now(),
+            inner: Mutex::new(ReporterInner {
+                active: BTreeMap::new(),
+                backend: ReporterBackend::Line(LineTarget::Buffer(Arc::clone(&sink))),
+            }),
+        };
+        (reporter, sink)
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, ReporterInner> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -803,6 +803,16 @@ pub fn escape_gha_property(value: &str) -> String {
     escape_gha_data(value).replace(':', "%3A").replace(',', "%2C")
 }
 
+/// A task count with the noun in the right number, such as "1 task" or "6 tasks".
+#[must_use]
+pub fn task_count(count: usize) -> String {
+    if count == 1 {
+        "1 task".to_owned()
+    } else {
+        format!("{count} tasks")
+    }
+}
+
 /// Path relative to `repo_root` when it is inside it, with forward slash separators.
 fn display_relative_path(path: &Path, repo_root: &Path) -> String {
     path_to_slash_string(path.strip_prefix(repo_root).unwrap_or(path))
@@ -817,16 +827,6 @@ fn collect_failure_tail(log_path: &Path, max_lines: usize) -> Vec<String> {
         .collect();
     let start = cleaned.len().saturating_sub(max_lines);
     cleaned.get(start..).unwrap_or_default().to_vec()
-}
-
-/// A task count with the noun in the right number, such as "1 task" or "6 tasks".
-#[must_use]
-pub fn task_count(count: usize) -> String {
-    if count == 1 {
-        "1 task".to_owned()
-    } else {
-        format!("{count} tasks")
-    }
 }
 
 #[cfg(test)]

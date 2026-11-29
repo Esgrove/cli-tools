@@ -12,50 +12,6 @@ use crate::convert::DuplicateOutcome;
 use crate::stats::AnalysisStats;
 use crate::types::{ProcessResult, ProcessableFile, SkipReason};
 
-/// The per-file operation being run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
-    /// Remux a HEVC or AV1 file to MP4 without re-encoding.
-    Remux,
-    /// Mux external subtitles and filter movie streams without re-encoding.
-    SubtitleMux,
-    /// Convert the video stream to HEVC.
-    Convert,
-}
-
-/// A fallback attempt after an ffmpeg run did not produce a usable output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Retry {
-    /// The remux failed, so it is retried with the audio transcoded to AAC.
-    AacAudio { status: ExitStatus },
-    /// The conversion with CUDA filters failed, so it is retried with CPU filtering.
-    CpuFilters,
-    /// The output was larger than the input, so the file is converted again at a lower quality.
-    LowerQuality {
-        output_size: u64,
-        input_size: u64,
-        quality_level: u8,
-    },
-}
-
-/// Why a subtitle sidecar was not assigned to a video.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubtitleMatchProblem {
-    /// No video in the same directory matches the subtitle name.
-    NoMatchingVideo,
-    /// Several videos match the subtitle name equally well.
-    Ambiguous,
-}
-
-/// How a replaced file is removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeleteMethod {
-    /// The file is deleted permanently.
-    Delete,
-    /// The file is moved to the trash.
-    Trash,
-}
-
 /// Position of a file within the files processed in one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilePosition {
@@ -203,6 +159,50 @@ pub trait ConvertObserver: Sync {
     ///
     /// A leftover output would later be taken for a finished conversion.
     fn partial_output_removal_failed(&self, path: &Path, error: &std::io::Error) {}
+}
+
+/// The per-file operation being run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Remux a HEVC or AV1 file to MP4 without re-encoding.
+    Remux,
+    /// Mux external subtitles and filter movie streams without re-encoding.
+    SubtitleMux,
+    /// Convert the video stream to HEVC.
+    Convert,
+}
+
+/// A fallback attempt after an ffmpeg run did not produce a usable output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// The remux failed, so it is retried with the audio transcoded to AAC.
+    AacAudio { status: ExitStatus },
+    /// The conversion with CUDA filters failed, so it is retried with CPU filtering.
+    CpuFilters,
+    /// The output was larger than the input, so the file is converted again at a lower quality.
+    LowerQuality {
+        output_size: u64,
+        input_size: u64,
+        quality_level: u8,
+    },
+}
+
+/// Why a subtitle sidecar was not assigned to a video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleMatchProblem {
+    /// No video in the same directory matches the subtitle name.
+    NoMatchingVideo,
+    /// Several videos match the subtitle name equally well.
+    Ambiguous,
+}
+
+/// How a replaced file is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMethod {
+    /// The file is deleted permanently.
+    Delete,
+    /// The file is moved to the trash.
+    Trash,
 }
 
 impl Operation {

@@ -30,6 +30,7 @@ pub struct FileLogger {
 
 /// The log file and whether writing to it has failed.
 struct LogState {
+    /// Open log file, or `None` for the no-op logger.
     writer: Option<BufWriter<File>>,
     /// Set after the first failed write, so the warning is printed only once.
     write_failed: bool,
@@ -68,14 +69,6 @@ impl FileLogger {
                 write_failed: false,
             }),
         }
-    }
-
-    /// Logger writing to a temporary file, which lives as long as the returned handle.
-    #[cfg(test)]
-    pub(crate) fn temporary() -> (tempfile::NamedTempFile, Self) {
-        let log_file = tempfile::NamedTempFile::new().expect("Failed to create temporary log file");
-        let writer = BufWriter::new(log_file.reopen().expect("Failed to reopen temporary log file"));
-        (log_file, Self::from_writer(writer))
     }
 
     /// Logger writing to the given writer.
@@ -287,9 +280,12 @@ impl FileLogger {
         });
     }
 
-    /// Format the current local time for log entries.
-    fn timestamp() -> String {
-        ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
+    /// Logger writing to a temporary file, which lives as long as the returned handle.
+    #[cfg(test)]
+    pub(crate) fn temporary() -> (tempfile::NamedTempFile, Self) {
+        let log_file = tempfile::NamedTempFile::new().expect("Failed to create temporary log file");
+        let writer = BufWriter::new(log_file.reopen().expect("Failed to reopen temporary log file"));
+        (log_file, Self::from_writer(writer))
     }
 
     /// Write one log entry and flush it, warning once if the log file cannot be written.
@@ -315,6 +311,11 @@ impl FileLogger {
     #[cfg(test)]
     fn write_failed(&self) -> bool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).write_failed
+    }
+
+    /// Format the current local time for log entries.
+    fn timestamp() -> String {
+        ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
     }
 }
 

@@ -99,6 +99,17 @@ impl CommandSpec {
         }
     }
 
+    /// Pipe combined output through another command while preserving the main exit status.
+    #[must_use]
+    pub fn with_pipe_through<I, S>(mut self, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.pipe_through = argv.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Append multiple arguments to the command.
     #[must_use]
     pub fn args<I, S>(mut self, args: I) -> Self
@@ -128,17 +139,6 @@ impl CommandSpec {
     #[must_use]
     pub fn env_remove(mut self, key: impl Into<String>) -> Self {
         self.env_remove.push(key.into());
-        self
-    }
-
-    /// Pipe combined output through another command while preserving the main exit status.
-    #[must_use]
-    pub fn with_pipe_through<I, S>(mut self, argv: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.pipe_through = argv.into_iter().map(Into::into).collect();
         self
     }
 
@@ -380,6 +380,19 @@ pub fn resolve_program_with_path(program: &str, path_variable: Option<&str>) -> 
     PathBuf::from(program)
 }
 
+/// Quote a value for display in a shell-like command line when it contains special characters.
+#[must_use]
+pub fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b'@' | b'+')
+        })
+    {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// Build a `Command` from `spec` with its working directory and environment overrides applied.
 fn build_command(spec: &CommandSpec) -> Command {
     let mut cmd = Command::new(resolve_program_with_path(&spec.program, spec.path_override()));
@@ -561,19 +574,6 @@ fn forward_stream<R: io::Read, W: Write>(mut reader: R, sink: &Mutex<W>) {
 /// Return whether `byte` is a UTF-8 continuation byte (`10xxxxxx`).
 const fn is_utf8_continuation(byte: u8) -> bool {
     (byte & 0b1100_0000) == 0b1000_0000
-}
-
-/// Quote a value for display in a shell-like command line when it contains special characters.
-#[must_use]
-pub fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b'@' | b'+')
-        })
-    {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

@@ -365,14 +365,6 @@ pub fn fix_trailing_comments_scanned(
     (replacements, violations)
 }
 
-/// Whether the line at `index` continues the line above it, which ends in a backslash.
-fn continues_previous_line(lines: &[&str], index: usize) -> bool {
-    index
-        .checked_sub(1)
-        .and_then(|previous| lines.get(previous))
-        .is_some_and(|line| line.trim_end().ends_with('\\'))
-}
-
 /// The line comment marker the trimmed line starts with, when followed by whitespace or the end of the line.
 pub(super) fn line_marker<'a>(trimmed: &str, markers: &[&'a str]) -> Option<&'a str> {
     markers.iter().copied().find(|marker| {
@@ -380,6 +372,14 @@ pub(super) fn line_marker<'a>(trimmed: &str, markers: &[&'a str]) -> Option<&'a 
             .strip_prefix(marker)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
     })
+}
+
+/// Whether the line at `index` continues the line above it, which ends in a backslash.
+fn continues_previous_line(lines: &[&str], index: usize) -> bool {
+    index
+        .checked_sub(1)
+        .and_then(|previous| lines.get(previous))
+        .is_some_and(|line| line.trim_end().ends_with('\\'))
 }
 
 /// Whether a line comment already sits directly above the given line.

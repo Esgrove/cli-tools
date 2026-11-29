@@ -22,6 +22,32 @@ use crate::mover::{self, MoveCandidate};
 use crate::utils::{DirectoryFileCounts, HighlightPatterns};
 use crate::{SortBy, VolumeSortBy, utils};
 
+/// Data for displaying volume information.
+struct VolumeDisplayData {
+    /// Mount point and label combined (e.g., "C: Windows").
+    mount_label: String,
+    /// Volume type (e.g., "NTFS", "Network").
+    volume_type: String,
+    /// Status string ("online" or "offline").
+    status: String,
+    /// Whether the volume is currently accessible.
+    is_online: bool,
+    /// Number of indexed files on this volume.
+    file_count: u64,
+    /// Human-readable size string (e.g., "1.5 GB").
+    size_formatted: String,
+    /// Total size in bytes for sorting.
+    total_size_bytes: u64,
+}
+
+/// A search result keeping its stored database key separate from its mapped display path.
+struct SearchEntry {
+    /// Original entry from the database whose `full_path` is the stored index key.
+    stored: FileEntry,
+    /// Display entry whose `full_path` has `path_mappings` applied for rendering and drive filters.
+    display: FileEntry,
+}
+
 /// Status of an entry for display purposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryStatus {
@@ -47,32 +73,6 @@ enum OutputOutcome {
     Written,
     /// The reader closed the pipe, for example `head` after reading enough lines.
     PipeClosed,
-}
-
-/// Data for displaying volume information.
-struct VolumeDisplayData {
-    /// Mount point and label combined (e.g., "C: Windows").
-    mount_label: String,
-    /// Volume type (e.g., "NTFS", "Network").
-    volume_type: String,
-    /// Status string ("online" or "offline").
-    status: String,
-    /// Whether the volume is currently accessible.
-    is_online: bool,
-    /// Number of indexed files on this volume.
-    file_count: u64,
-    /// Human-readable size string (e.g., "1.5 GB").
-    size_formatted: String,
-    /// Total size in bytes for sorting.
-    total_size_bytes: u64,
-}
-
-/// A search result keeping its stored database key separate from its mapped display path.
-struct SearchEntry {
-    /// Original entry from the database whose `full_path` is the stored index key.
-    stored: FileEntry,
-    /// Display entry whose `full_path` has `path_mappings` applied for rendering and drive filters.
-    display: FileEntry,
 }
 
 /// List all indexed volumes.
@@ -240,21 +240,6 @@ pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
     Ok(())
 }
 
-/// Apply display path mappings and drive filters while keeping each stored database key intact.
-fn prepare_search_entries(results: Vec<FileEntry>, config: &CliConfig) -> Vec<SearchEntry> {
-    results
-        .into_iter()
-        .map(|stored| {
-            let mut display = stored.clone();
-            if let Cow::Owned(mapped) = config.display_path(&stored.full_path) {
-                display.full_path = mapped;
-            }
-            SearchEntry { stored, display }
-        })
-        .filter(|item| entry_matches_drives(&item.display.full_path, &config.drives))
-        .collect()
-}
-
 /// Show index statistics.
 pub fn show_stats(database: &Database) -> Result<()> {
     let stats = database.get_stats()?;
@@ -354,6 +339,21 @@ pub fn show_duplicates(
     })?;
 
     Ok(())
+}
+
+/// Apply display path mappings and drive filters while keeping each stored database key intact.
+fn prepare_search_entries(results: Vec<FileEntry>, config: &CliConfig) -> Vec<SearchEntry> {
+    results
+        .into_iter()
+        .map(|stored| {
+            let mut display = stored.clone();
+            if let Cow::Owned(mapped) = config.display_path(&stored.full_path) {
+                display.full_path = mapped;
+            }
+            SearchEntry { stored, display }
+        })
+        .filter(|item| entry_matches_drives(&item.display.full_path, &config.drives))
+        .collect()
 }
 
 /// Write command output to a buffered, locked stdout and flush it.

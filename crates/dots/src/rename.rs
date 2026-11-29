@@ -27,6 +27,32 @@ const PROGRESS_BAR_CHARS: &str = "=> ";
 #[cfg(not(test))]
 const PROGRESS_BAR_TEMPLATE: &str = "[{elapsed_precise}] {bar:80.cyan/blue} {pos}/{len} {percent}%";
 
+/// Dot rename handler for formatting filenames with dot separators.
+#[derive(Debug, Default)]
+pub struct DotRename {
+    /// Directory or file the renames start from.
+    root: PathBuf,
+    /// Formatting and file selection options.
+    config: DotRenameConfig,
+    /// Whether the input path was given on the command line.
+    path_given: bool,
+    /// Renames, moves, and removals done so far, for updating file indexes afterwards.
+    path_changes: Mutex<Vec<PathChange>>,
+    /// Include and exclude patterns, compiled on the first filter check.
+    path_filters: OnceLock<PathFilters>,
+}
+
+/// Include and exclude patterns compiled once, with the root kind the substring patterns match against.
+#[derive(Debug)]
+struct PathFilters {
+    /// Whether the root was a directory at the first filter check, so substring patterns match the path relative to it.
+    root_is_dir: bool,
+    /// Compiled include patterns.
+    include: Vec<PathPattern>,
+    /// Compiled exclude patterns.
+    exclude: Vec<PathPattern>,
+}
+
 /// One include or exclude pattern compiled from the config.
 #[derive(Debug)]
 enum PathPattern {
@@ -46,29 +72,6 @@ enum RenameTarget {
     Available,
     MergeDirectory,
     Conflict,
-}
-
-/// Dot rename handler for formatting filenames with dot separators.
-#[derive(Debug, Default)]
-pub struct DotRename {
-    root: PathBuf,
-    config: DotRenameConfig,
-    path_given: bool,
-    /// Renames, moves, and removals done so far, for updating file indexes afterwards.
-    path_changes: Mutex<Vec<PathChange>>,
-    /// Include and exclude patterns, compiled on the first filter check.
-    path_filters: OnceLock<PathFilters>,
-}
-
-/// Include and exclude patterns compiled once, with the root kind the substring patterns match against.
-#[derive(Debug)]
-struct PathFilters {
-    /// Whether the root was a directory at the first filter check, so substring patterns match the path relative to it.
-    root_is_dir: bool,
-    /// Compiled include patterns.
-    include: Vec<PathPattern>,
-    /// Compiled exclude patterns.
-    exclude: Vec<PathPattern>,
 }
 
 impl DotRename {
@@ -692,6 +695,44 @@ impl DotRename {
         Ok(())
     }
 
+    /// Decide whether the destination is usable, mergeable, or needs a different path.
+    fn classify_target(
+        &self,
+        source: &Path,
+        target: &Path,
+        index: usize,
+        sources: &HashMap<String, Vec<(usize, &Path)>>,
+        reservations: &TargetReservations,
+    ) -> RenameTarget {
+        // A destination claimed earlier in this batch is a conflict whether or not the rename already happened,
+        // so a dry run, where nothing exists yet, classifies it the same way as a real run.
+        if reservations.contains(target) {
+            return RenameTarget::Conflict;
+        }
+        if let Ok(metadata) = fs::symlink_metadata(target)
+            && !cli_tools_common::paths_refer_to_same_entry(source, target)
+        {
+            let is_pending_source = sources.get(&Self::source_lookup_key(target)).is_some_and(|candidates| {
+                candidates.iter().any(|&(source_index, candidate)| {
+                    source_index > index && cli_tools_common::paths_refer_to_same_entry(candidate, target)
+                })
+            });
+            if is_pending_source {
+                return RenameTarget::Conflict;
+            }
+
+            // Only merge real directories. A symlink could point outside the run.
+            if metadata.is_dir() && fs::symlink_metadata(source).is_ok_and(|metadata| metadata.is_dir()) {
+                return RenameTarget::MergeDirectory;
+            }
+            if !self.config.overwrite {
+                return RenameTarget::Conflict;
+            }
+        }
+
+        RenameTarget::Available
+    }
+
     /// Build regex patterns for prefix directory date reordering.
     fn build_prefix_dir_regexes(name: &str) -> Result<[(Regex, String); 4]> {
         let escaped_name = regex::escape(name);
@@ -741,44 +782,6 @@ impl DotRename {
                 .push((index, path.as_path()));
         }
         sources
-    }
-
-    /// Decide whether the destination is usable, mergeable, or needs a different path.
-    fn classify_target(
-        &self,
-        source: &Path,
-        target: &Path,
-        index: usize,
-        sources: &HashMap<String, Vec<(usize, &Path)>>,
-        reservations: &TargetReservations,
-    ) -> RenameTarget {
-        // A destination claimed earlier in this batch is a conflict whether or not the rename already happened,
-        // so a dry run, where nothing exists yet, classifies it the same way as a real run.
-        if reservations.contains(target) {
-            return RenameTarget::Conflict;
-        }
-        if let Ok(metadata) = fs::symlink_metadata(target)
-            && !cli_tools_common::paths_refer_to_same_entry(source, target)
-        {
-            let is_pending_source = sources.get(&Self::source_lookup_key(target)).is_some_and(|candidates| {
-                candidates.iter().any(|&(source_index, candidate)| {
-                    source_index > index && cli_tools_common::paths_refer_to_same_entry(candidate, target)
-                })
-            });
-            if is_pending_source {
-                return RenameTarget::Conflict;
-            }
-
-            // Only merge real directories. A symlink could point outside the run.
-            if metadata.is_dir() && fs::symlink_metadata(source).is_ok_and(|metadata| metadata.is_dir()) {
-                return RenameTarget::MergeDirectory;
-            }
-            if !self.config.overwrite {
-                return RenameTarget::Conflict;
-            }
-        }
-
-        RenameTarget::Available
     }
 
     /// Group possible aliases of a source by case and Unicode spelling.

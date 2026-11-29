@@ -30,8 +30,11 @@ pub type SharedPathChanges = Arc<Mutex<Vec<PathChange>>>;
 
 /// Prints the progress of a run and writes it to the log file.
 pub struct Reporter {
+    /// Print verbose output.
     verbose: bool,
+    /// Report the planned actions without running them.
     dry_run: bool,
+    /// Run log that the events are also written to.
     logger: FileLogger,
     /// Progress bar shown while ffprobe runs on the scan cache misses.
     progress_bar: Mutex<Option<ProgressBar>>,
@@ -430,6 +433,13 @@ pub fn format_file_position(position: FilePosition) -> String {
     format!("[{:>width$}/{}]", position.index, position.total)
 }
 
+/// Apply the recorded renames and removals to the user's filefind index and print any warnings.
+pub fn apply_path_changes(path_changes: &Mutex<Vec<PathChange>>) {
+    for warning in filefind_common::update_default_index(&take_shared_path_changes(path_changes)) {
+        print_yellow!("Could not update the filefind index: {warning}");
+    }
+}
+
 /// Print the paths of all supplied subtitle sidecar files.
 fn print_subtitle_files(subtitle_files: &[SubtitleFile]) {
     if subtitle_files.is_empty() {
@@ -596,12 +606,6 @@ fn take_shared_path_changes(path_changes: &Mutex<Vec<PathChange>>) -> Vec<PathCh
     std::mem::take(&mut *path_changes.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Apply the recorded renames and removals to the user's filefind index and print any warnings.
-pub fn apply_path_changes(path_changes: &Mutex<Vec<PathChange>>) {
-    for warning in filefind_common::update_default_index(&take_shared_path_changes(path_changes)) {
-        print_yellow!("Could not update the filefind index: {warning}");
-    }
-}
 #[cfg(test)]
 mod test_summary_branches {
     use super::*;

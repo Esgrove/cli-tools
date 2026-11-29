@@ -12,6 +12,17 @@ use regex::Regex;
 
 use super::{DupeFileInfo, DuplicateGroup, MatchRange, normalize_stem, strip_ignored_prefixes};
 
+/// Options controlling duplicate matching.
+#[derive(Debug, Default)]
+pub struct DuplicateMatchOptions<'a> {
+    /// Identifier patterns used to merge files with the same matched text.
+    pub patterns: &'a [Regex],
+    /// Dot-delimited prefixes removed before filename comparisons.
+    pub prefix_ignores: &'a [String],
+    /// Additional file-index groups to merge, such as exact-content hash matches.
+    pub additional_match_groups: &'a [Vec<usize>],
+}
+
 /// Duplicate groups under construction, with every file in exactly one group.
 ///
 /// Groups are numbered, so moving a file between groups updates one number
@@ -23,17 +34,6 @@ struct GroupSet {
     keys: Vec<String>,
     /// File indices of each group number, empty once the group was merged into another.
     members: Vec<Vec<usize>>,
-}
-
-/// Options controlling duplicate matching.
-#[derive(Debug, Default)]
-pub struct DuplicateMatchOptions<'a> {
-    /// Identifier patterns used to merge files with the same matched text.
-    pub patterns: &'a [Regex],
-    /// Dot-delimited prefixes removed before filename comparisons.
-    pub prefix_ignores: &'a [String],
-    /// Additional file-index groups to merge, such as exact-content hash matches.
-    pub additional_match_groups: &'a [Vec<usize>],
 }
 
 #[allow(
@@ -118,11 +118,6 @@ impl GroupSet {
                 (key, members)
             })
     }
-}
-
-/// Return whether a file's final path component contains non-UTF-8 bytes.
-fn has_non_utf8_filename(file: &DupeFileInfo) -> bool {
-    file.path.file_name().is_some_and(|name| name.to_str().is_none())
 }
 
 /// Find duplicate groups using filename, pattern, normalization, and matches supplied by the caller.
@@ -274,6 +269,11 @@ pub fn merge_indices_into_groups<S: BuildHasher>(
             groups.entry(canonical_group.clone()).or_default().extend(to_move);
         }
     }
+}
+
+/// Return whether a file's final path component contains non-UTF-8 bytes.
+fn has_non_utf8_filename(file: &DupeFileInfo) -> bool {
+    file.path.file_name().is_some_and(|name| name.to_str().is_none())
 }
 
 #[cfg(test)]

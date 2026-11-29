@@ -305,26 +305,6 @@ pub fn sanitize_custom_name(name: &str) -> String {
         .to_string()
 }
 
-/// Consume a terminal control sequence through its final byte.
-fn skip_control_sequence(characters: &mut impl Iterator<Item = char>) {
-    for character in characters {
-        if ('@'..='~').contains(&character) {
-            break;
-        }
-    }
-}
-
-/// Consume an OSC or related terminal string sequence through its BEL or string terminator.
-fn skip_string_sequence(characters: &mut impl Iterator<Item = char>) {
-    let mut previous_was_escape = false;
-    for character in characters {
-        if matches!(character, '\u{7}' | '\u{009c}') || (previous_was_escape && character == '\\') {
-            break;
-        }
-        previous_was_escape = character == '\u{1b}';
-    }
-}
-
 /// Restore the original file extension on a custom name if it's missing a known extension.
 ///
 /// When a user enters a custom rename, they may omit the file extension.
@@ -406,6 +386,26 @@ pub fn move_torrent_to_downloaded(torrent_path: &Path, downloaded_directory: &Pa
     )
     .with_context(|| format!("Failed to move {} to {}", torrent_path.display(), destination.display()))?;
     Ok(destination)
+}
+
+/// Consume a terminal control sequence through its final byte.
+fn skip_control_sequence(characters: &mut impl Iterator<Item = char>) {
+    for character in characters {
+        if ('@'..='~').contains(&character) {
+            break;
+        }
+    }
+}
+
+/// Consume an OSC or related terminal string sequence through its BEL or string terminator.
+fn skip_string_sequence(characters: &mut impl Iterator<Item = char>) {
+    let mut previous_was_escape = false;
+    for character in characters {
+        if matches!(character, '\u{7}' | '\u{009c}') || (previous_was_escape && character == '\\') {
+            break;
+        }
+        previous_was_escape = character == '\u{1b}';
+    }
 }
 
 #[cfg(test)]

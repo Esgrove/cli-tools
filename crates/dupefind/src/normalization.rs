@@ -53,16 +53,6 @@ pub fn strip_ignored_prefixes<'a>(value: &'a str, prefix_ignores: &[String]) -> 
     result
 }
 
-/// Whether the texts are equal once both are lowercased, without allocating the lowercase forms.
-fn equals_ignoring_case(left: &str, right: &str) -> bool {
-    if left.is_ascii() && right.is_ascii() {
-        return left.eq_ignore_ascii_case(right);
-    }
-    left.chars()
-        .flat_map(char::to_lowercase)
-        .eq(right.chars().flat_map(char::to_lowercase))
-}
-
 /// Normalize a file stem by removing resolution and codec patterns.
 ///
 /// Converts to lowercase, strips resolution and codec tags, then cleans up repeated separators.
@@ -88,6 +78,16 @@ pub fn normalize_stem(stem: &str) -> String {
         }
         normalized = next;
     }
+}
+
+/// Whether the texts are equal once both are lowercased, without allocating the lowercase forms.
+fn equals_ignoring_case(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .eq(right.chars().flat_map(char::to_lowercase))
 }
 
 /// Remove resolution (including `vertical.` prefixes) and codec tags from lowercase text.

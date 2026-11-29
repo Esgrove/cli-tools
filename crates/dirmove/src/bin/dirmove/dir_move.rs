@@ -32,14 +32,6 @@ use crate::report;
 /// Whether progress bars are hidden, which keeps test output clean.
 const HIDE_PROGRESS: bool = cfg!(test);
 
-/// Result of offering one directory match group to the user.
-enum DirectoryMatchOutcome {
-    /// Files were moved, or would be moved in dry-run mode, and should not be offered again.
-    Consumed(Vec<PathBuf>),
-    /// Files are still available for lower-priority matches.
-    Available,
-}
-
 /// Runtime state and configuration for a `dirmove` invocation.
 ///
 /// Files and source directories are gathered from every input root
@@ -56,14 +48,12 @@ pub struct DirMove {
     path_changes: RefCell<Vec<PathChange>>,
 }
 
-impl DirectoryMatchOutcome {
-    /// Return the files that should not be offered again.
-    fn consumed_files(self) -> Vec<PathBuf> {
-        match self {
-            Self::Consumed(files) => files,
-            Self::Available => Vec::new(),
-        }
-    }
+/// Result of offering one directory match group to the user.
+enum DirectoryMatchOutcome {
+    /// Files were moved, or would be moved in dry-run mode, and should not be offered again.
+    Consumed(Vec<PathBuf>),
+    /// Files are still available for lower-priority matches.
+    Available,
 }
 
 impl DirMove {
@@ -702,13 +692,6 @@ impl DirMove {
         Ok(())
     }
 
-    /// Save a group name to `ignored_group_names` in the config file,
-    /// and skip later groups with the same name for the rest of the run.
-    fn save_ignored_group_name(dir_name: &str, runtime_ignored: &mut HashSet<String>) {
-        report::print_ignored_group_name_saved(dir_name, &add_ignored_group_name_to_config(dir_name));
-        runtime_ignored.insert(utils::normalize_name(dir_name));
-    }
-
     /// Process custom mappings in create mode, offering to create directories for matching files.
     /// Updates `moved_files` with files that were successfully moved and records saved ignores in `runtime_ignored`.
     fn process_custom_mappings_create_mode(
@@ -848,6 +831,23 @@ impl DirMove {
         }
 
         Ok(report)
+    }
+
+    /// Save a group name to `ignored_group_names` in the config file,
+    /// and skip later groups with the same name for the rest of the run.
+    fn save_ignored_group_name(dir_name: &str, runtime_ignored: &mut HashSet<String>) {
+        report::print_ignored_group_name_saved(dir_name, &add_ignored_group_name_to_config(dir_name));
+        runtime_ignored.insert(utils::normalize_name(dir_name));
+    }
+}
+
+impl DirectoryMatchOutcome {
+    /// Return the files that should not be offered again.
+    fn consumed_files(self) -> Vec<PathBuf> {
+        match self {
+            Self::Consumed(files) => files,
+            Self::Available => Vec::new(),
+        }
     }
 }
 

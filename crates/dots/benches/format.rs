@@ -15,6 +15,56 @@ use cli_tools_dots::{
     remove_extra_dots,
 };
 
+// ---------------------------------------------------------------------------
+// Test input data
+// ---------------------------------------------------------------------------
+
+/// Simple filenames that require minimal transformation.
+const SIMPLE_NAMES: &[&str] = &["hello world", "My File Name", "document", "photo_2024", "track01"];
+
+/// Filenames with brackets, parentheses, and special characters.
+const COMPLEX_NAMES: &[&str] = &[
+    "Song Title (Radio Edit) [Clean Version]",
+    "Artist - Track Name (feat. Other Artist) {Remix}",
+    "Movie.Name.2024.1080p.BluRay.x264-GROUP",
+    "TV Show S01E05 - Episode Title [720p] (HDTV)",
+    "Photo_(January 2024)_[Final Version]!!",
+];
+
+/// Filenames containing dates in various formats that need reordering.
+const DATE_NAMES: &[&str] = &[
+    "Event.25.12.2023.Recording",
+    "Show.01.06.2024.Episode",
+    "Concert.31.1.2024.Live",
+    "Photo.5.3.2023.Original",
+    "Meeting.15.11.2022.Notes",
+];
+
+/// Filenames with mixed case, underscores, and other formatting issues.
+const MESSY_NAMES: &[&str] = &[
+    "SOME__UGLY___FILE   NAME",
+    "lots...of....dots...here",
+    "MiXeD CaSe FiLe NaMe",
+    "file - with - lots - of - dashes",
+    "  leading and trailing spaces  ",
+];
+
+/// Very long filenames to test scaling behavior.
+const LONG_NAMES: &[&str] = &[
+    "This.Is.A.Very.Long.File.Name.That.Contains.Many.Dot.Separated.Parts.And.Should.Test.The.Performance.Of.The.Formatter.With.Long.Input.Strings",
+    "Another.Extremely.Long.Filename.With.Multiple.Parts.Including.A.Date.25.12.2023.And.Some.Resolution.1080p.And.Even.More.Parts.After.That.To.Make.It.Really.Long",
+    "Short.But.Repeated.Short.But.Repeated.Short.But.Repeated.Short.But.Repeated.Short.But.Repeated.Short.But.Repeated",
+];
+
+/// Written date filenames like "January 15, 2024".
+const WRITTEN_DATE_NAMES: &[&str] = &[
+    "Event January 15, 2024 Recording",
+    "Show February 3, 2023 Episode",
+    "Concert December 25, 2024 Live",
+    "Photo March 1, 2024 Original",
+    "Meeting November 30, 2022 Notes",
+];
+
 /// Create a default `DotRenameConfig` for benchmarking.
 ///
 /// Sets `date_starts_with_year` to `true` to match real-world user config defaults.
@@ -72,56 +122,6 @@ fn config_with_regex_options() -> DotRenameConfig {
         ..default_config()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Test input data
-// ---------------------------------------------------------------------------
-
-/// Simple filenames that require minimal transformation.
-const SIMPLE_NAMES: &[&str] = &["hello world", "My File Name", "document", "photo_2024", "track01"];
-
-/// Filenames with brackets, parentheses, and special characters.
-const COMPLEX_NAMES: &[&str] = &[
-    "Song Title (Radio Edit) [Clean Version]",
-    "Artist - Track Name (feat. Other Artist) {Remix}",
-    "Movie.Name.2024.1080p.BluRay.x264-GROUP",
-    "TV Show S01E05 - Episode Title [720p] (HDTV)",
-    "Photo_(January 2024)_[Final Version]!!",
-];
-
-/// Filenames containing dates in various formats that need reordering.
-const DATE_NAMES: &[&str] = &[
-    "Event.25.12.2023.Recording",
-    "Show.01.06.2024.Episode",
-    "Concert.31.1.2024.Live",
-    "Photo.5.3.2023.Original",
-    "Meeting.15.11.2022.Notes",
-];
-
-/// Filenames with mixed case, underscores, and other formatting issues.
-const MESSY_NAMES: &[&str] = &[
-    "SOME__UGLY___FILE   NAME",
-    "lots...of....dots...here",
-    "MiXeD CaSe FiLe NaMe",
-    "file - with - lots - of - dashes",
-    "  leading and trailing spaces  ",
-];
-
-/// Very long filenames to test scaling behavior.
-const LONG_NAMES: &[&str] = &[
-    "This.Is.A.Very.Long.File.Name.That.Contains.Many.Dot.Separated.Parts.And.Should.Test.The.Performance.Of.The.Formatter.With.Long.Input.Strings",
-    "Another.Extremely.Long.Filename.With.Multiple.Parts.Including.A.Date.25.12.2023.And.Some.Resolution.1080p.And.Even.More.Parts.After.That.To.Make.It.Really.Long",
-    "Short.But.Repeated.Short.But.Repeated.Short.But.Repeated.Short.But.Repeated.Short.But.Repeated.Short.But.Repeated",
-];
-
-/// Written date filenames like "January 15, 2024".
-const WRITTEN_DATE_NAMES: &[&str] = &[
-    "Event January 15, 2024 Recording",
-    "Show February 3, 2023 Episode",
-    "Concert December 25, 2024 Live",
-    "Photo March 1, 2024 Original",
-    "Meeting November 30, 2022 Notes",
-];
 
 // ---------------------------------------------------------------------------
 // Benchmarks for `format_name`

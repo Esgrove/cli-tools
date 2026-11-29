@@ -26,45 +26,6 @@ use cli_tools_dirmove::{
 };
 
 // ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Create `FileInfo` entries from filenames by applying standard filtering.
-fn make_filtered_files(names: &[&str]) -> Vec<FileInfo> {
-    names
-        .iter()
-        .map(|name| {
-            let filtered = filter_numeric_resolution_and_glue_parts(name);
-            FileInfo::new(PathBuf::from(*name), (*name).to_string(), filtered)
-        })
-        .collect()
-}
-
-/// Lowercase every part, as `FileInfo::new` does for `original_parts_lower`.
-fn lowercase_parts(parts: &[String]) -> Vec<String> {
-    parts.iter().map(|part| part.to_lowercase()).collect()
-}
-
-/// A directory of 500 files: 50 series of 8 episodes and 100 unrelated files.
-fn scaled_file_names() -> Vec<String> {
-    const WORDS: &[&str] = &[
-        "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Theta", "Kappa", "Lambda", "Sigma",
-    ];
-    let mut names = Vec::new();
-    for series in 0..50 {
-        let first = WORDS[series % WORDS.len()];
-        let second = WORDS[(series / WORDS.len() + series) % WORDS.len()];
-        for episode in 1..=8 {
-            names.push(format!("{first}.{second}{series}.S01E{episode:02}.1080p.x265.mkv"));
-        }
-    }
-    for index in 0..100 {
-        names.push(format!("Unrelated.Clip{index}.{}.mp4", 2000 + index));
-    }
-    names
-}
-
-// ---------------------------------------------------------------------------
 // Test data sets
 // ---------------------------------------------------------------------------
 
@@ -151,6 +112,45 @@ const MIXED_CONVENTION_FILES: &[&str] = &[
     "John.Smith.Episode.02.mp4",
     "johnsmith.Episode.03.mp4",
 ];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Create `FileInfo` entries from filenames by applying standard filtering.
+fn make_filtered_files(names: &[&str]) -> Vec<FileInfo> {
+    names
+        .iter()
+        .map(|name| {
+            let filtered = filter_numeric_resolution_and_glue_parts(name);
+            FileInfo::new(PathBuf::from(*name), (*name).to_string(), filtered)
+        })
+        .collect()
+}
+
+/// Lowercase every part, as `FileInfo::new` does for `original_parts_lower`.
+fn lowercase_parts(parts: &[String]) -> Vec<String> {
+    parts.iter().map(|part| part.to_lowercase()).collect()
+}
+
+/// A directory of 500 files: 50 series of 8 episodes and 100 unrelated files.
+fn scaled_file_names() -> Vec<String> {
+    const WORDS: &[&str] = &[
+        "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Theta", "Kappa", "Lambda", "Sigma",
+    ];
+    let mut names = Vec::new();
+    for series in 0..50 {
+        let first = WORDS[series % WORDS.len()];
+        let second = WORDS[(series / WORDS.len() + series) % WORDS.len()];
+        for episode in 1..=8 {
+            names.push(format!("{first}.{second}{series}.S01E{episode:02}.1080p.x265.mkv"));
+        }
+    }
+    for index in 0..100 {
+        names.push(format!("Unrelated.Clip{index}.{}.mp4", 2000 + index));
+    }
+    names
+}
 
 // ---------------------------------------------------------------------------
 // normalize_name

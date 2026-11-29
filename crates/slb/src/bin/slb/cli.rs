@@ -146,18 +146,6 @@ impl<'config> RunContext<'config> {
     }
 }
 
-/// Width source for every file and file kind of the run, reusing `WidthResolver` to cache directory lookups.
-fn resolve_project_widths(config: &Config, files: &[(PathBuf, FileKind)]) -> HashMap<WidthKey, Option<WidthSource>> {
-    if config.width.is_some() || !config.project_width {
-        return HashMap::new();
-    }
-    let mut resolver = WidthResolver::new();
-    files
-        .iter()
-        .map(|(file, kind)| ((file.clone(), *kind), resolver.resolve(file, *kind)))
-        .collect()
-}
-
 /// Check or fix all files matching the given arguments and return the process exit code.
 ///
 /// # Errors
@@ -213,6 +201,18 @@ pub fn run(args: &Args) -> Result<ExitCode> {
             summary.violations > 0
         };
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// Width source for every file and file kind of the run, reusing `WidthResolver` to cache directory lookups.
+fn resolve_project_widths(config: &Config, files: &[(PathBuf, FileKind)]) -> HashMap<WidthKey, Option<WidthSource>> {
+    if config.width.is_some() || !config.project_width {
+        return HashMap::new();
+    }
+    let mut resolver = WidthResolver::new();
+    files
+        .iter()
+        .map(|(file, kind)| ((file.clone(), *kind), resolver.resolve(file, *kind)))
+        .collect()
 }
 
 /// Process every collected file and return the outcomes in file order.

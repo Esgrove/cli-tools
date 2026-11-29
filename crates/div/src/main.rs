@@ -5,14 +5,6 @@
 use clap::{Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
-/// Subcommands for div.
-#[derive(Subcommand)]
-enum DividerCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(
     author,
@@ -21,6 +13,7 @@ enum DividerCommand {
     about = "Print divider comment with centered text"
 )]
 struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<DividerCommand>,
 
@@ -42,6 +35,14 @@ struct Args {
     /// Print verbose output
     #[arg(short, long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for div.
+#[derive(Subcommand)]
+enum DividerCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> anyhow::Result<()> {

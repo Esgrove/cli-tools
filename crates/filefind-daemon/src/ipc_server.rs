@@ -44,30 +44,6 @@ use windows::Win32::System::Pipes::{
 
 use filefind_common::{DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, get_ipc_path};
 
-/// Commands that can be sent to the daemon from the IPC server.
-#[derive(Debug)]
-pub enum IpcToDaemon {
-    /// Request to stop the daemon.
-    Stop,
-    /// Request to rescan.
-    Rescan,
-    /// Request to pause indexing.
-    Pause,
-    /// Request to resume indexing.
-    Resume,
-    /// Request to prune missing entries from the database.
-    Prune,
-}
-
-/// Bound Unix domain socket paired with the exclusive lock file that owns it for the daemon lifetime.
-#[cfg(not(windows))]
-struct BoundUnixSocket {
-    /// Listening Unix domain socket.
-    listener: UnixListener,
-    /// Open lock file holding the kernel advisory lock until the server shuts down.
-    _lock_file: File,
-}
-
 /// Atomic wrapper for daemon state.
 pub struct AtomicDaemonState(AtomicU8);
 
@@ -103,6 +79,15 @@ pub struct IpcServer {
     pipe_path: Option<PathBuf>,
 }
 
+/// Bound Unix domain socket paired with the exclusive lock file that owns it for the daemon lifetime.
+#[cfg(not(windows))]
+struct BoundUnixSocket {
+    /// Listening Unix domain socket.
+    listener: UnixListener,
+    /// Open lock file holding the kernel advisory lock until the server shuts down.
+    _lock_file: File,
+}
+
 /// Security descriptor of the daemon pipe, freed when dropped.
 ///
 /// The DACL lets interactively logged on users read and write the pipe,
@@ -113,6 +98,21 @@ pub struct IpcServer {
 struct PipeSecurity {
     /// Self-relative descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
     descriptor: PSECURITY_DESCRIPTOR,
+}
+
+/// Commands that can be sent to the daemon from the IPC server.
+#[derive(Debug)]
+pub enum IpcToDaemon {
+    /// Request to stop the daemon.
+    Stop,
+    /// Request to rescan.
+    Rescan,
+    /// Request to pause indexing.
+    Pause,
+    /// Request to resume indexing.
+    Resume,
+    /// Request to prune missing entries from the database.
+    Prune,
 }
 
 impl AtomicDaemonState {
@@ -554,47 +554,6 @@ impl IpcServer {
     }
 }
 
-/// Spawn the IPC server as a background thread and wait until its endpoint is bound.
-///
-/// # Errors
-/// Returns an error if the IPC endpoint cannot be acquired (for example when another daemon is already running).
-pub fn spawn_ipc_server(state: Arc<IpcServerState>, shutdown: Arc<AtomicBool>) -> Result<mpsc::Receiver<IpcToDaemon>> {
-    spawn_ipc_server_with_path(state, shutdown, None)
-}
-
-/// Spawn the IPC server as a background thread with an optional custom pipe path and wait for readiness.
-///
-/// When `pipe_path` is `None`, the server listens on the default path.
-///
-/// # Errors
-/// Returns an error if the IPC endpoint cannot be bound or owned exclusively.
-pub fn spawn_ipc_server_with_path(
-    state: Arc<IpcServerState>,
-    shutdown: Arc<AtomicBool>,
-    pipe_path: Option<PathBuf>,
-) -> Result<mpsc::Receiver<IpcToDaemon>> {
-    let (command_sender, command_receiver) = mpsc::channel(32);
-    let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
-
-    let mut server = IpcServer::new(state, command_sender, shutdown);
-    if let Some(path) = pipe_path {
-        server = server.with_pipe_path(path);
-    }
-
-    std::thread::Builder::new()
-        .name("ipc-server".to_string())
-        .spawn(move || {
-            server.run_blocking_with_ready(&ready_sender);
-        })
-        .context("Failed to spawn IPC server thread")?;
-
-    ready_receiver
-        .recv()
-        .context("IPC server thread exited before reporting readiness")??;
-
-    Ok(command_receiver)
-}
-
 #[cfg(windows)]
 impl PipeSecurity {
     /// Allow access to interactive users, SYSTEM, administrators, and the pipe owner.
@@ -636,6 +595,47 @@ impl Drop for PipeSecurity {
             LocalFree(Some(HLOCAL(self.descriptor.0)));
         }
     }
+}
+
+/// Spawn the IPC server as a background thread and wait until its endpoint is bound.
+///
+/// # Errors
+/// Returns an error if the IPC endpoint cannot be acquired (for example when another daemon is already running).
+pub fn spawn_ipc_server(state: Arc<IpcServerState>, shutdown: Arc<AtomicBool>) -> Result<mpsc::Receiver<IpcToDaemon>> {
+    spawn_ipc_server_with_path(state, shutdown, None)
+}
+
+/// Spawn the IPC server as a background thread with an optional custom pipe path and wait for readiness.
+///
+/// When `pipe_path` is `None`, the server listens on the default path.
+///
+/// # Errors
+/// Returns an error if the IPC endpoint cannot be bound or owned exclusively.
+pub fn spawn_ipc_server_with_path(
+    state: Arc<IpcServerState>,
+    shutdown: Arc<AtomicBool>,
+    pipe_path: Option<PathBuf>,
+) -> Result<mpsc::Receiver<IpcToDaemon>> {
+    let (command_sender, command_receiver) = mpsc::channel(32);
+    let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
+
+    let mut server = IpcServer::new(state, command_sender, shutdown);
+    if let Some(path) = pipe_path {
+        server = server.with_pipe_path(path);
+    }
+
+    std::thread::Builder::new()
+        .name("ipc-server".to_string())
+        .spawn(move || {
+            server.run_blocking_with_ready(&ready_sender);
+        })
+        .context("Failed to spawn IPC server thread")?;
+
+    ready_receiver
+        .recv()
+        .context("IPC server thread exited before reporting readiness")??;
+
+    Ok(command_receiver)
 }
 
 /// Create one named pipe instance at `pipe_path_wide` with the given security attributes.

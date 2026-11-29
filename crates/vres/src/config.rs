@@ -26,36 +26,6 @@ use crate::Args;
 /// Files with width or height smaller than this value will be deleted.
 const DEFAULT_DELETE_LIMIT: u32 = 500;
 
-/// User configuration from the `[resolution]` config file section.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResolutionConfig {
-    /// Enable debug output including fuzzy resolution range information.
-    #[serde(default)]
-    debug: bool,
-
-    /// Default resolution limit for delete mode.
-    /// Files with width or height smaller than this value will be deleted.
-    #[serde(default)]
-    delete_limit: Option<u32>,
-
-    /// Only print operations without actually performing them.
-    #[serde(default)]
-    dryrun: bool,
-
-    /// Overwrite existing files when renaming.
-    #[serde(default)]
-    overwrite: bool,
-
-    /// Process files recursively in subdirectories.
-    #[serde(default)]
-    recurse: bool,
-
-    /// Print verbose output during processing.
-    #[serde(default)]
-    verbose: bool,
-}
-
 /// Final configuration combined from CLI arguments and user config file.
 ///
 /// This struct is used throughout the application after merging
@@ -89,23 +59,34 @@ pub struct Config {
     pub verbose: bool,
 }
 
-impl ResolutionConfig {
-    /// Read user configuration from the config file.
-    ///
-    /// # Errors
-    /// Returns an error if config file exists but cannot be read or parsed.
-    fn get_user_config() -> Result<Self> {
-        cli_tools_common::load_user_config_section("resolution")
-    }
+/// User configuration from the `[resolution]` config file section.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolutionConfig {
+    /// Enable debug output including fuzzy resolution range information.
+    #[serde(default)]
+    debug: bool,
 
-    /// Parse configuration from a TOML string.
-    ///
-    /// # Errors
-    /// Returns an error if the TOML string is invalid.
-    #[cfg(test)]
-    pub fn from_toml_str(toml_str: &str) -> Result<Self> {
-        cli_tools_common::parse_user_config_section(toml_str, "resolution")
-    }
+    /// Default resolution limit for delete mode.
+    /// Files with width or height smaller than this value will be deleted.
+    #[serde(default)]
+    delete_limit: Option<u32>,
+
+    /// Only print operations without actually performing them.
+    #[serde(default)]
+    dryrun: bool,
+
+    /// Overwrite existing files when renaming.
+    #[serde(default)]
+    overwrite: bool,
+
+    /// Process files recursively in subdirectories.
+    #[serde(default)]
+    recurse: bool,
+
+    /// Print verbose output during processing.
+    #[serde(default)]
+    verbose: bool,
 }
 
 impl Config {
@@ -141,6 +122,25 @@ impl Config {
             recurse: args.recurse || user_config.recurse,
             verbose: args.verbose || user_config.verbose,
         })
+    }
+}
+
+impl ResolutionConfig {
+    /// Read user configuration from the config file.
+    ///
+    /// # Errors
+    /// Returns an error if config file exists but cannot be read or parsed.
+    fn get_user_config() -> Result<Self> {
+        cli_tools_common::load_user_config_section("resolution")
+    }
+
+    /// Parse configuration from a TOML string.
+    ///
+    /// # Errors
+    /// Returns an error if the TOML string is invalid.
+    #[cfg(test)]
+    pub fn from_toml_str(toml_str: &str) -> Result<Self> {
+        cli_tools_common::parse_user_config_section(toml_str, "resolution")
     }
 }
 

@@ -17,22 +17,6 @@ use cli_tools_media::video_info::VideoInfo;
 
 use cli_tools_dupefind::{DupeFileInfo, DuplicateGroup};
 
-/// Action to perform on a duplicate group
-#[derive(Debug, Clone)]
-enum DuplicateAction {
-    /// Keep the file at this index, delete others
-    Keep {
-        keep_index: usize,
-        new_name: Option<String>,
-    },
-    /// Rename the selected file without deleting any others
-    RenameOnly { rename_index: usize, new_name: String },
-    /// Skip this group
-    Skip,
-    /// Quit the interactive session
-    Quit,
-}
-
 /// An action to apply to a specific duplicate group.
 #[derive(Debug)]
 struct GroupAction {
@@ -61,6 +45,22 @@ struct TuiState {
 /// RAII guard that leaves the alternate screen and disables raw mode on drop.
 struct TerminalGuard {
     active: bool,
+}
+
+/// Action to perform on a duplicate group
+#[derive(Debug, Clone)]
+enum DuplicateAction {
+    /// Keep the file at this index, delete others
+    Keep {
+        keep_index: usize,
+        new_name: Option<String>,
+    },
+    /// Rename the selected file without deleting any others
+    RenameOnly { rename_index: usize, new_name: String },
+    /// Skip this group
+    Skip,
+    /// Quit the interactive session
+    Quit,
 }
 
 impl TuiState {
@@ -185,6 +185,34 @@ pub fn run_interactive(duplicates: &[DuplicateGroup], metadata: &HashMap<PathBuf
     }
 
     Ok(())
+}
+
+/// Find the index of the best file to preselect using filename heuristics only.
+#[cfg(test)]
+pub fn find_best_file_index(files: &[&DupeFileInfo]) -> usize {
+    find_best_file_index_with_metadata(files, &HashMap::new())
+}
+
+/// Find the index of the best file to keep using probed [`VideoInfo`] metadata when available,
+/// falling back to filename resolution and codec labels when metadata is absent.
+///
+/// Files outside any `Duplicates` directory are always preferred over copies already inside `Duplicates`.
+pub fn find_best_file_index_with_metadata(files: &[&DupeFileInfo], metadata: &HashMap<PathBuf, VideoInfo>) -> usize {
+    files
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| {
+            let left_outside = !is_in_duplicates_directory(&left.path);
+            let right_outside = !is_in_duplicates_directory(&right.path);
+
+            let left_score = rank_file(left, metadata.get(&left.path));
+            let right_score = rank_file(right, metadata.get(&right.path));
+
+            left_outside
+                .cmp(&right_outside)
+                .then_with(|| left_score.cmp(&right_score))
+        })
+        .map_or(0, |(idx, _)| idx)
 }
 
 /// Main interactive loop - returns collected actions to be applied after terminal is restored
@@ -854,34 +882,6 @@ fn same_location(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
-}
-
-/// Find the index of the best file to preselect using filename heuristics only.
-#[cfg(test)]
-pub fn find_best_file_index(files: &[&DupeFileInfo]) -> usize {
-    find_best_file_index_with_metadata(files, &HashMap::new())
-}
-
-/// Find the index of the best file to keep using probed [`VideoInfo`] metadata when available,
-/// falling back to filename resolution and codec labels when metadata is absent.
-///
-/// Files outside any `Duplicates` directory are always preferred over copies already inside `Duplicates`.
-pub fn find_best_file_index_with_metadata(files: &[&DupeFileInfo], metadata: &HashMap<PathBuf, VideoInfo>) -> usize {
-    files
-        .iter()
-        .enumerate()
-        .max_by(|(_, left), (_, right)| {
-            let left_outside = !is_in_duplicates_directory(&left.path);
-            let right_outside = !is_in_duplicates_directory(&right.path);
-
-            let left_score = rank_file(left, metadata.get(&left.path));
-            let right_score = rank_file(right, metadata.get(&right.path));
-
-            left_outside
-                .cmp(&right_outside)
-                .then_with(|| left_score.cmp(&right_score))
-        })
-        .map_or(0, |(idx, _)| idx)
 }
 
 /// Return whether any ancestor directory component of `path` is named `Duplicates`.

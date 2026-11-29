@@ -130,6 +130,35 @@ impl Date {
         Self::try_from(full_year, month, day)
     }
 
+    /// Parse a date from regex captures named `year`, `month`, and `day`.
+    #[must_use]
+    pub fn parse_date_from_match(_name: &str, caps: &Captures) -> Option<Self> {
+        let year = caps.name("year")?.as_str().parse::<i32>().ok()?;
+        let month = caps.name("month")?.as_str().parse::<i32>().ok()?;
+        let day = caps.name("day")?.as_str().parse::<i32>().ok()?;
+        Self::try_from(year, month, day)
+    }
+
+    /// Parse a date from DD.MM.YYYY string components.
+    #[must_use]
+    pub fn parse_date_from_dd_mm_yyyy(day: &str, month: &str, year: &str) -> Option<Self> {
+        Self::parse_components(year, month, day)
+    }
+
+    /// Parse a date from MM.DD.YYYY string components.
+    #[must_use]
+    pub fn parse_date_from_mm_dd_yyyy(month: &str, day: &str, year: &str) -> Option<Self> {
+        Self::parse_components(year, month, day)
+    }
+
+    /// Parse year, month, and day strings into a validated [`Date`].
+    fn parse_components(year: &str, month: &str, day: &str) -> Option<Self> {
+        let year = year.parse::<i32>().ok()?;
+        let month = month.parse::<i32>().ok()?;
+        let day = day.parse::<i32>().ok()?;
+        Self::try_from(year, month, day)
+    }
+
     /// Swap year and day fields.
     /// Assumes the current year is actually the day and the current day is a 2-digit suffix for the year.
     ///
@@ -315,27 +344,6 @@ impl Date {
         None
     }
 
-    /// Parse a date from regex captures named `year`, `month`, and `day`.
-    #[must_use]
-    pub fn parse_date_from_match(_name: &str, caps: &Captures) -> Option<Self> {
-        let year = caps.name("year")?.as_str().parse::<i32>().ok()?;
-        let month = caps.name("month")?.as_str().parse::<i32>().ok()?;
-        let day = caps.name("day")?.as_str().parse::<i32>().ok()?;
-        Self::try_from(year, month, day)
-    }
-
-    /// Parse a date from DD.MM.YYYY string components.
-    #[must_use]
-    pub fn parse_date_from_dd_mm_yyyy(day: &str, month: &str, year: &str) -> Option<Self> {
-        Self::parse_components(year, month, day)
-    }
-
-    /// Parse a date from MM.DD.YYYY string components.
-    #[must_use]
-    pub fn parse_date_from_mm_dd_yyyy(month: &str, day: &str, year: &str) -> Option<Self> {
-        Self::parse_components(year, month, day)
-    }
-
     /// Convert a formatted date (`YYYY.MM.DD`) to a date separated with dashes instead of dots.
     ///
     /// For example: `Name.2025.12.24` -> `Name.2025-12-24`.
@@ -349,14 +357,6 @@ impl Date {
             return Cow::Owned(replaced);
         }
         Cow::Borrowed(name)
-    }
-
-    /// Parse year, month, and day strings into a validated [`Date`].
-    fn parse_components(year: &str, month: &str, day: &str) -> Option<Self> {
-        let year = year.parse::<i32>().ok()?;
-        let month = month.parse::<i32>().ok()?;
-        let day = day.parse::<i32>().ok()?;
-        Self::try_from(year, month, day)
     }
 
     /// Format the text surrounding a date removed from a directory name.

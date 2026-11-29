@@ -15,40 +15,6 @@ use cli_tools_common::CompletionArgs;
 
 use crate::dir_move::DirMove;
 
-/// Subcommands for `dirmove database`.
-#[derive(Subcommand)]
-enum DatabaseAction {
-    /// List stored directory names (default when no subcommand is given)
-    List,
-    /// Add or update a directory name in the database
-    Add {
-        /// Directory name to store
-        name: String,
-    },
-    /// Remove a directory name from the database
-    Remove {
-        /// Directory name to remove
-        name: String,
-    },
-    /// Clear all directory names from the database
-    Clear,
-}
-
-/// Subcommands for dirmove.
-#[derive(Subcommand)]
-enum DirMoveCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-
-    /// Inspect or manage directory names stored in the database
-    #[command(name = "database", visible_alias = "db")]
-    Database {
-        #[command(subcommand)]
-        action: Option<DatabaseAction>,
-    },
-}
-
 /// Command-line arguments for the `dirmove` binary.
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Move files to directories based on name")]
@@ -138,6 +104,41 @@ struct DirMoveArgs {
 }
 
 /// Parse CLI arguments and run the requested `dirmove` command.
+/// Subcommands for `dirmove database`.
+#[derive(Subcommand)]
+enum DatabaseAction {
+    /// List stored directory names (default when no subcommand is given)
+    List,
+    /// Add or update a directory name in the database
+    Add {
+        /// Directory name to store
+        name: String,
+    },
+    /// Remove a directory name from the database
+    Remove {
+        /// Directory name to remove
+        name: String,
+    },
+    /// Clear all directory names from the database
+    Clear,
+}
+
+/// Subcommands for dirmove.
+#[derive(Subcommand)]
+enum DirMoveCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
+
+    /// Inspect or manage directory names stored in the database
+    #[command(name = "database", visible_alias = "db")]
+    Database {
+        /// Subcommand to run instead of the default action.
+        #[command(subcommand)]
+        action: Option<DatabaseAction>,
+    },
+}
+
 fn main() -> anyhow::Result<()> {
     let args = DirMoveArgs::parse();
     match &args.command {

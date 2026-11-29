@@ -21,15 +21,6 @@ use fearless_simd_macros::simd;
 /// for builds whose target does not already guarantee AVX2 or NEON.
 static LEVEL: LazyLock<Level> = LazyLock::new(Level::new);
 
-/// A class of bytes the kernels test both as whole vectors of any width and as single bytes.
-trait ByteClass {
-    /// Lanes of the block holding a byte of the class.
-    fn vector<S: Simd, V: SimdInt<S, Element = u8>>(&self, simd: S, block: V) -> V::Mask;
-
-    /// Bitmask of the bytes in the class, for input shorter than 64 bytes.
-    fn scalar_bits(&self, bytes: &[u8]) -> u64;
-}
-
 /// A set of bytes precomputed for classifying a whole vector with two table lookups.
 ///
 /// Each high nibble in the set gets its own bit,
@@ -57,6 +48,15 @@ pub struct ByteSet {
 pub struct ByteBitmap {
     /// The bits, 64 input bytes to a word.
     words: Vec<u64>,
+}
+
+/// A class of bytes the kernels test both as whole vectors of any width and as single bytes.
+trait ByteClass {
+    /// Lanes of the block holding a byte of the class.
+    fn vector<S: Simd, V: SimdInt<S, Element = u8>>(&self, simd: S, block: V) -> V::Mask;
+
+    /// Bitmask of the bytes in the class, for input shorter than 64 bytes.
+    fn scalar_bits(&self, bytes: &[u8]) -> u64;
 }
 
 /// UTF-8 continuation bytes and one extra byte.

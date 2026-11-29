@@ -8,6 +8,27 @@ use std::hash::BuildHasher;
 
 use crate::qbittorrent::TorrentListItem;
 
+/// Torrents grouped by download status, each group sorted, with the total size of each group.
+#[derive(Debug, Default)]
+pub struct TorrentStatistics<'a> {
+    /// Number of torrents.
+    pub total_count: usize,
+    /// Total size of all torrents in bytes.
+    pub total_size: u64,
+    /// Completed torrents.
+    pub completed: Vec<&'a TorrentListItem>,
+    /// Total size of the completed torrents in bytes.
+    pub completed_size: u64,
+    /// Torrents that are downloading.
+    pub downloading: Vec<&'a TorrentListItem>,
+    /// Total size of the downloading torrents in bytes.
+    pub downloading_size: u64,
+    /// Torrents that have not started downloading.
+    pub not_started: Vec<&'a TorrentListItem>,
+    /// Total size of the torrents that have not started in bytes.
+    pub not_started_size: u64,
+}
+
 /// Sort order for a torrent listing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortOrder {
@@ -29,27 +50,6 @@ pub enum TorrentStatus {
     Downloading,
     /// Download has not started (progress == 0).
     NotStarted,
-}
-
-/// Torrents grouped by download status, each group sorted, with the total size of each group.
-#[derive(Debug, Default)]
-pub struct TorrentStatistics<'a> {
-    /// Number of torrents.
-    pub total_count: usize,
-    /// Total size of all torrents in bytes.
-    pub total_size: u64,
-    /// Completed torrents.
-    pub completed: Vec<&'a TorrentListItem>,
-    /// Total size of the completed torrents in bytes.
-    pub completed_size: u64,
-    /// Torrents that are downloading.
-    pub downloading: Vec<&'a TorrentListItem>,
-    /// Total size of the downloading torrents in bytes.
-    pub downloading_size: u64,
-    /// Torrents that have not started downloading.
-    pub not_started: Vec<&'a TorrentListItem>,
-    /// Total size of the torrents that have not started in bytes.
-    pub not_started_size: u64,
 }
 
 impl<'a> TorrentStatistics<'a> {

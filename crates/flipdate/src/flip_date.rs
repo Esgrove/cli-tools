@@ -120,6 +120,81 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
     Ok(())
 }
 
+/// Flip date to start with year for all matching directories from the given path.
+///
+/// Completed renames are appended to `changes`, so callers can update file indexes afterwards.
+pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<PathChange>) -> Result<()> {
+    let mut directories = directories_to_rename(path, config.recurse)?;
+    // Renaming a parent first would leave the stored paths of its subdirectories pointing nowhere,
+    // so the deepest directories are renamed first.
+    directories.sort_by_key(|directory| std::cmp::Reverse(directory.path.components().count()));
+    if directories.is_empty() {
+        if config.verbose {
+            println!("No directories to rename");
+        }
+        return Ok(());
+    }
+
+    let max_chars: usize = directories
+        .iter()
+        .map(|directory| directory.filename.chars().count())
+        .max()
+        .context("Failed to get max path length")?;
+
+    let mut failed_count = 0usize;
+    // Destinations claimed earlier in this run, so a dry run reports the same collisions as a real run.
+    let mut reservations = TargetReservations::new();
+    for directory in directories {
+        let new_path = directory.path.with_file_name(directory.new_name.clone());
+        println!(
+            "{:<width$}  ==>  {}",
+            directory.filename,
+            directory.new_name,
+            width = max_chars
+        );
+        let taken_on_disk = config.dryrun
+            && std::fs::symlink_metadata(&new_path).is_ok()
+            && !cli_tools_common::paths_refer_to_same_entry(&directory.path, &new_path);
+        if !reservations.reserve(&new_path) || taken_on_disk {
+            eprintln!(
+                "{}",
+                format!("Directory already exists: {}", new_path.display()).yellow()
+            );
+            continue;
+        }
+        if !config.dryrun {
+            // An existing directory is never replaced, so a name taken by another directory is skipped.
+            match cli_tools_common::safe_rename(&directory.path, &new_path, OverwritePolicy::Skip) {
+                Ok(RenameOutcome::SkippedExisting) => {
+                    eprintln!(
+                        "{}",
+                        format!("Directory already exists: {}", new_path.display()).yellow()
+                    );
+                }
+                Ok(RenameOutcome::Renamed | RenameOutcome::CaseRenamed) => {
+                    changes.push(PathChange::moved_directory(&directory.path, &new_path));
+                }
+                Ok(RenameOutcome::Unchanged) => {}
+                Err(error) => {
+                    failed_count += 1;
+                    cli_tools_common::print_error!(
+                        "Failed to rename {} to {}: {error}",
+                        directory.path.display(),
+                        new_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        failed_count == 0,
+        "Failed to rename {}",
+        cli_tools_common::count_label(failed_count, "directory", "directories")
+    );
+    Ok(())
+}
+
 /// Remove renames blocked by entries that will remain in place.
 /// Repeat until skipping a rename no longer blocks another rename in the batch.
 fn skip_blocked_renames(planned: &mut Vec<(RenameItem, PathBuf)>) {
@@ -228,81 +303,6 @@ fn restore_staged_source(temporary: &Path, original: &Path) -> Result<()> {
             temporary.display()
         )
     })?;
-    Ok(())
-}
-
-/// Flip date to start with year for all matching directories from the given path.
-///
-/// Completed renames are appended to `changes`, so callers can update file indexes afterwards.
-pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<PathChange>) -> Result<()> {
-    let mut directories = directories_to_rename(path, config.recurse)?;
-    // Renaming a parent first would leave the stored paths of its subdirectories pointing nowhere,
-    // so the deepest directories are renamed first.
-    directories.sort_by_key(|directory| std::cmp::Reverse(directory.path.components().count()));
-    if directories.is_empty() {
-        if config.verbose {
-            println!("No directories to rename");
-        }
-        return Ok(());
-    }
-
-    let max_chars: usize = directories
-        .iter()
-        .map(|directory| directory.filename.chars().count())
-        .max()
-        .context("Failed to get max path length")?;
-
-    let mut failed_count = 0usize;
-    // Destinations claimed earlier in this run, so a dry run reports the same collisions as a real run.
-    let mut reservations = TargetReservations::new();
-    for directory in directories {
-        let new_path = directory.path.with_file_name(directory.new_name.clone());
-        println!(
-            "{:<width$}  ==>  {}",
-            directory.filename,
-            directory.new_name,
-            width = max_chars
-        );
-        let taken_on_disk = config.dryrun
-            && std::fs::symlink_metadata(&new_path).is_ok()
-            && !cli_tools_common::paths_refer_to_same_entry(&directory.path, &new_path);
-        if !reservations.reserve(&new_path) || taken_on_disk {
-            eprintln!(
-                "{}",
-                format!("Directory already exists: {}", new_path.display()).yellow()
-            );
-            continue;
-        }
-        if !config.dryrun {
-            // An existing directory is never replaced, so a name taken by another directory is skipped.
-            match cli_tools_common::safe_rename(&directory.path, &new_path, OverwritePolicy::Skip) {
-                Ok(RenameOutcome::SkippedExisting) => {
-                    eprintln!(
-                        "{}",
-                        format!("Directory already exists: {}", new_path.display()).yellow()
-                    );
-                }
-                Ok(RenameOutcome::Renamed | RenameOutcome::CaseRenamed) => {
-                    changes.push(PathChange::moved_directory(&directory.path, &new_path));
-                }
-                Ok(RenameOutcome::Unchanged) => {}
-                Err(error) => {
-                    failed_count += 1;
-                    cli_tools_common::print_error!(
-                        "Failed to rename {} to {}: {error}",
-                        directory.path.display(),
-                        new_path.display()
-                    );
-                }
-            }
-        }
-    }
-
-    anyhow::ensure!(
-        failed_count == 0,
-        "Failed to rename {}",
-        cli_tools_common::count_label(failed_count, "directory", "directories")
-    );
     Ok(())
 }
 

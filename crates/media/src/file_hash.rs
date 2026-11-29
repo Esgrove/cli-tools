@@ -39,19 +39,6 @@ pub fn fingerprint_file(path: &Path) -> anyhow::Result<FileFingerprint> {
     })
 }
 
-/// Convert a [`std::time::SystemTime`] to signed nanoseconds relative to the Unix epoch.
-///
-/// Pre-1970 timestamps map to negative nanoseconds instead of collapsing to zero.
-fn system_time_to_unix_nanos(time: std::time::SystemTime) -> i64 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
-        Err(error) => {
-            let before_epoch = error.duration().as_nanos();
-            i64::try_from(before_epoch).map_or(i64::MIN, |nanos| -nanos)
-        }
-    }
-}
-
 /// Calculate the BLAKE3 hash for a file.
 ///
 /// # Errors
@@ -115,6 +102,19 @@ pub fn hash_file_if_unchanged_with_progress(
     let hash = hash_file_with_progress(path, report_progress)?;
     verify_file_unchanged(path, expected)?;
     Ok(hash)
+}
+
+/// Convert a [`std::time::SystemTime`] to signed nanoseconds relative to the Unix epoch.
+///
+/// Pre-1970 timestamps map to negative nanoseconds instead of collapsing to zero.
+fn system_time_to_unix_nanos(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
+        Err(error) => {
+            let before_epoch = error.duration().as_nanos();
+            i64::try_from(before_epoch).map_or(i64::MIN, |nanos| -nanos)
+        }
+    }
 }
 
 /// Verify that a file still has the expected fingerprint.

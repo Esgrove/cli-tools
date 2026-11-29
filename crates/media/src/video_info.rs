@@ -466,54 +466,6 @@ pub fn ffmpeg_input_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// Compute the median of a slice of `f64` values, ignoring non-finite entries.
-fn compute_median_f64(values: &[f64]) -> f64 {
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|value| value.is_finite()).collect();
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    sorted.sort_by(f64::total_cmp);
-    let length = sorted.len();
-    let middle = length / 2;
-    let Some(&upper) = sorted.get(middle) else {
-        return 0.0;
-    };
-    if length.is_multiple_of(2) {
-        let lower = sorted
-            .get(..middle)
-            .and_then(|values| values.last())
-            .copied()
-            .unwrap_or(upper);
-        f64::midpoint(lower, upper)
-    } else {
-        upper
-    }
-}
-
-/// Compute the median of a slice of `u64` values.
-fn compute_median_u64(values: &[u64]) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let length = sorted.len();
-    let middle = length / 2;
-    let Some(&upper) = sorted.get(middle) else {
-        return 0;
-    };
-    if length.is_multiple_of(2) {
-        let lower = sorted
-            .get(..middle)
-            .and_then(|values| values.last())
-            .copied()
-            .unwrap_or(upper);
-        u64::midpoint(lower, upper)
-    } else {
-        upper
-    }
-}
-
 /// Parse the displayed resolution from ffprobe `key=value` output.
 ///
 /// Keys may come in any order, and a later value replaces an earlier one.
@@ -567,6 +519,54 @@ pub fn parse_frame_rate(value: &str) -> Option<f64> {
 #[must_use]
 pub fn is_quarter_turn(degrees: f64) -> bool {
     (degrees.rem_euclid(180.0) - 90.0).abs() < 1.0
+}
+
+/// Compute the median of a slice of `f64` values, ignoring non-finite entries.
+fn compute_median_f64(values: &[f64]) -> f64 {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|value| value.is_finite()).collect();
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted.sort_by(f64::total_cmp);
+    let length = sorted.len();
+    let middle = length / 2;
+    let Some(&upper) = sorted.get(middle) else {
+        return 0.0;
+    };
+    if length.is_multiple_of(2) {
+        let lower = sorted
+            .get(..middle)
+            .and_then(|values| values.last())
+            .copied()
+            .unwrap_or(upper);
+        f64::midpoint(lower, upper)
+    } else {
+        upper
+    }
+}
+
+/// Compute the median of a slice of `u64` values.
+fn compute_median_u64(values: &[u64]) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let length = sorted.len();
+    let middle = length / 2;
+    let Some(&upper) = sorted.get(middle) else {
+        return 0;
+    };
+    if length.is_multiple_of(2) {
+        let lower = sorted
+            .get(..middle)
+            .and_then(|values| values.last())
+            .copied()
+            .unwrap_or(upper);
+        u64::midpoint(lower, upper)
+    } else {
+        upper
+    }
 }
 
 /// Parse coded resolution, normalized rotation degrees, and display resolution from ffprobe output.

@@ -16,6 +16,52 @@ use cli_tools_common::{TargetReservations, path_to_filename_string, unique_in_or
 
 use crate::name_filter;
 
+/// Unpacks directories with configured names into their parents.
+#[derive(Debug, Clone, Default)]
+pub struct Unpacker {
+    /// Lowercase directory names to unpack.
+    unpack_directory_names: Vec<String>,
+    /// Whether existing targets are overwritten.
+    overwrite: bool,
+    /// Whether to only report what would happen, without changing anything.
+    dry_run: bool,
+}
+
+/// Unwanted directories to delete and directories to unpack, found under the input roots.
+#[derive(Debug, Default)]
+pub struct UnpackCandidates {
+    /// Unwanted directories, deepest first so nested ones are deleted before their parents.
+    pub unwanted: Vec<PathBuf>,
+    /// Outermost directories to unpack, deepest first.
+    pub unpack: Vec<PathBuf>,
+}
+
+/// One planned move of a file or directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedMove {
+    /// Current path of the file or directory.
+    pub source: PathBuf,
+    /// Path the file or directory moves to.
+    pub target: PathBuf,
+}
+
+/// The moves that unpack one directory into its parent.
+#[derive(Debug, Default)]
+pub struct UnpackPlan {
+    /// Files and symlinks to move.
+    pub file_moves: Vec<PlannedMove>,
+    /// Directories to move as a whole.
+    pub directory_moves: Vec<PlannedMove>,
+}
+
+/// Receives the steps of unpacking directories.
+///
+/// The method does nothing by default, and `()` reports nothing.
+pub trait UnpackObserver {
+    /// One step of unpacking happened.
+    fn on_unpack_event(&mut self, _event: UnpackEvent<'_>) {}
+}
+
 /// Outcome of moving one entry out of an unpacked directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryMove {
@@ -70,54 +116,6 @@ pub enum UnpackEvent<'a> {
     /// An empty directory left behind by the moves was removed.
     Pruned(&'a Path),
 }
-
-/// Unpacks directories with configured names into their parents.
-#[derive(Debug, Clone, Default)]
-pub struct Unpacker {
-    /// Lowercase directory names to unpack.
-    unpack_directory_names: Vec<String>,
-    /// Whether existing targets are overwritten.
-    overwrite: bool,
-    /// Whether to only report what would happen, without changing anything.
-    dry_run: bool,
-}
-
-/// Unwanted directories to delete and directories to unpack, found under the input roots.
-#[derive(Debug, Default)]
-pub struct UnpackCandidates {
-    /// Unwanted directories, deepest first so nested ones are deleted before their parents.
-    pub unwanted: Vec<PathBuf>,
-    /// Outermost directories to unpack, deepest first.
-    pub unpack: Vec<PathBuf>,
-}
-
-/// One planned move of a file or directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedMove {
-    /// Current path of the file or directory.
-    pub source: PathBuf,
-    /// Path the file or directory moves to.
-    pub target: PathBuf,
-}
-
-/// The moves that unpack one directory into its parent.
-#[derive(Debug, Default)]
-pub struct UnpackPlan {
-    /// Files and symlinks to move.
-    pub file_moves: Vec<PlannedMove>,
-    /// Directories to move as a whole.
-    pub directory_moves: Vec<PlannedMove>,
-}
-
-/// Receives the steps of unpacking directories.
-///
-/// The method does nothing by default, and `()` reports nothing.
-pub trait UnpackObserver {
-    /// One step of unpacking happened.
-    fn on_unpack_event(&mut self, _event: UnpackEvent<'_>) {}
-}
-
-impl UnpackObserver for () {}
 
 impl Unpacker {
     /// Create an unpacker for the given directory names, matched case-insensitively.
@@ -522,6 +520,8 @@ impl Unpacker {
         }
     }
 }
+
+impl UnpackObserver for () {}
 
 /// Copy `source` (or recreate it when it is a symlink) through a temporary sibling and remove `source`.
 fn copy_file_via_temp_and_remove(source: &Path, target: &Path) -> Result<()> {

@@ -29,16 +29,6 @@ static RE_COLUMN_LIMIT: LazyLock<Regex> =
 static RE_LINE_LENGTH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:^|[^\w])"?line_length"?\s*[:=]\s*(\d+)"#).expect("Invalid line_length regex"));
 
-/// Outcome of checking one `.editorconfig` file for a matching `max_line_length` setting.
-enum EditorConfigWidth {
-    /// A numeric line length was set for the file.
-    Width(WidthSource),
-    /// `max_line_length = off` explicitly disabled line length inheritance.
-    Off,
-    /// No matching `max_line_length` setting was present.
-    Unset,
-}
-
 /// A discovered line width limit and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidthSource {
@@ -55,6 +45,16 @@ pub struct WidthSource {
 pub struct WidthResolver {
     /// Cached results keyed by directory and file kind.
     cache: HashMap<(PathBuf, FileKind), Option<WidthSource>>,
+}
+
+/// Outcome of checking one `.editorconfig` file for a matching `max_line_length` setting.
+enum EditorConfigWidth {
+    /// A numeric line length was set for the file.
+    Width(WidthSource),
+    /// `max_line_length = off` explicitly disabled line length inheritance.
+    Off,
+    /// No matching `max_line_length` setting was present.
+    Unset,
 }
 
 impl WidthResolver {
@@ -82,15 +82,6 @@ impl WidthResolver {
         self.cache.insert(key, result.clone());
         result
     }
-}
-
-/// Whether `file` or any of its ancestor directories contains an `.editorconfig` file.
-fn has_editorconfig_ancestor(file: &Path) -> bool {
-    file.parent().is_some_and(|start| {
-        start
-            .ancestors()
-            .any(|directory| directory.join(".editorconfig").is_file())
-    })
 }
 
 /// Walk up from the file's directory and return the first applicable line width limit.
@@ -130,6 +121,15 @@ pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
         }
     }
     None
+}
+
+/// Whether `file` or any of its ancestor directories contains an `.editorconfig` file.
+fn has_editorconfig_ancestor(file: &Path) -> bool {
+    file.parent().is_some_and(|start| {
+        start
+            .ancestors()
+            .any(|directory| directory.join(".editorconfig").is_file())
+    })
 }
 
 /// Width from an `.editorconfig` in the directory, and whether that file declares itself the root.

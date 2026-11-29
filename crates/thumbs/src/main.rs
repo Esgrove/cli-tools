@@ -19,17 +19,10 @@ use colored::Colorize;
 
 use crate::thumbnail::ThumbnailCreator;
 
-/// Subcommands for thumbs.
-#[derive(Subcommand)]
-enum ThumbnailCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Create thumbnail sheets for video files using ffmpeg")]
 pub(crate) struct ThumbnailArgs {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<ThumbnailCommand>,
 
@@ -88,6 +81,14 @@ pub(crate) struct ThumbnailArgs {
     /// Print verbose output
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for thumbs.
+#[derive(Subcommand)]
+enum ThumbnailCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> Result<()> {

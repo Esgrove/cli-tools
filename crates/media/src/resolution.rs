@@ -82,6 +82,15 @@ static RESOLUTION_REGEX_CACHE: LazyLock<HashMap<(u32, u32), Regex>> = LazyLock::
     cache
 });
 
+/// Video resolution represented as width and height in pixels.
+#[derive(Debug, Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq)]
+pub struct Resolution {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
 /// A fuzzy resolution match with tolerance ranges for width and height.
 ///
 /// Used to classify resolutions that are close to a known standard
@@ -97,15 +106,6 @@ struct ResolutionMatch {
     width_range: (u32, u32),
     /// Acceptable height range `(min, max)` for this resolution.
     height_range: (u32, u32),
-}
-
-/// Video resolution represented as width and height in pixels.
-#[derive(Debug, Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq)]
-pub struct Resolution {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
 }
 
 impl fmt::Display for ResolutionMatch {
@@ -177,53 +177,6 @@ impl Resolution {
         } else {
             format!("Vertical.{self}")
         }
-    }
-
-    /// Get a reference to the static regex pattern for full resolution dimension formats.
-    ///
-    /// This regex matches only full dimension formats like `WIDTHxHEIGHT` (e.g., 1920x1080, 640x480)
-    /// with optional "Vertical." prefix. It does NOT match short labels like "1080p", "720p", etc.
-    ///
-    /// Dimensions must be 3-4 digits each.
-    /// The pattern is case-insensitive and uses word boundaries to prevent partial matches.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use cli_tools_media::Resolution;
-    ///
-    /// let regex = Resolution::full_resolution_regex();
-    /// assert!(regex.is_match("video.1920x1080.mp4"));
-    /// assert!(regex.is_match("video.Vertical.1080x1920.mp4"));
-    /// assert!(!regex.is_match("video.1080p.mp4")); // Short label, not matched
-    /// assert!(!regex.is_match("video.12x34.mp4")); // Too few digits
-    /// ```
-    #[must_use]
-    pub fn full_resolution_regex() -> &'static Regex {
-        &RE_FULL_RESOLUTION
-    }
-
-    /// Get a reference to the static regex pattern for standard resolution p-labels.
-    ///
-    /// This regex matches only standard resolution labels (480p, 540p, 544p, 576p, 600p, 720p, 1080p, 1440p, 2160p)
-    /// with optional "Vertical." prefix. It does NOT match full dimension formats like "1920x1080".
-    ///
-    /// The pattern is case-insensitive and uses word boundaries to prevent partial matches.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use cli_tools_media::Resolution;
-    ///
-    /// let regex = Resolution::p_label_regex();
-    /// assert!(regex.is_match("video.1080p.mp4"));
-    /// assert!(regex.is_match("video.Vertical.720p.mp4"));
-    /// assert!(!regex.is_match("video.1920x1080.mp4")); // Full format, not matched
-    /// assert!(!regex.is_match("video.360p.mp4")); // Unknown label
-    /// ```
-    #[must_use]
-    pub fn p_label_regex() -> &'static Regex {
-        &RE_P_LABEL
     }
 
     /// Get a regex that matches this specific resolution's full dimension format.
@@ -342,12 +295,67 @@ impl Resolution {
             }
         }
     }
+
+    /// Get a reference to the static regex pattern for full resolution dimension formats.
+    ///
+    /// This regex matches only full dimension formats like `WIDTHxHEIGHT` (e.g., 1920x1080, 640x480)
+    /// with optional "Vertical." prefix. It does NOT match short labels like "1080p", "720p", etc.
+    ///
+    /// Dimensions must be 3-4 digits each.
+    /// The pattern is case-insensitive and uses word boundaries to prevent partial matches.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cli_tools_media::Resolution;
+    ///
+    /// let regex = Resolution::full_resolution_regex();
+    /// assert!(regex.is_match("video.1920x1080.mp4"));
+    /// assert!(regex.is_match("video.Vertical.1080x1920.mp4"));
+    /// assert!(!regex.is_match("video.1080p.mp4")); // Short label, not matched
+    /// assert!(!regex.is_match("video.12x34.mp4")); // Too few digits
+    /// ```
+    #[must_use]
+    pub fn full_resolution_regex() -> &'static Regex {
+        &RE_FULL_RESOLUTION
+    }
+
+    /// Get a reference to the static regex pattern for standard resolution p-labels.
+    ///
+    /// This regex matches only standard resolution labels (480p, 540p, 544p, 576p, 600p, 720p, 1080p, 1440p, 2160p)
+    /// with optional "Vertical." prefix. It does NOT match full dimension formats like "1920x1080".
+    ///
+    /// The pattern is case-insensitive and uses word boundaries to prevent partial matches.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cli_tools_media::Resolution;
+    ///
+    /// let regex = Resolution::p_label_regex();
+    /// assert!(regex.is_match("video.1080p.mp4"));
+    /// assert!(regex.is_match("video.Vertical.720p.mp4"));
+    /// assert!(!regex.is_match("video.1920x1080.mp4")); // Full format, not matched
+    /// assert!(!regex.is_match("video.360p.mp4")); // Unknown label
+    /// ```
+    #[must_use]
+    pub fn p_label_regex() -> &'static Regex {
+        &RE_P_LABEL
+    }
 }
 
 impl fmt::Display for Resolution {
     /// Format the resolution as `WIDTHxHEIGHT`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+/// Print all precalculated fuzzy resolution ranges to stdout for debugging.
+pub fn print_fuzzy_resolution_ranges() {
+    println!("Fuzzy resolution ranges:");
+    for res in &FUZZY_RESOLUTIONS {
+        println!("  {res}");
     }
 }
 
@@ -387,14 +395,6 @@ fn closest_fuzzy_label_height(long_edge: u32, short_edge: u32) -> Option<u32> {
             long_edge.abs_diff(candidate.target_width) + short_edge.abs_diff(candidate.label_height)
         })
         .map(|candidate| candidate.label_height)
-}
-
-/// Print all precalculated fuzzy resolution ranges to stdout for debugging.
-pub fn print_fuzzy_resolution_ranges() {
-    println!("Fuzzy resolution ranges:");
-    for res in &FUZZY_RESOLUTIONS {
-        println!("  {res}");
-    }
 }
 
 /// Precalculate fuzzy resolution match ranges for all known resolutions at compile time.

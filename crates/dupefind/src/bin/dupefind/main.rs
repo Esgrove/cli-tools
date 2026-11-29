@@ -12,17 +12,10 @@ use cli_tools_common::CompletionArgs;
 
 use crate::dupe_find::DupeFind;
 
-/// Subcommands for dupefind.
-#[derive(Subcommand)]
-enum DupeFindCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Find duplicate video files based on identifier patterns")]
 struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<DupeFindCommand>,
 
@@ -81,6 +74,14 @@ struct Args {
     /// Print debug output (extensions, patterns, etc.)
     #[arg(short = 'D', long, global = true)]
     debug: bool,
+}
+
+/// Subcommands for dupefind.
+#[derive(Subcommand)]
+enum DupeFindCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> anyhow::Result<()> {

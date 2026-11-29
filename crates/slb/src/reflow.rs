@@ -24,6 +24,17 @@ use super::violation::{Violation, ViolationKind};
 /// A small step is normal, since a break belongs at a boundary rather than at a column.
 const BALANCE_MARGIN: usize = 10;
 
+/// Result of reflowing a paragraph.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReflowOutcome {
+    /// New content lines with hard break markers, built only when the caller asked for a fix.
+    pub lines: Option<Vec<String>>,
+    /// Whether the reflow would change the paragraph.
+    pub changed: bool,
+    /// Violations found in the paragraph.
+    pub violations: Vec<Violation>,
+}
+
 /// Reason a reflow was refused, kept to explain why the violations it leaves behind are not fixable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
@@ -45,17 +56,6 @@ enum OutputContent<'text> {
     Source(usize),
     /// Line rebuilt by joining the tokens with single spaces.
     Tokens(Vec<Token<'text>>),
-}
-
-/// Result of reflowing a paragraph.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ReflowOutcome {
-    /// New content lines with hard break markers, built only when the caller asked for a fix.
-    pub lines: Option<Vec<String>>,
-    /// Whether the reflow would change the paragraph.
-    pub changed: bool,
-    /// Violations found in the paragraph.
-    pub violations: Vec<Violation>,
 }
 
 impl Refusal {
@@ -219,6 +219,50 @@ pub fn reflow_paragraph(paragraph: &Paragraph, options: &FormatOptions, produce_
         changed,
         violations,
     }
+}
+
+/// Width of a prefix in characters, counting tabs as `tab_width`.
+#[must_use]
+pub fn prefix_width(prefix: &str, tab_width: usize) -> usize {
+    prefix
+        .chars()
+        .map(|character| if character == '\t' { tab_width } else { 1 })
+        .sum()
+}
+
+/// Total width of the tokens joined with single spaces.
+#[must_use]
+pub fn tokens_width(tokens: &[Token<'_>]) -> usize {
+    if tokens.is_empty() {
+        return 0;
+    }
+    tokens.iter().map(Token::width).sum::<usize>() + tokens.len() - 1
+}
+
+/// Join the tokens with single spaces.
+#[must_use]
+pub fn join_tokens(tokens: &[Token<'_>]) -> String {
+    let mut result = String::with_capacity(tokens_width(tokens));
+    for (index, token) in tokens.iter().enumerate() {
+        if index > 0 {
+            result.push(' ');
+        }
+        result.push_str(&token.leading);
+        result.push_str(&token.core);
+        result.push_str(&token.trailing);
+    }
+    result
+}
+
+/// Uppercase the first character of a word.
+#[must_use]
+pub fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        let mut result: String = first.to_uppercase().collect();
+        result.push_str(chars.as_str());
+        result
+    })
 }
 
 /// Emit a fixable violation when `--join-sentences` changed the paragraph and no other fixable violation exists.
@@ -475,50 +519,6 @@ fn rendered_width(
         0
     };
     prefix_width(paragraph.prefix_for(index), options.tab_width) + width + hard_break.marker().len() + suffix
-}
-
-/// Width of a prefix in characters, counting tabs as `tab_width`.
-#[must_use]
-pub fn prefix_width(prefix: &str, tab_width: usize) -> usize {
-    prefix
-        .chars()
-        .map(|character| if character == '\t' { tab_width } else { 1 })
-        .sum()
-}
-
-/// Total width of the tokens joined with single spaces.
-#[must_use]
-pub fn tokens_width(tokens: &[Token<'_>]) -> usize {
-    if tokens.is_empty() {
-        return 0;
-    }
-    tokens.iter().map(Token::width).sum::<usize>() + tokens.len() - 1
-}
-
-/// Join the tokens with single spaces.
-#[must_use]
-pub fn join_tokens(tokens: &[Token<'_>]) -> String {
-    let mut result = String::with_capacity(tokens_width(tokens));
-    for (index, token) in tokens.iter().enumerate() {
-        if index > 0 {
-            result.push(' ');
-        }
-        result.push_str(&token.leading);
-        result.push_str(&token.core);
-        result.push_str(&token.trailing);
-    }
-    result
-}
-
-/// Uppercase the first character of a word.
-#[must_use]
-pub fn capitalize(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        let mut result: String = first.to_uppercase().collect();
-        result.push_str(chars.as_str());
-        result
-    })
 }
 
 #[cfg(test)]

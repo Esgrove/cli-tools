@@ -18,17 +18,6 @@ use super::cargo_metadata::CargoMetadata;
 /// Dependency tables of a manifest, also found below each `[target.<cfg>]` table.
 const DEPENDENCY_TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
 
-/// The version part a bump increments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum BumpLevel {
-    /// Increment the major version and reset the minor and patch versions.
-    Major,
-    /// Increment the minor version and reset the patch version.
-    Minor,
-    /// Increment the patch version.
-    Patch,
-}
-
 /// A semantic version, without build metadata since a bump drops it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Version {
@@ -50,15 +39,15 @@ struct ManifestDocument {
     document: DocumentMut,
 }
 
-impl BumpLevel {
-    /// Lowercase name of the version part.
-    pub(super) const fn name(self) -> &'static str {
-        match self {
-            Self::Major => "major",
-            Self::Minor => "minor",
-            Self::Patch => "patch",
-        }
-    }
+/// The version part a bump increments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BumpLevel {
+    /// Increment the major version and reset the minor and patch versions.
+    Major,
+    /// Increment the minor version and reset the patch version.
+    Minor,
+    /// Increment the patch version.
+    Patch,
 }
 
 impl Version {
@@ -130,6 +119,17 @@ impl ManifestDocument {
     fn changed_text(&self) -> Option<String> {
         let text = self.document.to_string();
         (text != self.original).then_some(text)
+    }
+}
+
+impl BumpLevel {
+    /// Lowercase name of the version part.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Major => "major",
+            Self::Minor => "minor",
+            Self::Patch => "patch",
+        }
     }
 }
 

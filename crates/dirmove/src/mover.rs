@@ -15,6 +15,28 @@ use cli_tools_media::file_hash::hash_file;
 /// Size of chunks used when copying files across devices.
 const COPY_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
+/// Summary of a batch move operation.
+#[derive(Debug, Default)]
+pub struct MoveReport {
+    /// Source paths that were moved successfully.
+    pub moved_files: Vec<PathBuf>,
+    /// Source paths left in place because the destination already exists.
+    pub skipped_files: Vec<PathBuf>,
+    /// Source paths that could not be moved.
+    pub failed_files: Vec<PathBuf>,
+}
+
+/// Receives the steps and byte progress of moving files.
+///
+/// Every method does nothing by default, and `()` reports nothing.
+pub trait MoveObserver {
+    /// One step of the move happened.
+    fn on_event(&mut self, _event: MoveEvent<'_>) {}
+
+    /// This many more bytes were moved, copied, or skipped.
+    fn on_progress(&mut self, _bytes: u64) {}
+}
+
 /// One step of moving a batch of files into a directory.
 #[derive(Debug)]
 pub enum MoveEvent<'a> {
@@ -77,30 +99,6 @@ pub enum MoveEvent<'a> {
     Finished(&'a MoveReport),
 }
 
-/// Summary of a batch move operation.
-#[derive(Debug, Default)]
-pub struct MoveReport {
-    /// Source paths that were moved successfully.
-    pub moved_files: Vec<PathBuf>,
-    /// Source paths left in place because the destination already exists.
-    pub skipped_files: Vec<PathBuf>,
-    /// Source paths that could not be moved.
-    pub failed_files: Vec<PathBuf>,
-}
-
-/// Receives the steps and byte progress of moving files.
-///
-/// Every method does nothing by default, and `()` reports nothing.
-pub trait MoveObserver {
-    /// One step of the move happened.
-    fn on_event(&mut self, _event: MoveEvent<'_>) {}
-
-    /// This many more bytes were moved, copied, or skipped.
-    fn on_progress(&mut self, _bytes: u64) {}
-}
-
-impl MoveObserver for () {}
-
 impl MoveReport {
     /// Return the number of files moved successfully.
     #[must_use]
@@ -108,6 +106,8 @@ impl MoveReport {
         self.moved_files.len()
     }
 }
+
+impl MoveObserver for () {}
 
 /// Move files to the target directory, creating it if needed.
 ///
@@ -137,6 +137,33 @@ pub fn preview_file_moves(
     observer: &mut impl MoveObserver,
 ) -> anyhow::Result<MoveReport> {
     process_file_moves(target_directory, files, overwrite, true, observer)
+}
+
+/// Recreate a symbolic link at `destination` via a temporary sibling and remove `source`.
+///
+/// Windows tells file links and directory links apart,
+/// so the new link keeps the kind of the source link and a directory link is removed as a directory.
+pub(crate) fn move_symlink_via_temp(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    let link_target = fs::read_link(source)?;
+    let is_directory_link = is_directory_symlink(source);
+    let temporary = unique_sibling_path(destination, "dirmove-tmp");
+    create_symlink(&link_target, &temporary, is_directory_link)?;
+    if let Err(error) = fs::rename(&temporary, destination) {
+        let _ = remove_symlink(&temporary, is_directory_link);
+        return Err(anyhow::Error::new(error).context(format!(
+            "Failed to move recreated symlink into place at {}",
+            destination.display()
+        )));
+    }
+    remove_symlink(source, is_directory_link)?;
+    Ok(())
+}
+
+/// Check if an I/O error indicates a cross-device move attempt.
+///
+/// The standard library maps `EXDEV` on Unix and `ERROR_NOT_SAME_DEVICE` on Windows to this kind.
+pub(super) fn is_cross_device_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::CrossesDevices
 }
 
 /// Check each destination in order and move eligible files unless this is a preview.
@@ -333,26 +360,6 @@ fn move_single_file(
     Ok(())
 }
 
-/// Recreate a symbolic link at `destination` via a temporary sibling and remove `source`.
-///
-/// Windows tells file links and directory links apart,
-/// so the new link keeps the kind of the source link and a directory link is removed as a directory.
-pub(crate) fn move_symlink_via_temp(source: &Path, destination: &Path) -> anyhow::Result<()> {
-    let link_target = fs::read_link(source)?;
-    let is_directory_link = is_directory_symlink(source);
-    let temporary = unique_sibling_path(destination, "dirmove-tmp");
-    create_symlink(&link_target, &temporary, is_directory_link)?;
-    if let Err(error) = fs::rename(&temporary, destination) {
-        let _ = remove_symlink(&temporary, is_directory_link);
-        return Err(anyhow::Error::new(error).context(format!(
-            "Failed to move recreated symlink into place at {}",
-            destination.display()
-        )));
-    }
-    remove_symlink(source, is_directory_link)?;
-    Ok(())
-}
-
 /// Check if `path` is a symbolic link that Windows created as a directory link.
 #[cfg(windows)]
 fn is_directory_symlink(path: &Path) -> bool {
@@ -521,13 +528,6 @@ fn remove_failed_destination(destination: &Path) -> anyhow::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => anyhow::bail!("{}: {error}", destination.display()),
     }
-}
-
-/// Check if an I/O error indicates a cross-device move attempt.
-///
-/// The standard library maps `EXDEV` on Unix and `ERROR_NOT_SAME_DEVICE` on Windows to this kind.
-pub(super) fn is_cross_device_error(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::CrossesDevices
 }
 
 /// Collect the size of each file that has readable metadata.

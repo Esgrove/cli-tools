@@ -12,6 +12,9 @@ use std::process::{Command, Output, Stdio};
 use cli_tools_common::test_support::TempTree;
 use filefind_common::test_support::IndexFixture;
 
+/// Arguments for an automatic recursive run that also unpacks "subs" directories.
+const ARGUMENTS: [&str; 4] = ["--auto", "--recurse", "--unpack", "subs"];
+
 /// Run the binary with the given arguments and an empty home directory.
 fn run_dirmove(home: &Path, arguments: &[&str], root: &Path) -> Output {
     dirmove_command(home)
@@ -74,9 +77,6 @@ fn library_tree() -> TempTree {
     tree.file_with("Library/Unrelated.File.mkv", "other");
     tree
 }
-
-/// Arguments for an automatic recursive run that also unpacks "subs" directories.
-const ARGUMENTS: [&str; 4] = ["--auto", "--recurse", "--unpack", "subs"];
 
 #[test]
 fn dryrun_reports_the_moves_and_changes_nothing() {

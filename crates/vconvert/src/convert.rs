@@ -34,15 +34,6 @@ use crate::types::{ProcessResult, ProcessableFile, ProcessableFileSliceExt, Proc
 pub use duplicates::DuplicateOutcome;
 use plan::ProcessingPlan;
 
-/// Per-file operation run for every file of one processing batch.
-type ProcessFunction<'a> =
-    fn(&VideoConvert<'a>, &ProcessableFile, FilePosition, &AtomicBool) -> (ProcessResult, Option<VideoInfo>);
-
-/// Guard that registers a lock store owner for forced-abort cleanup and unregisters it on drop.
-struct RunLockScope {
-    store: ActiveLockStore,
-}
-
 /// Video converter that processes files to HEVC format using ffmpeg and NVENC.
 pub struct VideoConvert<'a> {
     options: ConvertOptions,
@@ -58,6 +49,15 @@ pub struct RunSummary {
     pub outcome: ProcessingOutcome,
 }
 
+/// Per-file operation run for every file of one processing batch.
+type ProcessFunction<'a> =
+    fn(&VideoConvert<'a>, &ProcessableFile, FilePosition, &AtomicBool) -> (ProcessResult, Option<VideoInfo>);
+
+/// Guard that registers a lock store owner for forced-abort cleanup and unregisters it on drop.
+struct RunLockScope {
+    store: ActiveLockStore,
+}
+
 /// One batch of files that share the same operation.
 struct Batch<'a> {
     operation: Operation,
@@ -71,26 +71,6 @@ struct CurrentPendingFile {
     pending_file: PendingFile,
     /// The video file with its current size.
     video_file: VideoFile,
-}
-
-impl RunLockScope {
-    /// Open an [`ActiveLockStore`] for `database` when it is backed by a file on disk and not a dry run.
-    fn open(database: &Database, dry_run: bool) -> Option<Self> {
-        if dry_run {
-            return None;
-        }
-        let db_path = database.db_path()?.to_path_buf();
-        let store = ActiveLockStore::open_at(db_path.clone(), "vconvert").ok()?;
-        register_lock_owner(db_path, store.owner_id().to_string());
-        Some(Self { store })
-    }
-}
-
-impl Drop for RunLockScope {
-    fn drop(&mut self) {
-        unregister_lock_owner(self.store.owner_id());
-        let _ = self.store.release_all_owned();
-    }
 }
 
 impl<'a> VideoConvert<'a> {
@@ -458,6 +438,26 @@ impl<'a> VideoConvert<'a> {
         }
 
         (stats, outcome)
+    }
+}
+
+impl RunLockScope {
+    /// Open an [`ActiveLockStore`] for `database` when it is backed by a file on disk and not a dry run.
+    fn open(database: &Database, dry_run: bool) -> Option<Self> {
+        if dry_run {
+            return None;
+        }
+        let db_path = database.db_path()?.to_path_buf();
+        let store = ActiveLockStore::open_at(db_path.clone(), "vconvert").ok()?;
+        register_lock_owner(db_path, store.owner_id().to_string());
+        Some(Self { store })
+    }
+}
+
+impl Drop for RunLockScope {
+    fn drop(&mut self) {
+        unregister_lock_owner(self.store.owner_id());
+        let _ = self.store.release_all_owned();
     }
 }
 

@@ -112,6 +112,32 @@ pub fn collect_metadata_for_groups(groups: &[DuplicateGroup], use_cache: bool) -
     collect_metadata_for_groups_with_cache(groups, scan_cache)
 }
 
+/// Find groups of files with identical BLAKE3 hashes when hash comparison is enabled.
+pub fn find_hash_matches(
+    files: &[DupeFileInfo],
+    hash_compare: bool,
+    use_cache: bool,
+    verbose: bool,
+) -> Vec<Vec<usize>> {
+    if !hash_compare {
+        return Vec::new();
+    }
+
+    let mut hash_cache = if use_cache {
+        match ScanCache::open() {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                print_yellow!("Could not open hash cache: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    find_hash_matches_with_cache(files, verbose, hash_cache.as_mut())
+}
+
 /// Collect metadata for the grouped files, reading and updating the supplied cache when available.
 fn collect_metadata_for_groups_with_cache(
     groups: &[DuplicateGroup],
@@ -180,32 +206,6 @@ fn collect_metadata_for_groups_with_cache(
     }
 
     metadata
-}
-
-/// Find groups of files with identical BLAKE3 hashes when hash comparison is enabled.
-pub fn find_hash_matches(
-    files: &[DupeFileInfo],
-    hash_compare: bool,
-    use_cache: bool,
-    verbose: bool,
-) -> Vec<Vec<usize>> {
-    if !hash_compare {
-        return Vec::new();
-    }
-
-    let mut hash_cache = if use_cache {
-        match ScanCache::open() {
-            Ok(cache) => Some(cache),
-            Err(error) => {
-                print_yellow!("Could not open hash cache: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    find_hash_matches_with_cache(files, verbose, hash_cache.as_mut())
 }
 
 /// Find hash matches while incrementally checkpointing computed hashes to `hash_cache`.

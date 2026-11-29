@@ -16,17 +16,6 @@ use std::path::{Path, PathBuf};
 use crate::file_handling::{OverwritePolicy, RenameOutcome, safe_rename, unique_sibling_path};
 use crate::into_nfc;
 
-/// Outcome status of one entry processed by [`BatchRenamer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatchRenameStatus {
-    /// Entry was moved to its target path.
-    Renamed,
-    /// Target already existed outside the batch and policy was [`OverwritePolicy::Skip`].
-    SkippedExisting,
-    /// Source and target referred to the same path and spelling.
-    Unchanged,
-}
-
 /// One planned rename operation in a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchRenameEntry {
@@ -56,6 +45,12 @@ pub struct BatchRenameError {
     pub completed: Vec<BatchRenameOutcome>,
 }
 
+/// Executes a batch of renames safely across chains, cycles, and case-only changes.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchRenamer {
+    policy: OverwritePolicy,
+}
+
 /// Internal tracking for a staged entry during two-phase execution.
 struct StagedEntry {
     index: usize,
@@ -64,10 +59,15 @@ struct StagedEntry {
     target: PathBuf,
 }
 
-/// Executes a batch of renames safely across chains, cycles, and case-only changes.
-#[derive(Debug, Clone, Copy)]
-pub struct BatchRenamer {
-    policy: OverwritePolicy,
+/// Outcome status of one entry processed by [`BatchRenamer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchRenameStatus {
+    /// Entry was moved to its target path.
+    Renamed,
+    /// Target already existed outside the batch and policy was [`OverwritePolicy::Skip`].
+    SkippedExisting,
+    /// Source and target referred to the same path and spelling.
+    Unchanged,
 }
 
 impl BatchRenameEntry {
@@ -204,28 +204,6 @@ impl BatchRenamer {
         Ok(outcomes.into_iter().flatten().collect())
     }
 
-    /// Stage every planned entry into a unique temporary sibling path, rolling back on any failure.
-    fn stage_entries(entries: &[BatchRenameEntry], planned_indices: &[usize]) -> io::Result<Vec<StagedEntry>> {
-        let mut staged: Vec<StagedEntry> = Vec::with_capacity(planned_indices.len());
-        for &index in planned_indices {
-            let Some(entry) = entries.get(index) else {
-                continue;
-            };
-            let temporary_path = unique_sibling_path(&entry.source, "batch-rename-tmp");
-            if let Err(error) = fs::rename(&entry.source, &temporary_path) {
-                rollback_staged(&staged);
-                return Err(error);
-            }
-            staged.push(StagedEntry {
-                index,
-                original_source: entry.source.clone(),
-                temporary_path,
-                target: entry.target.clone(),
-            });
-        }
-        Ok(staged)
-    }
-
     /// Move each staged temporary file to its final destination, rolling back remaining entries on error.
     fn commit_staged_entries(
         self,
@@ -272,6 +250,28 @@ impl BatchRenamer {
             }
         }
         Ok(())
+    }
+
+    /// Stage every planned entry into a unique temporary sibling path, rolling back on any failure.
+    fn stage_entries(entries: &[BatchRenameEntry], planned_indices: &[usize]) -> io::Result<Vec<StagedEntry>> {
+        let mut staged: Vec<StagedEntry> = Vec::with_capacity(planned_indices.len());
+        for &index in planned_indices {
+            let Some(entry) = entries.get(index) else {
+                continue;
+            };
+            let temporary_path = unique_sibling_path(&entry.source, "batch-rename-tmp");
+            if let Err(error) = fs::rename(&entry.source, &temporary_path) {
+                rollback_staged(&staged);
+                return Err(error);
+            }
+            staged.push(StagedEntry {
+                index,
+                original_source: entry.source.clone(),
+                temporary_path,
+                target: entry.target.clone(),
+            });
+        }
+        Ok(staged)
     }
 }
 

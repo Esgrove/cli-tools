@@ -23,32 +23,6 @@ pub type Resource = String;
 /// Action closure executed by a task.
 pub type TaskAction = Box<dyn FnOnce(&TaskContext, &Path) -> Result<TaskActionResult> + Send>;
 
-/// Result returned by an individual task action callback.
-#[derive(Debug)]
-pub enum TaskActionResult {
-    /// Task completed successfully.
-    Passed,
-    /// Task was intentionally skipped (for example, an optional tool was not installed).
-    Skipped(String),
-    /// Task ran in `--dryrun` mode.
-    DryRun,
-}
-
-/// Final recorded outcome of a task in a run.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TaskOutcome {
-    /// Task succeeded.
-    Passed,
-    /// Task failed with an error message.
-    Failed(String),
-    /// Task was not started because a prerequisite did not pass or `--fail-fast` stopped scheduling.
-    Blocked(String),
-    /// Task was skipped with a reason.
-    Skipped(String),
-    /// Task ran in `--dryrun` mode.
-    DryRun,
-}
-
 /// Runtime values discovered by setup tasks and shared with downstream tasks.
 #[derive(Debug, Default)]
 pub struct SharedState {
@@ -79,24 +53,6 @@ pub struct TaskContext {
     pub reporter: Arc<Reporter>,
     /// Thread-safe shared state populated by prerequisite tasks.
     pub shared: Arc<Mutex<SharedState>>,
-}
-
-/// Notification emitted to the reporter when a pending task becomes blocked.
-struct BlockedNotification {
-    /// Task identifier.
-    id: String,
-    /// Human-readable task label.
-    label: String,
-    /// Reason the task cannot run.
-    reason: String,
-}
-
-/// Pending task marked as blocked during one scheduler pass.
-struct BlockedTask {
-    /// Task identifier to remove from the pending map.
-    id: String,
-    /// Reason the task cannot run.
-    reason: String,
 }
 
 /// Static specification of one node in the test DAG.
@@ -153,6 +109,24 @@ pub struct RunSummary {
     pub notes: Vec<String>,
 }
 
+/// Notification emitted to the reporter when a pending task becomes blocked.
+struct BlockedNotification {
+    /// Task identifier.
+    id: String,
+    /// Human-readable task label.
+    label: String,
+    /// Reason the task cannot run.
+    reason: String,
+}
+
+/// Pending task marked as blocked during one scheduler pass.
+struct BlockedTask {
+    /// Task identifier to remove from the pending map.
+    id: String,
+    /// Reason the task cannot run.
+    reason: String,
+}
+
 /// Shared mutable state coordinated across scheduler worker threads.
 struct SchedulerState {
     pending: BTreeMap<String, TaskSpec>,
@@ -163,18 +137,30 @@ struct SchedulerState {
     stop_scheduling: bool,
 }
 
-impl TaskOutcome {
-    /// Return whether this outcome counts as a failure for the overall exit status.
-    #[must_use]
-    pub const fn is_failure(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
+/// Result returned by an individual task action callback.
+#[derive(Debug)]
+pub enum TaskActionResult {
+    /// Task completed successfully.
+    Passed,
+    /// Task was intentionally skipped (for example, an optional tool was not installed).
+    Skipped(String),
+    /// Task ran in `--dryrun` mode.
+    DryRun,
+}
 
-    /// Return whether a hard prerequisite passed, or would run during a dry run.
-    #[must_use]
-    pub const fn unblocks_dependents(&self) -> bool {
-        matches!(self, Self::Passed | Self::DryRun)
-    }
+/// Final recorded outcome of a task in a run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskOutcome {
+    /// Task succeeded.
+    Passed,
+    /// Task failed with an error message.
+    Failed(String),
+    /// Task was not started because a prerequisite did not pass or `--fail-fast` stopped scheduling.
+    Blocked(String),
+    /// Task was skipped with a reason.
+    Skipped(String),
+    /// Task ran in `--dryrun` mode.
+    DryRun,
 }
 
 impl TaskContext {
@@ -256,6 +242,20 @@ impl RunSummary {
     #[must_use]
     pub fn is_success(&self) -> bool {
         !self.reports.iter().any(|report| report.outcome.is_failure())
+    }
+}
+
+impl TaskOutcome {
+    /// Return whether this outcome counts as a failure for the overall exit status.
+    #[must_use]
+    pub const fn is_failure(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    /// Return whether a hard prerequisite passed, or would run during a dry run.
+    #[must_use]
+    pub const fn unblocks_dependents(&self) -> bool {
+        matches!(self, Self::Passed | Self::DryRun)
     }
 }
 

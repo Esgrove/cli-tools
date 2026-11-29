@@ -9,6 +9,43 @@ use cli_tools_common::simd::ByteSet;
 use super::file_kind::FileKind;
 use super::scanner::{Backtick, SingleQuote};
 
+/// Base syntax template shared by language definitions.
+const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
+    line_marker: "//",
+    block_comment: Some(("/*", "*/")),
+    nested_block_comments: false,
+    double_quote: true,
+    single_quote: SingleQuote::CharLiteral,
+    backtick: Backtick::None,
+    triple_quotes: false,
+    python_expressions: false,
+    rust_raw_strings: false,
+    cpp_raw_strings: false,
+    dollar_quotes: false,
+    bracket_strings: false,
+    backslash_escapes: true,
+    single_quote_escapes: true,
+    escaped_single_quote_prefixes: &[],
+    doubled_quote_escape: false,
+    multiline_strings: false,
+    marker_needs_leading_space: false,
+    heredoc: false,
+    ruby_literals: false,
+    block_scalars: false,
+    supports_trailing_comments: true,
+    trigger_set: ByteSet::new(b""),
+    normal_set: ByteSet::new(b""),
+    block_comment_set: None,
+};
+
+/// Base syntax template for `#`-comment languages without block comments.
+const HASH_STRING_SYNTAX: StringSyntax = StringSyntax {
+    line_marker: "#",
+    block_comment: None,
+    single_quote: SingleQuote::String,
+    ..BASE_STRING_SYNTAX
+};
+
 /// String and comment syntax of a language for the trailing comment scanner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StringSyntax {
@@ -68,6 +105,39 @@ pub struct StringSyntax {
 }
 
 impl StringSyntax {
+    /// The syntax with its byte sets computed from the other fields.
+    const fn with_byte_sets(self) -> Self {
+        let triggers = self.trigger_bytes();
+        let mut normal = triggers;
+        let raw = if self.rust_raw_strings {
+            b'r'
+        } else if self.cpp_raw_strings {
+            b'R'
+        } else {
+            b'/'
+        };
+        if let Some(last) = normal.last_mut() {
+            *last = raw;
+        }
+        let block_comment_set = match self.block_comment {
+            Some((open, close)) => {
+                let close = first_byte_or_slash(close);
+                let open = if self.nested_block_comments {
+                    first_byte_or_slash(open)
+                } else {
+                    close
+                };
+                Some(ByteSet::new(&[close, open]))
+            }
+            None => None,
+        };
+        Self {
+            trigger_set: ByteSet::new(&triggers),
+            normal_set: ByteSet::new(&normal),
+            block_comment_set,
+            ..self
+        }
+    }
     /// Bytes that can start a comment, string, heredoc, or regex literal in code.
     ///
     /// A line in code without any of them is code to its end, so the scanner can skip it.
@@ -103,40 +173,6 @@ impl StringSyntax {
             b'/',
         ]
     }
-
-    /// The syntax with its byte sets computed from the other fields.
-    const fn with_byte_sets(self) -> Self {
-        let triggers = self.trigger_bytes();
-        let mut normal = triggers;
-        let raw = if self.rust_raw_strings {
-            b'r'
-        } else if self.cpp_raw_strings {
-            b'R'
-        } else {
-            b'/'
-        };
-        if let Some(last) = normal.last_mut() {
-            *last = raw;
-        }
-        let block_comment_set = match self.block_comment {
-            Some((open, close)) => {
-                let close = first_byte_or_slash(close);
-                let open = if self.nested_block_comments {
-                    first_byte_or_slash(open)
-                } else {
-                    close
-                };
-                Some(ByteSet::new(&[close, open]))
-            }
-            None => None,
-        };
-        Self {
-            trigger_set: ByteSet::new(&triggers),
-            normal_set: ByteSet::new(&normal),
-            block_comment_set,
-            ..self
-        }
-    }
 }
 
 /// First byte of the text, or a slash for empty text.
@@ -146,43 +182,6 @@ pub(super) const fn first_byte_or_slash(text: &str) -> u8 {
         None => b'/',
     }
 }
-
-/// Base syntax template shared by language definitions.
-const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
-    line_marker: "//",
-    block_comment: Some(("/*", "*/")),
-    nested_block_comments: false,
-    double_quote: true,
-    single_quote: SingleQuote::CharLiteral,
-    backtick: Backtick::None,
-    triple_quotes: false,
-    python_expressions: false,
-    rust_raw_strings: false,
-    cpp_raw_strings: false,
-    dollar_quotes: false,
-    bracket_strings: false,
-    backslash_escapes: true,
-    single_quote_escapes: true,
-    escaped_single_quote_prefixes: &[],
-    doubled_quote_escape: false,
-    multiline_strings: false,
-    marker_needs_leading_space: false,
-    heredoc: false,
-    ruby_literals: false,
-    block_scalars: false,
-    supports_trailing_comments: true,
-    trigger_set: ByteSet::new(b""),
-    normal_set: ByteSet::new(b""),
-    block_comment_set: None,
-};
-
-/// Base syntax template for `#`-comment languages without block comments.
-const HASH_STRING_SYNTAX: StringSyntax = StringSyntax {
-    line_marker: "#",
-    block_comment: None,
-    single_quote: SingleQuote::String,
-    ..BASE_STRING_SYNTAX
-};
 
 /// String syntax for languages the trailing comment scanner supports.
 pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {

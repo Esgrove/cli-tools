@@ -332,70 +332,6 @@ pub fn find_command_in(name: &str, path_variable: &OsStr) -> Option<PathBuf> {
     None
 }
 
-/// Resolve an executable path, checking Windows `PATHEXT` extensions.
-///
-/// A path that already ends in one of the extensions is used as is.
-/// Otherwise each extension is appended in `PATHEXT` order.
-/// Files with other extensions or without one are not executable on Windows and are never returned.
-#[cfg(windows)]
-fn find_executable_with_extensions(base: &Path) -> Option<PathBuf> {
-    let extensions = windows_executable_extensions();
-    let has_executable_extension = base.extension().is_some_and(|extension| {
-        let extension = format!(".{}", extension.to_string_lossy().to_ascii_lowercase());
-        extensions.contains(&extension)
-    });
-    if has_executable_extension && is_regular_file(base) {
-        return Some(base.to_path_buf());
-    }
-    let base_os = base.as_os_str();
-    extensions.iter().find_map(|extension| {
-        let mut with_extension = base_os.to_os_string();
-        with_extension.push(extension);
-        let candidate = PathBuf::from(with_extension);
-        is_regular_file(&candidate).then_some(candidate)
-    })
-}
-
-/// The lowercase executable extensions from `PATHEXT`, each with a leading dot.
-///
-/// Falls back to `.com`, `.exe`, `.bat`, and `.cmd` when `PATHEXT` is unset or empty.
-#[cfg(windows)]
-fn windows_executable_extensions() -> Vec<String> {
-    parse_path_extensions(env::var("PATHEXT").ok().as_deref())
-}
-
-/// Parse a `PATHEXT` style list into lowercase extensions with a leading dot.
-///
-/// Falls back to `.com`, `.exe`, `.bat`, and `.cmd` when the value is missing or holds no extensions.
-#[cfg(any(windows, test))]
-fn parse_path_extensions(raw: Option<&str>) -> Vec<String> {
-    let parsed: Vec<String> = raw
-        .unwrap_or_default()
-        .split(';')
-        .map(str::trim)
-        .filter(|extension| !extension.is_empty())
-        .map(|extension| {
-            let lower = extension.to_ascii_lowercase();
-            if lower.starts_with('.') {
-                lower
-            } else {
-                format!(".{lower}")
-            }
-        })
-        .collect();
-    if parsed.is_empty() {
-        [".com", ".exe", ".bat", ".cmd"].into_iter().map(String::from).collect()
-    } else {
-        parsed
-    }
-}
-
-/// Resolve an executable path on non-Windows platforms.
-#[cfg(not(windows))]
-fn find_executable_with_extensions(base: &Path) -> Option<PathBuf> {
-    is_executable_file(base).then(|| base.to_path_buf())
-}
-
 /// Count the regular files under a directory, recursively.
 ///
 /// Symlinks are not followed, and entries that cannot be read are not counted.
@@ -537,6 +473,70 @@ pub fn collect_entries(root: &Path, options: &WalkOptions, mut on_error: impl Fn
         }
     }
     entries
+}
+
+/// Resolve an executable path, checking Windows `PATHEXT` extensions.
+///
+/// A path that already ends in one of the extensions is used as is.
+/// Otherwise each extension is appended in `PATHEXT` order.
+/// Files with other extensions or without one are not executable on Windows and are never returned.
+#[cfg(windows)]
+fn find_executable_with_extensions(base: &Path) -> Option<PathBuf> {
+    let extensions = windows_executable_extensions();
+    let has_executable_extension = base.extension().is_some_and(|extension| {
+        let extension = format!(".{}", extension.to_string_lossy().to_ascii_lowercase());
+        extensions.contains(&extension)
+    });
+    if has_executable_extension && is_regular_file(base) {
+        return Some(base.to_path_buf());
+    }
+    let base_os = base.as_os_str();
+    extensions.iter().find_map(|extension| {
+        let mut with_extension = base_os.to_os_string();
+        with_extension.push(extension);
+        let candidate = PathBuf::from(with_extension);
+        is_regular_file(&candidate).then_some(candidate)
+    })
+}
+
+/// The lowercase executable extensions from `PATHEXT`, each with a leading dot.
+///
+/// Falls back to `.com`, `.exe`, `.bat`, and `.cmd` when `PATHEXT` is unset or empty.
+#[cfg(windows)]
+fn windows_executable_extensions() -> Vec<String> {
+    parse_path_extensions(env::var("PATHEXT").ok().as_deref())
+}
+
+/// Parse a `PATHEXT` style list into lowercase extensions with a leading dot.
+///
+/// Falls back to `.com`, `.exe`, `.bat`, and `.cmd` when the value is missing or holds no extensions.
+#[cfg(any(windows, test))]
+fn parse_path_extensions(raw: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = raw
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            let lower = extension.to_ascii_lowercase();
+            if lower.starts_with('.') {
+                lower
+            } else {
+                format!(".{lower}")
+            }
+        })
+        .collect();
+    if parsed.is_empty() {
+        [".com", ".exe", ".bat", ".cmd"].into_iter().map(String::from).collect()
+    } else {
+        parsed
+    }
+}
+
+/// Resolve an executable path on non-Windows platforms.
+#[cfg(not(windows))]
+fn find_executable_with_extensions(base: &Path) -> Option<PathBuf> {
+    is_executable_file(base).then(|| base.to_path_buf())
 }
 
 /// Compile case-insensitive include or exclude patterns into regular expressions.

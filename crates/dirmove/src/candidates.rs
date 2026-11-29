@@ -486,25 +486,6 @@ pub fn parts_are_contiguous_lowered(
     false
 }
 
-/// Map a UTF-8 byte length in `original_text.to_lowercase()` back to the corresponding byte offset in `original_text`.
-fn original_offset_for_lowercase_prefix(original_text: &str, lowercase_prefix_len: usize) -> Option<usize> {
-    if original_text.is_ascii() {
-        return (lowercase_prefix_len <= original_text.len()).then_some(lowercase_prefix_len);
-    }
-
-    let mut lowered_bytes = 0;
-    for (byte_offset, character) in original_text.char_indices() {
-        if lowered_bytes == lowercase_prefix_len {
-            return Some(byte_offset);
-        }
-        if lowered_bytes > lowercase_prefix_len {
-            return None;
-        }
-        lowered_bytes += character.to_lowercase().map(char::len_utf8).sum::<usize>();
-    }
-    (lowered_bytes == lowercase_prefix_len).then_some(original_text.len())
-}
-
 /// Extract all N-part sequences from a filename as string slices.
 ///
 /// For `A.B.C.D` with a `sequence_length` of 2, returns `["A.B", "B.C", "C.D"]`.
@@ -549,6 +530,25 @@ pub fn get_all_n_part_sequences(file_name: &str, sequence_length: usize) -> Vec<
     }
 
     sequences
+}
+
+/// Map a UTF-8 byte length in `original_text.to_lowercase()` back to the corresponding byte offset in `original_text`.
+fn original_offset_for_lowercase_prefix(original_text: &str, lowercase_prefix_len: usize) -> Option<usize> {
+    if original_text.is_ascii() {
+        return (lowercase_prefix_len <= original_text.len()).then_some(lowercase_prefix_len);
+    }
+
+    let mut lowered_bytes = 0;
+    for (byte_offset, character) in original_text.char_indices() {
+        if lowered_bytes == lowercase_prefix_len {
+            return Some(byte_offset);
+        }
+        if lowered_bytes > lowercase_prefix_len {
+            return None;
+        }
+        lowered_bytes += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    (lowered_bytes == lowercase_prefix_len).then_some(original_text.len())
 }
 
 /// Whether the prefix parts equal a run of contiguous original parts, ignoring ASCII case.

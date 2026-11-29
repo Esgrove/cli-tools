@@ -307,39 +307,6 @@ impl MftScanner {
         bail!("MFT scanning is only supported on Windows");
     }
 
-    /// Check if a volume is NTFS formatted.
-    #[cfg(windows)]
-    fn is_ntfs_volume(drive_letter: char) -> Result<bool> {
-        let root_path: Vec<u16> = format!("{drive_letter}:\\")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let mut fs_name_buffer = [0u16; 256];
-
-        let success = unsafe {
-            GetVolumeInformationW(
-                PCWSTR(root_path.as_ptr()),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut fs_name_buffer),
-            )
-            .is_ok()
-        };
-
-        if !success {
-            bail!("Failed to get volume information for {drive_letter}:\\");
-        }
-
-        let fs_name = String::from_utf16_lossy(&fs_name_buffer)
-            .trim_end_matches('\0')
-            .to_uppercase();
-
-        Ok(fs_name == "NTFS")
-    }
-
     /// Get NTFS volume data structure.
     #[cfg(windows)]
     fn get_ntfs_volume_data(&self) -> Result<NTFS_VOLUME_DATA_BUFFER> {
@@ -430,6 +397,142 @@ impl MftScanner {
         }
 
         entries
+    }
+
+    /// Resolve full paths for all MFT entries and build the file entries to index.
+    ///
+    /// Entries under an ignored path such as the recycle bin are dropped,
+    /// and so are entries outside `lowercase_filters` when it is not empty.
+    /// The filters are lowercase path prefixes matched against the lowercased full path.
+    /// `file_size` is only called for the files that are kept.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn resolve_entries(
+        &self,
+        mft_entries: &[MftEntry],
+        lowercase_filters: &[String],
+        file_size: impl Fn(&str) -> u64,
+    ) -> Vec<FileEntry> {
+        // Build a map of file reference -> entry for path resolution
+        let mut ref_to_entry: HashMap<u64, &MftEntry> = HashMap::with_capacity(mft_entries.len());
+        for entry in mft_entries {
+            ref_to_entry.insert(entry.file_reference, entry);
+        }
+        let directory_count = mft_entries.iter().filter(|entry| entry.is_directory).count();
+        let mut path_memo = DirectoryPathMemo::new(&ref_to_entry, directory_count);
+
+        let mut file_entries = Vec::with_capacity(mft_entries.len());
+        let volume_id = 0i64;
+
+        for entry in mft_entries {
+            // Skip entries without names
+            if entry.name.is_empty() {
+                continue;
+            }
+
+            // Build full path from the memoized parent directory path
+            let full_path = path_memo.full_path(self, entry);
+
+            // Skip system directories that should never be indexed
+            if IGNORED_PATH_PATTERNS.iter().any(|pattern| full_path.contains(pattern)) {
+                continue;
+            }
+
+            if !lowercase_filters.is_empty() {
+                let lowercase_path = full_path.to_lowercase();
+                if !lowercase_filters
+                    .iter()
+                    .any(|filter| lowercase_path.starts_with(filter.as_str()))
+                {
+                    continue;
+                }
+            }
+
+            // Get actual file size for non-directories
+            let size = if entry.is_directory { 0 } else { file_size(&full_path) };
+
+            let file_entry = FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: entry.name.clone(),
+                full_path,
+                is_directory: entry.is_directory,
+                size,
+                created_time: None,
+                modified_time: None,
+                mft_reference: Some(entry.file_reference),
+            };
+
+            file_entries.push(file_entry);
+        }
+
+        file_entries
+    }
+
+    /// Build the full path for an entry by walking up the directory tree.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn build_full_path(&self, entry: &MftEntry, ref_map: &HashMap<u64, &MftEntry>, root_ref: u64) -> String {
+        let mut path_parts: Vec<&str> = vec![entry.name.as_str()];
+        let mut current_ref = entry.parent_reference;
+        let mut depth = 0;
+
+        while current_ref != root_ref && depth < MAX_PATH_DEPTH {
+            if let Some(parent) = ref_map.get(&current_ref) {
+                if !parent.name.is_empty() {
+                    path_parts.push(parent.name.as_str());
+                }
+                current_ref = parent.parent_reference;
+            } else {
+                break;
+            }
+            depth += 1;
+        }
+
+        // The drive letter and ":\\" prefix, the parts, and one separator between each pair of parts
+        let parts_length: usize = path_parts.iter().map(|part| part.len()).sum();
+        let mut full_path = String::with_capacity(self.drive_letter.len_utf8() + 2 + parts_length + path_parts.len());
+        full_path.push(self.drive_letter);
+        full_path.push_str(":\\");
+        for (index, part) in path_parts.iter().rev().enumerate() {
+            if index > 0 {
+                full_path.push('\\');
+            }
+            full_path.push_str(part);
+        }
+        full_path
+    }
+
+    /// Check if a volume is NTFS formatted.
+    #[cfg(windows)]
+    fn is_ntfs_volume(drive_letter: char) -> Result<bool> {
+        let root_path: Vec<u16> = format!("{drive_letter}:\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut fs_name_buffer = [0u16; 256];
+
+        let success = unsafe {
+            GetVolumeInformationW(
+                PCWSTR(root_path.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_name_buffer),
+            )
+            .is_ok()
+        };
+
+        if !success {
+            bail!("Failed to get volume information for {drive_letter}:\\");
+        }
+
+        let fs_name = String::from_utf16_lossy(&fs_name_buffer)
+            .trim_end_matches('\0')
+            .to_uppercase();
+
+        Ok(fs_name == "NTFS")
     }
 
     /// Parse a buffer of MFT entries returned by `FSCTL_ENUM_USN_DATA`.
@@ -554,108 +657,14 @@ impl MftScanner {
             0
         }
     }
+}
 
-    /// Resolve full paths for all MFT entries and build the file entries to index.
-    ///
-    /// Entries under an ignored path such as the recycle bin are dropped,
-    /// and so are entries outside `lowercase_filters` when it is not empty.
-    /// The filters are lowercase path prefixes matched against the lowercased full path.
-    /// `file_size` is only called for the files that are kept.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn resolve_entries(
-        &self,
-        mft_entries: &[MftEntry],
-        lowercase_filters: &[String],
-        file_size: impl Fn(&str) -> u64,
-    ) -> Vec<FileEntry> {
-        // Build a map of file reference -> entry for path resolution
-        let mut ref_to_entry: HashMap<u64, &MftEntry> = HashMap::with_capacity(mft_entries.len());
-        for entry in mft_entries {
-            ref_to_entry.insert(entry.file_reference, entry);
+#[cfg(windows)]
+impl Drop for MftScanner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.volume_handle);
         }
-        let directory_count = mft_entries.iter().filter(|entry| entry.is_directory).count();
-        let mut path_memo = DirectoryPathMemo::new(&ref_to_entry, directory_count);
-
-        let mut file_entries = Vec::with_capacity(mft_entries.len());
-        let volume_id = 0i64;
-
-        for entry in mft_entries {
-            // Skip entries without names
-            if entry.name.is_empty() {
-                continue;
-            }
-
-            // Build full path from the memoized parent directory path
-            let full_path = path_memo.full_path(self, entry);
-
-            // Skip system directories that should never be indexed
-            if IGNORED_PATH_PATTERNS.iter().any(|pattern| full_path.contains(pattern)) {
-                continue;
-            }
-
-            if !lowercase_filters.is_empty() {
-                let lowercase_path = full_path.to_lowercase();
-                if !lowercase_filters
-                    .iter()
-                    .any(|filter| lowercase_path.starts_with(filter.as_str()))
-                {
-                    continue;
-                }
-            }
-
-            // Get actual file size for non-directories
-            let size = if entry.is_directory { 0 } else { file_size(&full_path) };
-
-            let file_entry = FileEntry {
-                id: None,
-                volume_id,
-                parent_id: None,
-                name: entry.name.clone(),
-                full_path,
-                is_directory: entry.is_directory,
-                size,
-                created_time: None,
-                modified_time: None,
-                mft_reference: Some(entry.file_reference),
-            };
-
-            file_entries.push(file_entry);
-        }
-
-        file_entries
-    }
-
-    /// Build the full path for an entry by walking up the directory tree.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn build_full_path(&self, entry: &MftEntry, ref_map: &HashMap<u64, &MftEntry>, root_ref: u64) -> String {
-        let mut path_parts: Vec<&str> = vec![entry.name.as_str()];
-        let mut current_ref = entry.parent_reference;
-        let mut depth = 0;
-
-        while current_ref != root_ref && depth < MAX_PATH_DEPTH {
-            if let Some(parent) = ref_map.get(&current_ref) {
-                if !parent.name.is_empty() {
-                    path_parts.push(parent.name.as_str());
-                }
-                current_ref = parent.parent_reference;
-            } else {
-                break;
-            }
-            depth += 1;
-        }
-
-        // The drive letter and ":\\" prefix, the parts, and one separator between each pair of parts
-        let parts_length: usize = path_parts.iter().map(|part| part.len()).sum();
-        let mut full_path = String::with_capacity(self.drive_letter.len_utf8() + 2 + parts_length + path_parts.len());
-        full_path.push(self.drive_letter);
-        full_path.push_str(":\\");
-        for (index, part) in path_parts.iter().rev().enumerate() {
-            if index > 0 {
-                full_path.push('\\');
-            }
-            full_path.push_str(part);
-        }
-        full_path
     }
 }
 
@@ -750,15 +759,6 @@ impl<'a> DirectoryPathMemo<'a> {
             });
             self.resolved.insert(directory_reference, resolved.clone());
             parent = resolved;
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for MftScanner {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.volume_handle);
         }
     }
 }

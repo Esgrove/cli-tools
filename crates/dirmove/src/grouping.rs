@@ -23,15 +23,6 @@ pub const DEFAULT_MIN_GROUP_SIZE: usize = 3;
 /// Default minimum number of characters in a single word group prefix.
 pub const DEFAULT_MIN_PREFIX_CHARS: usize = 5;
 
-/// Stage of grouping that reports progress.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupingStage {
-    /// Collecting prefix candidates from each file.
-    CollectingPrefixes,
-    /// Adding files whose names start with a group prefix to that group.
-    MatchingFilesToGroups,
-}
-
 /// Group size, prefix length, ignored part, and prefix override rules for grouping.
 #[derive(Debug, Clone)]
 pub struct GroupingOptions {
@@ -68,32 +59,6 @@ pub struct PrefixGroup {
     pub min_start_position: usize,
 }
 
-/// A validated prefix candidate ready to be merged into prefix groups.
-///
-/// Produced during the parallel first pass of `collect_all_prefix_groups`.
-struct ValidCandidate {
-    /// Normalized group key (lowercase, no dots).
-    pub key: String,
-    /// Path to the file this candidate belongs to.
-    pub file_path: PathBuf,
-    /// Number of dot-separated parts in the prefix.
-    pub part_count: usize,
-    /// Whether the prefix is a concatenated (no-dot) form.
-    pub is_concatenated: bool,
-    /// Position in the filename where this prefix starts.
-    pub start_position: usize,
-    /// The original prefix string.
-    pub prefix: String,
-}
-
-/// A first pass group and the files it already holds, matched against the remaining files in the second pass.
-struct SecondPassGroup<'a> {
-    /// Normalized group key, which is lowercase and has no spaces or dots.
-    key: &'a str,
-    /// Files already in the group.
-    files: HashSet<&'a Path>,
-}
-
 /// Used during the collection phase before converting to final `PrefixGroup`.
 #[derive(Debug)]
 pub struct PrefixGroupBuilder {
@@ -124,7 +89,40 @@ pub trait GroupingProgress: Sync {
     fn finish_stage(&self) {}
 }
 
-impl GroupingProgress for () {}
+/// A validated prefix candidate ready to be merged into prefix groups.
+///
+/// Produced during the parallel first pass of `collect_all_prefix_groups`.
+struct ValidCandidate {
+    /// Normalized group key (lowercase, no dots).
+    pub key: String,
+    /// Path to the file this candidate belongs to.
+    pub file_path: PathBuf,
+    /// Number of dot-separated parts in the prefix.
+    pub part_count: usize,
+    /// Whether the prefix is a concatenated (no-dot) form.
+    pub is_concatenated: bool,
+    /// Position in the filename where this prefix starts.
+    pub start_position: usize,
+    /// The original prefix string.
+    pub prefix: String,
+}
+
+/// A first pass group and the files it already holds, matched against the remaining files in the second pass.
+struct SecondPassGroup<'a> {
+    /// Normalized group key, which is lowercase and has no spaces or dots.
+    key: &'a str,
+    /// Files already in the group.
+    files: HashSet<&'a Path>,
+}
+
+/// Stage of grouping that reports progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupingStage {
+    /// Collecting prefix candidates from each file.
+    CollectingPrefixes,
+    /// Adding files whose names start with a group prefix to that group.
+    MatchingFilesToGroups,
+}
 
 impl GroupingOptions {
     /// Create grouping options.
@@ -611,6 +609,8 @@ impl PrefixGroupBuilder {
         }
     }
 }
+
+impl GroupingProgress for () {}
 
 #[cfg(test)]
 mod test_prefix_groups {

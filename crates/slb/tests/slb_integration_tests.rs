@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 use cli_tools_slb::{FileKind, FormatOptions, RuleSet, format};
 
+/// A sentence long enough to need a break, with clause words that give the planner several choices.
+const OVERLONG_SENTENCE: &str = "Some words here, more words there, and a few before first into were as against \
+     which about against being the at while where most!";
+
 /// Directory holding the fixture pairs.
 fn fixture_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
@@ -329,10 +333,6 @@ fn assert_idempotent(text: &str, kind: FileKind, max_width: usize) {
         second.violations
     );
 }
-
-/// A sentence long enough to need a break, with clause words that give the planner several choices.
-const OVERLONG_SENTENCE: &str = "Some words here, more words there, and a few before first into were as against \
-     which about against being the at while where most!";
 
 #[test]
 fn fixing_an_overlong_markdown_line_is_idempotent() {

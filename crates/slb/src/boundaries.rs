@@ -239,21 +239,6 @@ pub fn is_mid_clause_break(
     !(first_is_uppercase && !last_is_dangling && clause_rank(line_a, line_a.len() - 1, options).is_none())
 }
 
-/// Whether a line could break after a comma, a colon, or a sentence end somewhere within it.
-///
-/// Punctuation inside brackets, quotes, or emphasis does not count,
-/// since a break there is only a last resort.
-fn has_punctuated_boundary(tokens: &[Token<'_>], options: &FormatOptions) -> bool {
-    find_boundaries(tokens, options).iter().any(|boundary| {
-        boundary.rank > Rank::Word
-            && boundary
-                .before
-                .checked_sub(1)
-                .and_then(|index| tokens.get(index))
-                .is_some_and(|token| token.ends_clause_punctuation() || token.ends_sentence_punctuation())
-    })
-}
-
 /// Group nesting depth before each token, counting only the groups that are closed later.
 ///
 /// A group that is never closed is ignored,
@@ -426,6 +411,21 @@ pub fn find_boundaries(tokens: &[Token<'_>], options: &FormatOptions) -> Vec<Bou
         });
     }
     boundaries
+}
+
+/// Whether a line could break after a comma, a colon, or a sentence end somewhere within it.
+///
+/// Punctuation inside brackets, quotes, or emphasis does not count,
+/// since a break there is only a last resort.
+fn has_punctuated_boundary(tokens: &[Token<'_>], options: &FormatOptions) -> bool {
+    find_boundaries(tokens, options).iter().any(|boundary| {
+        boundary.rank > Rank::Word
+            && boundary
+                .before
+                .checked_sub(1)
+                .and_then(|index| tokens.get(index))
+                .is_some_and(|token| token.ends_clause_punctuation() || token.ends_sentence_punctuation())
+    })
 }
 
 /// Whether the boundary between the two tokens sits next to a dash that was not rewritten.

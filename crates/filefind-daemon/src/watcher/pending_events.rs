@@ -19,6 +19,17 @@ use filefind_common::scope::path_to_utf8;
 use filefind_common::types::FileChangeEvent;
 use tracing::warn;
 
+/// Changes waiting for their debounce period, keyed by the path they apply to.
+#[derive(Debug, Default)]
+pub(super) struct PendingEvents {
+    /// The latest change for each path, with the time it was first seen.
+    changes: HashMap<PathBuf, PendingChange>,
+    /// Old names of renames whose new name has not arrived yet, oldest first.
+    rename_sources: VecDeque<PendingRenameSource>,
+    /// Sequence number given to the next recorded change.
+    next_sequence: u64,
+}
+
 /// A pending debounced file change paired with when it was first seen.
 #[derive(Debug)]
 struct PendingChange {
@@ -39,17 +50,6 @@ struct PendingRenameSource {
     seen_at: Instant,
     /// Arrival order of the old-name event.
     sequence: u64,
-}
-
-/// Changes waiting for their debounce period, keyed by the path they apply to.
-#[derive(Debug, Default)]
-pub(super) struct PendingEvents {
-    /// The latest change for each path, with the time it was first seen.
-    changes: HashMap<PathBuf, PendingChange>,
-    /// Old names of renames whose new name has not arrived yet, oldest first.
-    rename_sources: VecDeque<PendingRenameSource>,
-    /// Sequence number given to the next recorded change.
-    next_sequence: u64,
 }
 
 impl PendingEvents {

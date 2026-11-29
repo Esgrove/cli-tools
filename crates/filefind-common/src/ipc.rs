@@ -50,6 +50,31 @@ static IPC_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     }
 });
 
+/// Current daemon status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    /// Current state of the daemon.
+    pub state: DaemonStateInfo,
+    /// Number of indexed files.
+    pub indexed_files: u64,
+    /// Number of indexed directories.
+    pub indexed_directories: u64,
+    /// Number of monitored volumes.
+    pub monitored_volumes: u32,
+    /// Uptime in seconds.
+    pub uptime_seconds: u64,
+    /// Whether indexing is currently paused.
+    pub is_paused: bool,
+}
+
+/// IPC client for communicating with the daemon.
+pub struct IpcClient {
+    /// Timeout for operations.
+    timeout: Duration,
+    /// Custom pipe/socket path. When `None`, uses the default path.
+    pipe_path: Option<PathBuf>,
+}
+
 /// Commands that can be sent to the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonCommand {
@@ -97,51 +122,7 @@ pub enum DaemonStateInfo {
     Stopping,
 }
 
-/// Current daemon status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DaemonStatus {
-    /// Current state of the daemon.
-    pub state: DaemonStateInfo,
-    /// Number of indexed files.
-    pub indexed_files: u64,
-    /// Number of indexed directories.
-    pub indexed_directories: u64,
-    /// Number of monitored volumes.
-    pub monitored_volumes: u32,
-    /// Uptime in seconds.
-    pub uptime_seconds: u64,
-    /// Whether indexing is currently paused.
-    pub is_paused: bool,
-}
-
-/// IPC client for communicating with the daemon.
-pub struct IpcClient {
-    /// Timeout for operations.
-    timeout: Duration,
-    /// Custom pipe/socket path. When `None`, uses the default path.
-    pipe_path: Option<PathBuf>,
-}
-
 impl DaemonCommand {
-    /// Serialize this command to bytes for transmission.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization fails.
-    pub fn serialize(&self) -> Result<Vec<u8>> {
-        postcard::to_stdvec(self).context("Failed to serialize command")
-    }
-
-    /// Serialize and write this command to a writer with length framing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization or writing fails.
-    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        let data = self.serialize()?;
-        write_message(writer, &data)
-    }
-
     /// Read and deserialize a command from a reader.
     ///
     /// # Errors
@@ -160,10 +141,16 @@ impl DaemonCommand {
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         postcard::from_bytes(bytes).context("Failed to deserialize command")
     }
-}
+    /// Serialize this command to bytes for transmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        postcard::to_stdvec(self).context("Failed to serialize command")
+    }
 
-impl DaemonResponse {
-    /// Serialize and write this response to a writer with length framing.
+    /// Serialize and write this command to a writer with length framing.
     ///
     /// # Errors
     ///
@@ -172,16 +159,9 @@ impl DaemonResponse {
         let data = self.serialize()?;
         write_message(writer, &data)
     }
+}
 
-    /// Serialize this response to bytes for transmission.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization fails.
-    pub fn serialize(&self) -> Result<Vec<u8>> {
-        postcard::to_stdvec(self).context("Failed to serialize response")
-    }
-
+impl DaemonResponse {
     /// Read and deserialize a response from a reader.
     ///
     /// # Errors
@@ -199,6 +179,24 @@ impl DaemonResponse {
     /// Returns an error if deserialization fails.
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         postcard::from_bytes(bytes).context("Failed to deserialize response")
+    }
+    /// Serialize and write this response to a writer with length framing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization or writing fails.
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let data = self.serialize()?;
+        write_message(writer, &data)
+    }
+
+    /// Serialize this response to bytes for transmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        postcard::to_stdvec(self).context("Failed to serialize response")
     }
 }
 
@@ -435,18 +433,6 @@ pub fn get_ipc_path() -> &'static PathBuf {
     &IPC_PATH
 }
 
-/// Resolve a private per-user Unix domain socket path without falling back to a shared fixed `/tmp` socket.
-#[cfg(not(windows))]
-fn default_unix_socket_path() -> PathBuf {
-    let base_dir = dirs::runtime_dir().or_else(dirs::cache_dir).unwrap_or_else(|| {
-        let user = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
-        std::env::temp_dir().join(format!("filefind-{user}"))
-    });
-    base_dir.join("filefind").join(format!("{IPC_PIPE_NAME}.sock"))
-}
-
 /// Write a length-prefixed message to a writer.
 ///
 /// The message is prefixed with a 2-byte little-endian length header followed by the raw message bytes.
@@ -511,6 +497,18 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; len];
     reader.read_exact(&mut buffer)?;
     Ok(buffer)
+}
+
+/// Resolve a private per-user Unix domain socket path without falling back to a shared fixed `/tmp` socket.
+#[cfg(not(windows))]
+fn default_unix_socket_path() -> PathBuf {
+    let base_dir = dirs::runtime_dir().or_else(dirs::cache_dir).unwrap_or_else(|| {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+        std::env::temp_dir().join(format!("filefind-{user}"))
+    });
+    base_dir.join("filefind").join(format!("{IPC_PIPE_NAME}.sock"))
 }
 
 /// Cancel every pending read and write on a named pipe, so a thread blocked on it returns an error.

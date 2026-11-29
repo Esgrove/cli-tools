@@ -18,39 +18,6 @@ use cli_tools_common::{
 };
 use walkdir::WalkDir;
 
-/// Action to take when a conflicting unsuffixed file already exists.
-#[derive(Debug, Clone, Copy)]
-enum ConflictAction {
-    /// Permanently delete the conflicting file.
-    Delete,
-    /// Move the conflicting file to the system trash.
-    Trash {
-        /// Detect paths where system trash is unavailable on Windows.
-        is_network: fn(&Path) -> bool,
-        /// Send the staged destination to system trash.
-        dispose: fn(&Path) -> std::io::Result<()>,
-    },
-}
-
-/// Result of processing a single file.
-#[derive(Debug)]
-enum Outcome {
-    /// File was renamed (no conflicting unsuffixed file existed).
-    Renamed,
-    /// Conflicting unsuffixed file was removed and suffixed file was renamed.
-    RenamedAndRemoved,
-    /// File was skipped (e.g. unsuffixed path exists but is not a regular file).
-    Skipped,
-}
-
-/// Subcommands for `rxrename`.
-#[derive(Subcommand)]
-enum RxRenameCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(
     author,
@@ -59,6 +26,7 @@ enum RxRenameCommand {
     about = "Remove a trailing '_1' from filenames"
 )]
 struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<RxRenameCommand>,
 
@@ -109,6 +77,39 @@ struct RenameBatch {
     destinations: TargetReservations,
     /// Renames completed in this batch, for updating file indexes afterwards.
     completed: Vec<PathChange>,
+}
+
+/// Action to take when a conflicting unsuffixed file already exists.
+#[derive(Debug, Clone, Copy)]
+enum ConflictAction {
+    /// Permanently delete the conflicting file.
+    Delete,
+    /// Move the conflicting file to the system trash.
+    Trash {
+        /// Detect paths where system trash is unavailable on Windows.
+        is_network: fn(&Path) -> bool,
+        /// Send the staged destination to system trash.
+        dispose: fn(&Path) -> std::io::Result<()>,
+    },
+}
+
+/// Result of processing a single file.
+#[derive(Debug)]
+enum Outcome {
+    /// File was renamed (no conflicting unsuffixed file existed).
+    Renamed,
+    /// Conflicting unsuffixed file was removed and suffixed file was renamed.
+    RenamedAndRemoved,
+    /// File was skipped (e.g. unsuffixed path exists but is not a regular file).
+    Skipped,
+}
+
+/// Subcommands for `rxrename`.
+#[derive(Subcommand)]
+enum RxRenameCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 impl ConflictAction {

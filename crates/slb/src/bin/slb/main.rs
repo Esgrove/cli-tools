@@ -23,14 +23,6 @@ use cli_tools_slb::FileKind;
 
 use crate::line_selection::LineSpec;
 
-/// Subcommands for `slb`.
-#[derive(Subcommand)]
-enum SlbCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(
     author,
@@ -132,6 +124,14 @@ pub struct Args {
 }
 
 /// Parse command line arguments and run the requested mode.
+/// Subcommands for `slb`.
+#[derive(Subcommand)]
+enum SlbCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let result = if let Some(SlbCommand::Completion(completion)) = &args.command {

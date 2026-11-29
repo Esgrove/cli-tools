@@ -6,6 +6,23 @@ use std::fmt;
 #[cfg(feature = "cli")]
 use clap::ValueEnum;
 
+/// A single violation of the prose style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// One based line number in the original text.
+    pub line: usize,
+    /// One based character column when known.
+    pub column: Option<usize>,
+    /// Rule category.
+    pub kind: ViolationKind,
+    /// Human readable explanation.
+    ///
+    /// Most messages are fixed text, so they are borrowed rather than allocated per violation.
+    pub message: Cow<'static, str>,
+    /// Whether fix mode can repair this violation.
+    pub fixable: bool,
+}
+
 /// Rule category of a violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "cli", derive(ValueEnum))]
@@ -30,21 +47,13 @@ pub enum ViolationKind {
     DocstringQuotes,
 }
 
-/// A single violation of the prose style.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Violation {
-    /// One based line number in the original text.
-    pub line: usize,
-    /// One based character column when known.
-    pub column: Option<usize>,
-    /// Rule category.
-    pub kind: ViolationKind,
-    /// Human readable explanation.
-    ///
-    /// Most messages are fixed text, so they are borrowed rather than allocated per violation.
-    pub message: Cow<'static, str>,
-    /// Whether fix mode can repair this violation.
-    pub fixable: bool,
+impl fmt::Display for Violation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.column {
+            Some(column) => write!(formatter, "{}:{}: {}: {}", self.line, column, self.kind, self.message),
+            None => write!(formatter, "{}: {}: {}", self.line, self.kind, self.message),
+        }
+    }
 }
 
 impl ViolationKind {
@@ -65,15 +74,6 @@ impl ViolationKind {
 impl fmt::Display for ViolationKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.name())
-    }
-}
-
-impl fmt::Display for Violation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.column {
-            Some(column) => write!(formatter, "{}:{}: {}: {}", self.line, column, self.kind, self.message),
-            None => write!(formatter, "{}: {}: {}", self.line, self.kind, self.message),
-        }
     }
 }
 

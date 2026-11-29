@@ -118,6 +118,9 @@ const LINE_STARTS: &[&str] = &[
     "| a | b |",
 ];
 
+/// Seed of the default run, so a plain `cargo test` always checks the same documents.
+const DEFAULT_SEED: u64 = 0x0005_eed0_f51b;
+
 /// One line of generated text.
 fn line() -> impl Strategy<Value = String> {
     (
@@ -215,9 +218,6 @@ fn options_with_widths(
             },
         )
 }
-
-/// Seed of the default run, so a plain `cargo test` always checks the same documents.
-const DEFAULT_SEED: u64 = 0x0005_eed0_f51b;
 
 /// Default config, honouring `PROPTEST_CASES`, without failure files, and with a fixed seed.
 ///
