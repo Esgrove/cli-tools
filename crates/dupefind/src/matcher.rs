@@ -3,7 +3,7 @@
 //! This module groups `DupeFileInfo` values by normalized names, exact filenames,
 //! configured identifier patterns, and additional index groups supplied by callers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use itertools::Itertools;
@@ -140,7 +140,7 @@ pub fn find_duplicates(files: &[DupeFileInfo], options: &DuplicateMatchOptions<'
                 format!("\0nonutf8:{index}")
             } else {
                 let stem = strip_ignored_prefixes(&file.stem, options.prefix_ignores);
-                normalize_stem(&stem)
+                normalize_stem(stem)
             }
         })
         .collect();
@@ -238,9 +238,10 @@ pub fn filter_ignored_groups(groups: Vec<DuplicateGroup>, ignore_matches: &[Stri
         return groups;
     }
 
+    let lowercase_ignores: HashSet<String> = ignore_matches.iter().map(|ignored| ignored.to_lowercase()).collect();
     groups
         .into_iter()
-        .filter(|group| !group_matches_ignore(group, ignore_matches))
+        .filter(|group| !lowercase_ignores.contains(&group.display_name().to_lowercase()))
         .collect()
 }
 
@@ -536,6 +537,41 @@ mod test_filter_ignored_groups {
             filter_ignored_groups(vec![partial_group], &["abc".to_string()]).len(),
             1
         );
+    }
+
+    #[test]
+    fn mixed_case_ignore_entries_filter_every_matching_group() {
+        let groups = vec![
+            DuplicateGroup::new(
+                "Movie.One".to_string(),
+                vec![make_file("Movie.One.mp4", None), make_file("movie.one.mkv", None)],
+            ),
+            DuplicateGroup::new(
+                "ÉCOLE".to_string(),
+                vec![make_file("ÉCOLE.mp4", None), make_file("école.mkv", None)],
+            ),
+            DuplicateGroup::new(
+                "movie.two".to_string(),
+                vec![make_file("movie.two.mp4", None), make_file("movie.two.mkv", None)],
+            ),
+        ];
+        let ignores = ["mOVIE.oNE".to_string(), "École".to_string(), "MOVIE".to_string()];
+
+        let kept = filter_ignored_groups(groups, &ignores);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].key, "movie.two");
+    }
+
+    #[test]
+    fn group_matches_ignore_compares_lowercase_forms() {
+        let group = DuplicateGroup::new(
+            "SHOW.Name".to_string(),
+            vec![make_file("SHOW.Name.mp4", None), make_file("show.name.mkv", None)],
+        );
+
+        assert!(group_matches_ignore(&group, &["Show.NAME".to_string()]));
+        assert!(!group_matches_ignore(&group, &["Show".to_string()]));
     }
 }
 

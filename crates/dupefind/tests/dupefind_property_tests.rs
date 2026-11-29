@@ -88,12 +88,12 @@ proptest! {
     #[test]
     fn stripping_prefixes_leaves_a_suffix(stem in stem(), prefixes in prefixes()) {
         let stripped = strip_ignored_prefixes(&stem, &prefixes);
-        prop_assert!(stem.ends_with(&stripped), "{:?} became {:?}", stem, stripped);
+        prop_assert!(stem.ends_with(stripped), "{:?} became {:?}", stem, stripped);
     }
 
     #[test]
     fn stripping_prefixes_is_idempotent(stem in stem(), prefixes in prefixes()) {
         let once = strip_ignored_prefixes(&stem, &prefixes);
-        prop_assert_eq!(strip_ignored_prefixes(&once, &prefixes), once);
+        prop_assert_eq!(strip_ignored_prefixes(once, &prefixes), once);
     }
 }
