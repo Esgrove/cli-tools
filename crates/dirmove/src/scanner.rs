@@ -24,6 +24,12 @@ pub struct ScanOptions {
     include: Vec<String>,
     /// Lowercase substrings that exclude a file or directory name.
     exclude: Vec<String>,
+    /// Compiled include patterns.
+    /// `None` when there are no include patterns or they do not compile, so substring matching applies.
+    include_filter: Option<cli_tools_common::NameFilter>,
+    /// Compiled exclude patterns.
+    /// `None` when there are no exclude patterns or they do not compile, so substring matching applies.
+    exclude_filter: Option<cli_tools_common::NameFilter>,
     /// Whether destination directories are collected from nested directories too.
     recurse: bool,
 }
@@ -62,9 +68,15 @@ impl ScanOptions {
         E: IntoIterator,
         E::Item: AsRef<str>,
     {
+        let include = lowercase_unique(include);
+        let exclude = lowercase_unique(exclude);
+        let include_filter = compile_patterns(&include, |patterns| cli_tools_common::NameFilter::new(patterns, &[]));
+        let exclude_filter = compile_patterns(&exclude, |patterns| cli_tools_common::NameFilter::new(&[], patterns));
         Self {
-            include: lowercase_unique(include),
-            exclude: lowercase_unique(exclude),
+            include,
+            exclude,
+            include_filter,
+            exclude_filter,
             recurse,
         }
     }
@@ -87,13 +99,19 @@ impl ScanOptions {
         self.recurse
     }
 
+    /// Return whether a filename matches the configured include and exclude glob or substring patterns.
+    #[must_use]
+    pub fn matches_name_filters(&self, filename: &str) -> bool {
+        self.is_included(filename) && !self.is_excluded(filename)
+    }
+
     /// Return whether a name matches any include glob or substring pattern, or there are no include patterns.
     #[must_use]
     fn is_included(&self, name: &str) -> bool {
         if self.include.is_empty() {
             return true;
         }
-        if let Ok(filter) = cli_tools_common::NameFilter::new(&self.include, &[]) {
+        if let Some(filter) = &self.include_filter {
             return filter.matches_name(name);
         }
         let lower = name.to_lowercase();
@@ -106,17 +124,11 @@ impl ScanOptions {
         if self.exclude.is_empty() {
             return false;
         }
-        if let Ok(filter) = cli_tools_common::NameFilter::new(&[], &self.exclude) {
+        if let Some(filter) = &self.exclude_filter {
             return !filter.matches_name(name);
         }
         let lower = name.to_lowercase();
         self.exclude.iter().any(|pattern| lower.contains(pattern))
-    }
-
-    /// Return whether a filename matches the configured include and exclude glob/substring patterns.
-    #[must_use]
-    fn matches_name_filters(&self, filename: &str) -> bool {
-        self.is_included(filename) && !self.is_excluded(filename)
     }
 }
 
@@ -307,6 +319,17 @@ impl<'a> Scanner<'a> {
         }
         Ok(())
     }
+}
+
+/// Compile a non-empty pattern list with `compile`, or return `None` when it is empty or does not compile.
+fn compile_patterns(
+    patterns: &[String],
+    compile: impl FnOnce(&[String]) -> Result<cli_tools_common::NameFilter>,
+) -> Option<cli_tools_common::NameFilter> {
+    if patterns.is_empty() {
+        return None;
+    }
+    compile(patterns).ok()
 }
 
 /// Lowercase patterns and remove duplicates, keeping the first occurrence of each.
@@ -550,5 +573,133 @@ mod test_collect_files {
             [".Show.Name.mp4", "Show.Name.mp4"]
         );
         assert_eq!(scan_named_files(&tree.join("root")), ["Show.Name.mp4"]);
+    }
+}
+
+#[cfg(test)]
+mod test_scan_name_filters {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// Collect the sorted file names under `root/` of the tree with the given patterns.
+    fn collected_names(tree: &TempTree, include: &[&str], exclude: &[&str]) -> Vec<String> {
+        let roots = Roots::new(vec![tree.join("root")], vec![tree.join("output")]);
+        let options = ScanOptions::new(include, exclude, false);
+        let name_filter = NameFilter::default();
+        let mut names: Vec<String> = Scanner::new(&roots, &options, &name_filter)
+            .collect_files()
+            .unwrap()
+            .iter()
+            .map(|path| cli_tools_common::path_to_filename_string(path))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Build a tree with mixed-case files in `root/` and a nested directory that is never scanned.
+    fn sample_tree() -> TempTree {
+        TempTree::with_entries(&[
+            "root/Show.One.MP4",
+            "root/show.two.mkv",
+            "root/Other.Sample.mp4",
+            "root/Notes.txt",
+            "root/x[abc.mkv",
+            "root/nested/Show.Three.mp4",
+            "output/",
+        ])
+    }
+
+    #[test]
+    fn glob_include_matches_whole_name_ignoring_case() {
+        let tree = sample_tree();
+
+        assert_eq!(
+            collected_names(&tree, &["*.mp4"], &[]),
+            ["Other.Sample.mp4", "Show.One.MP4"]
+        );
+    }
+
+    #[test]
+    fn substring_include_matches_anywhere_ignoring_case() {
+        let tree = sample_tree();
+
+        assert_eq!(collected_names(&tree, &["SHOW"], &[]), ["Show.One.MP4", "show.two.mkv"]);
+    }
+
+    #[test]
+    fn glob_exclude_rejects_matching_names() {
+        let tree = sample_tree();
+
+        assert_eq!(
+            collected_names(&tree, &[], &["*sample*", "*.TXT"]),
+            ["Show.One.MP4", "show.two.mkv", "x[abc.mkv"]
+        );
+    }
+
+    #[test]
+    fn glob_and_substring_patterns_combine() {
+        let tree = sample_tree();
+
+        assert_eq!(
+            collected_names(&tree, &["*.mp4", "two"], &["sample"]),
+            ["Show.One.MP4", "show.two.mkv"]
+        );
+    }
+
+    #[test]
+    fn invalid_include_pattern_falls_back_to_substring_matching() {
+        let tree = sample_tree();
+
+        assert_eq!(collected_names(&tree, &["[abc", "*.mp4"], &[]), ["x[abc.mkv"]);
+    }
+
+    #[test]
+    fn invalid_exclude_pattern_falls_back_to_substring_matching() {
+        let tree = sample_tree();
+
+        assert_eq!(
+            collected_names(&tree, &[], &["[ABC", "*.mkv"]),
+            ["Notes.txt", "Other.Sample.mp4", "Show.One.MP4", "show.two.mkv"]
+        );
+    }
+
+    #[test]
+    fn invalid_exclude_pattern_falls_back_for_directories() {
+        let tree = TempTree::with_entries(&["root/", "output/Keep/", "output/Drop[x/", "output/Glob.Dir/"]);
+        let roots = Roots::new(vec![tree.join("root")], vec![tree.join("output")]);
+        let options = ScanOptions::new(Vec::<String>::new(), ["DROP[X", "glob.*"], false);
+        let name_filter = NameFilter::default();
+
+        let scan = Scanner::new(&roots, &options, &name_filter)
+            .collect_directories()
+            .unwrap();
+        let mut kept: Vec<String> = scan
+            .directories
+            .iter()
+            .map(|directory| cli_tools_common::path_to_filename_string(&directory.path))
+            .collect();
+        kept.sort();
+
+        assert_eq!(kept, ["Glob.Dir", "Keep"]);
+        assert_eq!(scan.excluded.len(), 1);
+    }
+
+    #[test]
+    fn glob_exclude_applies_to_input_directories() {
+        let tree = TempTree::with_entries(&["root/Show.Sample/", "root/Show.Main/", "output/"]);
+        let roots = Roots::new(vec![tree.join("root")], vec![tree.join("output")]);
+        let options = ScanOptions::new(Vec::<String>::new(), ["*.SAMPLE"], false);
+        let name_filter = NameFilter::default();
+
+        let directories = Scanner::new(&roots, &options, &name_filter)
+            .collect_input_directories()
+            .unwrap();
+        let names: Vec<String> = directories
+            .iter()
+            .map(|path| cli_tools_common::path_to_filename_string(path))
+            .collect();
+
+        assert_eq!(names, ["Show.Main"]);
     }
 }
