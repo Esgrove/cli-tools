@@ -49,6 +49,16 @@ pub struct AddTorrentParams {
     pub content_layout: Option<String>,
 }
 
+/// Torrents that qBittorrent reported as added.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddedTorrents {
+    /// IDs of the added torrents, empty when the server only answers "Ok.".
+    ///
+    /// The ID is the hash the API uses to address a torrent,
+    /// which is the truncated v2 info hash for hybrid and v2 torrents.
+    pub torrent_ids: Vec<String>,
+}
+
 /// Torrent info from the qBittorrent API `/torrents/info` endpoint.
 #[derive(Debug, Deserialize)]
 pub struct TorrentListItem {
@@ -82,6 +92,23 @@ pub struct TorrentFileItem {
     pub name: String,
     /// File priority (0 = do not download, 1 = normal, 6 = high, 7 = max).
     pub priority: u8,
+}
+
+/// JSON reply of `/torrents/add` in qBittorrent 5.2 and newer.
+#[derive(Debug, Deserialize)]
+struct AddTorrentReply {
+    /// IDs of the torrents that were added.
+    #[serde(default)]
+    added_torrent_ids: Vec<String>,
+    /// Number of torrents added.
+    #[serde(default)]
+    success_count: u64,
+    /// Number of torrents still being added, such as magnet links waiting for metadata.
+    #[serde(default)]
+    pending_count: u64,
+    /// Number of torrents that could not be added.
+    #[serde(default)]
+    failure_count: u64,
 }
 
 impl QBittorrentClient {
@@ -176,11 +203,13 @@ impl QBittorrentClient {
         Ok(())
     }
 
-    /// Add a torrent to qBittorrent.
+    /// Add a torrent to qBittorrent and return the IDs the server reported for it.
+    ///
+    /// Older servers answer "Ok." without IDs, newer ones answer with JSON listing the added IDs.
     ///
     /// # Errors
-    /// Returns an error if the torrent cannot be added.
-    pub async fn add_torrent(&self, params: AddTorrentParams) -> Result<()> {
+    /// Returns an error if the torrent cannot be added, including when it may already be added.
+    pub async fn add_torrent(&self, params: AddTorrentParams) -> Result<AddedTorrents> {
         if !self.authenticated {
             bail!("Not authenticated. Call login() first.");
         }
@@ -248,11 +277,10 @@ impl QBittorrentClient {
                     .text()
                     .await
                     .context("Failed to read the add torrent acknowledgement")?;
-                match body.trim() {
-                    "Ok." => Ok(()),
-                    "Fails." => bail!("qBittorrent rejected the torrent, it may already be added"),
-                    _ => bail!("qBittorrent did not acknowledge adding the torrent"),
-                }
+                parse_add_reply(body.trim())
+            }
+            StatusCode::CONFLICT => {
+                bail!("qBittorrent rejected the torrent, it may already be added")
             }
             StatusCode::UNSUPPORTED_MEDIA_TYPE => {
                 bail!("Torrent file is not valid")
@@ -649,6 +677,27 @@ impl TorrentListItem {
     }
 }
 
+/// Interpret the body of a successful `/torrents/add` reply.
+fn parse_add_reply(body: &str) -> Result<AddedTorrents> {
+    match body {
+        "Ok." => return Ok(AddedTorrents::default()),
+        "Fails." => bail!("qBittorrent rejected the torrent, it may already be added"),
+        _ => {}
+    }
+    let Ok(reply) = serde_json::from_str::<AddTorrentReply>(body) else {
+        bail!("qBittorrent did not acknowledge adding the torrent");
+    };
+    if reply.failure_count > 0 {
+        bail!("qBittorrent rejected the torrent, it may already be added");
+    }
+    if reply.success_count + reply.pending_count == 0 {
+        bail!("qBittorrent did not acknowledge adding the torrent");
+    }
+    Ok(AddedTorrents {
+        torrent_ids: reply.added_torrent_ids,
+    })
+}
+
 /// Build the qBittorrent base URL from a host or URL string and port.
 ///
 /// Accepts:
@@ -906,6 +955,43 @@ mod test_client_with_local_server {
 
         let error = result.expect_err("a rejected torrent should not count as added");
         assert!(error.to_string().contains("rejected"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_add_acknowledged_with_json_returns_the_added_torrent_ids() -> anyhow::Result<()> {
+        // The reply of qBittorrent 5.3 with Web API 2.16 for one added torrent.
+        let body = r#"{"added_torrent_ids":["670c465e90ad9ac861938287baec6a7bdee5b392"],"failure_count":0,"pending_count":0,"success_count":1}"#;
+        let client = authenticated_client_for(vec![route("/api/v2/torrents/add", 200, body)]).await;
+
+        let added = client.add_torrent(AddTorrentParams::default()).await?;
+
+        assert_eq!(added.torrent_ids, ["670c465e90ad9ac861938287baec6a7bdee5b392"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_add_acknowledged_with_ok_returns_no_ids() -> anyhow::Result<()> {
+        let client = authenticated_client_for(vec![route("/api/v2/torrents/add", 200, "Ok.")]).await;
+
+        let added = client.add_torrent(AddTorrentParams::default()).await?;
+
+        assert_eq!(added.torrent_ids, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_add_that_failed_or_conflicts_reports_that_it_may_already_be_added() {
+        let json_failure = r#"{"added_torrent_ids":[],"failure_count":1,"pending_count":0,"success_count":0}"#;
+        for (status, body) in [(200, json_failure), (409, "Conflict")] {
+            let client = authenticated_client_for(vec![route("/api/v2/torrents/add", status, body)]).await;
+
+            let error = client
+                .add_torrent(AddTorrentParams::default())
+                .await
+                .expect_err("a rejected torrent should not count as added");
+
+            assert!(error.to_string().contains("may already be added"), "{status}: {error}");
+        }
     }
 
     #[tokio::test]

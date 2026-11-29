@@ -511,6 +511,25 @@ mod test_add_workflow {
     }
 
     #[tokio::test]
+    async fn a_json_acknowledged_add_moves_the_file_to_downloaded() -> Result<()> {
+        let directory = TorrentDirectory::new();
+        let mut routes = session_routes("[]".to_string());
+        routes.retain(|route| route.path() != "/api/v2/torrents/add");
+        let reply = format!(
+            r#"{{"added_torrent_ids":["{}"],"failure_count":0,"pending_count":0,"success_count":1}}"#,
+            directory.info_hash()
+        );
+        routes.push(route("/api/v2/torrents/add", 200, reply));
+        let port = serve(routes).await;
+
+        connected_qtorrent(&directory, port, &[]).run().await?;
+
+        assert!(!directory.torrent_path.exists());
+        assert!(directory.moved_torrent_path().is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn identical_hashes_are_only_submitted_once_per_run() -> Result<()> {
         use std::sync::{
             Arc,
