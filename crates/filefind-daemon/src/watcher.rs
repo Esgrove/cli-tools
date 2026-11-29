@@ -250,6 +250,17 @@ impl FileWatcher {
         self.registered_watches.load(Ordering::Acquire)
     }
 
+    /// Return whether the watcher watches exactly `paths`, comparing drive roots the way the watcher stores them.
+    #[must_use]
+    pub fn watches_exactly(&self, paths: &[PathBuf]) -> bool {
+        self.watched_paths.len() == paths.len()
+            && self
+                .watched_paths
+                .iter()
+                .zip(paths)
+                .all(|(watched, path)| *watched == normalize_drive_root(path))
+    }
+
     /// Get the paths being watched.
     #[must_use]
     pub fn watched_paths(&self) -> &[PathBuf] {
@@ -597,6 +608,15 @@ mod tests {
             ),
             "unexpected changes: {described:?}"
         );
+    }
+
+    #[test]
+    fn test_watches_exactly_compares_normalized_drive_roots() {
+        let paths = vec![PathBuf::from("X:"), PathBuf::from("Z:\\DATA")];
+        let watcher = FileWatcher::with_scope(paths.clone(), IndexScope::default(), 100, true);
+        assert!(watcher.watches_exactly(&paths));
+        assert!(!watcher.watches_exactly(&paths[..1]));
+        assert!(!watcher.watches_exactly(&[PathBuf::from("X:"), PathBuf::from("Y:\\DATA")]));
     }
 
     #[test]
