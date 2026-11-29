@@ -146,7 +146,7 @@ impl MftScanner {
 
         // Verify the volume is NTFS
         if !Self::is_ntfs_volume(drive_letter)? {
-            bail!("Volume {drive_letter}:\\ is not an NTFS volume");
+            bail!("Volume {drive_letter}:\\ is not a local NTFS volume");
         }
 
         // Open the volume for direct access
@@ -532,7 +532,8 @@ impl MftScanner {
             .trim_end_matches('\0')
             .to_uppercase();
 
-        Ok(fs_name == "NTFS")
+        let is_remote = cli_tools_common::is_network_path(std::path::Path::new(&format!("{drive_letter}:/")));
+        Ok(is_local_ntfs(&fs_name, is_remote))
     }
 
     /// Parse a buffer of MFT entries returned by `FSCTL_ENUM_USN_DATA`.
@@ -792,7 +793,10 @@ pub fn detect_ntfs_volumes() -> Vec<char> {
                 .trim_end_matches('\0')
                 .to_uppercase();
 
-            if fs_name == "NTFS" {
+            if is_local_ntfs(
+                &fs_name,
+                cli_tools_common::is_network_path(std::path::Path::new(&drive_path)),
+            ) {
                 debug!("Detected local NTFS volume: {letter}:");
                 volumes.push(letter);
             }
@@ -806,6 +810,16 @@ pub fn detect_ntfs_volumes() -> Vec<char> {
 #[cfg(not(windows))]
 pub const fn detect_ntfs_volumes() -> Vec<char> {
     Vec::new()
+}
+
+/// Return whether a volume whose file system reports `file_system_name` is a local NTFS volume,
+/// whose MFT and USN journal the daemon can read.
+///
+/// A Samba share reports "NTFS" by default whatever file system it serves,
+/// so a remote drive never counts as NTFS.
+#[cfg_attr(not(windows), allow(dead_code))]
+const fn is_local_ntfs(file_system_name: &str, is_remote: bool) -> bool {
+    !is_remote && file_system_name.eq_ignore_ascii_case("NTFS")
 }
 
 /// Join the drive prefix, an ancestor path without the drive, and an entry name with backslashes.
@@ -1009,6 +1023,29 @@ mod tests {
         // Most Windows systems have at least C: as NTFS
         assert!(!volumes.is_empty(), "Should detect at least one NTFS volume");
         assert!(volumes.contains(&'C'), "C: drive should be NTFS");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_detect_ntfs_volumes_excludes_network_drives() {
+        let volumes = detect_ntfs_volumes();
+        for letter in 'A'..='Z' {
+            if cli_tools_common::is_network_path(std::path::Path::new(&format!("{letter}:\\"))) {
+                assert!(
+                    !volumes.contains(&letter),
+                    "{letter}: is a network drive, even when its server reports NTFS"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_only_local_ntfs_volumes_have_a_readable_mft() {
+        assert!(is_local_ntfs("NTFS", false));
+        assert!(!is_local_ntfs("NTFS", true));
+        assert!(!is_local_ntfs("ReFS", false));
+        assert!(!is_local_ntfs("exFAT", false));
+        assert!(!is_local_ntfs("", false));
     }
 
     #[test]
