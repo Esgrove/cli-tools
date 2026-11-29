@@ -45,7 +45,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - Each move holds a `move` lock on the source and destination in the shared `active_locks` store of `cli-tools-db`.
   Files that another cli-tools process holds, such as a video vconvert is converting, are skipped and listed.
 - The database is updated after each successful move.
-  The MFT reference is cleared, since it may be invalid on the new volume.
+  On an NTFS destination volume the entry takes the file reference the moved file has on disk,
+  so the daemon's later journal renames and deletes find it. Elsewhere the reference is cleared.
 - The `ctrlc` handler can only be registered once per process.
   The function documents this and returns an error on a second call.
 

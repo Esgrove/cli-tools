@@ -215,6 +215,21 @@ impl Database {
         Ok(crate::scope::find_volume_id_for_path(path, &volumes))
     }
 
+    /// Return whether the most specific indexed volume containing `path` is an NTFS volume,
+    /// whose entries store their MFT references.
+    ///
+    /// # Errors
+    /// Returns an error if the volume query fails.
+    pub fn is_on_ntfs_volume(&self, path: &str) -> Result<bool> {
+        let volumes = self.get_all_volumes()?;
+        let Some(volume_id) = crate::scope::find_volume_id_for_path(path, &volumes) else {
+            return Ok(false);
+        };
+        Ok(volumes
+            .iter()
+            .any(|volume| volume.id == Some(volume_id) && volume.volume_type == VolumeType::Ntfs))
+    }
+
     /// Find the most specific indexed volume mount containing a path.
     ///
     /// # Errors
@@ -483,6 +498,51 @@ impl Database {
 
         debug!("Deleted {} entries under path {}", rows_affected, path);
         Ok(rows_affected)
+    }
+
+    /// Set the MFT reference of a directory and every entry under it to the reference `reference_of` returns.
+    ///
+    /// `reference_of` receives each stored full path and returns its current reference,
+    /// or `None` to clear it.
+    /// Returns the number of updated entries.
+    ///
+    /// # Errors
+    /// Returns an error if the database query or the update transaction fails.
+    pub fn refresh_mft_references_under_path(
+        &self,
+        path: &str,
+        reference_of: impl Fn(&str) -> Option<u64>,
+    ) -> Result<usize> {
+        let paths: Vec<String> = if is_unix_path_key(path) {
+            let mut statement = self.connection.prepare(
+                "SELECT full_path FROM files WHERE full_path = ?1 \
+                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
+            )?;
+            statement
+                .query_map(rusqlite::params![path], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            let backslash_path = windows_backslash_spelling(path);
+            let mut statement = self.connection.prepare(
+                "SELECT full_path FROM files WHERE full_path IN (?1, ?2) \
+                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
+                 OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/')",
+            )?;
+            statement
+                .query_map(rusqlite::params![path, backslash_path], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+
+        let transaction = self.connection.unchecked_transaction()?;
+        for full_path in &paths {
+            let reference = reference_of(full_path).and_then(|reference| i64::try_from(reference).ok());
+            transaction.execute(
+                "UPDATE files SET mft_reference = ?1 WHERE full_path = ?2",
+                rusqlite::params![reference, full_path],
+            )?;
+        }
+        transaction.commit().context("Failed to refresh MFT references")?;
+        Ok(paths.len())
     }
 
     /// Move the indexed directory and its descendants to a new path.
@@ -840,6 +900,9 @@ impl Database {
 
     /// Reconcile a moved file and optionally replace the indexed destination in one transaction.
     ///
+    /// The moved entry takes `mft_reference`, the file reference at its new path,
+    /// which the journal reports for the move or the caller reads from the file system.
+    /// `None` clears the reference, for a destination where it is unknown or not an NTFS reference.
     /// Returns false without changing the index if the source row is missing.
     ///
     /// # Errors
@@ -850,6 +913,7 @@ impl Database {
         new_path: &str,
         new_name: &str,
         overwrite: bool,
+        mft_reference: Option<u64>,
     ) -> Result<bool> {
         let indexed_volume = self.get_volume_id_for_path(new_path)?;
         let transaction = self.connection.unchecked_transaction()?;
@@ -879,9 +943,15 @@ impl Database {
         }
 
         let rows_affected = transaction.execute(
-            "UPDATE files SET full_path = ?1, name = ?2, mft_reference = NULL, \
+            "UPDATE files SET full_path = ?1, name = ?2, mft_reference = ?5, \
              volume_id = COALESCE(?4, volume_id) WHERE full_path = ?3",
-            rusqlite::params![new_path, new_name, old_path, destination_volume_id.or(indexed_volume)],
+            rusqlite::params![
+                new_path,
+                new_name,
+                old_path,
+                destination_volume_id.or(indexed_volume),
+                mft_reference.and_then(|reference| i64::try_from(reference).ok()),
+            ],
         )?;
         if rows_affected != 1 {
             return Ok(false);
@@ -3607,7 +3677,7 @@ mod tests {
 
         assert!(
             database
-                .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", true)
+                .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", true, None)
                 .expect("reconcile")
         );
         assert!(
@@ -3637,7 +3707,7 @@ mod tests {
 
         assert!(
             database
-                .reconcile_moved_file("C:\\data.txt", "D:\\new\\data.txt", "data.txt", false)
+                .reconcile_moved_file("C:\\data.txt", "D:\\new\\data.txt", "data.txt", false, None)
                 .expect("reconcile")
         );
         let moved = database.search_by_path("D:\\new\\data.txt", 10).expect("search moved");
@@ -3656,7 +3726,7 @@ mod tests {
 
         assert!(
             database
-                .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", false)
+                .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", false, None)
                 .is_err()
         );
         assert_eq!(
@@ -3689,7 +3759,7 @@ mod tests {
 
         assert!(
             database
-                .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", true)
+                .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", true, None)
                 .expect("reconcile")
         );
         assert_eq!(
@@ -3713,7 +3783,7 @@ mod tests {
 
         assert!(
             database
-                .reconcile_moved_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt", false)
+                .reconcile_moved_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt", false, None)
                 .expect("reconcile")
         );
         assert!(
@@ -3772,7 +3842,7 @@ mod tests {
 
         assert!(
             !database
-                .reconcile_moved_file("C:\\missing\\data.txt", "C:\\dest\\data.txt", "data.txt", true)
+                .reconcile_moved_file("C:\\missing\\data.txt", "C:\\dest\\data.txt", "data.txt", true, None)
                 .expect("reconcile")
         );
         assert_eq!(
@@ -3796,7 +3866,7 @@ mod tests {
 
         assert!(
             database
-                .reconcile_moved_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt", false)
+                .reconcile_moved_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt", false, None)
                 .expect("reconcile")
         );
         assert!(

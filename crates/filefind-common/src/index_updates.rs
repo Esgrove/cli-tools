@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cli_tools_common::PathChange;
+use cli_tools_common::{PathChange, file_reference};
 
 use crate::config::UserConfig;
 use crate::database::Database;
@@ -184,19 +184,31 @@ impl IndexUpdater {
         }
 
         let new_name = crate::scope::extract_entry_name(&resolved_to).to_string();
+        // A rename keeps the file reference and a copy to the destination gets a new one,
+        // so entries on an NTFS volume take the reference they have on disk after the move.
+        let reads_references = self.database.is_on_ntfs_volume(&resolved_to)?;
         if is_directory {
             let moved = self
                 .database
                 .reconcile_moved_directory(&resolved_from, &resolved_to, &new_name)?;
+            if moved > 0 && reads_references {
+                self.database
+                    .refresh_mft_references_under_path(&resolved_to, |path| file_reference(Path::new(path)))?;
+            }
             return Ok(if moved > 0 {
                 ChangeOutcome::Moved
             } else {
                 ChangeOutcome::NotIndexed
             });
         }
+        let reference = if reads_references {
+            file_reference(Path::new(&resolved_to))
+        } else {
+            None
+        };
         if self
             .database
-            .reconcile_moved_file(&resolved_from, &resolved_to, &new_name, true)?
+            .reconcile_moved_file(&resolved_from, &resolved_to, &new_name, true, reference)?
         {
             Ok(ChangeOutcome::Moved)
         } else {
@@ -1326,5 +1338,185 @@ mod test_shared_scope_and_volumes {
 
         assert_eq!(report.errors.len(), 1);
         assert!(report.errors[0].contains("UTF-8"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_moved_file_references {
+    use std::fs;
+
+    use cli_tools_common::file_reference;
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    /// The photo folder tree moved in the tests, relative to the folder.
+    const PHOTO_TREE: [&str; 5] = [
+        "Day 1/",
+        "Day 1/beach.jpg",
+        "Day 1/dinner.heic",
+        "Day 2/",
+        "Day 2/hike.jpg",
+    ];
+
+    /// Two NTFS volumes of the index, standing in for two local drives, rooted in one temporary tree.
+    struct TwoDrives {
+        tree: TempTree,
+        config: UserConfig,
+        first_volume: i64,
+        second_volume: i64,
+    }
+
+    impl TwoDrives {
+        /// Create the `first` and `second` drive roots and index them as NTFS volumes.
+        fn new() -> Self {
+            let tree = TempTree::new();
+            let first = tree.dir("first");
+            let second = tree.dir("second");
+            let mut config = UserConfig::default();
+            config.daemon.database_path = Some(tree.join("filefind.db"));
+            config.daemon.paths = vec![path_string(&first), path_string(&second)];
+            let database = Database::open(&config.database_path()).unwrap();
+            let first_volume = database
+                .upsert_volume(&IndexedVolume::new(
+                    "FIRST".into(),
+                    path_string(&first),
+                    VolumeType::Ntfs,
+                ))
+                .unwrap();
+            let second_volume = database
+                .upsert_volume(&IndexedVolume::new(
+                    "SECOND".into(),
+                    path_string(&second),
+                    VolumeType::Ntfs,
+                ))
+                .unwrap();
+            Self {
+                tree,
+                config,
+                first_volume,
+                second_volume,
+            }
+        }
+
+        fn database(&self) -> Database {
+            Database::open(&self.config.database_path()).unwrap()
+        }
+
+        /// Index an existing path on `volume_id` with its real file reference.
+        fn index(&self, volume_id: i64, path: &Path) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let mut entry = FileEntry::new(volume_id, name, path_string(path), path.is_dir());
+            entry.mft_reference = file_reference(path);
+            assert!(
+                entry.mft_reference.is_some(),
+                "{} has no file reference",
+                path.display()
+            );
+            self.database().insert_file(&entry).unwrap();
+        }
+
+        /// Apply one change with the index updater and assert that it moved an indexed entry.
+        fn apply(&self, change: PathChange) {
+            let report = IndexUpdater::open_with_config(&self.config)
+                .unwrap()
+                .unwrap()
+                .apply(&[change]);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.moved, 1);
+        }
+
+        /// Assert that `path` is indexed on `volume_id` with the file reference it has on disk.
+        fn assert_indexed_with_reference(&self, volume_id: i64, path: &Path) {
+            let entry = self.database().get_file_by_path(&path_string(path)).unwrap().unwrap();
+            assert_eq!(entry.volume_id, volume_id, "{}", path.display());
+            assert!(
+                entry.mft_reference.is_some(),
+                "{} lost its file reference",
+                path.display()
+            );
+            assert_eq!(entry.mft_reference, file_reference(path), "{}", path.display());
+        }
+    }
+
+    /// The absolute spelling of `path` with native separators, as the updater stores and looks up paths.
+    fn path_string(path: &Path) -> String {
+        std::path::absolute(path).unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn video_renamed_within_a_drive_keeps_a_reference_that_a_later_delete_finds() {
+        let drives = TwoDrives::new();
+        let video = drives.tree.file("first/Movies/movie.2024.1080p.mkv");
+        drives.index(drives.first_volume, &video);
+        let renamed = drives.tree.join("first/Movies/Movie (2024).mkv");
+        fs::rename(&video, &renamed).unwrap();
+
+        drives.apply(PathChange::moved_file(&video, &renamed));
+
+        drives.assert_indexed_with_reference(drives.first_volume, &renamed);
+        let reference = file_reference(&renamed).unwrap();
+        let deleted = drives
+            .database()
+            .delete_files_by_mft_references(drives.first_volume, &[reference])
+            .unwrap();
+        assert_eq!(deleted, 1);
+    }
+
+    #[test]
+    fn video_moved_to_another_drive_takes_the_reference_of_the_copy() {
+        let drives = TwoDrives::new();
+        let video = drives.tree.file("first/Movies/movie.mkv");
+        drives.index(drives.first_volume, &video);
+        let moved = drives.tree.dir("second/Movies").join("movie.mkv");
+        fs::copy(&video, &moved).unwrap();
+        fs::remove_file(&video).unwrap();
+
+        drives.apply(PathChange::moved_file(&video, &moved));
+
+        drives.assert_indexed_with_reference(drives.second_volume, &moved);
+    }
+
+    #[test]
+    fn nested_photo_folder_moved_to_another_drive_takes_the_references_of_the_copies() {
+        let drives = TwoDrives::new();
+        let folder = drives.tree.dir("first/Photos/Trip");
+        drives.index(drives.first_volume, &folder);
+        for relative in PHOTO_TREE {
+            let path = if let Some(directory) = relative.strip_suffix('/') {
+                drives.tree.dir(&format!("first/Photos/Trip/{directory}"))
+            } else {
+                drives.tree.file(&format!("first/Photos/Trip/{relative}"))
+            };
+            drives.index(drives.first_volume, &path);
+        }
+        let moved = drives.tree.dir("second/Photos").join("Trip");
+        cli_tools_common::copy_dir_recursive(&folder, &moved).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+
+        drives.apply(PathChange::moved_directory(&folder, &moved));
+
+        drives.assert_indexed_with_reference(drives.second_volume, &moved);
+        for relative in PHOTO_TREE {
+            drives.assert_indexed_with_reference(drives.second_volume, &moved.join(relative.trim_end_matches('/')));
+        }
+    }
+
+    #[test]
+    fn photo_folder_renamed_within_a_drive_keeps_its_references() {
+        let drives = TwoDrives::new();
+        let folder = drives.tree.dir("first/Photos/Trip");
+        drives.index(drives.first_volume, &folder);
+        let photo = drives.tree.file("first/Photos/Trip/beach.jpg");
+        drives.index(drives.first_volume, &photo);
+        let renamed = drives.tree.join("first/Photos/Trip 2024");
+        fs::rename(&folder, &renamed).unwrap();
+
+        drives.apply(PathChange::moved_directory(&folder, &renamed));
+
+        drives.assert_indexed_with_reference(drives.first_volume, &renamed);
+        drives.assert_indexed_with_reference(drives.first_volume, &renamed.join("beach.jpg"));
     }
 }

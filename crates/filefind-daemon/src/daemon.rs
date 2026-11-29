@@ -775,7 +775,8 @@ impl Daemon {
                 // A rename over an existing file replaces it,
                 // and its delete record is only applied at the end of the batch,
                 // so the destination row is replaced in the same transaction.
-                if let Err(error) = database.reconcile_moved_file(&old_path, path, &change.name, true) {
+                let reference = Some(change.file_reference);
+                if let Err(error) = database.reconcile_moved_file(&old_path, path, &change.name, true, reference) {
                     error!("Failed to move indexed path {}: {}", old_path, error);
                     return false;
                 }
@@ -4218,7 +4219,6 @@ mod test_media_move_replay {
     }
 
     #[test]
-    #[ignore = "a moved file loses its MFT reference, so its later renames are not applied"]
     fn video_file_moved_to_another_folder_and_renamed_twice_ends_at_its_final_name() {
         let replay = replay_video_moves();
         let entries = indexed(&replay.daemon);

@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use cli_tools_common::{format_size, print_error, print_green, print_yellow, try_available_disk_space};
+use cli_tools_common::{file_reference, format_size, print_error, print_green, print_yellow, try_available_disk_space};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use filefind_common::database::Database;
 #[cfg(windows)]
@@ -960,10 +960,20 @@ fn move_indexed_file(
         return Err(error);
     }
 
-    let reconciliation =
-        context
-            .database
-            .reconcile_moved_file(&file.full_path, &destination_key, file_name, backup.is_some());
+    // A rename keeps the file reference and a copy gets a new one,
+    // so the moved file takes the reference it has at the destination when that volume stores references.
+    let reference = if matches!(context.database.is_on_ntfs_volume(&destination_key), Ok(true)) {
+        file_reference(destination)
+    } else {
+        None
+    };
+    let reconciliation = context.database.reconcile_moved_file(
+        &file.full_path,
+        &destination_key,
+        file_name,
+        backup.is_some(),
+        reference,
+    );
     if matches!(reconciliation, Ok(true)) {
         if let Some(backup) = backup
             && let Err(error) = fs::remove_file(&backup.backup_path)
@@ -3284,6 +3294,72 @@ mod test_safe_moves_unix {
                 .get_file_by_path(&dest_dir.join("movie.mkv").to_string_lossy())
                 .unwrap()
                 .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_moved_file_reference {
+    use std::sync::atomic::AtomicBool;
+
+    use cli_tools_common::file_reference;
+    use cli_tools_common::test_support::TempTree;
+    use filefind_common::types::{IndexedVolume, VolumeType};
+
+    use super::*;
+    use crate::test_utils::make_file;
+
+    #[test]
+    fn moved_video_keeps_a_reference_that_a_later_journal_delete_finds() {
+        let tree = TempTree::new();
+        let source = tree.file(r"Downloads\movie.mkv");
+        let destination_directory = tree.dir("Movies");
+        let destination = destination_directory.join("movie.mkv");
+        let mount_point: String = tree.path().to_string_lossy().chars().take(2).collect();
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "MOVE-REFERENCE".into(),
+                mount_point,
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        let mut entry = make_file("movie.mkv", &source.to_string_lossy(), 0);
+        entry.volume_id = volume_id;
+        entry.mft_reference = file_reference(&source);
+        database.insert_file(&entry).unwrap();
+        let abort_flag = AtomicBool::new(false);
+        let context = MoveContext {
+            destination: &destination_directory,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+        };
+
+        let result = move_indexed_file(
+            &entry,
+            &source,
+            &destination,
+            "movie.mkv",
+            &ProgressBar::hidden(),
+            &context,
+        );
+        assert!(result.is_ok());
+
+        let reference = file_reference(&destination).unwrap();
+        let moved = database
+            .get_file_by_path(&destination.to_string_lossy())
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.mft_reference, Some(reference));
+        assert_eq!(
+            database
+                .delete_files_by_mft_references(volume_id, &[reference])
+                .unwrap(),
+            1
         );
     }
 }
