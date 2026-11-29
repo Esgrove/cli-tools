@@ -2,7 +2,8 @@
 //!
 //! Each test runs the compiled binary on a nested temporary tree and checks the exit code, the output,
 //! and the exact tree left on disk.
-//! The home directory points at the temporary tree, so the real user config and trash are never touched.
+//! The home directory points at the temporary tree, so the real trash is never touched,
+//! and an empty `CLI_TOOLS_CONFIG` disables the user config.
 //! The filefind index variables point inside the tree too, so no run touches the user's index.
 
 use std::process::{Command, Output};
@@ -18,7 +19,6 @@ fn run_rxrename(tree: &TempTree, args: &[&str]) -> Output {
         .env("HOME", tree.path())
         // Skip the user config, since Windows resolves the home directory without HOME.
         .env("CLI_TOOLS_CONFIG", "")
-        .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))
         .env("NO_COLOR", "1")
         .env("FILEFIND_DB", tree.join("home/filefind.db"))
         .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))

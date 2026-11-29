@@ -1,8 +1,8 @@
 //! End to end tests for the `dirmove` binary on nested directory trees.
 //!
 //! Each test runs the compiled binary against a temporary tree and asserts the whole tree afterwards.
-//! The binary runs with `HOME` pointing at an empty directory and without `CARGO_MANIFEST_DIR`,
-//! so it reads no user config and keeps its name database inside that directory.
+//! The binary runs with an empty `CLI_TOOLS_CONFIG`, so it reads no user config,
+//! and keeps its name database inside an empty home directory.
 //! The auto flag answers every prompt, so no test waits for input.
 //! The filefind index variables point into the home directory, so no run touches the user's index.
 
