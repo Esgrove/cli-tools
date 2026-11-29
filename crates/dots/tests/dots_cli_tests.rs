@@ -1,7 +1,7 @@
 //! End to end tests for the `dots` binary on nested directory trees.
 //!
 //! Each test runs the compiled binary against a temporary tree and asserts the whole tree afterwards.
-//! The binary runs with `HOME` pointing at an empty directory and without `CARGO_MANIFEST_DIR`,
+//! The binary runs with an empty `CLI_TOOLS_CONFIG`,
 //! so it reads no user config and uses the built-in defaults.
 //! The filefind index variables point at the empty home directory too, so no run touches the user's index.
 

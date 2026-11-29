@@ -2,8 +2,7 @@
 //!
 //! They cover print mode leaving the tree untouched, moving duplicates out of a nested tree without losing files,
 //! repeated runs, and the exit status for paths that cannot be scanned.
-//! The child process inherits `CARGO_MANIFEST_DIR`,
-//! so it reads the sample config fixture instead of the user config.
+//! The child process runs with an empty `CLI_TOOLS_CONFIG`, so it reads no user config.
 //! The filefind index variables point at missing files unless a test creates an index,
 //! so no run touches the user's index.
 
