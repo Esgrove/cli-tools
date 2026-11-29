@@ -414,6 +414,48 @@ pub async fn scan_directory(root: &Path, exclude_patterns: &[String]) -> Result<
     scan_directory_with_scope_and_concurrency(root, &scope, DEFAULT_SCAN_CONCURRENCY).await
 }
 
+/// Replay captured watcher events through the debouncer the watcher uses, at their captured times.
+///
+/// `rebase_path` maps each captured path to the path to replay, such as a temporary directory standing in for a share.
+/// Returns the changes the watcher would send to the daemon.
+#[cfg(test)]
+pub fn replay_captured_events(
+    events: &[crate::test_fixtures::CapturedWatcherEvent],
+    scope: &IndexScope,
+    debounce: Duration,
+    rebase_path: impl Fn(&str) -> PathBuf,
+) -> Vec<FileChangeEvent> {
+    use notify::EventKind;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+
+    let start = std::time::Instant::now();
+    let mut pending_events = PendingEvents::new();
+    let mut changes = Vec::new();
+    for captured in events {
+        let kind = match captured.kind.as_str() {
+            "create" => EventKind::Create(CreateKind::Any),
+            "remove" => EventKind::Remove(RemoveKind::Any),
+            "rename-from" => EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            "rename-to" => EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            "rename-both" => EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            "rename-any" => EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            "modify" => EventKind::Modify(ModifyKind::Any),
+            "access" => EventKind::Access(notify::event::AccessKind::Any),
+            "other" => EventKind::Other,
+            _ => EventKind::Any,
+        };
+        let event = captured
+            .paths
+            .iter()
+            .fold(Event::new(kind), |event, path| event.add_path(rebase_path(path)));
+        let now = start + Duration::from_millis(captured.milliseconds);
+        pending_events.ingest_with_scope(event, scope, now);
+        changes.extend(pending_events.take_due(now, debounce));
+    }
+    changes.extend(pending_events.take_all());
+    changes
+}
+
 /// Perform an initial directory scan using the shared [`IndexScope`].
 pub async fn scan_directory_with_scope(root: &Path, scope: &IndexScope) -> Result<Vec<ScanEntry>> {
     scan_directory_with_scope_and_concurrency(root, scope, DEFAULT_SCAN_CONCURRENCY).await
