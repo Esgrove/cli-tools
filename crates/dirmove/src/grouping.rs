@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
@@ -84,6 +84,14 @@ struct ValidCandidate {
     pub start_position: usize,
     /// The original prefix string.
     pub prefix: String,
+}
+
+/// A first pass group and the files it already holds, matched against the remaining files in the second pass.
+struct SecondPassGroup<'a> {
+    /// Normalized group key, which is lowercase and has no spaces or dots.
+    key: &'a str,
+    /// Files already in the group.
+    files: HashSet<&'a Path>,
 }
 
 /// Used during the collection phase before converting to final `PrefixGroup`.
@@ -434,38 +442,34 @@ impl<'a> PrefixGrouper<'a> {
         prefix_groups: &mut HashMap<String, PrefixGroupBuilder>,
         progress: &impl GroupingProgress,
     ) {
-        let group_keys_with_combined: Vec<(String, String, HashSet<PathBuf>)> = prefix_groups
+        let group_members: Vec<SecondPassGroup<'_>> = prefix_groups
             .iter()
-            .map(|(key, builder)| {
-                let combined = key.to_lowercase().replace('.', "");
-                (key.clone(), combined, builder.files.iter().cloned().collect())
+            .map(|(key, builder)| SecondPassGroup {
+                key,
+                files: builder.files.iter().map(PathBuf::as_path).collect(),
             })
             .collect();
 
-        progress.start_stage(
-            GroupingStage::MatchingFilesToGroups,
-            group_keys_with_combined.len() as u64,
-        );
-        let second_pass_results: Vec<Vec<(String, PathBuf)>> = group_keys_with_combined
+        progress.start_stage(GroupingStage::MatchingFilesToGroups, group_members.len() as u64);
+        let second_pass_results: Vec<Vec<(String, PathBuf)>> = group_members
             .par_iter()
-            .map(|(group_key, group_combined, existing_files)| {
+            .map(|group| {
                 let mut matches: Vec<(String, PathBuf)> = Vec::new();
                 let mut matching_indices = Vec::new();
-                prefix_index.matching_files(group_key, &mut matching_indices);
+                prefix_index.matching_files(group.key, &mut matching_indices);
                 for index in matching_indices {
                     let Some(file_info) = files_with_names.get(index) else {
                         continue;
                     };
-                    let file_path = file_info.path.clone();
-                    if !existing_files.contains(&file_path)
+                    if !group.files.contains(file_info.path.as_path())
                         && candidates::parts_are_contiguous_lowered(
                             file_info.original_parts(),
                             file_info.original_parts_lower(),
-                            &[group_key.as_str()],
-                            group_combined,
+                            &[group.key],
+                            group.key,
                         )
                     {
-                        matches.push((group_key.clone(), file_path));
+                        matches.push((group.key.to_owned(), file_info.path.clone()));
                     }
                 }
                 progress.advance();
@@ -5404,6 +5408,70 @@ mod test_second_pass_starts_with_matching {
                 "File with non-contiguous parts should not be added in second pass"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_second_pass_group_key_with_spaces_and_dots {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::PrefixGroup;
+    use crate::test_helpers::*;
+
+    /// Return the sorted file names of a group.
+    fn group_file_names(group: &PrefixGroup) -> Vec<String> {
+        let mut names: Vec<String> = group
+            .files
+            .iter()
+            .map(|path| cli_tools_common::path_to_filename_string(path))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn spaced_and_dotted_prefix_collects_concatenated_variant() {
+        let tree = TempTree::with_entries(&[
+            "root/Big Show.Clip.01.mp4",
+            "root/Big Show.Clip.02.mp4",
+            "root/Big.Show.Clip.03.mp4",
+            "root/BigShowExtra.Clip.04.mp4",
+        ]);
+        let fixture = Fixture::new(tree.join("root"), TestConfig::test_with_group_size(3));
+        let files_with_names = fixture.scanner().collect_files_with_names().unwrap();
+        let groups = fixture.grouper().collect_all_prefix_groups(&files_with_names);
+
+        let mut keys: Vec<&String> = groups.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["Big", "Clip"]);
+        assert_eq!(
+            group_file_names(&groups["Big"]),
+            [
+                "Big Show.Clip.01.mp4",
+                "Big Show.Clip.02.mp4",
+                "Big.Show.Clip.03.mp4",
+                "BigShowExtra.Clip.04.mp4"
+            ]
+        );
+    }
+
+    #[test]
+    fn uppercase_non_ascii_prefix_collects_concatenated_variant() {
+        let tree = TempTree::with_entries(&[
+            "root/ÉCOLE Ünï.Part.01.mp4",
+            "root/École.Ünï.Part.02.mp4",
+            "root/école ünï.Part.03.mp4",
+            "root/ÉcoleÜnïTV.Part.04.mp4",
+        ]);
+        let fixture = Fixture::new(tree.join("root"), TestConfig::test_with_group_size(3));
+        let files_with_names = fixture.scanner().collect_files_with_names().unwrap();
+        let groups = fixture.grouper().collect_all_prefix_groups(&files_with_names);
+
+        let largest = groups
+            .values()
+            .max_by_key(|group| group.files.len())
+            .expect("a group is found");
+        assert_eq!(largest.files.len(), 4);
     }
 }
 

@@ -106,18 +106,23 @@ impl Database {
         }
         let tx = sqlite::immediate_transaction(&mut self.connection)?;
         let mut count = 0;
-        for display_name in display_names {
-            let normalized_name = utils::normalize_name(display_name);
-            tx.execute(
-                r"
-                INSERT INTO directory_names (normalized_name, display_name)
-                VALUES (?1, ?2)
-                ON CONFLICT(normalized_name) DO UPDATE SET display_name = excluded.display_name
-                ",
-                params![normalized_name, display_name],
-            )
-            .context("Failed to upsert directory name")?;
-            count += 1;
+        {
+            let mut upsert = tx
+                .prepare(
+                    r"
+                    INSERT INTO directory_names (normalized_name, display_name)
+                    VALUES (?1, ?2)
+                    ON CONFLICT(normalized_name) DO UPDATE SET display_name = excluded.display_name
+                    ",
+                )
+                .context("Failed to prepare directory name upsert")?;
+            for display_name in display_names {
+                let normalized_name = utils::normalize_name(display_name);
+                upsert
+                    .execute(params![normalized_name, display_name])
+                    .context("Failed to upsert directory name")?;
+                count += 1;
+            }
         }
         tx.commit()?;
         Ok(count)
