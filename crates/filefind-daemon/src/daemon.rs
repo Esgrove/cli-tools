@@ -957,18 +957,15 @@ impl Daemon {
             if let Some(old_path) = old_path
                 && old_path != path
             {
-                let moved_into_scope = !self.should_index_path(&old_path);
                 if let Some(ref database) = self.database
                     && let Err(error) = database.rebase_files_under_path(&old_path, path, &change.name)
                 {
                     error!("Failed to rebase renamed directory {}: {}", old_path, error);
                     return false;
                 }
+                // A directory moved in from outside the index has no indexed entries to rebase,
+                // and the created event that follows the rename walks and indexes its contents.
                 self.path_cache.rebase_subtree(drive_letter, &old_path, path);
-                if moved_into_scope {
-                    self.path_cache.insert(key, path.to_string());
-                    return false;
-                }
             }
             self.path_cache.insert(key, path.to_string());
         } else if change.is_create() {
@@ -4705,5 +4702,64 @@ mod test_media_move_replay {
             .unwrap_or_else(|| panic!("{} is not indexed", hike.display()));
         assert_eq!(indexed_hike.volume_id, volume_id);
         assert_eq!(indexed_hike.mft_reference, Some(reference(&hike)));
+    }
+
+    #[test]
+    fn photo_folder_restored_from_the_recycle_bin_is_indexed_without_a_rescan() {
+        let drive = TempTree::new();
+        let data = drive.dir("Data").to_string_lossy().into_owned();
+        let recycle_bin = drive.dir("Recycle").to_string_lossy().into_owned();
+        let drive_letter = data.chars().next().unwrap().to_ascii_uppercase();
+        let trip = drive.dir(r"Data\Trip");
+        let beach = drive.file(r"Data\Trip\Day 1\beach.jpg");
+        let trip_reference = cli_tools_common::file_reference(&trip).unwrap();
+        let mut daemon = media_daemon(&[&data]);
+        let volume_id = add_volume(&daemon, "PHOTO-DRIVE", &format!("{drive_letter}:"), VolumeType::Ntfs);
+        cache(&mut daemon, drive_letter, PHOTO_PARENT, &data);
+        cache(&mut daemon, drive_letter, RECYCLE_BIN_FOLDER, &recycle_bin);
+        let rename = |parent_reference: u64, name: &str, reason: u32| UsnChange {
+            usn: 1,
+            file_reference: trip_reference,
+            parent_reference,
+            name: name.into(),
+            reason,
+            attributes: 0x10,
+            is_directory: true,
+        };
+
+        let recycled = DriveUsnBatch {
+            drive_letter,
+            changes: vec![
+                rename(PHOTO_PARENT, "Trip", 0x0000_1000),
+                rename(RECYCLE_BIN_FOLDER, "$RX4Q2ZB", 0x0000_2000),
+            ],
+            next_usn: 2,
+        };
+        assert!(
+            !daemon.apply_usn_batches(vec![recycled], false),
+            "recycling requested a rescan"
+        );
+        let restored = DriveUsnBatch {
+            drive_letter,
+            changes: vec![
+                rename(RECYCLE_BIN_FOLDER, "$RX4Q2ZB", 0x0000_1000),
+                rename(PHOTO_PARENT, "Trip", 0x0000_2000),
+                rename(PHOTO_PARENT, "Trip", 0x8000_2000),
+            ],
+            next_usn: 3,
+        };
+        assert!(
+            !daemon.apply_usn_batches(vec![restored], false),
+            "restoring requested a rescan"
+        );
+
+        let database = daemon.database.as_ref().unwrap();
+        for path in [&trip, &beach] {
+            let entry = database
+                .get_file_by_path(&path.to_string_lossy())
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} is not indexed", path.display()));
+            assert_eq!(entry.volume_id, volume_id);
+        }
     }
 }
