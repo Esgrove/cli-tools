@@ -162,6 +162,9 @@ static RE_LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| {
 static RE_BLOCKQUOTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s{0,3}>\s?").expect("Invalid blockquote regex"));
 
+/// Most indentation a blockquote marker may have.
+const MAX_BLOCKQUOTE_INDENT: usize = 3;
+
 /// Matches a reST field or a doc tag such as `:param x:` or `@param x`.
 static RE_FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?::\w[^:]*:|@\w+)(?:\s|$)").expect("Invalid field regex"));
@@ -388,13 +391,12 @@ fn collect_blockquote(
         return end;
     }
     let quote_indent = leading_whitespace(lines.get(index).copied().unwrap_or_default());
-    let inner: Vec<String> = lines
+    let inner: Vec<&str> = lines
         .get(index..end)
         .unwrap_or_default()
         .iter()
-        .map(|line| RE_BLOCKQUOTE.replace(line, "").into_owned())
+        .map(|line| strip_blockquote_marker(line))
         .collect();
-    let inner_refs: Vec<&str> = inner.iter().map(String::as_str).collect();
     let prefix = format!("{}{quote_indent}> ", context.base_prefix);
     let inner_context = SplitContext {
         base_prefix: &prefix,
@@ -402,7 +404,7 @@ fn collect_blockquote(
         is_document: false,
         hard_breaks: context.hard_breaks,
     };
-    regions.extend(split_paragraphs_with(&inner_refs, inner_context, code_indent, notices));
+    regions.extend(split_paragraphs_with(&inner, inner_context, code_indent, notices));
     end
 }
 
@@ -848,6 +850,16 @@ fn strip_indent(line: &str, count: usize) -> &str {
         }
     }
     line.get(start..).unwrap_or_default()
+}
+
+/// The line without the blockquote marker that `RE_BLOCKQUOTE` matches, or the whole line when it has none.
+///
+/// The marker is up to three whitespace characters, a `>`, and one optional whitespace character after it.
+fn strip_blockquote_marker(line: &str) -> &str {
+    let Some(after_marker) = strip_indent(line, MAX_BLOCKQUOTE_INDENT).strip_prefix('>') else {
+        return line;
+    };
+    after_marker.strip_prefix(char::is_whitespace).unwrap_or(after_marker)
 }
 
 /// Create a verbatim region for the given local line range.
@@ -1486,6 +1498,105 @@ mod test_markdown_paragraphs {
             .filter(|region| matches!(region, Region::Paragraph(_)))
             .count();
         assert_eq!(paragraph_count, 5);
+    }
+}
+
+#[cfg(test)]
+mod test_nested_blockquotes {
+    use super::test_helpers::*;
+    use super::*;
+
+    #[test]
+    fn a_nested_blockquote_gets_both_quote_prefixes() {
+        let regions = split_comment(&["> > inner one", "> > inner two"]);
+        assert_eq!(regions.len(), 1);
+        let quote = paragraph(&regions[0]);
+        assert_eq!(quote.first_prefix, "> > ");
+        assert_eq!(quote.rest_prefix, "> > ");
+        assert_eq!(quote.lines, vec!["inner one", "inner two"]);
+        assert_eq!((quote.start_line, quote.end_line), (0, 2));
+    }
+
+    #[test]
+    fn markers_without_spaces_and_with_tabs_are_stripped_once_per_level() {
+        let regions = split_comment(&[">>inner one", ">\t> inner two", ">>> third level"]);
+        let summary: Vec<(String, Vec<String>)> = regions
+            .iter()
+            .filter_map(|region| match region {
+                Region::Paragraph(paragraph) => Some((paragraph.first_prefix.clone(), paragraph.lines.clone())),
+                Region::Verbatim { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "> > ".to_string(),
+                    vec!["inner one".to_string(), "inner two".to_string()]
+                ),
+                ("> > > ".to_string(), vec!["third level".to_string()]),
+            ]
+        );
+        assert_tiles(&regions, 3);
+    }
+
+    #[test]
+    fn an_indented_nested_blockquote_keeps_its_indent_and_inner_text() {
+        let regions = split_comment(&["   >  > two spaces after the outer marker", "   > > plain"]);
+        assert_tiles(&regions, 2);
+        let quote = paragraph(&regions[0]);
+        assert_eq!(quote.first_prefix, "   >  > ");
+        assert_eq!(quote.lines, vec!["two spaces after the outer marker", "plain"]);
+    }
+
+    #[test]
+    fn a_nested_blockquote_after_an_outer_paragraph_starts_its_own_region() {
+        let regions = split_comment(&["> outer text", "> > inner text", "> back outside"]);
+        assert_tiles(&regions, 3);
+        let prefixes: Vec<&str> = regions
+            .iter()
+            .filter_map(|region| match region {
+                Region::Paragraph(paragraph) => Some(paragraph.first_prefix.as_str()),
+                Region::Verbatim { .. } => None,
+            })
+            .collect();
+        assert!(prefixes.contains(&"> "), "{regions:?}");
+        assert!(prefixes.contains(&"> > "), "{regions:?}");
+    }
+
+    #[test]
+    fn stripping_the_marker_matches_the_blockquote_regex() {
+        for line in [
+            "> text",
+            ">text",
+            ">  two spaces",
+            ">\ttab",
+            "> > nested",
+            ">> nested",
+            "   > three spaces",
+            "    > four spaces",
+            "\t> tab indent",
+            " \t > mixed indent",
+            "\u{a0}>\u{a0}no-break spaces",
+            "\u{3000}>\u{2009}wide and thin spaces",
+            ">",
+            "> ",
+            "",
+            "text > not a quote",
+            "a>b",
+        ] {
+            assert_eq!(
+                strip_blockquote_marker(line),
+                RE_BLOCKQUOTE.replace(line, ""),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_behind_four_spaces_is_not_stripped() {
+        let regions = split_comment(&["> > quoted", ">     > code like"]);
+        assert_tiles(&regions, 2);
     }
 }
 
