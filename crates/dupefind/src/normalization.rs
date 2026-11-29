@@ -25,7 +25,7 @@ static RE_VERTICAL_RESOLUTION: LazyLock<Regex> = LazyLock::new(|| {
 /// Matching ignores case and is repeated, so multiple configured prefixes can be removed.
 /// Prefixes only match complete dot delimited components.
 #[must_use]
-pub fn strip_ignored_prefixes(value: &str, prefix_ignores: &[String]) -> String {
+pub fn strip_ignored_prefixes<'a>(value: &'a str, prefix_ignores: &[String]) -> &'a str {
     let mut result = value;
 
     loop {
@@ -50,7 +50,7 @@ pub fn strip_ignored_prefixes(value: &str, prefix_ignores: &[String]) -> String 
         result = remainder;
     }
 
-    result.to_string()
+    result
 }
 
 /// Whether the texts are equal once both are lowercased, without allocating the lowercase forms.
@@ -75,6 +75,10 @@ pub fn normalize_stem(stem: &str) -> String {
     let mut normalized = remove_tags(&lowercase);
     if normalized.is_empty() {
         return lowercase;
+    }
+    // A pass that changes nothing has reached the fixpoint, so the loop would only repeat it.
+    if normalized == lowercase {
+        return normalized;
     }
     // Every pass that changes the text makes it shorter, so this ends.
     loop {
@@ -192,5 +196,65 @@ mod test_normalize_stem_fixpoint {
     fn a_stem_of_only_tags_falls_back_to_the_lowercase_stem() {
         assert_eq!(normalize_stem("_x265"), "x265");
         assert_eq!(normalize_stem("x265"), "x265");
+    }
+}
+
+#[cfg(test)]
+mod test_normalize_stem_passes {
+    use super::*;
+
+    #[test]
+    fn tagless_stem_is_only_lowercased() {
+        assert_eq!(normalize_stem("Plain.Movie.Name"), "plain.movie.name");
+        assert_eq!(normalize_stem("ÉCOLE Ünïcode"), "école ünïcode");
+        assert_eq!(normalize_stem("plain"), "plain");
+    }
+
+    #[test]
+    fn stem_that_needs_two_passes_reaches_the_fixpoint() {
+        assert_eq!(normalize_stem("_x265.Movie.1080p"), "movie");
+        assert_eq!(normalize_stem("_1080p_x265.Movie"), "1080p_x265.movie");
+    }
+
+    #[test]
+    fn stem_that_normalizes_to_empty_keeps_the_lowercase_stem() {
+        assert_eq!(normalize_stem("1080P.X265"), "1080p.x265");
+        assert_eq!(normalize_stem("Vertical.1080p"), "vertical.1080p");
+    }
+
+    #[test]
+    fn empty_stem_stays_empty() {
+        assert_eq!(normalize_stem(""), "");
+    }
+}
+
+#[cfg(test)]
+mod test_strip_ignored_prefixes_borrowing {
+    use super::*;
+
+    #[test]
+    fn returns_the_remainder_of_the_input() {
+        let value = "Site.Watch.Movie.Name";
+        let prefixes = vec!["watch".to_string(), "SITE".to_string()];
+
+        let stripped = strip_ignored_prefixes(value, &prefixes);
+
+        assert_eq!(stripped, "Movie.Name");
+    }
+
+    #[test]
+    fn returns_the_whole_input_when_nothing_matches() {
+        let prefixes = vec![String::new(), "other".to_string()];
+
+        assert_eq!(strip_ignored_prefixes("Movie.Name", &prefixes), "Movie.Name");
+        assert_eq!(strip_ignored_prefixes("", &prefixes), "");
+    }
+
+    #[test]
+    fn a_prefix_equal_to_the_whole_value_is_kept() {
+        let prefixes = vec!["movie".to_string()];
+
+        assert_eq!(strip_ignored_prefixes("Movie", &prefixes), "Movie");
+        assert_eq!(strip_ignored_prefixes("Movie.", &prefixes), "");
     }
 }
