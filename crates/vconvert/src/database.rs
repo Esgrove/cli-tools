@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cli_tools_db::sqlite;
-use cli_tools_media::scan_cache::{ensure_schema as ensure_media_cache_schema, is_definitively_missing};
+use cli_tools_media::scan_cache::{ensure_schema as ensure_media_cache_schema, mount_root_is_available};
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::bitrate_limit::MinimumBitrate;
@@ -63,6 +64,19 @@ pub enum PendingAction {
     SubtitleMux,
 }
 
+/// State of a pending file on disk compared with the size and modification time recorded at its scan.
+#[derive(Debug)]
+pub enum PendingDiskState {
+    /// The file is gone from a mounted volume.
+    Missing,
+    /// The size or modification time differs from the recorded values.
+    Changed,
+    /// The path cannot be read, sits on an unmounted volume, or is not a regular file.
+    Unavailable,
+    /// The file is an unchanged regular file, with its current metadata.
+    Current(std::fs::Metadata),
+}
+
 /// Database wrapper for pending file and shared scan cache operations on `cli-tools.db`.
 pub struct Database {
     connection: Connection,
@@ -111,6 +125,15 @@ pub struct PendingFile {
     pub modified_time_ns: i64,
     /// On-disk byte size recorded when the file was scanned, if available.
     pub disk_size_bytes: Option<u64>,
+}
+
+/// Numbers of pending rows removed by `Database::remove_stale_pending_files`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StalePendingCounts {
+    /// Rows of files missing from a mounted volume.
+    pub missing: usize,
+    /// Rows of files whose size or modification time changed since the scan.
+    pub changed: usize,
 }
 
 /// Statistics about the database contents.
@@ -637,47 +660,44 @@ impl Database {
         Ok(rows_affected > 0)
     }
 
-    /// Remove all pending files that no longer exist on mounted volumes.
+    /// Remove the pending rows of files that are missing from a mounted volume or changed since their scan.
     ///
-    /// Existence checks happen outside the `SQLite` write transaction,
-    /// and paths on offline/unmounted drives are preserved.
-    ///
-    /// # Errors
-    /// Returns an error if the database operation fails.
-    pub fn remove_missing_files(&mut self) -> Result<usize> {
-        let files = self.get_pending_files(&PendingFileFilter::default())?;
-        let missing_ids: Vec<i64> = files
-            .into_iter()
-            .filter(|file| is_definitively_missing(&file.full_path))
-            .map(|file| file.id)
-            .collect();
-
-        if missing_ids.is_empty() {
-            return Ok(0);
-        }
-
-        self.delete_pending_ids(&missing_ids)
-    }
-
-    /// Remove all pending files that were modified on disk after they were scanned.
-    ///
-    /// Filesystem `stat()` checks happen outside the `SQLite` write transaction.
+    /// Every row is loaded once and its disk state read with one metadata call per file,
+    /// in parallel and outside the `SQLite` write transaction.
+    /// Paths on offline or unmounted drives are kept.
+    /// The stale rows are then deleted in one transaction with one prepared statement.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
-    pub fn remove_changed_files(&mut self) -> Result<usize> {
+    pub fn remove_stale_pending_files(&mut self) -> Result<StalePendingCounts> {
         let files = self.get_pending_files(&PendingFileFilter::default())?;
-        let changed_ids: Vec<i64> = files
-            .into_iter()
-            .filter(PendingFile::is_changed_on_disk)
-            .map(|file| file.id)
-            .collect();
-
-        if changed_ids.is_empty() {
-            return Ok(0);
+        let disk_states: Vec<(i64, PendingDiskState)> =
+            files.par_iter().map(|file| (file.id, file.disk_state())).collect();
+        let mut missing_ids = Vec::new();
+        let mut changed_ids = Vec::new();
+        for (id, state) in disk_states {
+            match state {
+                PendingDiskState::Missing => missing_ids.push(id),
+                PendingDiskState::Changed => changed_ids.push(id),
+                PendingDiskState::Unavailable | PendingDiskState::Current(_) => {}
+            }
+        }
+        if missing_ids.is_empty() && changed_ids.is_empty() {
+            return Ok(StalePendingCounts::default());
         }
 
-        self.delete_pending_ids(&changed_ids)
+        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let mut counts = StalePendingCounts::default();
+        let mut delete = transaction.prepare(DELETE_PENDING_FILE_BY_ID_SQL)?;
+        for id in &missing_ids {
+            counts.missing += delete.execute(params![id])?;
+        }
+        for id in &changed_ids {
+            counts.changed += delete.execute(params![id])?;
+        }
+        drop(delete);
+        transaction.commit()?;
+        Ok(counts)
     }
 
     /// Clear all pending files from the database.
@@ -786,21 +806,6 @@ impl Database {
         Ok(extensions)
     }
 
-    /// Delete the pending rows with the given ids in one `IMMEDIATE` transaction with one prepared statement.
-    ///
-    /// Returns the number of rows removed.
-    fn delete_pending_ids(&mut self, ids: &[i64]) -> Result<usize> {
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        let mut removed_count = 0;
-        let mut delete = transaction.prepare(DELETE_PENDING_FILE_BY_ID_SQL)?;
-        for id in ids {
-            removed_count += delete.execute(params![id])?;
-        }
-        drop(delete);
-        transaction.commit()?;
-        Ok(removed_count)
-    }
-
     /// Initialize shared media cache, active locks, and `pending_files` schemas via versioned migrations.
     fn initialize_with_legacy(&mut self, legacy_vconvert_db: Option<&Path>) -> Result<()> {
         cli_tools_db::locks::ensure_schema(&mut self.connection)?;
@@ -896,15 +901,35 @@ impl PendingFile {
         }
     }
 
+    /// The state of the file on disk, read with one metadata call.
+    ///
+    /// A file that cannot be found is missing only when its volume is mounted,
+    /// the same rule as `is_definitively_missing`.
+    /// A readable path is changed when `is_changed_on_disk` holds for it,
+    /// and current only when it is also a regular file.
+    #[must_use]
+    pub fn disk_state(&self) -> PendingDiskState {
+        match std::fs::metadata(&self.full_path) {
+            Ok(metadata) if self.is_changed_from(&metadata) => PendingDiskState::Changed,
+            Ok(metadata) if metadata.is_file() => PendingDiskState::Current(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && mount_root_is_available(&self.full_path) => {
+                PendingDiskState::Missing
+            }
+            Ok(_) | Err(_) => PendingDiskState::Unavailable,
+        }
+    }
+
     /// Whether the file on disk has a different size or modification time than when it was scanned.
     ///
     /// Compare the stored size independently of the timestamp, using signed nanoseconds when available.
     /// Files whose metadata cannot be read count as unchanged here.
     #[must_use]
     pub fn is_changed_on_disk(&self) -> bool {
-        let Ok(metadata) = std::fs::metadata(&self.full_path) else {
-            return false;
-        };
+        std::fs::metadata(&self.full_path).is_ok_and(|metadata| self.is_changed_from(&metadata))
+    }
+
+    /// Whether `metadata` of the file differs in size or modification time from the values recorded at the scan.
+    fn is_changed_from(&self, metadata: &std::fs::Metadata) -> bool {
         if let Some(stored_disk_size) = self.disk_size_bytes
             && metadata.len() != stored_disk_size
         {
@@ -2823,7 +2848,7 @@ mod test_pending_file_lookup_and_removal {
     }
 
     #[test]
-    fn remove_missing_files_keeps_existing_paths() {
+    fn stale_cleanup_keeps_existing_paths() {
         let temporary_directory = tempfile::tempdir().expect("Failed to create temporary directory");
         let existing_path = temporary_directory.path().join("existing.mkv");
         let missing_path = temporary_directory.path().join("missing.mkv");
@@ -2838,14 +2863,16 @@ mod test_pending_file_lookup_and_removal {
             .expect("Failed to insert missing path");
 
         assert_eq!(
-            database.remove_missing_files().expect("Failed to remove missing files"),
-            1
+            database
+                .remove_stale_pending_files()
+                .expect("Failed to remove missing files"),
+            StalePendingCounts { missing: 1, changed: 0 }
         );
         assert_eq!(
             database
-                .remove_missing_files()
+                .remove_stale_pending_files()
                 .expect("Failed to recheck pending files"),
-            0
+            StalePendingCounts::default()
         );
 
         let remaining = database
@@ -2871,7 +2898,7 @@ mod test_pending_file_lookup_and_removal {
     }
 
     #[test]
-    fn remove_changed_files_drops_entries_modified_after_scan() {
+    fn stale_cleanup_drops_entries_modified_after_scan() {
         let temporary_directory = tempfile::tempdir().expect("Failed to create temporary directory");
         let unchanged_path = temporary_directory.path().join("unchanged.mkv");
         let changed_path = temporary_directory.path().join("changed.mkv");
@@ -2889,8 +2916,10 @@ mod test_pending_file_lookup_and_removal {
         backdate_modified_time(&changed_path);
 
         assert_eq!(
-            database.remove_changed_files().expect("Failed to remove changed files"),
-            1
+            database
+                .remove_stale_pending_files()
+                .expect("Failed to remove changed files"),
+            StalePendingCounts { missing: 0, changed: 1 }
         );
         let remaining = database
             .get_pending_files(&PendingFileFilter::default())
@@ -3160,5 +3189,143 @@ mod test_unified_db_and_leasing {
         assert_eq!(row.bit_depth, 10);
         assert_eq!(row.action, PendingAction::Convert);
         assert!(legacy_path.is_file());
+    }
+}
+
+#[cfg(test)]
+mod test_stale_pending_cleanup {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// Pending rows in every disk state, and the paths that stay after a cleanup.
+    struct StaleFixture {
+        _tree: TempTree,
+        database: Database,
+        remaining: Vec<PathBuf>,
+    }
+
+    /// Video info stored with every fixture row.
+    fn video_info() -> VideoInfo {
+        VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 8_000,
+            size_bytes: 1_000,
+            duration: 60.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            warning: None,
+        }
+    }
+
+    /// A path on a volume that is not mounted, when this system has one to offer.
+    fn offline_path() -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            (b'D'..=b'Z')
+                .rev()
+                .map(char::from)
+                .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
+                .map(|letter| PathBuf::from(format!(r"{letter}:\Media\offline.mkv")))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Some(PathBuf::from("/Volumes/DefinitelyUnmountedTestDrive99999/offline.mkv"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Some(PathBuf::from("/mnt/DefinitelyUnmountedTestDrive99999/offline.mkv"))
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
+    /// Build a database with unchanged, missing, resized, retimed, offline, and directory rows.
+    ///
+    /// The cleanup removes one missing and two changed rows.
+    fn stale_fixture() -> StaleFixture {
+        let tree = TempTree::new();
+        let unchanged = tree.file_with("unchanged.mkv", b"video");
+        let resized = tree.file_with("nested/resized.mkv", b"video");
+        let retimed = tree.file_with("nested/deep/retimed.mkv", b"video");
+        let missing = tree.file_with("missing.mkv", b"video");
+        let directory = tree.dir("folder.mkv");
+        let database = Database::open_in_memory().unwrap();
+        let mut paths = vec![&unchanged, &resized, &retimed, &missing, &directory];
+        let offline = offline_path();
+        if let Some(offline) = &offline {
+            paths.push(offline);
+        }
+        for path in paths {
+            database
+                .upsert_pending_file(path, "mkv", &video_info(), PendingAction::Convert)
+                .unwrap();
+        }
+
+        let resized_time = std::fs::metadata(&resized).unwrap().modified().unwrap();
+        std::fs::write(&resized, b"longer video").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&resized)
+            .unwrap()
+            .set_modified(resized_time)
+            .unwrap();
+        let retimed_file = std::fs::File::options().write(true).open(&retimed).unwrap();
+        let retimed_time = retimed_file.metadata().unwrap().modified().unwrap();
+        retimed_file
+            .set_modified(retimed_time - std::time::Duration::from_secs(3600))
+            .unwrap();
+        std::fs::remove_file(&missing).unwrap();
+
+        let mut remaining = vec![unchanged, directory];
+        remaining.extend(offline);
+        remaining.sort();
+        StaleFixture {
+            _tree: tree,
+            database,
+            remaining,
+        }
+    }
+
+    /// Paths of the pending rows, sorted.
+    fn pending_paths(database: &Database) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = database
+            .get_pending_files(&PendingFileFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|file| file.full_path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn stale_cleanup_removes_only_missing_and_changed_rows() {
+        let mut fixture = stale_fixture();
+
+        let removed = fixture.database.remove_stale_pending_files().unwrap();
+
+        assert_eq!(removed, StalePendingCounts { missing: 1, changed: 2 });
+        assert_eq!(pending_paths(&fixture.database), fixture.remaining);
+    }
+
+    #[test]
+    fn a_missing_file_with_a_different_recorded_size_counts_only_as_missing() {
+        let tree = TempTree::new();
+        let missing = tree.file_with("missing.mkv", b"video");
+        let mut database = Database::open_in_memory().unwrap();
+        database
+            .upsert_pending_file(&missing, "mkv", &video_info(), PendingAction::Convert)
+            .unwrap();
+        std::fs::remove_file(&missing).unwrap();
+
+        let removed = database.remove_stale_pending_files().unwrap();
+
+        assert_eq!(removed, StalePendingCounts { missing: 1, changed: 0 });
+        assert_eq!(pending_paths(&database), Vec::<PathBuf>::new());
     }
 }

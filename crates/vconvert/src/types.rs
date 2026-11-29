@@ -600,6 +600,11 @@ impl VideoFile {
         Self::new(path, size_bytes)
     }
 
+    /// Create a new `VideoFile` from a path and metadata already read for it.
+    pub(crate) fn from_metadata(path: &Path, metadata: &fs::Metadata) -> Self {
+        Self::new(path, metadata.len())
+    }
+
     /// Compute the output path using movie-mode and bit-depth filename rules.
     pub(crate) fn get_output_path_for_mode_and_bit_depth(
         &self,

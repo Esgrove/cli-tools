@@ -20,9 +20,10 @@ use std::time::Instant;
 use anyhow::Result;
 use cli_tools_common::TargetReservations;
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, DEFAULT_LOCK_TTL_SECS};
+use rayon::prelude::*;
 
 use crate::classification::database_output_conflict_with_mode;
-use crate::database::{Database, PendingAction};
+use crate::database::{Database, PendingAction, PendingDiskState, PendingFile};
 use crate::ffmpeg::{probe_video_info, register_lock_owner, unregister_lock_owner};
 use crate::helpers::disk_space_shortage;
 use crate::observer::{ConvertObserver, FilePosition, Operation};
@@ -62,6 +63,14 @@ struct Batch<'a> {
     operation: Operation,
     files: Vec<ProcessableFile>,
     process: ProcessFunction<'a>,
+}
+
+/// A pending database file that is unchanged on disk, with the video file built from its current metadata.
+struct CurrentPendingFile {
+    /// The pending database row.
+    pending_file: PendingFile,
+    /// The video file with its current size.
+    video_file: VideoFile,
 }
 
 impl RunLockScope {
@@ -187,34 +196,43 @@ impl<'a> VideoConvert<'a> {
         let lock_store = lock_scope.as_ref().map(|scope| &scope.store);
 
         if !self.options.dry_run {
-            let missing_count = database.remove_missing_files()?;
-            let changed_count = database.remove_changed_files()?;
-            self.observer.database_cleaned(missing_count, changed_count);
+            let removed = database.remove_stale_pending_files()?;
+            self.observer.database_cleaned(removed.missing, removed.changed);
         }
 
         // Defer count truncation until after action skips and output-conflict checks so skipped rows do not starve --count.
         let mut filter = self.options.pending_file_filter();
         filter.limit = None;
-        let mut pending_files = database.get_pending_files(&filter)?;
+        let pending_files = database.get_pending_files(&filter)?;
         // Apply --skip-remux / --skip-convert before output-conflict checks so skipped rows never reserve outputs.
-        pending_files.retain(|file| {
-            let skipped = match file.action {
-                PendingAction::Remux | PendingAction::SubtitleMux => self.options.skip_remux,
-                PendingAction::Convert => self.options.skip_convert,
-            };
-            !skipped && file.full_path.is_file() && !file.is_changed_on_disk()
-        });
-        if pending_files.is_empty() {
+        // A dry run skips the cleanup, so the disk state also drops missing and changed files here.
+        // The metadata read for the state gives the file size, so each kept file is read from disk only once.
+        let current_files: Vec<CurrentPendingFile> = pending_files
+            .into_par_iter()
+            .filter(|file| match file.action {
+                PendingAction::Remux | PendingAction::SubtitleMux => !self.options.skip_remux,
+                PendingAction::Convert => !self.options.skip_convert,
+            })
+            .filter_map(|file| match file.disk_state() {
+                PendingDiskState::Current(metadata) => Some(CurrentPendingFile {
+                    video_file: VideoFile::from_metadata(&file.full_path, &metadata),
+                    pending_file: file,
+                }),
+                PendingDiskState::Missing | PendingDiskState::Changed | PendingDiskState::Unavailable => None,
+            })
+            .collect();
+        if current_files.is_empty() {
             return Ok(None);
         }
-        self.observer.pending_files_loaded(pending_files.len());
+        self.observer.pending_files_loaded(current_files.len());
 
-        let video_files: Vec<VideoFile> = pending_files
+        let video_files: Vec<VideoFile> = current_files
             .iter()
-            .filter(|file| {
+            .filter(|current| {
+                let file = &current.pending_file;
                 file.action == PendingAction::SubtitleMux || (file.action == PendingAction::Convert && file.movie_mode)
             })
-            .map(|file| VideoFile::new_with_metadata(&file.full_path))
+            .map(|current| current.video_file.clone())
             .collect();
         let subtitle_files = Self::gather_subtitle_files_for_video_files(&video_files);
         let mut subtitle_matches = self.match_subtitle_files(&video_files, subtitle_files);
@@ -222,7 +240,11 @@ impl<'a> VideoConvert<'a> {
         let mut plan = ProcessingPlan::default();
         let mut reservations = TargetReservations::new();
 
-        for pending_file in pending_files.into_iter().filter(|file| file.full_path.exists()) {
+        for CurrentPendingFile {
+            pending_file,
+            video_file,
+        } in current_files
+        {
             if abort_flag.load(Ordering::SeqCst) {
                 return Ok(Some(RunSummary {
                     stats: RunStats::default(),
@@ -232,7 +254,6 @@ impl<'a> VideoConvert<'a> {
             let is_subtitle_mux = pending_file.action == PendingAction::SubtitleMux;
             // The row was classified and its output path chosen in the mode of the run that saved it.
             let effective_movie_mode = pending_file.movie_mode || is_subtitle_mux;
-            let video_file = VideoFile::new_with_metadata(&pending_file.full_path);
             let subtitles = subtitle_matches.remove(&video_file.path).unwrap_or_default();
             let info = if pending_file.bit_depth >= 8 {
                 pending_file.to_video_info()
@@ -987,5 +1008,122 @@ mod test_process_files_with_db_cleanup {
                 "in-place SubtitleMux row must proceed in run_from_database"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_run_from_database_disk_states {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::test_helpers::video_info;
+    use super::*;
+
+    /// Missing and changed counts reported by one database cleanup.
+    #[derive(Debug, PartialEq, Eq)]
+    struct CleanupCounts {
+        missing: usize,
+        changed: usize,
+    }
+
+    /// Observer that records the database cleanup and the number of loaded pending files.
+    #[derive(Default)]
+    struct RecordingObserver {
+        cleanups: Mutex<Vec<CleanupCounts>>,
+        loaded: Mutex<Vec<usize>>,
+    }
+
+    impl ConvertObserver for RecordingObserver {
+        fn database_cleaned(&self, missing_count: usize, changed_count: usize) {
+            self.cleanups.lock().unwrap().push(CleanupCounts {
+                missing: missing_count,
+                changed: changed_count,
+            });
+        }
+
+        fn pending_files_loaded(&self, file_count: usize) {
+            self.loaded.lock().unwrap().push(file_count);
+        }
+    }
+
+    /// A database with unchanged, missing, retimed, and directory rows, and the unchanged file path.
+    fn pending_tree(database: &Database) -> (TempTree, PathBuf) {
+        let tree = TempTree::new();
+        let unchanged = tree.file_with("unchanged.mkv", b"video");
+        let missing = tree.file_with("nested/missing.mkv", b"video");
+        let retimed = tree.file_with("nested/retimed.mkv", b"video");
+        let directory = tree.dir("folder.mkv");
+        for path in [&unchanged, &missing, &retimed, &directory] {
+            database
+                .upsert_pending_file(path, "mkv", &video_info("h264"), PendingAction::Convert)
+                .unwrap();
+        }
+        std::fs::remove_file(&missing).unwrap();
+        let retimed_file = std::fs::File::options().write(true).open(&retimed).unwrap();
+        let retimed_time = retimed_file.metadata().unwrap().modified().unwrap();
+        retimed_file
+            .set_modified(retimed_time - std::time::Duration::from_secs(3600))
+            .unwrap();
+        (tree, unchanged)
+    }
+
+    /// Paths of the pending rows, sorted.
+    fn pending_paths(database: &Database) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = database
+            .get_pending_files(&crate::database::PendingFileFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|file| file.full_path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn a_real_run_removes_missing_and_changed_rows_before_loading() {
+        let mut database = Database::open_in_memory().unwrap();
+        let (_tree, unchanged) = pending_tree(&database);
+        let observer = RecordingObserver::default();
+        let options = ConvertOptions {
+            skip_convert: true,
+            ..ConvertOptions::default()
+        };
+
+        let summary = VideoConvert::new(options, &observer)
+            .run_from_database(&mut database, &AtomicBool::new(false))
+            .unwrap();
+
+        assert!(summary.is_none());
+        assert_eq!(
+            *observer.cleanups.lock().unwrap(),
+            [CleanupCounts { missing: 1, changed: 1 }]
+        );
+        assert!(observer.loaded.lock().unwrap().is_empty());
+        let mut remaining = vec![unchanged.clone(), unchanged.with_file_name("folder.mkv")];
+        remaining.sort();
+        assert_eq!(pending_paths(&database), remaining);
+    }
+
+    #[test]
+    fn a_dry_run_loads_only_current_files_and_keeps_every_row() {
+        let mut database = Database::open_in_memory().unwrap();
+        let (_tree, _unchanged) = pending_tree(&database);
+        let observer = RecordingObserver::default();
+        let options = ConvertOptions {
+            dry_run: true,
+            ..ConvertOptions::default()
+        };
+
+        let summary = VideoConvert::new(options, &observer)
+            .run_from_database(&mut database, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(summary.stats.files_converted, 1);
+        assert!(observer.cleanups.lock().unwrap().is_empty());
+        assert_eq!(*observer.loaded.lock().unwrap(), [1]);
+        assert_eq!(pending_paths(&database).len(), 4);
     }
 }
