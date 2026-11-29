@@ -1,8 +1,9 @@
 //! Dot rename implementation for formatting filenames with dot separators.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::{fmt, fs};
 
 use anyhow::{Context, Result, anyhow};
@@ -26,6 +27,19 @@ const PROGRESS_BAR_CHARS: &str = "=> ";
 #[cfg(not(test))]
 const PROGRESS_BAR_TEMPLATE: &str = "[{elapsed_precise}] {bar:80.cyan/blue} {pos}/{len} {percent}%";
 
+/// One include or exclude pattern compiled from the config.
+#[derive(Debug)]
+enum PathPattern {
+    /// A blank pattern, which matches every path.
+    MatchAll,
+    /// A glob matched case-insensitively against the file name.
+    Glob(cli_tools_common::NameFilter),
+    /// A glob with invalid syntax, which matches no path.
+    InvalidGlob,
+    /// A lowercase substring matched against the lowercase relative path.
+    Substring(String),
+}
+
 /// How to handle the initial destination for a rename.
 #[derive(Clone, Copy)]
 enum RenameTarget {
@@ -42,6 +56,19 @@ pub struct DotRename {
     path_given: bool,
     /// Renames, moves, and removals done so far, for updating file indexes afterwards.
     path_changes: Mutex<Vec<PathChange>>,
+    /// Include and exclude patterns, compiled on the first filter check.
+    path_filters: OnceLock<PathFilters>,
+}
+
+/// Include and exclude patterns compiled once, with the root kind the substring patterns match against.
+#[derive(Debug)]
+struct PathFilters {
+    /// Whether the root was a directory at the first filter check, so substring patterns match the path relative to it.
+    root_is_dir: bool,
+    /// Compiled include patterns.
+    include: Vec<PathPattern>,
+    /// Compiled exclude patterns.
+    exclude: Vec<PathPattern>,
 }
 
 impl DotRename {
@@ -53,6 +80,7 @@ impl DotRename {
             config,
             path_given,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         }
     }
 
@@ -142,36 +170,41 @@ impl DotRename {
     /// so parent directories outside the scan root do not trigger false matches
     /// while subdirectories inside the tree still match.
     fn matches_filters(&self, path: &Path) -> bool {
+        let filters = self
+            .path_filters
+            .get_or_init(|| PathFilters::new(&self.root, &self.config));
         let filename = cli_tools_common::path_to_filename_string(path);
-        let relative = if self.root.is_dir() {
-            path.strip_prefix(&self.root)
-                .map_or_else(|_| filename.clone(), cli_tools_common::path_to_string)
-        } else {
-            cli_tools_common::path_to_string(path)
+        let relative_cell = OnceCell::new();
+        let relative = || {
+            relative_cell.get_or_init(|| {
+                if filters.root_is_dir {
+                    path.strip_prefix(&self.root)
+                        .map_or_else(|_| filename.clone(), cli_tools_common::path_to_string)
+                } else {
+                    cli_tools_common::path_to_string(path)
+                }
+            })
         };
-        let relative_lower = relative.to_lowercase();
-
-        let matches_pattern = |pattern: &str| -> bool {
-            let trimmed = pattern.trim();
-            if trimmed.is_empty() {
-                return true;
-            }
-            if trimmed.contains(['*', '?', '[', '{']) {
-                cli_tools_common::NameFilter::new(&[trimmed.to_string()], &[])
-                    .is_ok_and(|filter| filter.matches_name(&filename))
-            } else {
-                relative_lower.contains(&trimmed.to_lowercase())
+        let relative_lower = OnceCell::new();
+        let matches_pattern = |pattern: &PathPattern| -> bool {
+            match pattern {
+                PathPattern::MatchAll => true,
+                PathPattern::Glob(filter) => filter.matches_name(&filename),
+                PathPattern::InvalidGlob => false,
+                PathPattern::Substring(substring) => relative_lower
+                    .get_or_init(|| relative().to_lowercase())
+                    .contains(substring.as_str()),
             }
         };
 
-        let included = self.config.include.is_empty() || self.config.include.iter().any(|p| matches_pattern(p));
-        let excluded = self.config.exclude.iter().any(|p| matches_pattern(p));
+        let included = filters.include.is_empty() || filters.include.iter().any(&matches_pattern);
+        let excluded = filters.exclude.iter().any(&matches_pattern);
         let included_any = self.config.include_any.is_empty()
             || self
                 .config
                 .include_any
                 .iter()
-                .any(|pattern| filename.contains(pattern) || relative.contains(pattern));
+                .any(|pattern| filename.contains(pattern) || relative().contains(pattern));
 
         included && !excluded && included_any
     }
@@ -689,7 +722,10 @@ impl DotRename {
     /// `PathBuf` comparison is case-insensitive on some systems,
     /// which misses case-only and extension-only changes like `Photo.JPG` → `Photo.jpg`.
     fn path_changed(old: &Path, new: &Path) -> bool {
-        cli_tools_common::path_to_string(old) != cli_tools_common::path_to_string(new)
+        match (old.to_str(), new.to_str()) {
+            (Some(old_str), Some(new_str)) => old_str != new_str,
+            _ => cli_tools_common::path_to_string(old) != cli_tools_common::path_to_string(new),
+        }
     }
 
     /// Index source paths by possible aliases and retain their positions in the batch.
@@ -799,6 +835,33 @@ impl fmt::Display for DotRename {
     }
 }
 
+impl PathFilters {
+    /// Compile the include and exclude patterns of `config` for the given root.
+    fn new(root: &Path, config: &DotRenameConfig) -> Self {
+        Self {
+            root_is_dir: root.is_dir(),
+            include: config.include.iter().map(|pattern| PathPattern::new(pattern)).collect(),
+            exclude: config.exclude.iter().map(|pattern| PathPattern::new(pattern)).collect(),
+        }
+    }
+}
+
+impl PathPattern {
+    /// Compile one pattern, trimming surrounding whitespace.
+    ///
+    /// A pattern with glob metacharacters is a glob, and any other non-blank pattern is a substring.
+    fn new(pattern: &str) -> Self {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            Self::MatchAll
+        } else if trimmed.contains(['*', '?', '[', '{']) {
+            cli_tools_common::NameFilter::new(&[trimmed.to_string()], &[]).map_or(Self::InvalidGlob, Self::Glob)
+        } else {
+            Self::Substring(trimmed.to_lowercase())
+        }
+    }
+}
+
 #[cfg(test)]
 mod test_prefix_suffix_options {
     use super::*;
@@ -829,6 +892,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         assert_eq!(dots.format_name("some file name"), "My.Prefix.Some.File.Name");
@@ -845,6 +909,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         assert_eq!(dots.format_name("some file name"), "Some.File.Name.My.Suffix");
@@ -868,6 +933,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -890,6 +956,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -917,6 +984,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -950,6 +1018,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -996,6 +1065,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1033,6 +1103,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let dots_with_start = DotRename {
@@ -1045,6 +1116,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         // Without --start, date causes reordering (prefix moves after date)
@@ -1082,6 +1154,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1130,6 +1203,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         // Both should be applied (prefix first, then suffix)
@@ -1158,6 +1232,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1205,6 +1280,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1238,6 +1314,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1266,6 +1343,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1294,6 +1372,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1319,6 +1398,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         // If filename already contains the prefix, it should not duplicate
@@ -1336,6 +1416,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         // If filename already ends with suffix, should not duplicate
@@ -1356,6 +1437,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1380,6 +1462,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         // 5+ digit ID at start should keep prefix at start (skip reordering)
@@ -1416,6 +1499,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1450,6 +1534,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1484,6 +1569,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1526,6 +1612,7 @@ mod test_prefix_suffix_options {
             },
             path_given: false,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         // Full date pattern: year.month.day
@@ -1548,6 +1635,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1573,6 +1661,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
@@ -1603,6 +1692,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1635,6 +1725,7 @@ mod test_prefix_suffix_options {
             },
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1695,6 +1786,7 @@ mod test_extension_only_rename {
             config: DotRenameConfig::default(),
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1727,6 +1819,7 @@ mod test_extension_only_rename {
             config: DotRenameConfig::default(),
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -1754,6 +1847,7 @@ mod test_extension_only_rename {
             config: DotRenameConfig::default(),
             path_given: true,
             path_changes: Mutex::new(Vec::new()),
+            path_filters: OnceLock::new(),
         };
 
         let files = dots.gather_files_to_rename().expect("Failed to gather files");
@@ -3191,5 +3285,181 @@ mod test_path_changes {
             "{changes:?}"
         );
         assert_eq!(changes.len(), 4, "{changes:?}");
+    }
+}
+
+#[cfg(test)]
+mod test_path_filters {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// Build a renamer over `root` with the given include, exclude, and include any patterns.
+    fn renamer(root: PathBuf, include: &[&str], exclude: &[&str], include_any: &[&str]) -> DotRename {
+        let to_strings = |patterns: &[&str]| patterns.iter().map(ToString::to_string).collect();
+        DotRename::new(
+            root,
+            DotRenameConfig {
+                include: to_strings(include),
+                exclude: to_strings(exclude),
+                include_any: to_strings(include_any),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    /// Tree with a root directory named so that its parent path contains "keep".
+    fn sample_tree() -> TempTree {
+        TempTree::with_entries(&[
+            "Keep Parent/Root/movie.TXT",
+            "Keep Parent/Root/Sub Keep/clip.mp4",
+            "Keep Parent/Root/Other/clip.mp4",
+            "Keep Parent/single.txt",
+        ])
+    }
+
+    #[test]
+    fn substring_matches_relative_path_below_a_directory_root() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let filter = renamer(root.clone(), &["keep"], &[], &[]);
+
+        assert!(
+            !filter.matches_filters(&root.join("movie.TXT")),
+            "parent above the root is ignored"
+        );
+        assert!(
+            filter.matches_filters(&root.join("Sub Keep/clip.mp4")),
+            "nested subdirectory matches"
+        );
+        assert!(!filter.matches_filters(&root.join("Other/clip.mp4")));
+    }
+
+    #[test]
+    fn substring_matches_full_path_for_a_single_file_root() {
+        let tree = sample_tree();
+        let file = tree.join("Keep Parent/single.txt");
+        let filter = renamer(file.clone(), &["KEEP PARENT"], &[], &[]);
+
+        assert!(filter.matches_filters(&file));
+    }
+
+    #[test]
+    fn substring_matches_file_name_for_a_path_outside_the_root() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let filter = renamer(root, &["single"], &["parent"], &[]);
+
+        assert!(filter.matches_filters(&tree.join("Keep Parent/single.txt")));
+    }
+
+    #[test]
+    fn glob_matches_only_the_file_name_ignoring_case() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let extension_filter = renamer(root.clone(), &["*.txt"], &[], &[]);
+        let directory_glob_filter = renamer(root.clone(), &["sub*"], &[], &[]);
+
+        assert!(extension_filter.matches_filters(&root.join("movie.TXT")));
+        assert!(!extension_filter.matches_filters(&root.join("Sub Keep/clip.mp4")));
+        assert!(!directory_glob_filter.matches_filters(&root.join("Sub Keep/clip.mp4")));
+    }
+
+    #[test]
+    fn glob_exclude_rejects_matching_file_names() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let filter = renamer(root.clone(), &[], &["*.MP4"], &[]);
+
+        assert!(filter.matches_filters(&root.join("movie.TXT")));
+        assert!(!filter.matches_filters(&root.join("Other/clip.mp4")));
+    }
+
+    #[test]
+    fn blank_patterns_match_everything() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let include_blank = renamer(root.clone(), &["  "], &[], &[]);
+        let exclude_blank = renamer(root.clone(), &[], &[" "], &[]);
+
+        assert!(include_blank.matches_filters(&root.join("movie.TXT")));
+        assert!(!exclude_blank.matches_filters(&root.join("movie.TXT")));
+    }
+
+    #[test]
+    fn invalid_glob_never_matches() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let include_invalid = renamer(root.clone(), &["[movie"], &[], &[]);
+        let exclude_invalid = renamer(root.clone(), &[], &["[movie"], &[]);
+
+        assert!(!include_invalid.matches_filters(&root.join("movie.TXT")));
+        assert!(exclude_invalid.matches_filters(&root.join("movie.TXT")));
+    }
+
+    #[test]
+    fn substring_patterns_ignore_case_and_surrounding_whitespace() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let filter = renamer(root.clone(), &["  MOVIE "], &[" Sub KEEP"], &[]);
+
+        assert!(filter.matches_filters(&root.join("movie.TXT")));
+        assert!(!filter.matches_filters(&root.join("Sub Keep/movie.mp4")));
+    }
+
+    #[test]
+    fn include_any_is_case_sensitive_on_name_or_relative_path() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let filter = renamer(root.clone(), &[], &[], &["Sub", "TXT"]);
+
+        assert!(filter.matches_filters(&root.join("movie.TXT")));
+        assert!(filter.matches_filters(&root.join("Sub Keep/clip.mp4")));
+        assert!(!filter.matches_filters(&root.join("Other/clip.mp4")));
+        assert!(!renamer(root.clone(), &[], &[], &["sub"]).matches_filters(&root.join("Sub Keep/clip.mp4")));
+        assert!(!renamer(root.clone(), &[], &[], &["Keep Parent"]).matches_filters(&root.join("movie.TXT")));
+    }
+
+    #[test]
+    fn all_three_filters_must_pass() {
+        let tree = sample_tree();
+        let root = tree.join("Keep Parent/Root");
+        let filter = renamer(root.clone(), &["*.mp4"], &["other"], &["Keep"]);
+
+        assert!(filter.matches_filters(&root.join("Sub Keep/clip.mp4")));
+        assert!(!filter.matches_filters(&root.join("Other/clip.mp4")));
+        assert!(!filter.matches_filters(&root.join("movie.TXT")));
+    }
+}
+
+#[cfg(test)]
+mod test_path_changed {
+    use super::*;
+
+    #[test]
+    fn identical_paths_are_unchanged() {
+        assert!(!DotRename::path_changed(
+            Path::new("dir/Photo.jpg"),
+            Path::new("dir/Photo.jpg")
+        ));
+    }
+
+    #[test]
+    fn case_and_extension_only_changes_are_detected() {
+        assert!(DotRename::path_changed(
+            Path::new("dir/Photo.JPG"),
+            Path::new("dir/Photo.jpg")
+        ));
+        assert!(DotRename::path_changed(
+            Path::new("dir/photo.jpg"),
+            Path::new("dir/Photo.jpg")
+        ));
+    }
+
+    #[test]
+    fn non_ascii_changes_are_detected() {
+        assert!(DotRename::path_changed(Path::new("dir/É.txt"), Path::new("dir/é.txt")));
+        assert!(!DotRename::path_changed(Path::new("dir/Ü.txt"), Path::new("dir/Ü.txt")));
     }
 }
