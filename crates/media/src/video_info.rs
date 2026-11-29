@@ -225,7 +225,11 @@ impl VideoStats {
             self.durations.push(duration);
         }
         if let Some(ref codec) = info.codec {
-            *self.codecs.entry(codec.clone()).or_insert(0) += 1;
+            if let Some(count) = self.codecs.get_mut(codec) {
+                *count += 1;
+            } else {
+                self.codecs.insert(codec.clone(), 1);
+            }
         }
         if let Some(bitrate_kbps) = info.bitrate_kbps {
             self.bitrates_kbps.push(bitrate_kbps);

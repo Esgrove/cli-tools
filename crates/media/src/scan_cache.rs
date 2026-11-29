@@ -25,6 +25,45 @@ const COMPONENT_NAME: &str = "media_cache";
 const SCHEMA_VERSION: i64 = 2;
 /// Legacy database filename imported on first migration into `cli-tools.db`.
 const LEGACY_VCONVERT_DB: &str = "vconvert.db";
+/// Upsert of one scanned file row.
+///
+/// Keeps the cached frame rate and bit depth when the new probe has none and the file is unchanged.
+const UPSERT_SCANNED_FILE_SQL: &str = r"
+    INSERT INTO scanned_files (
+        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
+        coded_width, coded_height, rotation, frames_per_second, bit_depth,
+        scanned_time, modified_time_ns
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    ON CONFLICT(full_path) DO UPDATE SET
+        frames_per_second = CASE
+            WHEN excluded.frames_per_second > 0 THEN excluded.frames_per_second
+            WHEN scanned_files.size_bytes = excluded.size_bytes
+                AND scanned_files.modified_time_ns != 0
+                AND scanned_files.modified_time_ns = excluded.modified_time_ns
+            THEN scanned_files.frames_per_second
+            ELSE 0
+        END,
+        bit_depth = CASE
+            WHEN excluded.bit_depth > 0 THEN excluded.bit_depth
+            WHEN scanned_files.size_bytes = excluded.size_bytes
+                AND scanned_files.modified_time_ns != 0
+                AND scanned_files.modified_time_ns = excluded.modified_time_ns
+            THEN scanned_files.bit_depth
+            ELSE 0
+        END,
+        size_bytes = excluded.size_bytes,
+        codec = excluded.codec,
+        bitrate_kbps = excluded.bitrate_kbps,
+        duration = excluded.duration,
+        width = excluded.width,
+        height = excluded.height,
+        coded_width = excluded.coded_width,
+        coded_height = excluded.coded_height,
+        rotation = excluded.rotation,
+        scanned_time = excluded.scanned_time,
+        modified_time_ns = excluded.modified_time_ns
+";
 
 /// Summary counts and disk size of the shared media cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -305,12 +344,9 @@ impl ScanCache {
         let now = unix_now_secs();
         let transaction = sqlite::immediate_transaction(&mut self.connection)?;
         let mut count = 0;
-        for (path, hash) in entries {
-            let Some(path_str) = path.to_str() else {
-                continue;
-            };
-            transaction
-                .execute(
+        {
+            let mut upsert = transaction
+                .prepare(
                     r"
                     INSERT INTO file_hashes (full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time)
                     VALUES (?1, ?2, ?3, ?4, ?5)
@@ -320,16 +356,23 @@ impl ScanCache {
                         blake3_hash = excluded.blake3_hash,
                         hashed_time = excluded.hashed_time
                     ",
-                    params![
+                )
+                .context("Failed to upsert file hash")?;
+            for (path, hash) in entries {
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                upsert
+                    .execute(params![
                         path_str,
                         hash.size_bytes as i64,
                         hash.modified_time_ns,
                         hash.blake3_hash,
                         now,
-                    ],
-                )
-                .context("Failed to upsert file hash")?;
-            count += 1;
+                    ])
+                    .context("Failed to upsert file hash")?;
+                count += 1;
+            }
         }
 
         transaction.commit()?;
@@ -507,6 +550,9 @@ impl ScanCache {
         let now = unix_now_secs();
         let transaction = sqlite::immediate_transaction(&mut self.connection)?;
         let mut count = 0;
+        let mut upsert = transaction
+            .prepare(UPSERT_SCANNED_FILE_SQL)
+            .context("Failed to upsert scanned file")?;
 
         for &(path, info, modified_time_ns) in prepared {
             let Some(path_str) = path.to_str() else {
@@ -527,64 +573,27 @@ impl ScanCache {
             let frames_per_second = info.frames_per_second.unwrap_or(0.0);
             let bit_depth = i64::from(info.bit_depth.unwrap_or(0));
 
-            transaction
-                .execute(
-                    r"
-                    INSERT INTO scanned_files (
-                        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                        coded_width, coded_height, rotation, frames_per_second, bit_depth,
-                        scanned_time, modified_time_ns
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                    ON CONFLICT(full_path) DO UPDATE SET
-                        frames_per_second = CASE
-                            WHEN excluded.frames_per_second > 0 THEN excluded.frames_per_second
-                            WHEN scanned_files.size_bytes = excluded.size_bytes
-                                AND scanned_files.modified_time_ns != 0
-                                AND scanned_files.modified_time_ns = excluded.modified_time_ns
-                            THEN scanned_files.frames_per_second
-                            ELSE 0
-                        END,
-                        bit_depth = CASE
-                            WHEN excluded.bit_depth > 0 THEN excluded.bit_depth
-                            WHEN scanned_files.size_bytes = excluded.size_bytes
-                                AND scanned_files.modified_time_ns != 0
-                                AND scanned_files.modified_time_ns = excluded.modified_time_ns
-                            THEN scanned_files.bit_depth
-                            ELSE 0
-                        END,
-                        size_bytes = excluded.size_bytes,
-                        codec = excluded.codec,
-                        bitrate_kbps = excluded.bitrate_kbps,
-                        duration = excluded.duration,
-                        width = excluded.width,
-                        height = excluded.height,
-                        coded_width = excluded.coded_width,
-                        coded_height = excluded.coded_height,
-                        rotation = excluded.rotation,
-                        scanned_time = excluded.scanned_time,
-                        modified_time_ns = excluded.modified_time_ns
-                    ",
-                    params![
-                        path_str,
-                        size_bytes as i64,
-                        codec,
-                        bitrate_kbps as i64,
-                        duration,
-                        width,
-                        height,
-                        coded_width,
-                        coded_height,
-                        rotation,
-                        frames_per_second,
-                        bit_depth,
-                        now,
-                        modified_time_ns,
-                    ],
-                )
+            upsert
+                .execute(params![
+                    path_str,
+                    size_bytes as i64,
+                    codec,
+                    bitrate_kbps as i64,
+                    duration,
+                    width,
+                    height,
+                    coded_width,
+                    coded_height,
+                    rotation,
+                    frames_per_second,
+                    bit_depth,
+                    now,
+                    modified_time_ns,
+                ])
                 .context("Failed to upsert scanned file")?;
             count += 1;
         }
+        drop(upsert);
 
         transaction.commit()?;
         Ok(count)
@@ -620,9 +629,11 @@ impl ScanCache {
         let tx = sqlite::immediate_transaction(&mut self.connection)?;
         let mut removed = 0usize;
         let delete_sql = format!("DELETE FROM {table_name} WHERE full_path = ?1");
+        let mut delete = tx.prepare(&delete_sql)?;
         for path_str in &missing {
-            removed += tx.execute(&delete_sql, params![path_str])?;
+            removed += delete.execute(params![path_str])?;
         }
+        drop(delete);
         tx.commit()?;
         Ok(removed)
     }
