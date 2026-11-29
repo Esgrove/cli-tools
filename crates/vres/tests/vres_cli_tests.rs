@@ -8,17 +8,7 @@ use filefind_common::test_support::IndexFixture;
 
 /// Run the CLI with a fake probe and no user configuration.
 fn run(tree: &TempTree, input: &Path) -> Output {
-    fake_tool(
-        &tree.dir("bin"),
-        "ffprobe",
-        r"#!/bin/sh
-for argument; do input=$argument; done
-case $input in
-    *[/\\]bad.mp4) echo 'test probe failure' >&2; exit 1;;
-    *) printf 'width=1920\nheight=1080\n';;
-esac
-",
-    );
+    fake_probe(tree, 1920, 1080);
     isolated_vres(tree, input).output().expect("vres should start and exit")
 }
 
@@ -114,6 +104,72 @@ fn up_to_date_files_and_partially_successful_runs_succeed() {
     let output = run(&tree, &tree.join("videos"));
     assert!(output.status.success(), "{output:?}");
     assert!(tree.exists("videos/good.1080p.mp4"));
+}
+
+/// Write a fake probe that reports the given dimensions and fails for files named "bad.mp4".
+fn fake_probe(tree: &TempTree, width: u32, height: u32) {
+    fake_tool(
+        &tree.dir("bin"),
+        "ffprobe",
+        &format!(
+            r"#!/bin/sh
+for argument; do input=$argument; done
+case $input in
+    *[/\\]bad.mp4) echo 'test probe failure' >&2; exit 1;;
+    *) printf 'width={width}\nheight={height}\n';;
+esac
+"
+        ),
+    );
+}
+
+#[test]
+fn cached_stale_uncached_and_unreadable_files_keep_their_order_and_cache_use() {
+    let tree = TempTree::new();
+    tree.file_with("videos/a_current.mp4", "current");
+    tree.file_with("videos/nested/b_stale.mp4", "stale");
+    tree.file_with("videos/nested/deep/c_current.mp4", "current");
+    fake_probe(&tree, 1280, 720);
+    let first = isolated_vres(&tree, &tree.join("videos"))
+        .args(["--print", "--recurse"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+
+    tree.file_with("videos/nested/b_stale.mp4", "stale and longer");
+    tree.file_with("videos/nested/d_uncached.mp4", "uncached");
+    tree.file_with("videos/nested/bad.mp4", "unreadable");
+    fake_probe(&tree, 1920, 1080);
+    let second = isolated_vres(&tree, &tree.join("videos"))
+        .args(["--print", "--recurse"])
+        .output()
+        .unwrap();
+
+    assert!(second.status.success(), "{second:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    let renames: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| {
+            let path = line.split_whitespace().last()?;
+            let name = Path::new(path).file_name()?.to_string_lossy();
+            name.ends_with(".mp4")
+                .then(|| format!("{} {}", line.split_whitespace().next().unwrap_or_default(), name))
+        })
+        .collect();
+    assert_eq!(
+        renames,
+        [
+            "1280x720 a_current.720p.mp4",
+            "1280x720 c_current.720p.mp4",
+            "1920x1080 b_stale.1080p.mp4",
+            "1920x1080 d_uncached.1080p.mp4",
+        ]
+    );
+    assert!(stdout.contains("Would rename 4 files"), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("test probe failure"),
+        "{second:?}"
+    );
 }
 
 #[test]
