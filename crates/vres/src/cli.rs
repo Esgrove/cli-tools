@@ -143,7 +143,7 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     }
 
     anyhow::ensure!(
-        probe_failures + deletions.failed + renames.failed == 0 || deletions.succeeded + renames.succeeded > 0,
+        !all_requested_work_failed(config.path.is_file(), probe_failures, &deletions, &renames),
         "No requested resolution work succeeded"
     );
     Ok(())
@@ -340,6 +340,20 @@ fn delete_low_resolution_files(
     }
 
     (to_keep, counts)
+}
+
+/// Return whether a run failed, meaning some requested work failed and none succeeded.
+///
+/// A file that cannot be probed only fails the run when it was the single input file.
+/// In a directory it is reported and skipped, since it is often a download that has not finished yet.
+const fn all_requested_work_failed(
+    input_is_file: bool,
+    probe_failures: usize,
+    deletions: &OperationCounts,
+    renames: &OperationCounts,
+) -> bool {
+    let counted_probe_failures = if input_is_file { probe_failures } else { 0 };
+    counted_probe_failures + deletions.failed + renames.failed > 0 && deletions.succeeded + renames.succeeded == 0
 }
 
 /// Return whether `extension` matches a canonical video extension, ignoring ASCII case.
@@ -1781,5 +1795,40 @@ mod test_add_resolution_labels_in_trees {
         let cached = cache.get_all().unwrap();
         assert!(cached.contains_key(renamed_free.to_str().unwrap()));
         assert!(!cached.contains_key(free_file.to_str().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod test_run_status {
+    use super::*;
+
+    fn counts(succeeded: usize, failed: usize) -> OperationCounts {
+        OperationCounts {
+            succeeded,
+            failed,
+            changes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unreadable_files_in_a_directory_do_not_fail_the_run() {
+        assert!(!all_requested_work_failed(false, 1, &counts(0, 0), &counts(0, 0)));
+    }
+
+    #[test]
+    fn an_unreadable_single_file_fails_the_run() {
+        assert!(all_requested_work_failed(true, 1, &counts(0, 0), &counts(0, 0)));
+    }
+
+    #[test]
+    fn failed_renames_and_deletions_fail_a_directory_run_when_nothing_succeeded() {
+        assert!(all_requested_work_failed(false, 0, &counts(0, 0), &counts(0, 1)));
+        assert!(all_requested_work_failed(false, 1, &counts(0, 1), &counts(0, 0)));
+    }
+
+    #[test]
+    fn any_success_or_no_work_passes() {
+        assert!(!all_requested_work_failed(false, 0, &counts(0, 0), &counts(0, 0)));
+        assert!(!all_requested_work_failed(true, 1, &counts(0, 0), &counts(1, 1)));
     }
 }

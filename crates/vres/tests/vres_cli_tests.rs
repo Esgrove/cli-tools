@@ -40,12 +40,21 @@ esac
 }
 
 #[test]
-fn all_probes_fail() {
+fn an_unreadable_single_file_fails() {
+    let tree = TempTree::with_entries(&["videos/bad.mp4"]);
+    let output = run(&tree, &tree.join("videos/bad.mp4"));
+
+    assert!(String::from_utf8_lossy(&output.stderr).contains("test probe failure"));
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
+fn unreadable_files_in_a_directory_are_reported_without_failing() {
     let tree = TempTree::with_entries(&["videos/bad.mp4", "videos/skipped.1080p.mp4"]);
     let output = run(&tree, &tree.join("videos"));
 
     assert!(String::from_utf8_lossy(&output.stderr).contains("test probe failure"));
-    assert!(!output.status.success(), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
