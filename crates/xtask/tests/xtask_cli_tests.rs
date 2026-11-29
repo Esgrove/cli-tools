@@ -320,6 +320,30 @@ fn hands_the_run_over_to_the_project_runner() {
 }
 
 #[test]
+fn version_and_completion_do_not_hand_the_run_over_to_the_project_runner() {
+    let repository =
+        repository_with_tasks("[settings]\nrunner = [\"definitely_nonexistent_xtask_runner_binary_xyz\"]\n");
+
+    let version = run_xtask(repository.path(), &["--version"]);
+    let text = stdout(&version);
+    assert!(
+        version.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    assert!(text.starts_with("xtask "), "{text}");
+
+    let completion = run_xtask(repository.path(), &["completion", "zsh"]);
+    let text = stdout(&completion);
+    assert!(
+        completion.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&completion.stderr)
+    );
+    assert!(text.contains("#compdef xtask"), "{text}");
+}
+
+#[test]
 fn selecting_a_task_does_not_pull_in_its_after_tasks() {
     let repository = repository_with_tasks(AFTER_TASK_FILE);
     let output = run_xtask(repository.path(), &["docs"]);
