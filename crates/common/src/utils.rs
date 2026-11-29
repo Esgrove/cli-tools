@@ -129,6 +129,17 @@ pub fn path_to_string(path: &Path) -> String {
     )
 }
 
+/// Convert given path to a string with forward slash separators for display.
+///
+/// Windows accepts forward slashes, so the result works in Git Bash, `PowerShell`, and cmd alike,
+/// and paths joined from parts with different separators print consistently.
+/// Other platforms return the path unchanged, since a backslash is a valid file name character there.
+#[must_use]
+pub fn path_to_slash_string(path: &Path) -> String {
+    let text = path_to_string(path);
+    if cfg!(windows) { text.replace('\\', "/") } else { text }
+}
+
 /// Convert given path to filename string with invalid Unicode handling.
 #[must_use]
 pub fn path_to_filename_string(path: &Path) -> String {
@@ -759,6 +770,26 @@ mod test_path_strings {
     fn path_to_string_basic() {
         let path = Path::new("test/path/file.txt");
         assert_eq!(path_to_string(path), "test/path/file.txt");
+    }
+
+    #[test]
+    fn path_to_slash_string_keeps_forward_slashes() {
+        let path = Path::new("target/xtask-logs").join("run").join("task.log");
+        assert_eq!(path_to_slash_string(&path), "target/xtask-logs/run/task.log");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_to_slash_string_replaces_backslashes_on_windows() {
+        let path = Path::new(r"C:\Users\name\project\xtask.toml");
+        assert_eq!(path_to_slash_string(path), "C:/Users/name/project/xtask.toml");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn path_to_slash_string_keeps_backslashes_in_unix_file_names() {
+        let path = Path::new(r"dir/name\with\backslashes");
+        assert_eq!(path_to_slash_string(path), r"dir/name\with\backslashes");
     }
 
     #[test]
