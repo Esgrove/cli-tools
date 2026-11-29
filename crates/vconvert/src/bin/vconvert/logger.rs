@@ -81,6 +81,14 @@ impl FileLogger {
         }
     }
 
+    /// Logger writing to a temporary file, which lives as long as the returned handle.
+    #[cfg(test)]
+    pub(crate) fn temporary() -> (tempfile::NamedTempFile, Self) {
+        let log_file = tempfile::NamedTempFile::new().expect("Failed to create temporary log file");
+        let writer = BufWriter::new(log_file.reopen().expect("Failed to reopen temporary log file"));
+        (log_file, Self::from_writer(writer))
+    }
+
     /// Log when starting the program
     pub(crate) fn log_init(&self, config: &Config) {
         self.write_entry(|writer| {
@@ -278,14 +286,6 @@ impl FileLogger {
             )?;
             writeln!(writer, "[{}] END", Self::timestamp())
         });
-    }
-
-    /// Logger writing to a temporary file, which lives as long as the returned handle.
-    #[cfg(test)]
-    pub(crate) fn temporary() -> (tempfile::NamedTempFile, Self) {
-        let log_file = tempfile::NamedTempFile::new().expect("Failed to create temporary log file");
-        let writer = BufWriter::new(log_file.reopen().expect("Failed to reopen temporary log file"));
-        (log_file, Self::from_writer(writer))
     }
 
     /// Write one log entry and flush it, warning once if the log file cannot be written.

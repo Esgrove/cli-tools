@@ -228,6 +228,29 @@ impl ScanCache {
         })
     }
 
+    /// Open the default `cli-tools.db` in read-only mode, returning `Ok(None)` if it does not exist yet.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_read_only() -> Result<Option<Self>> {
+        let path = sqlite::database_path()?;
+        Self::open_read_only_at(&path)
+    }
+
+    /// Open a cache database at `path` in read-only mode, returning `Ok(None)` if `path` does not exist.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
+        let Some(connection) = sqlite::open_read_only_at(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            connection,
+            db_path: Some(path.to_path_buf()),
+        }))
+    }
+
     /// Load every cached video entry into a `HashMap` keyed by full path string.
     ///
     /// # Errors
@@ -520,29 +543,6 @@ impl ScanCache {
             file_hashes_count: self.file_hash_count()?,
             database_size_bytes,
         })
-    }
-
-    /// Open the default `cli-tools.db` in read-only mode, returning `Ok(None)` if it does not exist yet.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_read_only() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
-        Self::open_read_only_at(&path)
-    }
-
-    /// Open a cache database at `path` in read-only mode, returning `Ok(None)` if `path` does not exist.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            connection,
-            db_path: Some(path.to_path_buf()),
-        }))
     }
 
     /// Write pre-fingerprinted video rows inside one `IMMEDIATE` transaction.

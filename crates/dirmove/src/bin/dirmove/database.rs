@@ -69,6 +69,23 @@ impl Database {
         Ok(Self { connection })
     }
 
+    /// Open the database at the default path read-only if it already exists, without creating or mutating anything.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_existing() -> Result<Option<Self>> {
+        let path = sqlite::database_path()?;
+        Self::open_read_only(&path)
+    }
+
+    /// Open an existing database in read-only mode without creating files or running DDL.
+    fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        let Some(connection) = sqlite::open_read_only_at(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self { connection }))
+    }
+
     /// Add or update a directory name in the database.
     pub fn upsert(&self, display_name: &str) -> Result<()> {
         let normalized_name = utils::normalize_name(display_name);
@@ -227,23 +244,6 @@ impl Database {
             .context("Failed to count entries")?;
 
         Ok(count as u64)
-    }
-
-    /// Open the database at the default path read-only if it already exists, without creating or mutating anything.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_existing() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
-        Self::open_read_only(&path)
-    }
-
-    /// Open an existing database in read-only mode without creating files or running DDL.
-    fn open_read_only(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self { connection }))
     }
 }
 
