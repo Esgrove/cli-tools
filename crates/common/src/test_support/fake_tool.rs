@@ -54,8 +54,14 @@ pub fn fake_tool(directory: &Path, name: &str, script: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let launcher = directory.join(format!("{name}.exe"));
-        if !launcher.is_file() {
-            fs::copy(windows_launcher(), &launcher).expect("fake tool launcher should be copied");
+        let built = windows_launcher();
+        // Copy again when the file is missing or was replaced, for example by an unstartable tool.
+        let is_current = fs::metadata(&launcher)
+            .ok()
+            .zip(fs::metadata(built).ok())
+            .is_some_and(|(existing, expected)| existing.len() == expected.len());
+        if !is_current {
+            fs::copy(built, &launcher).expect("fake tool launcher should be copied");
         }
         launcher
     }
@@ -211,5 +217,19 @@ mod test_fake_tool {
 
         assert_eq!(crate::find_command_in("broken", bin.as_os_str()), Some(tool));
         assert!(Command::new("broken").env("PATH", &bin).output().is_err());
+    }
+
+    #[test]
+    fn a_fake_tool_replaces_an_unstartable_one() {
+        let tree = TempTree::new();
+        let bin = tree.dir("bin");
+        unstartable_tool(&bin, "tool");
+        fake_tool(&bin, "tool", "#!/bin/sh\necho started\n");
+
+        let output = Command::new("tool")
+            .env("PATH", &bin)
+            .output()
+            .expect("the fake tool should start");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "started\n");
     }
 }
