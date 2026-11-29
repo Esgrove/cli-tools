@@ -3896,7 +3896,7 @@ mod test_watcher_event_reconciliation {
         let incoming = root.join("incoming");
         fs::create_dir_all(incoming.join("sub")).unwrap();
         fs::write(incoming.join("a.txt"), "alpha").unwrap();
-        fs::write(incoming.join("sub/b.txt"), "beta").unwrap();
+        fs::write(incoming.join("sub").join("b.txt"), "beta").unwrap();
         fs::write(incoming.join("ignored.tmp"), "skip").unwrap();
         fs::write(incoming.join(".hidden"), "skip").unwrap();
 
@@ -3930,7 +3930,7 @@ mod test_watcher_event_reconciliation {
                 .is_some()
         );
         assert!(
-            db.get_file_by_path(&incoming.join("sub/b.txt").to_string_lossy())
+            db.get_file_by_path(&incoming.join("sub").join("b.txt").to_string_lossy())
                 .unwrap()
                 .is_some()
         );
