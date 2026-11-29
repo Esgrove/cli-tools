@@ -246,7 +246,11 @@ impl DirectoryMerger {
 
 /// Reserve the raw destinations under a directory that will move as a whole.
 /// A later source can merge into the new directory without replacing any of its contents.
-fn reserve_directory_contents(source: &Path, target: &Path, reservations: &mut TargetReservations) -> Result<()> {
+pub(super) fn reserve_directory_contents(
+    source: &Path,
+    target: &Path,
+    reservations: &mut TargetReservations,
+) -> Result<()> {
     for entry in WalkDir::new(source).min_depth(1) {
         let entry = entry?;
         reservations.reserve(&target.join(entry.path().strip_prefix(source)?));
