@@ -7,8 +7,12 @@
 # Windows:
 # - Drive letters (e.g., "C:", "D:") use fast NTFS MFT scanning
 # - Specific directories (e.g., "C:\\Users", "D:\\Projects") use MFT scanning with path filtering
-# - Mapped network drives (e.g., "Z:") attempt MFT first and fall back to directory walking
+# - Mapped network drives (e.g., "Z:") use directory walking and the file watcher,
+#   also when their server reports NTFS as Samba does by default
 # - UNC paths (e.g., "\\\\server\\share") use directory walking
+# - An elevated daemon runs in its own logon session and may not reach a UNC path that your session reaches,
+#   so check the path from an elevated shell and configure the mapped drive letter when it fails
+# - A share whose server rejects change notifications is only updated by the periodic scan
 # - If empty on Windows, all available local NTFS drives are auto-detected (network drives are never auto-detected)
 #
 # macOS and Linux:
@@ -35,9 +39,8 @@ exclude = [
 
 # Manual path mappings from UNC prefix to mapped drive letter.
 # Each entry is a [unc_prefix, drive_letter] pair.
-# Used by the CLI to display search results with mapped drive letter paths
-# instead of UNC paths. The database always stores the real UNC paths
-# so the daemon can access them from an elevated process.
+# Used by the CLI to display indexed UNC paths with the mapped drive letter instead.
+# The database stores every path in the form it is configured.
 #
 # Auto-detection via Win32 API is attempted first for drive letters in the configured paths.
 # Manual mappings here take priority over auto-detected ones.
