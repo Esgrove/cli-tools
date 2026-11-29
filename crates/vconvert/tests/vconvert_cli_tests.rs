@@ -216,6 +216,10 @@ case "$*" in
     *'-select_streams s '*)
         /usr/bin/awk -F= '/^subtitle=/ {printf "%d,%s\n", NR, $2}' "$last"
         exit 0;;
+    *'stream=index,codec_type:stream_tags=language'*)
+        printf '0,video\n'
+        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,subtitle,%s\n", NR, $2}' "$last"
+        exit 0;;
     *csv=p=0*) exit 0;;
 esac
 codec=h264; /usr/bin/grep -q hevc "$last" && codec=hevc
@@ -353,6 +357,26 @@ fn movie_remux_keeps_compatible_embedded_subtitles() {
     assert!(final_output.exists());
     assert!(!original.exists());
     assert_eq!(fs::read_to_string(final_output).unwrap(), "hevc\nsubtitle=eng\n");
+}
+
+#[test]
+fn movie_mode_reprocesses_a_converted_file_only_for_unwanted_embedded_subtitles() {
+    let sandbox = Sandbox::new(MOVIE_FFMPEG);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+    let kept = sandbox.videos().join("Kept.x265.mkv");
+    let cleaned = sandbox.videos().join("Cleaned.x265.mkv");
+    fs::write(&kept, b"hevc original video\nsubtitle=eng\nsubtitle=FIN\n").unwrap();
+    fs::write(&cleaned, b"hevc original video\nsubtitle=eng\nsubtitle=ger\n").unwrap();
+
+    let output = sandbox.run(&["--movie", "--delete"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(file_names(&sandbox.videos()), ["Cleaned.x265.mkv", "Kept.x265.mkv"]);
+    assert_eq!(
+        fs::read_to_string(kept).unwrap(),
+        "hevc original video\nsubtitle=eng\nsubtitle=FIN\n"
+    );
+    assert_eq!(fs::read_to_string(cleaned).unwrap(), "hevc\nsubtitle=eng\n");
 }
 
 #[test]
