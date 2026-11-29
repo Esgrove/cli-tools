@@ -25,6 +25,8 @@ const KNOWN_RESOLUTIONS: &[(u32, u32)] = &[
     (3840, 2160),
 ];
 const FUZZY_RESOLUTIONS: [ResolutionMatch; KNOWN_RESOLUTIONS.len()] = precalculate_fuzzy_resolutions();
+/// Dimension values with the three or four digits that `RE_FULL_RESOLUTION` matches.
+const FULL_RESOLUTION_DIMENSION_RANGE: std::ops::RangeInclusive<u32> = 100..=9999;
 
 /// Regex pattern for detecting full dimension resolution formats in filenames.
 ///
@@ -265,6 +267,42 @@ impl Resolution {
         };
         let regex = Regex::new(&pattern)?;
         Ok(Cow::Owned(regex))
+    }
+
+    /// Remove every full dimension format of this resolution from `name`.
+    ///
+    /// Removes the same matches as `dimension_regex`,
+    /// in either orientation and with the optional "Vertical" prefix.
+    /// Returns the name borrowed when nothing was removed.
+    ///
+    /// When both dimensions have three or four digits, every match is also a `full_resolution_regex` match,
+    /// so a name without any full resolution skips compiling the regex of an uncached resolution.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cli_tools_media::Resolution;
+    ///
+    /// let resolution = Resolution::new(1920, 800);
+    /// let cleaned = resolution.remove_dimensions("clip.800x1920.mp4").expect("Failed to create regex");
+    /// assert_eq!(cleaned, "clip..mp4");
+    /// assert_eq!(resolution.remove_dimensions("clip.mp4").expect("Failed to create regex"), "clip.mp4");
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the regex pattern cannot be compiled (should be rare).
+    pub fn remove_dimensions<'a>(&self, name: &'a str) -> anyhow::Result<Cow<'a, str>> {
+        let full_resolution_digits = FULL_RESOLUTION_DIMENSION_RANGE.contains(&self.width)
+            && FULL_RESOLUTION_DIMENSION_RANGE.contains(&self.height);
+        if full_resolution_digits && !RE_FULL_RESOLUTION.is_match(name) {
+            return Ok(Cow::Borrowed(name));
+        }
+        let regex = self.dimension_regex()?;
+        match regex.replace_all(name, "") {
+            Cow::Borrowed(_) => Ok(Cow::Borrowed(name)),
+            Cow::Owned(cleaned) => Ok(Cow::Owned(cleaned)),
+        }
     }
 
     /// Return a human-readable resolution label like `1080p` or `Vertical.720p`.
@@ -1561,5 +1599,60 @@ mod test_dimension_regex {
             assert!(regex.is_match(&wxh), "Resolution {width}x{height} should match {wxh}");
             assert!(regex.is_match(&hxw), "Resolution {width}x{height} should match {hxw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod test_remove_dimensions {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn removes_non_standard_resolution_in_both_orientations() {
+        let resolution = Resolution::new(1920, 800);
+        assert_eq!(resolution.remove_dimensions("clip.1920x800.mp4").unwrap(), "clip..mp4");
+        assert_eq!(resolution.remove_dimensions("clip.800x1920.mp4").unwrap(), "clip..mp4");
+        assert_eq!(resolution.remove_dimensions("clip.Vertical.800X1920").unwrap(), "clip.");
+    }
+
+    #[test]
+    fn name_without_dimensions_is_borrowed_unchanged() {
+        let resolution = Resolution::new(1920, 800);
+        let cleaned = resolution.remove_dimensions("clip.1080p.x265").unwrap();
+        assert!(matches!(cleaned, Cow::Borrowed("clip.1080p.x265")));
+    }
+
+    #[test]
+    fn other_full_resolution_is_kept() {
+        let resolution = Resolution::new(1920, 800);
+        let cleaned = resolution.remove_dimensions("clip.2560x1440").unwrap();
+        assert!(matches!(cleaned, Cow::Borrowed("clip.2560x1440")));
+        let known = Resolution::new(1920, 1080);
+        assert_eq!(
+            known.remove_dimensions("clip.2560x1440.1080x1920").unwrap(),
+            "clip.2560x1440."
+        );
+    }
+
+    #[test]
+    fn dimensions_outside_three_or_four_digits_are_removed() {
+        let wide = Resolution::new(15360, 8640);
+        assert_eq!(wide.remove_dimensions("clip.15360x8640.mp4").unwrap(), "clip..mp4");
+        let tiny = Resolution::new(64, 48);
+        assert_eq!(tiny.remove_dimensions("clip.48x64.mp4").unwrap(), "clip..mp4");
+    }
+
+    #[test]
+    fn embedded_numbers_are_not_removed() {
+        let resolution = Resolution::new(1920, 800);
+        assert_eq!(
+            resolution.remove_dimensions("clip.11920x800").unwrap(),
+            "clip.11920x800"
+        );
+        assert_eq!(
+            resolution.remove_dimensions("clip.1920x8000").unwrap(),
+            "clip.1920x8000"
+        );
     }
 }

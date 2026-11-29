@@ -178,6 +178,45 @@ fn bench_dimension_regex_matching(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark removing a resolution's dimensions from file names.
+///
+/// The non-standard 1920x800 resolution has no cached regex,
+/// so a name without any full resolution shows the cost of compiling one on demand.
+fn bench_remove_dimensions(c: &mut Criterion) {
+    let mut group = c.benchmark_group("resolution/remove_dimensions");
+
+    let cases = [
+        (
+            "uncached_1920x800_without_dimensions",
+            Resolution::new(1920, 800),
+            "Some.Clip.Name.2024.x265.mp4",
+        ),
+        (
+            "uncached_1920x800_with_dimensions",
+            Resolution::new(1920, 800),
+            "Some.Clip.Name.800x1920.x265.mp4",
+        ),
+        (
+            "uncached_1920x800_other_dimensions",
+            Resolution::new(1920, 800),
+            "Some.Clip.Name.2560x1440.mp4",
+        ),
+        (
+            "cached_1920x1080_without_dimensions",
+            Resolution::new(1920, 1080),
+            "Some.Clip.Name.2024.x265.mp4",
+        ),
+    ];
+
+    for (name, resolution, filename) in &cases {
+        group.bench_with_input(BenchmarkId::new("remove", name), filename, |b, filename| {
+            b.iter(|| black_box(resolution.remove_dimensions(filename).expect("should create regex")));
+        });
+    }
+
+    group.finish();
+}
+
 /// Benchmark resolution utility methods.
 fn bench_resolution_utilities(c: &mut Criterion) {
     let mut group = c.benchmark_group("resolution/utilities");
@@ -243,6 +282,7 @@ criterion_group!(
     bench_dimension_regex,
     bench_static_regexes,
     bench_dimension_regex_matching,
+    bench_remove_dimensions,
     bench_resolution_utilities,
     bench_label_batch,
 );
