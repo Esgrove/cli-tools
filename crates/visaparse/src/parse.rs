@@ -334,17 +334,17 @@ fn get_xml_files<P: AsRef<Path>>(root: P) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !cli_tools_common::should_skip_entry(e))
+        .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
         .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_type().is_file())
+        .filter(|entry| entry.file_type().is_file())
         .map(walkdir::DirEntry::into_path)
         .filter(|path| is_xml_path(path))
         .collect();
 
-    files.sort_by(|a, b| {
-        let a_str = a.to_string_lossy().to_lowercase();
-        let b_str = b.to_string_lossy().to_lowercase();
-        a_str.cmp(&b_str)
+    files.sort_by(|left, right| {
+        let left_lower = left.to_string_lossy().to_lowercase();
+        let right_lower = right.to_string_lossy().to_lowercase();
+        left_lower.cmp(&right_lower)
     });
     files
 }
@@ -353,7 +353,7 @@ fn get_xml_files<P: AsRef<Path>>(root: P) -> Vec<PathBuf> {
 fn parse_files(root: &Path, files: Vec<PathBuf>, verbose: bool) -> Result<Vec<VisaItem>> {
     let mut result: Vec<VisaItem> = Vec::new();
     let num_files = files.len();
-    let digits = num_files.checked_ilog10().map_or(1, |d| d as usize + 1);
+    let digits = num_files.checked_ilog10().map_or(1, |magnitude| magnitude as usize + 1);
 
     for (number, file) in files.into_iter().enumerate() {
         print!(
@@ -432,7 +432,7 @@ fn calculate_totals_for_each_name(items: &[VisaItem]) -> Vec<(String, f64)> {
     }
     let mut totals_vec: Vec<(String, f64)> = totals.into_iter().collect();
     // Sort the vector in descending order based on the sum, with deterministic name tie-breaker.
-    totals_vec.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    totals_vec.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     totals_vec
 }
 

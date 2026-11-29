@@ -236,10 +236,10 @@ fn find_files_with_rx_duplicate_suffix(root: &Path, recurse: bool) -> Vec<PathBu
     };
     let mut files: Vec<PathBuf> = walker
         .into_iter()
-        .filter_entry(|e| !should_skip_entry(e))
+        .filter_entry(|entry| !should_skip_entry(entry))
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().file_stem().is_some_and(stem_ends_with_rx_suffix))
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| entry.path().file_stem().is_some_and(stem_ends_with_rx_suffix))
         .map(walkdir::DirEntry::into_path)
         .collect();
     files.sort();

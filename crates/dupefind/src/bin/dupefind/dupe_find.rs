@@ -48,18 +48,18 @@ impl DupeFind {
             user_config
                 .default_paths
                 .iter()
-                .map(|p| cli_tools_common::resolve_required_input_path(p))
+                .map(|path| cli_tools_common::resolve_required_input_path(path))
                 .collect::<anyhow::Result<Vec<_>>>()?
         } else if !args.paths.is_empty() {
             args.paths
                 .iter()
-                .map(|p| cli_tools_common::resolve_required_input_path(p))
+                .map(|path| cli_tools_common::resolve_required_input_path(path))
                 .collect::<anyhow::Result<Vec<_>>>()?
         } else if !user_config.paths.is_empty() {
             user_config
                 .paths
                 .iter()
-                .map(|p| cli_tools_common::resolve_required_input_path(p))
+                .map(|path| cli_tools_common::resolve_required_input_path(path))
                 .collect::<anyhow::Result<Vec<_>>>()?
         } else {
             vec![cli_tools_common::resolve_input_path(None)?]
@@ -152,7 +152,7 @@ impl DupeFind {
 
         for group in &duplicates {
             println!("\n{}:", group.display_name().cyan());
-            for file in group.files.iter().sorted_by_key(|f| &f.path) {
+            for file in group.files.iter().sorted_by_key(|file| &file.path) {
                 let relative = cli_tools_common::path_to_string_relative(&file.path);
                 let highlighted_filename = format_filename_with_highlight(&file.filename, file.pattern_match);
                 let display = match Path::new(&relative).parent() {
@@ -240,7 +240,7 @@ impl DupeFind {
                     && entry.file_name().eq_ignore_ascii_case("Duplicates"))
             })
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
+            .filter(|entry| entry.file_type().is_file())
             .filter_map(|entry| {
                 let path = entry.path();
                 let extension = cli_tools_common::path_to_file_extension_string(path);

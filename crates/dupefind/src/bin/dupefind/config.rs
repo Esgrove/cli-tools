@@ -96,7 +96,7 @@ impl Config {
         let ignore_matches: Vec<String> = user_config
             .ignore_matches
             .into_iter()
-            .map(|s| s.to_lowercase())
+            .map(|pattern| pattern.to_lowercase())
             .collect();
 
         // Combine patterns from config and CLI
@@ -114,9 +114,9 @@ impl Config {
         // Compile regex patterns
         let patterns: Vec<Regex> = pattern_strings
             .iter()
-            .map(|p| Regex::new(p))
+            .map(|pattern| Regex::new(pattern))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!("Invalid regex pattern: {e}"))?;
+            .map_err(|error| anyhow::anyhow!("Invalid regex pattern: {error}"))?;
 
         // CLI extensions override config extensions when supplied.
         // Otherwise use config or defaults.

@@ -154,7 +154,7 @@ impl FileLogger {
                 info.height,
                 info.bitrate_kbps as f64 / 1000.0,
                 info.frames_per_second,
-                quality_level.map_or_else(String::new, |q| format!(" | Level: {q}"))
+                quality_level.map_or_else(String::new, |level| format!(" | Level: {level}"))
             )
         });
     }
@@ -177,7 +177,7 @@ impl FileLogger {
                 file_index,
                 file_path.display(),
                 cli_tools_common::format_duration(duration),
-                stats.map_or(String::new(), |s| format!(" | {s}"))
+                stats.map_or(String::new(), |stats_text| format!(" | {stats_text}"))
             )
         });
     }

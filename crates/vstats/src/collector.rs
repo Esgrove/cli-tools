@@ -193,17 +193,17 @@ const fn should_list_files(verbose: bool, probed_count: usize) -> bool {
 
 /// Sort probed files by duration and then by pixel count, longest and largest first.
 fn sort_for_listing(probed_files: &mut [ProbedFile]) {
-    probed_files.sort_by(|a, b| {
-        let duration_cmp = b
+    probed_files.sort_by(|left, right| {
+        let duration_cmp = right
             .info
             .duration
             .unwrap_or(0.0)
-            .total_cmp(&a.info.duration.unwrap_or(0.0));
+            .total_cmp(&left.info.duration.unwrap_or(0.0));
 
         duration_cmp.then_with(|| {
-            let pixels_b = b.info.resolution.map_or(0, |r| r.pixel_count());
-            let pixels_a = a.info.resolution.map_or(0, |r| r.pixel_count());
-            pixels_b.cmp(&pixels_a)
+            let right_pixels = right.info.resolution.map_or(0, |resolution| resolution.pixel_count());
+            let left_pixels = left.info.resolution.map_or(0, |resolution| resolution.pixel_count());
+            right_pixels.cmp(&left_pixels)
         })
     });
 }

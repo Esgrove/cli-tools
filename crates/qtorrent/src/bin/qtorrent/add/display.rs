@@ -316,7 +316,7 @@ impl QTorrent {
                     if formatted == filename {
                         return None;
                     }
-                    let parent = path.parent().and_then(|p| p.to_str()).unwrap_or("");
+                    let parent = path.parent().and_then(|parent| parent.to_str()).unwrap_or("");
                     if parent.is_empty() {
                         Some(formatted)
                     } else {

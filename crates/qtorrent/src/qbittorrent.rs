@@ -711,11 +711,11 @@ fn build_base_url(host: &str, port: u16) -> String {
         let has_explicit_port = if authority.starts_with('[') {
             authority
                 .rsplit_once("]:")
-                .is_some_and(|(_, port_str)| !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()))
+                .is_some_and(|(_, port_str)| !port_str.is_empty() && port_str.bytes().all(|byte| byte.is_ascii_digit()))
         } else {
             authority
                 .rsplit_once(':')
-                .is_some_and(|(_, port_str)| !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()))
+                .is_some_and(|(_, port_str)| !port_str.is_empty() && port_str.bytes().all(|byte| byte.is_ascii_digit()))
         };
         if has_explicit_port {
             format!("{scheme}://{authority}{path_suffix}")

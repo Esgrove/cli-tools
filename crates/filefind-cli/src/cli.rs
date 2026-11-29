@@ -88,7 +88,7 @@ pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
 
     // Sort by the specified field
     match sort_by {
-        VolumeSortBy::Name => volume_data.sort_by(|a, b| a.mount_label.cmp(&b.mount_label)),
+        VolumeSortBy::Name => volume_data.sort_by(|left, right| left.mount_label.cmp(&right.mount_label)),
         VolumeSortBy::Size => volume_data.sort_by_key(|volume| Reverse(volume.total_size_bytes)),
         VolumeSortBy::Files => volume_data.sort_by_key(|volume| Reverse(volume.file_count)),
     }
@@ -661,10 +661,10 @@ fn display_info(
         // Sort directories by size if requested
         let mut sorted_dirs: Vec<_> = directories.to_vec();
         if matches!(config.sort_by, SortBy::Size) {
-            sorted_dirs.sort_by(|a, b| {
-                let size_a = dir_sizes.get(&a.full_path).copied().unwrap_or(0);
-                let size_b = dir_sizes.get(&b.full_path).copied().unwrap_or(0);
-                size_b.cmp(&size_a)
+            sorted_dirs.sort_by(|left, right| {
+                let left_size = dir_sizes.get(&left.full_path).copied().unwrap_or(0);
+                let right_size = dir_sizes.get(&right.full_path).copied().unwrap_or(0);
+                right_size.cmp(&left_size)
             });
         }
 
@@ -762,7 +762,7 @@ fn entry_matches_drives(full_path: &str, drives: &[String]) -> bool {
             drive
                 .chars()
                 .next()
-                .is_some_and(|c| c.to_ascii_uppercase() == drive_char)
+                .is_some_and(|character| character.to_ascii_uppercase() == drive_char)
         })
     })
 }

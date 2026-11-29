@@ -255,7 +255,7 @@ impl RunSummary {
     /// Return `true` if no task failed.
     #[must_use]
     pub fn is_success(&self) -> bool {
-        !self.reports.iter().any(|r| r.outcome.is_failure())
+        !self.reports.iter().any(|report| report.outcome.is_failure())
     }
 }
 

@@ -156,7 +156,7 @@ impl DotFormat<'_> {
             let skip_reorder = self.config.prefix.as_ref().is_some_and(|prefix| {
                 new_name
                     .strip_prefix(prefix)
-                    .map(|s| s.strip_prefix('.').unwrap_or(s))
+                    .map(|rest| rest.strip_prefix('.').unwrap_or(rest))
                     .is_some_and(Self::starts_with_five_or_more_digits)
             });
 

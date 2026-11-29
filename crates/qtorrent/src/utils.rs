@@ -195,7 +195,7 @@ pub fn extract_file_extension(name: &str) -> Option<String> {
     let ext = Path::new(name).extension()?.to_string_lossy().to_lowercase();
 
     // If the extension is purely numeric, it's likely part of a date, not a real extension
-    if ext.chars().all(|c| c.is_ascii_digit()) {
+    if ext.chars().all(|character| character.is_ascii_digit()) {
         return None;
     }
 
