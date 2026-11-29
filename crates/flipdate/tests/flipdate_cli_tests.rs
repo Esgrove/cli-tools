@@ -216,3 +216,31 @@ fn renames_move_the_entries_of_an_existing_filefind_index() {
     assert!(tree.exists("media/Song 2021.05.01.mp3"));
     assert_eq!(index.indexed_paths(), vec!["Report 2020.12.31.txt"]);
 }
+
+#[test]
+fn directory_dryrun_reports_two_directories_flipping_to_the_same_name() {
+    let tree = TempTree::new();
+    tree.file_with("media/Trip 31.12.2020/a.jpg", "a");
+    tree.file_with("media/31.12.2020 Trip/b.jpg", "b");
+    let before = tree.snapshot();
+
+    let dryrun = run_flipdate(&tree, &["media", "--dir", "--print"]);
+    let real = TempTree::new();
+    real.file_with("media/Trip 31.12.2020/a.jpg", "a");
+    real.file_with("media/31.12.2020 Trip/b.jpg", "b");
+    let real_output = run_flipdate(&real, &["media", "--dir"]);
+
+    assert!(dryrun.status.success(), "{dryrun:?}");
+    assert_eq!(tree.snapshot(), before);
+    let preview = format!("{}{}", stdout(&dryrun), String::from_utf8_lossy(&dryrun.stderr));
+    let result = format!(
+        "{}{}",
+        stdout(&real_output),
+        String::from_utf8_lossy(&real_output.stderr)
+    );
+    assert!(result.contains("already exists"), "{result}");
+    assert!(
+        preview.contains("already exists"),
+        "the dry run should report the collision the real run hits:\n{preview}"
+    );
+}
