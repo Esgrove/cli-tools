@@ -24,8 +24,10 @@ static RE_COLUMN_LIMIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*ColumnLimit:\s*(\d+)").expect("Invalid ColumnLimit regex"));
 
 /// Matches a markdownlint `line_length` setting in JSON or YAML.
+///
+/// The key must start a word, so `code_block_line_length` and `heading_line_length` do not match.
 static RE_LINE_LENGTH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""?line_length"?\s*[:=]\s*(\d+)"#).expect("Invalid line_length regex"));
+    LazyLock::new(|| Regex::new(r#"(?:^|[^\w])"?line_length"?\s*[:=]\s*(\d+)"#).expect("Invalid line_length regex"));
 
 /// Outcome of checking one `.editorconfig` file for a matching `max_line_length` setting.
 enum EditorConfigWidth {
@@ -801,6 +803,23 @@ mod test_prettier_clang_markdownlint {
         assert_eq!(result.width, 80);
         assert_eq!(result.file, config);
         assert_eq!(result.key, "line_length");
+    }
+
+    #[test]
+    fn markdownlint_reads_line_length_rather_than_the_code_block_or_heading_length() {
+        let root = temp_root();
+        for content in [
+            "{\"MD013\": {\"code_block_line_length\": 200, \"line_length\": 80}}\n",
+            "{\"MD013\": {\"heading_line_length\": 120, \"line_length\": 80}}\n",
+            "MD013:\n  code_block_line_length: 200\n  line_length: 80\n",
+        ] {
+            write_file(root.path(), ".markdownlint.json", content);
+            let markdown_file = file_path(root.path(), "a.md");
+
+            let result = discover_width(&markdown_file, FileKind::Markdown).expect("expected a width");
+
+            assert_eq!(result.width, 80, "{content}");
+        }
     }
 
     #[test]
