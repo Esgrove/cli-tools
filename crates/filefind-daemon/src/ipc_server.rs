@@ -8,8 +8,6 @@
 // The Windows named pipe server calls raw Win32 APIs throughout this module.
 #![allow(unsafe_code)]
 
-#[cfg(windows)]
-use std::ffi::OsStr;
 #[cfg(not(windows))]
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 #[cfg(not(windows))]
@@ -31,14 +29,14 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
 #[cfg(windows)]
 use windows::Win32::Security::{
     InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
     SetSecurityDescriptorDacl,
 };
 #[cfg(windows)]
-use windows::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX};
 #[cfg(windows)]
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE,
@@ -222,8 +220,7 @@ impl IpcServer {
 
         #[cfg(windows)]
         {
-            let _ = ready_sender.send(Ok(()));
-            self.run_windows_blocking();
+            self.run_windows_blocking(ready_sender);
         }
 
         #[cfg(not(windows))]
@@ -240,108 +237,135 @@ impl IpcServer {
     }
 
     /// Run the IPC server on Windows using named pipes (blocking version).
+    ///
+    /// The first pipe instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` before readiness is reported,
+    /// so clients can connect as soon as the spawn returns,
+    /// and a second daemon fails to start instead of silently sharing the pipe name.
+    /// The next instance is created before a connected client is served,
+    /// so clients never find the pipe missing between connections.
     #[cfg(windows)]
-    fn run_windows_blocking(&self) {
+    fn run_windows_blocking(&self, ready_sender: &SyncSender<Result<()>>) {
         let pipe_path = self.effective_pipe_path();
-        let pipe_path_wide: Vec<u16> = OsStr::new(pipe_path.to_str().unwrap_or(r"\\.\pipe\filefind-daemon"))
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let pipe_path_wide: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
 
         // Create a permissive security descriptor so non-elevated processes
         // (CLI, tray app) can connect when the daemon runs elevated.
         let mut security_descriptor = SECURITY_DESCRIPTOR::default();
-        let security_attributes: SECURITY_ATTRIBUTES =
-            match Self::create_permissive_security_attributes(&mut security_descriptor) {
-                Ok(sa) => sa,
-                Err(error) => {
-                    error!("Failed to create pipe security attributes: {error}");
-                    return;
-                }
-            };
+        let security_attributes = match Self::create_permissive_security_attributes(&mut security_descriptor) {
+            Ok(attributes) => attributes,
+            Err(error) => {
+                error!("Failed to create pipe security attributes: {error}");
+                let _ = ready_sender.send(Err(error));
+                return;
+            }
+        };
+
+        let mut pipe_handle = match create_pipe_instance(&pipe_path_wide, &security_attributes, true) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let error = error.context(format!(
+                    "Failed to create IPC pipe {}, another daemon may already be running",
+                    pipe_path.display()
+                ));
+                error!("{error:#}");
+                let _ = ready_sender.send(Err(error));
+                return;
+            }
+        };
 
         info!("IPC server listening on: {}", pipe_path.display());
+        let _ = ready_sender.send(Ok(()));
 
         loop {
             if self.shutdown.load(Ordering::Relaxed) {
-                info!("IPC server shutting down");
                 break;
-            }
-
-            // Create named pipe instance with permissive security
-            // so non-elevated clients can connect when the daemon runs with admin privileges.
-            // SAFETY: CreateNamedPipeW is safe with valid parameters.
-            let pipe_handle = unsafe {
-                CreateNamedPipeW(
-                    windows::core::PCWSTR(pipe_path_wide.as_ptr()),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                    PIPE_UNLIMITED_INSTANCES,
-                    4096,
-                    4096,
-                    0,
-                    Some((&raw const security_attributes).cast()),
-                )
-            };
-
-            if pipe_handle == INVALID_HANDLE_VALUE {
-                error!("Failed to create named pipe");
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                continue;
             }
 
             // Wait for a client to connect (blocking)
-            // SAFETY: ConnectNamedPipe is safe with valid handle
+            // SAFETY: ConnectNamedPipe is safe with a valid pipe handle.
             let connected = unsafe { ConnectNamedPipe(pipe_handle, None) };
 
-            if connected.is_err() && !self.shutdown.load(Ordering::Relaxed) {
-                // Check if it's ERROR_PIPE_CONNECTED (client already connected)
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(535) {
-                    // ERROR_PIPE_CONNECTED
-                    warn!("ConnectNamedPipe failed: {}", error);
-                    // SAFETY: CloseHandle is safe with valid handle
-                    unsafe {
-                        let _ = CloseHandle(pipe_handle);
-                    }
-                    continue;
-                }
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
             }
 
-            if self.shutdown.load(Ordering::Relaxed) {
-                // SAFETY: CloseHandle is safe with valid handle
-                unsafe {
-                    let _ = CloseHandle(pipe_handle);
-                }
-                break;
+            // ERROR_PIPE_CONNECTED means a client connected between creation and the wait, which is a success.
+            if let Err(error) = connected
+                && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+            {
+                warn!("ConnectNamedPipe failed: {error}");
+                close_pipe_handle(pipe_handle);
+                let Some(handle) = self.recreate_pipe_instance(&pipe_path_wide, &security_attributes) else {
+                    return;
+                };
+                pipe_handle = handle;
+                continue;
             }
 
             debug!("Client connected to IPC server");
 
-            // Handle the client connection
-            let raw_handle = pipe_handle.0 as RawHandle;
+            // Create the next instance before serving this client, so a client connecting meanwhile finds the pipe.
+            let next_handle = create_pipe_instance(&pipe_path_wide, &security_attributes, false);
 
-            // SAFETY: We own this handle and will manage its lifetime
-            let file = unsafe { std::fs::File::from_raw_handle(raw_handle) };
+            self.serve_windows_client(pipe_handle);
 
-            if let Err(error) = self.handle_windows_client_sync(&file) {
-                warn!("Error handling client: {}", error);
+            pipe_handle = match next_handle {
+                Ok(handle) => handle,
+                Err(error) => {
+                    warn!("Failed to create next IPC pipe instance: {error:#}");
+                    let Some(handle) = self.recreate_pipe_instance(&pipe_path_wide, &security_attributes) else {
+                        return;
+                    };
+                    handle
+                }
+            };
+        }
+
+        info!("IPC server shutting down");
+        close_pipe_handle(pipe_handle);
+    }
+
+    /// Serve one connected named pipe client, then flush, disconnect, and close its pipe instance.
+    #[cfg(windows)]
+    fn serve_windows_client(&self, pipe_handle: HANDLE) {
+        let raw_handle = pipe_handle.0 as RawHandle;
+
+        // SAFETY: The pipe handle is valid and is taken back with into_raw_handle below,
+        // so the File never closes it.
+        let file = unsafe { std::fs::File::from_raw_handle(raw_handle) };
+
+        if let Err(error) = self.handle_windows_client_sync(&file) {
+            warn!("Error handling client: {}", error);
+        }
+
+        let _ = file.into_raw_handle();
+
+        // SAFETY: FlushFileBuffers and DisconnectNamedPipe are safe with a valid pipe handle.
+        unsafe {
+            let _ = FlushFileBuffers(pipe_handle);
+            let _ = DisconnectNamedPipe(pipe_handle);
+        }
+        close_pipe_handle(pipe_handle);
+    }
+
+    /// Retry creating a pipe instance once per second until it succeeds or shutdown is requested.
+    #[cfg(windows)]
+    fn recreate_pipe_instance(
+        &self,
+        pipe_path_wide: &[u16],
+        security_attributes: &SECURITY_ATTRIBUTES,
+    ) -> Option<HANDLE> {
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                info!("IPC server shutting down");
+                return None;
             }
-
-            // Flush the pipe
-            // SAFETY: FlushFileBuffers is safe with valid handle
-            unsafe {
-                let _ = FlushFileBuffers(pipe_handle);
-            }
-
-            // Take back the raw handle without closing it
-            let _ = file.into_raw_handle();
-
-            // Disconnect and close pipe
-            // SAFETY: DisconnectNamedPipe and CloseHandle are safe with valid handle
-            unsafe {
-                let _ = DisconnectNamedPipe(pipe_handle);
-                let _ = CloseHandle(pipe_handle);
+            match create_pipe_instance(pipe_path_wide, security_attributes, false) {
+                Ok(handle) => return Some(handle),
+                Err(error) => {
+                    error!("Failed to create named pipe: {error:#}");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
             }
         }
     }
@@ -596,6 +620,51 @@ pub fn spawn_ipc_server_with_path(
         .context("IPC server thread exited before reporting readiness")??;
 
     Ok(command_receiver)
+}
+
+/// Create one named pipe instance at `pipe_path_wide` with the given security attributes.
+///
+/// With `first_instance`, creation fails when any process already owns an instance of the pipe.
+#[cfg(windows)]
+fn create_pipe_instance(
+    pipe_path_wide: &[u16],
+    security_attributes: &SECURITY_ATTRIBUTES,
+    first_instance: bool,
+) -> Result<HANDLE> {
+    /// Size of the pipe input and output buffers in bytes.
+    const PIPE_BUFFER_SIZE: u32 = 4096;
+
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
+    // SAFETY: The path is a NUL terminated wide string and the security attributes outlive the call.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            windows::core::PCWSTR(pipe_path_wide.as_ptr()),
+            open_mode,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER_SIZE,
+            PIPE_BUFFER_SIZE,
+            0,
+            Some(std::ptr::from_ref(security_attributes)),
+        )
+    };
+    if handle.is_invalid() {
+        return Err(anyhow::Error::new(std::io::Error::last_os_error()).context("CreateNamedPipeW failed"));
+    }
+    Ok(handle)
+}
+
+/// Close a named pipe handle owned by the server.
+#[cfg(windows)]
+fn close_pipe_handle(pipe_handle: HANDLE) {
+    // SAFETY: The caller owns the handle and never uses it after this call.
+    unsafe {
+        let _ = CloseHandle(pipe_handle);
+    }
 }
 
 /// Acquire an exclusive lifetime lock, recover only a stale socket, and bind `socket_path` with `0600` permissions.
@@ -1607,6 +1676,29 @@ mod tests {
 
         let client = test_client(&pipe_path);
         assert!(client.is_daemon_running(), "Daemon should appear running");
+
+        stop_test_server(&shutdown, &pipe_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_integration_second_server_on_same_pipe_is_rejected() {
+        let (pipe_path, _state, shutdown, _receiver) = start_test_server("duplicate_pipe");
+
+        let duplicate = spawn_ipc_server_with_path(
+            Arc::new(IpcServerState::new()),
+            Arc::new(AtomicBool::new(false)),
+            Some(pipe_path.clone()),
+        );
+        assert!(duplicate.is_err(), "A second server must not share the pipe");
+
+        let client = test_client(&pipe_path);
+        for _ in 0..5 {
+            assert!(
+                client.is_daemon_running(),
+                "Back-to-back clients should always find the pipe"
+            );
+        }
 
         stop_test_server(&shutdown, &pipe_path);
     }

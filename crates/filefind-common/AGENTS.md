@@ -46,6 +46,7 @@ The other filefind crates have their own `AGENTS.md`:
 - The client in `ipc.rs` is used by the tray app and daemon CLI subcommands.
   The server lives in `crates/filefind-daemon/src/ipc_server.rs`
   and holds an exclusive lock file for the daemon lifetime on Unix.
+  On Windows it creates the first pipe instance exclusively, so a second daemon fails to start.
 
 ## Configuration
 

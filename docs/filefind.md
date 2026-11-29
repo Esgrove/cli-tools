@@ -240,6 +240,8 @@ On Unix, `filefindd` creates its private socket directory with mode `0700`,
 restricts the socket file to mode `0600`,
 and holds an exclusive lock file next to the socket for the lifetime of the daemon
 so a second instance cannot replace a live daemon's socket.
+On Windows, `filefindd` creates the first instance of its named pipe exclusively,
+so a second instance fails to start instead of sharing the pipe with a live daemon.
 
 ## Configuration
 
