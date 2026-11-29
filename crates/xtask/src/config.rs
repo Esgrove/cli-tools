@@ -33,8 +33,10 @@ pub const RESERVED_LONG_FLAGS: &[&str] = &[
     "version",
 ];
 
-/// Platforms a flag can be limited to with `platforms`.
-const PLATFORMS: &[&str] = &["macos", "linux", "windows"];
+/// Platforms a flag or task can be limited to with `platforms`, where `unix` covers both macOS and Linux.
+///
+/// Each name is also a built-in condition with the same meaning.
+const PLATFORMS: &[&str] = &["macos", "linux", "windows", "unix"];
 
 /// Names of the subcommands, which cannot be used as task IDs or group names.
 const SUBCOMMANDS: &[&str] = &["completion", "list"];
@@ -116,7 +118,8 @@ pub struct FlagConfig {
     /// Flags that must also be on when this one is.
     #[serde(default)]
     pub requires: Vec<String>,
-    /// Platforms the flag is supported on (`macos`, `linux`, `windows`), empty for all.
+    /// Platforms the flag is supported on (`macos`, `linux`, `windows`, or `unix` for both macOS and Linux),
+    /// empty for all.
     #[serde(default)]
     pub platforms: Vec<String>,
 }
@@ -192,6 +195,11 @@ pub struct TaskConfig {
     pub groups: Vec<String>,
     /// Condition expression that must hold for this task to be included (default: always).
     pub when: Option<String>,
+    /// Platforms the task runs on (`macos`, `linux`, `windows`, or `unix` for both macOS and Linux), empty for all.
+    ///
+    /// On other platforms the task is left out like a task whose `when` condition is off.
+    #[serde(default)]
+    pub platforms: Vec<String>,
     /// Project flags the task reads while it runs, besides the ones its `when` names,
     /// for example a builtin calling `context.flag` or a command reading `XTASK_FLAG_<NAME>`.
     ///
@@ -428,14 +436,7 @@ impl TaskFile {
                     bail!("Flag '{name}' refers to unknown flag '{referenced}'");
                 }
             }
-            for platform in &flag.platforms {
-                if !PLATFORMS.contains(&platform.as_str()) {
-                    bail!(
-                        "Flag '{name}' lists unknown platform '{platform}'. Supported: {}",
-                        PLATFORMS.join(", ")
-                    );
-                }
-            }
+            check_platforms(&flag.platforms, &format!("Flag '{name}'"))?;
         }
         Ok(())
     }
@@ -462,6 +463,7 @@ impl TaskFile {
                 Condition::parse(expression).with_context(|| format!("Invalid 'when' for task '{}'", task.id))?;
             self.check_identifiers(&condition, &format!("task '{}'", task.id))?;
         }
+        check_platforms(&task.platforms, &format!("Task '{}'", task.id))?;
         if let Some(flag) = task.flags.iter().find(|flag| !self.flags.contains_key(*flag)) {
             bail!("Task '{}' lists unknown flag '{flag}' in flags", task.id);
         }
@@ -684,6 +686,27 @@ impl TaskConfig {
         Ok(steps)
     }
 
+    /// The condition that decides whether the task is included,
+    /// its `platforms` joined with "||" and combined with its `when` expression through "&&".
+    ///
+    /// Platform names are built-in conditions, so the result is a regular condition expression.
+    /// `None` means the task always runs.
+    #[must_use]
+    pub fn condition(&self) -> Option<String> {
+        let platforms = match self.platforms.as_slice() {
+            [] => None,
+            [platform] => Some(platform.clone()),
+            platforms => Some(format!("({})", platforms.join(" || "))),
+        };
+        match (platforms, &self.when) {
+            (None, None) => None,
+            (Some(platforms), None) => Some(platforms),
+            (None, Some(when)) => Some(when.clone()),
+            (Some(platforms), Some(when)) if when.contains(['&', '|']) => Some(format!("{platforms} && ({when})")),
+            (Some(platforms), Some(when)) => Some(format!("{platforms} && {when}")),
+        }
+    }
+
     /// The commands whose absence skips the task with a warning:
     /// its `skip_if_missing` command, followed by the programs of `steps` when the task is `optional`.
     ///
@@ -760,6 +783,27 @@ pub fn find_task_file(start: &Path) -> Option<TaskFileLocation> {
 /// Default task scheduling priority when omitted from `xtask.toml`.
 pub const fn default_priority() -> u32 {
     5
+}
+
+/// Whether the `platforms` entry `platform` covers the operating system `os`,
+/// a name from [`crate::runner::current_os`], where `unix` covers macOS and Linux.
+#[must_use]
+pub fn platform_matches(platform: &str, os: &str) -> bool {
+    platform == os || (platform == "unix" && os != "windows")
+}
+
+/// Check that every entry of a `platforms` list names a known platform, with `owner` naming the flag or task.
+fn check_platforms(platforms: &[String], owner: &str) -> Result<()> {
+    if let Some(platform) = platforms
+        .iter()
+        .find(|platform| !PLATFORMS.contains(&platform.as_str()))
+    {
+        bail!(
+            "{owner} lists unknown platform '{platform}'. Supported: {}",
+            PLATFORMS.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Read `tasks` from either `[tasks.<id>]` tables keyed by task ID or a `[[tasks]]` array of tables.
@@ -942,6 +986,89 @@ mod test_task_file_validation {
             expanded.iter().map(String::as_str).collect::<Vec<_>>(),
             ["all-mobile", "android", "ios", "mobile"]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_task_platforms {
+    use super::*;
+
+    /// The condition of the only task of a task file with the given `platforms` and `when` lines.
+    fn condition(settings: &str) -> Option<String> {
+        let raw = format!("[tasks.build]\nlabel = 'Build'\ncommand = ['make']\n{settings}");
+        TaskFile::from_toml_str(&raw).unwrap().tasks[0].condition()
+    }
+
+    #[test]
+    fn task_without_platforms_or_when_always_runs() {
+        assert_eq!(condition(""), None);
+    }
+
+    #[test]
+    fn single_platform_is_the_condition() {
+        assert_eq!(condition("platforms = ['unix']").as_deref(), Some("unix"));
+    }
+
+    #[test]
+    fn several_platforms_are_alternatives() {
+        assert_eq!(
+            condition("platforms = ['macos', 'windows']").as_deref(),
+            Some("(macos || windows)")
+        );
+    }
+
+    #[test]
+    fn platforms_combine_with_when() {
+        assert_eq!(
+            condition("platforms = ['linux']\nwhen = 'all'").as_deref(),
+            Some("linux && all")
+        );
+        assert_eq!(
+            condition("platforms = ['macos', 'linux']\nwhen = 'all || ci'").as_deref(),
+            Some("(macos || linux) && (all || ci)")
+        );
+    }
+
+    #[test]
+    fn when_alone_is_kept_as_written() {
+        assert_eq!(condition("when = 'all && !ci'").as_deref(), Some("all && !ci"));
+    }
+
+    #[test]
+    fn combined_condition_parses() {
+        let combined = condition("platforms = ['macos', 'unix']\nwhen = '!ci || dryrun'").unwrap();
+        Condition::parse(&combined).unwrap();
+    }
+
+    #[test]
+    fn unix_matches_macos_and_linux_only() {
+        assert!(platform_matches("unix", "macos"));
+        assert!(platform_matches("unix", "linux"));
+        assert!(!platform_matches("unix", "windows"));
+        assert!(platform_matches("windows", "windows"));
+        assert!(!platform_matches("macos", "linux"));
+    }
+
+    #[test]
+    fn validates_task_platforms() {
+        let validate = |platforms: &str| {
+            TaskFile::from_toml_str(&format!(
+                "[tasks.build]\nlabel = 'Build'\ncommand = ['make']\nplatforms = {platforms}"
+            ))
+            .unwrap()
+            .validate(&BTreeSet::new())
+        };
+        validate("['macos', 'linux', 'windows', 'unix']").unwrap();
+        let error = validate("['beos']").unwrap_err().to_string();
+        assert!(error.contains("Task 'build' lists unknown platform 'beos'"), "{error}");
+    }
+
+    #[test]
+    fn accepts_unix_flag_platform() {
+        TaskFile::from_toml_str("[flags.tmux]\nplatforms = ['unix']")
+            .unwrap()
+            .validate(&BTreeSet::new())
+            .unwrap();
     }
 }
 

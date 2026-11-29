@@ -623,7 +623,12 @@ pub fn resolve_flags(
                 bail!("--{name} requires --{required}");
             }
         }
-        if !flag.platforms.is_empty() && !flag.platforms.iter().any(|platform| platform == current_os) {
+        if !flag.platforms.is_empty()
+            && !flag
+                .platforms
+                .iter()
+                .any(|platform| crate::config::platform_matches(platform, current_os))
+        {
             bail!("--{name} is only supported on {}", flag.platforms.join(", "));
         }
     }
@@ -893,6 +898,22 @@ mod test_flag_resolution {
     fn enforces_platforms() {
         let error = options(&["xtask", "-au"], "linux").expect_err("show-ui is macOS only");
         assert_eq!(error.to_string(), "--show-ui is only supported on macos");
+    }
+
+    #[test]
+    fn unix_platform_covers_macos_and_linux() {
+        let task_file = TaskFile::from_toml_str("[flags.tmux]\nshort = \"t\"\nplatforms = [\"unix\"]").unwrap();
+        let run = |current_os: &str| {
+            parse_args(["xtask", "-t"], Some(&task_file), None)
+                .unwrap()
+                .into_options(&task_file, &UserConfig::default(), current_os)
+        };
+        assert!(run("macos").is_ok());
+        assert!(run("linux").is_ok());
+        assert_eq!(
+            run("windows").unwrap_err().to_string(),
+            "--tmux is only supported on unix"
+        );
     }
 
     #[test]

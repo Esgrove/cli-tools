@@ -23,7 +23,7 @@ pub struct TaskListSection {
     pub is_default: bool,
     /// Selected tasks with their prerequisites, and the tasks the selection takes but their conditions turn off.
     pub tasks: Vec<ListedTask>,
-    /// The `when` condition of the listed tasks that have one, keyed by task ID.
+    /// The condition from `when` and `platforms` of the listed tasks that have one, keyed by task ID.
     pub conditions: BTreeMap<String, String>,
 }
 

@@ -34,7 +34,7 @@ pub struct Selection {
     pub scopes: Option<BTreeSet<String>>,
     /// Every group the task file knows, listed when a name is unknown.
     pub known_groups: Vec<String>,
-    /// The `when` condition of every task that has one, keyed by task ID,
+    /// The condition from `when` and `platforms` of every task that has one, keyed by task ID,
     /// named when a requested task is left out by its condition.
     pub task_conditions: BTreeMap<String, String>,
 }
@@ -210,12 +210,12 @@ pub fn with_prerequisites<'a>(task_file: &'a TaskFile, members: &BTreeSet<&'a st
     included
 }
 
-/// The `when` condition of every task in `task_file` that has one, keyed by task ID.
+/// The condition from `when` and `platforms` of every task in `task_file` that has one, keyed by task ID.
 fn task_conditions(task_file: &TaskFile) -> BTreeMap<String, String> {
     task_file
         .tasks
         .iter()
-        .filter_map(|task| task.when.as_ref().map(|when| (task.id.clone(), when.clone())))
+        .filter_map(|task| task.condition().map(|condition| (task.id.clone(), condition)))
         .collect()
 }
 
