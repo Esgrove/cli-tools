@@ -1223,6 +1223,26 @@ mod test_trailing_python {
     }
 
     #[test]
+    fn nested_f_string_quotes_do_not_end_the_outer_string() {
+        assert_eq!(
+            replacement(r#"q1 = f"{b or "c # d"}" # c1"#, FileKind::Python),
+            Some(pair("# c1", r#"q1 = f"{b or "c # d"}""#))
+        );
+        assert_eq!(
+            replacement(r##"q2 = rf'{x["#"]}' + F"{y:{width}}" # c2"##, FileKind::Python),
+            Some(pair("# c2", r##"q2 = rf'{x["#"]}' + F"{y:{width}}""##))
+        );
+        assert_eq!(
+            replacement(r#"q3 = f"{{literal # braces}}" # c3"#, FileKind::Python),
+            Some(pair("# c3", r#"q3 = f"{{literal # braces}}""#))
+        );
+        assert_eq!(
+            replacement(r##"q4 = elf"#" # c4"##, FileKind::Python),
+            Some(pair("# c4", r##"q4 = elf"#""##))
+        );
+    }
+
+    #[test]
     fn type_ignore_directive_is_skipped() {
         assert_eq!(replacement("x = 1  # type: ignore", FileKind::Python), None);
         assert_eq!(replacement("x = 1  # noqa: E501", FileKind::Python), None);
