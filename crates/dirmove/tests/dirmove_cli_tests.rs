@@ -29,6 +29,8 @@ fn dirmove_command(home: &Path) -> Command {
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", home)
+        // Skip the user config, since Windows resolves the home directory without HOME.
+        .env("CLI_TOOLS_CONFIG", "")
         // Windows resolves the data directory from the known folder API and ignores HOME.
         .env("CLI_TOOLS_DB", home.join(".local/share/cli-tools/cli-tools.db"))
         .env("FILEFIND_DB", home.join("filefind.db"))

@@ -18,6 +18,8 @@ fn run_dots(home: &Path, arguments: &[&str], root: &Path) -> Output {
         .arg(root)
         .env_remove("CARGO_MANIFEST_DIR")
         .env("HOME", home)
+        // Skip the user config, since Windows resolves the home directory without HOME.
+        .env("CLI_TOOLS_CONFIG", "")
         .env("NO_COLOR", "1")
         .env("FILEFIND_DB", home.join("filefind.db"))
         .env("FILEFIND_CONFIG", home.join("filefind.toml"))
