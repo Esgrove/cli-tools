@@ -16,7 +16,6 @@ use crate::source::LineIndex;
 
 /// Ordered part of a file, inline module, or inherent impl block.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the bounds are read by the fix mode"))]
 pub struct Region {
     /// Byte offset where the ordered part starts.
     pub(crate) start: usize,
@@ -32,7 +31,6 @@ pub struct Unit {
     /// Label naming the item in reports.
     pub(crate) label: String,
     /// Byte range of the item, from its first attribute or doc comment to its last token.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the range is read by the fix mode"))]
     pub(crate) span: Range<usize>,
     /// 1-based line where the item starts.
     pub(crate) line: usize,

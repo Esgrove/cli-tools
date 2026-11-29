@@ -1,4 +1,4 @@
-//! Check the order of items in Rust source files.
+//! Check and fix the order of items in Rust source files.
 //!
 //! The order follows the rule in `.agents/rules/code-organization.md`:
 //! use and mod items, constants and statics, public then private types, public then private enums,
@@ -7,9 +7,13 @@
 //! and then the methods by visibility and receiver.
 //! Everything from the first `#[cfg(test)]` module onward is left out.
 //!
-//! `check_source` and `check_file` return the violations of one source text or file.
+//! `check_source` and `check_file` return the violations of one source text or file,
+//! and `fix_source` and `fix_file` move the items into place.
+//! A fix keeps every comment and attribute with the item below it,
+//! and is only applied when the result parses, holds the same items and lines, and passes the check.
 
 mod check;
+mod fix;
 mod layout;
 mod rank;
 mod source;
@@ -40,6 +44,46 @@ pub fn check_source(source: &str) -> Result<Vec<Violation>> {
 pub fn check_file(path: &Path) -> Result<Vec<Violation>> {
     let source = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     check_source(&source).with_context(|| format!("Failed to check {}", path.display()))
+}
+
+/// Return the source text with its items in the documented order, or `None` when they already are.
+///
+/// # Errors
+/// Returns an error if the text is not valid Rust,
+/// if an item shares a line with the item before it,
+/// or if the reordered text fails the safety checks, which leaves the text unchanged.
+pub fn fix_source(source: &str) -> Result<Option<String>> {
+    let fixed = source::with_parsed(source, |file, index| {
+        let region = layout::file_region(file, index);
+        if check::violations(&region).is_empty() {
+            return Ok(None);
+        }
+        let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+        let body = fix::render_region(source, &region, newline)?;
+        let prefix = source::slice(source, 0..region.start)?;
+        let suffix = source::slice(source, region.end..source.len())?;
+        Ok(Some(format!("{prefix}{body}{suffix}")))
+    })?;
+    let Some(fixed) = fixed else {
+        return Ok(None);
+    };
+    fix::verify(source, &fixed)?;
+    Ok(Some(fixed))
+}
+
+/// Rewrite a Rust source file with its items in the documented order, returning whether it changed.
+///
+/// The file is replaced atomically, so an interrupted run leaves either the old or the new content.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or written, or if `fix_source` fails for its content.
+pub fn fix_file(path: &Path) -> Result<bool> {
+    let source = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let Some(fixed) = fix_source(&source).with_context(|| format!("Failed to fix {}", path.display()))? else {
+        return Ok(false);
+    };
+    cli_tools_common::write_atomically(path, fixed).with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]

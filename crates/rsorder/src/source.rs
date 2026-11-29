@@ -1,4 +1,4 @@
-//! Source text access: parsing with `syn` and byte offsets of spans.
+//! Source text access: parsing with `syn`, byte offsets of spans, and checked slicing.
 //!
 //! `syn` reports token positions as line and character column pairs,
 //! and `LineIndex` turns them into byte offsets of the original text.
@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use proc_macro2::{LineColumn, Span};
 
 /// Byte offsets where each line of a source text starts.
@@ -79,6 +79,12 @@ pub fn with_parsed<T>(text: &str, operation: impl FnOnce(&syn::File, &LineIndex<
     result
 }
 
+/// Return the part of `text` in `range`, or an error when the range is not on character boundaries.
+pub fn slice(text: &str, range: Range<usize>) -> Result<&str> {
+    text.get(range.clone())
+        .with_context(|| format!("invalid source range {range:?}"))
+}
+
 #[cfg(test)]
 mod test_line_index {
     use super::*;
@@ -127,5 +133,11 @@ mod test_with_parsed {
     #[test]
     fn accepts_inner_attributes_at_the_start() {
         assert!(with_parsed("#![allow(dead_code)]\nfn main() {}\n", |_, _| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn slice_rejects_ranges_inside_a_character() {
+        assert!(slice("ä", 0..1).is_err());
+        assert_eq!(slice("ab", 0..1).unwrap(), "a");
     }
 }
