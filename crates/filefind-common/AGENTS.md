@@ -34,6 +34,10 @@ The other filefind crates have their own `AGENTS.md`:
 - The schema version is recorded in `schema_migrations` through `cli_tools_db::sqlite::migrate_component`.
   Bump `INDEX_SCHEMA_VERSION` and add a migration step for every schema change.
 - `update_file_path()` updates a file's stored path after a move and clears its MFT reference.
+- `reconcile_moved_file()` moves a file entry and stores the file reference it has at its new path.
+  The daemon passes the reference of the journal record,
+  and `IndexUpdater` reads it from disk on NTFS volumes, so later journal renames and deletes find the entry.
+  `refresh_mft_references_under_path()` does the same for a moved directory subtree.
 - `reconcile_moved_directory()` replaces stale destination rows,
   rebases a directory subtree (even without an indexed parent row), updates volume ownership,
   and preserves valid same-volume MFT references in one transaction.
