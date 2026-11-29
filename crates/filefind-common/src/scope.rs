@@ -122,7 +122,8 @@ pub fn is_windows_style_path(path: &str) -> bool {
 /// Return whether `path` equals `root` or lies strictly inside it on a component boundary.
 ///
 /// Windows-style roots compare case-insensitively and treat `/` and `\` equivalently.
-/// Unix roots compare case-sensitively and never treat a literal `\` as a directory separator.
+/// On Windows, rooted paths without a drive (such as `\data`) follow the same rules.
+/// Elsewhere, Unix roots compare case-sensitively and never treat a literal `\` as a directory separator.
 #[must_use]
 pub fn is_path_within_root(path: &str, root: &str) -> bool {
     if root.is_empty() {
@@ -406,6 +407,7 @@ fn glob_matches(text: &str, pattern: &str) -> bool {
 mod test_scope_roots {
     use super::*;
 
+    #[cfg(not(windows))]
     #[test]
     fn unix_roots_respect_component_boundaries_case_and_literal_backslashes() {
         assert!(is_path_within_root("/data/a/file.txt", "/data/a"));
@@ -415,6 +417,19 @@ mod test_scope_roots {
         assert!(!is_path_within_root("/data/A/file.txt", "/data/a"));
         assert!(is_path_within_root("/data/foo\\bar", "/data"));
         assert!(!is_path_within_root("/data/foo\\bar", "/data/foo"));
+        assert!(is_path_within_root("/anything", "/"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rooted_windows_paths_compare_case_insensitively_with_either_separator() {
+        assert!(is_path_within_root("/data/a/file.txt", "/data/a"));
+        assert!(is_path_within_root("/data/a/file.txt", "/data/a/"));
+        assert!(is_path_within_root("/data/a", "/data/a"));
+        assert!(!is_path_within_root("/data/a-extra/file.txt", "/data/a"));
+        assert!(is_path_within_root("/data/A/file.txt", "/data/a"));
+        assert!(is_path_within_root(r"\data\a\file.txt", "/data/a"));
+        assert!(is_path_within_root("/data/foo\\bar", "/data/foo"));
         assert!(is_path_within_root("/anything", "/"));
     }
 
