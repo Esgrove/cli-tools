@@ -2,7 +2,8 @@
 set -eo pipefail
 
 # Run every check and test in the workspace through the xtask test group:
-# formatting, lints, unit, integration, CLI, property, and doc tests, and each cargo-fuzz target for a fixed time.
+# formatting, item order, lints, unit, integration, CLI, property, and doc tests,
+# and each cargo-fuzz target for a fixed time.
 
 # Import common functions
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -16,7 +17,7 @@ XTASK_ARGS=()
 
 USAGE="Usage: $0 [OPTIONS]
 
-Run the xtask test group from xtask.toml: formatting, clippy, all workspace tests including the property tests,
+Run the xtask test group from xtask.toml: formatting, item order, clippy, all workspace tests including the property tests,
 and each cargo-fuzz target in fuzz/, in parallel where they do not share the cargo target directory.
 Fuzzing needs the nightly toolchain and cargo-fuzz, and is skipped with a notice when either is missing.
 

@@ -50,6 +50,8 @@ Do not stage, commit, clean build directories, or run destructive Git commands.
   Within `impl` blocks, put constructors and factories first,
   then public instance methods, public associated functions, private instance methods, and private associated functions.
   Declaration sorting is subordinate to correctness and lifetime or initialization dependencies.
+  Run `rsorder` on the selected paths to find order violations, and `rsorder -f` to fix them,
+  instead of reordering by hand.
 - Keep substantial reusable types in cohesive files without mechanically demanding one type per file.
   Around 1000 lines of non-test code is a signal to inspect concerns,
   not permission for arbitrary splits or tiny new files.
@@ -107,7 +109,8 @@ After edits, required project validation still applies.
 A lightweight review is not an exemption from it.
 
 - **Rust edits**: `cargo fmt`, `cargo clippy --workspace --all-targets -- -Dwarnings`, and `cargo test --workspace`
-  (or targeted crate tests plus workspace clippy).
+  (or targeted crate tests plus workspace clippy),
+  and `cargo run --bin rsorder -- <paths>` (or with `-f` to fix) on the touched Rust files.
 - **Shell edits**: `shfmt -d <paths>` (or `-w`) and `shellcheck -x <paths>`.
 - **Prose and comment edits**: `slb` (check-only) or `slb -f` (fix) on touched files when available.
 - Escalate to the deeper checks in `.agents/commands/all-checks.md` if a change affects public APIs,

@@ -57,6 +57,15 @@ repos:
         language: system
         priority: 2
 
+      # Before cargo fmt, so the two never rewrite the same file at once and fmt formats the moved items.
+      - id: rust-item-order
+        name: rsorder fix item order
+        description: Move misplaced items into the documented order in the Rust files included in the commit.
+        entry: cargo run --quiet --bin rsorder -- --fix --quiet
+        types: [file, rust]
+        language: system
+        priority: 0
+
       - id: rust-fmt
         name: cargo fmt format
         description: Run cargo fmt on files included in the commit.
