@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_bytes::ByteBuf;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 use crate::utils::TorrentInfo;
 
@@ -20,6 +21,9 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 /// Deepest nesting of bencode lists and dictionaries accepted when measuring a value.
 /// Real torrents nest a handful of levels, so this only rejects hostile input.
 const MAX_BENCODE_DEPTH: usize = 512;
+
+/// Length in hex characters of a torrent ID, the length of a SHA-1 info hash.
+const TORRENT_ID_LENGTH: usize = 40;
 
 /// Represents a parsed `.torrent` file.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -171,6 +175,24 @@ impl Torrent {
     pub fn info_hash_hex_from_bytes(buffer: &[u8]) -> Result<String> {
         let hash = Self::info_hash_from_bytes(buffer)?;
         Ok(to_hex(&hash))
+    }
+
+    /// Get the hash qBittorrent identifies the torrent by, as lowercase hex.
+    ///
+    /// A v1 torrent is identified by its SHA-1 info hash.
+    /// A hybrid v1 and v2 torrent, marked with "meta version" 2, is identified by its SHA-256 v2 info hash
+    /// truncated to the 40 characters of a v1 hash, and the API does not accept the v1 hash for it.
+    ///
+    /// # Errors
+    /// Returns an error if the info dictionary cannot be found.
+    pub fn torrent_id_from_bytes(buffer: &[u8]) -> Result<String> {
+        let info_bytes = extract_info_dict_bytes(buffer)?;
+        if !is_v2_info_dict(info_bytes) {
+            return Ok(to_hex(&Sha1::digest(info_bytes)));
+        }
+        let mut id = to_hex(&Sha256::digest(info_bytes));
+        id.truncate(TORRENT_ID_LENGTH);
+        Ok(id)
     }
 
     /// Check if this is a multi-file torrent.
@@ -402,8 +424,8 @@ pub fn parse_torrent(path: &Path, filter: &FileFilter, tags: Option<String>) -> 
     let bytes = fs::read(path).context("Failed to read torrent file")?;
     let torrent = Torrent::from_buffer(&bytes)?;
 
-    // Calculate info hash from raw bytes (not re-serialized) for correct hash
-    let info_hash = Torrent::info_hash_hex_from_bytes(&bytes)?;
+    // Calculate the ID from the raw bytes (not re-serialized) for the hash qBittorrent uses
+    let info_hash = Torrent::torrent_id_from_bytes(&bytes)?;
 
     let original_is_multi_file = torrent.is_multi_file();
     let original_name = torrent.name().map(String::from);
@@ -557,6 +579,17 @@ fn extract_info_dict_bytes(buffer: &[u8]) -> Result<&[u8]> {
             .context("Torrent value length overflow")?;
     }
     bail!("Could not find 'info' key in torrent file")
+}
+
+/// Return whether a raw info dictionary declares `BitTorrent` v2 metadata with "meta version" 2.
+fn is_v2_info_dict(info_bytes: &[u8]) -> bool {
+    /// The only info dictionary field needed to tell v1 from v2 metadata.
+    #[derive(Deserialize)]
+    struct MetaVersion {
+        #[serde(default, rename = "meta version")]
+        meta_version: Option<u8>,
+    }
+    serde_bencode::from_bytes::<MetaVersion>(info_bytes).is_ok_and(|info| info.meta_version == Some(2))
 }
 
 /// Find the position of a subsequence in a byte slice.
@@ -1212,6 +1245,40 @@ mod test_torrent_parsing_from_file {
 
     fn read_dummy_torrent() -> Vec<u8> {
         fs::read(Path::new("tests/fixtures/dummy.torrent")).expect("Failed to read dummy.torrent")
+    }
+
+    /// Hybrid v1 and v2 torrent created by qBittorrent 5.3 for one 70000 byte file.
+    const HYBRID_TORRENT: &str = "tests/fixtures/hybrid.torrent";
+
+    #[test]
+    fn a_hybrid_torrent_is_identified_by_its_truncated_v2_hash() {
+        let buffer = fs::read(HYBRID_TORRENT).unwrap();
+
+        assert_eq!(
+            Torrent::info_hash_hex_from_bytes(&buffer).unwrap(),
+            "0df7ef212147cf2c01755cf2563f55609598ed2d"
+        );
+        assert_eq!(
+            Torrent::torrent_id_from_bytes(&buffer).unwrap(),
+            "670c465e90ad9ac861938287baec6a7bdee5b392"
+        );
+    }
+
+    #[test]
+    fn a_v1_torrent_is_identified_by_its_info_hash() {
+        let buffer = read_dummy_torrent();
+
+        assert_eq!(
+            Torrent::torrent_id_from_bytes(&buffer).unwrap(),
+            Torrent::info_hash_hex_from_bytes(&buffer).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_parsed_hybrid_torrent_carries_the_id_qbittorrent_uses() {
+        let info = parse_torrent(Path::new(HYBRID_TORRENT), &FileFilter::default(), None).unwrap();
+
+        assert_eq!(info.info_hash, "670c465e90ad9ac861938287baec6a7bdee5b392");
     }
 
     #[test]
