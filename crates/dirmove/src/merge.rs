@@ -5,6 +5,7 @@
 //! merging nested directories entry by entry and reporting each step to an observer.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -328,7 +329,6 @@ fn move_directory_with(
                 target.display()
             );
             if let Some(backup_path) = &backup {
-                use std::fmt::Write as _;
                 let _ = write!(message, "; previous destination retained at {}", backup_path.display());
             }
             message

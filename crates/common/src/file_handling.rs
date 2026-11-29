@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::{append_extension_to_path, into_nfc};
@@ -404,8 +404,6 @@ pub fn remove_empty_directories(root: &Path) -> io::Result<usize> {
 /// # Errors
 /// Returns an error if the temporary file cannot be written or renamed over the target.
 pub fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    use std::io::Write;
-
     let target = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         dunce::canonicalize(path).or_else(|_| resolve_symlink_target(path))?
     } else {
@@ -719,8 +717,6 @@ fn copy_symlink(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) ->
 
 /// Canonicalize the longest existing prefix of a path and apply the remaining components lexically.
 fn canonicalize_existing_prefix(path: &Path) -> io::Result<PathBuf> {
-    use std::path::Component;
-
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {

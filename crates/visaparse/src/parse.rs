@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -567,7 +568,6 @@ fn write_to_csv(items: &[VisaItem], output_file: &Path) -> Result<()> {
     );
     let mut content = String::from("Date,Name,Sum\n");
     for item in items {
-        use std::fmt::Write as _;
         let name = escape_csv_field(&item.name);
         writeln!(content, "{},{name},{:.2}", item.finnish_date(), item.sum)?;
     }

@@ -19,7 +19,9 @@ use cli_tools_media::scan_cache::{ensure_schema as ensure_media_cache_schema, mo
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::bitrate_limit::MinimumBitrate;
+use crate::bitrate_limit::{
+    HD_720_MAX_HEIGHT, HD_1080_MAX_HEIGHT, HIGH_FRAME_RATE_THRESHOLD, MinimumBitrate, ResolutionTier,
+};
 use crate::options::SortOrder;
 use crate::types::VideoInfo;
 
@@ -1061,8 +1063,6 @@ const SQL_EQUIVALENT_HEIGHT: &str = "MAX(MIN(width, height), MAX(width, height) 
 ///
 /// Bitrate values are pushed to `parameters` and referenced by position.
 fn bitrate_limit_sql_threshold(limit: MinimumBitrate, parameters: &mut Vec<Box<dyn rusqlite::ToSql>>) -> String {
-    use crate::bitrate_limit::{HD_720_MAX_HEIGHT, HD_1080_MAX_HEIGHT, HIGH_FRAME_RATE_THRESHOLD, ResolutionTier};
-
     let mut push = |value: u64| {
         parameters.push(Box::new(value.cast_signed()));
         format!("?{}", parameters.len())

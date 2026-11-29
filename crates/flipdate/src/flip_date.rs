@@ -2,6 +2,7 @@
 //!
 //! Finds dates in file or directory names and renames them to the `yyyy.mm.dd` format.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -122,8 +123,6 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
 /// Remove renames blocked by entries that will remain in place.
 /// Repeat until skipping a rename no longer blocks another rename in the batch.
 fn skip_blocked_renames(planned: &mut Vec<(RenameItem, PathBuf)>) {
-    use std::collections::HashSet;
-
     loop {
         let active_sources: HashSet<_> = planned.iter().map(|(item, _)| item.path.clone()).collect();
         planned.retain(|(_, target)| {
