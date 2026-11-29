@@ -517,8 +517,9 @@ impl MftScanner {
         Ok(is_local_ntfs(&fs_name, is_remote))
     }
 
-    /// Enumerate every MFT entry with `read_buffer`, which returns the output of one `FSCTL_ENUM_USN_DATA` call
-    /// for a start file reference, or the Win32 error code of a failed call.
+    /// Enumerate every MFT entry with `read_buffer`,
+    /// which returns the output of one `FSCTL_ENUM_USN_DATA` call for a start file reference,
+    /// or the Win32 error code of a failed call.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn collect_enumeration(mut read_buffer: impl FnMut(u64) -> Result<Vec<u8>, u32>) -> Result<Vec<MftEntry>> {
         let mut entries = Vec::new();
