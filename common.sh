@@ -8,11 +8,15 @@ export REPO_ROOT
 
 # Check platform: BSD (Mac) and GNU (Linux & Git for Windows) coreutils implementations have some differences
 # for example in the available command line options.
-case "$(uname -s)" in
-    "Darwin")
+# The bash OSTYPE variable is preferred over uname,
+# since a native Windows uname earlier on PATH, such as the uutils coreutils one, prints "Windows_NT".
+# When OSTYPE is unset, uname is the fallback, and every Windows form of its output is recognized.
+PLATFORM_NAME="${OSTYPE:-$(uname -s)}"
+case "$PLATFORM_NAME" in
+    "darwin"* | "Darwin")
         BASH_PLATFORM="mac"
         ;;
-    "MINGW"*)
+    "msys" | "cygwin" | "MINGW"* | "MSYS"* | "CYGWIN"* | "Windows_NT")
         BASH_PLATFORM="windows"
         ;;
     *)
