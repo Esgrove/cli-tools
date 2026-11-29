@@ -116,6 +116,8 @@ struct BreakTable<'a> {
     widths: &'a [usize],
     /// Whether the word boundary before each token is safe to break at when nothing better fits.
     word_fallbacks: &'a [bool],
+    /// Index of the first forced break at or after each token index, or the token count when none follows.
+    next_forced: &'a [usize],
 }
 
 /// Cheapest plan for the lines of a run, counted from one token to the end of the run.
@@ -295,10 +297,12 @@ fn plan_line_breaks(tokens: &[Token<'_>], budgets: Budgets, options: &FormatOpti
     } else {
         Vec::new()
     };
+    let next_forced = next_forced_breaks(&ranks, count);
     let table = BreakTable {
         ranks: &ranks,
         widths: &widths,
         word_fallbacks: &word_fallbacks,
+        next_forced: &next_forced,
     };
     let limit = options.max_width;
 
@@ -397,14 +401,13 @@ fn collect_line_candidates(
         ranks,
         widths,
         word_fallbacks,
+        next_forced,
     } = table;
     let LineWidths { budget, overflow, .. } = line_widths;
     candidates.clear();
     // A forced break marks a sentence the formatter created itself, such as a rewritten semicolon,
     // so no line may run past the first one, and the run is treated as ending there.
-    let run_end = (start + 1..count)
-        .find(|end| rank_at(ranks, *end) == Some(Rank::Forced))
-        .unwrap_or(count);
+    let run_end = next_forced.get(start + 1).copied().unwrap_or(count);
 
     // Packed sentences share a line while they fit, so a rest that fits is one line
     // unless the formatter itself forced a break inside it.
@@ -414,11 +417,9 @@ fn collect_line_candidates(
     }
 
     // A sentence end is the best place to break, whatever the line is filled to.
-    let sentence_end = (start + 1..=run_end)
-        .filter(|end| *end < count)
-        .filter(|end| rank_at(ranks, *end).is_some_and(|rank| rank >= Rank::Sentence))
-        .take_while(|end| span_width(widths, start, *end) <= budget)
-        .last();
+    let sentence_end = last_end_within_budget(start, (run_end + 1).min(count), budget, widths, |end| {
+        rank_at(ranks, end).is_some_and(|rank| rank >= Rank::Sentence)
+    });
     if let Some(end) = sentence_end {
         candidates.push(end);
         return;
@@ -426,10 +427,9 @@ fn collect_line_candidates(
 
     // An introduction that ends in a colon reads best on its own line,
     // however little of the line it fills, as long as the clause it introduces carries on past it.
-    let colon = (start + 1..run_end)
-        .filter(|end| rank_at(ranks, *end) == Some(Rank::Colon))
-        .take_while(|end| span_width(widths, start, *end) <= budget)
-        .last();
+    let colon = last_end_within_budget(start, run_end, budget, widths, |end| {
+        rank_at(ranks, end) == Some(Rank::Colon)
+    });
     if let Some(end) = colon
         && end - start >= MIN_COLON_INTRODUCTION_WORDS
         && continues_past(ranks, end, count)
@@ -486,6 +486,47 @@ fn continues_past(ranks: &[Option<Rank>], end: usize, count: usize) -> bool {
 /// Rank of the boundary before the token at `index`, or `None` when no line may end there.
 fn rank_at(ranks: &[Option<Rank>], index: usize) -> Option<Rank> {
     ranks.get(index).copied().flatten()
+}
+
+/// The last end in `start + 1..end_limit` that the predicate accepts and that keeps the line within the budget.
+///
+/// Cumulative widths never shrink, so the scan stops at the first end past the budget
+/// instead of walking the rest of the run.
+fn last_end_within_budget(
+    start: usize,
+    end_limit: usize,
+    budget: usize,
+    widths: &[usize],
+    accepts: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut last = None;
+    for end in start + 1..end_limit {
+        if span_width(widths, start, end) > budget {
+            break;
+        }
+        if accepts(end) {
+            last = Some(end);
+        }
+    }
+    last
+}
+
+/// Index of the first forced break at or after each token index, with the token count where none follows.
+///
+/// A forced break ends every line that starts before it,
+/// so the planner looks the run end up here instead of scanning ahead from every start.
+fn next_forced_breaks(ranks: &[Option<Rank>], count: usize) -> Vec<usize> {
+    let mut next_forced = vec![count; count + 1];
+    let mut next = count;
+    for index in (0..count).rev() {
+        if rank_at(ranks, index) == Some(Rank::Forced) {
+            next = index;
+        }
+        if let Some(slot) = next_forced.get_mut(index) {
+            *slot = next;
+        }
+    }
+    next_forced
 }
 
 /// Count colon boundaries before each token index for constant-time range queries.
@@ -1194,5 +1235,252 @@ mod test_semantic_break_fits {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test_line_candidates {
+    use super::super::reflow::join_tokens;
+    use super::*;
+    use crate::test_helpers::*;
+
+    const LONG_PARAGRAPH: &str = concat!(
+        "the planner walks every token of a long paragraph that has no sentence end anywhere near the start ",
+        "and keeps going with plain words and a few commas, then some more words after them ",
+        "until it finally reaches a sentence end far beyond the budget of the line. Then a short one follows."
+    );
+    const COLON_PARAGRAPH: &str = concat!(
+        "The settings of the planner are read from three places: the command line, the project config, ",
+        "and the user config, in that order of precedence."
+    );
+    const FORCED_PARAGRAPH: &str = "First one. Second one. Third one. Fourth one with a few more words, and a clause.";
+
+    /// The token scans `collect_line_candidates` must agree with.
+    fn line_candidates_by_scanning(
+        start: usize,
+        count: usize,
+        line_widths: LineWidths,
+        table: BreakTable<'_>,
+        options: &FormatOptions,
+    ) -> Vec<usize> {
+        let BreakTable {
+            ranks,
+            widths,
+            word_fallbacks,
+            ..
+        } = table;
+        let LineWidths { budget, overflow, .. } = line_widths;
+        let run_end = (start + 1..count)
+            .find(|end| rank_at(ranks, *end) == Some(Rank::Forced))
+            .unwrap_or(count);
+        if options.packs_sentences() && span_width(widths, start, run_end) <= budget {
+            return vec![run_end];
+        }
+        let sentence_end = (start + 1..=run_end)
+            .filter(|end| *end < count)
+            .filter(|end| rank_at(ranks, *end).is_some_and(|rank| rank >= Rank::Sentence))
+            .take_while(|end| span_width(widths, start, *end) <= budget)
+            .last();
+        if let Some(end) = sentence_end {
+            return vec![end];
+        }
+        let colon = (start + 1..run_end)
+            .filter(|end| rank_at(ranks, *end) == Some(Rank::Colon))
+            .take_while(|end| span_width(widths, start, *end) <= budget)
+            .last();
+        if let Some(end) = colon
+            && end - start >= MIN_COLON_INTRODUCTION_WORDS
+            && continues_past(ranks, end, count)
+        {
+            return vec![end];
+        }
+        let soft_limit = budget + overflow;
+        let mut ranked_ends = Vec::new();
+        let mut has_semantic_break_in_range = false;
+        for end in start + 1..run_end {
+            let Some(rank) = rank_at(ranks, end) else {
+                continue;
+            };
+            let width = span_width(widths, start, end);
+            if rank > Rank::Word && width <= soft_limit {
+                has_semantic_break_in_range = true;
+            }
+            if rank == Rank::Word && !word_fallbacks.get(end).copied().unwrap_or_default() {
+                continue;
+            }
+            ranked_ends.push((end, rank));
+            if width > soft_limit {
+                break;
+            }
+        }
+        let keep_word_breaks = options.allow_word_break || !has_semantic_break_in_range;
+        let mut candidates: Vec<usize> = ranked_ends
+            .into_iter()
+            .filter(|(_, rank)| *rank != Rank::Word || keep_word_breaks)
+            .map(|(end, _)| end)
+            .collect();
+        candidates.push(run_end);
+        candidates
+    }
+
+    fn assert_matches_scanning(tokens: &[Token<'_>], options: &FormatOptions) {
+        let count = tokens.len();
+        let widths = cumulative_widths(tokens);
+        let mut ranks = vec![None; count + 1];
+        let mut word_fallbacks = vec![false; count + 1];
+        for boundary in find_boundaries(tokens, options) {
+            ranks[boundary.before] = Some(boundary.rank);
+            word_fallbacks[boundary.before] = boundary.word_fallback;
+        }
+        let next_forced = next_forced_breaks(&ranks, count);
+        let table = BreakTable {
+            ranks: &ranks,
+            widths: &widths,
+            word_fallbacks: &word_fallbacks,
+            next_forced: &next_forced,
+        };
+        let mut candidates = Vec::new();
+        let mut ranked_ends = Vec::new();
+        let max_width = widths.last().copied().unwrap_or_default();
+        for budget in 0..=max_width + 1 {
+            let line_widths = LineWidths::new(options.max_width, budget, true, options.strict);
+            for start in 0..count {
+                collect_line_candidates(
+                    start,
+                    count,
+                    line_widths,
+                    table,
+                    options,
+                    &mut candidates,
+                    &mut ranked_ends,
+                );
+                assert_eq!(
+                    candidates,
+                    line_candidates_by_scanning(start, count, line_widths, table, options),
+                    "start={start}, budget={budget}"
+                );
+            }
+        }
+    }
+
+    fn option_variants() -> Vec<FormatOptions> {
+        let mut variants = Vec::new();
+        for join_sentences in [false, true] {
+            for allow_word_break in [false, true] {
+                for strict in [false, true] {
+                    variants.push(FormatOptions {
+                        join_sentences,
+                        allow_word_break,
+                        strict,
+                        ..FormatOptions::with_width(60)
+                    });
+                }
+            }
+        }
+        variants
+    }
+
+    fn split(text: &str, forced_after: &[usize], width: usize) -> Vec<String> {
+        let mut tokens = tokens(text);
+        for index in forced_after {
+            tokens[*index].force_break_after = true;
+        }
+        let mut is_first_line = true;
+        let mut violations = Vec::new();
+        let pieces = split_tokens(
+            tokens,
+            Budgets {
+                first: width,
+                rest: width,
+                hard_cap: false,
+            },
+            true,
+            &mut is_first_line,
+            &FormatOptions::with_width(width),
+            1,
+            &mut violations,
+        );
+        pieces.iter().map(|piece| join_tokens(piece)).collect()
+    }
+
+    #[test]
+    fn candidates_match_the_token_scans_for_a_long_paragraph() {
+        for options in option_variants() {
+            assert_matches_scanning(&tokens(LONG_PARAGRAPH), &options);
+        }
+    }
+
+    #[test]
+    fn candidates_match_the_token_scans_for_a_colon_introduction() {
+        for options in option_variants() {
+            assert_matches_scanning(&tokens(COLON_PARAGRAPH), &options);
+        }
+    }
+
+    #[test]
+    fn candidates_match_the_token_scans_with_back_to_back_forced_breaks() {
+        for options in option_variants() {
+            let mut tokens = tokens(FORCED_PARAGRAPH);
+            for index in [1, 3, 5] {
+                tokens[index].force_break_after = true;
+            }
+            assert_matches_scanning(&tokens, &options);
+        }
+    }
+
+    #[test]
+    fn next_forced_breaks_match_scanning_ahead() {
+        let ranks = [
+            None,
+            Some(Rank::Forced),
+            Some(Rank::Forced),
+            Some(Rank::Word),
+            None,
+            Some(Rank::Forced),
+            Some(Rank::Sentence),
+            None,
+        ];
+        let count = ranks.len() - 1;
+        let next_forced = next_forced_breaks(&ranks, count);
+        assert_eq!(next_forced.len(), count + 1);
+        for (index, next) in next_forced.iter().enumerate() {
+            let expected = (index..count)
+                .find(|end| rank_at(&ranks, *end) == Some(Rank::Forced))
+                .unwrap_or(count);
+            assert_eq!(*next, expected, "index={index}");
+        }
+        assert_eq!(next_forced_breaks(&[None], 0), [0]);
+    }
+
+    #[test]
+    fn a_sentence_end_beyond_the_budget_is_not_chosen() {
+        let lines = split(LONG_PARAGRAPH, &[], 80);
+        assert!(lines.iter().all(|line| line.chars().count() <= 80), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("Then a short one follows."));
+    }
+
+    #[test]
+    fn a_colon_introduction_takes_its_own_line() {
+        assert_eq!(
+            split(COLON_PARAGRAPH, &[], 80),
+            [
+                "The settings of the planner are read from three places:",
+                "the command line, the project config,",
+                "and the user config, in that order of precedence.",
+            ]
+        );
+    }
+
+    #[test]
+    fn back_to_back_forced_breaks_each_end_a_line() {
+        assert_eq!(
+            split(FORCED_PARAGRAPH, &[1, 3, 5], 120),
+            [
+                "First one.",
+                "Second one.",
+                "Third one.",
+                "Fourth one with a few more words, and a clause.",
+            ]
+        );
     }
 }
