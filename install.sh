@@ -55,8 +55,9 @@ fi
 running_background_processes() {
     if [ "$BASH_PLATFORM" = "windows" ]; then
         # Get-Process also lists elevated processes, which the daemon usually is.
+        # It exits with status 1 when no process matches, so the explicit exit keeps set -e from stopping the script.
         powershell.exe -NoProfile -Command \
-            "Get-Process -Name filefindd,filefind-tray -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName" |
+            "Get-Process -Name filefindd,filefind-tray -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName; exit 0" |
               tr -d '\r'
     else
         local process_name
