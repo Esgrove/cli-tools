@@ -20,6 +20,7 @@ use colored::Colorize;
 
 use crate::cli::{DatabaseMode, EncoderArgument, SortOrderArgument};
 use crate::config::{Config, VideoConvertConfig};
+use crate::reporter::SharedPathChanges;
 
 /// Subcommands for vconvert.
 #[derive(Subcommand)]
@@ -181,8 +182,10 @@ fn main() -> Result<()> {
     let config = Config::try_from_args(args, user_config)?;
 
     let abort_flag = Arc::new(AtomicBool::new(false));
+    let path_changes = SharedPathChanges::default();
     if config.processes_files() {
         let abort_flag_handler = Arc::clone(&abort_flag);
+        let path_changes_handler = Arc::clone(&path_changes);
         ctrlc::set_handler(move || {
             if abort_flag_handler.load(Ordering::SeqCst) {
                 // Second Ctrl+C - terminate active ffmpeg child, remove staged outputs, and release active locks.
@@ -194,6 +197,8 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 cli_tools_vconvert::ffmpeg::cleanup_registered_resources();
+                // Files finished before the forced exit are already renamed or removed on disk.
+                reporter::apply_path_changes(&path_changes_handler);
                 std::process::exit(130);
             }
             println!("\n{}", "Received Ctrl+C, finishing current file...".yellow().bold());
@@ -202,7 +207,7 @@ fn main() -> Result<()> {
         .expect("Failed to set Ctrl+C handler");
     }
 
-    run::run(&config, &abort_flag)
+    run::run(&config, &abort_flag, &path_changes)
 }
 
 #[cfg(test)]
