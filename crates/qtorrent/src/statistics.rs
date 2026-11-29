@@ -2,6 +2,7 @@
 //!
 //! Classifies torrents by download status, sorts them, and sums the counts and sizes of each status.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
@@ -107,24 +108,13 @@ pub fn classify_torrent(torrent: &TorrentListItem) -> TorrentStatus {
 pub fn sort_torrents(torrents: &mut [&TorrentListItem], sort: SortOrder) {
     match sort {
         SortOrder::Name => {
-            torrents.sort_unstable_by_key(|torrent| torrent.name.to_lowercase());
+            torrents.sort_by_cached_key(|torrent| torrent.name.to_lowercase());
         }
         SortOrder::Size => {
-            torrents.sort_unstable_by(|first, second| {
-                second
-                    .size
-                    .cmp(&first.size)
-                    .then_with(|| first.name.to_lowercase().cmp(&second.name.to_lowercase()))
-            });
+            torrents.sort_by_cached_key(|torrent| (Reverse(torrent.size), torrent.name.to_lowercase()));
         }
         SortOrder::Path => {
-            torrents.sort_unstable_by(|first, second| {
-                first
-                    .save_path
-                    .to_lowercase()
-                    .cmp(&second.save_path.to_lowercase())
-                    .then_with(|| first.name.to_lowercase().cmp(&second.name.to_lowercase()))
-            });
+            torrents.sort_by_cached_key(|torrent| (torrent.save_path.to_lowercase(), torrent.name.to_lowercase()));
         }
     }
 }
@@ -240,5 +230,68 @@ mod test_torrent_classification {
             vec!["broken", "queued"]
         );
         assert_eq!(statistics.not_started_size, 4096);
+    }
+}
+
+#[cfg(test)]
+mod test_sort_order_ties {
+    use super::*;
+
+    fn torrent(name: &str, size: i64, save_path: &str) -> TorrentListItem {
+        TorrentListItem {
+            hash: name.to_string(),
+            name: name.to_string(),
+            added_on: 1,
+            completion_on: None,
+            progress: 0.0,
+            ratio: 0.0,
+            save_path: save_path.to_string(),
+            size,
+            tags: String::new(),
+        }
+    }
+
+    /// Torrents with equal sizes, equal paths in different case, and mixed-case names.
+    fn sample() -> Vec<TorrentListItem> {
+        vec![
+            torrent("delta", 5, "/Media/b"),
+            torrent("Charlie", 5, "/media/A"),
+            torrent("bravo", 7, "/MEDIA/a"),
+            torrent("Alpha", 5, "/media/b"),
+            torrent("Écho", 7, "/media/c"),
+            torrent("echo", 1, "/Media/B"),
+        ]
+    }
+
+    /// Sort the sample in the given order and return the names.
+    fn sorted_names(sort: SortOrder) -> Vec<String> {
+        let items = sample();
+        let mut torrents: Vec<&TorrentListItem> = items.iter().collect();
+        sort_torrents(&mut torrents, sort);
+        torrents.iter().map(|item| item.name.clone()).collect()
+    }
+
+    #[test]
+    fn name_order_ignores_case() {
+        assert_eq!(
+            sorted_names(SortOrder::Name),
+            ["Alpha", "bravo", "Charlie", "delta", "echo", "Écho"]
+        );
+    }
+
+    #[test]
+    fn size_order_is_descending_with_case_insensitive_name_ties() {
+        assert_eq!(
+            sorted_names(SortOrder::Size),
+            ["bravo", "Écho", "Alpha", "Charlie", "delta", "echo"]
+        );
+    }
+
+    #[test]
+    fn path_order_ignores_case_with_case_insensitive_name_ties() {
+        assert_eq!(
+            sorted_names(SortOrder::Path),
+            ["bravo", "Charlie", "Alpha", "delta", "echo", "Écho"]
+        );
     }
 }

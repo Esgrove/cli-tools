@@ -4,6 +4,7 @@
 //! and marks excluded files to be skipped, retrying until qBittorrent confirms the change.
 //! Each outcome is reported to the `AddObserver`.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -45,11 +46,15 @@ pub(super) async fn rename_torrent_files(
     // Indices that still need renaming, `None` before the first attempt
     let mut pending_indices: Option<Vec<usize>> = None;
     let mut last_list_error: Option<anyhow::Error> = None;
+    let excluded_lookup: HashSet<usize> = excluded_indices.iter().copied().collect();
 
     for attempt in 0..FILE_RENAME_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(FILE_RENAME_RETRY_DELAY).await;
         }
+        let pending_lookup: Option<HashSet<usize>> = pending_indices
+            .as_ref()
+            .map(|pending| pending.iter().copied().collect());
 
         let api_files = match client.get_torrent_files(info_hash).await {
             Ok(files) => {
@@ -65,12 +70,12 @@ pub(super) async fn rename_torrent_files(
         let mut failed_indices: Vec<usize> = Vec::new();
 
         for file in &api_files {
-            if excluded_indices.contains(&file.index) {
+            if excluded_lookup.contains(&file.index) {
                 continue;
             }
 
             // On retries, only process previously failed indices
-            if let Some(ref pending) = pending_indices
+            if let Some(ref pending) = pending_lookup
                 && !pending.contains(&file.index)
             {
                 continue;
@@ -211,19 +216,25 @@ fn split_torrent_path(path: &str) -> (&str, &str) {
 
 /// Check that all excluded file indices are present in the API response.
 fn excluded_indices_exist(api_files: &[TorrentFileItem], excluded_indices: &[usize]) -> bool {
-    excluded_indices
-        .iter()
-        .all(|index| api_files.iter().any(|file| file.index == *index))
+    let files_by_index = index_files(api_files);
+    excluded_indices.iter().all(|index| files_by_index.contains_key(index))
 }
 
 /// Check that all excluded file indices have the expected priority value.
 fn excluded_indices_have_priority(api_files: &[TorrentFileItem], excluded_indices: &[usize], priority: u8) -> bool {
-    excluded_indices.iter().all(|index| {
-        api_files
-            .iter()
-            .find(|file| file.index == *index)
-            .is_some_and(|file| file.priority == priority)
-    })
+    let files_by_index = index_files(api_files);
+    excluded_indices
+        .iter()
+        .all(|index| files_by_index.get(index).is_some_and(|file| file.priority == priority))
+}
+
+/// Map each file index to the first API file listed with it.
+fn index_files(api_files: &[TorrentFileItem]) -> HashMap<usize, &TorrentFileItem> {
+    let mut files_by_index = HashMap::with_capacity(api_files.len());
+    for file in api_files {
+        files_by_index.entry(file.index).or_insert(file);
+    }
+    files_by_index
 }
 
 #[cfg(test)]
@@ -332,5 +343,23 @@ mod test_excluded_file_priorities {
 
         assert!(excluded_indices_have_priority(&api_files, &[3], 0));
         assert!(!excluded_indices_have_priority(&api_files, &[3], 1));
+    }
+
+    #[test]
+    fn duplicate_index_uses_the_first_listed_file() {
+        let api_files = vec![make_torrent_file(1, 1), make_torrent_file(1, 0)];
+
+        assert!(excluded_indices_exist(&api_files, &[1]));
+        assert!(!excluded_indices_have_priority(&api_files, &[1], 0));
+        assert!(excluded_indices_have_priority(&api_files, &[1], 1));
+    }
+
+    #[test]
+    fn repeated_excluded_indices_are_checked_like_one() {
+        let api_files = vec![make_torrent_file(0, 0), make_torrent_file(1, 1)];
+
+        assert!(excluded_indices_exist(&api_files, &[0, 0]));
+        assert!(excluded_indices_have_priority(&api_files, &[0, 0], 0));
+        assert!(!excluded_indices_exist(&api_files, &[0, 2, 0]));
     }
 }

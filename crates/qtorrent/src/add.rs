@@ -7,7 +7,7 @@
 
 mod file_updates;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -292,7 +292,8 @@ impl<'a> TorrentAdder<'a> {
             );
             root
         } else {
-            let mut included_files = files.iter().filter(|file| !info.excluded_indices.contains(&file.index));
+            let excluded_lookup: HashSet<usize> = info.excluded_indices.iter().copied().collect();
+            let mut included_files = files.iter().filter(|file| !excluded_lookup.contains(&file.index));
             let file = included_files.next().context("Torrent has no current included file")?;
             ensure!(
                 included_files.next().is_none(),
