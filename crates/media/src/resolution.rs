@@ -108,17 +108,6 @@ struct ResolutionMatch {
     height_range: (u32, u32),
 }
 
-impl fmt::Display for ResolutionMatch {
-    /// Format as `<height>p: width <range>, height <range>` for debug output.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}p: width {:?}, height {:?}",
-            self.label_height, self.width_range, self.height_range
-        )
-    }
-}
-
 impl Resolution {
     /// Create a new resolution with the given width and height in pixels.
     #[must_use]
@@ -348,6 +337,17 @@ impl fmt::Display for Resolution {
     /// Format the resolution as `WIDTHxHEIGHT`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+impl fmt::Display for ResolutionMatch {
+    /// Format as `<height>p: width <range>, height <range>` for debug output.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}p: width {:?}, height {:?}",
+            self.label_height, self.width_range, self.height_range
+        )
     }
 }
 

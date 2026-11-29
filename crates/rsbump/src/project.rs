@@ -293,8 +293,6 @@ impl Report {
     }
 }
 
-impl BumpObserver for () {}
-
 impl ProjectScope {
     /// Read the manifest and resolve the membership and nested project boundaries before making edits.
     fn new(root: &Path, roots: &[PathBuf]) -> Result<Self> {
@@ -328,6 +326,8 @@ impl CommandResult {
         format!("{}{}", self.stdout, self.stderr)
     }
 }
+
+impl BumpObserver for () {}
 
 /// Check that the external tools the options need are installed.
 ///

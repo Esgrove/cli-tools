@@ -480,6 +480,20 @@ impl std::fmt::Display for VideoInfo {
     }
 }
 
+impl From<&ConvertOptions> for AnalysisFilter {
+    /// Create analysis filters from the run options.
+    fn from(options: &ConvertOptions) -> Self {
+        Self {
+            min_bitrate: options.min_bitrate,
+            max_bitrate: options.max_bitrate,
+            min_duration: options.min_duration,
+            max_duration: options.max_duration,
+            min_resolution: options.min_resolution,
+            overwrite: options.overwrite,
+        }
+    }
+}
+
 impl VideoFile {
     /// Create a new `VideoFile` from a path and pre-fetched file size.
     #[must_use]
@@ -657,46 +671,6 @@ impl ProcessableFile {
     }
 }
 
-impl SubtitleFile {
-    /// Create a subtitle sidecar file from a path and optional paired `.sub` file.
-    pub(crate) fn new(path: &Path, paired_sub_path: Option<PathBuf>) -> Self {
-        Self {
-            path: path.to_owned(),
-            extension: cli_tools_common::path_to_file_extension_string(path),
-            paired_sub_path,
-        }
-    }
-
-    /// Infer a supported movie subtitle language from the trailing filename qualifiers.
-    pub(crate) fn language(&self) -> Option<&'static str> {
-        let stem = self.path.file_stem()?.to_str()?;
-        for qualifier in stem.rsplit(|character: char| !character.is_alphanumeric()) {
-            match qualifier.to_ascii_lowercase().as_str() {
-                "eng" | "english" => return Some("eng"),
-                "fin" | "finnish" | "suomi" => return Some("fin"),
-                "swe" | "swedish" | "svenska" => return Some("swe"),
-                "" | "cc" | "forced" | "sdh" | "sub" | "subs" | "subtitle" | "subtitles" => (),
-                _ => break,
-            }
-        }
-        None
-    }
-
-    /// Return all sidecar paths that should be removed after successful muxing.
-    pub(crate) fn paths_to_delete(&self) -> Vec<&Path> {
-        let mut paths = vec![self.path.as_path()];
-        if let Some(path) = &self.paired_sub_path {
-            paths.push(path.as_path());
-        }
-        paths
-    }
-
-    /// Return true when the extension is a supported external subtitle format.
-    pub(crate) fn is_supported_extension(extension: &str) -> bool {
-        matches!(extension, "idx" | "srt" | "sub")
-    }
-}
-
 impl ProcessableFileSliceExt for [ProcessableFile] {
     #[inline]
     fn sort_by_order(&mut self, sort_order: SortOrder) {
@@ -756,6 +730,46 @@ impl ProcessableFileSliceExt for [ProcessableFile] {
                 self.sort_unstable_by(|left, right| left.file.path.cmp(&right.file.path));
             }
         }
+    }
+}
+
+impl SubtitleFile {
+    /// Create a subtitle sidecar file from a path and optional paired `.sub` file.
+    pub(crate) fn new(path: &Path, paired_sub_path: Option<PathBuf>) -> Self {
+        Self {
+            path: path.to_owned(),
+            extension: cli_tools_common::path_to_file_extension_string(path),
+            paired_sub_path,
+        }
+    }
+
+    /// Infer a supported movie subtitle language from the trailing filename qualifiers.
+    pub(crate) fn language(&self) -> Option<&'static str> {
+        let stem = self.path.file_stem()?.to_str()?;
+        for qualifier in stem.rsplit(|character: char| !character.is_alphanumeric()) {
+            match qualifier.to_ascii_lowercase().as_str() {
+                "eng" | "english" => return Some("eng"),
+                "fin" | "finnish" | "suomi" => return Some("fin"),
+                "swe" | "swedish" | "svenska" => return Some("swe"),
+                "" | "cc" | "forced" | "sdh" | "sub" | "subs" | "subtitle" | "subtitles" => (),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    /// Return all sidecar paths that should be removed after successful muxing.
+    pub(crate) fn paths_to_delete(&self) -> Vec<&Path> {
+        let mut paths = vec![self.path.as_path()];
+        if let Some(path) = &self.paired_sub_path {
+            paths.push(path.as_path());
+        }
+        paths
+    }
+
+    /// Return true when the extension is a supported external subtitle format.
+    pub(crate) fn is_supported_extension(extension: &str) -> bool {
+        matches!(extension, "idx" | "srt" | "sub")
     }
 }
 
@@ -858,20 +872,6 @@ impl AnalysisResult {
         Self::Skip {
             file,
             reason: SkipReason::AnalysisFailed { error },
-        }
-    }
-}
-
-impl From<&ConvertOptions> for AnalysisFilter {
-    /// Create analysis filters from the run options.
-    fn from(options: &ConvertOptions) -> Self {
-        Self {
-            min_bitrate: options.min_bitrate,
-            max_bitrate: options.max_bitrate,
-            min_duration: options.min_duration,
-            max_duration: options.max_duration,
-            min_resolution: options.min_resolution,
-            overwrite: options.overwrite,
         }
     }
 }
