@@ -188,7 +188,7 @@ impl Unpacker {
 
             let mut plan = self.plan(&directory, &parent);
             plan.directory_moves
-                .retain(|entry| self.reserve_move(entry, true, &mut reservations, observer));
+                .retain(|entry| self.reserve_directory_move(entry, &mut reservations, observer));
             plan.file_moves
                 .retain(|entry| self.reserve_move(entry, false, &mut reservations, observer));
             if !plan.directory_moves.is_empty() || !plan.file_moves.is_empty() {
@@ -381,6 +381,29 @@ impl Unpacker {
         }
         if metadata.is_dir() {
             let error = anyhow::anyhow!("Refusing to replace existing directory: {}", entry.target.display());
+            observer.on_unpack_event(UnpackEvent::MoveFailed {
+                source: &entry.source,
+                error: &error,
+            });
+            return false;
+        }
+        true
+    }
+
+    /// Reserve a directory move and every path it brings along.
+    ///
+    /// A file move planned from another branch of the same tree
+    /// then collides with the reserved path instead of replacing a file the directory move created.
+    fn reserve_directory_move(
+        &self,
+        entry: &PlannedMove,
+        reservations: &mut TargetReservations,
+        observer: &mut impl UnpackObserver,
+    ) -> bool {
+        if !self.reserve_move(entry, true, reservations, observer) {
+            return false;
+        }
+        if let Err(error) = crate::merge::reserve_directory_contents(&entry.source, &entry.target, reservations) {
             observer.on_unpack_event(UnpackEvent::MoveFailed {
                 source: &entry.source,
                 error: &error,
@@ -1398,6 +1421,23 @@ mod test_unpack_trees {
         unpack(&tree, false, false);
 
         assert_eq!(tree.snapshot(), before);
+    }
+
+    #[test]
+    fn overwrite_unpack_keeps_a_file_that_a_directory_move_brought_in() {
+        let tree = TempTree::new();
+        tree.file_with("Library/Movie/subs/A/subs/x.txt", "one");
+        tree.file_with("Library/Movie/subs/subs/A/x.txt", "two");
+
+        crate::test_helpers::unpack(&tree.join("Library"), &["subs"], true, false, true);
+
+        let snapshot = tree.snapshot();
+        let contents: Vec<&str> = snapshot
+            .iter()
+            .filter_map(|entry| entry.split_once(": ").map(|(_, content)| content))
+            .collect();
+        assert!(contents.contains(&"one"), "lost the first file: {snapshot:?}");
+        assert!(contents.contains(&"two"), "lost the second file: {snapshot:?}");
     }
 
     #[test]
