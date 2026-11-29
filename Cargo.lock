@@ -723,6 +723,7 @@ name = "cli-tools-rsorder"
 version = "14.0.0"
 dependencies = [
  "anyhow",
+ "cli-tools-common",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
