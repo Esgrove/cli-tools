@@ -77,10 +77,48 @@ enum OutputOutcome {
 
 /// List all indexed volumes.
 pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
+    write_volumes(database, sort_by, stdout_output())
+}
+
+/// Run the search with the given configuration.
+pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
+    run_search_to(config, database, stdout_output())
+}
+
+/// Show index statistics.
+pub fn show_stats(database: &Database) -> Result<()> {
+    let stats = database.get_stats()?;
+
+    println!("Volumes:     {}", stats.volume_count);
+    println!("Files:       {}", stats.total_files);
+    println!("Directories: {}", stats.total_directories);
+    println!("Total size:  {}", format_size(stats.total_size));
+
+    Ok(())
+}
+
+/// Show duplicate files grouped by case-insensitive file stem.
+///
+/// The stem is the name without extension.
+/// Queries the database for all non-directory files that share a stem.
+/// Displays each group with the stem as a header.
+/// Lists the full paths underneath each header.
+pub fn show_duplicates(
+    database: &Database,
+    drives: &[String],
+    limit: Option<usize>,
+    verbose: bool,
+    hyperlinks: &Hyperlinker,
+) -> Result<()> {
+    show_duplicates_to(database, drives, limit, verbose, hyperlinks, stdout_output())
+}
+
+/// Write the indexed volumes to `output`, aligned in columns.
+fn write_volumes(database: &Database, sort_by: VolumeSortBy, output: impl Write) -> Result<()> {
     let volumes = database.get_all_volumes()?;
 
     if volumes.is_empty() {
-        write_stdout(|output| writeln!(output, "No volumes indexed yet"))?;
+        write_output(output, |output| writeln!(output, "No volumes indexed yet"))?;
         return Ok(());
     }
 
@@ -109,7 +147,7 @@ pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
         });
 
     // Print aligned output
-    write_stdout(|output| {
+    write_output(output, |output| {
         for vol in volume_data {
             // Pad status string first, then colorize to avoid ANSI codes affecting width calculation
             let status_padded = format!("({})", vol.status);
@@ -142,8 +180,10 @@ pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
     Ok(())
 }
 
-/// Run the search with the given configuration.
-pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
+/// Run the search and write the results to `output`, then move the matches if requested.
+///
+/// The output is flushed and dropped before any move prompt, which releases a locked stdout.
+fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) -> Result<()> {
     if config.patterns.is_empty() {
         print_error!("No search pattern provided");
         bail!("Usage: filefind <pattern> [patterns...]\n       filefind stats\n       filefind volumes");
@@ -195,8 +235,7 @@ pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
     };
     let highlight_patterns = HighlightPatterns::new(&simple_patterns);
 
-    // The buffered output is flushed and stdout unlocked before any move prompt
-    let outcome = write_stdout(|output| {
+    let outcome = write_output(output, |output| {
         match config.output_format {
             OutputFormat::Grouped => display_grouped_output(output, &directories, &files, config, &highlight_patterns),
             OutputFormat::List => display_list(output, &directories, &files, config, &highlight_patterns),
@@ -240,30 +279,14 @@ pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
     Ok(())
 }
 
-/// Show index statistics.
-pub fn show_stats(database: &Database) -> Result<()> {
-    let stats = database.get_stats()?;
-
-    println!("Volumes:     {}", stats.volume_count);
-    println!("Files:       {}", stats.total_files);
-    println!("Directories: {}", stats.total_directories);
-    println!("Total size:  {}", format_size(stats.total_size));
-
-    Ok(())
-}
-
-/// Show duplicate files grouped by case-insensitive file stem.
-///
-/// The stem is the name without extension.
-/// Queries the database for all non-directory files that share a stem.
-/// Displays each group with the stem as a header.
-/// Lists the full paths underneath each header.
-pub fn show_duplicates(
+/// Find the duplicate file groups and write them to `output`.
+fn show_duplicates_to(
     database: &Database,
     drives: &[String],
     limit: Option<usize>,
     verbose: bool,
     hyperlinks: &Hyperlinker,
+    output: impl Write,
 ) -> Result<()> {
     let start_time = Instant::now();
 
@@ -306,7 +329,7 @@ pub fn show_duplicates(
 
     if groups.is_empty() {
         if verbose {
-            write_stdout(|output| writeln!(output, "No duplicate files found"))?;
+            write_output(output, |output| writeln!(output, "No duplicate files found"))?;
         }
         return Ok(());
     }
@@ -317,7 +340,7 @@ pub fn show_duplicates(
     // Apply limit to number of groups shown
     let display_groups = limit.map_or(groups.as_slice(), |max| groups.get(..max).unwrap_or(&groups));
 
-    write_stdout(|output| {
+    write_output(output, |output| {
         write_duplicate_groups(output, display_groups, hyperlinks)?;
 
         if let Some(max) = limit
@@ -356,11 +379,16 @@ fn prepare_search_entries(results: Vec<FileEntry>, config: &CliConfig) -> Vec<Se
         .collect()
 }
 
-/// Write command output to a buffered, locked stdout and flush it.
+/// Buffered, locked stdout that the commands write their output to.
+fn stdout_output() -> BufWriter<StdoutLock<'static>> {
+    BufWriter::new(io::stdout().lock())
+}
+
+/// Write command output to `output`, flush it, and drop the writer.
 ///
+/// Taking the writer by value releases a locked stdout before the caller prompts the user.
 /// A reader that closes the pipe early ends the output quietly with [`OutputOutcome::PipeClosed`].
-fn write_stdout(write: impl FnOnce(&mut BufWriter<StdoutLock<'static>>) -> io::Result<()>) -> Result<OutputOutcome> {
-    let mut output = BufWriter::new(io::stdout().lock());
+fn write_output<W: Write>(mut output: W, write: impl FnOnce(&mut W) -> io::Result<()>) -> Result<OutputOutcome> {
     let result = write(&mut output).and_then(|()| output.flush());
     output_outcome(result)
 }
@@ -928,6 +956,7 @@ fn search_all_patterns_mixed(config: &CliConfig, database: &Database) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use cli_tools_common::strip_ansi_codes;
     use filefind_common::Database;
     use filefind_common::config::HyperlinkMode;
     use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
@@ -1016,6 +1045,32 @@ mod tests {
             force_overwrite: false,
             hyperlinks: Hyperlinker::disabled(),
         }
+    }
+
+    /// Convert captured command output to text without colours.
+    fn plain_text(output: Vec<u8>) -> String {
+        strip_ansi_codes(&String::from_utf8(output).unwrap())
+    }
+
+    /// Run a search and return its output without colours.
+    pub(super) fn search_output(config: &CliConfig, database: &Database) -> String {
+        let mut output = Vec::new();
+        run_search_to(config, database, &mut output).unwrap();
+        plain_text(output)
+    }
+
+    /// List the volumes and return the output without colours.
+    fn volumes_output(database: &Database, sort_by: VolumeSortBy) -> String {
+        let mut output = Vec::new();
+        write_volumes(database, sort_by, &mut output).unwrap();
+        plain_text(output)
+    }
+
+    /// Show the duplicates and return the output without colours.
+    fn duplicates_output(database: &Database, drives: &[String], limit: Option<usize>, verbose: bool) -> String {
+        let mut output = Vec::new();
+        show_duplicates_to(database, drives, limit, verbose, &Hyperlinker::disabled(), &mut output).unwrap();
+        plain_text(output)
     }
 
     // ── EntryStatus ───────────────────────────────────────────────
@@ -1374,7 +1429,10 @@ mod tests {
         let database = Database::open_in_memory().expect("Failed to open in-memory database");
         let volumes = database.get_all_volumes().expect("Failed to get volumes");
         assert!(volumes.is_empty(), "Empty database should have no volumes");
-        list_volumes(&database, VolumeSortBy::Name).expect("list_volumes failed on empty database");
+        assert_eq!(
+            volumes_output(&database, VolumeSortBy::Name),
+            "No volumes indexed yet\n"
+        );
     }
 
     #[test]
@@ -1385,7 +1443,9 @@ mod tests {
         let volumes = database.get_all_volumes().expect("Failed to get volumes");
         assert_eq!(volumes.len(), 1);
         assert_eq!(volumes[0].mount_point, mount_point);
-        list_volumes(&database, VolumeSortBy::Name).expect("list_volumes failed");
+        let text = volumes_output(&database, VolumeSortBy::Name);
+        assert!(text.starts_with(&format!("{mount_point} Vol SN001")), "{text}");
+        assert!(text.contains("(online)"), "{text}");
     }
 
     #[test]
@@ -1398,7 +1458,8 @@ mod tests {
         assert_eq!(data.len(), 1);
         // total_size only sums file sizes: 1024 + 512 + 2048 + 4096 + 8192 = 15872
         assert_eq!(data[0].total_size_bytes, 15872);
-        list_volumes(&database, VolumeSortBy::Size).expect("list_volumes failed");
+        let text = volumes_output(&database, VolumeSortBy::Size);
+        assert!(text.trim_end().ends_with(&format_size(15872)), "{text}");
     }
 
     #[test]
@@ -1413,7 +1474,8 @@ mod tests {
             data[0].file_count, 5,
             "file_count should count only files, not directories"
         );
-        list_volumes(&database, VolumeSortBy::Files).expect("list_volumes failed");
+        let text = volumes_output(&database, VolumeSortBy::Files);
+        assert!(text.contains("5 files"), "{text}");
     }
 
     #[test]
@@ -2003,7 +2065,7 @@ mod tests {
     fn test_run_search_no_patterns_returns_error_with_usage_message() {
         let database = setup_database();
         let config = search_config(vec![]);
-        let err = run_search(&config, &database).expect_err("Should fail with no patterns");
+        let err = run_search_to(&config, &database, Vec::new()).expect_err("Should fail with no patterns");
         let msg = err.to_string();
         assert!(msg.contains("Usage"), "Error should contain usage hint, got: {msg}");
     }
@@ -2018,7 +2080,9 @@ mod tests {
         assert_eq!(results[0].name, "readme.txt");
         assert_eq!(results[0].full_path, "C:\\Projects\\readme.txt");
         // run_search exercises display on top of this
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("readme.txt"), "{text}");
+        assert!(!text.contains("config.json"), "{text}");
     }
 
     #[test]
@@ -2040,7 +2104,9 @@ mod tests {
             !filtered.iter().any(|entry| entry.name == "notes.txt"),
             "notes.txt is on D: and should be filtered out"
         );
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("readme.txt"), "{text}");
+        assert!(!text.contains("notes.txt"), "{text}");
     }
 
     #[test]
@@ -2051,7 +2117,8 @@ mod tests {
             ..search_config(vec!["readme"])
         };
         assert!(config.verbose);
-        run_search(&config, &database).expect("run_search with verbose failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("1 results (0 directories, 1 files) in "), "{text}");
     }
 
     #[test]
@@ -2072,7 +2139,8 @@ mod tests {
                 output_format: format,
                 ..search_config(vec!["readme"])
             };
-            run_search(&config, &database).unwrap_or_else(|_| panic!("run_search failed for format {format:?}"));
+            let text = search_output(&config, &database);
+            assert!(text.contains("readme.txt"), "format {format:?}: {text}");
         }
     }
 
@@ -2091,7 +2159,9 @@ mod tests {
                 .iter()
                 .all(|entry| entry.name.contains("re") && entry.name.contains(".txt"))
         );
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("readme.txt") && text.contains("report.txt"), "{text}");
+        assert!(!text.contains("notes.txt"), "{text}");
     }
 
     #[test]
@@ -2108,7 +2178,8 @@ mod tests {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         }));
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("config.json") && text.contains("data.json"), "{text}");
     }
 
     #[test]
@@ -2125,7 +2196,15 @@ mod tests {
         // In files_only mode, dirs would be ignored during display but the data layer returns everything.
         // The filtering is display-level
         let _ = dirs; // acknowledged
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(
+            text.lines().all(|line| {
+                std::path::Path::new(line)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+            }),
+            "files only output should list only file paths: {text}"
+        );
     }
 
     #[test]
@@ -2139,7 +2218,8 @@ mod tests {
         let dirs: Vec<_> = results.iter().filter(|entry| entry.is_directory).collect();
         assert!(!dirs.is_empty(), "Should find the Projects directory");
         assert!(dirs.iter().any(|directory| directory.name == "Projects"));
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("C:\\Projects"), "{text}");
     }
 
     #[test]
@@ -2163,7 +2243,8 @@ mod tests {
                 window[1].size
             );
         }
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("report.txt"), "{text}");
     }
 
     #[test]
@@ -2186,7 +2267,7 @@ mod tests {
                 window[1]
             );
         }
-        run_search(&config, &database).expect("run_search failed");
+        assert_eq!(search_output(&config, &database), "notes.txt\nreadme.txt\nreport.txt\n");
     }
 
     #[test]
@@ -2195,7 +2276,7 @@ mod tests {
         let config = search_config(vec!["totally_nonexistent_xyzzy"]);
         let results = search_any_pattern(&config, &database).expect("Search failed");
         assert!(results.is_empty(), "Should find nothing for nonexistent pattern");
-        run_search(&config, &database).expect("run_search should succeed even with no results");
+        assert_eq!(search_output(&config, &database), "");
     }
 
     #[test]
@@ -2213,7 +2294,8 @@ mod tests {
                 .is_none(),
             "Glob patterns should not be used for highlighting"
         );
-        run_search(&config, &database).expect("run_search failed");
+        let text = search_output(&config, &database);
+        assert!(text.contains("readme.txt"), "{text}");
     }
 
     #[test]
@@ -2238,7 +2320,7 @@ mod tests {
             highlight_patterns.is_empty(),
             "Regex mode should produce empty highlight list"
         );
-        run_search(&config, &database).expect("run_search failed");
+        assert_eq!(search_output(&config, &database), "");
     }
 
     #[test]
@@ -2246,7 +2328,7 @@ mod tests {
         let database = setup_database();
         let stats_before = database.get_stats().expect("Failed to get stats");
         let config = search_config(vec!["readme"]);
-        run_search(&config, &database).expect("run_search failed");
+        search_output(&config, &database);
         let stats_after = database.get_stats().expect("Failed to get stats");
         assert_eq!(stats_before.total_files, stats_after.total_files);
         assert_eq!(stats_before.total_directories, stats_after.total_directories);
@@ -2304,15 +2386,16 @@ mod tests {
     #[test]
     fn test_show_duplicates_empty_database() {
         let database = Database::open_in_memory().expect("Failed to open in-memory database");
-        let result = show_duplicates(&database, &[], None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        assert_eq!(duplicates_output(&database, &[], None, false), "");
     }
 
     #[test]
     fn test_show_duplicates_finds_groups() {
         let database = setup_duplicates_database();
-        let result = show_duplicates(&database, &[], None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], None, false);
+        assert!(text.contains("report (3)"), "{text}");
+        assert!(text.contains("config (2)"), "{text}");
+        assert!(!text.contains("readme"), "{text}");
     }
 
     #[test]
@@ -2321,8 +2404,9 @@ mod tests {
         // Filter to only C: drive — "report" group should drop to 2 files (C: only),
         // "config" group should disappear (only 1 file on C:)
         let drives = vec!["C".to_string()];
-        let result = show_duplicates(&database, &drives, None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &drives, None, false);
+        assert!(text.contains("report (2)"), "{text}");
+        assert!(!text.contains("config"), "{text}");
     }
 
     #[test]
@@ -2330,45 +2414,51 @@ mod tests {
         let database = setup_duplicates_database();
         // Filter to E: drive which has no files. No duplicates
         let drives = vec!["E".to_string()];
-        let result = show_duplicates(&database, &drives, None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        assert_eq!(duplicates_output(&database, &drives, None, false), "");
     }
 
     #[test]
     fn test_show_duplicates_with_limit() {
         let database = setup_duplicates_database();
         // Limit to 1 group
-        let result = show_duplicates(&database, &[], Some(1), false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], Some(1), false);
+        assert!(text.contains("... (1 more not shown)"), "{text}");
+        assert_eq!(
+            text.matches(" (").count(),
+            2,
+            "one group header and the limit note: {text}"
+        );
     }
 
     #[test]
     fn test_show_duplicates_with_limit_zero() {
         let database = setup_duplicates_database();
-        let result = show_duplicates(&database, &[], Some(0), false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], Some(0), false);
+        assert_eq!(text.trim(), "... (2 more not shown)");
     }
 
     #[test]
     fn test_show_duplicates_with_limit_exceeding_total() {
         let database = setup_duplicates_database();
         // Limit higher than total groups. Should show all
-        let result = show_duplicates(&database, &[], Some(100), false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], Some(100), false);
+        assert!(text.contains("report (3)") && text.contains("config (2)"), "{text}");
+        assert!(!text.contains("more not shown"), "{text}");
     }
 
     #[test]
     fn test_show_duplicates_verbose() {
         let database = setup_duplicates_database();
-        let result = show_duplicates(&database, &[], None, true, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], None, true);
+        assert!(text.contains("2 duplicate groups, 5 total files in "), "{text}");
     }
 
     #[test]
     fn test_show_duplicates_verbose_with_limit() {
         let database = setup_duplicates_database();
-        let result = show_duplicates(&database, &[], Some(1), true, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], Some(1), true);
+        assert!(text.contains("... (1 more not shown)"), "{text}");
+        assert!(text.contains("2 duplicate groups, 5 total files in "), "{text}");
     }
 
     #[test]
@@ -2394,13 +2484,16 @@ mod tests {
         database.insert_files_batch(&files).expect("Failed to insert files");
 
         // Without filter: 1 duplicate group
-        let result = show_duplicates(&database, &[], None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        let text = duplicates_output(&database, &[], None, false);
+        assert!(text.starts_with("notes (2)"), "{text}");
 
         // With C: filter: group drops to 1 file, so no duplicates shown
         let drives = vec!["C".to_string()];
-        let result = show_duplicates(&database, &drives, None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        assert_eq!(duplicates_output(&database, &drives, None, false), "");
+        assert_eq!(
+            duplicates_output(&database, &drives, None, true),
+            "No duplicate files found\n"
+        );
     }
 
     #[test]
@@ -2425,8 +2518,7 @@ mod tests {
         ];
         database.insert_files_batch(&files).expect("Failed to insert files");
 
-        let result = show_duplicates(&database, &[], None, false, &Hyperlinker::disabled());
-        assert!(result.is_ok());
+        assert_eq!(duplicates_output(&database, &[], None, false), "");
     }
 }
 
@@ -2544,7 +2636,8 @@ mod test_readonly_rendering {
                 hyperlinks: Hyperlinker::disabled(),
             };
 
-            run_search(&config, &database).unwrap();
+            let text = super::tests::search_output(&config, &database);
+            assert!(text.contains("unreachable_share"), "format {format:?}: {text}");
             assert!(
                 database.get_file_by_path(&dir_path).unwrap().is_some(),
                 "format {format:?} must not delete directory from index"
