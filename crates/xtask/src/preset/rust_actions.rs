@@ -136,6 +136,7 @@ pub(super) fn upgrade_dependencies(context: &TaskContext, log_path: &Path) -> Re
     }
     if !command_exists("cargo-upgrade") {
         context.log_note(log_path, MISSING_CARGO_UPGRADE)?;
+        context.add_warning(MISSING_CARGO_UPGRADE);
         return Ok(TaskActionResult::Skipped(MISSING_CARGO_UPGRADE.to_owned()));
     }
     run_cargo_steps(context, log_path, &[&["upgrade", "--incompatible"]])

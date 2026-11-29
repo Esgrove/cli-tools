@@ -147,7 +147,7 @@ The bump sets the `VERSION` variable for later tasks.
 The `update` group upgrades the dependency requirements with `cargo upgrade --incompatible`
 from [cargo-edit](https://github.com/killercup/cargo-edit), updates the lock file with `cargo update`,
 and then runs the `check` tasks.
-Without `cargo upgrade` installed, the upgrade is skipped with a hint on how to install it,
+Without `cargo upgrade` installed, the upgrade is skipped with a warning on how to install it,
 and the run continues with `cargo update`, which stays within the current version requirements.
 With `-c, --commit` it checks for uncommitted Cargo file changes first, like `bump`,
 and commits only the `Cargo.toml` and `Cargo.lock` files once the checks and tests pass.
@@ -243,7 +243,7 @@ flags = ["web"]             # flags the commands read through XTASK_FLAG_<NAME>,
 env_profile = "offline"
 env = { RUSTFLAGS = "-Dwarnings" }
 require_commands = ["cargo", { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" }]
-skip_if_missing = "cargo-clippy"
+skip_if_missing = { name = "cargo-clippy", hint = "Install it with: rustup component add clippy" }
 notes = ["Shown at the end of the run when the task passes"]
 command = ["cargo", "clippy", "--workspace", "--all-targets"]
 
@@ -257,6 +257,41 @@ commands = [
 ```
 
 Tasks can also be written as a `[[tasks]]` array of tables, each with its own `id`.
+
+### Optional tasks
+
+A task that runs a tool not every developer has installed, such as `slb` or `rsorder`,
+can skip itself instead of failing when the tool is missing.
+`optional = true` checks the program of every command step before the first one runs,
+and skips the whole task when one of them is not on `PATH`.
+Programs given as a path, such as `./lint.sh`, or through a `${NAME}` variable are not checked.
+`skip_if_missing` names one command to check, either `"tool"` or `{ name = "tool", hint = "..." }`,
+and also works for builtins, where `optional` is rejected since a builtin has no command steps.
+
+```toml
+[tasks.slb]
+label = "Semantic line breaks"
+optional = true
+command = ["slb", "--quiet"]
+
+[tasks.rsorder]
+label = "Rust item order"
+skip_if_missing = { name = "rsorder", hint = "Install it with: cargo install --locked rsorder" }
+command = ["rsorder", "--quiet", "crates"]
+```
+
+A skipped optional task does not fail the run, prints a SKIP line with the missing command,
+and adds a warning with the hint to the end of the run, after the notes:
+
+```console
+Result: 3 passed, 0 failed, 0 blocked, 2 skipped (wall: 12.4s, cumulative: 20.1s, speedup: 1.62x)
+Logs:   target/xtask-logs/20261129T120000Z
+Warning: Skipped slb, slb not found
+Warning: Skipped rsorder, rsorder not found. Install it with: cargo install --locked rsorder
+```
+
+Like any skipped task, it blocks the tasks that list it in `deps`, while tasks ordered `after` it still run.
+A missing command in `require_commands` fails the task instead, with the hint as its error.
 
 ### Task groups
 
@@ -367,6 +402,7 @@ fn main() -> ExitCode {
 ```
 
 Both command tasks and builtins honor `skip_if_missing` and `require_commands` before executing.
+A builtin that skips itself can call `context.add_warning` to explain why at the end of the run.
 Those checks are bypassed during `--dryrun`, when builtins still run so they can export placeholder values.
 `TaskContext` gives access to the project flags (`context.flag("coverage")`), `--fail-fast`,
 shared variables, notes, and `run_logged` for running commands with live output and logging.

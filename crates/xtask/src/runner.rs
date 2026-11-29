@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use crate::builtin::Builtin;
 use crate::cli::{EnvSnapshot, RunOptions};
 use crate::condition::Condition;
-use crate::config::{CommandStepConfig, EnvProfile, TaskConfig, TaskFile};
+use crate::config::{CommandStepConfig, EnvProfile, RequiredCommandConfig, TaskConfig, TaskFile};
 use crate::flag_usage::flags_used_by;
 use crate::listing::{ListedTask, TaskListSection, print_task_lists};
 use crate::process::{CommandSpec, command_exists, require_command};
@@ -178,7 +178,7 @@ pub fn run(
         reporter: Arc::clone(&reporter),
         shared: Arc::new(Mutex::new(SharedState {
             variables,
-            notes: Vec::new(),
+            ..SharedState::default()
         })),
     };
 
@@ -467,6 +467,7 @@ fn build_action(
     root: &Path,
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
 ) -> Result<TaskAction> {
+    let optional_commands = task.optional_commands(&steps);
     let action: TaskAction = if let Some(name) = &task.builtin {
         let Some(builtin) = builtins.get(name) else {
             bail!("Task '{}' uses unknown builtin '{name}'", task.id);
@@ -477,13 +478,13 @@ fn build_action(
         build_command_action(task, steps, task_file, flags, root)?
     };
     let require_commands = task.require_commands.clone();
-    let skip_if_missing = task.skip_if_missing.clone();
     Ok(Box::new(move |context, log_path| {
         if !context.dry_run {
-            if let Some(optional_command) = &skip_if_missing
-                && !command_exists(optional_command)
+            if let Some(missing) = optional_commands
+                .iter()
+                .find(|command| !command_exists(command.as_parts().0))
             {
-                return Ok(TaskActionResult::Skipped(format!("{optional_command} not found")));
+                return skip_for_missing_command(context, log_path, missing);
             }
             for requirement in &require_commands {
                 let (name, hint) = requirement.as_parts();
@@ -546,6 +547,25 @@ fn build_command_action(
         }
         Ok(TaskActionResult::Passed)
     }))
+}
+
+/// Skip the task because `missing` is not on `PATH`,
+/// recording a warning with its installation hint for the end of the run.
+fn skip_for_missing_command(
+    context: &TaskContext,
+    log_path: &Path,
+    missing: &RequiredCommandConfig,
+) -> Result<TaskActionResult> {
+    let (name, hint) = missing.as_parts();
+    let reason = format!("{name} not found");
+    let task_id = context.task_id.as_deref().unwrap_or("task");
+    let warning = hint.map_or_else(
+        || format!("Skipped {task_id}, {reason}"),
+        |hint| format!("Skipped {task_id}, {reason}. {hint}"),
+    );
+    context.log_note(log_path, &warning)?;
+    context.add_warning(warning);
+    Ok(TaskActionResult::Skipped(reason))
 }
 
 /// Build the command for one step with expanded variables and the task environment.
@@ -687,7 +707,7 @@ mod test_helpers {
                     )
                 })
                 .collect(),
-            notes: Vec::new(),
+            ..SharedState::default()
         };
         TaskContext {
             repo_root: PathBuf::from("/project"),
@@ -918,6 +938,87 @@ mod test_builtin_command_checks {
         );
         assert_eq!(outcome, TaskOutcome::DryRun);
         assert!(called);
+    }
+}
+
+#[cfg(test)]
+mod test_optional_tasks {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::test_helpers::*;
+    use super::*;
+    use crate::scheduler::RunSummary;
+
+    const MISSING_TOOL: &str = "cli-tools-xtask-test-missing-optional-8pkw";
+
+    /// Run every task of `raw` one at a time and return the summary.
+    fn run_task_file(raw: &str) -> RunSummary {
+        let tree = TempTree::new();
+        let task_file = TaskFile::load(&tree.file_with("xtask.toml", raw)).unwrap();
+        let tasks = plan(&task_file, tree.path(), &RunOptions::default(), &BTreeMap::new(), false).unwrap();
+        let mut context = context_with_variables(&[]);
+        context.repo_root = tree.path().to_path_buf();
+        context.log_dir = tree.join("target/logs");
+        std::fs::create_dir_all(&context.log_dir).unwrap();
+        run_schedule(tasks, &context, 1, false, "all").unwrap()
+    }
+
+    #[test]
+    fn optional_task_with_missing_program_is_skipped_with_a_warning() {
+        let summary = run_task_file(&format!(
+            "[tasks.prose]\nlabel = 'Prose'\noptional = true\ncommand = ['{MISSING_TOOL}', '--check']"
+        ));
+        assert_eq!(
+            summary.reports[0].outcome,
+            TaskOutcome::Skipped(format!("{MISSING_TOOL} not found"))
+        );
+        assert_eq!(summary.warnings, [format!("Skipped prose, {MISSING_TOOL} not found")]);
+        assert!(summary.is_success());
+    }
+
+    #[test]
+    fn missing_program_of_a_later_step_skips_the_whole_task() {
+        let summary = run_task_file(&format!(
+            "[tasks.checks]\n\
+             label = 'Checks'\n\
+             optional = true\n\
+             commands = [{{ argv = ['cargo', '--version'] }}, {{ argv = ['{MISSING_TOOL}'] }}]"
+        ));
+        assert_eq!(
+            summary.reports[0].outcome,
+            TaskOutcome::Skipped(format!("{MISSING_TOOL} not found"))
+        );
+    }
+
+    #[test]
+    fn skip_if_missing_hint_is_part_of_the_warning() {
+        let summary = run_task_file(&format!(
+            "[tasks.order]\n\
+             label = 'Item order'\n\
+             skip_if_missing = {{ name = '{MISSING_TOOL}', hint = 'Install it with: cargo install --locked rsorder' }}\n\
+             command = ['cargo', '--version']"
+        ));
+        assert_eq!(
+            summary.warnings,
+            [format!(
+                "Skipped order, {MISSING_TOOL} not found. Install it with: cargo install --locked rsorder"
+            )]
+        );
+    }
+
+    #[test]
+    fn optional_task_with_installed_programs_runs() {
+        let summary =
+            run_task_file("[tasks.version]\nlabel = 'Version'\noptional = true\ncommand = ['cargo', '--version']");
+        assert_eq!(summary.reports[0].outcome, TaskOutcome::Passed);
+        assert_eq!(summary.warnings, [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn missing_program_of_a_required_task_still_fails() {
+        let summary = run_task_file(&format!("[tasks.prose]\nlabel = 'Prose'\ncommand = ['{MISSING_TOOL}']"));
+        assert!(summary.reports[0].outcome.is_failure());
+        assert_eq!(summary.warnings, [] as [std::string::String; 0]);
     }
 }
 

@@ -247,8 +247,10 @@ fn task_command(task_file: &TaskFile, task: &TaskConfig, header: Style) -> clap:
             .collect();
         settings.push(("Requires", names.join(", ")));
     }
-    if let Some(command) = &task.skip_if_missing {
-        settings.push(("Skipped without", command.clone()));
+    let optional_commands = task.optional_commands(&task.resolved_steps().unwrap_or_default());
+    if !optional_commands.is_empty() {
+        let names: Vec<&str> = optional_commands.iter().map(|command| command.as_parts().0).collect();
+        settings.push(("Skipped without", names.join(", ")));
     }
     if let Some(profile) = &task.env_profile {
         settings.push(("Environment", profile.clone()));
