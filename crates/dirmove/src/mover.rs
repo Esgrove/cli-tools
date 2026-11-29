@@ -526,7 +526,7 @@ fn remove_failed_destination(destination: &Path) -> anyhow::Result<()> {
 /// Check if an I/O error indicates a cross-device move attempt.
 ///
 /// The standard library maps `EXDEV` on Unix and `ERROR_NOT_SAME_DEVICE` on Windows to this kind.
-fn is_cross_device_error(error: &io::Error) -> bool {
+pub(super) fn is_cross_device_error(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::CrossesDevices
 }
 

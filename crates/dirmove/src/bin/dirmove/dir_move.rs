@@ -236,7 +236,11 @@ impl DirMove {
                     continue;
                 }
             }
-            merger.merge_with_reservations(&pair.source, &pair.target, &mut reservations, &mut self.reporter())?;
+            if let Err(error) =
+                merger.merge_with_reservations(&pair.source, &pair.target, &mut reservations, &mut self.reporter())
+            {
+                print_error!("Failed to merge {}: {error:#}", pair.source.display());
+            }
         }
 
         Ok(())
