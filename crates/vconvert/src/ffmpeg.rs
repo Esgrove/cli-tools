@@ -496,7 +496,7 @@ pub fn run_command_isolated(command: &mut Command) -> std::io::Result<ExitStatus
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.stdout(Stdio::inherit()).stderr(Stdio::inherit()).spawn()?;
+    let mut child = command.stdout(child_output()).stderr(child_output()).spawn()?;
     ACTIVE_COMMANDS.fetch_add(1, Ordering::SeqCst);
     let result = loop {
         if FORCE_ABORT.load(Ordering::SeqCst) {
@@ -588,6 +588,14 @@ pub(crate) fn validate_movie_subtitles(input: &Path, output: &Path, sidecars: &[
     }
     let _ = unnamed_sidecar_count;
     Ok(())
+}
+
+/// Output stream for an isolated child process.
+///
+/// The child shares the terminal, so ffmpeg can show its progress.
+/// Unit tests discard the output instead, since the test harness cannot capture a child's output.
+fn child_output() -> Stdio {
+    if cfg!(test) { Stdio::null() } else { Stdio::inherit() }
 }
 
 /// Normalize a local file path for passing to `ffmpeg` or `ffprobe` when it could be misread as an option or protocol.
