@@ -363,20 +363,36 @@ fn type_name(implemented: &Type) -> Option<String> {
     }
 }
 
-/// Return the label of an impl block, such as "impl Display for Report".
+/// Return the label of an impl block, such as "impl Display for Report" or "impl From<u8> for Size".
+///
+/// The trait is named by its last path segment with its generic arguments, and the type is written out in full.
 fn impl_label(implementation: &ItemImpl) -> String {
-    let type_label = implementation
-        .self_ty
+    let type_label = compact_tokens(&implementation.self_ty);
+    implementation
+        .trait_
+        .as_ref()
+        .and_then(|(path, _)| path.segments.last())
+        .map_or_else(
+            || format!("impl {type_label}"),
+            |segment| format!("impl {} for {type_label}", compact_tokens(segment)),
+        )
+}
+
+/// Return the source text of tokens without the spaces that token printing puts around punctuation.
+fn compact_tokens(tokens: &impl ToTokens) -> String {
+    tokens
         .to_token_stream()
         .to_string()
         .replace(" < ", "<")
         .replace(" >", ">")
+        .replace("< ", "<")
+        .replace(" :: ", "::")
+        .replace("& ", "&")
+        .replace(" ,", ",")
         .replace("[ ", "[")
-        .replace(" ]", "]");
-    match &implementation.trait_ {
-        Some((path, _)) => format!("impl {} for {type_label}", path_name(path)),
-        None => format!("impl {type_label}"),
-    }
+        .replace(" ]", "]")
+        .replace("( ", "(")
+        .replace(" )", ")")
 }
 
 /// Return the last segment of a path as a string.
@@ -500,6 +516,18 @@ mod test_classify_item {
         assert_eq!(label("impl Report {}"), "impl Report");
         assert_eq!(label("impl Observer for () {}"), "impl Observer for ()");
         assert_eq!(label("impl Ext for [File] {}"), "impl Ext for [File]");
+        assert_eq!(
+            label("impl<T: PartialEq> PartialEq<Deque<T>> for VecDeque<T> {}"),
+            "impl PartialEq<Deque<T>> for VecDeque<T>"
+        );
+        assert_eq!(
+            label("impl<'a, T> IntoIterator for &'a mut Deque<T> {}"),
+            "impl IntoIterator for &'a mut Deque<T>"
+        );
+        assert_eq!(
+            label("impl From<(u8, usize)> for crate::Deque<HashMap<K, V>> {}"),
+            "impl From<(u8, usize)> for crate::Deque<HashMap<K, V>>"
+        );
         assert_eq!(label("pub fn run() {}"), "fn run");
         assert_eq!(
             label("macro_rules! print_error { () => {}; }"),
