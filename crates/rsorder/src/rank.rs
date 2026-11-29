@@ -6,11 +6,30 @@
 
 use std::fmt;
 
+use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::{
-    Attribute, FnArg, GenericArgument, ImplItem, ImplItemFn, Item, ItemImpl, ItemMod, Meta, PathArguments, ReturnType,
-    Type, Visibility,
+    Attribute, FnArg, GenericArgument, ImplItem, ImplItemFn, Item, ItemImpl, ItemMacro, ItemMod, Meta, PathArguments,
+    ReturnType, Type, Visibility,
 };
+
+/// Macros whose calls define statics, which sort with the constants and statics.
+const STATIC_MACROS: &[&str] = &["lazy_static", "thread_local"];
+
+/// Macros whose calls define a struct, which sorts with the structs by the visibility the call gives it.
+const TYPE_MACROS: &[&str] = &["bitflags", "declare_class", "define_class", "extern_class"];
+
+/// Macros whose calls close a file, which go after the private functions.
+const TRAILING_MACROS: &[&str] = &["criterion_group", "criterion_main", "proptest"];
+
+/// A struct that a macro call defines.
+#[derive(Debug)]
+struct DefinedStruct {
+    /// Name of the struct.
+    name: String,
+    /// Whether the struct has any `pub` visibility.
+    public: bool,
+}
 
 /// The documented position class of an item or inherent impl member.
 ///
@@ -37,7 +56,7 @@ pub enum RankClass {
     PublicFunction,
     /// A private function.
     PrivateFunction,
-    /// An item-level macro call such as `criterion_group!`.
+    /// An item-level macro call that closes a file, such as `criterion_main!`.
     MacroCall,
     /// An associated constant or type in an impl block.
     AssociatedItem,
@@ -166,14 +185,7 @@ pub fn classify_item(item: &Item) -> (ItemClass, String) {
             ranked(RankClass::PublicFunction, RankClass::PrivateFunction, &function.vis),
             format!("fn {}", function.sig.ident),
         ),
-        Item::Macro(call) if call.mac.path.is_ident("macro_rules") => {
-            let name = call.ident.as_ref().map_or_default(ToString::to_string);
-            (ItemClass::FollowPrevious, format!("macro_rules! {name}"))
-        }
-        Item::Macro(call) => (
-            ItemClass::Ranked(RankClass::MacroCall),
-            format!("{}!", path_name(&call.mac.path)),
-        ),
+        Item::Macro(call) => classify_macro(call),
         _ => (ItemClass::Barrier, "item".to_string()),
     }
 }
@@ -198,6 +210,60 @@ pub fn has_inner_attribute(attributes: &[Attribute]) -> bool {
     attributes
         .iter()
         .any(|attribute| matches!(attribute.style, syn::AttrStyle::Inner(_)))
+}
+
+/// Classify an item-level macro call by what it defines.
+///
+/// `macro_rules!` follows the item before it, calls that define statics sort with the statics,
+/// calls that define a struct sort with the structs, and calls that close a file go last.
+/// Every other call keeps its place, since its expansion is unknown.
+fn classify_macro(call: &ItemMacro) -> (ItemClass, String) {
+    let name = path_name(&call.mac.path);
+    if name == "macro_rules" {
+        let defined = call.ident.as_ref().map_or_default(ToString::to_string);
+        return (ItemClass::FollowPrevious, format!("macro_rules! {defined}"));
+    }
+    let label = format!("{name}!");
+    if STATIC_MACROS.contains(&name.as_str()) {
+        return (ItemClass::Ranked(RankClass::Constant), label);
+    }
+    if TRAILING_MACROS.contains(&name.as_str()) {
+        return (ItemClass::Ranked(RankClass::MacroCall), label);
+    }
+    if TYPE_MACROS.contains(&name.as_str())
+        && let Some(defined) = defined_struct(&call.mac.tokens)
+    {
+        let class = if defined.public {
+            RankClass::PublicType
+        } else {
+            RankClass::PrivateType
+        };
+        return (ItemClass::Ranked(class), format!("{label} {}", defined.name));
+    }
+    (ItemClass::Barrier, label)
+}
+
+/// Return the first struct a macro call defines, from the top-level tokens `pub`, `struct`, and the name.
+fn defined_struct(tokens: &TokenStream) -> Option<DefinedStruct> {
+    let mut public = false;
+    let mut tokens = tokens.clone().into_iter();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Ident(ident) if ident == "pub" => public = true,
+            TokenTree::Ident(ident) if ident == "struct" => {
+                return match tokens.next() {
+                    Some(TokenTree::Ident(name)) => Some(DefinedStruct {
+                        name: name.to_string(),
+                        public,
+                    }),
+                    _ => None,
+                };
+            }
+            TokenTree::Punct(punct) if punct.as_char() == ';' => public = false,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Return the rank class of an inherent impl method or associated function.
@@ -351,8 +417,51 @@ mod test_classify_item {
             class_of("criterion_main!(benches);"),
             ItemClass::Ranked(RankClass::MacroCall)
         );
+        assert_eq!(
+            class_of("proptest! { #[test] fn a(b in 0..1u8) {} }"),
+            ItemClass::Ranked(RankClass::MacroCall)
+        );
         assert_eq!(class_of("macro_rules! a { () => {}; }"), ItemClass::FollowPrevious);
         assert_eq!(class_of("extern \"C\" { fn a(); }"), ItemClass::Barrier);
+    }
+
+    #[test]
+    fn macro_calls_that_define_statics_sort_with_the_statics() {
+        assert_eq!(
+            class_of("thread_local! { static CACHE: Cell<u8> = Cell::new(0); }"),
+            ItemClass::Ranked(RankClass::Constant)
+        );
+        assert_eq!(
+            class_of("lazy_static::lazy_static! { static ref TABLE: Vec<u8> = Vec::new(); }"),
+            ItemClass::Ranked(RankClass::Constant)
+        );
+    }
+
+    #[test]
+    fn macro_calls_that_define_a_struct_sort_with_the_structs() {
+        assert_eq!(
+            class_of("bitflags! { #[derive(Clone)] pub struct Flags: u8 { const A = 1; } }"),
+            ItemClass::Ranked(RankClass::PublicType)
+        );
+        assert_eq!(
+            class_of("bitflags::bitflags! { pub(crate) struct Flags: u8 { const A = 1; } }"),
+            ItemClass::Ranked(RankClass::PublicType)
+        );
+        assert_eq!(
+            class_of("define_class!(#[unsafe(super(NSObject))] #[name = \"View\"] struct View; impl View {});"),
+            ItemClass::Ranked(RankClass::PrivateType)
+        );
+        assert_eq!(class_of("bitflags! { }"), ItemClass::Barrier);
+    }
+
+    #[test]
+    fn other_macro_calls_keep_their_place() {
+        assert_eq!(class_of("compile_error!(\"unsupported target\");"), ItemClass::Barrier);
+        assert_eq!(
+            class_of("include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));"),
+            ItemClass::Barrier
+        );
+        assert_eq!(class_of("fuzz_target!(|data: &[u8]| {});"), ItemClass::Barrier);
     }
 
     #[test]
@@ -387,6 +496,8 @@ mod test_classify_item {
             label("macro_rules! print_error { () => {}; }"),
             "macro_rules! print_error"
         );
+        assert_eq!(label("thread_local! { static A: u8 = 1; }"), "thread_local!");
+        assert_eq!(label("bitflags! { pub struct Flags: u8 {} }"), "bitflags! Flags");
     }
 }
 

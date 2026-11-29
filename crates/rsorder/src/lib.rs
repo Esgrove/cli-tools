@@ -2,7 +2,10 @@
 //!
 //! The order follows the rule in `.agents/rules/code-organization.md`:
 //! use and mod items, constants and statics, public then private types, public then private enums,
-//! impl blocks in the order of their types, public functions, private functions, and item-level macro calls.
+//! impl blocks in the order of their types, public functions, private functions,
+//! and the macro calls that close a file.
+//! Macro calls that define statics or structs sort with those,
+//! and other macro calls keep their place.
 //! Inherent impl blocks list associated constants and types, constructors and factories,
 //! and then the methods by visibility and receiver.
 //! Everything from the first `#[cfg(test)]` module onward is left out.
@@ -246,11 +249,56 @@ pub fn path_separator() -> char { '/' }
 
     #[test]
     fn macro_calls_go_last_and_barriers_split_runs() {
-        let code = "criterion_main!(benches);\nfn bench() {}\nextern \"C\" { fn native(); }\npub fn entry() {}\n";
+        let code = "criterion_main!(benches);
+fn bench() {}
+extern \"C\" { fn native(); }
+pub fn entry() {}
+";
         assert_eq!(
             misplaced(code),
             vec![(2, "fn bench before criterion_main!".to_string())]
         );
+    }
+
+    #[test]
+    fn a_compile_error_guard_keeps_its_place_at_the_top() {
+        let code = "#[cfg(not(unix))]
+compile_error!(\"unix only\");
+
+const LIMIT: u8 = 1;
+
+pub fn entry() {}
+";
+        assert_eq!(misplaced(code), [] as [(usize, String); 0]);
+    }
+
+    #[test]
+    fn thread_local_sorts_with_the_statics() {
+        let code = "thread_local! { static CACHE: u8 = 0; }
+
+pub struct A;
+
+fn helper() {}
+";
+        assert_eq!(misplaced(code), [] as [(usize, String); 0]);
+        let late = "pub struct A;
+
+thread_local! { static CACHE: u8 = 0; }
+";
+        assert_eq!(misplaced(late), vec![(3, "thread_local! before struct A".to_string())]);
+    }
+
+    #[test]
+    fn impl_blocks_follow_the_struct_a_bitflags_call_defines() {
+        let code = "pub struct A;
+
+bitflags! { pub struct Flags: u8 {} }
+
+impl Flags {}
+
+impl A {}
+";
+        assert_eq!(misplaced(code), vec![(7, "impl A before impl Flags".to_string())]);
     }
 
     #[test]
