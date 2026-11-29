@@ -26,10 +26,10 @@
 # Directories to exclude from indexing (case-insensitive).
 # Plain entries match whole path components: "Epic" skips "D:\Games\Epic\..."
 # but not "D:\Videos\EpicTrailer.mp4". Use "*text*" to match any substring.
+# Recycle bins and system folders are always excluded on every drive and share:
+# "$Recycle.Bin", "RECYCLER", "System Volume Information", "#recycle", and "@Recycle".
 exclude = [
     "C:\\Windows",
-    "C:\\$Recycle.Bin",
-    "C:\\System Volume Information",
     "C:\\ProgramData\\Microsoft",
 ]
 

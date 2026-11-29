@@ -4268,11 +4268,27 @@ mod test_media_move_replay {
 
     #[test]
     fn photo_folders_moved_out_of_a_recycled_wrapper_keep_their_nested_photos() {
+        replay_photo_folders_moved_out_of_a_recycled_wrapper("G:\\Data", |_| true);
+    }
+
+    #[test]
+    fn recycled_wrapper_leaves_the_index_of_a_whole_drive() {
+        // Before the recycle bin is emptied, the wrapper sits in the recycle bin inside the indexed drive root.
+        replay_photo_folders_moved_out_of_a_recycled_wrapper("G:", |change| {
+            !(change.file_reference == PHOTO_WRAPPER && change.is_delete())
+        });
+    }
+
+    /// Replay the photo folders moving up out of a wrapper folder that is then recycled, with `root` indexed.
+    ///
+    /// Only the captured records that `keep` accepts are replayed.
+    fn replay_photo_folders_moved_out_of_a_recycled_wrapper(root: &str, keep: impl Fn(&UsnChange) -> bool) {
         let tree = mft_paths(MFT_ENUM_PHOTO_DRIVE, 'G');
-        let (changes, next_usn) = fixture_changes(USN_PHOTO_FOLDER_MOVE);
+        let (mut changes, next_usn) = fixture_changes(USN_PHOTO_FOLDER_MOVE);
+        changes.retain(|change| keep(change));
         let parent = tree[&PHOTO_PARENT].path.clone();
         let wrapper = format!("{parent}\\{}", recorded_name(&changes, PHOTO_WRAPPER));
-        let mut daemon = media_daemon(&["G:\\Data"]);
+        let mut daemon = media_daemon(&[root]);
         let volume_id = add_volume(&daemon, "PHOTO-DRIVE", "G:", VolumeType::Ntfs);
         cache(&mut daemon, 'G', PHOTO_PARENT, &parent);
         cache(&mut daemon, 'G', RECYCLE_BIN_FOLDER, &tree[&RECYCLE_BIN_FOLDER].path);

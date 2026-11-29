@@ -18,6 +18,7 @@ The other filefind crates have their own `AGENTS.md`:
 - `database/schema.rs` - Versioned index schema, migrated as the `filefind_index` component of `cli-tools-db`
 - `database/search.rs` - Name, exact name, glob, regex, and path searches
 - `scope.rs` - Shared component-aware root ownership, `exclude`, `exclude_patterns`, hidden checks,
+  the recycle bin and system folders that are always excluded,
   and UTF-8 path validation
 - `index_updates.rs` - `IndexUpdater`, which applies the moves
   and removals other tools report as `PathChange` with aliased-root resolution

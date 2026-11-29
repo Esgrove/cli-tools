@@ -18,6 +18,7 @@ use std::time::SystemTime;
 #[cfg(windows)]
 use anyhow::Context;
 use anyhow::{Result, bail};
+use filefind_common::scope::has_system_component;
 use filefind_common::types::{FileEntry, IndexedVolume};
 #[cfg(windows)]
 use tracing::debug;
@@ -44,14 +45,6 @@ use crate::usn_buffer;
 /// Size of the buffer for reading MFT records.
 #[cfg_attr(not(windows), allow(dead_code))]
 const MFT_BUFFER_SIZE: usize = 64 * 1024;
-
-/// Path patterns that should never be indexed.
-#[cfg_attr(not(windows), allow(dead_code))]
-const IGNORED_PATH_PATTERNS: &[&str] = &[
-    // Windows Recycle Bin
-    "$Recycle", // NAS Recycle Bin
-    "#Recycle",
-];
 
 /// File attribute flag for directories.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -433,7 +426,7 @@ impl MftScanner {
             let full_path = path_memo.full_path(self, entry);
 
             // Skip system directories that should never be indexed
-            if IGNORED_PATH_PATTERNS.iter().any(|pattern| full_path.contains(pattern)) {
+            if has_system_component(&full_path) {
                 continue;
             }
 
@@ -1389,34 +1382,34 @@ mod tests {
         assert_eq!(path, "C:\\file.txt");
     }
 
-    // ── IGNORED_PATH_PATTERNS ───────────────────────────────────────────
+    // ── Recycle bin and system folder components ─────────────────────────────────────────────────────────────────
 
     #[test]
-    fn test_ignored_path_patterns_recycle_bin() {
+    fn test_system_component_recycle_bin() {
         let path = "C:\\$Recycle.Bin\\S-1-5-21\\file.txt";
-        let matches_ignored = IGNORED_PATH_PATTERNS.iter().any(|pattern| path.contains(pattern));
+        let matches_ignored = has_system_component(path);
         assert!(matches_ignored, "$Recycle.Bin paths should be ignored");
     }
 
     #[test]
-    fn test_ignored_path_patterns_nas_recycle() {
+    fn test_system_component_nas_recycle() {
         let path = "Z:\\#Recycle\\old_file.doc";
-        let matches_ignored = IGNORED_PATH_PATTERNS.iter().any(|pattern| path.contains(pattern));
+        let matches_ignored = has_system_component(path);
         assert!(matches_ignored, "#Recycle paths should be ignored");
     }
 
     #[test]
-    fn test_ignored_path_patterns_normal_path() {
+    fn test_system_component_normal_path() {
         let path = "C:\\Users\\John\\Documents\\report.pdf";
-        let matches_ignored = IGNORED_PATH_PATTERNS.iter().any(|pattern| path.contains(pattern));
+        let matches_ignored = has_system_component(path);
         assert!(!matches_ignored, "normal paths should not be ignored");
     }
 
     #[test]
-    fn test_ignored_path_patterns_partial_match() {
-        // "$Recycle" should match "$Recycle.Bin" via substring
+    fn test_system_component_partial_match() {
+        // The "$Recycle.Bin" folder matches as a whole component in any letter case
         let path = "D:\\$Recycle.Bin\\info.dat";
-        let matches_ignored = IGNORED_PATH_PATTERNS.iter().any(|pattern| path.contains(pattern));
+        let matches_ignored = has_system_component(path);
         assert!(matches_ignored);
     }
 
@@ -1983,7 +1976,7 @@ mod tests {
 
     #[test]
     fn test_golden_buffer_ignored_paths_filtered() {
-        // After parsing, entries under $Recycle.Bin should be excluded by the IGNORED_PATH_PATTERNS filter
+        // After parsing, entries under $Recycle.Bin should be excluded by the system component filter
         // (applied in scan_filtered).
         let scanner = make_test_scanner('C');
 
@@ -2008,10 +2001,7 @@ mod tests {
             .map(|entry| scanner.build_full_path(entry, &ref_map, 5))
             .collect();
 
-        let filtered: Vec<&String> = paths
-            .iter()
-            .filter(|path| !IGNORED_PATH_PATTERNS.iter().any(|pattern| path.contains(pattern)))
-            .collect();
+        let filtered: Vec<&String> = paths.iter().filter(|path| !has_system_component(path)).collect();
 
         // $Recycle.Bin and its child should be excluded
         assert_eq!(filtered.len(), 1);
@@ -2448,7 +2438,8 @@ mod test_real_mft_fixtures {
     #[test]
     fn photo_folders_resolve_with_their_nested_photos() {
         let paths = paths_by_reference(MFT_ENUM_PHOTO_DRIVE, 'G');
-        assert_eq!(paths.len(), 302);
+        // Every record except the recycle bin folder and the security identifier folder inside it.
+        assert_eq!(paths.len(), 300);
         for folder in PHOTO_FOLDERS {
             let folder_path = &paths[&folder];
             assert_eq!(
@@ -2532,11 +2523,13 @@ mod test_real_mft_fixtures {
     }
 
     #[test]
-    fn recycle_bin_entries_are_dropped_on_the_system_drive() {
+    fn recycle_bin_and_system_folder_entries_are_dropped_on_the_system_drive() {
         let entries = parse_fixture(MFT_ENUM_SYSTEM_DRIVE);
         let paths = resolve_fixture(MFT_ENUM_SYSTEM_DRIVE, 'C', &[]);
-        assert_eq!(entries.len() - paths.len(), 48);
+        // 48 recycle bin entries and 12 System Volume Information entries.
+        assert_eq!(entries.len() - paths.len(), 60);
         assert!(paths.iter().all(|path| !path.contains("$Recycle.Bin")));
+        assert!(paths.iter().all(|path| !path.contains("System Volume Information")));
     }
 
     #[test]
@@ -2568,6 +2561,18 @@ mod test_real_mft_fixtures {
             .map(|entry| entry.name.encode_utf16().count())
             .max();
         assert_eq!(longest, Some(211));
+    }
+
+    #[test]
+    fn uppercase_recycle_bin_and_system_folder_are_dropped_on_the_data_drive() {
+        let paths = resolve_fixture(MFT_ENUM_DATA_DRIVE, 'D', &[]);
+        // 121 records without the 40 entries of the recycle bin and the System Volume Information folder.
+        assert_eq!(paths.len(), 80);
+        for path in &paths {
+            let folded = path.to_lowercase();
+            assert!(!folded.contains("$recycle.bin"), "{path}");
+            assert!(!folded.contains("system volume information"), "{path}");
+        }
     }
 
     #[test]

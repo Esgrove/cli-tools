@@ -14,6 +14,15 @@ use crate::config::DaemonConfig;
 use crate::extract_drive_letter_from_str;
 use crate::types::IndexedVolume;
 
+/// Recycle bin and system folder names that are never indexed, compared ignoring ASCII case.
+const SYSTEM_FOLDER_NAMES: [&str; 5] = [
+    "$Recycle.Bin",
+    "RECYCLER",
+    "System Volume Information",
+    "#recycle",
+    "@Recycle",
+];
+
 /// Combined root and exclusion policy shared across all filefind index writers.
 ///
 /// The roots and rules are normalized once when the scope is built,
@@ -163,10 +172,11 @@ impl IndexScope {
         )
     }
 
-    /// Return whether `path` is excluded by hidden-component rules, directory exclusions, or filename globs.
+    /// Return whether `path` is excluded by hidden-component rules, recycle bin and system folders,
+    /// directory exclusions, or filename globs.
     #[must_use]
     pub fn is_excluded(&self, path: &str, matched_root: Option<&str>) -> bool {
-        if has_hidden_component_within_root(path, matched_root) {
+        if has_hidden_component_within_root(path, matched_root) || has_system_component(path) {
             return true;
         }
         let forms = PathForms::new(path);
@@ -564,6 +574,20 @@ pub fn has_hidden_component_within_root(path: &str, matched_root: Option<&str>) 
         .any(|component| component.starts_with('.') && !component.starts_with(".tmp"))
 }
 
+/// Return whether `path` has a recycle bin or system folder component, which is never indexed.
+///
+/// Matches the Windows `$Recycle.Bin`, `RECYCLER`, and `System Volume Information` folders in any letter case,
+/// and the `#recycle` and `@Recycle` folders of NAS shares.
+/// Names that only contain such a word, like "Recycle Bin Kit.adg", do not match.
+#[must_use]
+pub fn has_system_component(path: &str) -> bool {
+    path.split(['\\', '/']).any(|component| {
+        SYSTEM_FOLDER_NAMES
+            .iter()
+            .any(|name| component.eq_ignore_ascii_case(name))
+    })
+}
+
 /// Extract the final entry name from `path`, respecting platform separators.
 #[must_use]
 pub fn extract_entry_name(path: &str) -> &str {
@@ -786,6 +810,32 @@ mod test_scope_exclusions {
         assert!(!scope.is_included("/Users/me/.hidden_parent/work/.hidden.nfo", None));
         assert!(!scope.is_included("/Users/me/.hidden_parent/work/node_modules/pkg.js", None));
         assert!(!scope.is_included("/Users/me/outside/main.rs", None));
+    }
+
+    #[test]
+    fn recycle_bins_and_system_folders_are_always_excluded() {
+        let scope = IndexScope::new(
+            vec![
+                "D:".to_string(),
+                "Z:\\DATA".to_string(),
+                "\\\\nas\\share".to_string(),
+                "/data".to_string(),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(!scope.is_included("D:\\$RECYCLE.BIN\\S-1-5-21-1-2-3-1001\\$RX4Q2ZB.mkv", None));
+        assert!(!scope.is_included("D:\\$Recycle.Bin", None));
+        assert!(!scope.is_included("D:\\RECYCLER\\movie.mkv", None));
+        assert!(!scope.is_included("D:\\System Volume Information\\tracking.log", None));
+        assert!(!scope.is_included("Z:\\DATA\\#recycle\\Photos\\beach.jpg", None));
+        assert!(!scope.is_included("\\\\nas\\share\\@Recycle\\movie.mkv", None));
+        assert!(!scope.is_included("/data/#recycle/movie.mkv", None));
+
+        assert!(scope.is_included("D:\\Media\\Recycle Bin Kit.adg", None));
+        assert!(scope.is_included("D:\\Media\\#recycled songs\\track.flac", None));
+        assert!(scope.is_included("Z:\\DATA\\Photos\\recycle\\beach.jpg", None));
     }
 
     #[cfg(unix)]
