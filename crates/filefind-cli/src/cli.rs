@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, BufWriter, StdoutLock, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use anyhow::{Result, bail};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use cli_tools_common::{format_number, format_size, print_error, print_magenta_bold, print_red_bold};
+use cli_tools_common::{format_number, format_size, print_error};
 use filefind_common::config::OutputFormat;
 use filefind_common::types::FileEntry;
 use filefind_common::{Database, IndexedVolume};
@@ -37,6 +38,15 @@ enum EntryStatus {
     EmptyDirectory,
     /// Directory no longer exists on disk.
     MissingDirectory,
+}
+
+/// Whether buffered command output reached its reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputOutcome {
+    /// Every line was written and flushed.
+    Written,
+    /// The reader closed the pipe, for example `head` after reading enough lines.
+    PipeClosed,
 }
 
 /// Data for displaying volume information.
@@ -70,7 +80,7 @@ pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
     let volumes = database.get_all_volumes()?;
 
     if volumes.is_empty() {
-        println!("No volumes indexed yet");
+        write_stdout(|output| writeln!(output, "No volumes indexed yet"))?;
         return Ok(());
     }
 
@@ -99,31 +109,35 @@ pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
         });
 
     // Print aligned output
-    for vol in volume_data {
-        // Pad status string first, then colorize to avoid ANSI codes affecting width calculation
-        let status_padded = format!("({})", vol.status);
-        let status_padded = format!("{status_padded:<max_status_width$}");
-        let status_colored = if vol.is_online {
-            status_padded.green()
-        } else {
-            status_padded.red()
-        };
+    write_stdout(|output| {
+        for vol in volume_data {
+            // Pad status string first, then colorize to avoid ANSI codes affecting width calculation
+            let status_padded = format!("({})", vol.status);
+            let status_padded = format!("{status_padded:<max_status_width$}");
+            let status_colored = if vol.is_online {
+                status_padded.green()
+            } else {
+                status_padded.red()
+            };
 
-        let type_bracketed = format!("[{}]", vol.volume_type);
+            let type_bracketed = format!("[{}]", vol.volume_type);
 
-        println!(
-            "{:<mount_width$}   {:<type_width$} {}   {:>file_width$} files   {:>size_width$}",
-            vol.mount_label.bold(),
-            type_bracketed,
-            status_colored,
-            vol.file_count,
-            vol.size_formatted,
-            mount_width = max_mount_label_width,
-            type_width = max_type_width,
-            file_width = max_file_count_width,
-            size_width = max_size_width,
-        );
-    }
+            writeln!(
+                output,
+                "{:<mount_width$}   {:<type_width$} {}   {:>file_width$} files   {:>size_width$}",
+                vol.mount_label.bold(),
+                type_bracketed,
+                status_colored,
+                vol.file_count,
+                vol.size_formatted,
+                mount_width = max_mount_label_width,
+                type_width = max_type_width,
+                file_width = max_file_count_width,
+                size_width = max_size_width,
+            )?;
+        }
+        Ok(())
+    })?;
 
     Ok(())
 }
@@ -181,22 +195,30 @@ pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
     };
     let highlight_patterns = HighlightPatterns::new(&simple_patterns);
 
-    match config.output_format {
-        OutputFormat::Grouped => display_grouped_output(&directories, &files, config, &highlight_patterns),
-        OutputFormat::List => display_list(&directories, &files, config, &highlight_patterns),
-        OutputFormat::Name => display_name(&directories, &files, config, &highlight_patterns),
-        OutputFormat::Info => display_info(&directories, &files, config, &highlight_patterns),
-    }
+    // The buffered output is flushed and stdout unlocked before any move prompt
+    let outcome = write_stdout(|output| {
+        match config.output_format {
+            OutputFormat::Grouped => display_grouped_output(output, &directories, &files, config, &highlight_patterns),
+            OutputFormat::List => display_list(output, &directories, &files, config, &highlight_patterns),
+            OutputFormat::Name => display_name(output, &directories, &files, config, &highlight_patterns),
+            OutputFormat::Info => display_info(output, &directories, &files, config, &highlight_patterns),
+        }?;
 
-    // Show search stats if verbose
-    if config.verbose {
-        let total_results = directories.len() + files.len();
-        println!(
-            "\n{total_results} results ({} directories, {} files) in {:.2}ms",
-            directories.len(),
-            files.len(),
-            search_duration.as_secs_f64() * 1000.0
-        );
+        // Show search stats if verbose
+        if config.verbose {
+            let total_results = directories.len() + files.len();
+            writeln!(
+                output,
+                "\n{total_results} results ({} directories, {} files) in {:.2}ms",
+                directories.len(),
+                files.len(),
+                search_duration.as_secs_f64() * 1000.0
+            )?;
+        }
+        Ok(())
+    })?;
+    if outcome == OutputOutcome::PipeClosed {
+        return Ok(());
     }
 
     // Handle move: move matching files after displaying results, preserving stored database keys.
@@ -299,7 +321,7 @@ pub fn show_duplicates(
 
     if groups.is_empty() {
         if verbose {
-            println!("No duplicate files found");
+            write_stdout(|output| writeln!(output, "No duplicate files found"))?;
         }
         return Ok(());
     }
@@ -310,35 +332,68 @@ pub fn show_duplicates(
     // Apply limit to number of groups shown
     let display_groups = limit.map_or(groups.as_slice(), |max| groups.get(..max).unwrap_or(&groups));
 
-    for (index, (stem, files)) in display_groups.iter().enumerate() {
-        if index > 0 {
-            println!();
+    write_stdout(|output| {
+        write_duplicate_groups(output, display_groups, hyperlinks)?;
+
+        if let Some(max) = limit
+            && total_groups > max
+        {
+            writeln!(output, "\n{} ({} more not shown)", "...".dimmed(), total_groups - max)?;
         }
-        print_magenta_bold!("{} ({})", stem, files.len());
+
+        if verbose {
+            writeln!(
+                output,
+                "\n{} duplicate groups, {} total files in {:.2}ms",
+                format_number(total_groups as u64),
+                format_number(total_files as u64),
+                search_duration.as_secs_f64() * 1000.0
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+/// Write command output to a buffered, locked stdout and flush it.
+///
+/// A reader that closes the pipe early ends the output quietly with [`OutputOutcome::PipeClosed`].
+fn write_stdout(write: impl FnOnce(&mut BufWriter<StdoutLock<'static>>) -> io::Result<()>) -> Result<OutputOutcome> {
+    let mut output = BufWriter::new(io::stdout().lock());
+    let result = write(&mut output).and_then(|()| output.flush());
+    output_outcome(result)
+}
+
+/// Map the result of writing command output, treating a closed pipe as a clean stop.
+fn output_outcome(result: io::Result<()>) -> Result<OutputOutcome> {
+    match result {
+        Ok(()) => Ok(OutputOutcome::Written),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(OutputOutcome::PipeClosed),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Write each duplicate group with its stem header and the size and path of every file.
+fn write_duplicate_groups(
+    output: &mut impl Write,
+    groups: &[(String, Vec<FileEntry>)],
+    hyperlinks: &Hyperlinker,
+) -> io::Result<()> {
+    for (index, (stem, files)) in groups.iter().enumerate() {
+        if index > 0 {
+            writeln!(output)?;
+        }
+        writeln!(output, "{}", format!("{} ({})", stem, files.len()).magenta().bold())?;
         for file in files {
-            println!(
+            writeln!(
+                output,
                 "  {:>10}  {}",
                 format_size(file.size),
                 hyperlinks.wrap(&file.full_path, &file.full_path)
-            );
+            )?;
         }
     }
-
-    if let Some(max) = limit
-        && total_groups > max
-    {
-        println!("\n{} ({} more not shown)", "...".dimmed(), total_groups - max);
-    }
-
-    if verbose {
-        println!(
-            "\n{} duplicate groups, {} total files in {:.2}ms",
-            format_number(total_groups as u64),
-            format_number(total_files as u64),
-            search_duration.as_secs_f64() * 1000.0
-        );
-    }
-
     Ok(())
 }
 
@@ -363,23 +418,24 @@ fn duplicate_progress_bar() -> ProgressBar {
 
 /// Display results in grouped format (files grouped by directory).
 fn display_grouped_output(
+    output: &mut impl Write,
     directories: &[&FileEntry],
     files: &[&FileEntry],
     config: &CliConfig,
     highlight_patterns: &HighlightPatterns,
-) {
+) -> io::Result<()> {
     if config.files_only {
         // Files only mode: show full paths
         for file in files {
             let text = highlight_patterns.highlight(&file.full_path);
-            println!("{}", config.hyperlinks.wrap(&file.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&file.full_path, &text))?;
         }
     } else if config.directories_only {
         // Dirs only mode: show full path with file count
         let file_counts = DirectoryFileCounts::new(files);
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                print_red_bold!("{}", &directory.full_path);
+                writeln!(output, "{}", directory.full_path.red().bold())?;
                 continue;
             }
 
@@ -393,21 +449,23 @@ fn display_grouped_output(
                 // Directory has files but none match the search: print in magenta (no highlight to avoid mixed colors)
                 directory.full_path.bold().magenta().to_string()
             };
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
     } else {
         // Normal mode: group files under directories
-        display_grouped(directories, files, config, highlight_patterns);
+        display_grouped(output, directories, files, config, highlight_patterns)?;
     }
+    Ok(())
 }
 
 /// Display results grouped by directory.
 fn display_grouped(
+    output: &mut impl Write,
     directories: &[&FileEntry],
     files: &[&FileEntry],
     config: &CliConfig,
     highlight_patterns: &HighlightPatterns,
-) {
+) -> io::Result<()> {
     // Group files by their parent directory
     let mut files_by_dir: HashMap<String, Vec<&FileEntry>> = HashMap::new();
     for file in files {
@@ -421,8 +479,8 @@ fn display_grouped(
     let file_counts = DirectoryFileCounts::new(files);
     for directory in directories {
         if !utils::check_directory_exists(&directory.full_path) {
-            print_red_bold!("{}", &directory.full_path);
-            println!();
+            writeln!(output, "{}", directory.full_path.red().bold())?;
+            writeln!(output)?;
             continue;
         }
 
@@ -432,25 +490,25 @@ fn display_grouped(
                 .bold()
                 .magenta()
                 .to_string();
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &header));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &header))?;
             let total_files = dir_files.len();
             for file in dir_files.iter().take(config.files_per_dir) {
                 let text = highlight_patterns.highlight(&file.name);
-                println!("  {}", config.hyperlinks.wrap(&file.full_path, &text));
+                writeln!(output, "  {}", config.hyperlinks.wrap(&file.full_path, &text))?;
             }
             if total_files > config.files_per_dir {
-                println!("  {} ({})", "...".dimmed(), total_files - config.files_per_dir);
+                writeln!(output, "  {} ({})", "...".dimmed(), total_files - config.files_per_dir)?;
             }
         } else if utils::is_directory_empty_on_disk(&directory.full_path) {
             // Truly empty folder on disk: print in bold yellow
             let header = format!("{} (empty)", directory.full_path).bold().yellow().to_string();
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &header));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &header))?;
         } else {
             // Directory has files but none match the search: print in magenta
             let header = directory.full_path.bold().magenta().to_string();
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &header));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &header))?;
         }
-        println!();
+        writeln!(output)?;
     }
 
     // Then show files in directories that weren't matched
@@ -463,37 +521,39 @@ fn display_grouped(
         if let Some(dir_files) = files_by_dir.get(dir_path) {
             let file_count = dir_files.len();
             let header = format!("{dir_path} ({file_count})").bold().magenta().to_string();
-            println!("{}", config.hyperlinks.wrap(dir_path, &header));
+            writeln!(output, "{}", config.hyperlinks.wrap(dir_path, &header))?;
             for file in dir_files.iter().take(config.files_per_dir) {
                 let text = highlight_patterns.highlight(&file.name);
-                println!("  {}", config.hyperlinks.wrap(&file.full_path, &text));
+                writeln!(output, "  {}", config.hyperlinks.wrap(&file.full_path, &text))?;
             }
             if file_count > config.files_per_dir {
-                println!("  {} ({})", "...".dimmed(), file_count - config.files_per_dir);
+                writeln!(output, "  {} ({})", "...".dimmed(), file_count - config.files_per_dir)?;
             }
-            println!();
+            writeln!(output)?;
         }
     }
+    Ok(())
 }
 
 /// Display results as file/directory names only (no full paths).
 ///
 /// Same logic as `display_list` but prints only the name component of each entry.
 fn display_name(
+    output: &mut impl Write,
     directories: &[&FileEntry],
     files: &[&FileEntry],
     config: &CliConfig,
     highlight_patterns: &HighlightPatterns,
-) {
+) -> io::Result<()> {
     if config.files_only {
         for file in files {
             let text = highlight_patterns.highlight(&file.name);
-            println!("{}", config.hyperlinks.wrap(&file.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&file.full_path, &text))?;
         }
     } else if config.directories_only {
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                print_red_bold!("{}", &directory.name);
+                writeln!(output, "{}", directory.name.red().bold())?;
                 continue;
             }
 
@@ -502,12 +562,12 @@ fn display_name(
             } else {
                 highlight_patterns.highlight(&directory.name).into_owned()
             };
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
     } else {
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                print_red_bold!("{}", &directory.name);
+                writeln!(output, "{}", directory.name.red().bold())?;
                 continue;
             }
 
@@ -516,31 +576,33 @@ fn display_name(
             } else {
                 directory.name.cyan().to_string()
             };
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
         for file in files {
             let text = highlight_patterns.highlight(&file.name);
-            println!("{}", config.hyperlinks.wrap(&file.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&file.full_path, &text))?;
         }
     }
+    Ok(())
 }
 
 /// Display results in list format (full paths, no type or size information).
 fn display_list(
+    output: &mut impl Write,
     directories: &[&FileEntry],
     files: &[&FileEntry],
     config: &CliConfig,
     highlight_patterns: &HighlightPatterns,
-) {
+) -> io::Result<()> {
     if config.files_only {
         for file in files {
             let text = highlight_patterns.highlight(&file.full_path);
-            println!("{}", config.hyperlinks.wrap(&file.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&file.full_path, &text))?;
         }
     } else if config.directories_only {
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                print_red_bold!("{}", &directory.full_path);
+                writeln!(output, "{}", directory.full_path.red().bold())?;
                 continue;
             }
 
@@ -550,13 +612,13 @@ fn display_list(
             } else {
                 highlight_patterns.highlight(&directory.full_path).into_owned()
             };
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
     } else {
         // Show directories first, then files (both already sorted by caller)
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                print_red_bold!("{}", &directory.full_path);
+                writeln!(output, "{}", directory.full_path.red().bold())?;
                 continue;
             }
 
@@ -565,27 +627,32 @@ fn display_list(
             } else {
                 directory.full_path.cyan().to_string()
             };
-            println!("{}", config.hyperlinks.wrap(&directory.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
         for file in files {
             let text = highlight_patterns.highlight(&file.full_path);
-            println!("{}", config.hyperlinks.wrap(&file.full_path, &text));
+            writeln!(output, "{}", config.hyperlinks.wrap(&file.full_path, &text))?;
         }
     }
+    Ok(())
 }
 
 /// Display results in info format with size.
 fn display_info(
+    output: &mut impl Write,
     directories: &[&FileEntry],
     files: &[&FileEntry],
     config: &CliConfig,
     highlight_patterns: &HighlightPatterns,
-) {
+) -> io::Result<()> {
     // Show directories first, then files (both already sorted by caller)
     if !config.files_only {
         if config.verbose {
-            println!("{:>10}{:>8}  PATH", "SIZE", "FILES");
-            println!("────────────────────────────────────────────────────────────────────");
+            writeln!(output, "{:>10}{:>8}  PATH", "SIZE", "FILES")?;
+            writeln!(
+                output,
+                "────────────────────────────────────────────────────────────────────"
+            )?;
         }
         // Build a map of directory path -> total size of files under it
         let dir_sizes = utils::calculate_directory_sizes(files);
@@ -604,11 +671,12 @@ fn display_info(
         for directory in sorted_dirs {
             if !utils::check_directory_exists(&directory.full_path) {
                 print_entry_info(
+                    output,
                     directory,
                     highlight_patterns,
                     EntryStatus::MissingDirectory,
                     &config.hyperlinks,
-                );
+                )?;
                 continue;
             }
 
@@ -619,21 +687,28 @@ fn display_info(
             } else {
                 EntryStatus::Directory { size, file_count }
             };
-            print_entry_info(directory, highlight_patterns, status, &config.hyperlinks);
+            print_entry_info(output, directory, highlight_patterns, status, &config.hyperlinks)?;
         }
     }
     if !config.directories_only {
         if config.verbose {
             if !config.files_only {
-                println!("────────────────────────────────────────────────────────────────────");
+                writeln!(
+                    output,
+                    "────────────────────────────────────────────────────────────────────"
+                )?;
             }
-            println!("{:>10}  PATH", "SIZE");
-            println!("────────────────────────────────────────────────────────────────────");
+            writeln!(output, "{:>10}  PATH", "SIZE")?;
+            writeln!(
+                output,
+                "────────────────────────────────────────────────────────────────────"
+            )?;
         }
         for file in files {
-            print_entry_info(file, highlight_patterns, EntryStatus::File, &config.hyperlinks);
+            print_entry_info(output, file, highlight_patterns, EntryStatus::File, &config.hyperlinks)?;
         }
     }
+    Ok(())
 }
 
 /// Collect volume data with stats for alignment calculations
@@ -710,11 +785,12 @@ fn filter_by_drives(results: Vec<FileEntry>, drives: &[String]) -> Vec<FileEntry
 /// Empty directories are printed in yellow, missing directories in red.
 /// Existing entries are wrapped in a terminal hyperlink when hyperlinks are enabled.
 fn print_entry_info(
+    output: &mut impl Write,
     entry: &FileEntry,
     highlight_patterns: &HighlightPatterns,
     status: EntryStatus,
     hyperlinks: &Hyperlinker,
-) {
+) -> io::Result<()> {
     let (size_str, count_str, path_display) = match status {
         EntryStatus::File => (
             format!("{:>10}", format_size(entry.size)),
@@ -748,7 +824,7 @@ fn print_entry_info(
         hyperlinks.wrap(&entry.full_path, &path_display)
     };
 
-    println!("{size_str}{count_str}  {path_display}");
+    writeln!(output, "{size_str}{count_str}  {path_display}")
 }
 
 /// Search for results matching ANY pattern (OR mode).
@@ -920,7 +996,7 @@ mod tests {
     }
 
     /// Helper to build a minimal `CliConfig` for testing searches.
-    fn search_config(patterns: Vec<&str>) -> CliConfig {
+    pub(super) fn search_config(patterns: Vec<&str>) -> CliConfig {
         CliConfig {
             command: None,
             patterns: patterns.into_iter().map(String::from).collect(),
@@ -1412,11 +1488,13 @@ mod tests {
         assert!(!entry.is_directory);
         // Calling should not panic and exercises the File arm
         print_entry_info(
+            &mut Vec::new(),
             &entry,
             &HighlightPatterns::new(&["test"]),
             status,
             &Hyperlinker::disabled(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1432,7 +1510,14 @@ mod tests {
             assert_eq!(size, Some(4096));
             assert_eq!(file_count, 3);
         }
-        print_entry_info(&entry, &HighlightPatterns::new(&[]), status, &Hyperlinker::disabled());
+        print_entry_info(
+            &mut Vec::new(),
+            &entry,
+            &HighlightPatterns::new(&[]),
+            status,
+            &Hyperlinker::disabled(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1446,7 +1531,14 @@ mod tests {
             assert!(size.is_none(), "Should have no size to display as '-'");
             assert_eq!(file_count, 0, "Should show 0 file count");
         }
-        print_entry_info(&entry, &HighlightPatterns::new(&[]), status, &Hyperlinker::disabled());
+        print_entry_info(
+            &mut Vec::new(),
+            &entry,
+            &HighlightPatterns::new(&[]),
+            status,
+            &Hyperlinker::disabled(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1455,11 +1547,13 @@ mod tests {
         assert!(entry.is_directory);
         assert_eq!(entry.size, 0);
         print_entry_info(
+            &mut Vec::new(),
             &entry,
             &HighlightPatterns::new(&[]),
             EntryStatus::EmptyDirectory,
             &Hyperlinker::disabled(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1467,11 +1561,13 @@ mod tests {
         let entry = make_dir("gone", "C:\\gone");
         assert!(entry.is_directory);
         print_entry_info(
+            &mut Vec::new(),
             &entry,
             &HighlightPatterns::new(&[]),
             EntryStatus::MissingDirectory,
             &Hyperlinker::disabled(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1479,11 +1575,13 @@ mod tests {
         let entry = make_file("test.txt", "C:\\test.txt", 0);
         assert_eq!(entry.size, 0, "Zero-size file should display 0 bytes");
         print_entry_info(
+            &mut Vec::new(),
             &entry,
             &HighlightPatterns::new(&[]),
             EntryStatus::File,
             &Hyperlinker::disabled(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1491,11 +1589,13 @@ mod tests {
         let entry = make_file("big.bin", "C:\\big.bin", 10_000_000_000);
         assert_eq!(entry.size, 10_000_000_000);
         print_entry_info(
+            &mut Vec::new(),
             &entry,
             &HighlightPatterns::new(&["big"]),
             EntryStatus::File,
             &Hyperlinker::disabled(),
-        );
+        )
+        .unwrap();
     }
 
     // ── get_volume_data ───────────────────────────────────────────
@@ -1590,7 +1690,14 @@ mod tests {
         // With files_only, the dirs are passed but should be ignored by the display
         assert!(config.files_only);
         assert_eq!(files.len(), 2);
-        display_grouped_output(&dirs, &files, &config, &HighlightPatterns::new(&["test"]));
+        display_grouped_output(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1612,10 +1719,38 @@ mod tests {
         );
 
         // Every format must stay panic free while emitting hyperlink sequences
-        display_grouped_output(&directories, &files, &config, &HighlightPatterns::new(&["test"]));
-        display_list(&directories, &files, &config, &HighlightPatterns::new(&["test"]));
-        display_name(&directories, &files, &config, &HighlightPatterns::new(&["test"]));
-        display_info(&directories, &files, &config, &HighlightPatterns::new(&["test"]));
+        display_grouped_output(
+            &mut Vec::new(),
+            &directories,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
+        display_list(
+            &mut Vec::new(),
+            &directories,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
+        display_name(
+            &mut Vec::new(),
+            &directories,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
+        display_info(
+            &mut Vec::new(),
+            &directories,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1632,7 +1767,14 @@ mod tests {
         let dirs: Vec<&FileEntry> = dir_owned.iter().collect();
         let files: Vec<&FileEntry> = Vec::new();
         assert!(config.directories_only);
-        display_grouped_output(&dirs, &files, &config, &HighlightPatterns::new(&["test"]));
+        display_grouped_output(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1647,7 +1789,14 @@ mod tests {
         // In name mode, display uses file.name not file.full_path
         assert_eq!(files[0].name, "readme.txt");
         assert_ne!(files[0].name, files[0].full_path);
-        display_name(&dirs, &files, &config, &HighlightPatterns::new(&["readme"]));
+        display_name(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["readme"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1661,7 +1810,14 @@ mod tests {
         let dirs: Vec<&FileEntry> = Vec::new();
         // In list mode, display uses file.full_path
         assert_eq!(files[0].full_path, "C:\\Projects\\readme.txt");
-        display_list(&dirs, &files, &config, &HighlightPatterns::new(&["readme"]));
+        display_list(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["readme"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1679,7 +1835,14 @@ mod tests {
         // Info mode displays each file's size. Verify the data is set up correctly
         assert_eq!(files[0].size, 100);
         assert_eq!(files[1].size, 5_000_000);
-        display_info(&dirs, &files, &config, &HighlightPatterns::new(&["test"]));
+        display_info(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1699,7 +1862,7 @@ mod tests {
             !dir_sizes.contains_key(&temp_path),
             "No files under dir, so size map should have no entry"
         );
-        display_info(&dirs, &files, &config, &HighlightPatterns::new(&[]));
+        display_info(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
     #[test]
@@ -1714,7 +1877,14 @@ mod tests {
         let files_owned = [make_file("test.txt", "C:\\test.txt", 100)];
         let files: Vec<&FileEntry> = files_owned.iter().collect();
         let dirs: Vec<&FileEntry> = Vec::new();
-        display_info(&dirs, &files, &config, &HighlightPatterns::new(&["test"]));
+        display_info(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["test"]),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1725,7 +1895,7 @@ mod tests {
         // Both empty. Should produce no output without panicking
         assert!(dirs.is_empty());
         assert!(files.is_empty());
-        display_grouped_output(&dirs, &files, &config, &HighlightPatterns::new(&[]));
+        display_grouped_output(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
     #[test]
@@ -1735,7 +1905,7 @@ mod tests {
         let files: Vec<&FileEntry> = Vec::new();
         assert!(dirs.is_empty());
         assert!(files.is_empty());
-        display_name(&dirs, &files, &config, &HighlightPatterns::new(&[]));
+        display_name(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
     #[test]
@@ -1745,7 +1915,7 @@ mod tests {
         let files: Vec<&FileEntry> = Vec::new();
         assert!(dirs.is_empty());
         assert!(files.is_empty());
-        display_list(&dirs, &files, &config, &HighlightPatterns::new(&[]));
+        display_list(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
     #[test]
@@ -1755,7 +1925,7 @@ mod tests {
         let files: Vec<&FileEntry> = Vec::new();
         assert!(dirs.is_empty());
         assert!(files.is_empty());
-        display_info(&dirs, &files, &config, &HighlightPatterns::new(&[]));
+        display_info(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
     #[test]
@@ -1787,7 +1957,7 @@ mod tests {
         );
         assert!(matches!(config.sort_by, SortBy::Size));
 
-        display_info(&dirs, &files, &config, &HighlightPatterns::new(&[]));
+        display_info(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
     #[test]
@@ -1814,7 +1984,14 @@ mod tests {
         assert_eq!(files_by_dir[&parent_a].len(), 2);
         assert_eq!(files_by_dir[&parent_b].len(), 1);
 
-        display_grouped(&dirs, &files, &config, &HighlightPatterns::new(&["file"]));
+        display_grouped(
+            &mut Vec::new(),
+            &dirs,
+            &files,
+            &config,
+            &HighlightPatterns::new(&["file"]),
+        )
+        .unwrap();
     }
 
     // ── run_search integration ────────────────────────────────────
@@ -2377,5 +2554,235 @@ mod test_readonly_rendering {
                 "format {format:?} must not delete child file from index"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_buffered_output {
+    use cli_tools_common::strip_ansi_codes;
+    use cli_tools_common::test_support::TempTree;
+
+    use super::tests::search_config;
+    use super::*;
+    use crate::test_utils::{make_dir, make_file};
+
+    /// One of the display functions, rendering into a byte buffer.
+    type DisplayFunction =
+        fn(&mut Vec<u8>, &[&FileEntry], &[&FileEntry], &CliConfig, &HighlightPatterns) -> io::Result<()>;
+
+    /// A writer whose reader has gone away.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    /// Entries of a tree with a directory holding a match, an empty directory, a missing directory,
+    /// and a match under a directory that is not itself a result.
+    struct Fixture {
+        tree: TempTree,
+        directories: Vec<FileEntry>,
+        files: Vec<FileEntry>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tree = TempTree::new();
+            let media = tree.dir("Media");
+            let empty = tree.dir("Empty");
+            let match_file = tree.file_with("Media/match.txt", "x");
+            let notes = tree.file_with("Other/match_notes.txt", "y");
+            let missing = tree.join("Missing");
+            let directories = vec![
+                make_dir("Media", &media.to_string_lossy()),
+                make_dir("Empty", &empty.to_string_lossy()),
+                make_dir("Missing", &missing.to_string_lossy()),
+            ];
+            let files = vec![
+                make_file("match.txt", &match_file.to_string_lossy(), 2048),
+                make_file("match_notes.txt", &notes.to_string_lossy(), 10),
+            ];
+            Self {
+                tree,
+                directories,
+                files,
+            }
+        }
+
+        fn path(&self, relative: &str) -> String {
+            self.tree.join(relative).to_string_lossy().into_owned()
+        }
+
+        /// Render one display function and return its lines without colours.
+        fn render(&self, config: &CliConfig, display: DisplayFunction) -> Vec<String> {
+            let directories: Vec<&FileEntry> = self.directories.iter().collect();
+            let files: Vec<&FileEntry> = self.files.iter().collect();
+            let mut output = Vec::new();
+            display(
+                &mut output,
+                &directories,
+                &files,
+                config,
+                &HighlightPatterns::new(&["match"]),
+            )
+            .unwrap();
+            strip_ansi_codes(&String::from_utf8(output).unwrap())
+                .lines()
+                .map(String::from)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn grouped_output_lines() {
+        let fixture = Fixture::new();
+        let lines = fixture.render(&search_config(vec!["match"]), display_grouped_output);
+        assert_eq!(
+            lines,
+            vec![
+                format!("{} (1)", fixture.path("Media")),
+                "  match.txt".to_string(),
+                String::new(),
+                format!("{} (empty)", fixture.path("Empty")),
+                String::new(),
+                fixture.path("Missing"),
+                String::new(),
+                format!("{} (1)", fixture.path("Other")),
+                "  match_notes.txt".to_string(),
+                String::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_output_files_only_and_directories_only() {
+        let fixture = Fixture::new();
+        let files_only = CliConfig {
+            files_only: true,
+            ..search_config(vec!["match"])
+        };
+        assert_eq!(
+            fixture.render(&files_only, display_grouped_output),
+            vec![fixture.path("Media/match.txt"), fixture.path("Other/match_notes.txt")]
+        );
+        let directories_only = CliConfig {
+            directories_only: true,
+            ..search_config(vec!["match"])
+        };
+        assert_eq!(
+            fixture.render(&directories_only, display_grouped_output),
+            vec![
+                format!("{} (1)", fixture.path("Media")),
+                format!("{} (empty)", fixture.path("Empty")),
+                fixture.path("Missing"),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_output_lines() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture.render(&search_config(vec!["match"]), display_list),
+            vec![
+                fixture.path("Media"),
+                fixture.path("Empty"),
+                fixture.path("Missing"),
+                fixture.path("Media/match.txt"),
+                fixture.path("Other/match_notes.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn name_output_lines() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture.render(&search_config(vec!["match"]), display_name),
+            vec!["Media", "Empty", "Missing", "match.txt", "match_notes.txt"]
+        );
+    }
+
+    #[test]
+    fn info_output_lines() {
+        let fixture = Fixture::new();
+        let verbose = CliConfig {
+            verbose: true,
+            ..search_config(vec!["match"])
+        };
+        let separator = "────────────────────────────────────────────────────────────────────".to_string();
+        assert_eq!(
+            fixture.render(&verbose, display_info),
+            vec![
+                format!("{:>10}{:>8}  PATH", "SIZE", "FILES"),
+                separator.clone(),
+                format!("{:>10}{:>8}  {}", format_size(2048), 1, fixture.path("Media")),
+                format!("{:>10}{:>8}  {}", "-", "", fixture.path("Empty")),
+                format!("{:>10}{:>8}  {}", "-", "", fixture.path("Missing")),
+                separator.clone(),
+                format!("{:>10}  PATH", "SIZE"),
+                separator,
+                format!("{:>10}  {}", format_size(2048), fixture.path("Media/match.txt")),
+                format!("{:>10}  {}", format_size(10), fixture.path("Other/match_notes.txt")),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_groups_lines() {
+        let groups = vec![
+            (
+                "movie".to_string(),
+                vec![
+                    make_file("movie.mkv", "C:\\a\\movie.mkv", 5),
+                    make_file("movie.mp4", "D:\\movie.mp4", 7),
+                ],
+            ),
+            ("song".to_string(), vec![make_file("song.mp3", "C:\\song.mp3", 1)]),
+        ];
+        let mut output = Vec::new();
+        write_duplicate_groups(&mut output, &groups, &Hyperlinker::disabled()).unwrap();
+        let text = strip_ansi_codes(&String::from_utf8(output).unwrap());
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            vec![
+                "movie (2)".to_string(),
+                format!("  {:>10}  C:\\a\\movie.mkv", format_size(5)),
+                format!("  {:>10}  D:\\movie.mp4", format_size(7)),
+                String::new(),
+                "song (1)".to_string(),
+                format!("  {:>10}  C:\\song.mp3", format_size(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn closed_pipe_stops_output_quietly() {
+        let fixture = Fixture::new();
+        let directories: Vec<&FileEntry> = fixture.directories.iter().collect();
+        let files: Vec<&FileEntry> = fixture.files.iter().collect();
+        let config = search_config(vec!["match"]);
+        let result = display_list(
+            &mut ClosedPipe,
+            &directories,
+            &files,
+            &config,
+            &HighlightPatterns::new(&[]),
+        );
+        assert_eq!(result.as_ref().map_err(io::Error::kind), Err(io::ErrorKind::BrokenPipe));
+        assert_eq!(output_outcome(result).unwrap(), OutputOutcome::PipeClosed);
+    }
+
+    #[test]
+    fn other_write_errors_are_reported() {
+        assert_eq!(output_outcome(Ok(())).unwrap(), OutputOutcome::Written);
+        let failure = output_outcome(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(failure.is_err());
     }
 }
