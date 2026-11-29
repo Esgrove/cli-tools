@@ -499,6 +499,10 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
 - CLI tests fake `ffprobe`, `ffmpeg`, and other external tools with `cli_tools_common::test_support::fake_tool`.
   The fake tool directory goes on `PATH` for the binary run.
   On Windows the script runs in Git Bash, so a pattern matching a path separator accepts both "/" and "\".
+- Unit tests must not write to the terminal, since the test harness only captures the `print!` family of macros.
+  Code that unit tests reach writes to a caller supplied `io::Write` or uses the `print!` macros,
+  hides progress bars under `cfg(test)`, and does not let child processes inherit stdio.
+  A test that checks output captures it into a buffer, or runs the binary with `Command::output()`.
 - **NEVER use nested modules inside test modules** - all test modules must be separate root-level `#[cfg(test)]` modules
 - Do NOT wrap test modules in a single parent `mod tests` module
 - When a split leaves several files sharing test helpers,
