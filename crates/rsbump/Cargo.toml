@@ -32,6 +32,8 @@ cli = [
     "dep:clap_complete",
     "dep:cli-tools-version",
     "dep:colored",
+    "dep:console",
+    "dep:indicatif",
 ]
 
 [dependencies]
@@ -50,6 +52,8 @@ walkdir = { workspace = true }
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
+console = { workspace = true, optional = true }
+indicatif = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }

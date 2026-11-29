@@ -291,7 +291,8 @@ A binary only crate keeps its binary in `src/main.rs`.
   See `crates/xtask/README.md` for the module layout.
 - `crates/rsbump/` → `rsbump` - Bump Rust projects to the local toolchain version,
   pin `rust` Docker images to match, and optionally upgrade, clean, verify, and commit.
-  The binary holds the CLI arguments, the run config, and printing the reports.
+  The binary holds the CLI arguments, the run config,
+  the live progress of the running projects, and printing the reports.
   The library modules:
     - `discovery.rs` - Finding projects, workspace member manifests, and Dockerfiles
     - `manifest.rs` - Rust versions, the local toolchain version, and the `rust-version` edit
