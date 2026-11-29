@@ -1447,3 +1447,57 @@ mod test_shift_ranges {
         assert_eq!(shifted("5,15", &[0, 9], 20), vec![(6, 6), (17, 17)]);
     }
 }
+
+#[cfg(test)]
+mod test_string_literals_stay_verbatim {
+    use super::*;
+
+    /// A line inside a string literal that looks like a long comment.
+    const LONG_LINE: &str =
+        "this line is inside the string literal, with a clause, and another clause that keeps going past the limit";
+
+    /// Options with a narrow width, so `LONG_LINE` would be reflowed if it were prose.
+    fn narrow() -> FormatOptions {
+        FormatOptions {
+            max_width: 80,
+            ..FormatOptions::default()
+        }
+    }
+
+    /// Assert that formatting `text` as `kind` changes nothing and reports nothing.
+    fn assert_unchanged(text: &str, kind: FileKind) {
+        assert_eq!(
+            format(text, kind, &narrow()),
+            FormatResult::default(),
+            "{kind:?}:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_bash_ansi_c_quoted_escape_does_not_open_a_string() {
+        let text = format!("z=$'it\\'s'\necho 'first line of a multi line string\n# {LONG_LINE}\n'\n");
+        assert_unchanged(&text, FileKind::Shell);
+    }
+
+    #[test]
+    fn a_bash_ansi_c_quoted_string_may_span_lines() {
+        let text = format!("z=$'first line \\'\n# {LONG_LINE}\n'\n");
+        assert_unchanged(&text, FileKind::Shell);
+    }
+
+    #[test]
+    fn a_sql_escape_string_does_not_open_a_string() {
+        let text = format!("SELECT E'it\\'s\n-- {LONG_LINE}\n';\n");
+        assert_unchanged(&text, FileKind::Sql);
+    }
+
+    #[test]
+    fn a_word_ending_in_e_before_a_quote_is_not_an_escape_string() {
+        let text = format!("SELECT name'\\';\n-- {LONG_LINE}\n");
+        let result = format(&text, FileKind::Sql, &narrow());
+        assert!(
+            result.fixed_text.is_some(),
+            "the real comment after the string should be reflowed"
+        );
+    }
+}

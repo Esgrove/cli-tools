@@ -72,6 +72,8 @@ pub enum ScanState {
     InBlockComment(usize),
     /// Inside a string that may span lines, delimited by the given quote.
     InString(char),
+    /// Inside a single quoted string where backslash escapes quotes, such as the shell `$'...'`.
+    InEscapedString,
     /// Inside a triple quoted string delimited by the given quote character.
     InTripleQuote(char),
     /// Inside a Rust raw string closed by a quote followed by the given number of hashes.
@@ -330,6 +332,7 @@ const fn significant_set<'a>(state: &ScanState, syntax: &'a StringSyntax) -> Opt
             '`' => Some(&BACKTICK_QUOTED_SET),
             _ => None,
         },
+        ScanState::InEscapedString => Some(&SINGLE_QUOTED_SET),
         ScanState::InRawString(_) => Some(&RAW_STRING_SET),
         ScanState::InTemplate => Some(&TEMPLATE_SET),
         ScanState::InBacktickRaw => Some(&BACKTICK_RAW_SET),
@@ -426,6 +429,10 @@ fn continue_state(state: ScanState, chars: LineChars<'_>, index: &mut usize, syn
                 *index += 1;
                 if character == quote { ScanState::Normal } else { state }
             }
+        }
+        ScanState::InEscapedString => {
+            *index += if character == '\\' { 2 } else { 1 };
+            if character == '\'' { ScanState::Normal } else { state }
         }
         ScanState::InTripleQuote(quote) => {
             let escapes = if quote == '"' {
@@ -558,6 +565,9 @@ fn scan_normal(
         && let Some(state) = open_ruby_percent(chars, cursor)
     {
         return NormalStep::Continue(state);
+    }
+    if character == '\'' && opens_escaped_single_quote(chars, index, syntax) {
+        return scan_escaped_single_quote(chars, cursor);
     }
     if character == '"' && syntax.double_quote || character == '\'' {
         return scan_quote(chars, cursor, syntax, character);
@@ -709,6 +719,36 @@ fn scan_quote(chars: LineChars<'_>, cursor: &mut Cursor, syntax: &StringSyntax, 
         }
         None => NormalStep::Uncertain,
     }
+}
+
+/// Whether the single quote at `index` follows a prefix that makes backslash escape quotes in the string.
+///
+/// A letter prefix such as the SQL `E` only counts at the start of a word, so `name'...'` stays a plain string.
+fn opens_escaped_single_quote(chars: LineChars<'_>, index: usize, syntax: &StringSyntax) -> bool {
+    let Some(prefix_index) = index.checked_sub(1) else {
+        return false;
+    };
+    let Some(prefix) = char_at(chars, prefix_index) else {
+        return false;
+    };
+    if !syntax.escaped_single_quote_prefixes.contains(&prefix) {
+        return false;
+    }
+    !prefix.is_alphabetic()
+        || prefix_index
+            .checked_sub(1)
+            .and_then(|before| char_at(chars, before))
+            .is_none_or(|before| !(before.is_alphanumeric() || before == '_'))
+}
+
+/// Scan a single quoted string where backslash escapes quotes, starting at the opening quote.
+fn scan_escaped_single_quote(chars: LineChars<'_>, cursor: &mut Cursor) -> NormalStep {
+    if let Some(end) = find_string_end(chars, cursor.index + 1, '\'', true, false) {
+        cursor.index = end;
+        return NormalStep::Continue(ScanState::Normal);
+    }
+    cursor.index = chars.len();
+    NormalStep::Continue(ScanState::InEscapedString)
 }
 
 /// Return whether the line ends with an odd number of backslashes (line continuation).
