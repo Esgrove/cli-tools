@@ -67,7 +67,7 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
     }
 
     // Case-insensitive sort by filename
-    files_to_rename.sort_by_key(|rename_item| rename_item.filename.to_lowercase());
+    files_to_rename.sort_by_cached_key(|rename_item| rename_item.filename.to_lowercase());
 
     let heading = if config.dryrun {
         "Dryrun:".cyan().bold()
@@ -365,7 +365,7 @@ fn directories_to_rename(path: PathBuf, recurse: bool) -> Result<Vec<RenameItem>
     }
 
     // Case-insensitive sort by filename
-    directories_to_rename.sort_by_key(|rename_item| rename_item.filename.to_lowercase());
+    directories_to_rename.sort_by_cached_key(|rename_item| rename_item.filename.to_lowercase());
 
     Ok(directories_to_rename)
 }
