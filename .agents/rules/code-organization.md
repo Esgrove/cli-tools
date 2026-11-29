@@ -46,14 +46,27 @@ Order items within a Rust file or module as follows:
 6. Private functions.
 7. The `#[cfg(test)]` module.
 
-Within an `impl` block, put constructors and factories first
-(`new`, `default`, `from_*`, and builder-style `with_*` methods that return `Self`).
+Within an inherent `impl` block, put associated constants and types first, then constructors and factories:
+`new`, `default`, `from_*`, associated functions that return `Self`, `Result<Self>`, or `Option<Self>`,
+and builder-style `with_*` methods that return `Self`.
 Order the remaining methods by visibility first, then by receiver:
 
 1. Public instance methods.
 2. Public associated functions (no `self` receiver).
 3. Private instance methods.
 4. Private associated functions.
+
+The order details that the lists leave open:
+
+- Any `pub` visibility, including `pub(crate)` and `pub(super)`, counts as public.
+- `use`, `mod`, and `extern crate` items stay at the top, before the constants.
+- Traits, unions, and type aliases sort with the structs.
+- Impl blocks for types defined elsewhere follow the impl blocks of the file's own types.
+- Item-level macro calls such as `criterion_group!` and `proptest!` go after the private functions.
+- A `macro_rules!` definition stays directly after the item it follows.
+- Items behind different `#[cfg]` gates keep their relative order within the same position.
+- Trait implementation members are not reordered.
+- Everything from the first `#[cfg(test)]` module onward is left as written.
 
 Declaration sorting is subordinate to correctness and lifetime or initialization dependencies.
 

@@ -384,14 +384,18 @@ Order items within a Rust file or module as follows:
 6. Private functions.
 7. The `#[cfg(test)]` module.
 
-Within an `impl` block, put constructors and factories first
-(`new`, `default`, `from_*`, and builder-style `with_*` methods that return `Self`).
+Within an inherent `impl` block, put associated constants and types first, then constructors and factories:
+`new`, `default`, `from_*`, associated functions that return `Self`, `Result<Self>`, or `Option<Self>`,
+and builder-style `with_*` methods that return `Self`.
 Order the remaining methods by visibility first, then by receiver:
 
 1. Public instance methods.
 2. Public associated functions (no `self` receiver).
 3. Private instance methods.
 4. Private associated functions.
+
+`.agents/rules/code-organization.md` defines where the remaining item kinds go
+and which items keep their written order.
 
 ### File size
 
