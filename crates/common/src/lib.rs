@@ -36,11 +36,12 @@ pub use file_handling::{
 };
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, find_command,
-    get_relative_path_from_current_working_directory, get_relative_path_or_filename, glob_to_regex, leading_whitespace,
-    lowercase_extension, nearest_containing_root, normalize_extensions, original_end_for_lowercase_prefix,
-    os_str_to_string, path_to_file_extension_string, path_to_file_stem_string, path_to_filename_string,
-    path_to_slash_string, path_to_string, path_to_string_relative, path_to_string_relative_to, relative_path_within,
-    resolve_input_paths, starts_with_ignore_case, strings_from, strip_ansi_codes, unique_in_order,
+    find_command_in, get_relative_path_from_current_working_directory, get_relative_path_or_filename, glob_to_regex,
+    leading_whitespace, lowercase_extension, nearest_containing_root, normalize_extensions,
+    original_end_for_lowercase_prefix, os_str_to_string, path_to_file_extension_string, path_to_file_stem_string,
+    path_to_filename_string, path_to_slash_string, path_to_string, path_to_string_relative, path_to_string_relative_to,
+    relative_path_within, resolve_input_paths, starts_with_ignore_case, strings_from, strip_ansi_codes,
+    unique_in_order,
 };
 
 use std::env;
