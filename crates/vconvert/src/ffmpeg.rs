@@ -65,6 +65,15 @@ pub struct ConversionOptions<'a> {
     encoder: ResolvedEncoder,
 }
 
+/// Unique language tags of the audio and subtitle streams of one file.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MovieStreamLanguages {
+    /// Lowercased audio stream language tags, with "und" for untagged streams.
+    audio: BTreeSet<String>,
+    /// Lowercased subtitle stream language tags, with "und" for untagged streams.
+    subtitle: BTreeSet<String>,
+}
+
 impl<'a> ConversionOptions<'a> {
     /// Create conversion command options using `Nvenc` with CUDA filtering enabled.
     #[cfg(test)]
@@ -490,15 +499,69 @@ fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
         if index.trim().parse::<usize>().is_err() {
             continue;
         }
-        let language = language.trim();
-        let language = if language.is_empty() {
-            "und".to_owned()
-        } else {
-            language.to_ascii_lowercase()
-        };
-        *counts.entry(language).or_default() += 1;
+        *counts.entry(normalized_language_tag(language)).or_default() += 1;
     }
     counts
+}
+
+/// Probe the audio and subtitle stream languages with one ffprobe run.
+fn probe_movie_stream_languages(input: &Path) -> Result<MovieStreamLanguages> {
+    let input_path = ffmpeg_input_path(input);
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_type:stream_tags=language",
+            "-of",
+            "csv=p=0",
+            "-i",
+        ])
+        .arg(&input_path)
+        .output()
+        .context("Failed to execute ffprobe")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "ffprobe failed while probing audio and subtitle stream languages: {}",
+            stderr.trim()
+        );
+    }
+
+    Ok(parse_movie_stream_languages(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Parse `index,codec_type,language` lines from ffprobe into the audio and subtitle languages.
+///
+/// Tags are lowercased and untagged streams are "und", the same as `parse_stream_language_counts`.
+/// Lines without a numeric index and streams of other types are ignored.
+fn parse_movie_stream_languages(stdout: &str) -> MovieStreamLanguages {
+    let mut languages = MovieStreamLanguages::default();
+    for line in stdout.lines().map(str::trim) {
+        let mut fields = line.splitn(3, ',');
+        let index = fields.next().unwrap_or_default();
+        if index.trim().parse::<usize>().is_err() {
+            continue;
+        }
+        let stream_languages = match fields.next().unwrap_or_default().trim() {
+            "audio" => &mut languages.audio,
+            "subtitle" => &mut languages.subtitle,
+            _ => continue,
+        };
+        stream_languages.insert(normalized_language_tag(fields.next().unwrap_or_default()));
+    }
+    languages
+}
+
+/// Lowercase a stream language tag, using "und" for an empty tag.
+fn normalized_language_tag(language: &str) -> String {
+    let language = language.trim();
+    if language.is_empty() {
+        "und".to_owned()
+    } else {
+        language.to_ascii_lowercase()
+    }
 }
 
 /// Return whether applying movie-mode stream maps would remove any internal tracks.
@@ -506,11 +569,10 @@ fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
 /// # Errors
 /// Returns an error if the stream languages cannot be probed.
 pub fn movie_stream_processing_required(input: &Path) -> Result<bool> {
-    let audio_languages = probe_stream_languages(input, "a")?;
-    let subtitle_languages = probe_stream_languages(input, "s")?;
+    let languages = probe_movie_stream_languages(input)?;
     Ok(stream_languages_require_movie_processing(
-        &audio_languages,
-        &subtitle_languages,
+        &languages.audio,
+        &languages.subtitle,
     ))
 }
 
@@ -888,6 +950,79 @@ mod test_stream_languages_require_movie_processing {
             &audio_languages,
             &subtitle_languages,
         ));
+    }
+}
+
+#[cfg(test)]
+mod test_movie_stream_languages {
+    use super::*;
+
+    /// A language set from string literals.
+    fn languages(tags: &[&str]) -> BTreeSet<String> {
+        tags.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn mixed_stream_types_are_split_by_codec_type() {
+        let parsed = parse_movie_stream_languages(
+            "0,video\n1,audio,eng\n2,audio,fin\n3,subtitle,swe\n4,data\n5,attachment,eng\n6,subtitle,eng\n",
+        );
+
+        assert_eq!(parsed.audio, languages(&["eng", "fin"]));
+        assert_eq!(parsed.subtitle, languages(&["eng", "swe"]));
+    }
+
+    #[test]
+    fn missing_tags_are_undetermined() {
+        let parsed = parse_movie_stream_languages("0,video\n1,audio\n2,audio,\n3,subtitle, \n");
+
+        assert_eq!(parsed.audio, languages(&["und"]));
+        assert_eq!(parsed.subtitle, languages(&["und"]));
+    }
+
+    #[test]
+    fn uppercase_tags_are_lowercased() {
+        let parsed = parse_movie_stream_languages("1,audio,ENG\r\n2,subtitle,Fin\r\n");
+
+        assert_eq!(parsed.audio, languages(&["eng"]));
+        assert_eq!(parsed.subtitle, languages(&["fin"]));
+    }
+
+    #[test]
+    fn empty_output_has_no_languages() {
+        assert_eq!(parse_movie_stream_languages(""), MovieStreamLanguages::default());
+    }
+
+    #[test]
+    fn garbage_lines_are_ignored() {
+        let parsed = parse_movie_stream_languages(
+            "warning: something\naudio,eng\n,subtitle,fin\nx,audio,swe\n1,Audio,eng\n2,audio,jpn\n",
+        );
+
+        assert_eq!(parsed.audio, languages(&["jpn"]));
+        assert!(parsed.subtitle.is_empty());
+    }
+
+    #[test]
+    fn languages_match_the_single_type_parser() {
+        let audio_rows = "1,eng\n2\n3,FRA\n";
+        let subtitle_rows = "4,fin\n5,eng\n";
+        let parsed = parse_movie_stream_languages(
+            "0,video\n1,audio,eng\n2,audio\n3,audio,FRA\n4,subtitle,fin\n5,subtitle,eng\n",
+        );
+
+        assert_eq!(
+            parsed.audio,
+            parse_stream_language_counts(audio_rows)
+                .into_keys()
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            parsed.subtitle,
+            parse_stream_language_counts(subtitle_rows)
+                .into_keys()
+                .collect::<BTreeSet<_>>()
+        );
     }
 }
 
