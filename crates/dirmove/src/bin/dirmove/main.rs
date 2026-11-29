@@ -19,6 +19,7 @@ use crate::dir_move::DirMove;
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Move files to directories based on name")]
 struct DirMoveArgs {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<DirMoveCommand>,
 
@@ -103,7 +104,6 @@ struct DirMoveArgs {
     verbose: bool,
 }
 
-/// Parse CLI arguments and run the requested `dirmove` command.
 /// Subcommands for `dirmove database`.
 #[derive(Subcommand)]
 enum DatabaseAction {
@@ -139,6 +139,7 @@ enum DirMoveCommand {
     },
 }
 
+/// Parse CLI arguments and run the requested `dirmove` command.
 fn main() -> anyhow::Result<()> {
     let args = DirMoveArgs::parse();
     match &args.command {

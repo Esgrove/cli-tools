@@ -73,6 +73,7 @@ enum SortArgument {
     about = "Add torrents to qBittorrent with automatic file renaming"
 )]
 pub struct QtorrentArgs {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<Command>,
 

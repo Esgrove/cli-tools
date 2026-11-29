@@ -31,6 +31,7 @@ use crate::line_selection::LineSpec;
     about = "Check and format prose in comments, docstrings, and Markdown with semantic line breaks"
 )]
 pub struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<SlbCommand>,
 
@@ -123,7 +124,6 @@ pub struct Args {
     verbose: bool,
 }
 
-/// Parse command line arguments and run the requested mode.
 /// Subcommands for `slb`.
 #[derive(Subcommand)]
 enum SlbCommand {
@@ -132,6 +132,7 @@ enum SlbCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse command line arguments and run the requested mode.
 fn main() -> ExitCode {
     let args = Args::parse();
     let result = if let Some(SlbCommand::Completion(completion)) = &args.command {
