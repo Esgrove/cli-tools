@@ -588,7 +588,8 @@ fn copy_dir_contents(source: &Path, target: &Path, visited: &mut HashSet<PathBuf
 /// Copy one file, keeping its permissions and modification time.
 ///
 /// The modification time is applied before read-only permissions so copying read-only files succeeds.
-/// Any newly created target file is removed if the copy fails, leaving pre-existing targets intact.
+/// An existing target is replaced through a temporary sibling only once the copy is complete,
+/// so a failed copy removes any new file and leaves a pre-existing target intact.
 ///
 /// # Errors
 /// Returns `InvalidInput` if the source and target refer to the same file.
@@ -617,7 +618,7 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
     }
 
     // Compare the open files before truncating, so a path change cannot invalidate the check.
-    let mut target_file = fs::File::options()
+    let target_file = fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
@@ -644,35 +645,38 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
             ),
         ));
     }
-    target_file.set_len(0)?;
+    // An existing target is replaced only once the copy is complete,
+    // so a failed or stopped copy leaves its previous content in place.
+    let (mut written_file, temporary_path) = if target_existed {
+        drop(target_file);
+        let (temporary_file, temporary_path) = create_unique_sibling_file(target, "copy-tmp", None)?;
+        (temporary_file, Some(temporary_path))
+    } else {
+        (target_file, None)
+    };
+    let written_path = temporary_path.as_deref().unwrap_or(target);
 
     let copy_result = (|| -> io::Result<u64> {
         let bytes = match progress {
-            Some(progress) => progress_copy::copy_with_progress(&mut source_file, &mut target_file, progress)?,
-            None => io::copy(&mut source_file, &mut target_file)?,
+            Some(progress) => progress_copy::copy_with_progress(&mut source_file, &mut written_file, progress)?,
+            None => io::copy(&mut source_file, &mut written_file)?,
         };
-        target_file.set_modified(modified)?;
+        written_file.set_modified(modified)?;
         Ok(bytes)
     })();
+    drop(written_file);
 
-    drop(target_file);
-    match copy_result {
-        Ok(bytes) => {
-            if let Err(error) = fs::set_permissions(target, permissions) {
-                if !target_existed {
-                    let _ = fs::remove_file(target);
-                }
-                return Err(error);
-            }
-            Ok(bytes)
+    let published = copy_result.and_then(|bytes| {
+        fs::set_permissions(written_path, permissions)?;
+        if let Some(temporary_path) = &temporary_path {
+            fs::rename(temporary_path, target)?;
         }
-        Err(error) => {
-            if !target_existed {
-                let _ = fs::remove_file(target);
-            }
-            Err(error)
-        }
+        Ok(bytes)
+    });
+    if published.is_err() {
+        let _ = fs::remove_file(written_path);
     }
+    published
 }
 
 /// Recreate a symbolic link at the target.
@@ -1507,6 +1511,32 @@ mod test_copy_file_with_times {
 
         assert_eq!(tree.read("file.txt"), "original");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_stopped_copy_leaves_an_existing_target_intact() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", vec![7_u8; 3 * 1024 * 1024]);
+        let target = tree.file_with("target.bin", "previous content");
+
+        let error = copy_file_with_times_reporting(&source, &target, Some(&|_| false)).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(tree.read("target.bin"), "previous content");
+        assert_eq!(tree.files(), vec!["source.bin", "target.bin"]);
+    }
+
+    #[test]
+    fn copying_over_an_existing_target_replaces_its_content() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "new");
+        let target = tree.file_with("target.txt", "previous content");
+
+        let bytes = copy_file_with_times(&source, &target).unwrap();
+
+        assert_eq!(bytes, 3);
+        assert_eq!(tree.read("target.txt"), "new");
+        assert_eq!(tree.files(), vec!["source.txt", "target.txt"]);
     }
 
     #[test]
