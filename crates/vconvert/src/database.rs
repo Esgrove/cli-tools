@@ -253,6 +253,29 @@ impl Database {
         Ok(database)
     }
 
+    /// Open the default unified database in read-only mode, returning `Ok(None)` if it does not exist yet.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_read_only() -> Result<Option<Self>> {
+        let path = sqlite::database_path()?;
+        Self::open_read_only_at(&path)
+    }
+
+    /// Open a database at `path` in read-only mode, returning `Ok(None)` if `path` does not exist.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
+        let Some(connection) = sqlite::open_read_only_at(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            connection,
+            db_path: Some(path.to_path_buf()),
+        }))
+    }
+
     /// Return the on-disk path of this open database, or `None` for an in-memory database.
     #[must_use]
     pub fn db_path(&self) -> Option<&Path> {
@@ -734,29 +757,6 @@ impl Database {
             .context("Failed to query extensions")?;
 
         Ok(extensions)
-    }
-
-    /// Open the default unified database in read-only mode, returning `Ok(None)` if it does not exist yet.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_read_only() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
-        Self::open_read_only_at(&path)
-    }
-
-    /// Open a database at `path` in read-only mode, returning `Ok(None)` if `path` does not exist.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            connection,
-            db_path: Some(path.to_path_buf()),
-        }))
     }
 
     /// Get the database path for display purposes.

@@ -290,27 +290,36 @@ fn method_class(function: &ImplItemFn) -> RankClass {
     }
 }
 
-/// Return whether a function returns `Self`, or `Self` inside a `Result` or an `Option`.
+/// Return whether a function returns `Self`, or a type that holds `Self`,
+/// such as `Result<Self>`, `Option<Self>`, `Arc<Self>`, or `(Self, Receiver)`.
 fn returns_self(output: &ReturnType) -> bool {
-    let ReturnType::Type(_, returned) = output else {
-        return false;
-    };
-    if is_self_type(returned) {
-        return true;
+    match output {
+        ReturnType::Type(_, returned) => contains_self(returned),
+        ReturnType::Default => false,
     }
-    let Type::Path(type_path) = returned.as_ref() else {
-        return false;
-    };
-    let Some(last) = type_path.path.segments.last() else {
-        return false;
-    };
-    if last.ident != "Result" && last.ident != "Option" {
-        return false;
+}
+
+/// Return whether a type is `Self` or holds it in a generic argument, tuple, reference, slice, or array.
+fn contains_self(candidate: &Type) -> bool {
+    match candidate {
+        Type::Path(path) => {
+            is_self_type(candidate)
+                || path.path.segments.iter().any(|segment| match &segment.arguments {
+                    PathArguments::AngleBracketed(arguments) => arguments
+                        .args
+                        .iter()
+                        .any(|argument| matches!(argument, GenericArgument::Type(inner) if contains_self(inner))),
+                    _ => false,
+                })
+        }
+        Type::Tuple(tuple) => tuple.elems.iter().any(contains_self),
+        Type::Reference(reference) => contains_self(&reference.elem),
+        Type::Slice(slice) => contains_self(&slice.elem),
+        Type::Array(array) => contains_self(&array.elem),
+        Type::Paren(inner) => contains_self(&inner.elem),
+        Type::Group(inner) => contains_self(&inner.elem),
+        _ => false,
     }
-    let PathArguments::AngleBracketed(arguments) = &last.arguments else {
-        return false;
-    };
-    matches!(arguments.args.first(), Some(GenericArgument::Type(inner)) if is_self_type(inner))
 }
 
 /// Return whether a type is the plain `Self` type.
@@ -535,6 +544,42 @@ mod test_classify_impl_item {
         assert_eq!(
             class_of("pub const fn with_limit(mut self, limit: usize) -> Self { self }"),
             Some(RankClass::Constructor)
+        );
+    }
+
+    #[test]
+    fn associated_functions_returning_a_wrapped_self_are_factories() {
+        assert_eq!(
+            class_of("pub fn new_local(store: Store) -> Arc<Self> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn open_default() -> Result<Arc<Self>> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn create() -> ComWrapper<Self> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn channel() -> (Self, Receiver<u8>) { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
+            class_of("pub fn with_capacity(mut self, size: usize) -> Result<Self> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+    }
+
+    #[test]
+    fn associated_types_of_self_are_not_self() {
+        assert_eq!(
+            class_of("pub fn output() -> Self::Output { todo!() }"),
+            Some(RankClass::PublicAssociatedFunction)
+        );
+        assert_eq!(
+            class_of("pub fn shared(&self) -> Arc<Self> { todo!() }"),
+            Some(RankClass::PublicMethod)
         );
     }
 

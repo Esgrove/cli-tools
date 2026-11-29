@@ -346,6 +346,24 @@ impl Reporter {
         }
     }
 
+    /// Construct a buffer-backed line reporter for deterministic unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn line_to_buffer(config: UiConfig) -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let palette = StylePalette::new(config.colors_enabled);
+        let reporter = Self {
+            config,
+            palette,
+            started_at: Instant::now(),
+            inner: Mutex::new(ReporterInner {
+                active: BTreeMap::new(),
+                backend: ReporterBackend::Line(LineTarget::Buffer(Arc::clone(&sink))),
+            }),
+        };
+        (reporter, sink)
+    }
+
     /// Return whether periodic `WAIT` heartbeats should be emitted.
     #[must_use]
     pub const fn is_ci_heartbeat_enabled(&self) -> bool {
@@ -577,24 +595,6 @@ impl Reporter {
             running_list.join(", ")
         );
         guard.backend.emit_line(&line);
-    }
-
-    /// Construct a buffer-backed line reporter for deterministic unit tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn line_to_buffer(config: UiConfig) -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let sink = Arc::new(Mutex::new(Vec::new()));
-        let palette = StylePalette::new(config.colors_enabled);
-        let reporter = Self {
-            config,
-            palette,
-            started_at: Instant::now(),
-            inner: Mutex::new(ReporterInner {
-                active: BTreeMap::new(),
-                backend: ReporterBackend::Line(LineTarget::Buffer(Arc::clone(&sink))),
-            }),
-        };
-        (reporter, sink)
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, ReporterInner> {

@@ -71,30 +71,6 @@ enum ChangeOutcome {
 }
 
 impl IndexUpdater {
-    /// Apply `changes` in order, continuing past failed changes.
-    ///
-    /// Relative paths are resolved against the current directory,
-    /// since the index stores absolute paths.
-    #[must_use]
-    pub fn apply(&self, changes: &[PathChange]) -> IndexUpdateReport {
-        let mut report = IndexUpdateReport::default();
-        let stored_roots = match self.collect_stored_roots() {
-            Ok(roots) => roots,
-            Err(error) => {
-                report.errors.push(format!("{error:#}"));
-                return report;
-            }
-        };
-        for change in changes {
-            match self.apply_change(change, &stored_roots) {
-                Ok(ChangeOutcome::Moved) => report.moved += 1,
-                Ok(ChangeOutcome::Removed) => report.removed += 1,
-                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
-                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
-            }
-        }
-        report
-    }
     /// Open the index from the filefind user config.
     ///
     /// Returns `None` when the index database does not exist, for example when filefind is not used.
@@ -122,6 +98,31 @@ impl IndexUpdater {
             database,
             scope: IndexScope::from_daemon_config(&config.daemon),
         }))
+    }
+
+    /// Apply `changes` in order, continuing past failed changes.
+    ///
+    /// Relative paths are resolved against the current directory,
+    /// since the index stores absolute paths.
+    #[must_use]
+    pub fn apply(&self, changes: &[PathChange]) -> IndexUpdateReport {
+        let mut report = IndexUpdateReport::default();
+        let stored_roots = match self.collect_stored_roots() {
+            Ok(roots) => roots,
+            Err(error) => {
+                report.errors.push(format!("{error:#}"));
+                return report;
+            }
+        };
+        for change in changes {
+            match self.apply_change(change, &stored_roots) {
+                Ok(ChangeOutcome::Moved) => report.moved += 1,
+                Ok(ChangeOutcome::Removed) => report.removed += 1,
+                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
+                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
+            }
+        }
+        report
     }
 
     /// Collect deduplicated volume mount points and configured roots in stored spelling.
