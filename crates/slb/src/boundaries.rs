@@ -231,7 +231,7 @@ pub fn is_mid_clause_break(
             return false;
         }
     }
-    if first.text().ends_with(':') || starts_markdown_structure(first) {
+    if first.characters().next_back() == Some(':') || starts_markdown_structure(first) {
         return false;
     }
     let last_is_dangling = last.kind == TokenKind::Word && contains_word(DANGLING_WORDS, &last.core);
@@ -1040,6 +1040,19 @@ mod test_mid_clause_break {
         assert!(!mid("the header is read:", "size in bytes"));
         assert!(!mid("the input is kept", "as well as the output"));
         assert!(!mid("the layers changed,", "which is why they rebuild"));
+    }
+
+    #[test]
+    fn a_next_line_starting_with_a_colon_label_or_markdown_structure_is_accepted() {
+        assert!(!mid("we read the quick", "header: then the body"));
+        assert!(mid("we read the quick", "**header:** then the body"));
+        assert!(!mid("we read the quick", "- then the body"));
+        assert!(!mid("we read the quick", "# then the body"));
+        assert!(!mid("we read the quick", "3. then the body"));
+        assert!(mid("we read the quick", "3 then the body"));
+        assert!(!mid("we read the quick", "(header:) then the body"));
+        assert!(!mid("we read the quick", "<div> then the body"));
+        assert!(mid("we read the quick", "<span> then the body"));
     }
 
     #[test]

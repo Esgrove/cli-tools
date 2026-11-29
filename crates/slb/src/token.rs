@@ -117,7 +117,7 @@ impl<'text> Token<'text> {
     }
 
     /// Characters of the token in order, including surrounding punctuation.
-    pub fn characters(&self) -> impl Iterator<Item = char> + '_ {
+    pub fn characters(&self) -> impl DoubleEndedIterator<Item = char> + '_ {
         self.leading
             .chars()
             .chain(self.core.chars())

@@ -144,13 +144,21 @@ pub(super) fn is_abbreviation(core: &str, options: &FormatOptions) -> bool {
 }
 
 /// Whether placing the token at a line start would change Markdown structure.
+///
+/// Most tokens start with a character no structure marker starts with,
+/// so the full text is only built and matched for the few that can be a marker.
 pub(super) fn starts_markdown_structure(token: &Token<'_>) -> bool {
-    let text = token.text_cow();
-    let can_be_structure = text
-        .starts_with(|character: char| matches!(character, '-' | '+' | '*' | '>' | '|' | '#' | '`' | '~' | '0'..='9'));
-    can_be_structure && (RE_MARKDOWN_STRUCTURE.is_match(&text) || text.starts_with('#'))
-        || text.starts_with('<') && RE_HTML_BLOCK_START.is_match(&text)
-        || text.chars().all(is_trailing_closer)
+    match token.characters().next() {
+        Some('-' | '+' | '*' | '>' | '|' | '#' | '`' | '~' | '0'..='9') => {
+            let text = token.text_cow();
+            if RE_MARKDOWN_STRUCTURE.is_match(&text) || text.starts_with('#') {
+                return true;
+            }
+        }
+        Some('<') if RE_HTML_BLOCK_START.is_match(&token.text_cow()) => return true,
+        _ => {}
+    }
+    token.characters().all(is_trailing_closer)
 }
 
 /// Turn a double hyphen that precedes a command line flag into a plain word.
@@ -696,6 +704,81 @@ mod test_chunk_end {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test_starts_markdown_structure {
+    use super::*;
+
+    fn starts_structure(leading: &str, core: &str, trailing: &str) -> bool {
+        let token = Token::new(
+            Cow::Borrowed(leading),
+            Cow::Borrowed(core),
+            Cow::Borrowed(trailing),
+            TokenKind::Word,
+            0,
+        );
+        starts_markdown_structure(&token)
+    }
+
+    #[test]
+    fn bare_markers_are_structure() {
+        for marker in ["-", "+", "*", ">", "|", "#", "##", "3.", "12)", "```rust", "~~~"] {
+            assert!(starts_structure("", marker, ""), "{marker:?}");
+        }
+    }
+
+    #[test]
+    fn markers_split_into_core_and_trailing_are_structure() {
+        assert!(starts_structure("", "3", "."));
+        assert!(starts_structure("", "3", ")"));
+        assert!(starts_structure("", "#", ":"));
+        assert!(starts_structure("", "#", ""));
+        assert!(starts_structure("", "#heading", ","));
+    }
+
+    #[test]
+    fn punctuation_only_tokens_are_structure() {
+        assert!(starts_structure("", ":", ""));
+        assert!(starts_structure("", "", ")."));
+        assert!(starts_structure("", "**", ""));
+        assert!(starts_structure("", "", ""));
+    }
+
+    #[test]
+    fn markers_behind_leading_punctuation_are_not_structure() {
+        assert!(!starts_structure("(", "-", ")"));
+        assert!(!starts_structure("\"", "#", "\""));
+        assert!(!starts_structure("(", "3", ")."));
+        assert!(!starts_structure("(", ":", ""));
+    }
+
+    #[test]
+    fn near_misses_are_not_structure() {
+        assert!(!starts_structure("", "-", ","));
+        assert!(!starts_structure("", "--flag", ""));
+        assert!(!starts_structure("", "3", ""));
+        assert!(!starts_structure("", "3", ":"));
+        assert!(!starts_structure("", "3rd", "."));
+        assert!(!starts_structure("", "<span>", ""));
+        assert!(!starts_structure("", "<divider>", ""));
+        assert!(!starts_structure("", "word", ":"));
+        assert!(!starts_structure("", "> quote", ""));
+    }
+
+    #[test]
+    fn html_block_tags_are_structure() {
+        assert!(starts_structure("", "<div>", ""));
+        assert!(starts_structure("", "<div>", ":"));
+        assert!(starts_structure("", "</p>", ""));
+        assert!(starts_structure("", "<!--", ""));
+        assert!(starts_structure("", "<PRE", ""));
+    }
+
+    #[test]
+    fn html_block_tags_behind_leading_punctuation_are_not_structure() {
+        assert!(!starts_structure("(", "<div>", ")"));
     }
 }
 
