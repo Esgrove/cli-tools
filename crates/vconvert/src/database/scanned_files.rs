@@ -16,6 +16,33 @@ use rusqlite::params;
 use super::{Database, file_modified_time_ns, unix_now_secs};
 use crate::types::VideoInfo;
 
+/// Upsert of one scanned file row from a probe result.
+///
+/// The coded size is recorded as unknown and the rotation as none,
+/// since the stored width and height are already the displayed size.
+const UPSERT_SCANNED_FILE_SQL: &str = r"
+    INSERT INTO scanned_files (
+        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
+        coded_width, coded_height, rotation, frames_per_second, bit_depth,
+        scanned_time, modified_time_ns
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9, ?10, ?11)
+    ON CONFLICT(full_path) DO UPDATE SET
+        size_bytes = excluded.size_bytes,
+        codec = excluded.codec,
+        bitrate_kbps = excluded.bitrate_kbps,
+        duration = excluded.duration,
+        width = excluded.width,
+        height = excluded.height,
+        coded_width = excluded.coded_width,
+        coded_height = excluded.coded_height,
+        rotation = excluded.rotation,
+        frames_per_second = excluded.frames_per_second,
+        bit_depth = excluded.bit_depth,
+        scanned_time = excluded.scanned_time,
+        modified_time_ns = excluded.modified_time_ns
+";
+
 impl Database {
     /// Insert or update a single scanned file cache entry.
     ///
@@ -33,28 +60,7 @@ impl Database {
 
         self.connection
             .execute(
-                r"
-                INSERT INTO scanned_files (
-                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                    coded_width, coded_height, rotation, frames_per_second, bit_depth,
-                    scanned_time, modified_time_ns
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9, ?10, ?11)
-                ON CONFLICT(full_path) DO UPDATE SET
-                    size_bytes = excluded.size_bytes,
-                    codec = excluded.codec,
-                    bitrate_kbps = excluded.bitrate_kbps,
-                    duration = excluded.duration,
-                    width = excluded.width,
-                    height = excluded.height,
-                    coded_width = excluded.coded_width,
-                    coded_height = excluded.coded_height,
-                    rotation = excluded.rotation,
-                    frames_per_second = excluded.frames_per_second,
-                    bit_depth = excluded.bit_depth,
-                    scanned_time = excluded.scanned_time,
-                    modified_time_ns = excluded.modified_time_ns
-                ",
+                UPSERT_SCANNED_FILE_SQL,
                 params![
                     path_str,
                     info.size_bytes as i64,
@@ -102,48 +108,28 @@ impl Database {
         let transaction = sqlite::immediate_transaction(&mut self.connection)?;
         let mut count = 0;
 
+        let mut upsert = transaction
+            .prepare(UPSERT_SCANNED_FILE_SQL)
+            .context("Failed to upsert scanned file")?;
         for (path_str, info, modified_time_ns) in prepared {
-            transaction
-                .execute(
-                    r"
-                    INSERT INTO scanned_files (
-                        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                        coded_width, coded_height, rotation, frames_per_second, bit_depth,
-                        scanned_time, modified_time_ns
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9, ?10, ?11)
-                    ON CONFLICT(full_path) DO UPDATE SET
-                        size_bytes = excluded.size_bytes,
-                        codec = excluded.codec,
-                        bitrate_kbps = excluded.bitrate_kbps,
-                        duration = excluded.duration,
-                        width = excluded.width,
-                        height = excluded.height,
-                        coded_width = excluded.coded_width,
-                        coded_height = excluded.coded_height,
-                        rotation = excluded.rotation,
-                        frames_per_second = excluded.frames_per_second,
-                        bit_depth = excluded.bit_depth,
-                        scanned_time = excluded.scanned_time,
-                        modified_time_ns = excluded.modified_time_ns
-                    ",
-                    params![
-                        path_str,
-                        info.size_bytes as i64,
-                        info.codec,
-                        info.bitrate_kbps as i64,
-                        info.duration,
-                        info.width,
-                        info.height,
-                        info.frames_per_second,
-                        i64::from(info.bit_depth),
-                        now,
-                        modified_time_ns,
-                    ],
-                )
+            upsert
+                .execute(params![
+                    path_str,
+                    info.size_bytes as i64,
+                    info.codec,
+                    info.bitrate_kbps as i64,
+                    info.duration,
+                    info.width,
+                    info.height,
+                    info.frames_per_second,
+                    i64::from(info.bit_depth),
+                    now,
+                    modified_time_ns,
+                ])
                 .context("Failed to upsert scanned file")?;
             count += 1;
         }
+        drop(upsert);
 
         transaction.commit()?;
         Ok(count)
@@ -390,11 +376,13 @@ impl Database {
         let transaction = sqlite::immediate_transaction(&mut self.connection)?;
         let delete_sql = format!("DELETE FROM {table_name} WHERE full_path = ?1");
         let mut removed = 0usize;
+        let mut delete = transaction.prepare(&delete_sql)?;
         for path in &missing_paths {
             if let Some(path_str) = path.to_str() {
-                removed += transaction.execute(&delete_sql, params![path_str])?;
+                removed += delete.execute(params![path_str])?;
             }
         }
+        drop(delete);
         transaction.commit()?;
 
         Ok(removed)

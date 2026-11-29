@@ -25,6 +25,32 @@ const PENDING_COMPONENT: &str = "vconvert_pending";
 const PENDING_SCHEMA_VERSION: i64 = 2;
 /// Legacy database filename imported on first migration into `cli-tools.db`.
 const LEGACY_VCONVERT_DB: &str = "vconvert.db";
+/// Upsert of one pending file row, keyed by its full path.
+const UPSERT_PENDING_FILE_SQL: &str = r"
+    INSERT INTO pending_files (
+        full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
+        frames_per_second, bit_depth, action, movie_mode, created_time,
+        modified_time, modified_time_ns, disk_size_bytes
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+    ON CONFLICT(full_path) DO UPDATE SET
+        extension = excluded.extension,
+        codec = excluded.codec,
+        bitrate_kbps = excluded.bitrate_kbps,
+        size_bytes = excluded.size_bytes,
+        duration = excluded.duration,
+        width = excluded.width,
+        height = excluded.height,
+        frames_per_second = excluded.frames_per_second,
+        bit_depth = excluded.bit_depth,
+        action = excluded.action,
+        movie_mode = excluded.movie_mode,
+        modified_time = excluded.modified_time,
+        modified_time_ns = excluded.modified_time_ns,
+        disk_size_bytes = excluded.disk_size_bytes
+";
+/// Delete of one pending file row by its id.
+const DELETE_PENDING_FILE_BY_ID_SQL: &str = "DELETE FROM pending_files WHERE id = ?1";
 
 /// Action type for a pending file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,29 +318,7 @@ impl Database {
 
         self.connection
             .execute(
-                r"
-                INSERT INTO pending_files (
-                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                    frames_per_second, bit_depth, action, movie_mode, created_time,
-                    modified_time, modified_time_ns, disk_size_bytes
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                ON CONFLICT(full_path) DO UPDATE SET
-                    extension = excluded.extension,
-                    codec = excluded.codec,
-                    bitrate_kbps = excluded.bitrate_kbps,
-                    size_bytes = excluded.size_bytes,
-                    duration = excluded.duration,
-                    width = excluded.width,
-                    height = excluded.height,
-                    frames_per_second = excluded.frames_per_second,
-                    bit_depth = excluded.bit_depth,
-                    action = excluded.action,
-                    movie_mode = excluded.movie_mode,
-                    modified_time = excluded.modified_time,
-                    modified_time_ns = excluded.modified_time_ns,
-                    disk_size_bytes = excluded.disk_size_bytes
-                ",
+                UPSERT_PENDING_FILE_SQL,
                 params![
                     path_str,
                     extension.to_lowercase(),
@@ -391,55 +395,34 @@ impl Database {
         let transaction = sqlite::immediate_transaction(&mut self.connection)?;
         let mut count = 0;
 
+        let mut upsert = transaction
+            .prepare(UPSERT_PENDING_FILE_SQL)
+            .context("Failed to insert pending file")?;
         for entry in prepared {
             let entry_movie_mode = movie_mode || entry.action == PendingAction::SubtitleMux;
-            transaction
-                .execute(
-                    r"
-                    INSERT INTO pending_files (
-                        full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                        frames_per_second, bit_depth, action, movie_mode, created_time,
-                        modified_time, modified_time_ns, disk_size_bytes
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                    ON CONFLICT(full_path) DO UPDATE SET
-                        extension = excluded.extension,
-                        codec = excluded.codec,
-                        bitrate_kbps = excluded.bitrate_kbps,
-                        size_bytes = excluded.size_bytes,
-                        duration = excluded.duration,
-                        width = excluded.width,
-                        height = excluded.height,
-                        frames_per_second = excluded.frames_per_second,
-                        bit_depth = excluded.bit_depth,
-                        action = excluded.action,
-                        movie_mode = excluded.movie_mode,
-                        modified_time = excluded.modified_time,
-                        modified_time_ns = excluded.modified_time_ns,
-                        disk_size_bytes = excluded.disk_size_bytes
-                    ",
-                    params![
-                        entry.path_str,
-                        entry.extension,
-                        entry.info.codec,
-                        entry.info.bitrate_kbps as i64,
-                        entry.info.size_bytes as i64,
-                        entry.info.duration,
-                        entry.info.width,
-                        entry.info.height,
-                        entry.info.frames_per_second,
-                        i64::from(entry.info.bit_depth),
-                        entry.action.as_str(),
-                        i64::from(entry_movie_mode),
-                        now,
-                        entry.modified_time,
-                        entry.modified_time_ns,
-                        entry.disk_size_bytes.map(|size| size as i64),
-                    ],
-                )
+            upsert
+                .execute(params![
+                    entry.path_str,
+                    entry.extension,
+                    entry.info.codec,
+                    entry.info.bitrate_kbps as i64,
+                    entry.info.size_bytes as i64,
+                    entry.info.duration,
+                    entry.info.width,
+                    entry.info.height,
+                    entry.info.frames_per_second,
+                    i64::from(entry.info.bit_depth),
+                    entry.action.as_str(),
+                    i64::from(entry_movie_mode),
+                    now,
+                    entry.modified_time,
+                    entry.modified_time_ns,
+                    entry.disk_size_bytes.map(|size| size as i64),
+                ])
                 .context("Failed to insert pending file")?;
             count += 1;
         }
+        drop(upsert);
 
         transaction.commit()?;
         Ok(count)
@@ -648,7 +631,7 @@ impl Database {
     pub fn remove_pending_file_by_id(&self, id: i64) -> Result<bool> {
         let rows_affected = self
             .connection
-            .execute("DELETE FROM pending_files WHERE id = ?1", params![id])
+            .execute(DELETE_PENDING_FILE_BY_ID_SQL, params![id])
             .context("Failed to remove pending file")?;
 
         Ok(rows_affected > 0)
@@ -673,13 +656,7 @@ impl Database {
             return Ok(0);
         }
 
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        let mut removed_count = 0;
-        for id in missing_ids {
-            removed_count += transaction.execute("DELETE FROM pending_files WHERE id = ?1", params![id])?;
-        }
-        transaction.commit()?;
-        Ok(removed_count)
+        self.delete_pending_ids(&missing_ids)
     }
 
     /// Remove all pending files that were modified on disk after they were scanned.
@@ -700,13 +677,7 @@ impl Database {
             return Ok(0);
         }
 
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        let mut removed_count = 0;
-        for id in changed_ids {
-            removed_count += transaction.execute("DELETE FROM pending_files WHERE id = ?1", params![id])?;
-        }
-        transaction.commit()?;
-        Ok(removed_count)
+        self.delete_pending_ids(&changed_ids)
     }
 
     /// Clear all pending files from the database.
@@ -813,6 +784,21 @@ impl Database {
             .context("Failed to query extensions")?;
 
         Ok(extensions)
+    }
+
+    /// Delete the pending rows with the given ids in one `IMMEDIATE` transaction with one prepared statement.
+    ///
+    /// Returns the number of rows removed.
+    fn delete_pending_ids(&mut self, ids: &[i64]) -> Result<usize> {
+        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let mut removed_count = 0;
+        let mut delete = transaction.prepare(DELETE_PENDING_FILE_BY_ID_SQL)?;
+        for id in ids {
+            removed_count += delete.execute(params![id])?;
+        }
+        drop(delete);
+        transaction.commit()?;
+        Ok(removed_count)
     }
 
     /// Initialize shared media cache, active locks, and `pending_files` schemas via versioned migrations.
