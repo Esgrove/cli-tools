@@ -13,106 +13,92 @@ use filefind_common::is_network_path;
 
 const CHECK_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Highlight multiple patterns within the given text (case-insensitive).
-///
-/// Finds all matches for all patterns, merges overlapping ranges, and highlights them.
-/// Returns a borrowed `Cow` if no matches are found,
-/// or an owned `Cow` with ANSI color codes applied to matched regions.
-///
-/// # Examples
-///
-/// ```ignore
-/// use std::borrow::Cow;
-///
-/// // No patterns returns the original text borrowed
-/// let result = highlight_match("hello world", &[]);
-/// assert!(matches!(result, Cow::Borrowed(_)));
-///
-/// // No match also returns borrowed
-/// let result = highlight_match("hello world", &["xyz"]);
-/// assert!(matches!(result, Cow::Borrowed(_)));
-///
-/// // A match returns an owned string with highlighting
-/// let result = highlight_match("hello world", &["hello"]);
-/// assert!(matches!(result, Cow::Owned(_)));
-/// ```
-pub fn highlight_match<'a>(text: &'a str, patterns: &[&str]) -> Cow<'a, str> {
-    // Lowercase each pattern per character to match how the text is lowercased below
-    let patterns_lower: Vec<String> = patterns
-        .iter()
-        .filter(|pattern| !pattern.is_empty())
-        .map(|pattern| pattern.chars().flat_map(char::to_lowercase).collect())
-        .collect();
+/// Search patterns lowercased once for highlighting every result of a search.
+#[derive(Debug, Clone)]
+pub struct HighlightPatterns {
+    /// The non-empty patterns, lowercased per character to match how the text is lowercased.
+    lowercase_patterns: Vec<String>,
+}
 
-    if patterns_lower.is_empty() {
-        return Cow::Borrowed(text);
-    }
+/// Number of files under each directory of a search result, including subdirectories.
+pub struct DirectoryFileCounts<'a> {
+    /// File count keyed by every directory prefix that a file path continues with a separator.
+    counts: HashMap<&'a str, usize>,
+}
 
-    // Lowercasing can change the UTF-8 byte length of a character (e.g. "Ⱥ" is 2 bytes, "ⱥ" is 3),
-    // so match offsets in the lowercased text cannot be used to slice the original text directly.
-    // For every byte of the lowercased text, record the byte span of the original character it came from.
-    let mut text_lower = String::with_capacity(text.len());
-    let mut original_spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
-    for (start, character) in text.char_indices() {
-        let end = start + character.len_utf8();
-        text_lower.extend(character.to_lowercase());
-        original_spans.resize(text_lower.len(), (start, end));
-    }
-
-    // Collect all match ranges (start, end) for all patterns, in original text byte offsets
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for pattern_lower in &patterns_lower {
-        for (lower_start, matched) in text_lower.match_indices(pattern_lower.as_str()) {
-            let lower_last = lower_start + matched.len() - 1;
-            if let (Some(&(start, _)), Some(&(_, end))) =
-                (original_spans.get(lower_start), original_spans.get(lower_last))
-            {
-                ranges.push((start, end));
-            }
+impl HighlightPatterns {
+    /// Lowercase the non-empty `patterns` for repeated highlighting.
+    pub fn new(patterns: &[&str]) -> Self {
+        Self {
+            lowercase_patterns: patterns
+                .iter()
+                .filter(|pattern| !pattern.is_empty())
+                .map(|pattern| pattern.chars().flat_map(char::to_lowercase).collect())
+                .collect(),
         }
     }
 
-    if ranges.is_empty() {
-        return Cow::Borrowed(text);
-    }
-
-    // Sort by start position, then by end position (longer matches first)
-    ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-
-    // Merge overlapping ranges
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                // Overlapping or adjacent, extend the range
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        } else {
-            merged.push((start, end));
-        }
-    }
-
-    // Build result with highlighted ranges
-    let mut result = String::new();
-    let mut last_end = 0;
-
-    for (start, end) in merged {
-        // Ranges come from `char_indices`, so they always fall on character boundaries
-        let (Some(before), Some(matched_text)) = (text.get(last_end..start), text.get(start..end)) else {
+    /// Highlight every pattern within the given text, ignoring case.
+    ///
+    /// Finds all matches for all patterns, merges overlapping ranges, and highlights them.
+    /// Returns a borrowed `Cow` if no matches are found,
+    /// or an owned `Cow` with ANSI color codes applied to matched regions.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use std::borrow::Cow;
+    ///
+    /// // No patterns returns the original text borrowed
+    /// let result = HighlightPatterns::new(&[]).highlight("hello world");
+    /// assert!(matches!(result, Cow::Borrowed(_)));
+    ///
+    /// // No match also returns borrowed
+    /// let result = HighlightPatterns::new(&["xyz"]).highlight("hello world");
+    /// assert!(matches!(result, Cow::Borrowed(_)));
+    ///
+    /// // A match returns an owned string with highlighting
+    /// let result = HighlightPatterns::new(&["hello"]).highlight("hello world");
+    /// assert!(matches!(result, Cow::Owned(_)));
+    /// ```
+    pub fn highlight<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.lowercase_patterns.is_empty() {
             return Cow::Borrowed(text);
-        };
-        // Add text before the match
-        result.push_str(before);
-        // Add highlighted match using original case from text
-        result.push_str(&matched_text.green().bold().to_string());
-        last_end = end;
+        }
+        highlight_lowercase_patterns(text, &self.lowercase_patterns)
+    }
+}
+
+impl<'a> DirectoryFileCounts<'a> {
+    /// Count every file once under each of its ancestor directory paths.
+    ///
+    /// A file counts for a directory when its full path starts with the directory path followed by "\\" or "/",
+    /// so the prefix before every separator in the file path gets one count.
+    pub fn new(files: &[&'a FileEntry]) -> Self {
+        let mut counts: HashMap<&'a str, usize> = HashMap::new();
+        for file in files {
+            let full_path = file.full_path.as_str();
+            for (separator_index, _) in full_path.match_indices(['\\', '/']) {
+                if let Some(directory) = full_path.get(..separator_index) {
+                    *counts.entry(directory).or_insert(0) += 1;
+                }
+            }
+        }
+        Self { counts }
     }
 
-    // Add remaining text
-    result.push_str(text.get(last_end..).unwrap_or_default());
-    Cow::Owned(result)
+    /// Number of files under `directory`, including its subdirectories.
+    pub fn get(&self, directory: &str) -> usize {
+        self.counts.get(directory).copied().unwrap_or(0)
+    }
+}
+
+/// Highlight multiple patterns within the given text, ignoring case.
+///
+/// Prepares the patterns for this one call. See [`HighlightPatterns::highlight`].
+#[cfg(test)]
+pub fn highlight_match<'a>(text: &'a str, patterns: &[&str]) -> Cow<'a, str> {
+    HighlightPatterns::new(patterns).highlight(text)
 }
 
 /// Check if a directory is truly empty on the filesystem.
@@ -257,6 +243,7 @@ pub fn calculate_directory_sizes(files: &[&FileEntry]) -> HashMap<String, u64> {
 /// assert_eq!(count_files_under_directory(&files, r"C:\project"), 1);
 /// assert_eq!(count_files_under_directory(&files, r"D:\other"), 0);
 /// ```
+#[cfg(test)]
 pub fn count_files_under_directory(files: &[&FileEntry], dir_path: &str) -> usize {
     let dir_prefix_backslash = format!("{dir_path}\\");
     let dir_prefix_forward = format!("{dir_path}/");
@@ -268,6 +255,74 @@ pub fn count_files_under_directory(files: &[&FileEntry], dir_path: &str) -> usiz
         .count()
 }
 
+/// Highlight the matches of non-empty, already lowercased patterns within `text`.
+fn highlight_lowercase_patterns<'a>(text: &'a str, patterns_lower: &[String]) -> Cow<'a, str> {
+    // Lowercasing can change the UTF-8 byte length of a character (e.g. "Ⱥ" is 2 bytes, "ⱥ" is 3),
+    // so match offsets in the lowercased text cannot be used to slice the original text directly.
+    // For every byte of the lowercased text, record the byte span of the original character it came from.
+    let mut text_lower = String::with_capacity(text.len());
+    let mut original_spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (start, character) in text.char_indices() {
+        let end = start + character.len_utf8();
+        text_lower.extend(character.to_lowercase());
+        original_spans.resize(text_lower.len(), (start, end));
+    }
+
+    // Collect all match ranges (start, end) for all patterns, in original text byte offsets
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for pattern_lower in patterns_lower {
+        for (lower_start, matched) in text_lower.match_indices(pattern_lower.as_str()) {
+            let lower_last = lower_start + matched.len() - 1;
+            if let (Some(&(start, _)), Some(&(_, end))) =
+                (original_spans.get(lower_start), original_spans.get(lower_last))
+            {
+                ranges.push((start, end));
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        return Cow::Borrowed(text);
+    }
+
+    // Sort by start position, then by end position (longer matches first)
+    ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+
+    // Merge overlapping ranges
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                // Overlapping or adjacent, extend the range
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    // Build result with highlighted ranges
+    let mut result = String::new();
+    let mut last_end = 0;
+
+    for (start, end) in merged {
+        // Ranges come from `char_indices`, so they always fall on character boundaries
+        let (Some(before), Some(matched_text)) = (text.get(last_end..start), text.get(start..end)) else {
+            return Cow::Borrowed(text);
+        };
+        // Add text before the match
+        result.push_str(before);
+        // Add highlighted match using original case from text
+        result.push_str(&matched_text.green().bold().to_string());
+        last_end = end;
+    }
+
+    // Add remaining text
+    result.push_str(text.get(last_end..).unwrap_or_default());
+    Cow::Owned(result)
+}
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -691,5 +746,101 @@ mod tests {
     #[test]
     fn test_check_directory_exists_empty_string() {
         assert!(!check_directory_exists(""));
+    }
+}
+
+#[cfg(test)]
+mod test_directory_file_counts {
+    use filefind_common::FileEntry;
+
+    use super::*;
+    use crate::test_utils::make_file;
+
+    fn files(paths: &[&str]) -> Vec<FileEntry> {
+        paths.iter().map(|path| make_file("name", path, 1)).collect()
+    }
+
+    /// Count with the per-directory scan and the precomputed counts, asserting that they agree.
+    fn count(files: &[&FileEntry], directory: &str) -> usize {
+        let scanned = count_files_under_directory(files, directory);
+        assert_eq!(DirectoryFileCounts::new(files).get(directory), scanned, "{directory}");
+        scanned
+    }
+
+    #[test]
+    fn counts_nested_files_under_every_ancestor() {
+        let owned = files(&[
+            r"C:\project\a.txt",
+            r"C:\project\src\b.rs",
+            r"C:\project\src\deep\c.rs",
+            r"C:\other\d.txt",
+        ]);
+        let entries: Vec<&FileEntry> = owned.iter().collect();
+        assert_eq!(count(&entries, "C:"), 4);
+        assert_eq!(count(&entries, r"C:\project"), 3);
+        assert_eq!(count(&entries, r"C:\project\src"), 2);
+        assert_eq!(count(&entries, r"C:\project\src\deep"), 1);
+        assert_eq!(count(&entries, r"C:\other"), 1);
+    }
+
+    #[test]
+    fn sibling_prefix_directories_are_separate() {
+        let owned = files(&[r"C:\foo\a.txt", r"C:\foobar\b.txt", r"C:\foobar\c.txt"]);
+        let entries: Vec<&FileEntry> = owned.iter().collect();
+        assert_eq!(count(&entries, r"C:\foo"), 1);
+        assert_eq!(count(&entries, r"C:\foobar"), 2);
+        assert_eq!(count(&entries, r"C:\fo"), 0);
+    }
+
+    #[test]
+    fn both_separators_are_counted() {
+        let owned = files(&[
+            "C:/data/a.txt",
+            r"C:\data\b.txt",
+            r"C:\data/mixed\c.txt",
+            "/home/me/d.txt",
+        ]);
+        let entries: Vec<&FileEntry> = owned.iter().collect();
+        assert_eq!(count(&entries, "C:/data"), 1);
+        assert_eq!(count(&entries, r"C:\data"), 2);
+        assert_eq!(count(&entries, r"C:\data/mixed"), 1);
+        assert_eq!(count(&entries, "/home"), 1);
+        assert_eq!(count(&entries, ""), 1);
+    }
+
+    #[test]
+    fn directory_without_files_counts_zero() {
+        let owned = files(&[r"C:\full\a.txt"]);
+        let entries: Vec<&FileEntry> = owned.iter().collect();
+        assert_eq!(count(&entries, r"C:\empty"), 0);
+        assert_eq!(count(&entries, r"C:\full\a.txt"), 0);
+        assert_eq!(count(&[], r"C:\full"), 0);
+    }
+
+    #[test]
+    fn doubled_and_trailing_separators_match_the_scan() {
+        let owned = files(&[r"C:\a\\b.txt", r"C:\a\c\", "x/"]);
+        let entries: Vec<&FileEntry> = owned.iter().collect();
+        for directory in [r"C:\a", r"C:\a\", r"C:\a\c", "x", "C:", ""] {
+            count(&entries, directory);
+        }
+    }
+
+    #[test]
+    fn duplicate_entries_count_twice() {
+        let owned = files(&[r"C:\dup\a.txt", r"C:\dup\a.txt"]);
+        let entries: Vec<&FileEntry> = owned.iter().collect();
+        assert_eq!(count(&entries, r"C:\dup"), 2);
+    }
+}
+
+#[cfg(test)]
+mod test_highlight_patterns {
+    use super::*;
+
+    #[test]
+    fn no_patterns_borrow_the_text() {
+        let prepared = HighlightPatterns::new(&["", ""]);
+        assert!(matches!(prepared.highlight("abc"), Cow::Borrowed("abc")));
     }
 }
