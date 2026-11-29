@@ -384,6 +384,30 @@ impl UsnMonitor {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
+    /// Parse a buffer of USN records returned by `FSCTL_READ_USN_JOURNAL`.
+    ///
+    /// The buffer layout matches the Windows kernel output:
+    /// - `[0..8]`: Next USN value (`i64`, little-endian)
+    /// - `[8..]`:  Packed `USN_RECORD_V2`/`USN_RECORD_V3` records, each 8-byte aligned
+    ///
+    /// Each record's `RecordLength` field (first 4 bytes) gives the total size including any alignment padding.
+    /// Walking stops when `RecordLength` is zero or would exceed the buffer.
+    ///
+    /// Returns the parsed changes and the next USN from the buffer header.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn parse_usn_buffer(buffer: &[u8], bytes_returned: usize) -> (Vec<UsnChange>, i64) {
+        let buffer = buffer.get(..bytes_returned).unwrap_or(buffer);
+        // First 8 bytes contain the next USN
+        let Some(header) = usn_buffer::read_header(buffer) else {
+            return (Vec::new(), 0);
+        };
+        let next_usn = i64::from_le_bytes(header);
+
+        let changes = usn_buffer::records(buffer).filter_map(Self::parse_usn_record).collect();
+
+        (changes, next_usn)
+    }
+
     /// Query USN Journal information (static helper).
     #[cfg(windows)]
     fn query_usn_journal_static(handle: HANDLE) -> Result<USN_JOURNAL_DATA_V0> {
@@ -415,30 +439,6 @@ impl UsnMonitor {
     #[cfg_attr(not(windows), allow(dead_code))]
     const fn journal_position_invalid(info: &UsnJournalInfo, journal_id: u64, last_usn: i64) -> bool {
         info.journal_id != journal_id || last_usn != 0 && (last_usn < info.lowest_valid_usn || last_usn > info.next_usn)
-    }
-
-    /// Parse a buffer of USN records returned by `FSCTL_READ_USN_JOURNAL`.
-    ///
-    /// The buffer layout matches the Windows kernel output:
-    /// - `[0..8]`: Next USN value (`i64`, little-endian)
-    /// - `[8..]`:  Packed `USN_RECORD_V2`/`USN_RECORD_V3` records, each 8-byte aligned
-    ///
-    /// Each record's `RecordLength` field (first 4 bytes) gives the total size including any alignment padding.
-    /// Walking stops when `RecordLength` is zero or would exceed the buffer.
-    ///
-    /// Returns the parsed changes and the next USN from the buffer header.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn parse_usn_buffer(buffer: &[u8], bytes_returned: usize) -> (Vec<UsnChange>, i64) {
-        let buffer = buffer.get(..bytes_returned).unwrap_or(buffer);
-        // First 8 bytes contain the next USN
-        let Some(header) = usn_buffer::read_header(buffer) else {
-            return (Vec::new(), 0);
-        };
-        let next_usn = i64::from_le_bytes(header);
-
-        let changes = usn_buffer::records(buffer).filter_map(Self::parse_usn_record).collect();
-
-        (changes, next_usn)
     }
 
     /// Parse a USN record from raw bytes.
@@ -632,6 +632,26 @@ mod tests {
         let temp = tempdir().expect("create disposable directory");
         let drive = temp.path().to_string_lossy().chars().next().expect("drive letter");
         let mut journal = UsnMonitor::new(drive, i64::MAX).expect("open elevated NTFS journal");
+        assert!(journal.read_changes().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires elevated access to an NTFS USN journal"]
+    fn test_live_usn_rejects_cursor_purged_from_journal() {
+        let drive = std::env::temp_dir()
+            .to_string_lossy()
+            .chars()
+            .next()
+            .expect("drive letter");
+        let info = UsnMonitor::new(drive, 0)
+            .expect("open elevated NTFS journal")
+            .query_journal()
+            .expect("query journal");
+        // The lowest valid USN stays at zero while old records are purged, so only the read itself reports the gap.
+        let purged = info.first_usn - 8;
+        assert!(purged > info.lowest_valid_usn);
+        let mut journal = UsnMonitor::new(drive, purged).expect("open journal at a purged cursor");
         assert!(journal.read_changes().is_err());
     }
 
@@ -1828,5 +1848,213 @@ mod tests {
         // Verify Debug impl doesn't panic
         let debug_str = format!("{change:?}");
         assert!(debug_str.contains("test.txt"));
+    }
+}
+
+#[cfg(test)]
+mod test_real_journal_fixtures {
+    use super::reason_flags::{USN_REASON_BASIC_INFO_CHANGE, USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_OLD_NAME};
+    use super::*;
+    use crate::scanner::deleted_references;
+    use crate::test_fixtures::{USN_JOURNAL_INFO, USN_JOURNAL_TAIL, USN_JOURNAL_V2, USN_JOURNAL_V3, fixture_buffers};
+
+    /// Decode the captured `USN_JOURNAL_DATA_V2` of every volume into the information the monitor queries.
+    fn captured_journals() -> Vec<UsnJournalInfo> {
+        fixture_buffers(USN_JOURNAL_INFO)
+            .iter()
+            .map(|data| UsnJournalInfo {
+                journal_id: usn_buffer::read_u64_le(data, 0).unwrap(),
+                first_usn: usn_buffer::read_i64_le(data, 8).unwrap(),
+                next_usn: usn_buffer::read_i64_le(data, 16).unwrap(),
+                lowest_valid_usn: usn_buffer::read_i64_le(data, 24).unwrap(),
+                max_usn: usn_buffer::read_i64_le(data, 32).unwrap(),
+                maximum_size: usn_buffer::read_u64_le(data, 40).unwrap(),
+                allocation_delta: usn_buffer::read_u64_le(data, 48).unwrap(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn captured_journals_keep_the_lowest_valid_usn_at_zero() {
+        let journals = captured_journals();
+        assert_eq!(journals.len(), 8);
+        for journal in &journals {
+            assert_eq!(journal.lowest_valid_usn, 0);
+            assert!(journal.journal_id > 0);
+            assert!(0 < journal.first_usn && journal.first_usn <= journal.next_usn);
+            assert!(journal.next_usn < journal.max_usn);
+        }
+    }
+
+    #[test]
+    fn cursor_past_the_next_usn_is_invalid() {
+        for journal in captured_journals() {
+            assert!(UsnMonitor::journal_position_invalid(
+                &journal,
+                journal.journal_id,
+                i64::MAX
+            ));
+            assert!(UsnMonitor::journal_position_invalid(
+                &journal,
+                journal.journal_id,
+                journal.next_usn + 1
+            ));
+        }
+    }
+
+    #[test]
+    fn cursor_inside_the_journal_or_at_the_start_is_valid() {
+        for journal in captured_journals() {
+            for cursor in [0, journal.first_usn, journal.next_usn] {
+                assert!(!UsnMonitor::journal_position_invalid(
+                    &journal,
+                    journal.journal_id,
+                    cursor
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_of_another_journal_is_invalid() {
+        for journal in captured_journals() {
+            assert!(UsnMonitor::journal_position_invalid(
+                &journal,
+                journal.journal_id + 1,
+                journal.next_usn
+            ));
+        }
+    }
+
+    #[test]
+    fn purged_cursor_passes_the_position_check() {
+        // Records below the first USN are purged while the lowest valid USN stays zero,
+        // so only the journal read itself rejects such a cursor, with ERROR_JOURNAL_ENTRY_DELETED.
+        for journal in captured_journals() {
+            assert!(!UsnMonitor::journal_position_invalid(
+                &journal,
+                journal.journal_id,
+                journal.first_usn - 8
+            ));
+        }
+    }
+
+    /// The changes and next USN parsed from one journal read buffer.
+    struct ParsedBuffer {
+        changes: Vec<UsnChange>,
+        next_usn: i64,
+    }
+
+    /// Parse every buffer of a journal fixture.
+    fn parse_fixture(name: &str) -> Vec<ParsedBuffer> {
+        fixture_buffers(name)
+            .iter()
+            .map(|buffer| {
+                let (changes, next_usn) = UsnMonitor::parse_usn_buffer(buffer, buffer.len());
+                ParsedBuffer { changes, next_usn }
+            })
+            .collect()
+    }
+
+    /// Parse every change of a journal fixture in read order.
+    fn all_changes(name: &str) -> Vec<UsnChange> {
+        parse_fixture(name)
+            .into_iter()
+            .flat_map(|buffer| buffer.changes)
+            .collect()
+    }
+
+    /// Count the changes that have any of the `reason` flags.
+    fn count_reason(changes: &[UsnChange], reason: u32) -> usize {
+        changes.iter().filter(|change| change.reason & reason != 0).count()
+    }
+
+    #[test]
+    fn consecutive_reads_continue_at_the_previous_next_usn() {
+        let buffers = parse_fixture(USN_JOURNAL_V2);
+        let counts: Vec<usize> = buffers.iter().map(|buffer| buffer.changes.len()).collect();
+        assert_eq!(counts, [600, 515]);
+        let next_usns: Vec<i64> = buffers.iter().map(|buffer| buffer.next_usn).collect();
+        assert_eq!(next_usns, [174_400_273_384, 174_400_339_912]);
+        assert_eq!(buffers[1].changes[0].usn, buffers[0].next_usn);
+    }
+
+    #[test]
+    fn usns_increase_and_the_next_usn_is_past_each_buffer() {
+        let mut previous = 0;
+        for buffer in parse_fixture(USN_JOURNAL_V2) {
+            for change in &buffer.changes {
+                assert!(change.usn > previous);
+                previous = change.usn;
+            }
+            assert!(buffer.next_usn > previous);
+        }
+    }
+
+    #[test]
+    fn first_version_2_record_matches_the_captured_fields() {
+        let changes = all_changes(USN_JOURNAL_V2);
+        let first = &changes[0];
+        assert_eq!(first.usn, 174_400_206_960);
+        assert_eq!(first.file_reference, 368_119);
+        assert_eq!(first.parent_reference, 102_185);
+        assert_eq!(first.reason, USN_REASON_BASIC_INFO_CHANGE);
+        assert_eq!(first.attributes, 0x2020);
+        assert!(!first.is_directory);
+    }
+
+    #[test]
+    fn version_2_reason_counts_match_the_capture() {
+        let changes = all_changes(USN_JOURNAL_V2);
+        assert_eq!(changes.iter().filter(|change| change.is_create()).count(), 347);
+        assert_eq!(changes.iter().filter(|change| change.is_delete()).count(), 79);
+        assert_eq!(changes.iter().filter(|change| change.is_rename_old()).count(), 70);
+        assert_eq!(changes.iter().filter(|change| change.is_rename_new()).count(), 140);
+        assert_eq!(changes.iter().filter(|change| change.is_modify()).count(), 632);
+        assert_eq!(changes.iter().filter(|change| change.is_close()).count(), 470);
+        assert_eq!(changes.iter().filter(|change| change.is_directory).count(), 43);
+    }
+
+    #[test]
+    fn every_old_name_is_followed_by_the_new_name_of_the_same_file() {
+        let changes = all_changes(USN_JOURNAL_V2);
+        for (index, change) in changes.iter().enumerate().filter(|(_, change)| change.is_rename_old()) {
+            let next = &changes[index + 1];
+            assert!(next.is_rename_new(), "rename at USN {} has no new name", change.usn);
+            assert_eq!(next.file_reference, change.file_reference);
+        }
+    }
+
+    #[test]
+    fn deleted_references_skip_files_created_again() {
+        assert_eq!(deleted_references(&all_changes(USN_JOURNAL_V2)).len(), 1);
+        assert_eq!(deleted_references(&all_changes(USN_JOURNAL_V3)).len(), 114);
+    }
+
+    #[test]
+    fn version_3_records_parse_with_128_bit_references() {
+        let buffers = parse_fixture(USN_JOURNAL_V3);
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].next_usn, 174_374_973_040);
+        let changes = &buffers[0].changes;
+        assert_eq!(changes.len(), 519);
+        let first = &changes[0];
+        assert_eq!(first.usn, 174_374_915_136);
+        assert_eq!(first.file_reference, 2_122_356);
+        assert_eq!(first.parent_reference, 2_122_355);
+        assert_eq!(first.reason, USN_REASON_RENAME_OLD_NAME);
+        assert!(first.is_directory);
+        assert_eq!(count_reason(changes, USN_REASON_HARD_LINK_CHANGE), 2);
+    }
+
+    #[test]
+    fn end_of_journal_returns_a_header_only_buffer_repeating_the_next_usn() {
+        let raw = fixture_buffers(USN_JOURNAL_TAIL);
+        assert_eq!(raw[1].len(), 8);
+        let buffers = parse_fixture(USN_JOURNAL_TAIL);
+        assert_eq!(buffers[0].changes.len(), 153);
+        assert_eq!(buffers[0].next_usn, 65_709_096);
+        assert!(buffers[1].changes.is_empty());
+        assert_eq!(buffers[1].next_usn, buffers[0].next_usn);
     }
 }
