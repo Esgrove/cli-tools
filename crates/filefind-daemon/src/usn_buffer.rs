@@ -62,13 +62,14 @@ pub fn read_i64_le(data: &[u8], offset: usize) -> Option<i64> {
 /// A trailing odd byte is ignored.
 pub fn read_utf16_le_string(data: &[u8], offset: usize, byte_length: usize) -> Option<String> {
     let bytes = byte_range(data, offset, byte_length)?;
-    let code_units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .collect();
-    Some(String::from_utf16_lossy(&code_units))
+    let code_units = bytes.as_chunks::<2>().0;
+    // One UTF-16 code unit takes at most three UTF-8 bytes, so the string never reallocates
+    let mut decoded = String::with_capacity(code_units.len() * 3);
+    decoded.extend(
+        char::decode_utf16(code_units.iter().map(|&pair| u16::from_le_bytes(pair)))
+            .map(|result| result.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
+    Some(decoded)
 }
 
 /// Return `length` bytes starting at `offset`, or `None` if the range is out of bounds.
@@ -230,5 +231,60 @@ mod tests {
         buffer.extend_from_slice(&[0u8; 8]);
 
         assert_eq!(records(&buffer).count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod test_utf16_decoding {
+    use super::*;
+
+    fn encode(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn decodes_ascii() {
+        let data = encode("report_2024.txt");
+        assert_eq!(
+            read_utf16_le_string(&data, 0, data.len()),
+            Some("report_2024.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn decodes_a_surrogate_pair() {
+        let data = encode("a😀b");
+        assert_eq!(data.len(), 8);
+        assert_eq!(read_utf16_le_string(&data, 0, data.len()), Some("a😀b".to_string()));
+    }
+
+    #[test]
+    fn replaces_an_unpaired_low_surrogate() {
+        let data = [b'x', 0, 0x00, 0xDC, b'y', 0];
+        assert_eq!(read_utf16_le_string(&data, 0, 6), Some("x\u{FFFD}y".to_string()));
+    }
+
+    #[test]
+    fn replaces_a_trailing_high_surrogate() {
+        let data = [b'x', 0, 0x3D, 0xD8];
+        assert_eq!(read_utf16_le_string(&data, 0, 4), Some("x\u{FFFD}".to_string()));
+    }
+
+    #[test]
+    fn replaces_two_high_surrogates_in_a_row() {
+        let data = [0x3D, 0xD8, 0x3D, 0xD8, 0x00, 0xDE];
+        assert_eq!(read_utf16_le_string(&data, 0, 6), Some("\u{FFFD}😀".to_string()));
+    }
+
+    #[test]
+    fn ignores_an_odd_trailing_byte_after_a_surrogate_pair() {
+        let mut data = encode("😀");
+        data.push(b'Z');
+        assert_eq!(read_utf16_le_string(&data, 0, 5), Some("😀".to_string()));
+    }
+
+    #[test]
+    fn single_byte_is_empty() {
+        assert_eq!(read_utf16_le_string(b"A", 0, 1), Some(String::new()));
     }
 }
