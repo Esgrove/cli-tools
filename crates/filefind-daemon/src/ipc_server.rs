@@ -29,18 +29,17 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree};
 #[cfg(windows)]
-use windows::Win32::Security::{
-    InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SetSecurityDescriptorDacl,
-};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+#[cfg(windows)]
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX};
 #[cfg(windows)]
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 use filefind_common::{DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, get_ipc_path};
@@ -98,6 +97,18 @@ pub struct IpcServer {
     shutdown: Arc<AtomicBool>,
     /// Custom pipe/socket path. When `None`, uses the default from [`get_ipc_path`].
     pipe_path: Option<PathBuf>,
+}
+
+/// Security descriptor of the daemon pipe, freed when dropped.
+///
+/// The DACL lets interactively logged on users read and write the pipe,
+/// so the tray app and the CLI connect when the daemon runs elevated,
+/// and gives full access to SYSTEM, administrators, and the account that owns the pipe.
+/// Other local accounts, such as services and network logons, are denied.
+#[cfg(windows)]
+struct PipeSecurity {
+    /// Self-relative descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    descriptor: PSECURITY_DESCRIPTOR,
 }
 
 impl AtomicDaemonState {
@@ -248,17 +259,16 @@ impl IpcServer {
         let pipe_path = self.effective_pipe_path();
         let pipe_path_wide: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
 
-        // Create a permissive security descriptor so non-elevated processes
-        // (CLI, tray app) can connect when the daemon runs elevated.
-        let mut security_descriptor = SECURITY_DESCRIPTOR::default();
-        let security_attributes = match Self::create_permissive_security_attributes(&mut security_descriptor) {
-            Ok(attributes) => attributes,
+        // Let interactive users connect when the daemon runs elevated, and keep other accounts out.
+        let pipe_security = match PipeSecurity::new() {
+            Ok(pipe_security) => pipe_security,
             Err(error) => {
                 error!("Failed to create pipe security attributes: {error}");
                 let _ = ready_sender.send(Err(error));
                 return;
             }
         };
+        let security_attributes = pipe_security.attributes();
 
         let mut pipe_handle = match create_pipe_instance(&pipe_path_wide, &security_attributes, true) {
             Ok(handle) => handle,
@@ -368,51 +378,6 @@ impl IpcServer {
                 }
             }
         }
-    }
-
-    /// Create a [`SECURITY_ATTRIBUTES`] with a null DACL.
-    ///
-    /// A null DACL grants full access to everyone,
-    /// which is acceptable for a local-only named pipe used for desktop IPC.
-    /// This allows non-elevated processes (CLI, tray app) to connect
-    /// when the daemon runs with admin privileges (e.g. started by a scheduled task for MFT/USN access).
-    ///
-    /// The returned struct borrows `security_descriptor`,
-    /// so the caller must keep it alive for as long as the attributes are in use.
-    #[cfg(windows)]
-    fn create_permissive_security_attributes(
-        security_descriptor: &mut windows::Win32::Security::SECURITY_DESCRIPTOR,
-    ) -> Result<windows::Win32::Security::SECURITY_ATTRIBUTES> {
-        /// Revision level for `InitializeSecurityDescriptor` (always 1).
-        const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-
-        // SAFETY: InitializeSecurityDescriptor initializes an allocated descriptor.
-        unsafe {
-            InitializeSecurityDescriptor(
-                PSECURITY_DESCRIPTOR((&raw mut *security_descriptor).cast()),
-                SECURITY_DESCRIPTOR_REVISION,
-            )
-        }
-        .map_err(|error| anyhow::anyhow!("InitializeSecurityDescriptor failed: {error}"))?;
-
-        // Set a null DACL which grants full access to everyone.
-        // SAFETY: The security descriptor was just initialized above.
-        unsafe {
-            SetSecurityDescriptorDacl(
-                PSECURITY_DESCRIPTOR((&raw mut *security_descriptor).cast()),
-                true,
-                None,
-                false,
-            )
-        }
-        .map_err(|error| anyhow::anyhow!("SetSecurityDescriptorDacl failed: {error}"))?;
-
-        Ok(SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
-                .expect("SECURITY_ATTRIBUTES size fits u32"),
-            lpSecurityDescriptor: (&raw mut *security_descriptor).cast(),
-            bInheritHandle: false.into(),
-        })
     }
 
     /// Handle a Windows named pipe client synchronously.
@@ -622,6 +587,49 @@ pub fn spawn_ipc_server_with_path(
     Ok(command_receiver)
 }
 
+#[cfg(windows)]
+impl PipeSecurity {
+    /// Allow access to interactive users, SYSTEM, administrators, and the pipe owner.
+    const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)";
+
+    /// Build the pipe security descriptor from [`Self::SDDL`].
+    fn new() -> Result<Self> {
+        let sddl: Vec<u16> = Self::SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: The SDDL is a NUL terminated wide string, and the allocated descriptor is freed in `drop`.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                windows::core::PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                None,
+            )
+        }
+        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
+        Ok(Self { descriptor })
+    }
+
+    /// Security attributes that point at this descriptor, valid while `self` is alive.
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
+                .expect("SECURITY_ATTRIBUTES size fits u32"),
+            lpSecurityDescriptor: self.descriptor.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        // SAFETY: The descriptor was allocated with LocalAlloc by the conversion and is freed once.
+        unsafe {
+            LocalFree(Some(HLOCAL(self.descriptor.0)));
+        }
+    }
+}
+
 /// Create one named pipe instance at `pipe_path_wide` with the given security attributes.
 ///
 /// With `first_instance`, creation fails when any process already owns an instance of the pipe.
@@ -644,7 +652,7 @@ fn create_pipe_instance(
         CreateNamedPipeW(
             windows::core::PCWSTR(pipe_path_wide.as_ptr()),
             open_mode,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_SIZE,
             PIPE_BUFFER_SIZE,
