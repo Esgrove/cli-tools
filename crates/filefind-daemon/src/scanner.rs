@@ -924,7 +924,7 @@ fn cleanup_stale_entries_usn(database: &Database, volume_id: i64, drive_letter: 
     let mut usn_monitor = UsnMonitor::new(drive_letter, last_usn)?;
 
     // Read changes since last scan
-    let (changes, _new_usn) = usn_monitor.read_changes()?;
+    let (changes, _new_usn) = usn_monitor.read_all_changes()?;
 
     if changes.is_empty() {
         return Ok(0);
