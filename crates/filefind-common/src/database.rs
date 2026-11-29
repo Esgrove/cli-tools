@@ -1324,11 +1324,15 @@ impl Database {
         )?;
         let mut rows = file_statement.query([])?;
         let mut processed = 0;
+        let mut stem = String::new();
 
         while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
-            let stem = file_stem(&name).to_lowercase();
-            *stem_counts.entry(stem).or_default() += 1;
+            lowercase_into(file_stem(row.get_ref(0)?.as_str()?), &mut stem);
+            if let Some(count) = stem_counts.get_mut(stem.as_str()) {
+                *count += 1;
+            } else {
+                stem_counts.insert(stem.clone(), 1);
+            }
             processed += 1;
             report_duplicate_progress(processed, total_work, update_progress);
         }
@@ -1367,12 +1371,18 @@ impl Database {
         let mut rows = file_statement.query([])?;
         let mut groups: BTreeMap<String, Vec<FileEntry>> = BTreeMap::new();
         let mut processed = total_files;
+        let mut stem = String::new();
 
         while let Some(row) = rows.next()? {
-            let entry = row_to_file_entry(row)?;
-            let stem = file_stem(&entry.name).to_lowercase();
-            if duplicate_stems.contains(&stem) {
-                groups.entry(stem).or_default().push(entry);
+            // Only rows with a duplicate stem are read into a full entry
+            lowercase_into(file_stem(row.get_ref(3)?.as_str()?), &mut stem);
+            if duplicate_stems.contains(stem.as_str()) {
+                let entry = row_to_file_entry(row)?;
+                if let Some(group) = groups.get_mut(stem.as_str()) {
+                    group.push(entry);
+                } else {
+                    groups.insert(stem.clone(), vec![entry]);
+                }
             }
             processed += 1;
             report_duplicate_progress(processed, total_work, update_progress);
@@ -1455,6 +1465,20 @@ fn file_stem(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
         _ => name,
+    }
+}
+
+/// Replace the contents of `buffer` with `text` lowercased.
+///
+/// ASCII text is lowercased in place in the reused buffer.
+/// Other text goes through `str::to_lowercase`, which also handles a final sigma.
+fn lowercase_into(text: &str, buffer: &mut String) {
+    buffer.clear();
+    if text.is_ascii() {
+        buffer.push_str(text);
+        buffer.make_ascii_lowercase();
+    } else {
+        buffer.push_str(&text.to_lowercase());
     }
 }
 
@@ -5129,5 +5153,120 @@ mod test_insert_files_until_error {
                 file.full_path
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_find_duplicates_stems {
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    fn database_with(paths: &[(&str, &str)]) -> Database {
+        let mut database = Database::open_in_memory().unwrap();
+        let drive_c = database
+            .upsert_volume(&IndexedVolume::new("C".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let drive_d = database
+            .upsert_volume(&IndexedVolume::new("D".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let entries: Vec<FileEntry> = paths
+            .iter()
+            .map(|(name, path)| {
+                let volume_id = if path.starts_with('D') { drive_d } else { drive_c };
+                FileEntry::new(volume_id, (*name).to_string(), (*path).to_string(), false)
+            })
+            .collect();
+        database.insert_files_batch(&entries).unwrap();
+        database
+    }
+
+    /// Duplicate groups as stems with their file paths.
+    fn groups(database: &Database) -> Vec<(String, Vec<String>)> {
+        database
+            .find_duplicates()
+            .unwrap()
+            .into_iter()
+            .map(|(stem, files)| (stem, files.into_iter().map(|file| file.full_path).collect()))
+            .collect()
+    }
+
+    fn group(stem: &str, paths: &[&str]) -> (String, Vec<String>) {
+        (stem.to_string(), paths.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    fn mixed_case_names_share_a_lowercase_stem() {
+        let database = database_with(&[
+            ("Movie.MKV", "C:\\b\\Movie.MKV"),
+            ("movie.srt", "C:\\a\\movie.srt"),
+            ("MOVIE.nfo", "D:\\MOVIE.nfo"),
+            ("unique.txt", "C:\\unique.txt"),
+        ]);
+        assert_eq!(
+            groups(&database),
+            vec![group(
+                "movie",
+                &["C:\\a\\movie.srt", "C:\\b\\Movie.MKV", "D:\\MOVIE.nfo"]
+            )]
+        );
+    }
+
+    #[test]
+    fn non_ascii_stems_lowercase_with_a_final_sigma() {
+        let database = database_with(&[
+            ("ΟΔΟΣ.txt", "C:\\ΟΔΟΣ.txt"),
+            ("οδος.mp3", "C:\\x\\οδος.mp3"),
+            ("οδοσ.doc", "C:\\y\\οδοσ.doc"),
+            ("Ärger.TXT", "C:\\Ärger.TXT"),
+            ("äRGER.md", "D:\\äRGER.md"),
+        ]);
+        assert_eq!(
+            groups(&database),
+            vec![
+                group("ärger", &["C:\\Ärger.TXT", "D:\\äRGER.md"]),
+                group("οδος", &["C:\\x\\οδος.mp3", "C:\\ΟΔΟΣ.txt"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_without_extensions_and_dotfiles_use_the_whole_name() {
+        let database = database_with(&[
+            ("README", "C:\\a\\README"),
+            ("readme.md", "C:\\b\\readme.md"),
+            (".env", "C:\\a\\.env"),
+            (".ENV", "D:\\.ENV"),
+            ("archive.tar.gz", "C:\\archive.tar.gz"),
+            ("archive.tar", "D:\\archive.tar"),
+        ]);
+        assert_eq!(
+            groups(&database),
+            vec![
+                group(".env", &["C:\\a\\.env", "D:\\.ENV"]),
+                group("readme", &["C:\\a\\README", "C:\\b\\readme.md"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_span_drives_and_keep_entry_fields() {
+        let database = database_with(&[("clip.mp4", "C:\\clip.mp4"), ("clip.mov", "D:\\clip.mov")]);
+        let duplicates = database.find_duplicates().unwrap();
+        assert_eq!(duplicates.len(), 1);
+        let (stem, files) = &duplicates[0];
+        assert_eq!(stem, "clip");
+        assert_eq!(files[0].name, "clip.mp4");
+        assert!(files[0].id.is_some());
+        assert_ne!(files[0].volume_id, files[1].volume_id);
+    }
+
+    #[test]
+    fn directories_are_ignored() {
+        let mut database = database_with(&[("data.txt", "C:\\data.txt")]);
+        let volume_id = database.get_volume_id_for_path("C:\\").unwrap().unwrap();
+        database
+            .insert_files_batch(&[FileEntry::new(volume_id, "data".into(), "C:\\data".into(), true)])
+            .unwrap();
+        assert_eq!(groups(&database), Vec::new());
     }
 }
