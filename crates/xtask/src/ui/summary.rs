@@ -92,6 +92,9 @@ impl Reporter {
         for note in &summary.notes {
             lines.push(format!("Note:   {note}"));
         }
+        for warning in &summary.warnings {
+            lines.push(self.palette.skip.apply_to(format!("Warning: {warning}")).to_string());
+        }
 
         lines
     }
@@ -219,6 +222,7 @@ mod test_summary {
             wall_duration: Duration::from_millis(14_200),
             log_dir,
             notes: vec!["Rust coverage: target/llvm-cov/html/index.html".to_owned()],
+            warnings: Vec::new(),
         };
         reporter.finish_and_print_summary(&summary, &repo_root, false);
 
@@ -254,5 +258,42 @@ mod test_summary {
         assert_eq!(tail[3], "");
 
         let _ = std::fs::remove_dir_all(&repo_root);
+    }
+
+    #[test]
+    fn warnings_end_the_run_after_the_notes() {
+        let config = UiConfig {
+            mode: ResolvedOutputMode::Plain,
+            colors_enabled: false,
+            github_actions: false,
+            tail_lines: None,
+            dry_run: false,
+            rerun_prefix: "xtask".to_owned(),
+        };
+        let (reporter, buffer) = Reporter::line_to_buffer(config);
+        let repo_root = std::env::temp_dir();
+        let summary = RunSummary {
+            reports: vec![TaskReport {
+                id: "slb".to_owned(),
+                label: "Semantic line breaks".to_owned(),
+                outcome: TaskOutcome::Skipped("slb not found".to_owned()),
+                duration: Duration::ZERO,
+                log_path: None,
+            }],
+            wall_duration: Duration::from_millis(100),
+            log_dir: repo_root.join("target/xtask-logs"),
+            notes: vec!["Rust coverage: target/llvm-cov/html/index.html".to_owned()],
+            warnings: vec!["Skipped slb, slb not found. Install it with: cargo install --locked slb".to_owned()],
+        };
+        reporter.finish_and_print_summary(&summary, &repo_root, false);
+
+        let rendered = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        let tail: Vec<&str> = rendered.lines().rev().take(3).collect();
+        assert_eq!(
+            tail[0],
+            "Warning: Skipped slb, slb not found. Install it with: cargo install --locked slb"
+        );
+        assert!(tail[1].starts_with("Note:   "), "{tail:?}");
+        assert!(tail[2].starts_with("Logs:   "), "{tail:?}");
     }
 }

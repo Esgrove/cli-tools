@@ -30,6 +30,8 @@ pub struct SharedState {
     pub variables: BTreeMap<String, Vec<String>>,
     /// Summary notes (such as coverage report paths) printed at the end of the run.
     pub notes: Vec<String>,
+    /// Warnings printed at the end of the run, such as an optional task skipped for a missing command.
+    pub warnings: Vec<String>,
 }
 
 /// Context passed to every task action.
@@ -107,6 +109,8 @@ pub struct RunSummary {
     pub log_dir: PathBuf,
     /// Extra notes collected during the run (for example, coverage paths).
     pub notes: Vec<String>,
+    /// Warnings collected during the run, such as optional tasks skipped for a missing command.
+    pub warnings: Vec<String>,
 }
 
 /// Notification emitted to the reporter when a pending task becomes blocked.
@@ -217,6 +221,11 @@ impl TaskContext {
     /// Add a line to the notes printed at the end of the run.
     pub fn add_note(&self, note: impl Into<String>) {
         self.lock_shared().notes.push(note.into());
+    }
+
+    /// Add a line to the warnings printed at the end of the run.
+    pub fn add_warning(&self, warning: impl Into<String>) {
+        self.lock_shared().warnings.push(warning.into());
     }
 
     /// Append a status note to `log_path` and push it to the task's live preview.
@@ -398,18 +407,17 @@ pub fn run_schedule(
         let mut guard = state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         order.into_iter().filter_map(|id| guard.completed.remove(&id)).collect()
     };
-    let notes = ctx
-        .shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .notes
-        .clone();
+    let (notes, warnings) = {
+        let shared = ctx.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (shared.notes.clone(), shared.warnings.clone())
+    };
 
     Ok(RunSummary {
         reports,
         wall_duration,
         log_dir: ctx.log_dir.clone(),
         notes,
+        warnings,
     })
 }
 

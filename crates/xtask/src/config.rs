@@ -201,9 +201,15 @@ pub struct TaskConfig {
     /// Commands that must exist on `PATH` before executing.
     #[serde(default)]
     pub require_commands: Vec<RequiredCommandConfig>,
-    /// Optional command name.
-    /// If missing from `PATH`, the task is skipped instead of failing.
-    pub skip_if_missing: Option<String>,
+    /// Command whose absence from `PATH` skips the task with a warning instead of failing it,
+    /// either `"tool"` or `{ name = "tool", hint = "..." }` with an installation hint for the warning.
+    pub skip_if_missing: Option<RequiredCommandConfig>,
+    /// Skip the task with a warning when the program of one of its command steps is not on `PATH`,
+    /// for tools that not every developer has installed, such as `slb` or `rsorder`.
+    ///
+    /// Programs given as a path or through a `${NAME}` variable are not checked.
+    #[serde(default)]
+    pub optional: bool,
     /// Name of an `[env_profiles]` entry applied to every command step.
     pub env_profile: Option<String>,
     /// Extra environment variables set for every command step.
@@ -249,7 +255,7 @@ pub struct TaskFileLocation {
     pub root: PathBuf,
 }
 
-/// Required command entry supporting either `"tool"` or `{ name = "tool", hint = "..." }`.
+/// Command entry of `require_commands` and `skip_if_missing`, either `"tool"` or `{ name = "tool", hint = "..." }`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum RequiredCommandConfig {
@@ -259,7 +265,7 @@ pub enum RequiredCommandConfig {
     Detailed {
         /// Executable name on `PATH`.
         name: String,
-        /// Custom message shown when the executable is absent.
+        /// Custom message shown when the executable is absent, such as how to install it.
         hint: String,
     },
 }
@@ -480,7 +486,14 @@ impl TaskFile {
                 builtins.iter().cloned().collect::<Vec<_>>().join(", ")
             );
         }
-        task.resolved_steps()?;
+        let steps = task.resolved_steps()?;
+        if task.optional && steps.is_empty() {
+            bail!(
+                "Task '{}' sets 'optional', which checks the command programs, but runs a builtin. \
+                 Use 'skip_if_missing' to name the command the builtin needs.",
+                task.id
+            );
+        }
         Ok(())
     }
 
@@ -669,6 +682,26 @@ impl TaskConfig {
             }
         }
         Ok(steps)
+    }
+
+    /// The commands whose absence skips the task with a warning:
+    /// its `skip_if_missing` command, followed by the programs of `steps` when the task is `optional`.
+    ///
+    /// Programs given as a path or through a `${NAME}` variable are left out,
+    /// since they belong to the project or are only known once the earlier tasks have run.
+    #[must_use]
+    pub fn optional_commands(&self, steps: &[CommandStepConfig]) -> Vec<RequiredCommandConfig> {
+        let mut commands: Vec<RequiredCommandConfig> = self.skip_if_missing.iter().cloned().collect();
+        if self.optional {
+            for program in steps.iter().filter_map(|step| step.argv.first()) {
+                let is_plain_name = !program.contains(['/', '\\', '$']);
+                let already_listed = commands.iter().any(|command| command.as_parts().0 == program);
+                if is_plain_name && !already_listed {
+                    commands.push(RequiredCommandConfig::Name(program.clone()));
+                }
+            }
+        }
+        commands
     }
 }
 
@@ -909,6 +942,99 @@ mod test_task_file_validation {
             expanded.iter().map(String::as_str).collect::<Vec<_>>(),
             ["all-mobile", "android", "ios", "mobile"]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_optional_commands {
+    use super::*;
+
+    /// Names of the commands whose absence skips the only task of `raw`.
+    fn optional_names(raw: &str) -> Vec<String> {
+        let file = TaskFile::from_toml_str(raw).unwrap();
+        let task = &file.tasks[0];
+        task.optional_commands(&task.resolved_steps().unwrap())
+            .iter()
+            .map(|command| command.as_parts().0.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn task_without_optional_settings_has_no_optional_commands() {
+        assert_eq!(
+            optional_names("[tasks.lint]\nlabel = 'Lint'\ncommand = ['slb']"),
+            [] as [std::string::String; 0]
+        );
+    }
+
+    #[test]
+    fn optional_task_checks_every_step_program_once() {
+        let raw = "[tasks.prose]\n\
+                   label = 'Prose and order'\n\
+                   optional = true\n\
+                   command = ['slb', '--quiet']\n\
+                   commands = [{ argv = ['rsorder', 'crates'] }, { argv = ['slb', 'docs'] }]";
+        assert_eq!(optional_names(raw), ["slb", "rsorder"]);
+    }
+
+    #[test]
+    fn optional_task_leaves_out_paths_and_variables() {
+        let raw = "[tasks.scripts]\n\
+                   label = 'Scripts'\n\
+                   optional = true\n\
+                   commands = [\n\
+                       { argv = ['./lint.sh'] },\n\
+                       { argv = ['scripts/check.sh'] },\n\
+                       { argv = ['scripts\\\\check.bat'] },\n\
+                       { argv = ['${TOOL}'] },\n\
+                       { argv = ['shellcheck', 'lint.sh'] },\n\
+                   ]";
+        assert_eq!(optional_names(raw), ["shellcheck"]);
+    }
+
+    #[test]
+    fn skip_if_missing_comes_first_and_keeps_its_hint() {
+        let raw = "[tasks.order]\n\
+                   label = 'Item order'\n\
+                   optional = true\n\
+                   skip_if_missing = { name = 'rsorder', hint = 'Install it with: cargo install --locked rsorder' }\n\
+                   commands = [{ argv = ['rsorder', 'crates'] }, { argv = ['slb'] }]";
+        let file = TaskFile::from_toml_str(raw).unwrap();
+        let task = &file.tasks[0];
+        let commands = task.optional_commands(&task.resolved_steps().unwrap());
+        let parts: Vec<(&str, Option<&str>)> = commands.iter().map(RequiredCommandConfig::as_parts).collect();
+        assert_eq!(
+            parts,
+            [
+                ("rsorder", Some("Install it with: cargo install --locked rsorder")),
+                ("slb", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn skip_if_missing_accepts_a_plain_name() {
+        let raw = "[tasks.lint]\nlabel = 'Lint'\nskip_if_missing = 'slb'\ncommand = ['bash', 'lint.sh']";
+        assert_eq!(optional_names(raw), ["slb"]);
+    }
+
+    #[test]
+    fn rejects_optional_builtin_task() {
+        let file =
+            TaskFile::from_toml_str("[tasks.setup]\nlabel = 'Setup'\noptional = true\nbuiltin = 'setup'").unwrap();
+        let error = file
+            .validate(&BTreeSet::from(["setup".to_owned()]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sets 'optional'"), "{error}");
+    }
+
+    #[test]
+    fn accepts_optional_builtin_task_through_skip_if_missing() {
+        let file =
+            TaskFile::from_toml_str("[tasks.setup]\nlabel = 'Setup'\nskip_if_missing = 'xcodegen'\nbuiltin = 'setup'")
+                .unwrap();
+        file.validate(&BTreeSet::from(["setup".to_owned()])).unwrap();
     }
 }
 

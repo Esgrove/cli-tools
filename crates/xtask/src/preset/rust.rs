@@ -344,6 +344,7 @@ fn task(id: &str, label: &str, dry_run_summary: &str) -> TaskConfig {
         flags: Vec::new(),
         require_commands: Vec::new(),
         skip_if_missing: None,
+        optional: false,
         env_profile: None,
         env: BTreeMap::new(),
         notes: Vec::new(),
