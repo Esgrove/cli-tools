@@ -63,6 +63,47 @@ struct ProbeAttempt {
     result: anyhow::Result<VideoInfo>,
 }
 
+/// Sources of one rename run that have not been renamed yet.
+///
+/// A target that is one of them is left alone,
+/// so overwrite never replaces a file before its own rename runs.
+struct PendingSources {
+    /// Source paths grouped by their lowercase spelling, confirmed on disk when checked.
+    by_key: HashMap<String, Vec<PathBuf>>,
+}
+
+impl PendingSources {
+    /// Collect the sources of a run.
+    fn new<'a>(sources: impl Iterator<Item = &'a Path>) -> Self {
+        let mut by_key: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for source in sources {
+            by_key.entry(Self::key(source)).or_default().push(source.to_path_buf());
+        }
+        Self { by_key }
+    }
+
+    /// Return whether `target` is the same entry as a source that has not been renamed yet.
+    fn contains(&self, target: &Path) -> bool {
+        self.by_key.get(&Self::key(target)).is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|source| cli_tools_common::paths_refer_to_same_entry(source, target))
+        })
+    }
+
+    /// Remove a source whose rename is about to run.
+    fn mark_started(&mut self, source: &Path) {
+        if let Some(sources) = self.by_key.get_mut(&Self::key(source)) {
+            sources.retain(|pending| pending != source);
+        }
+    }
+
+    /// Group possible spellings of the same path by case.
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().to_lowercase()
+    }
+}
+
 /// Main entry point for the resolution CLI.
 pub fn run(config: &Config) -> anyhow::Result<()> {
     if config.debug {
@@ -153,7 +194,18 @@ fn add_resolution_labels(
     // Several files can map to the same target, for example "Movie.mp4" and "Movie.1920x1080.mp4".
     // Only the first one is renamed, so overwrite never replaces a file renamed earlier in the same run.
     let mut reservations = TargetReservations::new();
+    let mut pending_sources = PendingSources::new(files_to_process.iter().map(|(result, _)| result.file.as_path()));
     for (result, new_path) in files_to_process {
+        pending_sources.mark_started(&result.file);
+        if pending_sources.contains(&new_path) {
+            counts.failed += 1;
+            cli_tools_common::print_error!(
+                "Skipping {}, its target {} is another file that has not been renamed yet",
+                cli_tools_common::path_to_string_relative(&result.file),
+                cli_tools_common::path_to_string_relative(&new_path)
+            );
+            continue;
+        }
         if !reservations.reserve(&new_path) {
             cli_tools_common::print_error!(
                 "Skipping {}, another file is already renamed to {}",
@@ -1112,6 +1164,48 @@ mod test_add_resolution_labels {
         let renamed = add_resolution_labels(&config, results, None, None);
 
         assert_eq!(renamed.succeeded, 1);
+    }
+
+    #[test]
+    fn overwrite_never_replaces_a_file_that_is_still_waiting_to_be_renamed() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mislabeled = FFProbeResult {
+            file: directory.path().join("A.2560x1440.mp4"),
+            resolution: Resolution::new(1920, 1080),
+        };
+        let pending_target = mislabeled
+            .new_path_if_needed()
+            .expect("the target should be computed")
+            .expect("the mislabeled file should need a rename");
+        let pending = FFProbeResult {
+            file: pending_target,
+            resolution: Resolution::new(2560, 1440),
+        };
+        assert!(
+            pending.new_path_if_needed().expect("target").is_some(),
+            "the second file should also need a rename for this case"
+        );
+        std::fs::write(&mislabeled.file, "first").expect("write");
+        std::fs::write(&pending.file, "second").expect("write");
+        let config = Config {
+            debug: false,
+            delete_limit: None,
+            no_cache: true,
+            dryrun: false,
+            overwrite: true,
+            path: directory.path().to_path_buf(),
+            recurse: false,
+            verbose: false,
+        };
+
+        add_resolution_labels(&config, vec![mislabeled, pending], None, None);
+
+        let mut contents: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("read"))
+            .collect();
+        contents.sort();
+        assert_eq!(contents, ["first", "second"]);
     }
 }
 
