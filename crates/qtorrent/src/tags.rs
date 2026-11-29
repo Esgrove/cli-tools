@@ -29,17 +29,6 @@ pub struct TagPathOverwrite {
     lowercase_components: Vec<String>,
 }
 
-/// Specificity score for a matched directory segment, compared lexicographically by field order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PathMatchScore {
-    /// End component index in the torrent's directory path (deeper matches win).
-    end_index: usize,
-    /// Number of matched path components.
-    component_count: usize,
-    /// Total matched character count across components.
-    character_count: usize,
-}
-
 /// Default tags and the overwrite rules that replace them for matching torrents.
 #[derive(Debug, Clone, Default)]
 pub struct TagRules {
@@ -49,6 +38,17 @@ pub struct TagRules {
     prefixes: Vec<TagOverwrite>,
     /// Path rules, most specific path first.
     paths: Vec<TagPathOverwrite>,
+}
+
+/// Specificity score for a matched directory segment, compared lexicographically by field order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PathMatchScore {
+    /// End component index in the torrent's directory path (deeper matches win).
+    end_index: usize,
+    /// Number of matched path components.
+    component_count: usize,
+    /// Total matched character count across components.
+    character_count: usize,
 }
 
 impl TagOverwrite {

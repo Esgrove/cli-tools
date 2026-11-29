@@ -214,6 +214,24 @@ pub fn plan(
     plan_selection(task_file, root, &condition_context, builtins, &selection)
 }
 
+/// Name of the operating system as used by flag `platforms` and the built-in conditions.
+#[must_use]
+pub const fn current_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// Environment variable name for a project flag, for example `XTASK_FLAG_SIGN_IN` for `sign-in`.
+#[must_use]
+pub fn flag_env_name(flag: &str) -> String {
+    format!("XTASK_FLAG_{}", flag.to_ascii_uppercase().replace('-', "_"))
+}
+
 /// The sections `xtask list` prints.
 ///
 /// Named groups and task IDs make one section.
@@ -374,24 +392,6 @@ fn next_run_id() -> String {
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     format!("{stamp}-{}-{sequence}", std::process::id())
-}
-
-/// Name of the operating system as used by flag `platforms` and the built-in conditions.
-#[must_use]
-pub const fn current_os() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(windows) {
-        "windows"
-    } else {
-        "linux"
-    }
-}
-
-/// Environment variable name for a project flag, for example `XTASK_FLAG_SIGN_IN` for `sign-in`.
-#[must_use]
-pub fn flag_env_name(flag: &str) -> String {
-    format!("XTASK_FLAG_{}", flag.to_ascii_uppercase().replace('-', "_"))
 }
 
 /// Build the enabled tasks from the task file.

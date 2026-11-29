@@ -15,17 +15,10 @@ use cli_tools_common::CompletionArgs;
 
 use config::Config;
 
-/// Subcommands for vres.
-#[derive(Subcommand, Debug)]
-enum VideoResolutionCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser, Debug)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Add video resolution to filenames")]
 pub struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<VideoResolutionCommand>,
 
@@ -64,6 +57,14 @@ pub struct Args {
     /// Print verbose output
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for vres.
+#[derive(Subcommand, Debug)]
+enum VideoResolutionCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> anyhow::Result<()> {

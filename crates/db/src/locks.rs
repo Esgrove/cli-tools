@@ -26,15 +26,6 @@ pub const DEFAULT_LOCK_TTL_SECS: i64 = 120;
 /// Process-wide sequence counter ensuring distinct owner IDs within one process.
 static OWNER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-/// Result of attempting to acquire a cross-tool lock set.
-#[derive(Debug)]
-pub enum AcquireOutcome {
-    /// All requested paths were locked for this owner.
-    Acquired(FileLockGuard),
-    /// At least one requested path is already held by another live owner.
-    AlreadyLocked(LockInfo),
-}
-
 /// Metadata describing an active lock row in `active_locks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockInfo {
@@ -58,13 +49,6 @@ pub struct LockInfo {
     pub expires_at: i64,
 }
 
-/// Shared state used to stop a guard's background heartbeat thread promptly on drop.
-#[derive(Debug)]
-struct HeartbeatStop {
-    mutex: Mutex<bool>,
-    condvar: Condvar,
-}
-
 /// RAII guard holding one or more `active_locks` rows until dropped or explicitly released.
 #[derive(Debug)]
 pub struct FileLockGuard {
@@ -85,6 +69,22 @@ pub struct ActiveLockStore {
     pid: u32,
     hostname: String,
     ttl_secs: i64,
+}
+
+/// Shared state used to stop a guard's background heartbeat thread promptly on drop.
+#[derive(Debug)]
+struct HeartbeatStop {
+    mutex: Mutex<bool>,
+    condvar: Condvar,
+}
+
+/// Result of attempting to acquire a cross-tool lock set.
+#[derive(Debug)]
+pub enum AcquireOutcome {
+    /// All requested paths were locked for this owner.
+    Acquired(FileLockGuard),
+    /// At least one requested path is already held by another live owner.
+    AlreadyLocked(LockInfo),
 }
 
 impl FileLockGuard {
@@ -158,17 +158,17 @@ impl ActiveLockStore {
         })
     }
 
-    /// Return this store's unique owner identifier.
-    #[must_use]
-    pub fn owner_id(&self) -> &str {
-        &self.owner_id
-    }
-
     /// Override the lease TTL in seconds (useful in tests).
     #[must_use]
     pub const fn with_ttl_secs(mut self, ttl_secs: i64) -> Self {
         self.ttl_secs = if ttl_secs < 1 { 1 } else { ttl_secs };
         self
+    }
+
+    /// Return this store's unique owner identifier.
+    #[must_use]
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
     }
 
     /// Atomically acquire locks on all `paths` for `operation`, or report the blocking lock.

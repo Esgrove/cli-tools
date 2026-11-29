@@ -31,16 +31,23 @@ pub struct AnalysisStats {
 /// Statistics for the conversion run
 #[derive(Debug, Default)]
 pub struct RunStats {
+    /// Files renamed to carry their codec label.
     pub files_renamed: usize,
+    /// Files remuxed into an MP4 container without re-encoding.
     pub files_remuxed: usize,
+    /// Files that had subtitle sidecars muxed in.
     pub files_subtitle_muxed: usize,
+    /// Files converted to HEVC.
     pub files_converted: usize,
     /// Files successfully deleted or previewed for deletion as verified duplicates.
     pub duplicates_deleted: usize,
     /// Files that encountered a processing error, including analysis and rename failures.
     pub files_failed: usize,
+    /// Combined size in bytes of the converted source files.
     pub total_original_size: u64,
+    /// Combined size in bytes of the converted output files.
     pub total_converted_size: u64,
+    /// Combined processing time of every file.
     pub total_duration: Duration,
 }
 
@@ -149,20 +156,6 @@ impl AddAssign<Self> for RunStats {
     }
 }
 
-impl AddAssign<&Self> for RunStats {
-    fn add_assign(&mut self, other: &Self) {
-        self.files_converted += other.files_converted;
-        self.files_remuxed += other.files_remuxed;
-        self.files_subtitle_muxed += other.files_subtitle_muxed;
-        self.files_renamed += other.files_renamed;
-        self.duplicates_deleted += other.duplicates_deleted;
-        self.files_failed += other.files_failed;
-        self.total_original_size += other.total_original_size;
-        self.total_converted_size += other.total_converted_size;
-        self.total_duration += other.total_duration;
-    }
-}
-
 impl ConversionStats {
     /// Create conversion stats with original and converted file sizes and bitrates.
     #[must_use]
@@ -206,6 +199,20 @@ impl std::fmt::Display for ConversionStats {
             self.converted_bitrate_kbps as f64 / 1000.0,
             self.change_percentage(),
         )
+    }
+}
+
+impl AddAssign<&Self> for RunStats {
+    fn add_assign(&mut self, other: &Self) {
+        self.files_converted += other.files_converted;
+        self.files_remuxed += other.files_remuxed;
+        self.files_subtitle_muxed += other.files_subtitle_muxed;
+        self.files_renamed += other.files_renamed;
+        self.duplicates_deleted += other.duplicates_deleted;
+        self.files_failed += other.files_failed;
+        self.total_original_size += other.total_original_size;
+        self.total_converted_size += other.total_converted_size;
+        self.total_duration += other.total_duration;
     }
 }
 

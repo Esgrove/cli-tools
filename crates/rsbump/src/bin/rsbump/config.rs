@@ -14,6 +14,21 @@ use cli_tools_rsbump::Options;
 /// Default search depth for projects under the input paths.
 const DEFAULT_MAX_DEPTH: usize = 5;
 
+/// Final config combined from CLI arguments and user config file.
+#[derive(Debug)]
+pub struct Config {
+    /// Resolved input paths.
+    pub(crate) paths: Vec<PathBuf>,
+    /// Step options for each project.
+    pub(crate) options: Options,
+    /// Number of projects processed in parallel.
+    pub(crate) jobs: usize,
+    /// Print the output of successful commands and the steps that changed nothing.
+    pub(crate) verbose: bool,
+    /// Search depth for projects.
+    pub(crate) max_depth: usize,
+}
+
 /// Config from the `[rsbump]` section of the user config file.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,41 +50,6 @@ struct RsbumpConfig {
     jobs: Option<usize>,
     #[serde(default)]
     max_depth: Option<usize>,
-}
-
-/// Final config combined from CLI arguments and user config file.
-#[derive(Debug)]
-pub struct Config {
-    /// Resolved input paths.
-    pub(crate) paths: Vec<PathBuf>,
-    /// Step options for each project.
-    pub(crate) options: Options,
-    /// Number of projects processed in parallel.
-    pub(crate) jobs: usize,
-    /// Print the output of successful commands and the steps that changed nothing.
-    pub(crate) verbose: bool,
-    /// Search depth for projects.
-    pub(crate) max_depth: usize,
-}
-
-impl RsbumpConfig {
-    /// Try to read user config from the file if it exists.
-    /// Otherwise, fall back to default config.
-    ///
-    /// # Errors
-    /// Returns an error if config file exists but cannot be read or parsed.
-    fn get_user_config() -> Result<Self> {
-        cli_tools_common::load_user_config_section("rsbump")
-    }
-
-    /// Parse config from a TOML string.
-    ///
-    /// # Errors
-    /// Returns an error if the TOML string is invalid.
-    #[cfg(test)]
-    fn from_toml_str(toml_str: &str) -> Result<Self> {
-        cli_tools_common::parse_user_config_section(toml_str, "rsbump")
-    }
 }
 
 impl Config {
@@ -112,6 +92,26 @@ impl Config {
             verbose: args.verbose || user_config.verbose,
             max_depth: args.max_depth.or(user_config.max_depth).unwrap_or(DEFAULT_MAX_DEPTH),
         })
+    }
+}
+
+impl RsbumpConfig {
+    /// Try to read user config from the file if it exists.
+    /// Otherwise, fall back to default config.
+    ///
+    /// # Errors
+    /// Returns an error if config file exists but cannot be read or parsed.
+    fn get_user_config() -> Result<Self> {
+        cli_tools_common::load_user_config_section("rsbump")
+    }
+
+    /// Parse config from a TOML string.
+    ///
+    /// # Errors
+    /// Returns an error if the TOML string is invalid.
+    #[cfg(test)]
+    fn from_toml_str(toml_str: &str) -> Result<Self> {
+        cli_tools_common::parse_user_config_section(toml_str, "rsbump")
     }
 }
 

@@ -31,26 +31,10 @@ static CMAKE_VERSION_REGEX: LazyLock<Regex> =
 static CMAKE_NAME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bproject\s*\(\s*["']?([^"'\s)]+)["']?"#).expect("Invalid regex"));
 
-/// Subcommands for vtag.
-#[derive(Subcommand, Debug)]
-enum VersionTagCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
-/// Supported project types for version tagging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ProjectType {
-    #[value(name = "cmake")]
-    CMake,
-    Python,
-    Rust,
-}
-
 #[derive(Parser, Debug)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Create git version tags for a project (CMake, Python, Rust)")]
 struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<VersionTagCommand>,
 
@@ -125,25 +109,21 @@ struct TagOptions<'a> {
     tag_prefix: &'a str,
 }
 
-impl ProjectType {
-    /// The manifest filename for this project type.
-    const fn manifest_filename(self) -> &'static str {
-        match self {
-            Self::CMake => "CMakeLists.txt",
-            Self::Python => "pyproject.toml",
-            Self::Rust => "Cargo.toml",
-        }
-    }
+/// Subcommands for vtag.
+#[derive(Subcommand, Debug)]
+enum VersionTagCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
-impl fmt::Display for ProjectType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CMake => write!(f, "CMake"),
-            Self::Python => write!(f, "Python"),
-            Self::Rust => write!(f, "Rust"),
-        }
-    }
+/// Supported project types for version tagging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProjectType {
+    #[value(name = "cmake")]
+    CMake,
+    Python,
+    Rust,
 }
 
 impl RootFallback {
@@ -165,6 +145,27 @@ impl RootFallback {
     /// Whether a root manifest from the history belongs to the subdirectory project.
     fn accepts(&self, root_manifest: &str) -> bool {
         self.project_name.is_some() && parse_project_name(root_manifest, self.project_type) == self.project_name
+    }
+}
+
+impl ProjectType {
+    /// The manifest filename for this project type.
+    const fn manifest_filename(self) -> &'static str {
+        match self {
+            Self::CMake => "CMakeLists.txt",
+            Self::Python => "pyproject.toml",
+            Self::Rust => "Cargo.toml",
+        }
+    }
+}
+
+impl fmt::Display for ProjectType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CMake => write!(f, "CMake"),
+            Self::Python => write!(f, "Python"),
+            Self::Rust => write!(f, "Rust"),
+        }
     }
 }
 

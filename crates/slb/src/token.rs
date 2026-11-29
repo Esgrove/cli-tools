@@ -2,6 +2,25 @@
 
 use std::borrow::Cow;
 
+/// A prose token: a word or an unbreakable atom with surrounding punctuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token<'text> {
+    /// Opening punctuation such as `(` or `"`.
+    pub leading: Cow<'text, str>,
+    /// The word or atom body.
+    pub core: Cow<'text, str>,
+    /// Closing punctuation such as `.` or `,)`.
+    pub trailing: Cow<'text, str>,
+    /// Token classification.
+    pub kind: TokenKind,
+    /// Index of the paragraph line this token came from.
+    pub origin_line: usize,
+    /// Whether the formatter inserted a forced break after this token.
+    pub force_break_after: bool,
+    /// Width in characters, kept in step by the methods that change the text.
+    width: u32,
+}
+
 /// Kind of a prose token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -25,25 +44,6 @@ pub enum TokenKind {
     Html,
     /// A standalone em dash, en dash, or double hyphen.
     Dash,
-}
-
-/// A prose token: a word or an unbreakable atom with surrounding punctuation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Token<'text> {
-    /// Opening punctuation such as `(` or `"`.
-    pub leading: Cow<'text, str>,
-    /// The word or atom body.
-    pub core: Cow<'text, str>,
-    /// Closing punctuation such as `.` or `,)`.
-    pub trailing: Cow<'text, str>,
-    /// Token classification.
-    pub kind: TokenKind,
-    /// Index of the paragraph line this token came from.
-    pub origin_line: usize,
-    /// Whether the formatter inserted a forced break after this token.
-    pub force_break_after: bool,
-    /// Width in characters, kept in step by the methods that change the text.
-    width: u32,
 }
 
 impl<'text> Token<'text> {

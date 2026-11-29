@@ -32,28 +32,6 @@ pub(super) fn uncertain_regex(
     }
 }
 
-/// Return whether `quote` opens a string in `text` that is not closed before the end of the line.
-fn has_unclosed_quote(text: &str, quote: char, backslash_escapes: bool, doubled_quote_escape: bool) -> bool {
-    let mut chars = text.chars().peekable();
-    let mut inside = false;
-    while let Some(character) = chars.next() {
-        if !inside {
-            if character == quote {
-                inside = true;
-            }
-        } else if character == '\\' && backslash_escapes {
-            let _ = chars.next();
-        } else if character == quote {
-            if doubled_quote_escape && chars.peek() == Some(&quote) {
-                let _ = chars.next();
-            } else {
-                inside = false;
-            }
-        }
-    }
-    inside
-}
-
 /// Recognize definite operands before division so later strings and block comments are still tracked.
 ///
 /// Contextual keywords can introduce regex expressions and must not be treated as operands here.
@@ -188,6 +166,28 @@ pub(super) fn comment_starts_at(chars: LineChars<'_>, index: usize, syntax: &Str
         || syntax
             .block_comment
             .is_some_and(|(open, _)| rest_starts_with(chars, index, open))
+}
+
+/// Return whether `quote` opens a string in `text` that is not closed before the end of the line.
+fn has_unclosed_quote(text: &str, quote: char, backslash_escapes: bool, doubled_quote_escape: bool) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut inside = false;
+    while let Some(character) = chars.next() {
+        if !inside {
+            if character == quote {
+                inside = true;
+            }
+        } else if character == '\\' && backslash_escapes {
+            let _ = chars.next();
+        } else if character == quote {
+            if doubled_quote_escape && chars.peek() == Some(&quote) {
+                let _ = chars.next();
+            } else {
+                inside = false;
+            }
+        }
+    }
+    inside
 }
 
 #[cfg(test)]

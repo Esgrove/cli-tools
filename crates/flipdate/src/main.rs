@@ -10,14 +10,6 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
-/// Subcommands for flipdate.
-#[derive(Subcommand)]
-enum FlipDateCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(
     author,
@@ -26,6 +18,7 @@ enum FlipDateCommand {
     about = "Flip dates in file and directory names to start with year"
 )]
 pub struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<FlipDateCommand>,
 
@@ -64,6 +57,14 @@ pub struct Args {
     /// Print verbose output
     #[arg(short, long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for flipdate.
+#[derive(Subcommand)]
+enum FlipDateCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> anyhow::Result<()> {

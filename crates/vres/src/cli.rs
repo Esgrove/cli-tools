@@ -152,6 +152,18 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
 
 /// Rename video files to include their resolution label in the filename.
 ///
+/// Parse the displayed resolution from ffprobe `key=value` output such as "width=1920\nheight=1080\n".
+///
+/// A rotated video reports its stored dimensions with a rotation, which is applied here.
+///
+/// # Errors
+/// Returns an error if the output has no width or no height.
+#[cfg(test)]
+pub fn parse_ffprobe_output(output: &[u8]) -> anyhow::Result<Resolution> {
+    let text = String::from_utf8_lossy(output);
+    parse_display_resolution(&text).ok_or_else(|| anyhow!("Missing width or height in ffprobe output: {text:?}"))
+}
+
 /// Files that already have the correct label or are actively locked by another tool are skipped.
 /// Errors during renaming are printed and do not stop processing of remaining files.
 fn add_resolution_labels(
@@ -523,18 +535,6 @@ fn run_ffprobe(file: PathBuf) -> anyhow::Result<FFProbeResult> {
         .resolution
         .ok_or_else(|| anyhow!("No resolution found for {}", file.display()))?;
     Ok(FFProbeResult { file, resolution })
-}
-
-/// Parse the displayed resolution from ffprobe `key=value` output such as "width=1920\nheight=1080\n".
-///
-/// A rotated video reports its stored dimensions with a rotation, which is applied here.
-///
-/// # Errors
-/// Returns an error if the output has no width or no height.
-#[cfg(test)]
-pub fn parse_ffprobe_output(output: &[u8]) -> anyhow::Result<Resolution> {
-    let text = String::from_utf8_lossy(output);
-    parse_display_resolution(&text).ok_or_else(|| anyhow!("Missing width or height in ffprobe output: {text:?}"))
 }
 
 #[cfg(test)]

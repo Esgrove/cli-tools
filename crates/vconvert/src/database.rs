@@ -58,29 +58,8 @@ const UPSERT_PENDING_FILE_SQL: &str = r"
 /// Delete of one pending file row by its id.
 const DELETE_PENDING_FILE_BY_ID_SQL: &str = "DELETE FROM pending_files WHERE id = ?1";
 
-/// Action type for a pending file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingAction {
-    /// File needs full conversion to HEVC.
-    Convert,
-    /// File is already HEVC but needs remuxing to MP4 container.
-    Remux,
-    /// File needs external subtitle sidecars muxed into the movie container.
-    SubtitleMux,
-}
-
-/// State of a pending file on disk compared with the size and modification time recorded at its scan.
-#[derive(Debug)]
-pub enum PendingDiskState {
-    /// The file is gone from a mounted volume.
-    Missing,
-    /// The size or modification time differs from the recorded values.
-    Changed,
-    /// The path cannot be read, sits on an unmounted volume, or is not a regular file.
-    Unavailable,
-    /// The file is an unchanged regular file, with its current metadata.
-    Current(std::fs::Metadata),
-}
+/// SQL expression computing the same equivalent height as `bitrate_limit::equivalent_height`.
+const SQL_EQUIVALENT_HEIGHT: &str = "MAX(MIN(width, height), MAX(width, height) * 9 / 16)";
 
 /// Database wrapper for pending file and shared scan cache operations on `cli-tools.db`.
 pub struct Database {
@@ -167,17 +146,6 @@ pub struct ExtensionStats {
     pub total_size: u64,
 }
 
-/// Pre-stat entry ready to write inside an `IMMEDIATE` transaction.
-struct PreparedPendingEntry<'a> {
-    path_str: &'a str,
-    extension: String,
-    info: &'a VideoInfo,
-    action: PendingAction,
-    modified_time: Option<i64>,
-    modified_time_ns: i64,
-    disk_size_bytes: Option<u64>,
-}
-
 /// Filter options for querying pending files.
 #[derive(Debug, Default, Clone)]
 pub struct PendingFileFilter {
@@ -205,6 +173,41 @@ pub struct PendingFileFilter {
     pub limit: Option<usize>,
     /// Sort order for results.
     pub sort: Option<SortOrder>,
+}
+
+/// Pre-stat entry ready to write inside an `IMMEDIATE` transaction.
+struct PreparedPendingEntry<'a> {
+    path_str: &'a str,
+    extension: String,
+    info: &'a VideoInfo,
+    action: PendingAction,
+    modified_time: Option<i64>,
+    modified_time_ns: i64,
+    disk_size_bytes: Option<u64>,
+}
+
+/// Action type for a pending file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAction {
+    /// File needs full conversion to HEVC.
+    Convert,
+    /// File is already HEVC but needs remuxing to MP4 container.
+    Remux,
+    /// File needs external subtitle sidecars muxed into the movie container.
+    SubtitleMux,
+}
+
+/// State of a pending file on disk compared with the size and modification time recorded at its scan.
+#[derive(Debug)]
+pub enum PendingDiskState {
+    /// The file is gone from a mounted volume.
+    Missing,
+    /// The size or modification time differs from the recorded values.
+    Changed,
+    /// The path cannot be read, sits on an unmounted volume, or is not a regular file.
+    Unavailable,
+    /// The file is an unchanged regular file, with its current metadata.
+    Current(std::fs::Metadata),
 }
 
 impl PendingAction {
@@ -263,29 +266,6 @@ impl Database {
         Ok(database)
     }
 
-    /// Open the default unified database in read-only mode, returning `Ok(None)` if it does not exist yet.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_read_only() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
-        Self::open_read_only_at(&path)
-    }
-
-    /// Open a database at `path` in read-only mode, returning `Ok(None)` if `path` does not exist.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            connection,
-            db_path: Some(path.to_path_buf()),
-        }))
-    }
-
     /// Open an empty in-memory database, for tests and for runs that keep no state.
     ///
     /// # Errors
@@ -298,12 +278,6 @@ impl Database {
         };
         database.initialize_with_legacy(None)?;
         Ok(database)
-    }
-
-    /// Get the database path for display purposes.
-    #[must_use]
-    pub fn path() -> PathBuf {
-        sqlite::database_path().unwrap_or_else(|_| PathBuf::from(sqlite::DATABASE_FILENAME))
     }
 
     /// Return the on-disk path of this open database, or `None` for an in-memory database.
@@ -507,29 +481,6 @@ impl Database {
     /// Returns an error if the update fails.
     pub fn release_all_pending_claims(&mut self, owner_id: &str) -> Result<usize> {
         let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        let count = tx.execute(
-            "UPDATE pending_files SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ?1",
-            params![owner_id],
-        )?;
-        tx.commit()?;
-        Ok(count)
-    }
-
-    /// Release every pending-file claim owned by `owner_id` in the database at `db_path`.
-    ///
-    /// Intended for forced-exit cleanup paths that only hold the database path and owner ID.
-    ///
-    /// # Errors
-    /// Returns an error if the database cannot be opened or updated.
-    pub fn release_all_pending_claims_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
-        if !db_path.is_file() {
-            return Ok(0);
-        }
-        let mut connection = sqlite::open_at(db_path)?;
-        if !sqlite::table_exists(&connection, "main", "pending_files")? {
-            return Ok(0);
-        }
-        let tx = sqlite::immediate_transaction(&mut connection)?;
         let count = tx.execute(
             "UPDATE pending_files SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ?1",
             params![owner_id],
@@ -812,6 +763,58 @@ impl Database {
         Ok(extensions)
     }
 
+    /// Open the default unified database in read-only mode, returning `Ok(None)` if it does not exist yet.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_read_only() -> Result<Option<Self>> {
+        let path = sqlite::database_path()?;
+        Self::open_read_only_at(&path)
+    }
+
+    /// Open a database at `path` in read-only mode, returning `Ok(None)` if `path` does not exist.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
+        let Some(connection) = sqlite::open_read_only_at(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            connection,
+            db_path: Some(path.to_path_buf()),
+        }))
+    }
+
+    /// Get the database path for display purposes.
+    #[must_use]
+    pub fn path() -> PathBuf {
+        sqlite::database_path().unwrap_or_else(|_| PathBuf::from(sqlite::DATABASE_FILENAME))
+    }
+
+    /// Release every pending-file claim owned by `owner_id` in the database at `db_path`.
+    ///
+    /// Intended for forced-exit cleanup paths that only hold the database path and owner ID.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened or updated.
+    pub fn release_all_pending_claims_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
+        if !db_path.is_file() {
+            return Ok(0);
+        }
+        let mut connection = sqlite::open_at(db_path)?;
+        if !sqlite::table_exists(&connection, "main", "pending_files")? {
+            return Ok(0);
+        }
+        let tx = sqlite::immediate_transaction(&mut connection)?;
+        let count = tx.execute(
+            "UPDATE pending_files SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ?1",
+            params![owner_id],
+        )?;
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Initialize shared media cache, active locks, and `pending_files` schemas via versioned migrations.
     fn initialize_with_legacy(&mut self, legacy_vconvert_db: Option<&Path>) -> Result<()> {
         cli_tools_db::locks::ensure_schema(&mut self.connection)?;
@@ -982,6 +985,14 @@ impl std::fmt::Display for ExtensionStats {
     }
 }
 
+/// File modification time in signed nanoseconds relative to the Unix epoch, or `0` if unavailable.
+pub(crate) fn file_modified_time_ns(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .map_or(0, system_time_to_unix_nanos)
+}
+
 /// Build the SQL `WHERE` clause and bound parameter list for [`PendingFileFilter`].
 fn build_pending_where_clause(filter: &PendingFileFilter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
     let mut conditions = Vec::new();
@@ -1055,9 +1066,6 @@ fn build_pending_where_clause(filter: &PendingFileFilter) -> (String, Vec<Box<dy
     };
     (where_clause, params_vec)
 }
-
-/// SQL expression computing the same equivalent height as `bitrate_limit::equivalent_height`.
-const SQL_EQUIVALENT_HEIGHT: &str = "MAX(MIN(width, height), MAX(width, height) * 9 / 16)";
 
 /// Build a SQL expression giving the minimum bitrate for each `pending_files` row.
 ///
@@ -1169,14 +1177,6 @@ fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64)
-}
-
-/// File modification time in signed nanoseconds relative to the Unix epoch, or `0` if unavailable.
-pub(crate) fn file_modified_time_ns(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .map_or(0, system_time_to_unix_nanos)
 }
 
 /// Convert a [`SystemTime`] to signed nanoseconds relative to the Unix epoch.

@@ -112,6 +112,22 @@ impl FFProbeResult {
         Ok((new_path != self.file).then_some(new_path))
     }
 
+    /// Print a colored diff showing the old and new file paths after renaming.
+    fn print_rename(&self, new_path: &Path) {
+        let (_, new_path_colored) = cli_tools_common::color_diff(
+            &cli_tools_common::path_to_string_relative(&self.file),
+            &cli_tools_common::path_to_string_relative(new_path),
+            false,
+        );
+        println!(
+            "{:>4}x{:<4}   {:>18}   {}",
+            self.resolution.width,
+            self.resolution.height,
+            self.resolution.label(),
+            new_path_colored
+        );
+    }
+
     /// Leave exactly one resolution label in `name`, which is `label`.
     ///
     /// Both short labels such as `720p` and full resolutions such as `2560x1440` count as labels.
@@ -156,22 +172,6 @@ impl FFProbeResult {
                 format!("{before_codec}.{label}.{codec_and_after}")
             },
         )
-    }
-
-    /// Print a colored diff showing the old and new file paths after renaming.
-    fn print_rename(&self, new_path: &Path) {
-        let (_, new_path_colored) = cli_tools_common::color_diff(
-            &cli_tools_common::path_to_string_relative(&self.file),
-            &cli_tools_common::path_to_string_relative(new_path),
-            false,
-        );
-        println!(
-            "{:>4}x{:<4}   {:>18}   {}",
-            self.resolution.width,
-            self.resolution.height,
-            self.resolution.label(),
-            new_path_colored
-        );
     }
 }
 

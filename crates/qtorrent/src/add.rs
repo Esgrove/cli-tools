@@ -31,6 +31,44 @@ const DISK_RENAME_DELAYS: [Duration; 3] = [
 /// Delay before renaming files when no folder rename gave the torrent time to load.
 const FILE_RENAME_DELAY: Duration = Duration::from_millis(500);
 
+/// Options for adding torrents to qBittorrent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddOptions {
+    /// Save path for the downloaded files.
+    pub save_path: Option<String>,
+    /// Category for the torrents.
+    pub category: Option<String>,
+    /// Add torrents in paused state.
+    pub paused: bool,
+}
+
+/// Adds torrents to qBittorrent and renames their content.
+pub struct TorrentAdder<'a> {
+    /// Logged in API client.
+    client: &'a QBittorrentClient,
+    /// Options for the add request.
+    options: &'a AddOptions,
+    /// Name formatting for renaming files.
+    names: &'a NameSuggester,
+}
+
+/// Parsed torrents and the files that could not be parsed.
+#[derive(Debug, Default)]
+pub struct ParsedTorrents {
+    /// Successfully parsed torrents in input order.
+    pub torrents: Vec<TorrentInfo>,
+    /// Torrent files that could not be parsed and why.
+    pub failures: Vec<(PathBuf, anyhow::Error)>,
+}
+
+/// Receives the steps of adding torrents.
+///
+/// Every method does nothing by default, and `()` reports nothing.
+pub trait AddObserver {
+    /// One step of adding happened.
+    fn on_event(&mut self, _event: AddEvent<'_>) {}
+}
+
 /// One step of adding a torrent or renaming an existing one.
 #[derive(Debug)]
 pub enum AddEvent<'a> {
@@ -105,46 +143,6 @@ pub enum AddEvent<'a> {
         error: Option<&'a str>,
     },
 }
-
-/// Options for adding torrents to qBittorrent.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AddOptions {
-    /// Save path for the downloaded files.
-    pub save_path: Option<String>,
-    /// Category for the torrents.
-    pub category: Option<String>,
-    /// Add torrents in paused state.
-    pub paused: bool,
-}
-
-/// Adds torrents to qBittorrent and renames their content.
-pub struct TorrentAdder<'a> {
-    /// Logged in API client.
-    client: &'a QBittorrentClient,
-    /// Options for the add request.
-    options: &'a AddOptions,
-    /// Name formatting for renaming files.
-    names: &'a NameSuggester,
-}
-
-/// Parsed torrents and the files that could not be parsed.
-#[derive(Debug, Default)]
-pub struct ParsedTorrents {
-    /// Successfully parsed torrents in input order.
-    pub torrents: Vec<TorrentInfo>,
-    /// Torrent files that could not be parsed and why.
-    pub failures: Vec<(PathBuf, anyhow::Error)>,
-}
-
-/// Receives the steps of adding torrents.
-///
-/// Every method does nothing by default, and `()` reports nothing.
-pub trait AddObserver {
-    /// One step of adding happened.
-    fn on_event(&mut self, _event: AddEvent<'_>) {}
-}
-
-impl AddObserver for () {}
 
 impl<'a> TorrentAdder<'a> {
     /// Create an adder using the client, the add options, and the name formatting.
@@ -354,6 +352,8 @@ impl<'a> TorrentAdder<'a> {
         });
     }
 }
+
+impl AddObserver for () {}
 
 /// Parse the torrent files, filtering their files and resolving their tags.
 #[must_use]

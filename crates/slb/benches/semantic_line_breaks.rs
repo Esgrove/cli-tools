@@ -36,6 +36,17 @@ pub fn parse(input: &str) -> Header {
 }
 ";
 
+/// A line that is almost entirely punctuation, brackets, code spans, and emphasis.
+///
+/// This is the worst case for the tokenizer, since nearly every chunk peels leading and trailing characters.
+const PUNCTUATED_LINE: &str = "Note (see `docs/setup.md`): the **first value**, e.g. `a_b(1)`, \
+    is read [from the header][spec] — the second one, *which is optional*, is not, \
+    so pass `--force` to override it.";
+
+/// A line of non-ASCII prose, where a character count differs from a byte count.
+const UNICODE_LINE: &str = "Tämä rivi sisältää ääkkösiä ja muita merkkejä, esim. „lainausmerkkejä“, \
+    joten merkkien määrä ei ole sama kuin tavujen määrä, ja rivin leveys on laskettava merkeistä.";
+
 /// A Rust source file with code, doc comments, strings, and trailing comments repeated many times.
 ///
 /// Most lines are code that the formatter copies verbatim,
@@ -62,17 +73,6 @@ pub fn parse_{index}(input: &str) -> Header {{
     }
     source
 }
-
-/// A line that is almost entirely punctuation, brackets, code spans, and emphasis.
-///
-/// This is the worst case for the tokenizer, since nearly every chunk peels leading and trailing characters.
-const PUNCTUATED_LINE: &str = "Note (see `docs/setup.md`): the **first value**, e.g. `a_b(1)`, \
-    is read [from the header][spec] — the second one, *which is optional*, is not, \
-    so pass `--force` to override it.";
-
-/// A line of non-ASCII prose, where a character count differs from a byte count.
-const UNICODE_LINE: &str = "Tämä rivi sisältää ääkkösiä ja muita merkkejä, esim. „lainausmerkkejä“, \
-    joten merkkien määrä ei ole sama kuin tavujen määrä, ja rivin leveys on laskettava merkeistä.";
 
 /// A Rust source file that is mostly doc comment prose rather than code.
 ///

@@ -14,23 +14,6 @@ use crate::options::ALL_EXTENSIONS;
 use crate::types::{SubtitleFile, VideoFile, match_subtitles_to_videos};
 
 impl VideoConvert<'_> {
-    /// Gather subtitle sidecars from the directories containing the given video files.
-    pub(super) fn gather_subtitle_files_for_video_files(video_files: &[VideoFile]) -> Vec<SubtitleFile> {
-        let mut subtitle_files = Vec::new();
-        let mut seen_directories = HashSet::new();
-
-        for video_file in video_files {
-            let Some(parent) = video_file.path.parent() else {
-                continue;
-            };
-            if seen_directories.insert(parent.to_path_buf()) {
-                subtitle_files.extend(Self::gather_subtitle_files_from_root(parent, 1));
-            }
-        }
-
-        subtitle_files
-    }
-
     /// Match subtitle sidecars to video files in the same directory using normalized title tokens.
     ///
     /// Scoring considers every known video file present in the same directory, not only the active batch,
@@ -58,6 +41,22 @@ impl VideoConvert<'_> {
         }
 
         matches
+    }
+    /// Gather subtitle sidecars from the directories containing the given video files.
+    pub(super) fn gather_subtitle_files_for_video_files(video_files: &[VideoFile]) -> Vec<SubtitleFile> {
+        let mut subtitle_files = Vec::new();
+        let mut seen_directories = HashSet::new();
+
+        for video_file in video_files {
+            let Some(parent) = video_file.path.parent() else {
+                continue;
+            };
+            if seen_directories.insert(parent.to_path_buf()) {
+                subtitle_files.extend(Self::gather_subtitle_files_from_root(parent, 1));
+            }
+        }
+
+        subtitle_files
     }
 
     /// Gather supported subtitle sidecar files below a root path.

@@ -11,6 +11,21 @@ use std::process::{Command, Output};
 use cli_tools_common::test_support::TempTree;
 use filefind_common::test_support::IndexFixture;
 
+/// Expected tree after one real run over `downloads`.
+const RENAMED: [&str; 11] = [
+    "downloads/",
+    "downloads/.cache/",
+    "downloads/.cache/hidden_1.txt: hidden",
+    "downloads/music/",
+    "downloads/music/live/",
+    "downloads/music/live/clip.mkv: new clip",
+    "downloads/music/live/photos/",
+    "downloads/music/live/photos/keep_10.jpg: keep",
+    "downloads/music/live/photos/photo.jpg: new photo",
+    "downloads/music/song.mp3: new song",
+    "downloads/top.mp4: new top",
+];
+
 /// Run the binary with the given arguments and an isolated home directory.
 fn run_rxrename(tree: &TempTree, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rxrename"))
@@ -44,21 +59,6 @@ fn downloads() -> TempTree {
     tree.file_with("downloads/.cache/hidden_1.txt", "hidden");
     tree
 }
-
-/// Expected tree after one real run over `downloads`.
-const RENAMED: [&str; 11] = [
-    "downloads/",
-    "downloads/.cache/",
-    "downloads/.cache/hidden_1.txt: hidden",
-    "downloads/music/",
-    "downloads/music/live/",
-    "downloads/music/live/clip.mkv: new clip",
-    "downloads/music/live/photos/",
-    "downloads/music/live/photos/keep_10.jpg: keep",
-    "downloads/music/live/photos/photo.jpg: new photo",
-    "downloads/music/song.mp3: new song",
-    "downloads/top.mp4: new top",
-];
 
 #[test]
 fn dryrun_defaults_to_non_recursive_and_trash() {

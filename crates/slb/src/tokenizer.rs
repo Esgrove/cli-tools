@@ -161,6 +161,30 @@ pub(super) fn starts_markdown_structure(token: &Token<'_>) -> bool {
     token.characters().all(is_trailing_closer)
 }
 
+/// Whether a paragraph contains a backtick code span with delimiters on different lines.
+pub(super) fn has_multiline_code_span(lines: &[&str]) -> bool {
+    for (line_index, line) in lines.iter().enumerate() {
+        let mut position = 0;
+        while let Some(offset) = line.get(position..).and_then(|rest| rest.find('`')) {
+            position += offset;
+            if let Some(end) = backtick_span_end(line, position) {
+                position = end;
+                continue;
+            }
+            let opening_run = backtick_run(line.as_bytes(), position);
+            if lines.iter().skip(line_index + 1).any(|later| {
+                later
+                    .split(|character| character != '`')
+                    .any(|run| run.len() == opening_run)
+            }) {
+                return true;
+            }
+            position += opening_run;
+        }
+    }
+    false
+}
+
 /// Turn a double hyphen that precedes a command line flag into a plain word.
 ///
 /// A line such as `pnpm run migrate -- --env dev` uses the double hyphen to separate arguments,
@@ -317,30 +341,6 @@ fn embedded_atoms(
         }
     }
     (word_end, protected_end, kind)
-}
-
-/// Whether a paragraph contains a backtick code span with delimiters on different lines.
-pub(super) fn has_multiline_code_span(lines: &[&str]) -> bool {
-    for (line_index, line) in lines.iter().enumerate() {
-        let mut position = 0;
-        while let Some(offset) = line.get(position..).and_then(|rest| rest.find('`')) {
-            position += offset;
-            if let Some(end) = backtick_span_end(line, position) {
-                position = end;
-                continue;
-            }
-            let opening_run = backtick_run(line.as_bytes(), position);
-            if lines.iter().skip(line_index + 1).any(|later| {
-                later
-                    .split(|character| character != '`')
-                    .any(|run| run.len() == opening_run)
-            }) {
-                return true;
-            }
-            position += opening_run;
-        }
-    }
-    false
 }
 
 /// Byte offset where the closing punctuation at the end of the chunk starts.

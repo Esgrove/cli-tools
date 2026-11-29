@@ -19,36 +19,6 @@ use crate::config::UserConfig;
 use crate::database::Database;
 use crate::scope::{IndexScope, is_path_within_root, path_to_utf8};
 
-/// What applying one change did to the index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChangeOutcome {
-    /// Indexed entries moved to the new path.
-    Moved,
-    /// Indexed entries were removed.
-    Removed,
-    /// The source path was not in the index, so nothing changed.
-    NotIndexed,
-}
-
-/// Candidate mapping of an incoming path onto a stored index root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RootMatch {
-    /// Mapped path preserving the stored root spelling.
-    mapped_path: String,
-    /// Number of relative path components after the matched root.
-    relative_depth: usize,
-    /// Whether the incoming path already matched the stored root textually.
-    exact_textual: bool,
-}
-
-/// Matched database row paired with the stored path key that resolved to it.
-struct IndexedEntryMatch {
-    /// Stored path key in the index database.
-    stored_path: String,
-    /// Matching file or directory row.
-    entry: crate::types::FileEntry,
-}
-
 /// Applies completed file system changes to the filefind index database.
 pub struct IndexUpdater {
     /// The opened index database.
@@ -70,7 +40,61 @@ pub struct IndexUpdateReport {
     pub errors: Vec<String>,
 }
 
+/// Candidate mapping of an incoming path onto a stored index root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RootMatch {
+    /// Mapped path preserving the stored root spelling.
+    mapped_path: String,
+    /// Number of relative path components after the matched root.
+    relative_depth: usize,
+    /// Whether the incoming path already matched the stored root textually.
+    exact_textual: bool,
+}
+
+/// Matched database row paired with the stored path key that resolved to it.
+struct IndexedEntryMatch {
+    /// Stored path key in the index database.
+    stored_path: String,
+    /// Matching file or directory row.
+    entry: crate::types::FileEntry,
+}
+
+/// What applying one change did to the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeOutcome {
+    /// Indexed entries moved to the new path.
+    Moved,
+    /// Indexed entries were removed.
+    Removed,
+    /// The source path was not in the index, so nothing changed.
+    NotIndexed,
+}
+
 impl IndexUpdater {
+    /// Apply `changes` in order, continuing past failed changes.
+    ///
+    /// Relative paths are resolved against the current directory,
+    /// since the index stores absolute paths.
+    #[must_use]
+    pub fn apply(&self, changes: &[PathChange]) -> IndexUpdateReport {
+        let mut report = IndexUpdateReport::default();
+        let stored_roots = match self.collect_stored_roots() {
+            Ok(roots) => roots,
+            Err(error) => {
+                report.errors.push(format!("{error:#}"));
+                return report;
+            }
+        };
+        for change in changes {
+            match self.apply_change(change, &stored_roots) {
+                Ok(ChangeOutcome::Moved) => report.moved += 1,
+                Ok(ChangeOutcome::Removed) => report.removed += 1,
+                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
+                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
+            }
+        }
+        report
+    }
     /// Open the index from the filefind user config.
     ///
     /// Returns `None` when the index database does not exist, for example when filefind is not used.
@@ -98,31 +122,6 @@ impl IndexUpdater {
             database,
             scope: IndexScope::from_daemon_config(&config.daemon),
         }))
-    }
-
-    /// Apply `changes` in order, continuing past failed changes.
-    ///
-    /// Relative paths are resolved against the current directory,
-    /// since the index stores absolute paths.
-    #[must_use]
-    pub fn apply(&self, changes: &[PathChange]) -> IndexUpdateReport {
-        let mut report = IndexUpdateReport::default();
-        let stored_roots = match self.collect_stored_roots() {
-            Ok(roots) => roots,
-            Err(error) => {
-                report.errors.push(format!("{error:#}"));
-                return report;
-            }
-        };
-        for change in changes {
-            match self.apply_change(change, &stored_roots) {
-                Ok(ChangeOutcome::Moved) => report.moved += 1,
-                Ok(ChangeOutcome::Removed) => report.removed += 1,
-                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
-                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
-            }
-        }
-        report
     }
 
     /// Collect deduplicated volume mount points and configured roots in stored spelling.

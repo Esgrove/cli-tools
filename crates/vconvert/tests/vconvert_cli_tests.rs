@@ -33,6 +33,53 @@ for argument; do last="$argument"; done
 echo "hevc converted video data" > "$last"
 "#;
 
+/// Fake tool fixture that represents subtitle tracks as `subtitle=LANG` lines in the video file.
+const MOVIE_FFPROBE: &str = r#"#!/bin/sh
+for argument; do last="$argument"; done
+[ -s "$last" ] || exit 1
+case "$*" in
+    *'-select_streams s '*)
+        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,%s\n", NR, $2}' "$last"
+        exit 0;;
+    *'stream=index,codec_type:stream_tags=language'*)
+        printf '0,video\n'
+        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,subtitle,%s\n", NR, $2}' "$last"
+        exit 0;;
+    *csv=p=0*) exit 0;;
+esac
+codec=h264; /usr/bin/grep -q hevc "$last" && codec=hevc
+printf 'codec_name=%s\nwidth=1920\nheight=1080\nr_frame_rate=24/1\npix_fmt=yuv420p\nbit_rate=99000000\nduration=100.0\n' "$codec"
+"#;
+
+/// Fake ffmpeg that only writes subtitle tracks actually mapped by the command.
+const MOVIE_FFMPEG: &str = r#"#!/bin/sh
+previous=; input=; internal=; external=0; languages=; disable=0
+for argument; do
+    case "$previous" in
+        -i) [ -n "$input" ] || input=$argument;;
+        -map) case "$argument" in
+            0:s:m:language:*) internal="$internal ${argument##*:}";;
+            [1-9]*:s*) external=$((external+1));;
+        esac;;
+        -metadata:s:s:*) languages="$languages ${argument#language=}";;
+    esac
+    [ "$argument" != -sn ] || disable=1
+    previous=$argument
+done
+printf 'hevc\n' > "$previous"
+if [ "$disable" = 0 ]; then
+    for language in $internal; do
+        /usr/bin/grep "^subtitle=$language$" "$input" >> "$previous"
+    done
+    set -- $languages
+    while [ "$external" -gt 0 ]; do
+        printf 'subtitle=%s\n' "${1-}" >> "$previous"
+        [ "$#" = 0 ] || shift
+        external=$((external-1))
+    done
+fi
+"#;
+
 /// Temporary home, bin, and video directories for one run.
 struct Sandbox {
     root: TempDir,
@@ -207,53 +254,6 @@ fn a_valid_remux_replaces_the_original() {
 
     assert_eq!(file_names(&sandbox.videos()), vec!["show.x265.mp4"]);
 }
-
-/// Fake tool fixture that represents subtitle tracks as `subtitle=LANG` lines in the video file.
-const MOVIE_FFPROBE: &str = r#"#!/bin/sh
-for argument; do last="$argument"; done
-[ -s "$last" ] || exit 1
-case "$*" in
-    *'-select_streams s '*)
-        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,%s\n", NR, $2}' "$last"
-        exit 0;;
-    *'stream=index,codec_type:stream_tags=language'*)
-        printf '0,video\n'
-        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,subtitle,%s\n", NR, $2}' "$last"
-        exit 0;;
-    *csv=p=0*) exit 0;;
-esac
-codec=h264; /usr/bin/grep -q hevc "$last" && codec=hevc
-printf 'codec_name=%s\nwidth=1920\nheight=1080\nr_frame_rate=24/1\npix_fmt=yuv420p\nbit_rate=99000000\nduration=100.0\n' "$codec"
-"#;
-
-/// Fake ffmpeg that only writes subtitle tracks actually mapped by the command.
-const MOVIE_FFMPEG: &str = r#"#!/bin/sh
-previous=; input=; internal=; external=0; languages=; disable=0
-for argument; do
-    case "$previous" in
-        -i) [ -n "$input" ] || input=$argument;;
-        -map) case "$argument" in
-            0:s:m:language:*) internal="$internal ${argument##*:}";;
-            [1-9]*:s*) external=$((external+1));;
-        esac;;
-        -metadata:s:s:*) languages="$languages ${argument#language=}";;
-    esac
-    [ "$argument" != -sn ] || disable=1
-    previous=$argument
-done
-printf 'hevc\n' > "$previous"
-if [ "$disable" = 0 ]; then
-    for language in $internal; do
-        /usr/bin/grep "^subtitle=$language$" "$input" >> "$previous"
-    done
-    set -- $languages
-    while [ "$external" -gt 0 ]; do
-        printf 'subtitle=%s\n' "${1-}" >> "$previous"
-        [ "$#" = 0 ] || shift
-        external=$((external-1))
-    done
-fi
-"#;
 
 #[test]
 fn a_movie_sidecar_remains_embedded_after_a_second_run() {

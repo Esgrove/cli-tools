@@ -20,14 +20,6 @@ use cli_tools_rsbump::{RustVersion, bump_projects, check_tools, ensure_none_fail
 use crate::config::Config;
 use crate::report::ReportPrinter;
 
-/// Subcommands for `rsbump`.
-#[derive(Subcommand)]
-enum RsbumpCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 #[derive(Parser)]
 #[command(
     author,
@@ -36,6 +28,7 @@ enum RsbumpCommand {
     about = "Bump Rust projects to the local Rust toolchain version"
 )]
 pub struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<RsbumpCommand>,
 
@@ -78,6 +71,14 @@ pub struct Args {
     /// Print the output of successful commands too
     #[arg(short, long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for `rsbump`.
+#[derive(Subcommand)]
+enum RsbumpCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> Result<()> {

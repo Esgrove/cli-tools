@@ -319,42 +319,6 @@ pub(crate) fn database_output_conflict_with_mode(
     None
 }
 
-/// Input file path of an analysis result.
-fn input_path(result: &AnalysisResult) -> &Path {
-    match result {
-        AnalysisResult::NeedsConversion(processable)
-        | AnalysisResult::NeedsRemux(processable)
-        | AnalysisResult::NeedsRename(processable)
-        | AnalysisResult::NeedsSubtitleMux(processable) => &processable.file.path,
-        AnalysisResult::Skip { file, .. } => &file.path,
-    }
-}
-
-/// The file to process for a result that writes an output, or `None` for a skipped file.
-const fn processable(result: &AnalysisResult) -> Option<&ProcessableFile> {
-    match result {
-        AnalysisResult::NeedsConversion(processable)
-        | AnalysisResult::NeedsRemux(processable)
-        | AnalysisResult::NeedsRename(processable)
-        | AnalysisResult::NeedsSubtitleMux(processable) => Some(processable),
-        AnalysisResult::Skip { .. } => None,
-    }
-}
-
-/// Turn a result into a skip caused by an output path conflict.
-fn into_output_conflict(result: AnalysisResult, path: PathBuf) -> AnalysisResult {
-    match result {
-        AnalysisResult::NeedsConversion(processable)
-        | AnalysisResult::NeedsRemux(processable)
-        | AnalysisResult::NeedsRename(processable)
-        | AnalysisResult::NeedsSubtitleMux(processable) => AnalysisResult::Skip {
-            file: processable.file,
-            reason: SkipReason::OutputConflict { path },
-        },
-        skip @ AnalysisResult::Skip { .. } => skip,
-    }
-}
-
 /// Return whether a video file should be included for analysis.
 #[must_use]
 pub fn should_include_file(options: &ConvertOptions, file: &VideoFile) -> bool {
@@ -447,6 +411,42 @@ pub fn probe_and_classify(
             path,
             info: None,
         },
+    }
+}
+
+/// Input file path of an analysis result.
+fn input_path(result: &AnalysisResult) -> &Path {
+    match result {
+        AnalysisResult::NeedsConversion(processable)
+        | AnalysisResult::NeedsRemux(processable)
+        | AnalysisResult::NeedsRename(processable)
+        | AnalysisResult::NeedsSubtitleMux(processable) => &processable.file.path,
+        AnalysisResult::Skip { file, .. } => &file.path,
+    }
+}
+
+/// The file to process for a result that writes an output, or `None` for a skipped file.
+const fn processable(result: &AnalysisResult) -> Option<&ProcessableFile> {
+    match result {
+        AnalysisResult::NeedsConversion(processable)
+        | AnalysisResult::NeedsRemux(processable)
+        | AnalysisResult::NeedsRename(processable)
+        | AnalysisResult::NeedsSubtitleMux(processable) => Some(processable),
+        AnalysisResult::Skip { .. } => None,
+    }
+}
+
+/// Turn a result into a skip caused by an output path conflict.
+fn into_output_conflict(result: AnalysisResult, path: PathBuf) -> AnalysisResult {
+    match result {
+        AnalysisResult::NeedsConversion(processable)
+        | AnalysisResult::NeedsRemux(processable)
+        | AnalysisResult::NeedsRename(processable)
+        | AnalysisResult::NeedsSubtitleMux(processable) => AnalysisResult::Skip {
+            file: processable.file,
+            reason: SkipReason::OutputConflict { path },
+        },
+        skip @ AnalysisResult::Skip { .. } => skip,
     }
 }
 

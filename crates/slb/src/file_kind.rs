@@ -5,6 +5,28 @@ use std::path::Path;
 #[cfg(feature = "cli")]
 use clap::ValueEnum;
 
+/// Block comment syntax of a language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BlockCommentStyle {
+    /// Opening delimiter, for example `/*`.
+    pub(super) open: &'static str,
+    /// Closing delimiter, for example `*/`.
+    pub(super) close: &'static str,
+    /// Marker for continuation lines inside the block, for example `*`.
+    pub(super) continuation: &'static str,
+}
+
+/// Comment syntax of a file kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CommentStyle {
+    /// Line comment markers, longest first so `//!` and `///` win over `//`.
+    pub(super) line_markers: &'static [&'static str],
+    /// Block comment delimiters when the language has them.
+    pub(super) block: Option<BlockCommentStyle>,
+    /// Whether triple quoted docstrings are prose blocks.
+    pub(super) docstrings: bool,
+}
+
 /// Kind of a file, deciding comment markers and string syntax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "cli", derive(ValueEnum))]
@@ -45,28 +67,6 @@ pub enum FileKind {
     Lua,
     /// Markdown documents.
     Markdown,
-}
-
-/// Block comment syntax of a language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct BlockCommentStyle {
-    /// Opening delimiter, for example `/*`.
-    pub(super) open: &'static str,
-    /// Closing delimiter, for example `*/`.
-    pub(super) close: &'static str,
-    /// Marker for continuation lines inside the block, for example `*`.
-    pub(super) continuation: &'static str,
-}
-
-/// Comment syntax of a file kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CommentStyle {
-    /// Line comment markers, longest first so `//!` and `///` win over `//`.
-    pub(super) line_markers: &'static [&'static str],
-    /// Block comment delimiters when the language has them.
-    pub(super) block: Option<BlockCommentStyle>,
-    /// Whether triple quoted docstrings are prose blocks.
-    pub(super) docstrings: bool,
 }
 
 impl FileKind {
@@ -119,17 +119,6 @@ impl FileKind {
             _ => return None,
         };
         Some(kind)
-    }
-
-    /// Whether the path is a Jenkins pipeline,
-    /// such as `Jenkinsfile`, `Jenkinsfile.release`, or `deploy.jenkinsfile`.
-    #[must_use]
-    pub fn is_jenkinsfile(path: &Path) -> bool {
-        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        let jenkinsfile_extension = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("jenkinsfile"));
-        jenkinsfile_extension || (has_jenkinsfile_name(file_name) && Self::from_path(path) == Some(Self::Groovy))
     }
 
     /// Comment syntax of this file kind.
@@ -196,6 +185,17 @@ impl FileKind {
                 | Self::Toml
                 | Self::Yaml
         )
+    }
+
+    /// Whether the path is a Jenkins pipeline,
+    /// such as `Jenkinsfile`, `Jenkinsfile.release`, or `deploy.jenkinsfile`.
+    #[must_use]
+    pub fn is_jenkinsfile(path: &Path) -> bool {
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let jenkinsfile_extension = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jenkinsfile"));
+        jenkinsfile_extension || (has_jenkinsfile_name(file_name) && Self::from_path(path) == Some(Self::Groovy))
     }
 }
 

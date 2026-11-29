@@ -42,6 +42,122 @@ deps = ["failing"]
 command = ["true"]
 "#;
 
+/// Task file where `docs` should only run after `lint` when both run, and `lint` always fails.
+const AFTER_TASK_FILE: &str = r#"
+[[tasks]]
+id = "lint"
+label = "Lint"
+command = ["sh", "-c", "sleep 0.2; exit 1"]
+
+[[tasks]]
+id = "docs"
+label = "Docs"
+after = ["lint"]
+command = ["sh", "-c", "test ! -e started-docs && touch started-docs"]
+"#;
+
+/// Hard prerequisites and soft ordering after a task that skips itself.
+const SKIPPED_PREREQUISITE_TASK_FILE: &str = r#"
+[[tasks]]
+id = "prepare"
+label = "Prepare"
+priority = 10
+skip_if_missing = "cli-tools-xtask-test-missing-prerequisite-8pkw"
+command = ["sh", "-c", "exit 1"]
+
+[[tasks]]
+id = "hard"
+label = "Hard dependent"
+priority = 1
+deps = ["prepare"]
+command = ["sh", "-c", "exit 0"]
+
+[[tasks]]
+id = "transitive"
+label = "Transitive dependent"
+deps = ["hard"]
+command = ["sh", "-c", "exit 0"]
+
+[[tasks]]
+id = "soft"
+label = "Soft dependent"
+priority = 1
+after = ["prepare"]
+command = ["sh", "-c", "exit 0"]
+"#;
+
+const GROUPED_TASK_FILE: &str = r#"
+[settings]
+default_group = "test"
+
+[groups.test]
+tasks = ["unit-tests", "build"]
+
+[groups.install]
+help = "Build and install the binaries"
+tasks = ["build", "copy"]
+
+[tasks.ungrouped]
+label = "Ungrouped"
+command = ["true"]
+
+[tasks.unit-tests]
+label = "Unit tests"
+command = ["true"]
+
+[tasks.build]
+label = "Build"
+command = ["true"]
+
+[tasks.copy]
+label = "Copy"
+deps = ["build"]
+command = ["true"]
+"#;
+
+const FLAGGED_TASK_FILE: &str = r#"
+[settings]
+default_group = "test"
+
+[flags.commit]
+short = "c"
+help = "Commit the changes"
+
+[flags.all]
+short = "a"
+help = "Run everything"
+implies = ["web"]
+
+[flags.web]
+short = "w"
+help = "Run the web tests"
+
+[groups.test]
+tasks = ["unit-tests", "web-tests"]
+
+[groups.update]
+tasks = ["upgrade", "commit-changes"]
+
+[tasks.unit-tests]
+label = "Unit tests"
+command = ["true"]
+
+[tasks.web-tests]
+label = "Web tests"
+when = "web"
+command = ["true"]
+
+[tasks.upgrade]
+label = "Upgrade"
+command = ["true"]
+
+[tasks.commit-changes]
+label = "Commit"
+when = "commit"
+deps = ["upgrade"]
+command = ["true"]
+"#;
+
 /// Temporary git repository with the task file at its root and a nested working directory.
 fn repository() -> TempTree {
     let tree = repository_with_tasks(TASK_FILE);
@@ -203,20 +319,6 @@ fn hands_the_run_over_to_the_project_runner() {
     );
 }
 
-/// Task file where `docs` should only run after `lint` when both run, and `lint` always fails.
-const AFTER_TASK_FILE: &str = r#"
-[[tasks]]
-id = "lint"
-label = "Lint"
-command = ["sh", "-c", "sleep 0.2; exit 1"]
-
-[[tasks]]
-id = "docs"
-label = "Docs"
-after = ["lint"]
-command = ["sh", "-c", "test ! -e started-docs && touch started-docs"]
-"#;
-
 #[test]
 fn selecting_a_task_does_not_pull_in_its_after_tasks() {
     let repository = repository_with_tasks(AFTER_TASK_FILE);
@@ -235,36 +337,6 @@ fn a_failed_after_task_does_not_block_the_task_waiting_for_it() {
     assert!(text.contains("FAIL  lint"), "{text}");
     assert!(text.contains("PASS  docs"), "{text}");
 }
-
-/// Hard prerequisites and soft ordering after a task that skips itself.
-const SKIPPED_PREREQUISITE_TASK_FILE: &str = r#"
-[[tasks]]
-id = "prepare"
-label = "Prepare"
-priority = 10
-skip_if_missing = "cli-tools-xtask-test-missing-prerequisite-8pkw"
-command = ["sh", "-c", "exit 1"]
-
-[[tasks]]
-id = "hard"
-label = "Hard dependent"
-priority = 1
-deps = ["prepare"]
-command = ["sh", "-c", "exit 0"]
-
-[[tasks]]
-id = "transitive"
-label = "Transitive dependent"
-deps = ["hard"]
-command = ["sh", "-c", "exit 0"]
-
-[[tasks]]
-id = "soft"
-label = "Soft dependent"
-priority = 1
-after = ["prepare"]
-command = ["sh", "-c", "exit 0"]
-"#;
 
 /// Skipping a hard prerequisite blocks its dependents but releases soft ordering.
 #[cfg(unix)]
@@ -422,35 +494,6 @@ command = ["true"]
     assert!(output.status.success(), "{output:?}");
     assert!(stdout(&output).contains("fmt (1 task):"));
 }
-
-const GROUPED_TASK_FILE: &str = r#"
-[settings]
-default_group = "test"
-
-[groups.test]
-tasks = ["unit-tests", "build"]
-
-[groups.install]
-help = "Build and install the binaries"
-tasks = ["build", "copy"]
-
-[tasks.ungrouped]
-label = "Ungrouped"
-command = ["true"]
-
-[tasks.unit-tests]
-label = "Unit tests"
-command = ["true"]
-
-[tasks.build]
-label = "Build"
-command = ["true"]
-
-[tasks.copy]
-label = "Copy"
-deps = ["build"]
-command = ["true"]
-"#;
 
 /// IDs of the enabled tasks listed by `xtask list` with the given extra arguments.
 fn listed_task_ids(directory: &Path, args: &[&str]) -> Vec<String> {
@@ -611,49 +654,6 @@ fn help_for_an_unknown_name_fails() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
 }
-
-const FLAGGED_TASK_FILE: &str = r#"
-[settings]
-default_group = "test"
-
-[flags.commit]
-short = "c"
-help = "Commit the changes"
-
-[flags.all]
-short = "a"
-help = "Run everything"
-implies = ["web"]
-
-[flags.web]
-short = "w"
-help = "Run the web tests"
-
-[groups.test]
-tasks = ["unit-tests", "web-tests"]
-
-[groups.update]
-tasks = ["upgrade", "commit-changes"]
-
-[tasks.unit-tests]
-label = "Unit tests"
-command = ["true"]
-
-[tasks.web-tests]
-label = "Web tests"
-when = "web"
-command = ["true"]
-
-[tasks.upgrade]
-label = "Upgrade"
-command = ["true"]
-
-[tasks.commit-changes]
-label = "Commit"
-when = "commit"
-deps = ["upgrade"]
-command = ["true"]
-"#;
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()

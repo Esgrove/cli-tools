@@ -80,6 +80,11 @@ pub fn help_commands(task_file: &TaskFile, names: &[String]) -> Result<Vec<clap:
         .collect()
 }
 
+/// A section heading line in the help header style.
+pub fn heading(text: &str, header: Style) -> String {
+    format!("{header}{text}{header:#}\n")
+}
+
 /// `argv` without `-h`, `--help`, and the `h` of grouped short flags such as `-ch`.
 ///
 /// Option values and everything after `--` are kept as they are.
@@ -324,11 +329,6 @@ fn step_line(step: &CommandStepConfig) -> String {
         let _ = write!(line, "  (in {cwd})");
     }
     line
-}
-
-/// A section heading line in the help header style.
-pub fn heading(text: &str, header: Style) -> String {
-    format!("{header}{text}{header:#}\n")
 }
 
 #[cfg(test)]

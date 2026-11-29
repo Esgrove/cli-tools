@@ -25,18 +25,6 @@ const FINITE_VERB_MARKERS: &[&str] = &[
     "must", "does", "do", "did",
 ];
 
-/// Punctuation, sentence-starting capitalization, and whether a new sentence starts, for a dash rewrite.
-struct DashRewrite {
-    /// Punctuation that replaces the dash, or `None` when the dash is dropped without a replacement.
-    punctuation: Option<char>,
-    /// Capitalized core of the token after the dash, when the rewrite starts a new sentence with it.
-    capitalized_core: Option<String>,
-    /// Whether the rewrite starts a new sentence after the dash.
-    starts_new_sentence: bool,
-    /// Reason the dash is left for a person to reword, when it cannot be rewritten automatically.
-    unfixable: Option<&'static str>,
-}
-
 /// A run of tokens that is reflowed as one unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment<'text> {
@@ -48,6 +36,18 @@ pub struct Segment<'text> {
     pub modified: bool,
     /// Index of the single paragraph line the segment came from, when it covers exactly one line.
     pub source_line: Option<usize>,
+}
+
+/// Punctuation, sentence-starting capitalization, and whether a new sentence starts, for a dash rewrite.
+struct DashRewrite {
+    /// Punctuation that replaces the dash, or `None` when the dash is dropped without a replacement.
+    punctuation: Option<char>,
+    /// Capitalized core of the token after the dash, when the rewrite starts a new sentence with it.
+    capitalized_core: Option<String>,
+    /// Whether the rewrite starts a new sentence after the dash.
+    starts_new_sentence: bool,
+    /// Reason the dash is left for a person to reword, when it cannot be rewritten automatically.
+    unfixable: Option<&'static str>,
 }
 
 /// Group paragraph lines into segments, joining lines that end mid-clause.
@@ -130,33 +130,6 @@ pub(super) fn build_segments<'text>(
     (segments, violations)
 }
 
-/// Whether a list item is short enough for all of its prose to sit on the one line the marker starts.
-///
-/// A list reads best when one item is one line,
-/// so the sentences of an item that fits there are joined rather than left on lines of their own.
-/// The width they have to fit is the comfortable one the formatter lays its own lines out to,
-/// not the limit, so an item is only joined when the line it becomes has room left in it.
-/// A hard break in the middle of an item is the author asking for the lines, so such an item is left alone.
-fn list_item_fits_on_one_line(paragraph: &Paragraph, options: &FormatOptions) -> bool {
-    if !paragraph.list_item || !options.rules.mid_clause_break || paragraph.lines.len() < 2 {
-        return false;
-    }
-    if paragraph
-        .hard_breaks
-        .iter()
-        .take(paragraph.lines.len() - 1)
-        .any(|hard_break| *hard_break != HardBreak::None)
-    {
-        return false;
-    }
-    let budget = options
-        .max_width
-        .saturating_sub(prefix_width(&paragraph.first_prefix, options.tab_width));
-    // One space joins each pair of lines, which is what the reflow does with them too.
-    let joined = paragraph.lines.iter().map(|line| line.chars().count()).sum::<usize>() + paragraph.lines.len() - 1;
-    joined <= comfortable_fill(budget)
-}
-
 /// Apply the semicolon and em dash rewrites to all segments.
 ///
 /// Semicolons run before dashes so sentence boundaries introduced by semicolon rewrites are visible
@@ -206,6 +179,33 @@ pub(super) fn merge_changed_sentences(segments: &mut Vec<Segment>, options: &For
         }
     }
     *segments = merged;
+}
+
+/// Whether a list item is short enough for all of its prose to sit on the one line the marker starts.
+///
+/// A list reads best when one item is one line,
+/// so the sentences of an item that fits there are joined rather than left on lines of their own.
+/// The width they have to fit is the comfortable one the formatter lays its own lines out to,
+/// not the limit, so an item is only joined when the line it becomes has room left in it.
+/// A hard break in the middle of an item is the author asking for the lines, so such an item is left alone.
+fn list_item_fits_on_one_line(paragraph: &Paragraph, options: &FormatOptions) -> bool {
+    if !paragraph.list_item || !options.rules.mid_clause_break || paragraph.lines.len() < 2 {
+        return false;
+    }
+    if paragraph
+        .hard_breaks
+        .iter()
+        .take(paragraph.lines.len() - 1)
+        .any(|hard_break| *hard_break != HardBreak::None)
+    {
+        return false;
+    }
+    let budget = options
+        .max_width
+        .saturating_sub(prefix_width(&paragraph.first_prefix, options.tab_width));
+    // One space joins each pair of lines, which is what the reflow does with them too.
+    let joined = paragraph.lines.iter().map(|line| line.chars().count()).sum::<usize>() + paragraph.lines.len() - 1;
+    joined <= comfortable_fill(budget)
 }
 
 /// Whether a dash ends the first segment or starts the second.

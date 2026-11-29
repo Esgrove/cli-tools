@@ -115,67 +115,6 @@ impl<'a> Docstring<'a> {
     }
 }
 
-/// Find the first unescaped occurrence of `quote` (three identical quote chars) in `text`.
-///
-/// An odd run of immediately preceding backslashes escapes the first quote, even in raw Python strings.
-fn find_unescaped_triple_quote(text: &str, quote: &str) -> Option<usize> {
-    let mut search_from = 0;
-    while let Some(relative) = text.get(search_from..)?.find(quote) {
-        let offset = search_from + relative;
-        if !is_escaped_at(text, offset) {
-            return Some(offset);
-        }
-        search_from = offset + 1;
-    }
-    None
-}
-
-/// Whether the byte at `offset` is preceded by an odd number of backslashes.
-fn is_escaped_at(text: &str, offset: usize) -> bool {
-    let backslashes = text
-        .get(..offset)
-        .unwrap_or_default()
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'\\')
-        .count();
-    backslashes % 2 == 1
-}
-
-/// Strip a Python `#` comment from `line` without cutting through `#` inside string literals.
-fn strip_python_comment<'a>(line: &'a str, line_index: usize, scan: &LineScan) -> &'a str {
-    if line_index == 0 && line.starts_with("#!") {
-        return "";
-    }
-    let end = scan.comment_start_at(line_index).unwrap_or(line.len());
-    line.get(..end).unwrap_or(line).trim_end()
-}
-
-/// Whether line `index` starts a statement rather than continuing an expression from the code above it.
-///
-/// Blank lines and comment lines are passed over.
-/// A file start, a block opener ending in a colon, and a complete statement all start a new statement.
-/// Implicit string concatenation (previous code ending in `"` or `'`) does not start a docstring.
-fn starts_statement(lines: &[&str], index: usize, scan: &LineScan) -> bool {
-    let previous_code = lines
-        .get(..index)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(line_index, line)| strip_python_comment(line, line_index, scan))
-        .find(|code| !code.trim_start().is_empty());
-    previous_code.is_none_or(|code| !code.ends_with(EXPRESSION_CONTINUATIONS) && !code.ends_with(['"', '\'']))
-}
-
-/// Whether the line could open a docstring, checked before running `RE_DOCSTRING_OPEN`.
-///
-/// A docstring opener starts with a string prefix or a quote after its indentation,
-/// so most code lines are ruled out by their first visible character.
-fn may_open_docstring(line: &str) -> bool {
-    line.trim_start().starts_with(['"', '\'', 'r', 'R', 'u', 'U'])
-}
-
 /// Build the replacement line pairs that move docstring quotes sharing a line with prose onto their own line.
 ///
 /// Returns one entry per input line, `Some((first_line, second_line))` for the lines to split,
@@ -279,6 +218,67 @@ pub(super) fn docstring_contents<'a>(lines: &[&'a str], docstring: &Docstring<'a
         );
     }
     contents
+}
+
+/// Find the first unescaped occurrence of `quote` (three identical quote chars) in `text`.
+///
+/// An odd run of immediately preceding backslashes escapes the first quote, even in raw Python strings.
+fn find_unescaped_triple_quote(text: &str, quote: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(relative) = text.get(search_from..)?.find(quote) {
+        let offset = search_from + relative;
+        if !is_escaped_at(text, offset) {
+            return Some(offset);
+        }
+        search_from = offset + 1;
+    }
+    None
+}
+
+/// Whether the byte at `offset` is preceded by an odd number of backslashes.
+fn is_escaped_at(text: &str, offset: usize) -> bool {
+    let backslashes = text
+        .get(..offset)
+        .unwrap_or_default()
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'\\')
+        .count();
+    backslashes % 2 == 1
+}
+
+/// Strip a Python `#` comment from `line` without cutting through `#` inside string literals.
+fn strip_python_comment<'a>(line: &'a str, line_index: usize, scan: &LineScan) -> &'a str {
+    if line_index == 0 && line.starts_with("#!") {
+        return "";
+    }
+    let end = scan.comment_start_at(line_index).unwrap_or(line.len());
+    line.get(..end).unwrap_or(line).trim_end()
+}
+
+/// Whether line `index` starts a statement rather than continuing an expression from the code above it.
+///
+/// Blank lines and comment lines are passed over.
+/// A file start, a block opener ending in a colon, and a complete statement all start a new statement.
+/// Implicit string concatenation (previous code ending in `"` or `'`) does not start a docstring.
+fn starts_statement(lines: &[&str], index: usize, scan: &LineScan) -> bool {
+    let previous_code = lines
+        .get(..index)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(line_index, line)| strip_python_comment(line, line_index, scan))
+        .find(|code| !code.trim_start().is_empty());
+    previous_code.is_none_or(|code| !code.ends_with(EXPRESSION_CONTINUATIONS) && !code.ends_with(['"', '\'']))
+}
+
+/// Whether the line could open a docstring, checked before running `RE_DOCSTRING_OPEN`.
+///
+/// A docstring opener starts with a string prefix or a quote after its indentation,
+/// so most code lines are ruled out by their first visible character.
+fn may_open_docstring(line: &str) -> bool {
+    line.trim_start().starts_with(['"', '\'', 'r', 'R', 'u', 'U'])
 }
 
 /// Whether the whole docstring ends up on one line once the prose is reflowed.

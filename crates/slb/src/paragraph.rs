@@ -1,31 +1,5 @@
 //! Markdown hard break markers and the paragraph built from a run of prose lines.
 
-/// Intentional hard line break marker at the end of a Markdown line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HardBreak {
-    /// No hard break.
-    #[default]
-    None,
-    /// Two or more trailing spaces.
-    Spaces,
-    /// A trailing backslash.
-    Backslash,
-}
-
-/// A region of a text buffer, either copied verbatim or reflowed as a prose paragraph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Region {
-    /// Lines copied without changes, given as a zero based half open line index range.
-    Verbatim {
-        /// First line index.
-        start: usize,
-        /// One past the last line index.
-        end: usize,
-    },
-    /// A paragraph of prose that may be reflowed.
-    Paragraph(Paragraph),
-}
-
 /// A run of prose lines sharing one prefix.
 ///
 /// The lines own their text although they are always cut from the text buffer.
@@ -56,16 +30,30 @@ pub struct Paragraph {
     pub hard_breaks: Vec<HardBreak>,
 }
 
-impl HardBreak {
-    /// Marker text appended to the end of a line.
-    #[must_use]
-    pub const fn marker(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Spaces => "  ",
-            Self::Backslash => "\\",
-        }
-    }
+/// Intentional hard line break marker at the end of a Markdown line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HardBreak {
+    /// No hard break.
+    #[default]
+    None,
+    /// Two or more trailing spaces.
+    Spaces,
+    /// A trailing backslash.
+    Backslash,
+}
+
+/// A region of a text buffer, either copied verbatim or reflowed as a prose paragraph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Region {
+    /// Lines copied without changes, given as a zero based half open line index range.
+    Verbatim {
+        /// First line index.
+        start: usize,
+        /// One past the last line index.
+        end: usize,
+    },
+    /// A paragraph of prose that may be reflowed.
+    Paragraph(Paragraph),
 }
 
 impl Paragraph {
@@ -76,6 +64,18 @@ impl Paragraph {
             &self.first_prefix
         } else {
             &self.rest_prefix
+        }
+    }
+}
+
+impl HardBreak {
+    /// Marker text appended to the end of a line.
+    #[must_use]
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Spaces => "  ",
+            Self::Backslash => "\\",
         }
     }
 }

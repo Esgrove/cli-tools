@@ -14,6 +14,131 @@ use crate::observer::SubtitleMatchProblem;
 use crate::options::{ConvertOptions, SortOrder, TARGET_EXTENSION};
 use crate::stats::ConversionStats;
 
+/// Information about a video file from ffprobe
+#[derive(Debug, Clone)]
+pub struct VideoInfo {
+    /// Video codec name (e.g., "hevc", "h264")
+    pub codec: String,
+    /// Video bitrate in kbps
+    pub bitrate_kbps: u64,
+    /// File size in bytes
+    pub size_bytes: u64,
+    /// Duration in seconds
+    pub duration: f64,
+    /// Displayed video width in pixels, after applying the stream rotation
+    pub width: u32,
+    /// Displayed video height in pixels, after applying the stream rotation
+    pub height: u32,
+    /// Framerate in frames per second
+    pub frames_per_second: f64,
+    /// Video bit depth per color channel.
+    pub bit_depth: u8,
+    /// Warning message from ffprobe stderr (if any)
+    pub warning: Option<String>,
+}
+
+/// Filter options for video file analysis.
+#[derive(Debug, Clone, Copy)]
+pub struct AnalysisFilter {
+    /// Minimum bitrate threshold.
+    pub min_bitrate: MinimumBitrate,
+    /// Maximum bitrate threshold in kbps.
+    pub max_bitrate: Option<u64>,
+    /// Minimum duration threshold in seconds.
+    pub min_duration: Option<f64>,
+    /// Maximum duration threshold in seconds.
+    pub max_duration: Option<f64>,
+    /// Minimum resolution. Both width and height must be at least this many pixels.
+    pub min_resolution: Option<u32>,
+    /// Whether to overwrite existing output files.
+    pub overwrite: bool,
+}
+
+/// A video file with its path and parsed name components.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VideoFile {
+    /// Full path of the video file.
+    pub path: PathBuf,
+    /// File name without the extension.
+    pub name: String,
+    /// Lowercase file extension without the dot.
+    pub extension: String,
+    /// File size in bytes, captured from filesystem metadata during discovery.
+    /// Used for scan cache lookups without additional `stat()` calls.
+    pub size_bytes: u64,
+}
+
+/// Result of running ffprobe on a cache miss,
+/// bundling everything needed to write the result back to the scan cache and continue with analysis.
+pub struct VideoInfoCache {
+    /// Classification result for the file.
+    pub result: AnalysisResult,
+    /// Original file path, kept separately
+    /// so the caller can write the cache entry without digging into the `AnalysisResult` enum.
+    pub path: PathBuf,
+    /// `VideoInfo` from ffprobe to persist in the scan cache.
+    /// `None` only when ffprobe itself failed.
+    pub info: Option<VideoInfo>,
+}
+
+/// A video file with its analyzed info, ready for processing.
+#[derive(Debug)]
+pub struct ProcessableFile {
+    /// The input video file.
+    pub file: VideoFile,
+    /// Analyzed metadata of the input.
+    pub info: VideoInfo,
+    /// Path the processed output is written to.
+    pub output_path: PathBuf,
+    /// Subtitle sidecars embedded into a movie mode output.
+    pub subtitle_files: Vec<SubtitleFile>,
+    /// Whether the file is processed in movie mode, keeping subtitles and chapters and using a higher quality.
+    pub movie_mode: bool,
+}
+
+/// A subtitle sidecar file that can be embedded into a movie-mode output file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFile {
+    pub path: PathBuf,
+    pub extension: String,
+    pub paired_sub_path: Option<PathBuf>,
+}
+
+/// Output from the analysis phase.
+#[derive(Debug, Default)]
+pub struct AnalysisOutput {
+    /// Files that need full conversion (non-HEVC to HEVC).
+    pub conversions: Vec<ProcessableFile>,
+    /// Files that need remuxing (target codec but wrong container).
+    pub remuxes: Vec<ProcessableFile>,
+    /// Files that need to be renamed (target codec MP4 without codec suffix).
+    pub renames: Vec<ProcessableFile>,
+    /// Files that only need external subtitle sidecars muxed in.
+    pub subtitle_muxes: Vec<ProcessableFile>,
+}
+
+/// Sorting operations for a slice of processable files.
+pub trait ProcessableFileSliceExt {
+    /// Sort processable files according to the specified sort order.
+    fn sort_by_order(&mut self, sort_order: SortOrder);
+}
+
+/// A known video file with the normalized title tokens of its stem.
+struct TokenizedVideo<'video> {
+    /// The video file the tokens belong to.
+    video_file: &'video VideoFile,
+    /// Normalized title tokens of the video file stem.
+    tokens: Vec<String>,
+}
+
+/// A video file with its subtitle match score.
+struct ScoredVideo<'video> {
+    /// Match score of the subtitle against this video.
+    score: usize,
+    /// The scored video file.
+    video_file: &'video VideoFile,
+}
+
 /// Codec used in output filenames to identify the video codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -85,231 +210,6 @@ pub enum AnalysisResult {
     NeedsSubtitleMux(ProcessableFile),
     /// File should be skipped
     Skip { file: VideoFile, reason: SkipReason },
-}
-
-/// Information about a video file from ffprobe
-#[derive(Debug, Clone)]
-pub struct VideoInfo {
-    /// Video codec name (e.g., "hevc", "h264")
-    pub codec: String,
-    /// Video bitrate in kbps
-    pub bitrate_kbps: u64,
-    /// File size in bytes
-    pub size_bytes: u64,
-    /// Duration in seconds
-    pub duration: f64,
-    /// Displayed video width in pixels, after applying the stream rotation
-    pub width: u32,
-    /// Displayed video height in pixels, after applying the stream rotation
-    pub height: u32,
-    /// Framerate in frames per second
-    pub frames_per_second: f64,
-    /// Video bit depth per color channel.
-    pub bit_depth: u8,
-    /// Warning message from ffprobe stderr (if any)
-    pub warning: Option<String>,
-}
-
-/// Filter options for video file analysis.
-#[derive(Debug, Clone, Copy)]
-pub struct AnalysisFilter {
-    /// Minimum bitrate threshold.
-    pub min_bitrate: MinimumBitrate,
-    /// Maximum bitrate threshold in kbps.
-    pub max_bitrate: Option<u64>,
-    /// Minimum duration threshold in seconds.
-    pub min_duration: Option<f64>,
-    /// Maximum duration threshold in seconds.
-    pub max_duration: Option<f64>,
-    /// Minimum resolution. Both width and height must be at least this many pixels.
-    pub min_resolution: Option<u32>,
-    /// Whether to overwrite existing output files.
-    pub overwrite: bool,
-}
-
-/// A video file with its path and parsed name components.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct VideoFile {
-    pub path: PathBuf,
-    pub name: String,
-    pub extension: String,
-    /// File size in bytes, captured from filesystem metadata during discovery.
-    /// Used for scan cache lookups without additional `stat()` calls.
-    pub size_bytes: u64,
-}
-
-/// Result of running ffprobe on a cache miss,
-/// bundling everything needed to write the result back to the scan cache and continue with analysis.
-pub struct VideoInfoCache {
-    /// Classification result for the file.
-    pub result: AnalysisResult,
-    /// Original file path, kept separately
-    /// so the caller can write the cache entry without digging into the `AnalysisResult` enum.
-    pub path: PathBuf,
-    /// `VideoInfo` from ffprobe to persist in the scan cache.
-    /// `None` only when ffprobe itself failed.
-    pub info: Option<VideoInfo>,
-}
-
-/// A video file with its analyzed info, ready for processing.
-#[derive(Debug)]
-pub struct ProcessableFile {
-    /// The input video file.
-    pub file: VideoFile,
-    /// Analyzed metadata of the input.
-    pub info: VideoInfo,
-    /// Path the processed output is written to.
-    pub output_path: PathBuf,
-    /// Subtitle sidecars embedded into a movie mode output.
-    pub subtitle_files: Vec<SubtitleFile>,
-    /// Whether the file is processed in movie mode, keeping subtitles and chapters and using a higher quality.
-    pub movie_mode: bool,
-}
-
-/// A subtitle sidecar file that can be embedded into a movie-mode output file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubtitleFile {
-    pub path: PathBuf,
-    pub extension: String,
-    pub paired_sub_path: Option<PathBuf>,
-}
-
-/// Output from the analysis phase.
-#[derive(Debug, Default)]
-pub struct AnalysisOutput {
-    /// Files that need full conversion (non-HEVC to HEVC).
-    pub conversions: Vec<ProcessableFile>,
-    /// Files that need remuxing (target codec but wrong container).
-    pub remuxes: Vec<ProcessableFile>,
-    /// Files that need to be renamed (target codec MP4 without codec suffix).
-    pub renames: Vec<ProcessableFile>,
-    /// Files that only need external subtitle sidecars muxed in.
-    pub subtitle_muxes: Vec<ProcessableFile>,
-}
-
-/// A known video file with the normalized title tokens of its stem.
-struct TokenizedVideo<'video> {
-    /// The video file the tokens belong to.
-    video_file: &'video VideoFile,
-    /// Normalized title tokens of the video file stem.
-    tokens: Vec<String>,
-}
-
-/// A video file with its subtitle match score.
-struct ScoredVideo<'video> {
-    /// Match score of the subtitle against this video.
-    score: usize,
-    /// The scored video file.
-    video_file: &'video VideoFile,
-}
-
-/// Sorting operations for a slice of processable files.
-pub trait ProcessableFileSliceExt {
-    /// Sort processable files according to the specified sort order.
-    fn sort_by_order(&mut self, sort_order: SortOrder);
-}
-
-impl Codec {
-    /// Get the string representation of this codec suffix.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::X265 => "x265",
-            Self::Av1 => "av1",
-        }
-    }
-
-    /// Get the regex that matches this codec suffix in filenames.
-    #[must_use]
-    pub fn regex(self) -> &'static Regex {
-        match self {
-            Self::X265 => &RE_X265,
-            Self::Av1 => &RE_AV1,
-        }
-    }
-}
-
-impl std::fmt::Display for Codec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::fmt::Display for SkipReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::AlreadyConverted => write!(f, "Already target codec in target container"),
-            Self::BitrateBelowThreshold { bitrate, threshold } => {
-                write!(f, "Bitrate {bitrate} kbps is below threshold {threshold} kbps")
-            }
-            Self::BitrateAboveThreshold { bitrate, threshold } => {
-                write!(f, "Bitrate {bitrate} kbps is above threshold {threshold} kbps")
-            }
-            Self::DurationBelowThreshold { duration, threshold } => {
-                write!(f, "Duration {duration:.1}s is below threshold {threshold:.1}s")
-            }
-            Self::DurationAboveThreshold { duration, threshold } => {
-                write!(f, "Duration {duration:.1}s is above threshold {threshold:.1}s")
-            }
-            Self::ResolutionBelowLimit { width, height, limit } => {
-                write!(f, "Resolution {width}x{height} is below minimum limit {limit}")
-            }
-            Self::OutputExists { path, .. } => {
-                write!(f, "Output file already exists: \"{}\"", path.display())
-            }
-            Self::OutputConflict { path } => {
-                write!(
-                    f,
-                    "Another file in this run has the same output: \"{}\"",
-                    path.display()
-                )
-            }
-            Self::FileMissing => write!(f, "File no longer exists"),
-            Self::AnalysisFailed { error } => {
-                write!(f, "Failed to analyze: {error}")
-            }
-        }
-    }
-}
-
-impl ProcessResult {
-    /// A successful conversion result with size statistics.
-    pub(crate) const fn converted(
-        original_size: u64,
-        original_bitrate_kbps: u64,
-        converted_size: u64,
-        output_bitrate_kbps: u64,
-    ) -> Self {
-        Self::Converted {
-            stats: ConversionStats::new(
-                original_size,
-                original_bitrate_kbps,
-                converted_size,
-                output_bitrate_kbps,
-            ),
-        }
-    }
-}
-
-impl std::fmt::Display for ProcessingOutcome {
-    /// Format the reason processing stopped. `Completed` formats as an empty string.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Completed => Ok(()),
-            Self::Aborted => f.write_str("Aborted by user"),
-            Self::OutOfDiskSpace => f.write_str("Stopped: not enough free disk space"),
-        }
-    }
-}
-
-impl AnalysisResult {
-    /// Create a skipped analysis result for a file that could not be analyzed.
-    pub(crate) const fn analysis_failed(file: VideoFile, error: String) -> Self {
-        Self::Skip {
-            file,
-            reason: SkipReason::AnalysisFailed { error },
-        }
-    }
 }
 
 impl VideoInfo {
@@ -580,20 +480,6 @@ impl std::fmt::Display for VideoInfo {
     }
 }
 
-impl From<&ConvertOptions> for AnalysisFilter {
-    /// Create analysis filters from the run options.
-    fn from(options: &ConvertOptions) -> Self {
-        Self {
-            min_bitrate: options.min_bitrate,
-            max_bitrate: options.max_bitrate,
-            min_duration: options.min_duration,
-            max_duration: options.max_duration,
-            min_resolution: options.min_resolution,
-            overwrite: options.overwrite,
-        }
-    }
-}
-
 impl VideoFile {
     /// Create a new `VideoFile` from a path and pre-fetched file size.
     #[must_use]
@@ -771,6 +657,46 @@ impl ProcessableFile {
     }
 }
 
+impl SubtitleFile {
+    /// Create a subtitle sidecar file from a path and optional paired `.sub` file.
+    pub(crate) fn new(path: &Path, paired_sub_path: Option<PathBuf>) -> Self {
+        Self {
+            path: path.to_owned(),
+            extension: cli_tools_common::path_to_file_extension_string(path),
+            paired_sub_path,
+        }
+    }
+
+    /// Infer a supported movie subtitle language from the trailing filename qualifiers.
+    pub(crate) fn language(&self) -> Option<&'static str> {
+        let stem = self.path.file_stem()?.to_str()?;
+        for qualifier in stem.rsplit(|character: char| !character.is_alphanumeric()) {
+            match qualifier.to_ascii_lowercase().as_str() {
+                "eng" | "english" => return Some("eng"),
+                "fin" | "finnish" | "suomi" => return Some("fin"),
+                "swe" | "swedish" | "svenska" => return Some("swe"),
+                "" | "cc" | "forced" | "sdh" | "sub" | "subs" | "subtitle" | "subtitles" => (),
+                _ => break,
+            }
+        }
+        None
+    }
+
+    /// Return all sidecar paths that should be removed after successful muxing.
+    pub(crate) fn paths_to_delete(&self) -> Vec<&Path> {
+        let mut paths = vec![self.path.as_path()];
+        if let Some(path) = &self.paired_sub_path {
+            paths.push(path.as_path());
+        }
+        paths
+    }
+
+    /// Return true when the extension is a supported external subtitle format.
+    pub(crate) fn is_supported_extension(extension: &str) -> bool {
+        matches!(extension, "idx" | "srt" | "sub")
+    }
+}
+
 impl ProcessableFileSliceExt for [ProcessableFile] {
     #[inline]
     fn sort_by_order(&mut self, sort_order: SortOrder) {
@@ -833,43 +759,120 @@ impl ProcessableFileSliceExt for [ProcessableFile] {
     }
 }
 
-impl SubtitleFile {
-    /// Create a subtitle sidecar file from a path and optional paired `.sub` file.
-    pub(crate) fn new(path: &Path, paired_sub_path: Option<PathBuf>) -> Self {
-        Self {
-            path: path.to_owned(),
-            extension: cli_tools_common::path_to_file_extension_string(path),
-            paired_sub_path,
+impl Codec {
+    /// Get the string representation of this codec suffix.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X265 => "x265",
+            Self::Av1 => "av1",
         }
     }
 
-    /// Return true when the extension is a supported external subtitle format.
-    pub(crate) fn is_supported_extension(extension: &str) -> bool {
-        matches!(extension, "idx" | "srt" | "sub")
+    /// Get the regex that matches this codec suffix in filenames.
+    #[must_use]
+    pub fn regex(self) -> &'static Regex {
+        match self {
+            Self::X265 => &RE_X265,
+            Self::Av1 => &RE_AV1,
+        }
     }
+}
 
-    /// Infer a supported movie subtitle language from the trailing filename qualifiers.
-    pub(crate) fn language(&self) -> Option<&'static str> {
-        let stem = self.path.file_stem()?.to_str()?;
-        for qualifier in stem.rsplit(|character: char| !character.is_alphanumeric()) {
-            match qualifier.to_ascii_lowercase().as_str() {
-                "eng" | "english" => return Some("eng"),
-                "fin" | "finnish" | "suomi" => return Some("fin"),
-                "swe" | "swedish" | "svenska" => return Some("swe"),
-                "" | "cc" | "forced" | "sdh" | "sub" | "subs" | "subtitle" | "subtitles" => (),
-                _ => break,
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyConverted => write!(f, "Already target codec in target container"),
+            Self::BitrateBelowThreshold { bitrate, threshold } => {
+                write!(f, "Bitrate {bitrate} kbps is below threshold {threshold} kbps")
+            }
+            Self::BitrateAboveThreshold { bitrate, threshold } => {
+                write!(f, "Bitrate {bitrate} kbps is above threshold {threshold} kbps")
+            }
+            Self::DurationBelowThreshold { duration, threshold } => {
+                write!(f, "Duration {duration:.1}s is below threshold {threshold:.1}s")
+            }
+            Self::DurationAboveThreshold { duration, threshold } => {
+                write!(f, "Duration {duration:.1}s is above threshold {threshold:.1}s")
+            }
+            Self::ResolutionBelowLimit { width, height, limit } => {
+                write!(f, "Resolution {width}x{height} is below minimum limit {limit}")
+            }
+            Self::OutputExists { path, .. } => {
+                write!(f, "Output file already exists: \"{}\"", path.display())
+            }
+            Self::OutputConflict { path } => {
+                write!(
+                    f,
+                    "Another file in this run has the same output: \"{}\"",
+                    path.display()
+                )
+            }
+            Self::FileMissing => write!(f, "File no longer exists"),
+            Self::AnalysisFailed { error } => {
+                write!(f, "Failed to analyze: {error}")
             }
         }
-        None
     }
+}
 
-    /// Return all sidecar paths that should be removed after successful muxing.
-    pub(crate) fn paths_to_delete(&self) -> Vec<&Path> {
-        let mut paths = vec![self.path.as_path()];
-        if let Some(path) = &self.paired_sub_path {
-            paths.push(path.as_path());
+impl ProcessResult {
+    /// A successful conversion result with size statistics.
+    pub(crate) const fn converted(
+        original_size: u64,
+        original_bitrate_kbps: u64,
+        converted_size: u64,
+        output_bitrate_kbps: u64,
+    ) -> Self {
+        Self::Converted {
+            stats: ConversionStats::new(
+                original_size,
+                original_bitrate_kbps,
+                converted_size,
+                output_bitrate_kbps,
+            ),
         }
-        paths
+    }
+}
+
+impl std::fmt::Display for ProcessingOutcome {
+    /// Format the reason processing stopped. `Completed` formats as an empty string.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Completed => Ok(()),
+            Self::Aborted => f.write_str("Aborted by user"),
+            Self::OutOfDiskSpace => f.write_str("Stopped: not enough free disk space"),
+        }
+    }
+}
+
+impl AnalysisResult {
+    /// Create a skipped analysis result for a file that could not be analyzed.
+    pub(crate) const fn analysis_failed(file: VideoFile, error: String) -> Self {
+        Self::Skip {
+            file,
+            reason: SkipReason::AnalysisFailed { error },
+        }
+    }
+}
+
+impl From<&ConvertOptions> for AnalysisFilter {
+    /// Create analysis filters from the run options.
+    fn from(options: &ConvertOptions) -> Self {
+        Self {
+            min_bitrate: options.min_bitrate,
+            max_bitrate: options.max_bitrate,
+            min_duration: options.min_duration,
+            max_duration: options.max_duration,
+            min_resolution: options.min_resolution,
+            overwrite: options.overwrite,
+        }
     }
 }
 

@@ -55,19 +55,6 @@ const WAIT_INTERVAL: Duration = Duration::from_millis(500);
 /// Event loop pump slice so menu and status updates stay responsive without busy-spinning.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Commands sent from the UI event loop to the background IPC worker thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkerCommand {
-    /// Launch the daemon process.
-    Start,
-    /// Send a Stop IPC request to the running daemon.
-    Stop,
-    /// Send a Rescan IPC request to the running daemon.
-    Rescan,
-    /// Shut down the background worker thread.
-    Shutdown,
-}
-
 /// Holds references to menu items that need dynamic state updates.
 struct MenuItems {
     status: MenuItem,
@@ -93,6 +80,19 @@ struct IpcWorkerHandle {
     command_sender: Sender<WorkerCommand>,
     /// Receives daemon status snapshots polled by the worker thread.
     status_receiver: Receiver<DaemonStatus>,
+}
+
+/// Commands sent from the UI event loop to the background IPC worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerCommand {
+    /// Launch the daemon process.
+    Start,
+    /// Send a Stop IPC request to the running daemon.
+    Stop,
+    /// Send a Rescan IPC request to the running daemon.
+    Rescan,
+    /// Shut down the background worker thread.
+    Shutdown,
 }
 
 /// Run the tray application on the platform-native event loop.

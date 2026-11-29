@@ -9,16 +9,6 @@ use serde::Deserialize;
 
 use crate::VideoStatsArgs;
 
-/// Config from the `[video_stats]` section of the user config file.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VideoStatsConfig {
-    #[serde(default)]
-    recurse: bool,
-    #[serde(default)]
-    verbose: bool,
-}
-
 /// Final config combined from CLI arguments and user config file.
 #[derive(Debug)]
 pub struct Config {
@@ -32,24 +22,14 @@ pub struct Config {
     pub(crate) verbose: bool,
 }
 
-impl VideoStatsConfig {
-    /// Try to read user config from the file if it exists.
-    /// Otherwise, fall back to default config.
-    ///
-    /// # Errors
-    /// Returns an error if config file exists but cannot be read or parsed.
-    fn get_user_config() -> Result<Self> {
-        cli_tools_common::load_user_config_section("video_stats")
-    }
-
-    /// Parse config from a TOML string.
-    ///
-    /// # Errors
-    /// Returns an error if the TOML string is invalid.
-    #[cfg(test)]
-    fn from_toml_str(toml_str: &str) -> Result<Self> {
-        cli_tools_common::parse_user_config_section(toml_str, "video_stats")
-    }
+/// Config from the `[video_stats]` section of the user config file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VideoStatsConfig {
+    #[serde(default)]
+    recurse: bool,
+    #[serde(default)]
+    verbose: bool,
 }
 
 impl Config {
@@ -70,6 +50,26 @@ impl Config {
             no_cache: args.no_cache,
             verbose: args.verbose || user_config.verbose,
         })
+    }
+}
+
+impl VideoStatsConfig {
+    /// Try to read user config from the file if it exists.
+    /// Otherwise, fall back to default config.
+    ///
+    /// # Errors
+    /// Returns an error if config file exists but cannot be read or parsed.
+    fn get_user_config() -> Result<Self> {
+        cli_tools_common::load_user_config_section("video_stats")
+    }
+
+    /// Parse config from a TOML string.
+    ///
+    /// # Errors
+    /// Returns an error if the TOML string is invalid.
+    #[cfg(test)]
+    fn from_toml_str(toml_str: &str) -> Result<Self> {
+        cli_tools_common::parse_user_config_section(toml_str, "video_stats")
     }
 }
 

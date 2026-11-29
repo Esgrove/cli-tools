@@ -62,9 +62,6 @@ use crate::preset::ProjectTasks;
 /// Environment variable set when the generic binary hands a run over to a project runner.
 const DELEGATED_ENV: &str = "XTASK_DELEGATED";
 
-/// Computes the values of a variable once before the run, given the project root.
-type VariableProvider = dyn Fn(&Path) -> Result<Vec<String>> + Send + Sync;
-
 /// Configures and starts a task run.
 #[derive(Default)]
 pub struct Runner {
@@ -73,11 +70,23 @@ pub struct Runner {
     delegate: bool,
 }
 
+/// Computes the values of a variable once before the run, given the project root.
+type VariableProvider = dyn Fn(&Path) -> Result<Vec<String>> + Send + Sync;
+
 impl Runner {
     /// Create a runner without builtins.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hand the run over to the project runner named by `runner` in the task file's `[settings]`.
+    ///
+    /// The generic `xtask` binary enables this, so a project with builtins can still be run with plain `xtask`.
+    #[must_use]
+    pub const fn with_delegation(mut self) -> Self {
+        self.delegate = true;
+        self
     }
 
     /// Register a Rust implementation for tasks with `builtin = "<name>"`.
@@ -96,15 +105,6 @@ impl Runner {
         F: Fn(&Path) -> Result<Vec<String>> + Send + Sync + 'static,
     {
         self.variables.insert(name.into(), Arc::new(provider));
-        self
-    }
-
-    /// Hand the run over to the project runner named by `runner` in the task file's `[settings]`.
-    ///
-    /// The generic `xtask` binary enables this, so a project with builtins can still be run with plain `xtask`.
-    #[must_use]
-    pub const fn with_delegation(mut self) -> Self {
-        self.delegate = true;
         self
     }
 

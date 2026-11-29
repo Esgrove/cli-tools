@@ -17,66 +17,6 @@ use cli_tools_common::leading_whitespace;
 
 pub use super::looks_like_code::looks_like_code;
 
-/// Classification of one content line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LineClass {
-    /// Empty or whitespace only.
-    Blank,
-    /// Opens a fenced code block with the given marker character and length.
-    FenceOpen(char, usize),
-    /// Opens a fence inside a list item, with indentation measured through its marker and spacing.
-    ListFence(char, usize, usize),
-    /// Opens a math block.
-    MathFence,
-    /// Opens an HTML comment.
-    HtmlComment,
-    /// Starts an HTML block terminated by a blank line.
-    HtmlBlock,
-    /// Starts a preformatted HTML block terminated by a matching closing tag.
-    PreformattedHtml,
-    /// Starts a pipe table (header row followed by a table separator row).
-    Table,
-    /// Single verbatim line such as a heading, rule, table row, or link reference.
-    Verbatim,
-    /// Blockquote line.
-    Blockquote,
-    /// List item with the content starting at the given character column.
-    ListItem(usize),
-    /// A field or tag line that always starts a new paragraph.
-    Field,
-    /// Ordinary prose.
-    Text,
-}
-
-/// A place a paragraph was kept verbatim by a heuristic rather than by Markdown structure.
-///
-/// The paragraphs behind a fenced code block, a heading, a table,
-/// or a real list marker are meant to stay untouched, and skipping them is not worth a word.
-/// A paragraph skipped because a line merely looks like code, has aligned columns,
-/// or uses box drawing characters is different: the heuristic can be wrong,
-/// and a paragraph skipped this way produces no violation at all, so nothing else says it happened.
-/// A notice fills that gap without turning the skip into a violation of its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkipNotice {
-    /// Zero based index of the line the notice applies to.
-    pub line: usize,
-    /// Reason the paragraph was kept verbatim.
-    pub message: Cow<'static, str>,
-}
-
-/// Base prefix, start line, and document mode shared by every paragraph split from one run of lines.
-#[derive(Clone, Copy)]
-struct SplitContext<'a> {
-    /// Prefix prepended to every paragraph prefix, for example the comment marker.
-    base_prefix: &'a str,
-    /// Zero based index of the first line in the text buffer.
-    start_line: usize,
-    /// Whether this is the top level of a Markdown document.
-    is_document: bool,
-    /// Whether Markdown hard breaks are preserved in this container.
-    hard_breaks: bool,
-}
-
 /// Marker text that excludes the surrounding paragraph from formatting.
 pub const IGNORE_MARKER: &str = "slb-ignore";
 
@@ -172,6 +112,66 @@ static RE_FIELD: LazyLock<Regex> =
 /// Matches a run of aligned column spacing, such as the gap between a name and its description.
 static RE_ALIGNED_COLUMNS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\S\s{3,}\S").expect("Invalid aligned columns regex"));
+
+/// A place a paragraph was kept verbatim by a heuristic rather than by Markdown structure.
+///
+/// The paragraphs behind a fenced code block, a heading, a table,
+/// or a real list marker are meant to stay untouched, and skipping them is not worth a word.
+/// A paragraph skipped because a line merely looks like code, has aligned columns,
+/// or uses box drawing characters is different: the heuristic can be wrong,
+/// and a paragraph skipped this way produces no violation at all, so nothing else says it happened.
+/// A notice fills that gap without turning the skip into a violation of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipNotice {
+    /// Zero based index of the line the notice applies to.
+    pub line: usize,
+    /// Reason the paragraph was kept verbatim.
+    pub message: Cow<'static, str>,
+}
+
+/// Base prefix, start line, and document mode shared by every paragraph split from one run of lines.
+#[derive(Clone, Copy)]
+struct SplitContext<'a> {
+    /// Prefix prepended to every paragraph prefix, for example the comment marker.
+    base_prefix: &'a str,
+    /// Zero based index of the first line in the text buffer.
+    start_line: usize,
+    /// Whether this is the top level of a Markdown document.
+    is_document: bool,
+    /// Whether Markdown hard breaks are preserved in this container.
+    hard_breaks: bool,
+}
+
+/// Classification of one content line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineClass {
+    /// Empty or whitespace only.
+    Blank,
+    /// Opens a fenced code block with the given marker character and length.
+    FenceOpen(char, usize),
+    /// Opens a fence inside a list item, with indentation measured through its marker and spacing.
+    ListFence(char, usize, usize),
+    /// Opens a math block.
+    MathFence,
+    /// Opens an HTML comment.
+    HtmlComment,
+    /// Starts an HTML block terminated by a blank line.
+    HtmlBlock,
+    /// Starts a preformatted HTML block terminated by a matching closing tag.
+    PreformattedHtml,
+    /// Starts a pipe table (header row followed by a table separator row).
+    Table,
+    /// Single verbatim line such as a heading, rule, table row, or link reference.
+    Verbatim,
+    /// Blockquote line.
+    Blockquote,
+    /// List item with the content starting at the given character column.
+    ListItem(usize),
+    /// A field or tag line that always starts a new paragraph.
+    Field,
+    /// Ordinary prose.
+    Text,
+}
 
 /// Split content lines into verbatim regions and prose paragraphs.
 ///

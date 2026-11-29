@@ -42,6 +42,28 @@ static RE_BLOCK_SCALAR: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Invalid block scalar regex")
 });
 
+/// Result of scanning one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanResult {
+    /// State after the line.
+    pub state: ScanState,
+    /// Byte offset of a line comment marker following code, when found with certainty.
+    pub comment_start: Option<usize>,
+    /// Whether the scanner gave up on the line.
+    pub uncertain: bool,
+}
+
+/// Scanner position within a line.
+#[derive(Debug, Default)]
+pub(super) struct Cursor {
+    /// Index into the character vector.
+    pub(super) index: usize,
+    /// Whether an ambiguous construct prevents safe comment relocation.
+    pub(super) uncertain: bool,
+    /// Heredocs to enter after this line.
+    pub(super) pending_heredocs: VecDeque<Heredoc>,
+}
+
 /// How single quotes behave in a language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SingleQuote {
@@ -132,28 +154,6 @@ pub(super) enum LineChars<'a> {
     Decoded(&'a [(usize, char)]),
 }
 
-/// Result of scanning one line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanResult {
-    /// State after the line.
-    pub state: ScanState,
-    /// Byte offset of a line comment marker following code, when found with certainty.
-    pub comment_start: Option<usize>,
-    /// Whether the scanner gave up on the line.
-    pub uncertain: bool,
-}
-
-/// Scanner position within a line.
-#[derive(Debug, Default)]
-pub(super) struct Cursor {
-    /// Index into the character vector.
-    pub(super) index: usize,
-    /// Whether an ambiguous construct prevents safe comment relocation.
-    pub(super) uncertain: bool,
-    /// Heredocs to enter after this line.
-    pub(super) pending_heredocs: VecDeque<Heredoc>,
-}
-
 impl<'a> LineChars<'a> {
     /// View the line, decoding it into the buffer only when it has multibyte characters.
     pub(super) fn new(line: &'a str, buffer: &'a mut Vec<(usize, char)>) -> Self {
@@ -238,6 +238,14 @@ pub(super) fn opens_block_scalar(text: &str) -> bool {
     text.trim_end()
         .ends_with(|character: char| matches!(character, '|' | '>' | '-' | '+' | '1'..='9'))
         && RE_BLOCK_SCALAR.is_match(text)
+}
+
+/// Whether the remaining line at the character index starts with `needle`.
+pub(super) fn rest_starts_with(chars: LineChars<'_>, index: usize, needle: &str) -> bool {
+    needle
+        .chars()
+        .enumerate()
+        .all(|(offset, expected)| char_at(chars, index + offset) == Some(expected))
 }
 
 /// Scan the line character by character, starting in a state the line level checks left in place.
@@ -353,14 +361,6 @@ const fn significant_set<'a>(state: &ScanState, syntax: &'a StringSyntax) -> Opt
         | ScanState::InBlockScalar(_)
         | ScanState::Uncertain => None,
     }
-}
-
-/// Whether the remaining line at the character index starts with `needle`.
-pub(super) fn rest_starts_with(chars: LineChars<'_>, index: usize, needle: &str) -> bool {
-    needle
-        .chars()
-        .enumerate()
-        .all(|(offset, expected)| char_at(chars, index + offset) == Some(expected))
 }
 
 /// Handle states that apply to whole lines, returning the result when the line needs no scanning.

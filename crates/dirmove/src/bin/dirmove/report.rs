@@ -296,42 +296,6 @@ impl GroupingProgress for GroupingProgressBar {
     }
 }
 
-/// Print summary of what will be unpacked.
-fn print_unpack_summary(target_dir: &Path, info: &UnpackPlan, verbose: bool) {
-    let dir_display = path_to_string_relative(target_dir);
-    let file_count = info.file_moves.len();
-    let dir_count = info.directory_moves.len();
-
-    let mut counts = Vec::new();
-    if dir_count > 0 {
-        counts.push(format!("{dir_count} d"));
-    }
-    if file_count > 0 {
-        counts.push(format!("{file_count} f"));
-    }
-    let counts_str = if counts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", counts.join(", "))
-    };
-    let header = format!("Unpacking: {dir_display}{counts_str}");
-
-    print_magenta!("{}", header.bold());
-
-    for PlannedMove { source, target } in &info.directory_moves {
-        let src_display = get_relative_path_or_filename(source, target_dir);
-        let dst_display = get_relative_path_or_filename(target, target_dir);
-        println!("  {src_display} -> {dst_display}");
-    }
-    if verbose {
-        for PlannedMove { source, target } in &info.file_moves {
-            let src_display = get_relative_path_or_filename(source, target_dir);
-            let dst_display = get_relative_path_or_filename(target, target_dir);
-            println!("  {src_display} -> {dst_display}");
-        }
-    }
-}
-
 /// Print match groups with file counts, sorted by count descending.
 pub fn print_match_debug(matches: &HashMap<usize, Vec<FileMatch>>, directories: &[DirectoryInfo]) {
     eprintln!("Directory match groups:");
@@ -453,6 +417,42 @@ pub const fn directory_merge_confirmation_prompt(source_directory_count: usize) 
         "Merge directory to this directory?"
     } else {
         "Merge directories to this directory?"
+    }
+}
+
+/// Print summary of what will be unpacked.
+fn print_unpack_summary(target_dir: &Path, info: &UnpackPlan, verbose: bool) {
+    let dir_display = path_to_string_relative(target_dir);
+    let file_count = info.file_moves.len();
+    let dir_count = info.directory_moves.len();
+
+    let mut counts = Vec::new();
+    if dir_count > 0 {
+        counts.push(format!("{dir_count} d"));
+    }
+    if file_count > 0 {
+        counts.push(format!("{file_count} f"));
+    }
+    let counts_str = if counts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", counts.join(", "))
+    };
+    let header = format!("Unpacking: {dir_display}{counts_str}");
+
+    print_magenta!("{}", header.bold());
+
+    for PlannedMove { source, target } in &info.directory_moves {
+        let src_display = get_relative_path_or_filename(source, target_dir);
+        let dst_display = get_relative_path_or_filename(target, target_dir);
+        println!("  {src_display} -> {dst_display}");
+    }
+    if verbose {
+        for PlannedMove { source, target } in &info.file_moves {
+            let src_display = get_relative_path_or_filename(source, target_dir);
+            let dst_display = get_relative_path_or_filename(target, target_dir);
+            println!("  {src_display} -> {dst_display}");
+        }
     }
 }
 

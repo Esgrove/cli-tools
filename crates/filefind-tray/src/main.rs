@@ -27,21 +27,6 @@ use windows_sys::Win32::System::Console::GetConsoleWindow;
 use cli_tools_common::generate_shell_completion;
 use filefind_common::{LogLevel, get_log_directory};
 
-/// Subcommands for the filefind tray application.
-#[derive(Debug, Subcommand)]
-pub enum TrayCommand {
-    /// Generate shell completion scripts
-    Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install the completion script to the appropriate location
-        #[arg(short = 'I', long)]
-        install: bool,
-    },
-}
-
 /// Command-line arguments for the filefind tray application.
 #[derive(Parser)]
 #[command(
@@ -66,6 +51,21 @@ pub struct TrayArgs {
     /// Enable verbose logging (shortcut for --log debug)
     #[arg(short, long, global = true)]
     verbose: bool,
+}
+
+/// Subcommands for the filefind tray application.
+#[derive(Debug, Subcommand)]
+pub enum TrayCommand {
+    /// Generate shell completion scripts
+    Completion {
+        /// Shell to generate completion for
+        #[arg(value_enum)]
+        shell: Shell,
+
+        /// Install the completion script to the appropriate location
+        #[arg(short = 'I', long)]
+        install: bool,
+    },
 }
 
 fn main() -> Result<()> {

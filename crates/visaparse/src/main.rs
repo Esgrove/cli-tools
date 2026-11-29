@@ -15,14 +15,6 @@ use cli_tools_common::CompletionArgs;
 pub use crate::config::Config;
 use crate::parse::visa_parse;
 
-/// Subcommands for visaparse.
-#[derive(Subcommand, Debug)]
-enum VisaParseCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
 /// Command line arguments for visaparse.
 #[derive(Parser, Debug)]
 #[command(
@@ -32,6 +24,7 @@ enum VisaParseCommand {
     about = "Parse Finvoice XML credit card statement files"
 )]
 pub struct VisaParseArgs {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     command: Option<VisaParseCommand>,
 
@@ -54,6 +47,14 @@ pub struct VisaParseArgs {
     /// Print verbose output
     #[arg(short, long, global = true)]
     pub verbose: bool,
+}
+
+/// Subcommands for visaparse.
+#[derive(Subcommand, Debug)]
+enum VisaParseCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
 }
 
 fn main() -> Result<()> {

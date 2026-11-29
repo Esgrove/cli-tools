@@ -98,33 +98,10 @@ impl<'a> ConversionOptions<'a> {
         )
     }
 
-    /// Create conversion command options for a specific hardware encoder selection.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the encoder command takes every encoding parameter"
-    )]
-    pub(crate) const fn with_encoder(
-        input: &'a Path,
-        output: &'a Path,
-        quality_level: u8,
-        copy_audio: bool,
-        movie_mode: bool,
-        subtitle_files: &'a [SubtitleFile],
-        bit_depth: u8,
-        encoder: HardwareEncoder,
-    ) -> Self {
-        let resolved = encoder.resolve();
-        Self {
-            input,
-            output,
-            quality_level,
-            copy_audio,
-            use_cuda_filters: matches!(resolved, ResolvedEncoder::Nvenc),
-            movie_mode,
-            subtitle_files,
-            bit_depth,
-            encoder: resolved,
-        }
+    /// Return options using a different encoder quality level.
+    pub(crate) const fn with_quality_level(mut self, quality_level: u8) -> Self {
+        self.quality_level = quality_level;
+        self
     }
 
     /// Return the resolved hardware encoder for these options.
@@ -154,10 +131,33 @@ impl<'a> ConversionOptions<'a> {
         self
     }
 
-    /// Return options using a different encoder quality level.
-    pub(crate) const fn with_quality_level(mut self, quality_level: u8) -> Self {
-        self.quality_level = quality_level;
-        self
+    /// Create conversion command options for a specific hardware encoder selection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the encoder command takes every encoding parameter"
+    )]
+    pub(crate) const fn with_encoder(
+        input: &'a Path,
+        output: &'a Path,
+        quality_level: u8,
+        copy_audio: bool,
+        movie_mode: bool,
+        subtitle_files: &'a [SubtitleFile],
+        bit_depth: u8,
+        encoder: HardwareEncoder,
+    ) -> Self {
+        let resolved = encoder.resolve();
+        Self {
+            input,
+            output,
+            quality_level,
+            copy_audio,
+            use_cuda_filters: matches!(resolved, ResolvedEncoder::Nvenc),
+            movie_mode,
+            subtitle_files,
+            bit_depth,
+            encoder: resolved,
+        }
     }
 }
 
@@ -378,27 +378,6 @@ pub fn cleanup_registered_resources() {
     }
 }
 
-/// Normalize a local file path for passing to `ffmpeg` or `ffprobe` when it could be misread as an option or protocol.
-///
-/// Relative paths starting with `-` or containing `:` get a `./` prefix.
-/// Plain relative and absolute paths stay unchanged.
-#[must_use]
-fn safe_ffmpeg_path(path: &Path) -> PathBuf {
-    if path.is_relative() && !path.starts_with(".") {
-        let text = path.to_string_lossy();
-        if text.starts_with('-') || text.contains(':') {
-            return Path::new(".").join(path);
-        }
-    }
-    path.to_path_buf()
-}
-
-/// Normalize a local file path for passing to `ffprobe` as an input argument.
-#[must_use]
-fn ffmpeg_input_path(path: &Path) -> PathBuf {
-    cli_tools_media::video_info::ffmpeg_input_path(path)
-}
-
 /// Probe video metadata from the first real video stream in a media file.
 ///
 /// # Errors
@@ -460,109 +439,6 @@ pub(crate) fn check_output_duration(
 /// Returns an error if ffprobe cannot be run or fails.
 pub fn probe_stream_languages(input: &Path, stream_type: &str) -> Result<BTreeSet<String>> {
     Ok(probe_stream_language_counts(input, stream_type)?.into_keys().collect())
-}
-
-/// Count each language separately, including multiple tracks with the same tag.
-fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTreeMap<String, usize>> {
-    let input_path = ffmpeg_input_path(input);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            stream_type,
-            "-show_entries",
-            "stream=index:stream_tags=language",
-            "-of",
-            "csv=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        anyhow::bail!(
-            "ffprobe failed while probing {stream_type} stream languages: {}",
-            stderr.trim()
-        );
-    }
-
-    Ok(parse_stream_language_counts(&String::from_utf8_lossy(&output.stdout)))
-}
-
-/// Parse `index,language` lines from ffprobe, lowercasing tags and using `"und"` for untagged streams.
-fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    for line in stdout.lines().map(str::trim) {
-        let (index, language) = line.split_once(',').unwrap_or((line, ""));
-        if index.trim().parse::<usize>().is_err() {
-            continue;
-        }
-        *counts.entry(normalized_language_tag(language)).or_default() += 1;
-    }
-    counts
-}
-
-/// Probe the audio and subtitle stream languages with one ffprobe run.
-fn probe_movie_stream_languages(input: &Path) -> Result<MovieStreamLanguages> {
-    let input_path = ffmpeg_input_path(input);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=index,codec_type:stream_tags=language",
-            "-of",
-            "csv=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "ffprobe failed while probing audio and subtitle stream languages: {}",
-            stderr.trim()
-        );
-    }
-
-    Ok(parse_movie_stream_languages(&String::from_utf8_lossy(&output.stdout)))
-}
-
-/// Parse `index,codec_type,language` lines from ffprobe into the audio and subtitle languages.
-///
-/// Tags are lowercased and untagged streams are "und", the same as `parse_stream_language_counts`.
-/// Lines without a numeric index and streams of other types are ignored.
-fn parse_movie_stream_languages(stdout: &str) -> MovieStreamLanguages {
-    let mut languages = MovieStreamLanguages::default();
-    for line in stdout.lines().map(str::trim) {
-        let mut fields = line.splitn(3, ',');
-        let index = fields.next().unwrap_or_default();
-        if index.trim().parse::<usize>().is_err() {
-            continue;
-        }
-        let stream_languages = match fields.next().unwrap_or_default().trim() {
-            "audio" => &mut languages.audio,
-            "subtitle" => &mut languages.subtitle,
-            _ => continue,
-        };
-        stream_languages.insert(normalized_language_tag(fields.next().unwrap_or_default()));
-    }
-    languages
-}
-
-/// Lowercase a stream language tag, using "und" for an empty tag.
-fn normalized_language_tag(language: &str) -> String {
-    let language = language.trim();
-    if language.is_empty() {
-        "und".to_owned()
-    } else {
-        language.to_ascii_lowercase()
-    }
 }
 
 /// Return whether applying movie-mode stream maps would remove any internal tracks.
@@ -685,6 +561,159 @@ pub(crate) fn probe_stream_count(input: &Path, stream_type: &str) -> Result<usiz
     Ok(count_stream_lines(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// Verify the output contains the expected retained embedded subtitles and every muxed sidecar.
+pub(crate) fn validate_movie_subtitles(input: &Path, output: &Path, sidecars: &[SubtitleFile]) -> Result<()> {
+    let mut expected_named = probe_stream_language_counts(input, "s")?;
+    expected_named.retain(|language, _| MOVIE_SUBTITLE_LANGUAGES.contains(&language.as_str()));
+    let retained_embedded_total: usize = expected_named.values().sum();
+    let mut unnamed_sidecar_count = 0usize;
+    for sidecar in sidecars {
+        if let Some(language) = sidecar.language() {
+            *expected_named.entry(language.to_owned()).or_default() += 1;
+        } else {
+            unnamed_sidecar_count += 1;
+        }
+    }
+
+    let actual = probe_stream_language_counts(output, "s")?;
+    let actual_total: usize = actual.values().sum();
+    let expected_min_total = retained_embedded_total + sidecars.len();
+    if actual_total < expected_min_total {
+        anyhow::bail!("Output has {actual_total} subtitle tracks, expected at least {expected_min_total}");
+    }
+    for (language, count) in expected_named {
+        if actual.get(&language).copied().unwrap_or_default() < count {
+            anyhow::bail!("Output is missing expected {language} subtitle tracks");
+        }
+    }
+    let _ = unnamed_sidecar_count;
+    Ok(())
+}
+
+/// Normalize a local file path for passing to `ffmpeg` or `ffprobe` when it could be misread as an option or protocol.
+///
+/// Relative paths starting with `-` or containing `:` get a `./` prefix.
+/// Plain relative and absolute paths stay unchanged.
+#[must_use]
+fn safe_ffmpeg_path(path: &Path) -> PathBuf {
+    if path.is_relative() && !path.starts_with(".") {
+        let text = path.to_string_lossy();
+        if text.starts_with('-') || text.contains(':') {
+            return Path::new(".").join(path);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Normalize a local file path for passing to `ffprobe` as an input argument.
+#[must_use]
+fn ffmpeg_input_path(path: &Path) -> PathBuf {
+    cli_tools_media::video_info::ffmpeg_input_path(path)
+}
+
+/// Count each language separately, including multiple tracks with the same tag.
+fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTreeMap<String, usize>> {
+    let input_path = ffmpeg_input_path(input);
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            stream_type,
+            "-show_entries",
+            "stream=index:stream_tags=language",
+            "-of",
+            "csv=p=0",
+            "-i",
+        ])
+        .arg(&input_path)
+        .output()
+        .context("Failed to execute ffprobe")?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        anyhow::bail!(
+            "ffprobe failed while probing {stream_type} stream languages: {}",
+            stderr.trim()
+        );
+    }
+
+    Ok(parse_stream_language_counts(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Parse `index,language` lines from ffprobe, lowercasing tags and using `"und"` for untagged streams.
+fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for line in stdout.lines().map(str::trim) {
+        let (index, language) = line.split_once(',').unwrap_or((line, ""));
+        if index.trim().parse::<usize>().is_err() {
+            continue;
+        }
+        *counts.entry(normalized_language_tag(language)).or_default() += 1;
+    }
+    counts
+}
+
+/// Probe the audio and subtitle stream languages with one ffprobe run.
+fn probe_movie_stream_languages(input: &Path) -> Result<MovieStreamLanguages> {
+    let input_path = ffmpeg_input_path(input);
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_type:stream_tags=language",
+            "-of",
+            "csv=p=0",
+            "-i",
+        ])
+        .arg(&input_path)
+        .output()
+        .context("Failed to execute ffprobe")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "ffprobe failed while probing audio and subtitle stream languages: {}",
+            stderr.trim()
+        );
+    }
+
+    Ok(parse_movie_stream_languages(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Parse `index,codec_type,language` lines from ffprobe into the audio and subtitle languages.
+///
+/// Tags are lowercased and untagged streams are "und", the same as `parse_stream_language_counts`.
+/// Lines without a numeric index and streams of other types are ignored.
+fn parse_movie_stream_languages(stdout: &str) -> MovieStreamLanguages {
+    let mut languages = MovieStreamLanguages::default();
+    for line in stdout.lines().map(str::trim) {
+        let mut fields = line.splitn(3, ',');
+        let index = fields.next().unwrap_or_default();
+        if index.trim().parse::<usize>().is_err() {
+            continue;
+        }
+        let stream_languages = match fields.next().unwrap_or_default().trim() {
+            "audio" => &mut languages.audio,
+            "subtitle" => &mut languages.subtitle,
+            _ => continue,
+        };
+        stream_languages.insert(normalized_language_tag(fields.next().unwrap_or_default()));
+    }
+    languages
+}
+
+/// Lowercase a stream language tag, using "und" for an empty tag.
+fn normalized_language_tag(language: &str) -> String {
+    let language = language.trim();
+    if language.is_empty() {
+        "und".to_owned()
+    } else {
+        language.to_ascii_lowercase()
+    }
+}
+
 /// Count the non-empty stream index lines in ffprobe output.
 fn count_stream_lines(stdout: &str) -> usize {
     stdout.lines().filter(|line| !line.trim().is_empty()).count()
@@ -770,35 +799,6 @@ fn add_external_subtitle_maps(command: &mut Command, subtitle_files: &[SubtitleF
                 .arg(format!("language={language}"));
         }
     }
-}
-
-/// Verify the output contains the expected retained embedded subtitles and every muxed sidecar.
-pub(crate) fn validate_movie_subtitles(input: &Path, output: &Path, sidecars: &[SubtitleFile]) -> Result<()> {
-    let mut expected_named = probe_stream_language_counts(input, "s")?;
-    expected_named.retain(|language, _| MOVIE_SUBTITLE_LANGUAGES.contains(&language.as_str()));
-    let retained_embedded_total: usize = expected_named.values().sum();
-    let mut unnamed_sidecar_count = 0usize;
-    for sidecar in sidecars {
-        if let Some(language) = sidecar.language() {
-            *expected_named.entry(language.to_owned()).or_default() += 1;
-        } else {
-            unnamed_sidecar_count += 1;
-        }
-    }
-
-    let actual = probe_stream_language_counts(output, "s")?;
-    let actual_total: usize = actual.values().sum();
-    let expected_min_total = retained_embedded_total + sidecars.len();
-    if actual_total < expected_min_total {
-        anyhow::bail!("Output has {actual_total} subtitle tracks, expected at least {expected_min_total}");
-    }
-    for (language, count) in expected_named {
-        if actual.get(&language).copied().unwrap_or_default() < count {
-            anyhow::bail!("Output is missing expected {language} subtitle tracks");
-        }
-    }
-    let _ = unnamed_sidecar_count;
-    Ok(())
 }
 
 #[cfg(test)]

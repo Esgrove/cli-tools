@@ -16,6 +16,32 @@ use cli_tools_common::{TargetReservations, path_to_filename_string};
 use crate::mover::{self, MoveObserver};
 use crate::name_filter::NameFilter;
 
+/// Moves the contents of one directory into another.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirectoryMerger {
+    /// Whether existing target entries are overwritten.
+    overwrite: bool,
+    /// Whether to only report what would be moved, without moving anything.
+    dry_run: bool,
+}
+
+/// A directory with an ignored prefix and the sibling directory without it, which receives its contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergePair {
+    /// Directory whose name starts with an ignored prefix.
+    pub source: PathBuf,
+    /// Sibling directory named like the source without the prefix.
+    pub target: PathBuf,
+}
+
+/// Receives the steps of merging directories, and the file moves they make.
+///
+/// Every method does nothing by default, and `()` reports nothing.
+pub trait MergeObserver: MoveObserver {
+    /// One step of the merge happened.
+    fn on_merge_event(&mut self, _event: MergeEvent<'_>) {}
+}
+
 /// One step of merging a source directory into a target directory.
 #[derive(Debug)]
 pub enum MergeEvent<'a> {
@@ -50,34 +76,6 @@ pub enum MergeEvent<'a> {
     /// The source directory would be removed in a dry run.
     WouldRemoveSource(&'a Path),
 }
-
-/// Moves the contents of one directory into another.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DirectoryMerger {
-    /// Whether existing target entries are overwritten.
-    overwrite: bool,
-    /// Whether to only report what would be moved, without moving anything.
-    dry_run: bool,
-}
-
-/// A directory with an ignored prefix and the sibling directory without it, which receives its contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergePair {
-    /// Directory whose name starts with an ignored prefix.
-    pub source: PathBuf,
-    /// Sibling directory named like the source without the prefix.
-    pub target: PathBuf,
-}
-
-/// Receives the steps of merging directories, and the file moves they make.
-///
-/// Every method does nothing by default, and `()` reports nothing.
-pub trait MergeObserver: MoveObserver {
-    /// One step of the merge happened.
-    fn on_merge_event(&mut self, _event: MergeEvent<'_>) {}
-}
-
-impl MergeObserver for () {}
 
 impl DirectoryMerger {
     /// Create a merger.
@@ -245,6 +243,8 @@ impl DirectoryMerger {
     }
 }
 
+impl MergeObserver for () {}
+
 /// Reserve the raw destinations under a directory that will move as a whole.
 /// A later source can merge into the new directory without replacing any of its contents.
 pub(super) fn reserve_directory_contents(
@@ -270,6 +270,34 @@ pub(crate) fn move_directory_into_place(source: &Path, target: &Path, overwrite:
         |source, target| std::fs::rename(source, target),
         |source| std::fs::remove_dir_all(source),
     )
+}
+
+/// Find output directory merge pairs where one sibling is another with an ignored prefix.
+///
+/// Each output root is checked for sibling directories.
+/// With `recurse`, every nested output directory is checked as a sibling parent too.
+/// Pairs are returned with the deepest source first.
+///
+/// # Errors
+/// Returns an error if a parent directory cannot be read.
+pub fn find_prefix_merge_pairs(
+    output_roots: &[PathBuf],
+    recurse: bool,
+    name_filter: &NameFilter,
+) -> Result<Vec<MergePair>> {
+    let mut all_pairs = Vec::new();
+    for parent_directory in collect_merge_parent_directories(output_roots, recurse) {
+        all_pairs.extend(find_prefix_merge_pairs_in_directory(&parent_directory, name_filter)?);
+    }
+    all_pairs.sort_by(|left, right| {
+        right
+            .source
+            .components()
+            .count()
+            .cmp(&left.source.components().count())
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    Ok(all_pairs)
 }
 
 /// Move a directory with explicit rename and source removal operations.
@@ -339,34 +367,6 @@ fn move_directory_with(
         let _ = std::fs::remove_file(backup_path);
     }
     Ok(())
-}
-
-/// Find output directory merge pairs where one sibling is another with an ignored prefix.
-///
-/// Each output root is checked for sibling directories.
-/// With `recurse`, every nested output directory is checked as a sibling parent too.
-/// Pairs are returned with the deepest source first.
-///
-/// # Errors
-/// Returns an error if a parent directory cannot be read.
-pub fn find_prefix_merge_pairs(
-    output_roots: &[PathBuf],
-    recurse: bool,
-    name_filter: &NameFilter,
-) -> Result<Vec<MergePair>> {
-    let mut all_pairs = Vec::new();
-    for parent_directory in collect_merge_parent_directories(output_roots, recurse) {
-        all_pairs.extend(find_prefix_merge_pairs_in_directory(&parent_directory, name_filter)?);
-    }
-    all_pairs.sort_by(|left, right| {
-        right
-            .source
-            .components()
-            .count()
-            .cmp(&left.source.components().count())
-            .then_with(|| left.source.cmp(&right.source))
-    });
-    Ok(all_pairs)
 }
 
 /// Collect output parent directories that should be checked for prefix merge candidates.

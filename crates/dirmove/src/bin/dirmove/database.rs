@@ -61,15 +61,6 @@ impl Database {
         Ok(Self { connection })
     }
 
-    /// Open the database at the default path read-only if it already exists, without creating or mutating anything.
-    ///
-    /// # Errors
-    /// Returns an error if an existing database cannot be opened.
-    pub fn open_existing() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
-        Self::open_read_only(&path)
-    }
-
     /// Open an in-memory database for testing.
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
@@ -238,6 +229,15 @@ impl Database {
         Ok(count as u64)
     }
 
+    /// Open the database at the default path read-only if it already exists, without creating or mutating anything.
+    ///
+    /// # Errors
+    /// Returns an error if an existing database cannot be opened.
+    pub fn open_existing() -> Result<Option<Self>> {
+        let path = sqlite::database_path()?;
+        Self::open_read_only(&path)
+    }
+
     /// Open an existing database in read-only mode without creating files or running DDL.
     fn open_read_only(path: &Path) -> Result<Option<Self>> {
         let Some(connection) = sqlite::open_read_only_at(path)? else {
@@ -251,45 +251,6 @@ impl std::fmt::Display for DirectoryEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.display_name)
     }
-}
-
-/// Ensure the `directory_names` table exists and import legacy `dirmove.db` rows once.
-fn ensure_schema(connection: &mut Connection, legacy_dirmove_db: Option<&Path>) -> Result<()> {
-    let was_uninitialized = sqlite::current_component_version(connection, COMPONENT_NAME)? == 0;
-    sqlite::migrate_component(connection, COMPONENT_NAME, SCHEMA_VERSION, |tx, current_version| {
-        if current_version < 1 {
-            tx.execute_batch(
-                r"
-                CREATE TABLE IF NOT EXISTS directory_names (
-                    id INTEGER PRIMARY KEY,
-                    normalized_name TEXT NOT NULL UNIQUE,
-                    display_name TEXT NOT NULL
-                );
-                DROP INDEX IF EXISTS idx_normalized_name;
-                ",
-            )
-            .context("Failed to create directory_names table")?;
-        }
-        Ok(())
-    })?;
-
-    if was_uninitialized && let Some(legacy_path) = legacy_dirmove_db {
-        sqlite::import_from_legacy_database(connection, legacy_path, |tx| {
-            if sqlite::table_exists(tx, "legacy", "directory_names")? {
-                tx.execute(
-                    r"
-                    INSERT OR IGNORE INTO main.directory_names (normalized_name, display_name)
-                    SELECT normalized_name, display_name FROM legacy.directory_names
-                    ",
-                    [],
-                )
-                .context("Failed to import legacy directory_names rows")?;
-            }
-            Ok(())
-        })?;
-    }
-
-    Ok(())
 }
 
 /// Print the number of directory names in the default database and every stored name.
@@ -344,6 +305,45 @@ pub fn clear_entries() -> Result<()> {
     let database = Database::open_default()?;
     let removed = database.clear()?;
     println!("Cleared {removed} entries from database");
+    Ok(())
+}
+
+/// Ensure the `directory_names` table exists and import legacy `dirmove.db` rows once.
+fn ensure_schema(connection: &mut Connection, legacy_dirmove_db: Option<&Path>) -> Result<()> {
+    let was_uninitialized = sqlite::current_component_version(connection, COMPONENT_NAME)? == 0;
+    sqlite::migrate_component(connection, COMPONENT_NAME, SCHEMA_VERSION, |tx, current_version| {
+        if current_version < 1 {
+            tx.execute_batch(
+                r"
+                CREATE TABLE IF NOT EXISTS directory_names (
+                    id INTEGER PRIMARY KEY,
+                    normalized_name TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL
+                );
+                DROP INDEX IF EXISTS idx_normalized_name;
+                ",
+            )
+            .context("Failed to create directory_names table")?;
+        }
+        Ok(())
+    })?;
+
+    if was_uninitialized && let Some(legacy_path) = legacy_dirmove_db {
+        sqlite::import_from_legacy_database(connection, legacy_path, |tx| {
+            if sqlite::table_exists(tx, "legacy", "directory_names")? {
+                tx.execute(
+                    r"
+                    INSERT OR IGNORE INTO main.directory_names (normalized_name, display_name)
+                    SELECT normalized_name, display_name FROM legacy.directory_names
+                    ",
+                    [],
+                )
+                .context("Failed to import legacy directory_names rows")?;
+            }
+            Ok(())
+        })?;
+    }
+
     Ok(())
 }
 

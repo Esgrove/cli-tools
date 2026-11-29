@@ -21,6 +21,91 @@ use crate::dockerfile::update_dockerfile;
 use crate::manifest::{FieldLocation, ManifestUpdate, RustVersion, has_workspace_table, update_rust_version};
 use crate::registry::DigestResolver;
 
+/// Options that control which steps run.
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "each step is switched on independently")]
+pub struct Options {
+    /// Run `cargo upgrade` and `cargo update`.
+    pub update: bool,
+    /// Run `cargo clean`.
+    pub clean: bool,
+    /// Run clippy fixes and tests.
+    pub check: bool,
+    /// Commit the changes.
+    pub commit: bool,
+    /// Process projects with uncommitted changes.
+    pub force: bool,
+    /// Only record what would change, without changing anything.
+    pub dry_run: bool,
+}
+
+/// Shared state for processing all projects.
+pub struct RunContext<'a> {
+    /// Rust version to bump to.
+    pub target: RustVersion,
+    /// Step options.
+    pub options: Options,
+    /// Docker Hub digest lookup.
+    pub resolver: &'a DigestResolver,
+    /// Every discovered project root, used to keep nested projects apart.
+    pub roots: &'a [PathBuf],
+    /// Serializes git commits, since projects can share a repository.
+    pub commit_lock: &'a Mutex<()>,
+}
+
+/// Git state of a project, read before any project is changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitState {
+    /// The project is inside a git work tree.
+    pub is_repository: bool,
+    /// The project has uncommitted changes.
+    pub is_dirty: bool,
+}
+
+/// Everything that happened to one project.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// Project root directory.
+    pub root: PathBuf,
+    /// Final state.
+    pub outcome: Outcome,
+    /// The manifest has no `rust-version` field of its own.
+    pub missing_rust_version: bool,
+    /// The changes were committed.
+    pub committed: bool,
+    /// The steps in the order they happened.
+    pub entries: Vec<ReportEntry>,
+}
+
+/// Receives each project report as soon as the project is done.
+///
+/// Projects are processed in parallel, so the method can be called from several threads at once.
+/// The method does nothing by default, and `()` reports nothing.
+pub trait BumpObserver: Sync {
+    /// One project finished.
+    fn on_project_finished(&self, _report: &Report) {}
+}
+
+/// Files and directory boundaries for a project update.
+struct ProjectScope {
+    /// Root manifest before any edits.
+    original: String,
+    /// Member manifests owned by this project.
+    members: Vec<PathBuf>,
+    /// Other projects nested under this root.
+    nested: Vec<PathBuf>,
+}
+
+/// Output of one external command.
+struct CommandResult {
+    /// The command exited successfully.
+    success: bool,
+    /// Standard output, used alone for machine readable responses.
+    stdout: String,
+    /// Standard error, used for diagnostics.
+    stderr: String,
+}
+
 /// Final state of one project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -118,93 +203,6 @@ enum MemberUpdate {
     NoField,
 }
 
-/// Options that control which steps run.
-#[derive(Debug, Clone, Copy, Default)]
-#[expect(clippy::struct_excessive_bools, reason = "each step is switched on independently")]
-pub struct Options {
-    /// Run `cargo upgrade` and `cargo update`.
-    pub update: bool,
-    /// Run `cargo clean`.
-    pub clean: bool,
-    /// Run clippy fixes and tests.
-    pub check: bool,
-    /// Commit the changes.
-    pub commit: bool,
-    /// Process projects with uncommitted changes.
-    pub force: bool,
-    /// Only record what would change, without changing anything.
-    pub dry_run: bool,
-}
-
-/// Shared state for processing all projects.
-pub struct RunContext<'a> {
-    /// Rust version to bump to.
-    pub target: RustVersion,
-    /// Step options.
-    pub options: Options,
-    /// Docker Hub digest lookup.
-    pub resolver: &'a DigestResolver,
-    /// Every discovered project root, used to keep nested projects apart.
-    pub roots: &'a [PathBuf],
-    /// Serializes git commits, since projects can share a repository.
-    pub commit_lock: &'a Mutex<()>,
-}
-
-/// Git state of a project, read before any project is changed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GitState {
-    /// The project is inside a git work tree.
-    pub is_repository: bool,
-    /// The project has uncommitted changes.
-    pub is_dirty: bool,
-}
-
-/// Everything that happened to one project.
-#[derive(Debug, Clone)]
-pub struct Report {
-    /// Project root directory.
-    pub root: PathBuf,
-    /// Final state.
-    pub outcome: Outcome,
-    /// The manifest has no `rust-version` field of its own.
-    pub missing_rust_version: bool,
-    /// The changes were committed.
-    pub committed: bool,
-    /// The steps in the order they happened.
-    pub entries: Vec<ReportEntry>,
-}
-
-/// Files and directory boundaries for a project update.
-struct ProjectScope {
-    /// Root manifest before any edits.
-    original: String,
-    /// Member manifests owned by this project.
-    members: Vec<PathBuf>,
-    /// Other projects nested under this root.
-    nested: Vec<PathBuf>,
-}
-
-/// Output of one external command.
-struct CommandResult {
-    /// The command exited successfully.
-    success: bool,
-    /// Standard output, used alone for machine readable responses.
-    stdout: String,
-    /// Standard error, used for diagnostics.
-    stderr: String,
-}
-
-/// Receives each project report as soon as the project is done.
-///
-/// Projects are processed in parallel, so the method can be called from several threads at once.
-/// The method does nothing by default, and `()` reports nothing.
-pub trait BumpObserver: Sync {
-    /// One project finished.
-    fn on_project_finished(&self, _report: &Report) {}
-}
-
-impl BumpObserver for () {}
-
 impl GitState {
     /// Read the git state of a project.
     ///
@@ -294,6 +292,8 @@ impl Report {
         }
     }
 }
+
+impl BumpObserver for () {}
 
 impl ProjectScope {
     /// Read the manifest and resolve the membership and nested project boundaries before making edits.

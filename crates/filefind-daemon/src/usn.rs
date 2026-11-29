@@ -517,6 +517,15 @@ impl UsnMonitor {
     }
 }
 
+#[cfg(windows)]
+impl Drop for UsnMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.volume_handle.get());
+        }
+    }
+}
+
 impl UsnChange {
     /// Check if this change represents a file creation.
     #[must_use]
@@ -561,12 +570,6 @@ impl UsnChange {
 }
 
 #[cfg(windows)]
-unsafe impl Send for SendableHandle {}
-
-#[cfg(windows)]
-unsafe impl Sync for SendableHandle {}
-
-#[cfg(windows)]
 impl SendableHandle {
     const fn new(handle: HANDLE) -> Self {
         Self(handle)
@@ -578,13 +581,10 @@ impl SendableHandle {
 }
 
 #[cfg(windows)]
-impl Drop for UsnMonitor {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.volume_handle.get());
-        }
-    }
-}
+unsafe impl Send for SendableHandle {}
+
+#[cfg(windows)]
+unsafe impl Sync for SendableHandle {}
 
 #[cfg(test)]
 mod tests {

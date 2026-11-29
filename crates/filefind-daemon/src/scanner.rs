@@ -36,22 +36,6 @@ use crate::pruner::prune_multiple_volumes;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::scan_directory_with_scope;
 
-/// Categorized paths for scanning.
-/// Result from a scan operation.
-enum ScanResult {
-    /// Successful scan with volume info and entries.
-    Success {
-        label: String,
-        volume_info: IndexedVolume,
-        entries: Vec<FileEntry>,
-        elapsed: std::time::Duration,
-        /// Current USN for NTFS volumes (to store after scan).
-        current_usn: Option<i64>,
-    },
-    /// Scan failed.
-    Failed { label: String, error: String },
-}
-
 /// A configured mapped network drive letter paired with its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MappedDrivePath {
@@ -73,15 +57,35 @@ struct NtfsScanOutput {
 
 /// Configured scan paths grouped by the scanning strategy each path requires.
 struct CategorizedPaths {
+    /// Drive letters of whole NTFS drives, scanned through the MFT.
     ntfs_drive_roots: Vec<char>,
+    /// Local directories on NTFS drives, grouped by drive letter for filtered MFT scans.
     local_paths_by_drive: HashMap<char, Vec<String>>,
+    /// Mapped network drives, which try an MFT scan first and fall back to walking.
     mapped_network_drives: Vec<MappedDrivePath>,
+    /// UNC network paths, scanned with directory walking.
     unc_paths: Vec<PathBuf>,
     /// Local directories without a drive letter (Unix paths).
     /// Scanned with directory walking since MFT requires a drive letter.
     plain_directories: Vec<PathBuf>,
     /// Configured paths that could not be accessed during categorization.
     inaccessible_paths: Vec<String>,
+}
+
+/// Categorized paths for scanning.
+/// Result from a scan operation.
+enum ScanResult {
+    /// Successful scan with volume info and entries.
+    Success {
+        label: String,
+        volume_info: IndexedVolume,
+        entries: Vec<FileEntry>,
+        elapsed: std::time::Duration,
+        /// Current USN for NTFS volumes (to store after scan).
+        current_usn: Option<i64>,
+    },
+    /// Scan failed.
+    Failed { label: String, error: String },
 }
 
 impl CategorizedPaths {
@@ -423,6 +427,20 @@ pub async fn scan_directory_to_db(
     scan_directory_to_db_with_scope(database, path, &scope, clean_scan).await
 }
 
+/// Scan local directories using MFT with path filtering, fallback to directory walking.
+/// Find deleted MFT references that were not subsequently recreated or renamed.
+pub fn deleted_references(changes: &[UsnChange]) -> Vec<u64> {
+    let mut deleted = std::collections::HashSet::new();
+    for change in changes {
+        if change.is_delete() {
+            deleted.insert(change.file_reference);
+        } else if change.is_create() || change.is_rename_new() {
+            deleted.remove(&change.file_reference);
+        }
+    }
+    deleted.into_iter().collect()
+}
+
 /// Scan a directory using the shared [`IndexScope`] and store entries in the database.
 async fn scan_directory_to_db_with_scope(
     database: &mut Database,
@@ -457,20 +475,6 @@ async fn scan_directory_to_db_with_scope(
     database.insert_files_batch(&file_entries)?;
 
     Ok(count)
-}
-
-/// Scan local directories using MFT with path filtering, fallback to directory walking.
-/// Find deleted MFT references that were not subsequently recreated or renamed.
-pub fn deleted_references(changes: &[UsnChange]) -> Vec<u64> {
-    let mut deleted = std::collections::HashSet::new();
-    for change in changes {
-        if change.is_delete() {
-            deleted.insert(change.file_reference);
-        } else if change.is_create() || change.is_rename_new() {
-            deleted.remove(&change.file_reference);
-        }
-    }
-    deleted.into_iter().collect()
 }
 
 fn report_scan_completion(total_entries: usize, failed_paths: usize, started: Instant) -> Result<()> {

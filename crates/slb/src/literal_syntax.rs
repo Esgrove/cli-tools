@@ -6,24 +6,6 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Whitespace the language permits before a heredoc terminator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeredocIndent {
-    /// The delimiter must begin in column one.
-    Exact,
-    /// Strip leading tabs, as in shell `<<-`.
-    Tabs,
-    /// Strip leading whitespace, as in Ruby `<<-` and `<<~`.
-    Whitespace,
-}
-
-/// A heredoc delimiter after removing its quotes, together with its indentation rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Heredoc {
-    word: String,
-    indent: HeredocIndent,
-}
-
 /// Matches one complete, simply quoted or bare heredoc delimiter.
 static RE_HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^<<(?P<indent>[-~]?)[ \t]*(?:'(?P<single>[^']*)'|"(?P<double>[^"\\$`]*)"|(?P<bare>[\w.:-]+))(?:$|[ \t;|&<>()])"#)
@@ -34,6 +16,24 @@ static RE_HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
 static RE_MAKE_DEFINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:override|export|private)[ \t]+)*define[ \t]+[^\s=:#]").expect("Invalid Make define regex")
 });
+
+/// A heredoc delimiter after removing its quotes, together with its indentation rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heredoc {
+    word: String,
+    indent: HeredocIndent,
+}
+
+/// Whitespace the language permits before a heredoc terminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeredocIndent {
+    /// The delimiter must begin in column one.
+    Exact,
+    /// Strip leading tabs, as in shell `<<-`.
+    Tabs,
+    /// Strip leading whitespace, as in Ruby `<<-` and `<<~`.
+    Whitespace,
+}
 
 impl Heredoc {
     /// Recognize a heredoc delimiter and select the indentation rule for the language.

@@ -142,14 +142,6 @@ impl FileWatcher {
         }
     }
 
-    /// Check if a path should be excluded based on the exclusion patterns.
-    #[cfg(test)]
-    fn should_exclude(&self, path: &Path) -> bool {
-        let path_str = path.to_string_lossy();
-        matches_exclude_rules(&path_str, &self.exclude_patterns)
-            || filefind_common::scope::matches_exclude_globs(&path_str, &self.exclude_globs)
-    }
-
     /// Start watching for file changes with debouncing.
     ///
     /// Returns a channel receiver for change events and a shutdown handle.
@@ -242,6 +234,43 @@ impl FileWatcher {
         Ok((event_rx, shutdown))
     }
 
+    /// Stop the file watcher.
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    /// Return whether the watcher reported potentially missed changes since the last check.
+    pub fn take_rescan_request(&self) -> bool {
+        self.rescan_needed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Return the number of configured paths successfully registered with the OS watcher.
+    #[must_use]
+    pub fn registered_watch_count(&self) -> usize {
+        self.registered_watches.load(Ordering::Acquire)
+    }
+
+    /// Get the paths being watched.
+    #[must_use]
+    pub fn watched_paths(&self) -> &[PathBuf] {
+        &self.watched_paths
+    }
+
+    /// Get the exclusion patterns.
+    #[cfg(test)]
+    #[must_use]
+    pub fn exclude_patterns(&self) -> &[String] {
+        &self.exclude_patterns
+    }
+
+    /// Check if a path should be excluded based on the exclusion patterns.
+    #[cfg(test)]
+    fn should_exclude(&self, path: &Path) -> bool {
+        let path_str = path.to_string_lossy();
+        matches_exclude_rules(&path_str, &self.exclude_patterns)
+            || filefind_common::scope::matches_exclude_globs(&path_str, &self.exclude_globs)
+    }
+
     /// Register each configured path with the underlying `notify` watcher and return how many succeeded.
     fn watch_configured_paths(watcher: &mut RecommendedWatcher, paths: &[PathBuf], recursive: bool) -> usize {
         let mode = if recursive {
@@ -320,35 +349,6 @@ impl FileWatcher {
         *last_flush = now;
         Ok(())
     }
-
-    /// Stop the file watcher.
-    pub fn stop(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-    }
-
-    /// Return whether the watcher reported potentially missed changes since the last check.
-    pub fn take_rescan_request(&self) -> bool {
-        self.rescan_needed.swap(false, Ordering::AcqRel)
-    }
-
-    /// Return the number of configured paths successfully registered with the OS watcher.
-    #[must_use]
-    pub fn registered_watch_count(&self) -> usize {
-        self.registered_watches.load(Ordering::Acquire)
-    }
-
-    /// Get the paths being watched.
-    #[must_use]
-    pub fn watched_paths(&self) -> &[PathBuf] {
-        &self.watched_paths
-    }
-
-    /// Get the exclusion patterns.
-    #[cfg(test)]
-    #[must_use]
-    pub fn exclude_patterns(&self) -> &[String] {
-        &self.exclude_patterns
-    }
 }
 
 impl Default for FileWatcher {
@@ -406,6 +406,12 @@ pub async fn scan_directory(root: &Path, exclude_patterns: &[String]) -> Result<
 /// Perform an initial directory scan using the shared [`IndexScope`].
 pub async fn scan_directory_with_scope(root: &Path, scope: &IndexScope) -> Result<Vec<ScanEntry>> {
     scan_directory_with_scope_and_concurrency(root, scope, DEFAULT_SCAN_CONCURRENCY).await
+}
+
+/// Check if a path matches any of the exclusion patterns.
+#[cfg(test)]
+pub fn matches_exclude_patterns(path_str: &str, exclude_patterns: &[String]) -> bool {
+    matches_exclude_rules(path_str, exclude_patterns)
 }
 
 /// Perform an initial directory scan with the shared [`IndexScope`] and configurable concurrency.
@@ -496,12 +502,6 @@ async fn scan_directory_with_scope_and_concurrency(
     // Sort by path for consistent ordering
     result.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(result)
-}
-
-/// Check if a path matches any of the exclusion patterns.
-#[cfg(test)]
-pub fn matches_exclude_patterns(path_str: &str, exclude_patterns: &[String]) -> bool {
-    matches_exclude_rules(path_str, exclude_patterns)
 }
 
 /// Scan a single directory and return its subdirectories.

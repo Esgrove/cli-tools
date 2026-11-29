@@ -15,26 +15,6 @@ pub(crate) const HD_720_MAX_HEIGHT: u64 = 900;
 /// Largest equivalent height that still belongs to the 1080p tier.
 pub(crate) const HD_1080_MAX_HEIGHT: u64 = 1260;
 
-/// Resolution tier used to pick a default minimum bitrate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolutionTier {
-    /// 720p and below.
-    Hd720,
-    /// 1080p.
-    Hd1080,
-    /// 1440p and above.
-    Qhd1440,
-}
-
-/// Minimum bitrate a file must have to be converted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MinimumBitrate {
-    /// The same limit in kbps for every file.
-    Fixed(u64),
-    /// Limit depends on the file resolution and framerate.
-    Tiered(BitrateTiers),
-}
-
 /// Minimum bitrate in kbps for each resolution tier and framerate class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitrateTiers {
@@ -61,6 +41,70 @@ pub struct BitrateTiersConfig {
     qhd_1440: Option<u64>,
     #[serde(default, rename = "1440p_high_fps")]
     qhd_1440_high_fps: Option<u64>,
+}
+
+/// Resolution tier used to pick a default minimum bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionTier {
+    /// 720p and below.
+    Hd720,
+    /// 1080p.
+    Hd1080,
+    /// 1440p and above.
+    Qhd1440,
+}
+
+/// Minimum bitrate a file must have to be converted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinimumBitrate {
+    /// The same limit in kbps for every file.
+    Fixed(u64),
+    /// Limit depends on the file resolution and framerate.
+    Tiered(BitrateTiers),
+}
+
+impl BitrateTiers {
+    /// Return the minimum bitrate for a resolution tier and framerate class.
+    #[must_use]
+    pub const fn threshold(&self, tier: ResolutionTier, high_frame_rate: bool) -> u64 {
+        match (tier, high_frame_rate) {
+            (ResolutionTier::Hd720, false) => self.hd_720,
+            (ResolutionTier::Hd720, true) => self.hd_720_high_fps,
+            (ResolutionTier::Hd1080, false) => self.hd_1080,
+            (ResolutionTier::Hd1080, true) => self.hd_1080_high_fps,
+            (ResolutionTier::Qhd1440, false) => self.qhd_1440,
+            (ResolutionTier::Qhd1440, true) => self.qhd_1440_high_fps,
+        }
+    }
+}
+
+impl Default for BitrateTiers {
+    fn default() -> Self {
+        Self {
+            hd_720: 4000,
+            hd_720_high_fps: 6000,
+            hd_1080: 8000,
+            hd_1080_high_fps: 12000,
+            qhd_1440: 16000,
+            qhd_1440_high_fps: 24000,
+        }
+    }
+}
+
+impl BitrateTiersConfig {
+    /// Resolve configured overrides on top of the default tiers.
+    #[must_use]
+    pub fn resolve(&self) -> BitrateTiers {
+        let defaults = BitrateTiers::default();
+        BitrateTiers {
+            hd_720: self.hd_720.unwrap_or(defaults.hd_720),
+            hd_720_high_fps: self.hd_720_high_fps.unwrap_or(defaults.hd_720_high_fps),
+            hd_1080: self.hd_1080.unwrap_or(defaults.hd_1080),
+            hd_1080_high_fps: self.hd_1080_high_fps.unwrap_or(defaults.hd_1080_high_fps),
+            qhd_1440: self.qhd_1440.unwrap_or(defaults.qhd_1440),
+            qhd_1440_high_fps: self.qhd_1440_high_fps.unwrap_or(defaults.qhd_1440_high_fps),
+        }
+    }
 }
 
 impl ResolutionTier {
@@ -112,50 +156,6 @@ impl fmt::Display for MinimumBitrate {
                 tiers.qhd_1440,
                 tiers.qhd_1440_high_fps
             ),
-        }
-    }
-}
-
-impl BitrateTiers {
-    /// Return the minimum bitrate for a resolution tier and framerate class.
-    #[must_use]
-    pub const fn threshold(&self, tier: ResolutionTier, high_frame_rate: bool) -> u64 {
-        match (tier, high_frame_rate) {
-            (ResolutionTier::Hd720, false) => self.hd_720,
-            (ResolutionTier::Hd720, true) => self.hd_720_high_fps,
-            (ResolutionTier::Hd1080, false) => self.hd_1080,
-            (ResolutionTier::Hd1080, true) => self.hd_1080_high_fps,
-            (ResolutionTier::Qhd1440, false) => self.qhd_1440,
-            (ResolutionTier::Qhd1440, true) => self.qhd_1440_high_fps,
-        }
-    }
-}
-
-impl Default for BitrateTiers {
-    fn default() -> Self {
-        Self {
-            hd_720: 4000,
-            hd_720_high_fps: 6000,
-            hd_1080: 8000,
-            hd_1080_high_fps: 12000,
-            qhd_1440: 16000,
-            qhd_1440_high_fps: 24000,
-        }
-    }
-}
-
-impl BitrateTiersConfig {
-    /// Resolve configured overrides on top of the default tiers.
-    #[must_use]
-    pub fn resolve(&self) -> BitrateTiers {
-        let defaults = BitrateTiers::default();
-        BitrateTiers {
-            hd_720: self.hd_720.unwrap_or(defaults.hd_720),
-            hd_720_high_fps: self.hd_720_high_fps.unwrap_or(defaults.hd_720_high_fps),
-            hd_1080: self.hd_1080.unwrap_or(defaults.hd_1080),
-            hd_1080_high_fps: self.hd_1080_high_fps.unwrap_or(defaults.hd_1080_high_fps),
-            qhd_1440: self.qhd_1440.unwrap_or(defaults.qhd_1440),
-            qhd_1440_high_fps: self.qhd_1440_high_fps.unwrap_or(defaults.qhd_1440_high_fps),
         }
     }
 }

@@ -89,10 +89,6 @@ pub struct File {
     pub md5sum: Option<String>,
 }
 
-/// Node information for DHT.
-#[derive(Debug, Deserialize, Serialize)]
-struct Node(String, i64);
-
 /// Information about a single file in a torrent.
 #[derive(Debug, Clone)]
 pub struct FileInfo<'a> {
@@ -136,6 +132,10 @@ pub struct FilteredFiles<'a> {
     pub excluded: Vec<FileInfo<'a>>,
 }
 
+/// Node information for DHT.
+#[derive(Debug, Deserialize, Serialize)]
+struct Node(String, i64);
+
 impl Torrent {
     /// Create `Torrent` from bytes.
     ///
@@ -153,47 +153,6 @@ impl Torrent {
             anyhow::bail!("BitTorrent v2-only (BEP 52) torrents are not supported");
         }
         Ok(torrent)
-    }
-
-    /// Calculate SHA-1 info hash directly from raw torrent bytes.
-    ///
-    /// This extracts the original `info` dictionary bytes and hashes them,
-    /// which is more reliable than re-serializing the parsed struct.
-    ///
-    /// # Errors
-    /// Returns an error if the info dictionary cannot be found.
-    pub fn info_hash_from_bytes(buffer: &[u8]) -> Result<Vec<u8>> {
-        let info_bytes = extract_info_dict_bytes(buffer)?;
-        let hash: Vec<u8> = Sha1::digest(info_bytes).to_vec();
-        Ok(hash)
-    }
-
-    /// Get the info hash as a hex string from raw torrent bytes.
-    ///
-    /// # Errors
-    /// Returns an error if the info hash cannot be calculated.
-    pub fn info_hash_hex_from_bytes(buffer: &[u8]) -> Result<String> {
-        let hash = Self::info_hash_from_bytes(buffer)?;
-        Ok(to_hex(&hash))
-    }
-
-    /// Get the hash qBittorrent identifies the torrent by, as lowercase hex.
-    ///
-    /// A v1 torrent is identified by its SHA-1 info hash.
-    /// A hybrid v1 and v2 torrent, marked with "meta version" 2,
-    /// is identified by its SHA-256 v2 info hash truncated to the 40 characters of a v1 hash,
-    /// and the API does not accept the v1 hash for it.
-    ///
-    /// # Errors
-    /// Returns an error if the info dictionary cannot be found.
-    pub fn torrent_id_from_bytes(buffer: &[u8]) -> Result<String> {
-        let info_bytes = extract_info_dict_bytes(buffer)?;
-        if !is_v2_info_dict(info_bytes) {
-            return Ok(to_hex(&Sha1::digest(info_bytes)));
-        }
-        let mut id = to_hex(&Sha256::digest(info_bytes));
-        id.truncate(TORRENT_ID_LENGTH);
-        Ok(id)
     }
 
     /// Check if this is a multi-file torrent.
@@ -267,6 +226,47 @@ impl Torrent {
         }
 
         result
+    }
+
+    /// Calculate SHA-1 info hash directly from raw torrent bytes.
+    ///
+    /// This extracts the original `info` dictionary bytes and hashes them,
+    /// which is more reliable than re-serializing the parsed struct.
+    ///
+    /// # Errors
+    /// Returns an error if the info dictionary cannot be found.
+    pub fn info_hash_from_bytes(buffer: &[u8]) -> Result<Vec<u8>> {
+        let info_bytes = extract_info_dict_bytes(buffer)?;
+        let hash: Vec<u8> = Sha1::digest(info_bytes).to_vec();
+        Ok(hash)
+    }
+
+    /// Get the info hash as a hex string from raw torrent bytes.
+    ///
+    /// # Errors
+    /// Returns an error if the info hash cannot be calculated.
+    pub fn info_hash_hex_from_bytes(buffer: &[u8]) -> Result<String> {
+        let hash = Self::info_hash_from_bytes(buffer)?;
+        Ok(to_hex(&hash))
+    }
+
+    /// Get the hash qBittorrent identifies the torrent by, as lowercase hex.
+    ///
+    /// A v1 torrent is identified by its SHA-1 info hash.
+    /// A hybrid v1 and v2 torrent, marked with "meta version" 2,
+    /// is identified by its SHA-256 v2 info hash truncated to the 40 characters of a v1 hash,
+    /// and the API does not accept the v1 hash for it.
+    ///
+    /// # Errors
+    /// Returns an error if the info dictionary cannot be found.
+    pub fn torrent_id_from_bytes(buffer: &[u8]) -> Result<String> {
+        let info_bytes = extract_info_dict_bytes(buffer)?;
+        if !is_v2_info_dict(info_bytes) {
+            return Ok(to_hex(&Sha1::digest(info_bytes)));
+        }
+        let mut id = to_hex(&Sha256::digest(info_bytes));
+        id.truncate(TORRENT_ID_LENGTH);
+        Ok(id)
     }
 }
 
@@ -475,6 +475,20 @@ pub fn parse_torrent(path: &Path, filter: &FileFilter, tags: Option<String>) -> 
     })
 }
 
+/// Convert bytes to a lowercase hex string.
+///
+/// # Panics
+/// Never panics in practice, since the hex digits are always valid UTF-8.
+#[must_use]
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut hex = Vec::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(HEX_CHARS.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'));
+        hex.push(HEX_CHARS.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'));
+    }
+    String::from_utf8(hex).expect("hex chars are valid UTF-8")
+}
+
 /// Convert a byte string to a `String`, dropping any invalid UTF-8 sequences.
 ///
 /// Torrent files created by legacy clients may contain file names in non UTF-8 encodings,
@@ -525,20 +539,6 @@ where
     D: Deserializer<'de>,
 {
     lossy_string_vec(deserializer).map(Some)
-}
-
-/// Convert bytes to a lowercase hex string.
-///
-/// # Panics
-/// Never panics in practice, since the hex digits are always valid UTF-8.
-#[must_use]
-pub fn to_hex(bytes: &[u8]) -> String {
-    let mut hex = Vec::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        hex.push(HEX_CHARS.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'));
-        hex.push(HEX_CHARS.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'));
-    }
-    String::from_utf8(hex).expect("hex chars are valid UTF-8")
 }
 
 /// Extract the raw `info` dictionary bytes from a torrent file.

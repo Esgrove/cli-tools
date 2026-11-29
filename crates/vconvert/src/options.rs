@@ -29,6 +29,53 @@ pub const OTHER_EXTENSIONS: &[&str] = &["mkv", "avi", "mov", "wmv", "flv", "m4v"
 /// Every known video extension, shared with `cli-tools-media`.
 pub const ALL_EXTENSIONS: &[&str] = cli_tools_media::VIDEO_EXTENSIONS;
 
+/// Settings for one conversion run.
+#[derive(Debug, Clone, Default)]
+pub struct ConvertOptions {
+    /// Input files and directories.
+    pub paths: Vec<PathBuf>,
+    /// Whether `paths` were explicitly provided on the command line (used to scope `--from-db`).
+    pub explicit_paths: bool,
+    /// Lowercase extensions of the files to process.
+    pub extensions: Vec<String>,
+    /// Only process files whose name contains one of these patterns, when not empty.
+    pub include: Vec<String>,
+    /// Skip files whose name contains one of these patterns.
+    pub exclude: Vec<String>,
+    /// Minimum bitrate a file needs to be converted.
+    pub min_bitrate: MinimumBitrate,
+    /// Maximum bitrate in kbps a file may have to be converted.
+    pub max_bitrate: Option<u64>,
+    /// Minimum duration in seconds.
+    pub min_duration: Option<f64>,
+    /// Maximum duration in seconds.
+    pub max_duration: Option<f64>,
+    /// Skip files where either width or height is below this many pixels.
+    pub min_resolution: Option<u32>,
+    /// Preserve the MKV container, metadata, and selected stream languages, and mux subtitle sidecars.
+    pub movie_mode: bool,
+    /// Replace existing output files.
+    pub overwrite: bool,
+    /// Delete replaced files permanently instead of moving them to the trash.
+    pub delete: bool,
+    /// Delete a source file when its converted output already exists.
+    pub delete_duplicates: bool,
+    /// Report what would be done without running ffmpeg or changing any files.
+    pub dry_run: bool,
+    /// Recurse into subdirectories of the input directories.
+    pub recurse: bool,
+    /// Skip conversions.
+    pub skip_convert: bool,
+    /// Skip remuxes and subtitle muxes.
+    pub skip_remux: bool,
+    /// Process at most this many files.
+    pub count: Option<usize>,
+    /// Order in which files are processed.
+    pub sort: SortOrder,
+    /// Hardware HEVC encoder selection (`auto`, `nvenc`, or `videotoolbox`).
+    pub encoder: HardwareEncoder,
+}
+
 /// Hardware HEVC encoder selection.
 ///
 /// `Auto` selects Apple Silicon `hevc_videotoolbox` on `aarch64` macOS and requires `hevc_nvenc` everywhere else.
@@ -80,51 +127,29 @@ pub enum SortOrder {
     Name,
 }
 
-/// Settings for one conversion run.
-#[derive(Debug, Clone, Default)]
-pub struct ConvertOptions {
-    /// Input files and directories.
-    pub paths: Vec<PathBuf>,
-    /// Whether `paths` were explicitly provided on the command line (used to scope `--from-db`).
-    pub explicit_paths: bool,
-    /// Lowercase extensions of the files to process.
-    pub extensions: Vec<String>,
-    /// Only process files whose name contains one of these patterns, when not empty.
-    pub include: Vec<String>,
-    /// Skip files whose name contains one of these patterns.
-    pub exclude: Vec<String>,
-    /// Minimum bitrate a file needs to be converted.
-    pub min_bitrate: MinimumBitrate,
-    /// Maximum bitrate in kbps a file may have to be converted.
-    pub max_bitrate: Option<u64>,
-    /// Minimum duration in seconds.
-    pub min_duration: Option<f64>,
-    /// Maximum duration in seconds.
-    pub max_duration: Option<f64>,
-    /// Skip files where either width or height is below this many pixels.
-    pub min_resolution: Option<u32>,
-    /// Preserve the MKV container, metadata, and selected stream languages, and mux subtitle sidecars.
-    pub movie_mode: bool,
-    /// Replace existing output files.
-    pub overwrite: bool,
-    /// Delete replaced files permanently instead of moving them to the trash.
-    pub delete: bool,
-    /// Delete a source file when its converted output already exists.
-    pub delete_duplicates: bool,
-    /// Report what would be done without running ffmpeg or changing any files.
-    pub dry_run: bool,
-    /// Recurse into subdirectories of the input directories.
-    pub recurse: bool,
-    /// Skip conversions.
-    pub skip_convert: bool,
-    /// Skip remuxes and subtitle muxes.
-    pub skip_remux: bool,
-    /// Process at most this many files.
-    pub count: Option<usize>,
-    /// Order in which files are processed.
-    pub sort: SortOrder,
-    /// Hardware HEVC encoder selection (`auto`, `nvenc`, or `videotoolbox`).
-    pub encoder: HardwareEncoder,
+impl ConvertOptions {
+    /// Database query matching the files these options would process.
+    #[must_use]
+    pub fn pending_file_filter(&self) -> PendingFileFilter {
+        PendingFileFilter {
+            action: None,
+            extensions: self.extensions.clone(),
+            path_prefixes: if self.explicit_paths {
+                self.paths.clone()
+            } else {
+                Vec::new()
+            },
+            min_bitrate: Some(self.min_bitrate),
+            max_bitrate: self.max_bitrate,
+            min_duration: self.min_duration,
+            max_duration: self.max_duration,
+            min_resolution: self.min_resolution,
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            limit: self.count,
+            sort: Some(self.sort),
+        }
+    }
 }
 
 impl HardwareEncoder {
@@ -222,31 +247,6 @@ impl std::fmt::Display for SortOrder {
             Self::Name => "name",
         };
         write!(f, "{name}")
-    }
-}
-
-impl ConvertOptions {
-    /// Database query matching the files these options would process.
-    #[must_use]
-    pub fn pending_file_filter(&self) -> PendingFileFilter {
-        PendingFileFilter {
-            action: None,
-            extensions: self.extensions.clone(),
-            path_prefixes: if self.explicit_paths {
-                self.paths.clone()
-            } else {
-                Vec::new()
-            },
-            min_bitrate: Some(self.min_bitrate),
-            max_bitrate: self.max_bitrate,
-            min_duration: self.min_duration,
-            max_duration: self.max_duration,
-            min_resolution: self.min_resolution,
-            include: self.include.clone(),
-            exclude: self.exclude.clone(),
-            limit: self.count,
-            sort: Some(self.sort),
-        }
     }
 }
 

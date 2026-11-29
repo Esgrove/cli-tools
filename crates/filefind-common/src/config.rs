@@ -42,54 +42,6 @@ pub static DATABASE_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
         .join(format!("{PROJECT_NAME}.db"))
 });
 
-/// Output format for search results.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OutputFormat {
-    /// Simple list of paths without type or size information.
-    #[serde(alias = "simple")]
-    List,
-    /// File names only, without full path.
-    Name,
-    /// Files grouped by directory (default).
-    #[default]
-    Grouped,
-    /// Detailed info with size.
-    Info,
-}
-
-/// When to emit OSC 8 terminal hyperlinks for result paths.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "clap", derive(ValueEnum))]
-#[serde(rename_all = "lowercase")]
-pub enum HyperlinkMode {
-    /// Emit hyperlinks only when the output goes to a terminal known to support OSC 8 (default).
-    #[default]
-    Auto,
-    /// Always emit hyperlinks, even when the output is redirected.
-    Always,
-    /// Never emit hyperlinks.
-    Never,
-}
-
-/// Log level for the daemon.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[cfg_attr(feature = "clap", derive(ValueEnum))]
-#[serde(rename_all = "lowercase")]
-pub enum LogLevel {
-    /// Error messages only.
-    Error,
-    /// Warnings and errors.
-    Warn,
-    /// Informational messages.
-    #[default]
-    Info,
-    /// Debug messages.
-    Debug,
-    /// Trace messages.
-    Trace,
-}
-
 /// Root configuration structure that wraps all sections.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct UserConfig {
@@ -209,6 +161,180 @@ pub struct PathMapping {
     pub drive: String,
 }
 
+/// Output format for search results.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    /// Simple list of paths without type or size information.
+    #[serde(alias = "simple")]
+    List,
+    /// File names only, without full path.
+    Name,
+    /// Files grouped by directory (default).
+    #[default]
+    Grouped,
+    /// Detailed info with size.
+    Info,
+}
+
+/// When to emit OSC 8 terminal hyperlinks for result paths.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum HyperlinkMode {
+    /// Emit hyperlinks only when the output goes to a terminal known to support OSC 8 (default).
+    #[default]
+    Auto,
+    /// Always emit hyperlinks, even when the output is redirected.
+    Always,
+    /// Never emit hyperlinks.
+    Never,
+}
+
+/// Log level for the daemon.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    /// Error messages only.
+    Error,
+    /// Warnings and errors.
+    Warn,
+    /// Informational messages.
+    #[default]
+    Info,
+    /// Debug messages.
+    Debug,
+    /// Trace messages.
+    Trace,
+}
+
+impl UserConfig {
+    /// Load configuration from the default config file path.
+    ///
+    /// Returns default configuration if the file doesn't exist or can't be parsed.
+    #[must_use]
+    pub fn load() -> Self {
+        Self::load_from_path(CONFIG_PATH.as_deref())
+    }
+
+    /// Load configuration strictly from `FILEFIND_CONFIG` or `~/.config/filefind.toml`.
+    ///
+    /// Returns default configuration when the config file does not exist,
+    /// and returns an error when an existing config file cannot be read or contains malformed TOML.
+    ///
+    /// # Errors
+    /// Returns an error if an existing configuration file cannot be read or parsed.
+    pub fn load_strict() -> Result<Self> {
+        let resolved = resolve_config_path(std::env::var_os(CONFIG_PATH_ENV), dirs::home_dir());
+        Self::load_from_path_strict(resolved.as_deref())
+    }
+
+    /// Load configuration from a specific path.
+    ///
+    /// Returns default configuration if the file doesn't exist or can't be parsed.
+    #[must_use]
+    pub fn load_from_path(path: Option<&std::path::Path>) -> Self {
+        match Self::load_from_path_strict(path) {
+            Ok(config) => config,
+            Err(error) => {
+                warn!("{error:#}");
+                Self::default()
+            }
+        }
+    }
+
+    /// Load configuration strictly from a specific path.
+    ///
+    /// Returns default configuration when `path` is `None` or does not exist.
+    ///
+    /// # Errors
+    /// Returns an error if the file exists but cannot be read or parsed as valid TOML.
+    pub fn load_from_path_strict(path: Option<&std::path::Path>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+
+        let config_string =
+            fs::read_to_string(path).with_context(|| format!("Failed to read config file {}", path.display()))?;
+        toml::from_str(&config_string).with_context(|| format!("Failed to parse config file {}", path.display()))
+    }
+
+    /// Get the database path from `FILEFIND_DB`, the configured path, or the default, in that order.
+    #[must_use]
+    pub fn database_path(&self) -> PathBuf {
+        resolve_database_path(
+            std::env::var_os(DATABASE_PATH_ENV),
+            self.daemon.database_path.as_deref(),
+        )
+    }
+
+    /// Return the configuration file path that filefind expects to read, even if it does not exist yet.
+    #[must_use]
+    pub fn expected_config_path() -> PathBuf {
+        if let Some(override_path) = std::env::var_os(CONFIG_PATH_ENV).filter(|value| !value.is_empty()) {
+            return PathBuf::from(override_path);
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("~"))
+            .join(".config")
+            .join(format!("{PROJECT_NAME}.toml"))
+    }
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            exclude: vec![
+                "C:\\Windows".to_string(),
+                "C:\\$Recycle.Bin".to_string(),
+                "C:\\System Volume Information".to_string(),
+            ],
+            exclude_patterns: Vec::new(),
+            scan_interval_seconds: default_scan_interval_seconds(),
+            log_level: LogLevel::default(),
+            verbose: false,
+            database_path: None,
+            path_mappings: Vec::new(),
+            force_clean_scan: false,
+        }
+    }
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        Self {
+            format: OutputFormat::default(),
+            max_results: default_max_results(),
+            color: true,
+            case_sensitive: false,
+            show_hidden: false,
+            hyperlinks: HyperlinkMode::default(),
+            hyperlink_scheme: default_hyperlink_scheme(),
+        }
+    }
+}
+
+impl fmt::Display for PathMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} -> {}", self.unc, self.drive)
+    }
+}
+
+impl<'de> Deserialize<'de> for PathMapping {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let [unc, drive] = <[String; 2]>::deserialize(deserializer)?;
+        Ok(Self { unc, drive })
+    }
+}
+
 impl std::fmt::Display for OutputFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -284,13 +410,6 @@ impl LogLevel {
     }
 }
 
-#[cfg(feature = "logging")]
-impl From<LogLevel> for LevelFilter {
-    fn from(level: LogLevel) -> Self {
-        level.to_level_filter()
-    }
-}
-
 impl std::fmt::Display for LogLevel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_filter_str())
@@ -312,129 +431,10 @@ impl std::str::FromStr for LogLevel {
     }
 }
 
-impl UserConfig {
-    /// Load configuration from the default config file path.
-    ///
-    /// Returns default configuration if the file doesn't exist or can't be parsed.
-    #[must_use]
-    pub fn load() -> Self {
-        Self::load_from_path(CONFIG_PATH.as_deref())
-    }
-
-    /// Load configuration strictly from `FILEFIND_CONFIG` or `~/.config/filefind.toml`.
-    ///
-    /// Returns default configuration when the config file does not exist,
-    /// and returns an error when an existing config file cannot be read or contains malformed TOML.
-    ///
-    /// # Errors
-    /// Returns an error if an existing configuration file cannot be read or parsed.
-    pub fn load_strict() -> Result<Self> {
-        let resolved = resolve_config_path(std::env::var_os(CONFIG_PATH_ENV), dirs::home_dir());
-        Self::load_from_path_strict(resolved.as_deref())
-    }
-
-    /// Load configuration from a specific path.
-    ///
-    /// Returns default configuration if the file doesn't exist or can't be parsed.
-    #[must_use]
-    pub fn load_from_path(path: Option<&std::path::Path>) -> Self {
-        match Self::load_from_path_strict(path) {
-            Ok(config) => config,
-            Err(error) => {
-                warn!("{error:#}");
-                Self::default()
-            }
-        }
-    }
-
-    /// Load configuration strictly from a specific path.
-    ///
-    /// Returns default configuration when `path` is `None` or does not exist.
-    ///
-    /// # Errors
-    /// Returns an error if the file exists but cannot be read or parsed as valid TOML.
-    pub fn load_from_path_strict(path: Option<&std::path::Path>) -> Result<Self> {
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-
-        let config_string =
-            fs::read_to_string(path).with_context(|| format!("Failed to read config file {}", path.display()))?;
-        toml::from_str(&config_string).with_context(|| format!("Failed to parse config file {}", path.display()))
-    }
-
-    /// Return the configuration file path that filefind expects to read, even if it does not exist yet.
-    #[must_use]
-    pub fn expected_config_path() -> PathBuf {
-        if let Some(override_path) = std::env::var_os(CONFIG_PATH_ENV).filter(|value| !value.is_empty()) {
-            return PathBuf::from(override_path);
-        }
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(".config")
-            .join(format!("{PROJECT_NAME}.toml"))
-    }
-
-    /// Get the database path from `FILEFIND_DB`, the configured path, or the default, in that order.
-    #[must_use]
-    pub fn database_path(&self) -> PathBuf {
-        resolve_database_path(
-            std::env::var_os(DATABASE_PATH_ENV),
-            self.daemon.database_path.as_deref(),
-        )
-    }
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
-        Self {
-            paths: Vec::new(),
-            exclude: vec![
-                "C:\\Windows".to_string(),
-                "C:\\$Recycle.Bin".to_string(),
-                "C:\\System Volume Information".to_string(),
-            ],
-            exclude_patterns: Vec::new(),
-            scan_interval_seconds: default_scan_interval_seconds(),
-            log_level: LogLevel::default(),
-            verbose: false,
-            database_path: None,
-            path_mappings: Vec::new(),
-            force_clean_scan: false,
-        }
-    }
-}
-
-impl Default for CliConfig {
-    fn default() -> Self {
-        Self {
-            format: OutputFormat::default(),
-            max_results: default_max_results(),
-            color: true,
-            case_sensitive: false,
-            show_hidden: false,
-            hyperlinks: HyperlinkMode::default(),
-            hyperlink_scheme: default_hyperlink_scheme(),
-        }
-    }
-}
-
-impl fmt::Display for PathMapping {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} -> {}", self.unc, self.drive)
-    }
-}
-
-impl<'de> Deserialize<'de> for PathMapping {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let [unc, drive] = <[String; 2]>::deserialize(deserializer)?;
-        Ok(Self { unc, drive })
+#[cfg(feature = "logging")]
+impl From<LogLevel> for LevelFilter {
+    fn from(level: LogLevel) -> Self {
+        level.to_level_filter()
     }
 }
 

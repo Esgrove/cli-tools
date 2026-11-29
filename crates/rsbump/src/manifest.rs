@@ -10,31 +10,6 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow};
 use toml_edit::{DocumentMut, Item, Value};
 
-/// Result of updating the explicit `rust-version` fields of one manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManifestUpdate {
-    /// At least one field was changed, with the new manifest content.
-    Updated {
-        /// The fields that changed.
-        changes: Vec<VersionChange>,
-        /// Full manifest content after the changes.
-        content: String,
-    },
-    /// The field already matches the target, or is newer than it.
-    Current(String),
-    /// The manifest has no `rust-version` of its own.
-    NoField,
-}
-
-/// Location of the `rust-version` field inside a manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldLocation {
-    /// `[workspace.package]`
-    WorkspacePackage,
-    /// `[package]`
-    Package,
-}
-
 /// One explicit `rust-version` that was raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionChange {
@@ -67,6 +42,31 @@ pub struct RustVersion {
     pub minor: u64,
     /// Patch version.
     pub patch: u64,
+}
+
+/// Result of updating the explicit `rust-version` fields of one manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestUpdate {
+    /// At least one field was changed, with the new manifest content.
+    Updated {
+        /// The fields that changed.
+        changes: Vec<VersionChange>,
+        /// Full manifest content after the changes.
+        content: String,
+    },
+    /// The field already matches the target, or is newer than it.
+    Current(String),
+    /// The manifest has no `rust-version` of its own.
+    NoField,
+}
+
+/// Location of the `rust-version` field inside a manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldLocation {
+    /// `[workspace.package]`
+    WorkspacePackage,
+    /// `[package]`
+    Package,
 }
 
 impl RustVersion {
@@ -154,26 +154,6 @@ impl fmt::Display for RustVersion {
     }
 }
 
-/// Read the version token from a `rustc --version` response.
-fn rustc_version_token(output: &str) -> Option<&str> {
-    let mut fields = output.split_whitespace();
-    (fields.next()? == "rustc").then_some(())?;
-    fields.next()
-}
-
-/// Run a compiler version query and preserve any error diagnostic.
-fn command_stdout(program: &str, args: &[&str]) -> Result<String> {
-    let label = format!("{program} {}", args.join(" "));
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .with_context(|| format!("Failed to run {label}"))?;
-    if !output.status.success() {
-        anyhow::bail!("{label} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    String::from_utf8(output.stdout).with_context(|| format!("Invalid UTF-8 from {label}"))
-}
-
 /// Set the `rust-version` field in the manifest content to the target version.
 ///
 /// Updates both `[workspace.package]` and `[package]` when they set explicit versions.
@@ -220,6 +200,26 @@ pub fn has_workspace_table(content: &str) -> bool {
     content
         .parse::<DocumentMut>()
         .is_ok_and(|document| document.contains_key("workspace"))
+}
+
+/// Read the version token from a `rustc --version` response.
+fn rustc_version_token(output: &str) -> Option<&str> {
+    let mut fields = output.split_whitespace();
+    (fields.next()? == "rustc").then_some(())?;
+    fields.next()
+}
+
+/// Run a compiler version query and preserve any error diagnostic.
+fn command_stdout(program: &str, args: &[&str]) -> Result<String> {
+    let label = format!("{program} {}", args.join(" "));
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run {label}"))?;
+    if !output.status.success() {
+        anyhow::bail!("{label} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("Invalid UTF-8 from {label}"))
 }
 
 /// Mutable access to the `rust-version` field at the given location.

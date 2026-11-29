@@ -20,17 +20,6 @@ use tracing::{debug, info, trace, warn};
 /// Batch size for delete operations to avoid SQL statement size limits.
 const DELETE_BATCH_SIZE: usize = 500;
 
-/// Outcome of probing whether an indexed filesystem entry still exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathPresence {
-    /// The entry exists on disk.
-    Present,
-    /// The filesystem confirmed the entry is absent (`NotFound`).
-    Missing,
-    /// Existence could not be confirmed due to permission errors, timeouts, or I/O failures.
-    Unknown,
-}
-
 /// Statistics from a prune operation.
 #[derive(Debug, Default, Clone)]
 pub struct PruneStats {
@@ -70,6 +59,17 @@ struct VolumeCheckResult {
     checks_skipped: u64,
 }
 
+/// Outcome of probing whether an indexed filesystem entry still exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathPresence {
+    /// The entry exists on disk.
+    Present,
+    /// The filesystem confirmed the entry is absent (`NotFound`).
+    Missing,
+    /// Existence could not be confirmed due to permission errors, timeouts, or I/O failures.
+    Unknown,
+}
+
 /// Prune database entries for files and directories that no longer exist.
 ///
 /// This function efficiently removes stale entries by:
@@ -86,67 +86,6 @@ struct VolumeCheckResult {
 /// Returns an error if database operations fail.
 pub fn prune_missing_entries(database: &Database, verbose: bool) -> Result<PruneStats> {
     prune_missing_entries_with_probe(database, verbose, &probe_path_presence)
-}
-
-/// Prune missing entries using a custom presence probe (used by tests to inject errors).
-fn prune_missing_entries_with_probe(
-    database: &Database,
-    verbose: bool,
-    probe: &(impl Fn(&Path) -> PathPresence + Sync),
-) -> Result<PruneStats> {
-    // Get all entries from the database and drop any belonging to offline or unreachable volume roots.
-    let all_entries = filter_online_volume_entries(database, get_all_entries(database)?, probe)?;
-
-    if all_entries.is_empty() {
-        info!("Prune complete: no entries to check");
-        return Ok(PruneStats::default());
-    }
-
-    // Group entries by volume (drive letter or UNC root)
-    let entries_by_volume = group_entries_by_volume(all_entries);
-    let volume_count = entries_by_volume.len();
-
-    if verbose {
-        let total_entries: usize = entries_by_volume.values().map(Vec::len).sum();
-        info!(
-            "Checking {} entries across {} volume(s) in parallel...",
-            total_entries, volume_count
-        );
-    }
-
-    // Process each volume in parallel using rayon
-    let volume_results: Vec<VolumeCheckResult> = entries_by_volume
-        .into_par_iter()
-        .map(|(volume_key, entries)| {
-            trace!("Processing volume: {}", volume_key);
-            check_volume_entries_with_probe(entries, probe)
-        })
-        .collect();
-
-    // Aggregate results
-    let mut stats = PruneStats::default();
-    let mut all_ids_to_delete: Vec<i64> = Vec::new();
-
-    for result in volume_results {
-        stats.directories_removed += result.directories_removed;
-        stats.files_removed += result.files_removed;
-        stats.entries_checked += result.entries_checked;
-        stats.checks_skipped += result.checks_skipped;
-        all_ids_to_delete.extend(result.ids_to_delete);
-    }
-
-    // Delete all missing entries from database
-    if !all_ids_to_delete.is_empty() {
-        let deleted = delete_entries_by_ids(database, &all_ids_to_delete)?;
-        debug!("Deleted {} entries from database", deleted);
-    }
-
-    info!(
-        "Prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
-        stats.entries_checked, stats.files_removed, stats.directories_removed, stats.checks_skipped
-    );
-
-    Ok(stats)
 }
 
 /// Prune entries for a specific volume only.
@@ -286,6 +225,67 @@ pub fn prune_multiple_volumes(
 
     info!(
         "Multi-volume prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
+        stats.entries_checked, stats.files_removed, stats.directories_removed, stats.checks_skipped
+    );
+
+    Ok(stats)
+}
+
+/// Prune missing entries using a custom presence probe (used by tests to inject errors).
+fn prune_missing_entries_with_probe(
+    database: &Database,
+    verbose: bool,
+    probe: &(impl Fn(&Path) -> PathPresence + Sync),
+) -> Result<PruneStats> {
+    // Get all entries from the database and drop any belonging to offline or unreachable volume roots.
+    let all_entries = filter_online_volume_entries(database, get_all_entries(database)?, probe)?;
+
+    if all_entries.is_empty() {
+        info!("Prune complete: no entries to check");
+        return Ok(PruneStats::default());
+    }
+
+    // Group entries by volume (drive letter or UNC root)
+    let entries_by_volume = group_entries_by_volume(all_entries);
+    let volume_count = entries_by_volume.len();
+
+    if verbose {
+        let total_entries: usize = entries_by_volume.values().map(Vec::len).sum();
+        info!(
+            "Checking {} entries across {} volume(s) in parallel...",
+            total_entries, volume_count
+        );
+    }
+
+    // Process each volume in parallel using rayon
+    let volume_results: Vec<VolumeCheckResult> = entries_by_volume
+        .into_par_iter()
+        .map(|(volume_key, entries)| {
+            trace!("Processing volume: {}", volume_key);
+            check_volume_entries_with_probe(entries, probe)
+        })
+        .collect();
+
+    // Aggregate results
+    let mut stats = PruneStats::default();
+    let mut all_ids_to_delete: Vec<i64> = Vec::new();
+
+    for result in volume_results {
+        stats.directories_removed += result.directories_removed;
+        stats.files_removed += result.files_removed;
+        stats.entries_checked += result.entries_checked;
+        stats.checks_skipped += result.checks_skipped;
+        all_ids_to_delete.extend(result.ids_to_delete);
+    }
+
+    // Delete all missing entries from database
+    if !all_ids_to_delete.is_empty() {
+        let deleted = delete_entries_by_ids(database, &all_ids_to_delete)?;
+        debug!("Deleted {} entries from database", deleted);
+    }
+
+    info!(
+        "Prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
         stats.entries_checked, stats.files_removed, stats.directories_removed, stats.checks_skipped
     );
 

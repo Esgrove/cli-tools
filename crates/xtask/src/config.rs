@@ -39,21 +39,6 @@ const PLATFORMS: &[&str] = &["macos", "linux", "windows"];
 /// Names of the subcommands, which cannot be used as task IDs or group names.
 const SUBCOMMANDS: &[&str] = &["completion", "list"];
 
-/// Required command entry supporting either `"tool"` or `{ name = "tool", hint = "..." }`.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum RequiredCommandConfig {
-    /// Bare command name using the default error message.
-    Name(String),
-    /// Command name paired with a custom installation hint.
-    Detailed {
-        /// Executable name on `PATH`.
-        name: String,
-        /// Custom message shown when the executable is absent.
-        hint: String,
-    },
-}
-
 /// Root structure deserialized from `xtask.toml`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -264,15 +249,19 @@ pub struct TaskFileLocation {
     pub root: PathBuf,
 }
 
-impl RequiredCommandConfig {
-    /// Return the executable name and optional custom error hint.
-    #[must_use]
-    pub const fn as_parts(&self) -> (&str, Option<&str>) {
-        match self {
-            Self::Name(name) => (name.as_str(), None),
-            Self::Detailed { name, hint } => (name.as_str(), Some(hint.as_str())),
-        }
-    }
+/// Required command entry supporting either `"tool"` or `{ name = "tool", hint = "..." }`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RequiredCommandConfig {
+    /// Bare command name using the default error message.
+    Name(String),
+    /// Command name paired with a custom installation hint.
+    Detailed {
+        /// Executable name on `PATH`.
+        name: String,
+        /// Custom message shown when the executable is absent.
+        hint: String,
+    },
 }
 
 impl TaskFile {
@@ -388,6 +377,18 @@ impl TaskFile {
         expanded
     }
 
+    /// Record on each task the groups whose `tasks` list names it, in group name order.
+    pub(crate) fn assign_task_groups(&mut self) {
+        for task in &mut self.tasks {
+            task.groups.clear();
+        }
+        for (name, group) in &self.groups {
+            for task in self.tasks.iter_mut().filter(|task| group.tasks.contains(&task.id)) {
+                task.groups.push(name.clone());
+            }
+        }
+    }
+
     fn validate_flags(&self) -> Result<()> {
         let mut shorts = BTreeMap::new();
         for (name, flag) in &self.flags {
@@ -429,40 +430,6 @@ impl TaskFile {
                     );
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn validate_condition_cycles(conditions: &BTreeMap<String, Condition>) -> Result<()> {
-        fn visit<'a>(
-            name: &'a str,
-            conditions: &'a BTreeMap<String, Condition>,
-            visiting: &mut Vec<&'a str>,
-            done: &mut BTreeSet<&'a str>,
-        ) -> Result<()> {
-            if done.contains(name) {
-                return Ok(());
-            }
-            if visiting.contains(&name) {
-                bail!(
-                    "Conditions refer to each other in a cycle: {} -> {name}",
-                    visiting.join(" -> ")
-                );
-            }
-            if let Some(condition) = conditions.get(name) {
-                visiting.push(name);
-                for identifier in condition.identifiers() {
-                    visit(identifier, conditions, visiting, done)?;
-                }
-                visiting.pop();
-            }
-            done.insert(name);
-            Ok(())
-        }
-
-        let mut done = BTreeSet::new();
-        for name in conditions.keys() {
-            visit(name, conditions, &mut Vec::new(), &mut done)?;
         }
         Ok(())
     }
@@ -571,18 +538,6 @@ impl TaskFile {
         Ok(())
     }
 
-    /// Record on each task the groups whose `tasks` list names it, in group name order.
-    pub(crate) fn assign_task_groups(&mut self) {
-        for task in &mut self.tasks {
-            task.groups.clear();
-        }
-        for (name, group) in &self.groups {
-            for task in self.tasks.iter_mut().filter(|task| group.tasks.contains(&task.id)) {
-                task.groups.push(name.clone());
-            }
-        }
-    }
-
     /// Check group names, their settings, and `default_group`.
     ///
     /// Group names share the positional arguments with task IDs, so they cannot match a task ID or a subcommand.
@@ -634,6 +589,40 @@ impl TaskFile {
                     BUILTIN_CONDITIONS.join(", ")
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn validate_condition_cycles(conditions: &BTreeMap<String, Condition>) -> Result<()> {
+        fn visit<'a>(
+            name: &'a str,
+            conditions: &'a BTreeMap<String, Condition>,
+            visiting: &mut Vec<&'a str>,
+            done: &mut BTreeSet<&'a str>,
+        ) -> Result<()> {
+            if done.contains(name) {
+                return Ok(());
+            }
+            if visiting.contains(&name) {
+                bail!(
+                    "Conditions refer to each other in a cycle: {} -> {name}",
+                    visiting.join(" -> ")
+                );
+            }
+            if let Some(condition) = conditions.get(name) {
+                visiting.push(name);
+                for identifier in condition.identifiers() {
+                    visit(identifier, conditions, visiting, done)?;
+                }
+                visiting.pop();
+            }
+            done.insert(name);
+            Ok(())
+        }
+
+        let mut done = BTreeSet::new();
+        for name in conditions.keys() {
+            visit(name, conditions, &mut Vec::new(), &mut done)?;
         }
         Ok(())
     }
@@ -702,6 +691,17 @@ impl TaskFileLocation {
     }
 }
 
+impl RequiredCommandConfig {
+    /// Return the executable name and optional custom error hint.
+    #[must_use]
+    pub const fn as_parts(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Name(name) => (name.as_str(), None),
+            Self::Detailed { name, hint } => (name.as_str(), Some(hint.as_str())),
+        }
+    }
+}
+
 /// Find `xtask.toml` in `start` or its parents, stopping at the git repository root.
 ///
 /// Outside a git repository only `start` itself is checked.
@@ -722,6 +722,11 @@ pub fn find_task_file(start: &Path) -> Option<TaskFileLocation> {
         }
     }
     None
+}
+
+/// Default task scheduling priority when omitted from `xtask.toml`.
+pub const fn default_priority() -> u32 {
+    5
 }
 
 /// Read `tasks` from either `[tasks.<id>]` tables keyed by task ID or a `[[tasks]]` array of tables.
@@ -778,11 +783,6 @@ where
 /// Serde default for boolean settings that are on unless turned off.
 const fn default_true() -> bool {
     true
-}
-
-/// Default task scheduling priority when omitted from `xtask.toml`.
-pub const fn default_priority() -> u32 {
-    5
 }
 
 #[cfg(test)]

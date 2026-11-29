@@ -193,11 +193,6 @@ impl Default for Fixture {
     }
 }
 
-/// Convert string slices to owned strings.
-fn strings(values: Vec<&str>) -> Vec<String> {
-    values.into_iter().map(String::from).collect()
-}
-
 /// Create a fixture with prefix overrides and prefix ignores.
 pub fn make_test_fixture_with_ignores(prefix_overrides: Vec<&str>, prefix_ignores: Vec<&str>) -> Fixture {
     Fixture::new(
@@ -274,4 +269,9 @@ pub fn assert_exists(path: &Path) {
 /// Assert that a path does not exist.
 pub fn assert_not_exists(path: &Path) {
     assert!(!path.exists(), "Expected path to NOT exist: {}", path.display());
+}
+
+/// Convert string slices to owned strings.
+fn strings(values: Vec<&str>) -> Vec<String> {
+    values.into_iter().map(String::from).collect()
 }

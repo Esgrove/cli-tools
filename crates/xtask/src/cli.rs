@@ -24,61 +24,6 @@ use crate::selection::SelectedNames;
 /// Built-in short options that take a value, so the rest of a group of short flags after one of them is that value.
 const SHORT_OPTIONS_WITH_VALUES: &[char] = &['j', 'S', 'C', 'O', 'K', 'T'];
 
-/// Subcommands for `xtask`.
-#[derive(Debug, Subcommand)]
-pub enum XtaskCommand {
-    /// List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
-    #[command(name = "list")]
-    List {
-        /// Task groups and task IDs to list with their prerequisites, instead of every group
-        #[arg(value_name = "TASK|GROUP")]
-        task_ids: Vec<String>,
-    },
-
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion(CompletionArgs),
-}
-
-/// Requested output rendering mode (`--output`).
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum OutputMode {
-    /// Detect `ci`, `rich`, or `plain` automatically from environment variables and TTY state.
-    #[default]
-    Auto,
-    /// Interactive `indicatif` progress bar with live per-task console previews.
-    Rich,
-    /// Timestamped linear CI output with 30-second heartbeats and optional GitHub annotations.
-    Ci,
-    /// Plain timestamped linear output with no cursor movement or heartbeats.
-    Plain,
-}
-
-/// Concrete output mode after resolving [`OutputMode::Auto`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResolvedOutputMode {
-    /// Interactive `indicatif` progress UI.
-    Rich,
-    /// Linear CI stream with periodic `WAIT` heartbeats.
-    Ci,
-    /// Linear plain stream.
-    Plain,
-}
-
-/// Requested ANSI color policy (`--color`).
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum ColorMode {
-    /// Respect `NO_COLOR`, `CLICOLOR_FORCE`, `GITHUB_ACTIONS`, `TERM`, and TTY detection.
-    #[default]
-    Auto,
-    /// Always emit ANSI color sequences.
-    Always,
-    /// Never emit ANSI color sequences.
-    Never,
-}
-
 #[derive(Debug, Parser)]
 #[command(
     name = "xtask",
@@ -91,6 +36,7 @@ pub enum ColorMode {
         including the project flags its tasks use."
 )]
 pub struct Args {
+    /// Subcommand to run instead of the default action.
     #[command(subcommand)]
     pub command: Option<XtaskCommand>,
 
@@ -222,6 +168,61 @@ pub struct ResolvedUiEnvironment {
     pub colors_enabled: bool,
     /// Whether GitHub Actions workflow commands (`::error`, `::group`) should be emitted.
     pub github_actions: bool,
+}
+
+/// Subcommands for `xtask`.
+#[derive(Debug, Subcommand)]
+pub enum XtaskCommand {
+    /// List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
+    #[command(name = "list")]
+    List {
+        /// Task groups and task IDs to list with their prerequisites, instead of every group
+        #[arg(value_name = "TASK|GROUP")]
+        task_ids: Vec<String>,
+    },
+
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion(CompletionArgs),
+}
+
+/// Requested output rendering mode (`--output`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputMode {
+    /// Detect `ci`, `rich`, or `plain` automatically from environment variables and TTY state.
+    #[default]
+    Auto,
+    /// Interactive `indicatif` progress bar with live per-task console previews.
+    Rich,
+    /// Timestamped linear CI output with 30-second heartbeats and optional GitHub annotations.
+    Ci,
+    /// Plain timestamped linear output with no cursor movement or heartbeats.
+    Plain,
+}
+
+/// Concrete output mode after resolving [`OutputMode::Auto`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolvedOutputMode {
+    /// Interactive `indicatif` progress UI.
+    Rich,
+    /// Linear CI stream with periodic `WAIT` heartbeats.
+    Ci,
+    /// Linear plain stream.
+    Plain,
+}
+
+/// Requested ANSI color policy (`--color`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode {
+    /// Respect `NO_COLOR`, `CLICOLOR_FORCE`, `GITHUB_ACTIONS`, `TERM`, and TTY detection.
+    #[default]
+    Auto,
+    /// Always emit ANSI color sequences.
+    Always,
+    /// Never emit ANSI color sequences.
+    Never,
 }
 
 impl OutputMode {

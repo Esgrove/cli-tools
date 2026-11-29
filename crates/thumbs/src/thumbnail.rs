@@ -37,16 +37,11 @@ const MAX_METADATA_LENGTH: usize = 128;
 /// Name of the output directory for thumbnails.
 const SCREENS_DIR_NAME: &str = "Screens";
 
-/// Result of attempting to create a thumbnail.
-enum ThumbnailOutcome {
-    CreatedOrPreviewed(Option<VideoInfo>),
-    SkippedExisting,
-    SkippedLocked,
-}
-
 /// Thumbnail creator that processes video files and creates thumbnail sheets.
 pub struct ThumbnailCreator {
+    /// Thumbnail sheet options.
     config: Config,
+    /// Input directory or video file.
     root: PathBuf,
     /// Pre-escaped font path for ffmpeg drawtext filter.
     escaped_font: String,
@@ -99,6 +94,13 @@ struct ThumbnailParams {
     font_size: u32,
     /// Metadata text to display.
     metadata_text: String,
+}
+
+/// Result of attempting to create a thumbnail.
+enum ThumbnailOutcome {
+    CreatedOrPreviewed(Option<VideoInfo>),
+    SkippedExisting,
+    SkippedLocked,
 }
 
 impl ThumbnailCreator {
@@ -271,12 +273,6 @@ impl ThumbnailCreator {
         Ok(())
     }
 
-    /// Check that required dependencies (ffmpeg, ffprobe) are available on `PATH`.
-    fn check_dependencies() -> Result<()> {
-        cli_tools_media::require_media_tool("ffprobe")?;
-        cli_tools_media::require_media_tool("ffmpeg")
-    }
-
     /// Gather all video files from the input path.
     fn gather_video_files(&self) -> Result<Vec<PathBuf>> {
         if self.root.is_dir() {
@@ -321,11 +317,6 @@ impl ThumbnailCreator {
         let mut paths = thumbnail_paths(&siblings);
         paths.truncate(1);
         Ok(paths)
-    }
-
-    /// Check if a file is a video file based on the canonical video extensions.
-    fn is_video_file(path: &Path) -> bool {
-        cli_tools_media::is_video_file(path)
     }
 
     /// Create a thumbnail for a single video file, staging atomically through a hidden temp file.
@@ -451,11 +442,6 @@ impl ThumbnailCreator {
         Ok(ThumbnailOutcome::CreatedOrPreviewed(Some(video_info)))
     }
 
-    /// Format a progress prefix with current index aligned to the total digit width.
-    fn format_progress_prefix(index: usize, total: usize, width: usize) -> String {
-        format!("[{index:>width$} / {total}]")
-    }
-
     /// Choose the grid, frame interval, font size, and header text for one video.
     ///
     /// The landscape grid is used when the resolution is unknown,
@@ -489,22 +475,6 @@ impl ThumbnailCreator {
             padding,
             font_size: self.calculate_font_size(video_info),
             metadata_text: Self::build_metadata_text(filename, video_info),
-        }
-    }
-
-    /// Print warnings for video metadata that could not be detected.
-    fn print_missing_video_info_warnings(video_info: &VideoInfo, filename: &str, progress_prefix: &str) {
-        if video_info.resolution.is_none() {
-            print_yellow!("Could not detect video resolution for: {progress_prefix} {filename}");
-        }
-        if video_info.duration.is_none() {
-            print_yellow!("Could not detect duration for: {progress_prefix} {filename}");
-        }
-        if video_info.codec.is_none() {
-            print_yellow!("Could not detect codec for: {progress_prefix} {filename}");
-        }
-        if video_info.bitrate_kbps.is_none() {
-            print_yellow!("Could not detect bitrate for: {progress_prefix} {filename}");
         }
     }
 
@@ -556,36 +526,6 @@ impl ThumbnailCreator {
         }
     }
 
-    /// Build metadata text for the thumbnail header.
-    fn build_metadata_text(filename: &str, video_info: &VideoInfo) -> String {
-        let mut parts = Vec::new();
-
-        if let Some(duration) = video_info.duration {
-            parts.push(cli_tools_common::format_duration_seconds(duration));
-        }
-        if let Some(resolution) = video_info.resolution {
-            parts.push(resolution.to_string());
-        }
-        if let Some(ref codec) = video_info.codec {
-            parts.push(codec.clone());
-        }
-        if let Some(bitrate_kbps) = video_info.bitrate_kbps {
-            parts.push(format!("{:.1} Mbps", bitrate_kbps as f64 / 1000.0));
-        }
-        parts.push(filename.to_string());
-
-        let mut metadata = parts.join(" | ");
-
-        // Crop if too long
-        if metadata.len() > MAX_METADATA_LENGTH {
-            let truncate_at = metadata.floor_char_boundary(MAX_METADATA_LENGTH - 3);
-            metadata.truncate(truncate_at);
-            metadata.push_str("...");
-        }
-
-        metadata
-    }
-
     /// Build the ffmpeg command for creating a thumbnail.
     ///
     /// The header text is read from `text_file` with expansion turned off, so it is drawn exactly as written.
@@ -631,6 +571,68 @@ impl ThumbnailCreator {
             .arg(output_path);
 
         command
+    }
+
+    /// Check that required dependencies (ffmpeg, ffprobe) are available on `PATH`.
+    fn check_dependencies() -> Result<()> {
+        cli_tools_media::require_media_tool("ffprobe")?;
+        cli_tools_media::require_media_tool("ffmpeg")
+    }
+
+    /// Check if a file is a video file based on the canonical video extensions.
+    fn is_video_file(path: &Path) -> bool {
+        cli_tools_media::is_video_file(path)
+    }
+
+    /// Format a progress prefix with current index aligned to the total digit width.
+    fn format_progress_prefix(index: usize, total: usize, width: usize) -> String {
+        format!("[{index:>width$} / {total}]")
+    }
+
+    /// Print warnings for video metadata that could not be detected.
+    fn print_missing_video_info_warnings(video_info: &VideoInfo, filename: &str, progress_prefix: &str) {
+        if video_info.resolution.is_none() {
+            print_yellow!("Could not detect video resolution for: {progress_prefix} {filename}");
+        }
+        if video_info.duration.is_none() {
+            print_yellow!("Could not detect duration for: {progress_prefix} {filename}");
+        }
+        if video_info.codec.is_none() {
+            print_yellow!("Could not detect codec for: {progress_prefix} {filename}");
+        }
+        if video_info.bitrate_kbps.is_none() {
+            print_yellow!("Could not detect bitrate for: {progress_prefix} {filename}");
+        }
+    }
+
+    /// Build metadata text for the thumbnail header.
+    fn build_metadata_text(filename: &str, video_info: &VideoInfo) -> String {
+        let mut parts = Vec::new();
+
+        if let Some(duration) = video_info.duration {
+            parts.push(cli_tools_common::format_duration_seconds(duration));
+        }
+        if let Some(resolution) = video_info.resolution {
+            parts.push(resolution.to_string());
+        }
+        if let Some(ref codec) = video_info.codec {
+            parts.push(codec.clone());
+        }
+        if let Some(bitrate_kbps) = video_info.bitrate_kbps {
+            parts.push(format!("{:.1} Mbps", bitrate_kbps as f64 / 1000.0));
+        }
+        parts.push(filename.to_string());
+
+        let mut metadata = parts.join(" | ");
+
+        // Crop if too long
+        if metadata.len() > MAX_METADATA_LENGTH {
+            let truncate_at = metadata.floor_char_boundary(MAX_METADATA_LENGTH - 3);
+            metadata.truncate(truncate_at);
+            metadata.push_str("...");
+        }
+
+        metadata
     }
 
     /// Write the header text to a temporary file that is removed when the returned handle is dropped.

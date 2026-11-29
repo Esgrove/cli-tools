@@ -38,17 +38,6 @@ use transfer::{is_cross_device_error, move_by_verified_copy};
 /// Size of the buffer used for chunked file copying (256 KB).
 const COPY_BUFFER_SIZE: usize = 256 * 1024;
 
-/// Reason a file was skipped during the move operation.
-#[derive(Debug)]
-enum SkipReason {
-    /// Another search result has the same filename (duplicate).
-    DuplicateName,
-    /// A file with the same name already exists at the destination (no --force).
-    ExistsAtDestination,
-    /// Another cli-tools process holds a lock on the file, named by the tool holding it.
-    LockedByOtherTool(String),
-}
-
 /// A file candidate to move, keeping its stored index key separate from its filesystem path.
 #[derive(Debug, Clone)]
 pub struct MoveCandidate {
@@ -121,6 +110,17 @@ struct MoveSummary {
     aborted: bool,
 }
 
+/// Reason a file was skipped during the move operation.
+#[derive(Debug)]
+enum SkipReason {
+    /// Another search result has the same filename (duplicate).
+    DuplicateName,
+    /// A file with the same name already exists at the destination (no --force).
+    ExistsAtDestination,
+    /// Another cli-tools process holds a lock on the file, named by the tool holding it.
+    LockedByOtherTool(String),
+}
+
 impl MoveCandidate {
     /// Build a move candidate from a database entry and its mapped display path.
     ///
@@ -146,95 +146,6 @@ impl MoveSummary {
     const fn skipped_count(&self) -> usize {
         self.skipped_files.len()
     }
-}
-
-/// Calculate the total size of files that will require a cross-device copy.
-///
-/// Same-device moves use `fs::rename` which is instant and consumes no additional disk space.
-/// Only cross-device moves need free space at the destination for the copied data.
-///
-/// Compares volume prefixes (drive letter or UNC server/share) of each source against the destination.
-#[cfg(all(test, windows))]
-fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
-    let dest_prefix = get_volume_prefix(&destination.to_string_lossy());
-
-    files
-        .iter()
-        .filter(|file| {
-            let source_prefix = get_volume_prefix(&file.full_path);
-            // If either prefix is unknown, conservatively assume cross-device
-            match (&source_prefix, &dest_prefix) {
-                (Some(source), Some(dest)) => source != dest,
-                _ => true,
-            }
-        })
-        .map(|file| file.size)
-        .sum()
-}
-
-/// Calculate the total size of files that will require a cross-device copy.
-///
-/// Same-device moves use `fs::rename` which is instant and consumes no additional disk space.
-/// Only cross-device moves need free space at the destination for the copied data.
-///
-/// Compares filesystem device ids of each source against the destination,
-/// which is exact for any mount layout (unlike path-string heuristics).
-#[cfg(all(test, not(windows)))]
-fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
-    let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
-
-    files
-        .iter()
-        .filter(|file| {
-            let source_device = fs::symlink_metadata(&file.full_path)
-                .ok()
-                .map(|metadata| metadata.dev());
-            // If either device id is unknown, conservatively assume cross-device
-            match (source_device, destination_device) {
-                (Some(source), Some(destination)) => source != destination,
-                _ => true,
-            }
-        })
-        .map(|file| file.size)
-        .sum()
-}
-
-/// Calculate the total size of move candidates that require a cross-device copy.
-#[cfg(windows)]
-fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
-    let dest_prefix = get_volume_prefix(&destination.to_string_lossy());
-
-    candidates
-        .iter()
-        .filter(|candidate| {
-            let source_prefix = get_volume_prefix(&candidate.source_path.to_string_lossy());
-            match (&source_prefix, &dest_prefix) {
-                (Some(source), Some(dest)) => source != dest,
-                _ => true,
-            }
-        })
-        .map(|candidate| candidate.entry.size)
-        .sum()
-}
-
-/// Calculate the total size of move candidates that require a cross-device copy.
-#[cfg(not(windows))]
-fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
-    let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
-
-    candidates
-        .iter()
-        .filter(|candidate| {
-            let source_device = fs::symlink_metadata(&candidate.source_path)
-                .ok()
-                .map(|metadata| metadata.dev());
-            match (source_device, destination_device) {
-                (Some(source), Some(destination)) => source != destination,
-                _ => true,
-            }
-        })
-        .map(|candidate| candidate.entry.size)
-        .sum()
 }
 
 /// Move matching files to the specified destination directory.
@@ -385,6 +296,95 @@ pub fn move_files(
     print_summary(&summary);
 
     Ok(())
+}
+
+/// Calculate the total size of files that will require a cross-device copy.
+///
+/// Same-device moves use `fs::rename` which is instant and consumes no additional disk space.
+/// Only cross-device moves need free space at the destination for the copied data.
+///
+/// Compares volume prefixes (drive letter or UNC server/share) of each source against the destination.
+#[cfg(all(test, windows))]
+fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
+    let dest_prefix = get_volume_prefix(&destination.to_string_lossy());
+
+    files
+        .iter()
+        .filter(|file| {
+            let source_prefix = get_volume_prefix(&file.full_path);
+            // If either prefix is unknown, conservatively assume cross-device
+            match (&source_prefix, &dest_prefix) {
+                (Some(source), Some(dest)) => source != dest,
+                _ => true,
+            }
+        })
+        .map(|file| file.size)
+        .sum()
+}
+
+/// Calculate the total size of files that will require a cross-device copy.
+///
+/// Same-device moves use `fs::rename` which is instant and consumes no additional disk space.
+/// Only cross-device moves need free space at the destination for the copied data.
+///
+/// Compares filesystem device ids of each source against the destination,
+/// which is exact for any mount layout (unlike path-string heuristics).
+#[cfg(all(test, not(windows)))]
+fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
+    let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
+
+    files
+        .iter()
+        .filter(|file| {
+            let source_device = fs::symlink_metadata(&file.full_path)
+                .ok()
+                .map(|metadata| metadata.dev());
+            // If either device id is unknown, conservatively assume cross-device
+            match (source_device, destination_device) {
+                (Some(source), Some(destination)) => source != destination,
+                _ => true,
+            }
+        })
+        .map(|file| file.size)
+        .sum()
+}
+
+/// Calculate the total size of move candidates that require a cross-device copy.
+#[cfg(windows)]
+fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
+    let dest_prefix = get_volume_prefix(&destination.to_string_lossy());
+
+    candidates
+        .iter()
+        .filter(|candidate| {
+            let source_prefix = get_volume_prefix(&candidate.source_path.to_string_lossy());
+            match (&source_prefix, &dest_prefix) {
+                (Some(source), Some(dest)) => source != dest,
+                _ => true,
+            }
+        })
+        .map(|candidate| candidate.entry.size)
+        .sum()
+}
+
+/// Calculate the total size of move candidates that require a cross-device copy.
+#[cfg(not(windows))]
+fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
+    let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
+
+    candidates
+        .iter()
+        .filter(|candidate| {
+            let source_device = fs::symlink_metadata(&candidate.source_path)
+                .ok()
+                .map(|metadata| metadata.dev());
+            match (source_device, destination_device) {
+                (Some(source), Some(destination)) => source != destination,
+                _ => true,
+            }
+        })
+        .map(|candidate| candidate.entry.size)
+        .sum()
 }
 
 /// Filter move candidates to determine which ones need to be moved.

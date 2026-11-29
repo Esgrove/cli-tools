@@ -20,6 +20,14 @@ const PROGRESS_BAR_TEMPLATE: &str = "[{elapsed_precise}] {bar:80.magenta/blue} {
 /// Progress bar fill characters.
 const PROGRESS_BAR_CHARS: &str = "=>-";
 
+/// Collects and displays statistics for video files.
+pub struct StatsCollector {
+    root: PathBuf,
+    recurse: bool,
+    no_cache: bool,
+    verbose: bool,
+}
+
 /// A probed video file with its display name and metadata.
 struct ProbedFile {
     /// Display name (relative path or filename).
@@ -54,14 +62,6 @@ struct ProbeAttempt {
     name: String,
     fingerprint: Option<FileFingerprint>,
     result: Result<VideoInfo>,
-}
-
-/// Collects and displays statistics for video files.
-pub struct StatsCollector {
-    root: PathBuf,
-    recurse: bool,
-    no_cache: bool,
-    verbose: bool,
 }
 
 impl StatsCollector {
@@ -138,6 +138,24 @@ impl StatsCollector {
         Ok(())
     }
 
+    /// Gather all video files from the input path.
+    fn gather_video_files(&self) -> Result<Vec<PathBuf>> {
+        if self.root.is_dir() {
+            if self.recurse {
+                println!(
+                    "{}",
+                    format!("Searching recursively for video files in: {}", self.root.display()).magenta()
+                );
+            } else {
+                println!(
+                    "{}",
+                    format!("Searching for video files in: {}", self.root.display()).magenta()
+                );
+            }
+        }
+        cli_tools_media::discover_video_files(&self.root, self.recurse)
+    }
+
     /// Print detailed info for a single video file.
     fn print_file_info(filename: &str, info: &VideoInfo) {
         let mut info_parts = Vec::new();
@@ -163,24 +181,6 @@ impl StatsCollector {
         } else {
             println!("  {} | {}", filename.magenta(), info_parts.join(" | "));
         }
-    }
-
-    /// Gather all video files from the input path.
-    fn gather_video_files(&self) -> Result<Vec<PathBuf>> {
-        if self.root.is_dir() {
-            if self.recurse {
-                println!(
-                    "{}",
-                    format!("Searching recursively for video files in: {}", self.root.display()).magenta()
-                );
-            } else {
-                println!(
-                    "{}",
-                    format!("Searching for video files in: {}", self.root.display()).magenta()
-                );
-            }
-        }
-        cli_tools_media::discover_video_files(&self.root, self.recurse)
     }
 }
 

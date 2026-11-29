@@ -540,12 +540,6 @@ impl DotFormat<'_> {
     }
 }
 
-/// Map a lowercase prefix length to its ending byte boundary in the original string.
-fn original_end_for_lowercase_prefix(text: &str, lowercase_prefix_length: usize) -> Option<usize> {
-    let end = cli_tools_common::original_end_for_lowercase_prefix(text, lowercase_prefix_length);
-    text.is_char_boundary(end).then_some(end)
-}
-
 /// Replace two or more consecutive dots with a single dot in place.
 pub fn collapse_consecutive_dots_in_place(text: &mut String) {
     *text = RE_CONSECUTIVE_DOTS.replace_all(text, ".").into_owned();
@@ -574,6 +568,12 @@ pub fn normalize_extension(extension: &str) -> String {
         "jpeg" => "jpg".to_string(),
         _ => lowered,
     }
+}
+
+/// Map a lowercase prefix length to its ending byte boundary in the original string.
+fn original_end_for_lowercase_prefix(text: &str, lowercase_prefix_length: usize) -> Option<usize> {
+    let end = cli_tools_common::original_end_for_lowercase_prefix(text, lowercase_prefix_length);
+    text.is_char_boundary(end).then_some(end)
 }
 
 /// Replace every occurrence of `pattern` in `name`, allocating only when it occurs.
