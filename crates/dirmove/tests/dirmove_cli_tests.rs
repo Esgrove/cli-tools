@@ -565,3 +565,44 @@ fn create_mode_dryrun_does_not_offer_files_a_custom_mapping_already_took() {
     assert_eq!(tree.files().len(), 3);
     assert!(tree.exists("Library/Mapped/Alpha.Beta.Clip1.mkv"));
 }
+
+#[test]
+fn unpack_and_merge_skip_directories_with_actively_locked_files() {
+    use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+
+    let tree = TempTree::new();
+    let locked_unpack_file = tree.file_with("Library/Show/subs/locked.srt", "locked sub");
+    let locked_merge_file = tree.file_with("Inbox/Show Alpha/locked.mkv", "locked vid");
+    tree.dir("Library/Show Alpha");
+    let home = TempTree::new();
+    let db_path = home.join(".local/share/cli-tools/cli-tools.db");
+
+    let store = ActiveLockStore::open_at(db_path, "vconvert").expect("open lock store");
+    let _guard = match store
+        .try_acquire(&[locked_unpack_file, locked_merge_file], "convert")
+        .expect("acquire locks")
+    {
+        AcquireOutcome::Acquired(guard) => guard,
+        AcquireOutcome::AlreadyLocked(info) => panic!("unexpected lock: {info:?}"),
+    };
+
+    let output = dirmove_command(home.path())
+        .args(["--auto", "--recurse", "--unpack", "subs", "--output"])
+        .arg(tree.join("Library"))
+        .arg(tree.join("Library"))
+        .arg(tree.join("Inbox"))
+        .output()
+        .expect("dirmove should run");
+
+    assert_success(&output);
+    assert!(
+        tree.exists("Library/Show/subs/locked.srt"),
+        "unpack must skip a directory holding an actively locked file: {:?}",
+        tree.snapshot()
+    );
+    assert!(
+        tree.exists("Inbox/Show Alpha/locked.mkv"),
+        "merge must skip a directory holding an actively locked file: {:?}",
+        tree.snapshot()
+    );
+}

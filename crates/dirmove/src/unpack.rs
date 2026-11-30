@@ -154,7 +154,11 @@ impl Unpacker {
     /// Delete unwanted directories (moving them to trash when possible) and unpack configured directory names.
     pub fn unpack(&self, input_roots: &[PathBuf], recurse: bool, observer: &mut impl UnpackObserver) {
         let candidates = self.collect_candidates(input_roots, recurse);
+        self.unpack_candidates(candidates, observer);
+    }
 
+    /// Delete the given unwanted directories and unpack the given candidate directories.
+    pub fn unpack_candidates(&self, candidates: UnpackCandidates, observer: &mut impl UnpackObserver) {
         for directory in &candidates.unwanted {
             if self.dry_run {
                 observer.on_unpack_event(UnpackEvent::UnwantedDeleted(directory));

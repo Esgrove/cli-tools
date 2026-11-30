@@ -16,12 +16,13 @@ use cli_tools_common::{
     PathChange, TargetReservations, count_label, format_text_with_highlight, path_to_filename_string, print_bold,
     print_error, print_yellow,
 };
-use cli_tools_db::locks::ActiveLockStore;
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard, normalize_lock_path};
 use cli_tools_dirmove::{
     DirectoryInfo, DirectoryMatcher, DirectoryMerger, FileInfo, FileMatch, PrefixGrouper, Roots, Scanner, Unpacker,
     matcher, merge, mover, utils,
 };
 use cli_tools_media::scan_cache::ScanCache;
+use walkdir::WalkDir;
 
 use crate::DirMoveArgs;
 use crate::config::{Config, add_ignored_group_name_to_config, config_from_args};
@@ -54,6 +55,14 @@ enum DirectoryMatchOutcome {
     Consumed(Vec<PathBuf>),
     /// Files are still available for lower-priority matches.
     Available,
+}
+
+/// Result of attempting to lock a directory and its contents before unpacking or merging.
+enum DirectoryLockResult {
+    /// Proceed with the operation while holding the optional active lock guard.
+    Proceed(Option<FileLockGuard>),
+    /// Skip the directory because at least one path is locked by another live process.
+    Locked,
 }
 
 impl DirMove {
@@ -166,21 +175,32 @@ impl DirMove {
         }
     }
 
+    /// Open the cross-tool active lock store unless running a dry run or in-process unit tests.
+    fn open_lock_store(&self) -> Option<ActiveLockStore> {
+        if self.config.dryrun || cfg!(test) {
+            None
+        } else {
+            ActiveLockStore::open_default("dirmove").ok()
+        }
+    }
+
     /// Delete unwanted directories and unpack configured directory names across every input root.
     ///
     /// Prompts for confirmation unless `--auto` or `--print` (dry-run) is enabled.
+    /// Skips directories containing files actively locked by another process.
     fn unpack_directories(&self) -> anyhow::Result<()> {
         let unpacker = Unpacker::new(
             &self.config.unpack_directory_names,
             self.config.overwrite,
             self.config.dryrun,
         );
+        let mut candidates = unpacker.collect_candidates(self.roots.input(), self.config.scan.recurse());
+        let unwanted_count = candidates.unwanted.len();
+        let unpack_count = candidates.unpack.len();
+        if unwanted_count == 0 && unpack_count == 0 {
+            return Ok(());
+        }
         if !self.config.auto && !self.config.dryrun {
-            let (unwanted_count, unpack_count) =
-                unpacker.count_candidates(self.roots.input(), self.config.scan.recurse());
-            if unwanted_count == 0 && unpack_count == 0 {
-                return Ok(());
-            }
             let summary = match (unwanted_count, unpack_count) {
                 (unwanted, 0) => format!(
                     "Trash {}",
@@ -197,14 +217,46 @@ impl DirMove {
                 return Ok(());
             }
         }
-        unpacker.unpack(self.roots.input(), self.config.scan.recurse(), &mut self.reporter());
+
+        let lock_store = self.open_lock_store();
+        let mut guards = Vec::new();
+        if let Some(ref store) = lock_store {
+            candidates.unwanted.retain(|directory| {
+                let paths = collect_directory_lock_paths(directory, None);
+                match try_acquire_directory_lock(Some(store), &paths, "unpack", directory) {
+                    DirectoryLockResult::Proceed(guard) => {
+                        if let Some(guard) = guard {
+                            guards.push(guard);
+                        }
+                        true
+                    }
+                    DirectoryLockResult::Locked => false,
+                }
+            });
+            candidates.unpack.retain(|directory| {
+                let paths = collect_unpack_lock_paths(&unpacker, directory);
+                match try_acquire_directory_lock(Some(store), &paths, "unpack", directory) {
+                    DirectoryLockResult::Proceed(guard) => {
+                        if let Some(guard) = guard {
+                            guards.push(guard);
+                        }
+                        true
+                    }
+                    DirectoryLockResult::Locked => false,
+                }
+            });
+        }
+
+        unpacker.unpack_candidates(candidates, &mut self.reporter());
+        drop(guards);
         Ok(())
     }
 
     /// Merge directories that have a `prefix_ignore` prefix into matching directories without the prefix.
     ///
     /// Prompts for confirmation unless `--auto` or `--print` (dry-run) is enabled,
-    /// and shares destination reservations across all pairs so overwriting never clobbers earlier moves.
+    /// shares destination reservations across all pairs so overwriting never clobbers earlier moves,
+    /// and skips directories containing files actively locked by another process.
     fn merge_prefixed_directories(&self) -> anyhow::Result<()> {
         let name_filter = &self.config.name_filter;
         if !name_filter.has_prefix_ignores() {
@@ -216,6 +268,7 @@ impl DirMove {
             return Ok(());
         }
 
+        let lock_store = self.open_lock_store();
         let mut reservations = TargetReservations::new();
         let merger = DirectoryMerger::new(self.config.overwrite, self.config.dryrun);
         for pair in pairs {
@@ -229,6 +282,12 @@ impl DirMove {
                     continue;
                 }
             }
+            let lock_paths = collect_directory_lock_paths(&pair.source, Some(&pair.target));
+            let DirectoryLockResult::Proceed(_guard) =
+                try_acquire_directory_lock(lock_store.as_ref(), &lock_paths, "merge", &pair.source)
+            else {
+                continue;
+            };
             if let Err(error) =
                 merger.merge_with_reservations(&pair.source, &pair.target, &mut reservations, &mut self.reporter())
             {
@@ -464,14 +523,20 @@ impl DirMove {
             let report =
                 mover::preview_file_moves(&dir.path, &file_paths, self.config.overwrite, &mut self.reporter())?;
             println!();
-            return Ok(DirectoryMatchOutcome::Consumed(report.moved_files));
+            let mut consumed = report.moved_files;
+            consumed.extend(report.already_in_place_files);
+            return Ok(DirectoryMatchOutcome::Consumed(consumed));
         }
 
         let confirmed =
             self.config.auto || cli_tools_common::get_user_confirmation("Move files to this directory?", false)?;
         let outcome = if confirmed {
             match self.move_files_to_target_dir(&dir.path, &file_paths) {
-                Ok(report) => DirectoryMatchOutcome::Consumed(report.moved_files),
+                Ok(report) => {
+                    let mut consumed = report.moved_files;
+                    consumed.extend(report.already_in_place_files);
+                    DirectoryMatchOutcome::Consumed(consumed)
+                }
                 Err(e) => {
                     print_error!("Failed to move files to {}: {e}", dir.path.display());
                     DirectoryMatchOutcome::Available
@@ -564,10 +629,17 @@ impl DirMove {
                 )?;
 
             if confirmed {
+                let lock_store = self.open_lock_store();
                 let merger = DirectoryMerger::new(self.config.overwrite, false);
                 let mut reservations = TargetReservations::new();
                 let mut reporter = self.reporter();
                 for source_directory in source_directories {
+                    let lock_paths = collect_directory_lock_paths(source_directory, Some(&target_directory.path));
+                    let DirectoryLockResult::Proceed(_guard) =
+                        try_acquire_directory_lock(lock_store.as_ref(), &lock_paths, "merge", source_directory)
+                    else {
+                        continue;
+                    };
                     if let Err(error) = merger.merge_with_reservations(
                         source_directory,
                         &target_directory.path,
@@ -754,12 +826,29 @@ impl DirMove {
     ///
     /// Returns `None` in dry-run mode, where nothing is moved,
     /// and confirms the suggested directory without asking in auto mode.
+    /// Rejects database suggestions that are not safe single directory components.
     fn offer_new_directory(
         &self,
         dir_name: &str,
         database_suggestion: Option<&str>,
     ) -> anyhow::Result<Option<PromptResult>> {
-        let effective_name = database_suggestion.unwrap_or(dir_name);
+        let safe_suggestion = database_suggestion.filter(|suggestion| {
+            if prompt::is_safe_directory_name(suggestion) {
+                true
+            } else {
+                print_yellow!(
+                    "Ignoring unsafe database directory suggestion '{suggestion}': using '{dir_name}' instead"
+                );
+                false
+            }
+        });
+        let effective_name = safe_suggestion.unwrap_or(dir_name);
+        if !prompt::is_safe_directory_name(effective_name) {
+            print_error!(
+                "Invalid directory name '{effective_name}': must be a single directory name without path separators"
+            );
+            return Ok(Some(PromptResult::Skipped));
+        }
         let dir_path = self.roots.first_output().join(effective_name);
         report::print_target_directory_status(dir_path.exists(), effective_name);
 
@@ -771,7 +860,7 @@ impl DirMove {
         if self.config.auto {
             return Ok(Some(PromptResult::Confirmed(dir_path)));
         }
-        prompt::prompt_for_directory_name(self.roots.first_output(), dir_name, database_suggestion).map(Some)
+        prompt::prompt_for_directory_name(self.roots.first_output(), dir_name, safe_suggestion).map(Some)
     }
 
     /// Move a confirmed group of files, recording the moved files and the directory name.
@@ -779,6 +868,7 @@ impl DirMove {
         match self.move_files_to_target_dir(target_path, files) {
             Ok(report) => {
                 moved_files.extend(report.moved_files);
+                moved_files.extend(report.already_in_place_files);
                 self.add_to_database(&path_to_filename_string(target_path));
             }
             Err(e) => {
@@ -787,29 +877,36 @@ impl DirMove {
         }
     }
 
-    /// Move files to the target directory, creating it if needed, while skipping locked files
+    /// Move files to the target directory, creating it if needed, while holding active locks
     /// and updating shared `ScanCache` paths for moved files.
     fn move_files_to_target_dir(&self, dir_path: &Path, files: &[PathBuf]) -> anyhow::Result<mover::MoveReport> {
-        let lock_store = if self.config.dryrun || cfg!(test) {
-            None
-        } else {
-            ActiveLockStore::open_default("dirmove").ok()
-        };
+        let lock_store = self.open_lock_store();
 
         let mut unlocked_files = Vec::with_capacity(files.len());
         let mut locked_skips = Vec::new();
+        let mut guards = Vec::new();
+        let mut claimed_targets = HashSet::new();
         for file in files {
-            if let Some(ref store) = lock_store
-                && let Ok(Some(holder)) = store.is_locked_by_other(file)
-            {
-                print_yellow!(
-                    "Skipping locked file (held by {} pid {}): {}",
-                    holder.tool,
-                    holder.pid,
-                    file.display()
-                );
-                locked_skips.push(file.clone());
-                continue;
+            if let Some(ref store) = lock_store {
+                let target = dir_path.join(path_to_filename_string(file));
+                let mut lock_paths = vec![file.clone()];
+                if claimed_targets.insert(normalize_lock_path(&target)) {
+                    lock_paths.push(target);
+                }
+                match store.try_acquire(&lock_paths, "move") {
+                    Ok(AcquireOutcome::Acquired(guard)) => guards.push(guard),
+                    Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+                        print_yellow!(
+                            "Skipping locked file (held by {} pid {}): {}",
+                            holder.tool,
+                            holder.pid,
+                            file.display()
+                        );
+                        locked_skips.push(file.clone());
+                        continue;
+                    }
+                    Err(_) => {}
+                }
             }
             unlocked_files.push(file.clone());
         }
@@ -829,6 +926,7 @@ impl DirMove {
                 let _ = cache.move_cached_path(old_path, &new_path);
             }
         }
+        drop(guards);
 
         Ok(report)
     }
@@ -854,6 +952,64 @@ impl DirectoryMatchOutcome {
 /// Return whether a file was not moved by an earlier offer and still exists, so another offer can include it.
 fn file_is_available(file_path: &Path, consumed_files: &HashSet<PathBuf>) -> bool {
     !consumed_files.contains(file_path) && file_path.exists()
+}
+
+/// Collect the paths inside `source_directory` and their corresponding destinations in `target_directory` to lock.
+fn collect_directory_lock_paths(source_directory: &Path, target_directory: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = vec![source_directory.to_path_buf()];
+    for entry in WalkDir::new(source_directory)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let entry_path = entry.into_path();
+        if let Some(target_root) = target_directory
+            && let Ok(relative) = entry_path.strip_prefix(source_directory)
+        {
+            paths.push(target_root.join(relative));
+        }
+        paths.push(entry_path);
+    }
+    paths
+}
+
+/// Collect the paths touched when unpacking `directory` into its parent.
+fn collect_unpack_lock_paths(unpacker: &Unpacker, directory: &Path) -> Vec<PathBuf> {
+    let mut paths = collect_directory_lock_paths(directory, None);
+    if let Some(parent) = directory.parent() {
+        let plan = unpacker.plan(directory, parent);
+        for planned in plan.file_moves.into_iter().chain(plan.directory_moves) {
+            paths.push(planned.source);
+            paths.push(planned.target);
+        }
+    }
+    paths
+}
+
+/// Try to lock `paths` for `operation`, printing a warning when another live process holds any of them.
+fn try_acquire_directory_lock(
+    lock_store: Option<&ActiveLockStore>,
+    paths: &[PathBuf],
+    operation: &str,
+    directory: &Path,
+) -> DirectoryLockResult {
+    let Some(store) = lock_store else {
+        return DirectoryLockResult::Proceed(None);
+    };
+    match store.try_acquire(paths, operation) {
+        Ok(AcquireOutcome::Acquired(guard)) => DirectoryLockResult::Proceed(Some(guard)),
+        Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+            print_yellow!(
+                "Skipping locked directory (held by {} pid {}): {}",
+                holder.tool,
+                holder.pid,
+                directory.display()
+            );
+            DirectoryLockResult::Locked
+        }
+        Err(_) => DirectoryLockResult::Proceed(None),
+    }
 }
 
 #[cfg(test)]
@@ -1614,6 +1770,59 @@ mod test_directory_matching_moves {
             "existing"
         );
         assert_eq!(std::fs::read_to_string(root.join("Show").join(file_name))?, "source");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test_dirmove_regressions {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::test_helpers::*;
+    use super::*;
+
+    #[test]
+    fn nested_in_place_file_is_not_pulled_upward_to_broader_parent_on_recurse() -> anyhow::Result<()> {
+        let tree = TempTree::new();
+        let nested_dir = tree.dir("Library/Show/Show Season 1");
+        let nested_file = tree.file_with("Library/Show/Show Season 1/Show.Season.1.E01.mkv", "episode");
+
+        let config = Config {
+            auto: true,
+            files_only: true,
+            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true),
+            ..Default::default()
+        };
+        let dirmove = make_dirmove_with_output(nested_dir, tree.join("Library"), config);
+        dirmove.move_files_to_dir()?;
+
+        assert_exists(&nested_file);
+        assert_not_exists(&tree.join("Library/Show/Show.Season.1.E01.mkv"));
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_database_suggestion_is_rejected_in_auto_mode() -> anyhow::Result<()> {
+        let tree = TempTree::new();
+        let root = tree.dir("Library");
+        let config = Config {
+            auto: true,
+            create: true,
+            ..Default::default()
+        };
+        let dirmove = make_dirmove(root.clone(), config);
+
+        let result = dirmove.offer_new_directory("My Show", Some("../escape"))?;
+        match result {
+            Some(PromptResult::Confirmed(path)) => {
+                assert_eq!(
+                    path,
+                    root.join("My Show"),
+                    "unsafe database suggestion must be ignored in favor of the safe group name"
+                );
+            }
+            other => panic!("expected confirmed fallback path, got {other:?}"),
+        }
         Ok(())
     }
 }

@@ -99,6 +99,16 @@ pub fn format_filename_with_normalized_highlight(file_path: &Path, normalized_na
     format_text_with_highlight(&filename, range)
 }
 
+/// Return whether `name` is a safe single relative directory component without path traversal.
+#[must_use]
+pub fn is_safe_directory_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+}
+
 /// Parse one answer to the create directory prompt, ignoring surrounding whitespace.
 ///
 /// Accepts:
@@ -117,15 +127,6 @@ fn parse_answer(input: &str) -> Answer<'_> {
     } else {
         Answer::CustomName(input)
     }
-}
-
-/// Return whether `name` is a safe single relative directory component without path traversal.
-fn is_safe_directory_name(name: &str) -> bool {
-    if name.is_empty() || name.contains(['/', '\\', '\0']) {
-        return false;
-    }
-    let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
 }
 
 /// Read one prompt answer, or `None` when the input has ended without one.
