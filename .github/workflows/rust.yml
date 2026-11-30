@@ -23,8 +23,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Override target-cpu=native from .cargo/config.toml to avoid illegal instruction
-  # errors on GitHub Actions runners with varying CPU capabilities
+  # Override target-cpu=native from .cargo/config.toml,
+  # avoiding illegal instruction errors on GitHub Actions runners with varying CPU capabilities
   RUSTFLAGS: ""
 
 jobs:
@@ -99,7 +99,19 @@ jobs:
 
       - name: Check minimal library features
         if: runner.os == 'Linux'
-        run: cargo check -p filefind-common --no-default-features
+        run: |
+          cargo check -p cli-tools-common --no-default-features
+          cargo check -p filefind-common --no-default-features
+          cargo check -p cli-tools-dirmove --no-default-features
+          cargo check -p cli-tools-dots --no-default-features
+          cargo check -p cli-tools-dupefind --no-default-features
+          cargo check -p cli-tools-qtorrent --no-default-features
+          cargo check -p cli-tools-rsbump --no-default-features
+          cargo check -p cli-tools-rsorder --no-default-features
+          cargo check -p cli-tools-slb --no-default-features
+          cargo check -p cli-tools-vconvert --no-default-features
+          cargo test -p cli-tools-slb --no-default-features
+          cargo test -p cli-tools-dupefind --no-default-features
 
       - name: Lint
         # Exit non-zero if there are any warnings
