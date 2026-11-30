@@ -78,10 +78,9 @@ Remember to update the example config file when adding new config options.
 ### CLI options
 
 - `format` - Output format: "list", "name", "grouped", or "info"
-- `max_results` - Maximum results to show
+- `max_results` - Maximum results to show (0 for unlimited)
 - `color` - Enable colored output
 - `case_sensitive` - Case-sensitive search by default
-- `show_hidden` - Show hidden files in results
 - `hyperlinks` - Emit OSC 8 terminal hyperlinks: "auto", "always", or "never"
 - `hyperlink_scheme` - URI scheme used for hyperlinks, "file" by default
 

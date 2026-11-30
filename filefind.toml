@@ -79,16 +79,13 @@ exclude_patterns = ["*.tmp", "~$*", "Thumbs.db", "*.parts"]
 # format = "grouped"
 
 # Maximum number of results to show (0 = unlimited)
-# max_results = 100
+# max_results = 0
 
 # Enable colored output
 # color = true
 
 # Case-sensitive search by default
 # case_sensitive = false
-
-# Show hidden files in results
-# show_hidden = false
 
 # Emit clickable terminal hyperlinks (OSC 8) for result paths:
 #   "auto"   - only when writing to a terminal known to support them (default)
