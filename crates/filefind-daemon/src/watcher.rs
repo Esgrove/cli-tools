@@ -5,9 +5,10 @@
 //!
 //! On Windows, this uses `ReadDirectoryChangesW`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -58,6 +59,12 @@ pub struct FileWatcher {
 
     /// Number of configured paths successfully registered with the OS watcher.
     registered_watches: Arc<AtomicUsize>,
+
+    /// Underlying OS watcher kept alive so newly available roots can be registered without recreating healthy watches.
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
+
+    /// Normalized paths already registered with `watcher`.
+    registered_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// Entry from a directory scan.
@@ -107,6 +114,8 @@ impl FileWatcher {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -123,6 +132,8 @@ impl FileWatcher {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -190,17 +201,22 @@ impl FileWatcher {
         })
         .context("Failed to create file watcher")?;
 
-        // Add paths to watch and record how many actually registered.
-        let registered = Self::watch_configured_paths(&mut watcher, &watched_paths, recursive);
+        // Add paths to watch and record which ones actually registered.
+        let mut initial_registered = HashSet::new();
+        let registered = Self::watch_configured_paths(&mut watcher, &watched_paths, recursive, &mut initial_registered);
+        if let Ok(mut paths) = self.registered_paths.lock() {
+            *paths = initial_registered;
+        }
+        if let Ok(mut guard) = self.watcher.lock() {
+            *guard = Some(watcher);
+        }
         self.registered_watches.store(registered, Ordering::Release);
 
         // Spawn async task to process events with debouncing
         let process_shutdown = shutdown.clone();
+        let watcher_handle = Arc::clone(&self.watcher);
         let debounce_duration = Duration::from_millis(debounce_ms);
         tokio::spawn(async move {
-            // Keep watcher alive
-            let _watcher = watcher;
-
             info!("File watcher started (debounce: {}ms)", debounce_ms);
 
             let mut pending_events = PendingEvents::new();
@@ -228,6 +244,9 @@ impl FileWatcher {
                 let _ = event_tx.send(change).await;
             }
 
+            if let Ok(mut guard) = watcher_handle.lock() {
+                *guard = None;
+            }
             info!("File watcher stopped");
         });
 
@@ -237,6 +256,55 @@ impl FileWatcher {
     /// Stop the file watcher.
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.watcher.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Register any configured paths that were unavailable at startup and are now accessible.
+    ///
+    /// Existing healthy watches stay registered on the same OS watcher so queued events are never dropped.
+    /// Returns the number of newly registered paths.
+    pub fn ensure_watches(&self) -> usize {
+        let Ok(mut watcher_guard) = self.watcher.lock() else {
+            return 0;
+        };
+        let Some(ref mut watcher) = *watcher_guard else {
+            return 0;
+        };
+        let Ok(mut registered_paths) = self.registered_paths.lock() else {
+            return 0;
+        };
+        let mode = if self.recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+
+        let mut added = 0usize;
+        for path in &self.watched_paths {
+            if registered_paths.contains(path) || !path.exists() {
+                continue;
+            }
+            match watcher.watch(path, mode) {
+                Ok(()) => {
+                    info!("Watching newly available path: {}", path.display());
+                    registered_paths.insert(path.clone());
+                    added += 1;
+                }
+                Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
+            }
+        }
+        if added > 0 {
+            self.registered_watches.store(registered_paths.len(), Ordering::Release);
+        }
+        added
+    }
+
+    /// Return whether any configured watched path has not yet registered with the OS watcher.
+    #[must_use]
+    pub fn has_unregistered_paths(&self) -> bool {
+        self.registered_watch_count() < self.watched_paths.len()
     }
 
     /// Return whether the watcher reported potentially missed changes since the last check.
@@ -283,7 +351,12 @@ impl FileWatcher {
     }
 
     /// Register each configured path with the underlying `notify` watcher and return how many succeeded.
-    fn watch_configured_paths(watcher: &mut RecommendedWatcher, paths: &[PathBuf], recursive: bool) -> usize {
+    fn watch_configured_paths(
+        watcher: &mut RecommendedWatcher,
+        paths: &[PathBuf],
+        recursive: bool,
+        registered_paths: &mut HashSet<PathBuf>,
+    ) -> usize {
         let mode = if recursive {
             RecursiveMode::Recursive
         } else {
@@ -296,6 +369,7 @@ impl FileWatcher {
                 match watcher.watch(path, mode) {
                     Ok(()) => {
                         info!("Watching path: {}", path.display());
+                        registered_paths.insert(path.clone());
                         registered += 1;
                     }
                     Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
@@ -373,6 +447,8 @@ impl Default for FileWatcher {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -697,6 +773,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         assert!(watcher.should_exclude(Path::new("test.tmp")));
@@ -717,6 +795,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         // Should match - ends with .bak
@@ -741,6 +821,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         // Should match - contains "cache"
@@ -767,6 +849,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         assert!(watcher.should_exclude(Path::new("Thumbs.db")));
@@ -790,6 +874,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         // With no patterns, nothing should be excluded
@@ -809,6 +895,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         // Each pattern can independently match
@@ -1143,6 +1231,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
             registered_watches: Arc::new(AtomicUsize::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+            registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         assert!(watcher.should_exclude(Path::new("file.TMP")));

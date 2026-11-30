@@ -399,3 +399,161 @@ fn detect_reports_configured_unix_roots() {
     assert!(stdout.contains("accessible"), "{stdout}");
     let _keep: &Path = sandbox.root_a.path();
 }
+
+#[test]
+fn unavailable_root_does_not_stall_live_updates_on_healthy_root_and_recovers_when_restored() {
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("ff-")
+        .tempdir_in("/tmp")
+        .expect("create short runtime dir");
+    let healthy_tree = TempTree::new();
+    let healthy_root = dunce::canonicalize(healthy_tree.path()).expect("canonicalize healthy root");
+    let missing_root = runtime_dir.path().join("missing_share");
+
+    let home_dir = runtime_dir.path().join("h");
+    fs::create_dir_all(&home_dir).expect("create home dir");
+    let config_path = runtime_dir.path().join("filefind.toml");
+    let database_path = runtime_dir.path().join("filefind.db");
+    let socket_path = runtime_dir.path().join("d.sock");
+
+    let config_toml = format!(
+        "[daemon]\n\
+         paths = [{:?}, {:?}]\n\
+         scan_interval_seconds = 10\n\
+         database_path = {:?}\n",
+        healthy_root.to_string_lossy(),
+        missing_root.to_string_lossy(),
+        database_path.to_string_lossy(),
+    );
+    fs::write(&config_path, config_toml).expect("write config");
+    fs::write(healthy_root.join("initial.txt"), "initial").expect("write initial");
+
+    // Pre-seed an offline row under missing_root to verify unavailable-root retries keep it intact.
+    let offline_file_path = seed_offline_root_row(&database_path, &missing_root);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_filefindd"))
+        .args(["start", "-f"])
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &home_dir)
+        .env("XDG_DATA_HOME", &home_dir)
+        .env("XDG_CACHE_HOME", &home_dir)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("FILEFIND_CONFIG", &config_path)
+        .env("FILEFIND_DB", &database_path)
+        .env("FILEFIND_IPC_PATH", &socket_path)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn foreground filefindd");
+    let mut daemon = ChildGuard::new(child);
+    let client = IpcClient::new().with_pipe_path(socket_path.clone());
+
+    let initial_path = healthy_root.join("initial.txt").to_string_lossy().into_owned();
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            client
+                .get_status()
+                .is_ok_and(|status| status.state == DaemonStateInfo::Running)
+                && Database::open(&database_path)
+                    .ok()
+                    .and_then(|db| db.get_file_by_path(&initial_path).ok().flatten())
+                    .is_some()
+        }),
+        "daemon did not index healthy root while sibling root was unavailable"
+    );
+
+    // Live updates on the healthy root must apply well before the 10-second retry interval.
+    std::thread::sleep(Duration::from_millis(300));
+    let live_file = healthy_root.join("live_before_retry.txt");
+    let live_path = live_file.to_string_lossy().into_owned();
+    fs::write(&live_file, "live-update").expect("write live file");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            Database::open(&database_path)
+                .ok()
+                .and_then(|db| db.get_file_by_path(&live_path).ok().flatten())
+                .is_some()
+        }),
+        "healthy root watcher stalled while another configured root was unavailable"
+    );
+    assert!(
+        Database::open(&database_path)
+            .expect("open db")
+            .get_file_by_path(&offline_file_path)
+            .expect("query offline row")
+            .is_some(),
+        "unavailable root entries should remain preserved while the root is offline"
+    );
+
+    // Restore the unavailable root and verify recovery scans it and enables live watching.
+    verify_restored_root_recovery(&missing_root, &database_path, &client);
+
+    let stop_output = Command::new(env!("CARGO_BIN_EXE_filefindd"))
+        .args(["stop"])
+        .env("HOME", &home_dir)
+        .env("FILEFIND_CONFIG", &config_path)
+        .env("FILEFIND_DB", &database_path)
+        .env("FILEFIND_IPC_PATH", &socket_path)
+        .output()
+        .expect("stop filefindd");
+    assert_ok(&stop_output, "filefindd stop");
+    assert!(daemon.wait_until_exit(Duration::from_secs(10)));
+}
+
+/// Pre-seed one offline file entry under `missing_root` so tests can verify retries preserve it.
+fn seed_offline_root_row(database_path: &Path, missing_root: &Path) -> String {
+    let offline_file_path = missing_root.join("offline_kept.txt").to_string_lossy().into_owned();
+    let db = Database::open(database_path).expect("open db");
+    let missing_volume = filefind_common::IndexedVolume::new(
+        format!("path:{}", missing_root.display()),
+        missing_root.to_string_lossy().into_owned(),
+        filefind_common::VolumeType::Local,
+    );
+    let volume_id = db.upsert_volume(&missing_volume).expect("seed missing volume");
+    let offline_entry = filefind_common::FileEntry::new(
+        volume_id,
+        "offline_kept.txt".to_string(),
+        offline_file_path.clone(),
+        false,
+    );
+    db.insert_file(&offline_entry).expect("seed offline row");
+    offline_file_path
+}
+
+/// Create `missing_root`, verify the retry scan indexes it and registers a watch,
+/// and verify subsequent live creates under it reach SQLite.
+fn verify_restored_root_recovery(missing_root: &Path, database_path: &Path, client: &IpcClient) {
+    fs::create_dir_all(missing_root).expect("create restored root");
+    let recovered_file = missing_root.join("recovered.txt");
+    let recovered_path = recovered_file.to_string_lossy().into_owned();
+    fs::write(&recovered_file, "back online").expect("write recovered file");
+
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            client.get_status().is_ok_and(|status| status.monitored_volumes == 2)
+                && Database::open(database_path)
+                    .ok()
+                    .and_then(|db| db.get_file_by_path(&recovered_path).ok().flatten())
+                    .is_some()
+        }),
+        "restored root was not scanned and registered with the watcher"
+    );
+
+    std::thread::sleep(Duration::from_millis(300));
+    let after_recovery = missing_root.join("live_after_recovery.txt");
+    let after_recovery_path = after_recovery.to_string_lossy().into_owned();
+    fs::write(&after_recovery, "watching restored root").expect("write after recovery");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            Database::open(database_path)
+                .ok()
+                .and_then(|db| db.get_file_by_path(&after_recovery_path).ok().flatten())
+                .is_some()
+        }),
+        "restored root did not receive live watcher updates after recovery"
+    );
+}

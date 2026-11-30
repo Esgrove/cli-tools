@@ -5,7 +5,7 @@
 //! - Background monitoring of file changes via USN Journal (NTFS) and file watcher
 //! - Coordinating updates to the database based on file changes
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +25,7 @@ use crate::ipc_server::{IpcServerState, IpcToDaemon, spawn_ipc_server};
 use crate::mft::detect_ntfs_volumes;
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
-use crate::scanner::run_scan;
+use crate::scanner::run_configured_scan;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::FileWatcher;
 
@@ -84,8 +84,14 @@ pub struct Daemon {
     /// Whether indexing is currently paused.
     is_paused: bool,
 
-    /// A failed reconciliation scan must be retried before consuming more changes.
+    /// A failed reconciliation scan or watcher apply must be retried.
     recovery_pending: bool,
+
+    /// Some configured roots were unavailable or not yet registered with the watcher.
+    unavailable_roots_pending: bool,
+
+    /// NTFS drives whose USN read or apply failed and must be reconciled before advancing again.
+    failed_usn_drives: HashSet<char>,
 
     /// Last periodic reconciliation of watched paths.
     last_periodic_scan: Instant,
@@ -116,14 +122,6 @@ struct DriveUsnBatch {
     changes: Vec<UsnChange>,
     /// Next USN cursor to persist after processing `changes`.
     next_usn: i64,
-}
-
-/// Updated USN journal position to persist for one NTFS drive.
-struct DriveUsnUpdate {
-    /// Uppercase Windows drive letter.
-    drive_letter: char,
-    /// Latest processed USN journal position.
-    usn: i64,
 }
 
 /// Database row loaded while rebuilding the directory MFT path cache.
@@ -179,6 +177,8 @@ impl Daemon {
             ipc_receiver: None,
             is_paused: false,
             recovery_pending: false,
+            unavailable_roots_pending: false,
+            failed_usn_drives: HashSet::new(),
             last_periodic_scan: Instant::now(),
         }
     }
@@ -257,9 +257,22 @@ impl Daemon {
             info!("Performing scan");
             self.ipc_state.state.store(DaemonStateInfo::Scanning);
 
-            if let Err(error) = run_scan(None, &self.config).await {
-                error!("Initial scan incomplete, retrying while running: {error:#}");
-                self.recovery_pending = true;
+            match run_configured_scan(&self.config).await {
+                Ok(outcome) => {
+                    self.recovery_pending = outcome.has_task_failures();
+                    self.unavailable_roots_pending = !outcome.inaccessible_paths.is_empty();
+                    if outcome.has_failures() {
+                        warn!(
+                            "Initial scan partial: {} inaccessible root(s), {} failed task(s); healthy roots stay live",
+                            outcome.inaccessible_paths.len(),
+                            outcome.failed_tasks
+                        );
+                    }
+                }
+                Err(error) => {
+                    error!("Initial scan incomplete, retrying while running: {error:#}");
+                    self.recovery_pending = true;
+                }
             }
 
             // Update stats after scan
@@ -341,22 +354,33 @@ impl Daemon {
             // Process IPC commands
             self.process_ipc_commands().await?;
 
-            // Process any pending file changes (unless paused)
+            // Keep healthy watchers and healthy USN monitors live even while another root is unavailable or recovering.
+            let live_failure = !self.is_paused && self.process_changes();
             let retry_interval = Duration::from_secs(self.config.daemon.scan_interval_seconds.clamp(5, 60));
-            if self.recovery_pending && self.last_periodic_scan.elapsed() >= retry_interval
-                || !self.recovery_pending && !self.is_paused && self.process_changes()
-            {
+            let needs_recovery = self.recovery_pending || !self.failed_usn_drives.is_empty();
+            let needs_unavailable_retry = self.unavailable_roots_pending
+                || self
+                    .file_watcher
+                    .as_ref()
+                    .is_some_and(FileWatcher::has_unregistered_paths);
+
+            if live_failure || (needs_recovery && self.last_periodic_scan.elapsed() >= retry_interval) {
                 self.last_periodic_scan = Instant::now();
                 self.ipc_state.state.store(DaemonStateInfo::Scanning);
-                match self.rescan_and_restart_usn(true).await {
-                    Ok(()) => self.recovery_pending = false,
-                    Err(error) => {
-                        warn!("Recovery scan incomplete, will retry: {error:#}");
-                        self.recovery_pending = true;
-                    }
+                if let Err(error) = self.rescan_and_restart_usn(true).await {
+                    warn!("Recovery scan incomplete, will retry: {error:#}");
+                    self.recovery_pending = true;
                 }
                 self.ipc_state.state.store(DaemonStateInfo::Running);
-            } else if !self.recovery_pending && !self.is_paused && self.file_watcher.is_some() {
+            } else if needs_unavailable_retry && self.last_periodic_scan.elapsed() >= retry_interval {
+                self.last_periodic_scan = Instant::now();
+                self.ipc_state.state.store(DaemonStateInfo::Scanning);
+                if let Err(error) = self.rescan_and_restart_usn(false).await {
+                    warn!("Unavailable root retry failed, will retry: {error:#}");
+                    self.recovery_pending = true;
+                }
+                self.ipc_state.state.store(DaemonStateInfo::Running);
+            } else if !self.is_paused && self.file_watcher.is_some() {
                 let watcher_error = self.file_watcher.as_ref().is_some_and(FileWatcher::take_rescan_request);
                 let periodic = self.last_periodic_scan.elapsed()
                     >= Duration::from_secs(self.config.daemon.scan_interval_seconds.max(1));
@@ -446,8 +470,8 @@ impl Daemon {
         if clean {
             scan_config.daemon.force_clean_scan = true;
         }
-        let result = run_scan(None, &scan_config).await;
-        let cache_result = if result.is_ok() {
+        let scan_result = run_configured_scan(&scan_config).await;
+        let cache_result = if scan_result.is_ok() {
             self.build_path_cache()
         } else {
             Ok(())
@@ -459,15 +483,20 @@ impl Daemon {
             if let Err(error) = self.start_usn_monitor(drive) {
                 warn!("Could not restart USN monitor for {drive}: {error:#}");
                 failed_monitors += 1;
+                self.failed_usn_drives.insert(drive);
                 if let Some(monitor) = previous {
                     self.volume_monitors.insert(drive, monitor);
                 }
+            } else {
+                self.failed_usn_drives.remove(&drive);
             }
         }
         let non_ntfs_paths = self.get_non_ntfs_paths();
-        // Keep a healthy file watcher alive across scans so events queued during the walk are retained and replayed.
-        if self.file_watcher.is_none()
-            && !non_ntfs_paths.is_empty()
+        // Keep a healthy file watcher alive across scans so events queued during the walk are retained and replayed,
+        // and register any newly available roots on the existing watcher.
+        if let Some(ref watcher) = self.file_watcher {
+            watcher.ensure_watches();
+        } else if !non_ntfs_paths.is_empty()
             && let Err(error) = self.start_file_watcher(non_ntfs_paths)
         {
             warn!("File watcher could not start: {error:#}");
@@ -477,8 +506,14 @@ impl Daemon {
             self.ipc_state.update_from_database(database);
         }
         self.update_monitored_volumes_count();
-        result?;
+        let outcome = scan_result?;
         cache_result?;
+        self.unavailable_roots_pending = !outcome.inaccessible_paths.is_empty()
+            || self
+                .file_watcher
+                .as_ref()
+                .is_some_and(FileWatcher::has_unregistered_paths);
+        self.recovery_pending = outcome.has_task_failures() || failed_monitors > 0;
         if failed_monitors > 0 {
             anyhow::bail!("{failed_monitors} USN monitor(s) could not restart");
         }
@@ -614,51 +649,64 @@ impl Daemon {
         paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &monitored_drives)
     }
 
-    /// Process any pending file changes.
+    /// Process any pending file changes from healthy monitors.
     fn process_changes(&mut self) -> bool {
-        // Collect raw USN changes first to avoid borrow issues
+        // Collect raw USN changes first to avoid borrow issues, skipping drives already awaiting recovery.
         let mut raw_changes: Vec<DriveUsnBatch> = Vec::new();
-        let mut needs_rescan = false;
+        let mut read_failed_drives: Vec<char> = Vec::new();
 
-        for monitor in self.volume_monitors.values_mut() {
+        for (&drive_letter, monitor) in &mut self.volume_monitors {
+            if self.failed_usn_drives.contains(&drive_letter) {
+                continue;
+            }
             if let Some(ref mut usn) = monitor.usn_monitor {
+                let drive_letter = usn.get_drive_letter();
                 match usn.read_changes() {
                     Ok((changes, next_usn)) => {
                         if !changes.is_empty() {
                             debug!("Processing {} USN changes", changes.len());
-                            let drive_letter = usn.get_drive_letter();
                             raw_changes.push(DriveUsnBatch {
                                 drive_letter,
                                 changes,
                                 next_usn,
                             });
-                            monitor.last_usn = next_usn;
                         }
                     }
                     Err(error) => {
-                        error!("Error reading USN changes: {}", error);
-                        needs_rescan = true;
+                        error!("Error reading USN changes for {drive_letter}:: {error}");
+                        read_failed_drives.push(drive_letter);
                     }
                 }
             }
         }
 
-        // Now process the collected changes (no longer borrowing volume_monitors)
-        needs_rescan = self.apply_usn_batches(raw_changes, needs_rescan);
-        needs_rescan |= self.process_watcher_events();
+        let mut needs_rescan = !read_failed_drives.is_empty();
+        for drive in read_failed_drives {
+            self.failed_usn_drives.insert(drive);
+        }
+
+        // Now process the collected changes independently per drive (no longer borrowing volume_monitors).
+        needs_rescan |= self.apply_usn_batches(raw_changes, false);
+        let watcher_failed = self.process_watcher_events();
+        if watcher_failed {
+            self.recovery_pending = true;
+            needs_rescan = true;
+        }
         needs_rescan
     }
 
     /// Apply the USN changes read from each volume to the index and the directory path cache.
     ///
-    /// The next USN of every batch is stored only when `read_failed` is false and no change requested a rescan.
-    /// Returns whether a rescan is needed.
+    /// Each drive's batch is applied and checkpointed independently
+    /// so a failure on one volume never blocks healthy volumes from advancing their persisted USN bookmark.
+    /// Returns whether any drive failed and needs recovery.
     fn apply_usn_batches(&mut self, batches: Vec<DriveUsnBatch>, read_failed: bool) -> bool {
-        let mut needs_rescan = read_failed;
-        let mut usn_updates: Vec<DriveUsnUpdate> = Vec::new();
+        let mut any_failed = read_failed;
 
         for batch in batches {
             let drive_letter = batch.drive_letter;
+            let mut drive_failed = false;
+
             for change in &batch.changes {
                 // Handle deletions specially - use MFT reference directly since path may not be resolvable
                 if change.is_delete() {
@@ -676,12 +724,12 @@ impl Daemon {
                         });
                         // A deleted directory that is neither cached nor indexed was outside the index.
                         if let Some(path) = path {
-                            needs_rescan |= !self.update_directory_index(drive_letter, change, &path);
+                            drive_failed |= !self.update_directory_index(drive_letter, change, &path);
                         }
                     } else {
                         // NTFS reuses the MFT record of a deleted file right away, often within the same batch
                         // when a copy program moves files, so the delete applies before the records that follow.
-                        needs_rescan |= !self.delete_by_reference(drive_letter, change.file_reference);
+                        drive_failed |= !self.delete_by_reference(drive_letter, change.file_reference);
                     }
                     debug!("File deleted: {} (MFT ref {})", change.name, change.file_reference);
                     continue;
@@ -696,44 +744,47 @@ impl Daemon {
 
                 if let Some(path) = full_path {
                     if !self.should_index_path(&path) {
-                        needs_rescan |= !self.handle_out_of_scope_change(drive_letter, change, path);
+                        drive_failed |= !self.handle_out_of_scope_change(drive_letter, change, path);
                         continue;
                     }
                     if change.is_directory {
-                        needs_rescan |= !self.update_directory_index(drive_letter, change, &path);
+                        drive_failed |= !self.update_directory_index(drive_letter, change, &path);
                     } else if change.is_rename_new() {
-                        needs_rescan |= !self.update_renamed_file(change, &path);
+                        drive_failed |= !self.update_renamed_file(change, &path);
                     }
                     // Convert to event
                     if let Some(event) = Self::usn_change_to_event(change, &path) {
-                        needs_rescan |= !self.handle_change_event_with_reference(event, Some(change.file_reference));
+                        drive_failed |= !self.handle_change_event_with_reference(event, Some(change.file_reference));
                     }
                 } else if change.is_rename_new() {
                     // Every indexed directory resolves through the path cache or the index,
                     // so an unresolvable parent is outside the index,
                     // such as an unindexed folder or `$Extend\$Deleted` during a POSIX delete.
-                    needs_rescan |= !self.remove_moved_out_of_index(drive_letter, change);
+                    drive_failed |= !self.remove_moved_out_of_index(drive_letter, change);
                 } else if change.is_create() {
                     trace!("Ignoring {} created outside the index", change.name);
                 }
             }
-            usn_updates.push(DriveUsnUpdate {
-                drive_letter,
-                usn: batch.next_usn,
-            });
-        }
 
-        // Update USN values in database
-        if !needs_rescan && let Some(ref db) = self.database {
-            for update in usn_updates {
-                if let Err(error) = db.update_volume_usn_by_drive(update.drive_letter, update.usn) {
-                    error!("Failed to update USN for drive {}: {}", update.drive_letter, error);
-                    needs_rescan = true;
+            if !drive_failed
+                && !read_failed
+                && let Some(ref db) = self.database
+            {
+                if let Err(error) = db.update_volume_usn_by_drive(drive_letter, batch.next_usn) {
+                    error!("Failed to update USN for drive {drive_letter}: {error}");
+                    drive_failed = true;
+                } else if let Some(monitor) = self.volume_monitors.get_mut(&drive_letter) {
+                    monitor.last_usn = batch.next_usn;
                 }
+            }
+
+            if drive_failed {
+                self.failed_usn_drives.insert(drive_letter);
+                any_failed = true;
             }
         }
 
-        needs_rescan
+        any_failed
     }
 
     /// Remove an entry renamed into a directory outside the index, and its subtree for a directory.
@@ -4082,5 +4133,76 @@ mod test_auto_detected_drive_monitoring {
             },
         );
         assert_eq!(daemon.non_ntfs_paths_for(&detected), [] as [PathBuf; 0]);
+    }
+}
+
+#[cfg(test)]
+mod test_usn_drive_isolation {
+    use super::*;
+    use filefind_common::{IndexedVolume, VolumeType};
+
+    #[test]
+    fn failed_usn_batch_on_one_drive_does_not_block_healthy_drive_checkpoint() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["C:".to_string(), "Z:".to_string()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_c = database
+            .upsert_volume(&IndexedVolume::new(
+                "VOL-C".to_string(),
+                "C:".to_string(),
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        database.update_volume_usn(volume_c, 100).unwrap();
+        let mut entry = FileEntry::new(volume_c, "old.txt".to_string(), "C:\\old.txt".to_string(), false);
+        entry.mft_reference = Some(42);
+        database.insert_file(&entry).unwrap();
+        daemon.database = Some(database);
+        daemon.build_path_cache().unwrap();
+
+        let failing_batch = DriveUsnBatch {
+            drive_letter: 'Z',
+            changes: vec![UsnChange {
+                usn: 10,
+                file_reference: 99,
+                parent_reference: 5,
+                name: "missing_volume.txt".to_string(),
+                reason: 0x0000_0200,
+                attributes: 0x20,
+                is_directory: false,
+            }],
+            next_usn: 50,
+        };
+        let healthy_batch = DriveUsnBatch {
+            drive_letter: 'C',
+            changes: vec![UsnChange {
+                usn: 120,
+                file_reference: 42,
+                parent_reference: 5,
+                name: "old.txt".to_string(),
+                reason: 0x0000_0200,
+                attributes: 0x20,
+                is_directory: false,
+            }],
+            next_usn: 150,
+        };
+
+        let needs_rescan = daemon.apply_usn_batches(vec![failing_batch, healthy_batch], false);
+        assert!(needs_rescan, "failed drive Z should still signal recovery");
+        assert_eq!(
+            daemon.database.as_ref().unwrap().get_volume_last_usn('C').unwrap(),
+            Some(150),
+            "healthy drive C must advance its persisted checkpoint independently of drive Z"
+        );
+        assert!(
+            daemon
+                .database
+                .as_ref()
+                .unwrap()
+                .get_file_by_path("C:\\old.txt")
+                .unwrap()
+                .is_none()
+        );
     }
 }
