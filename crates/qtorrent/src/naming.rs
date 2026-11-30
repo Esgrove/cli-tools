@@ -106,6 +106,17 @@ impl NameSuggester {
         self.format_custom_name(&custom, info.effective_is_multi_file)
     }
 
+    /// Build normalized `(suggested, internal)` rename options for `info`.
+    ///
+    /// Applies `clean_suggested_name`, `clean_internal_name`, and `normalize_rename_options`
+    /// so both options carry the same date and file extension whenever either one has them.
+    #[must_use]
+    pub fn rename_options(&self, info: &TorrentInfo) -> (String, Option<String>) {
+        let suggested = self.clean_suggested_name(info);
+        let internal = self.clean_internal_name(info);
+        Self::normalize_rename_options(&suggested, internal.as_deref())
+    }
+
     /// Normalize two rename options by ensuring both have the same date and extension if applicable.
     ///
     /// If one option has a file extension and the other doesn't, the extension is added.
