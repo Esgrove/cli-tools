@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
 use colored::Colorize;
 #[cfg(not(test))]
@@ -17,7 +19,7 @@ use rayon::iter::ParallelIterator;
 use walkdir::WalkDir;
 
 use cli_tools_common::{MoveResult, OverwritePolicy, PathChange, TargetReservations, print_error, print_yellow};
-use cli_tools_db::locks::ActiveLockStore;
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
 use cli_tools_dupefind::{
     DupeFileInfo, DuplicateGroup, DuplicateMatchOptions, filter_ignored_groups, find_duplicates,
     find_hash_only_duplicates, format_filename_with_highlight, group_matches_ignore,
@@ -35,6 +37,14 @@ use crate::{Args, helpers};
 pub struct DupeFind {
     config: Config,
     roots: Vec<PathBuf>,
+}
+
+/// Result of attempting to acquire an active lock before moving a duplicate file.
+enum MoveLockAttempt {
+    /// Proceed with the move while holding the optional active lock guard.
+    Proceed(Option<FileLockGuard>),
+    /// Skip moving the file because another live process holds a lock on it or its destination.
+    Locked,
 }
 
 impl DupeFind {
@@ -72,6 +82,35 @@ impl DupeFind {
     }
 
     pub fn run(&self) -> anyhow::Result<()> {
+        self.run_with_hash_matches(|files| {
+            helpers::find_hash_matches(
+                files,
+                self.config.hash_compare,
+                !self.config.no_cache,
+                self.config.verbose,
+            )
+        })
+    }
+
+    /// Run duplicate detection with an externally controlled abort flag for hashing tests.
+    #[cfg(test)]
+    fn run_with_abort(&self, abort_flag: &AtomicBool) -> anyhow::Result<()> {
+        self.run_with_hash_matches(|files| {
+            helpers::find_hash_matches_with_abort(
+                files,
+                self.config.hash_compare,
+                !self.config.no_cache,
+                self.config.verbose,
+                abort_flag,
+            )
+        })
+    }
+
+    /// Execute the duplicate detection and resolution pipeline with a supplied hash-matching step.
+    fn run_with_hash_matches(
+        &self,
+        find_hashes: impl FnOnce(&[DupeFileInfo]) -> helpers::HashSearchOutcome,
+    ) -> anyhow::Result<()> {
         if self.config.verbose {
             let paths_display = self
                 .roots
@@ -104,12 +143,12 @@ impl DupeFind {
         if self.config.verbose {
             println!("Checking {} files for duplicates...", files.len());
         }
-        let hash_matches = helpers::find_hash_matches(
-            &files,
-            self.config.hash_compare,
-            !self.config.no_cache,
-            self.config.verbose,
-        );
+        let hash_matches = match find_hashes(&files) {
+            helpers::HashSearchOutcome::Completed(matches) => matches,
+            helpers::HashSearchOutcome::Interrupted => {
+                anyhow::bail!("Interrupted while hashing");
+            }
+        };
         let duplicates = if self.config.hash_only {
             find_hash_only_duplicates(&files, &hash_matches)
         } else {
@@ -323,17 +362,11 @@ impl DupeFind {
                     continue;
                 }
 
-                if let Some(ref store) = lock_store
-                    && let Ok(Some(holder)) = store.is_any_locked_by_other(&[file.path.clone(), target_path.clone()])
-                {
-                    print_yellow!(
-                        "Skipping locked file (held by {} pid {}): {}",
-                        holder.tool,
-                        holder.pid,
-                        file.path.display()
-                    );
+                let MoveLockAttempt::Proceed(_lock_guard) =
+                    acquire_move_lock(lock_store.as_ref(), &file.path, &target_path)
+                else {
                     continue;
-                }
+                };
 
                 if let Err(e) = std::fs::create_dir_all(&target_dir) {
                     print_yellow!("Failed to create directory {}: {e}", target_dir.display());
@@ -380,6 +413,26 @@ impl DupeFind {
             },
             |root| root.join("Duplicates"),
         )
+    }
+}
+
+/// Acquire an active cross-tool lock for moving `source` to `target`, skipping when held by another owner.
+fn acquire_move_lock(lock_store: Option<&ActiveLockStore>, source: &Path, target: &Path) -> MoveLockAttempt {
+    let Some(store) = lock_store else {
+        return MoveLockAttempt::Proceed(None);
+    };
+    match store.try_acquire(&[source.to_path_buf(), target.to_path_buf()], "move") {
+        Ok(AcquireOutcome::Acquired(guard)) => MoveLockAttempt::Proceed(Some(guard)),
+        Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+            print_yellow!(
+                "Skipping locked file (held by {} pid {}): {}",
+                holder.tool,
+                holder.pid,
+                source.display()
+            );
+            MoveLockAttempt::Locked
+        }
+        Err(_) => MoveLockAttempt::Proceed(None),
     }
 }
 
@@ -1278,5 +1331,25 @@ mod test_move_duplicates_in_trees {
             .filter(|path| path.starts_with("Duplicates/"))
             .count();
         assert_eq!(inside_duplicates, 1, "{:?}", tree.snapshot());
+    }
+
+    #[test]
+    fn interrupted_hash_run_aborts_without_moving_files() {
+        let tree = TempTree::new();
+        tree.file_with("a/Movie.mp4", "same bytes");
+        tree.file_with("b/Movie.mp4", "same bytes");
+        let before = tree.snapshot();
+
+        let mut finder = moving_finder(&tree, false);
+        finder.config.hash_compare = true;
+        finder.config.hash_only = true;
+        let abort_flag = AtomicBool::new(true);
+
+        let error = finder
+            .run_with_abort(&abort_flag)
+            .expect_err("interrupted hashing must abort DupeFind::run");
+        assert!(error.to_string().contains("Interrupted"), "{error}");
+        assert_eq!(tree.snapshot(), before);
+        assert!(!tree.exists("Duplicates"));
     }
 }
