@@ -726,3 +726,95 @@ mod test_is_test_module {
         assert!(!is_test("mod inline { }"));
     }
 }
+
+#[cfg(test)]
+mod test_rank_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn classifies_extern_crate_and_trait_alias() {
+        let extern_crate = syn::parse_str::<Item>("extern crate alloc;").unwrap();
+        assert_eq!(
+            classify_item(&extern_crate),
+            (ItemClass::Ranked(RankClass::Header), "extern crate alloc".to_string())
+        );
+
+        let trait_alias = syn::parse_str::<Item>("pub trait CopyClone = Copy + Clone;").unwrap();
+        assert_eq!(
+            classify_item(&trait_alias),
+            (ItemClass::Ranked(RankClass::PublicType), "trait CopyClone".to_string())
+        );
+    }
+
+    #[test]
+    fn defined_struct_resets_visibility_at_semicolon_and_ignores_non_struct_macros() {
+        let private_after_pub_const =
+            syn::parse_str::<Item>("bitflags! { pub const FLAG: u8 = 1; struct Hidden: u8 {} }").unwrap();
+        assert_eq!(
+            classify_item(&private_after_pub_const),
+            (
+                ItemClass::Ranked(RankClass::PrivateType),
+                "bitflags! Hidden".to_string()
+            )
+        );
+
+        let non_struct_macro = syn::parse_str::<Item>("bitflags! { pub fn helper() {} }").unwrap();
+        assert_eq!(
+            classify_item(&non_struct_macro),
+            (ItemClass::Barrier, "bitflags!".to_string())
+        );
+
+        let pub_with_punct_before_struct =
+            syn::parse_str::<Item>("bitflags! { pub #[allow(dead_code)] struct Visible: u8 {} }").unwrap();
+        assert_eq!(
+            classify_item(&pub_with_punct_before_struct),
+            (
+                ItemClass::Ranked(RankClass::PublicType),
+                "bitflags! Visible".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn contains_self_detects_reference_slice_array_and_paren_return_types() {
+        for signature in [
+            "fn get_ref() -> &'static Self { todo!() }",
+            "fn get_slice() -> &'static [Self] { todo!() }",
+            "fn get_array() -> [Self; 2] { todo!() }",
+            "fn get_paren() -> (Self) { todo!() }",
+        ] {
+            let member = syn::parse_str::<ImplItem>(signature).unwrap();
+            assert_eq!(
+                classify_impl_item(&member).0,
+                Some(RankClass::Constructor),
+                "signature {signature}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_name_unwraps_reference_array_pointer_and_paren_self_types() {
+        for impl_code in [
+            "impl Trait for &Target {}",
+            "impl Trait for [Target; 2] {}",
+            "impl Trait for *const Target {}",
+            "impl Trait for (Target) {}",
+        ] {
+            let item = syn::parse_str::<Item>(impl_code).unwrap();
+            assert_eq!(
+                classify_item(&item).0,
+                ItemClass::Impl {
+                    type_name: Some("Target".to_string())
+                },
+                "impl {impl_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_invokes_macro_ignores_different_macro_names() {
+        let caller = syn::parse_str::<Item>("fn run() { other_macro!(1); }").unwrap();
+        assert!(!item_invokes_macro(&caller, "target_macro"));
+        assert!(item_invokes_macro(&caller, "other_macro"));
+    }
+}

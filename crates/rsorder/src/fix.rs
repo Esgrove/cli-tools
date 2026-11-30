@@ -577,3 +577,80 @@ mod test_textually_scoped_macros {
         assert_eq!(fix_source(nested).expect("fix_source"), None);
     }
 }
+
+#[cfg(test)]
+mod test_fix_mutation_gaps {
+    use crate::{check_source, fix_source};
+
+    #[test]
+    fn leading_macro_rules_acts_as_barrier_before_out_of_order_items() {
+        let code = concat!(
+            "macro_rules! greet {\n    () => {};\n}\n\n",
+            "fn helper() {}\n\n",
+            "pub fn entry() {}\n",
+        );
+        let fixed = fix_source(code).unwrap().unwrap();
+        assert_eq!(
+            fixed,
+            concat!(
+                "macro_rules! greet {\n    () => {};\n}\n\n",
+                "pub fn entry() {}\n\n",
+                "fn helper() {}\n",
+            )
+        );
+        assert_eq!(check_source(&fixed).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn inline_module_with_comment_on_opening_brace_line_reorders_cleanly() {
+        let code = concat!(
+            "mod inner { // header comment\n",
+            "    fn helper() {}\n",
+            "    pub fn entry() {}\n",
+            "}\n",
+        );
+        let fixed = fix_source(code).unwrap().unwrap();
+        assert_eq!(
+            fixed,
+            concat!(
+                "mod inner { // header comment\n",
+                "    pub fn entry() {}\n\n",
+                "    fn helper() {}\n",
+                "}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn outer_equal_rank_items_stay_untouched_when_only_nested_impl_reorders() {
+        let code = concat!(
+            "pub struct First;\n",
+            "pub struct Second;\n",
+            "impl First {\n",
+            "    fn private_method(&self) {}\n",
+            "    pub fn public_method(&self) {}\n",
+            "}\n",
+        );
+        let fixed = fix_source(code).unwrap().unwrap();
+        // Outer structs keep their single newline separator because outer order did not change.
+        assert!(fixed.starts_with("pub struct First;\npub struct Second;\nimpl First {\n"));
+    }
+
+    #[test]
+    fn rejects_items_sharing_a_line_even_inside_ordered_outer_file() {
+        let code = "mod inner { fn helper() {} pub fn entry() {} }\n";
+        assert!(fix_source(code).is_err());
+    }
+
+    #[test]
+    fn preserves_extra_blank_lines_above_a_moved_item() {
+        let code = "fn helper() {}\n\n\npub fn entry() {}\n";
+        let fixed = fix_source(code).unwrap().unwrap();
+        assert_eq!(fixed, "pub fn entry() {}\n\nfn helper() {}\n");
+
+        let with_triple = "pub fn first() {}\nfn helper() {}\n\n\npub fn second() {}\n";
+        let fixed_triple = fix_source(with_triple).unwrap().unwrap();
+        // `pub fn second` had two blank lines before it and keeps them after moving ahead of `fn helper`.
+        assert!(fixed_triple.contains("pub fn first() {}\n\n\npub fn second() {}"));
+    }
+}
