@@ -109,6 +109,16 @@ struct TagOptions<'a> {
     tag_prefix: &'a str,
 }
 
+/// Stateful credential progression for `git2` remote push callbacks.
+struct PushCredentialResolver {
+    on_disk_keys: Vec<PathBuf>,
+    tried_agent: bool,
+    disk_key_index: usize,
+    has_git_config: bool,
+    tried_helper: bool,
+    tried_default: bool,
+}
+
 /// Subcommands for vtag.
 #[derive(Subcommand, Debug)]
 enum VersionTagCommand {
@@ -124,6 +134,21 @@ enum ProjectType {
     CMake,
     Python,
     Rust,
+}
+
+/// Next credential candidate to try for a `git2` remote push callback.
+#[derive(Debug, PartialEq, Eq)]
+enum PushCredentialAction {
+    Username(String),
+    SshAgent(String),
+    SshDiskKey {
+        username: String,
+        public_key: Option<PathBuf>,
+        private_key: PathBuf,
+    },
+    CredentialHelper,
+    Default,
+    Exhausted(&'static str),
 }
 
 impl RootFallback {
@@ -145,6 +170,67 @@ impl RootFallback {
     /// Whether a root manifest from the history belongs to the subdirectory project.
     fn accepts(&self, root_manifest: &str) -> bool {
         self.project_name.is_some() && parse_project_name(root_manifest, self.project_type) == self.project_name
+    }
+}
+
+impl PushCredentialResolver {
+    /// Build a resolver reading `~/.ssh/id_{ed25519,ecdsa,rsa}` from the given home directory.
+    fn from_home(home: Option<&Path>, has_git_config: bool) -> Self {
+        let on_disk_keys = home.map_or_default(|home| {
+            ["id_ed25519", "id_ecdsa", "id_rsa"]
+                .iter()
+                .map(|name| home.join(".ssh").join(name))
+                .filter(|path| path.is_file())
+                .collect()
+        });
+        Self {
+            on_disk_keys,
+            tried_agent: false,
+            disk_key_index: 0,
+            has_git_config,
+            tried_helper: false,
+            tried_default: false,
+        }
+    }
+
+    /// Select the next credential candidate for `allowed_types`.
+    fn next_action(
+        &mut self,
+        username_from_url: Option<&str>,
+        allowed_types: git2::CredentialType,
+    ) -> PushCredentialAction {
+        let username = username_from_url.unwrap_or("git");
+        if allowed_types.contains(git2::CredentialType::USERNAME) {
+            return PushCredentialAction::Username(username.to_owned());
+        }
+        if allowed_types.contains(git2::CredentialType::SSH_KEY) {
+            if !self.tried_agent {
+                self.tried_agent = true;
+                return PushCredentialAction::SshAgent(username.to_owned());
+            }
+            if let Some(key_path) = self.on_disk_keys.get(self.disk_key_index) {
+                self.disk_key_index += 1;
+                let pub_path = key_path.with_extension("pub");
+                return PushCredentialAction::SshDiskKey {
+                    username: username.to_owned(),
+                    public_key: pub_path.is_file().then_some(pub_path),
+                    private_key: key_path.clone(),
+                };
+            }
+            return PushCredentialAction::Exhausted("SSH authentication failed");
+        }
+        if allowed_types.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+            && !self.tried_helper
+            && self.has_git_config
+        {
+            self.tried_helper = true;
+            return PushCredentialAction::CredentialHelper;
+        }
+        if !self.tried_default {
+            self.tried_default = true;
+            return PushCredentialAction::Default;
+        }
+        PushCredentialAction::Exhausted("Authentication failed")
     }
 }
 
@@ -372,62 +458,44 @@ fn create_version_tag(repo: &Repository, tag_name: &str, version_number: &str, o
     Ok(())
 }
 
-/// Build push callbacks supporting multi-key SSH agent, username queries, on-disk SSH keys, and rejection capture.
+/// Build push callbacks trying the SSH agent once before falling back to on-disk SSH keys and rejection capture.
 fn build_push_callbacks(
     git_config: Option<git2::Config>,
     rejections: &std::sync::Mutex<Vec<String>>,
 ) -> git2::RemoteCallbacks<'_> {
-    const MAX_AGENT_ATTEMPTS: usize = 5;
-    let on_disk_keys: Vec<PathBuf> = std::env::var_os("HOME")
+    let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .map_or_default(|home| {
-            ["id_ed25519", "id_ecdsa", "id_rsa"]
-                .iter()
-                .map(|name| home.join(".ssh").join(name))
-                .filter(|path| path.is_file())
-                .collect()
-        });
+        .map(PathBuf::from);
+    let mut resolver = PushCredentialResolver::from_home(home.as_deref(), git_config.is_some());
 
     let mut callbacks = git2::RemoteCallbacks::new();
-    let mut agent_attempts = 0usize;
-    let mut disk_key_index = 0usize;
-    let mut tried_helper = false;
-    let mut tried_default = false;
     callbacks.credentials(move |url, username_from_url, allowed_types| {
-        let username = username_from_url.unwrap_or("git");
-        if allowed_types.contains(git2::CredentialType::USERNAME) {
-            return git2::Cred::username(username);
-        }
-        if allowed_types.contains(git2::CredentialType::SSH_KEY) {
-            if agent_attempts < MAX_AGENT_ATTEMPTS {
-                agent_attempts += 1;
-                if let Ok(cred) = git2::Cred::ssh_key_from_agent(username) {
-                    return Ok(cred);
+        loop {
+            match resolver.next_action(username_from_url, allowed_types) {
+                PushCredentialAction::Username(username) => return git2::Cred::username(&username),
+                PushCredentialAction::SshAgent(username) => {
+                    if let Ok(cred) = git2::Cred::ssh_key_from_agent(&username) {
+                        return Ok(cred);
+                    }
                 }
+                PushCredentialAction::SshDiskKey {
+                    username,
+                    public_key,
+                    private_key,
+                } => {
+                    return git2::Cred::ssh_key(&username, public_key.as_deref(), &private_key, None);
+                }
+                PushCredentialAction::CredentialHelper => {
+                    if let Some(ref config) = git_config
+                        && let Ok(cred) = git2::Cred::credential_helper(config, url, username_from_url)
+                    {
+                        return Ok(cred);
+                    }
+                }
+                PushCredentialAction::Default => return git2::Cred::default(),
+                PushCredentialAction::Exhausted(message) => return Err(git2::Error::from_str(message)),
             }
-            if let Some(key_path) = on_disk_keys.get(disk_key_index) {
-                disk_key_index += 1;
-                let pub_path = key_path.with_extension("pub");
-                let pub_ref = pub_path.is_file().then_some(pub_path.as_path());
-                return git2::Cred::ssh_key(username, pub_ref, key_path, None);
-            }
-            return Err(git2::Error::from_str("SSH authentication failed"));
         }
-        if allowed_types.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
-            && !tried_helper
-            && let Some(ref config) = git_config
-        {
-            tried_helper = true;
-            if let Ok(cred) = git2::Cred::credential_helper(config, url, username_from_url) {
-                return Ok(cred);
-            }
-        }
-        if !tried_default {
-            tried_default = true;
-            return git2::Cred::default();
-        }
-        Err(git2::Error::from_str("Authentication failed"))
     });
     callbacks.sideband_progress(|data| {
         if let Ok(text) = std::str::from_utf8(data) {
@@ -1656,5 +1724,60 @@ project(RealApp VERSION 1.2.3)
         let (directory, _repository) = repository_with_versions(&["1.2.3"]);
         let result = version_tag(directory.path(), false, true, false, false, false, "bad prefix ");
         assert!(result.is_err(), "whitespace in tag prefix must be rejected");
+    }
+}
+
+#[cfg(test)]
+mod test_push_credentials {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn tries_ssh_agent_once_before_falling_back_to_disk_keys_in_order() {
+        let home = TempTree::new();
+        let ed25519 = home.file(".ssh/id_ed25519");
+        let ed25519_pub = home.file(".ssh/id_ed25519.pub");
+        let ecdsa = home.file(".ssh/id_ecdsa");
+        let rsa = home.file(".ssh/id_rsa");
+
+        let mut resolver = PushCredentialResolver::from_home(Some(home.path()), false);
+
+        assert_eq!(
+            resolver.next_action(None, git2::CredentialType::USERNAME),
+            PushCredentialAction::Username("git".to_owned())
+        );
+        assert_eq!(
+            resolver.next_action(Some("deploy"), git2::CredentialType::SSH_KEY),
+            PushCredentialAction::SshAgent("deploy".to_owned())
+        );
+        assert_eq!(
+            resolver.next_action(Some("deploy"), git2::CredentialType::SSH_KEY),
+            PushCredentialAction::SshDiskKey {
+                username: "deploy".to_owned(),
+                public_key: Some(ed25519_pub),
+                private_key: ed25519,
+            }
+        );
+        assert_eq!(
+            resolver.next_action(Some("deploy"), git2::CredentialType::SSH_KEY),
+            PushCredentialAction::SshDiskKey {
+                username: "deploy".to_owned(),
+                public_key: None,
+                private_key: ecdsa,
+            }
+        );
+        assert_eq!(
+            resolver.next_action(Some("deploy"), git2::CredentialType::SSH_KEY),
+            PushCredentialAction::SshDiskKey {
+                username: "deploy".to_owned(),
+                public_key: None,
+                private_key: rsa,
+            }
+        );
+        assert_eq!(
+            resolver.next_action(Some("deploy"), git2::CredentialType::SSH_KEY),
+            PushCredentialAction::Exhausted("SSH authentication failed")
+        );
     }
 }
