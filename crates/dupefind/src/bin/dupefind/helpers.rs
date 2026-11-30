@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+#[cfg(not(test))]
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
@@ -36,6 +37,15 @@ pub const HASH_PROGRESS_BAR_TEMPLATE: &str =
     "[{elapsed_precise}] {bar:60.magenta/blue} {bytes}/{total_bytes} {percent}% {msg}";
 #[cfg(not(test))]
 pub const SPINNER_TEMPLATE: &str = "[{elapsed_precise}] {spinner:.magenta} {msg} ({pos} files found)";
+/// Set while exact content hashing is running so `Ctrl+C` triggers a clean checkpoint flush.
+#[cfg(not(test))]
+static HASHING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set by the `Ctrl+C` handler when the active hash pass should stop and flush computed hashes.
+#[cfg(not(test))]
+static HASH_ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Ensures the process `Ctrl+C` handler is registered only once.
+#[cfg(not(test))]
+static CTRLC_HANDLER_INSTALLED: Once = Once::new();
 
 /// Cache-miss video file queued for parallel metadata probing.
 struct ProbeCandidate {
@@ -53,6 +63,26 @@ struct ProbedMetadata {
     info: VideoInfo,
     /// File fingerprint captured before probing, when available.
     fingerprint: Option<FileFingerprint>,
+}
+
+/// RAII guard that marks exact content hashing inactive when the hash pass exits.
+#[cfg(not(test))]
+struct HashingScopeGuard;
+
+/// Outcome of exact content hashing for duplicate detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashSearchOutcome {
+    /// Hashing completed and produced these exact content duplicate groups.
+    Completed(Vec<Vec<usize>>),
+    /// Hashing was interrupted after flushing computed hashes to the cache.
+    Interrupted,
+}
+
+#[cfg(not(test))]
+impl Drop for HashingScopeGuard {
+    fn drop(&mut self) {
+        HASHING_ACTIVE.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Remove stale scan and file-hash cache entries whose files no longer exist on mounted volumes.
@@ -113,14 +143,39 @@ pub fn collect_metadata_for_groups(groups: &[DuplicateGroup], use_cache: bool) -
 }
 
 /// Find groups of files with identical BLAKE3 hashes when hash comparison is enabled.
+///
+/// Returns [`HashSearchOutcome::Interrupted`] when `Ctrl+C` interrupts hashing after flushing computed hashes.
 pub fn find_hash_matches(
     files: &[DupeFileInfo],
     hash_compare: bool,
     use_cache: bool,
     verbose: bool,
-) -> Vec<Vec<usize>> {
+) -> HashSearchOutcome {
+    #[cfg(not(test))]
+    {
+        HASH_ABORT_REQUESTED.store(false, Ordering::SeqCst);
+        install_hashing_ctrlc_handler();
+        HASHING_ACTIVE.store(true, Ordering::SeqCst);
+        let _scope_guard = HashingScopeGuard;
+        find_hash_matches_with_abort(files, hash_compare, use_cache, verbose, &HASH_ABORT_REQUESTED)
+    }
+    #[cfg(test)]
+    {
+        let abort_flag = AtomicBool::new(false);
+        find_hash_matches_with_abort(files, hash_compare, use_cache, verbose, &abort_flag)
+    }
+}
+
+/// Find groups of files with identical BLAKE3 hashes while observing `abort_flag` for interruption.
+pub fn find_hash_matches_with_abort(
+    files: &[DupeFileInfo],
+    hash_compare: bool,
+    use_cache: bool,
+    verbose: bool,
+    abort_flag: &AtomicBool,
+) -> HashSearchOutcome {
     if !hash_compare {
-        return Vec::new();
+        return HashSearchOutcome::Completed(Vec::new());
     }
 
     let mut hash_cache = if use_cache {
@@ -135,7 +190,25 @@ pub fn find_hash_matches(
         None
     };
 
-    find_hash_matches_with_cache(files, verbose, hash_cache.as_mut())
+    find_hash_matches_with_cache_and_abort(files, verbose, hash_cache.as_mut(), abort_flag)
+}
+
+/// Install the process `Ctrl+C` handler once so hashing flushes its checkpoint on the first interrupt
+/// and terminates immediately on repeated interrupts or outside hashing.
+#[cfg(not(test))]
+fn install_hashing_ctrlc_handler() {
+    CTRLC_HANDLER_INSTALLED.call_once(|| {
+        let _ = ctrlc::set_handler(|| {
+            if HASHING_ACTIVE.load(Ordering::SeqCst) && !HASH_ABORT_REQUESTED.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            #[expect(
+                clippy::exit,
+                reason = "repeated or post-hash Ctrl+C terminates immediately like the default interrupt handler"
+            )]
+            std::process::exit(130);
+        });
+    });
 }
 
 /// Collect metadata for the grouped files, reading and updating the supplied cache when available.
@@ -209,17 +282,43 @@ fn collect_metadata_for_groups_with_cache(
 }
 
 /// Find hash matches while incrementally checkpointing computed hashes to `hash_cache`.
+#[cfg(test)]
 fn find_hash_matches_with_cache(
     files: &[DupeFileInfo],
     verbose: bool,
-    mut hash_cache: Option<&mut ScanCache>,
+    hash_cache: Option<&mut ScanCache>,
 ) -> Vec<Vec<usize>> {
+    let abort_flag = AtomicBool::new(false);
+    match find_hash_matches_with_cache_and_abort(files, verbose, hash_cache, &abort_flag) {
+        HashSearchOutcome::Completed(matches) => matches,
+        HashSearchOutcome::Interrupted => Vec::new(),
+    }
+}
+
+/// Find hash matches while incrementally checkpointing computed hashes and observing `abort_flag`.
+fn find_hash_matches_with_cache_and_abort(
+    files: &[DupeFileInfo],
+    verbose: bool,
+    hash_cache: Option<&mut ScanCache>,
+    abort_flag: &AtomicBool,
+) -> HashSearchOutcome {
+    find_hash_matches_inner(files, verbose, hash_cache, abort_flag, |_| {})
+}
+
+/// Inner hashing loop with a per-file hook for deterministic interruption tests.
+fn find_hash_matches_inner(
+    files: &[DupeFileInfo],
+    verbose: bool,
+    mut hash_cache: Option<&mut ScanCache>,
+    abort_flag: &AtomicBool,
+    mut on_file_hashed: impl FnMut(usize),
+) -> HashSearchOutcome {
     let collection = collect_hash_candidates(files);
     for (path, error) in collection.errors {
         print_yellow!("Could not inspect {} for hashing: {error}", path.display());
     }
     if collection.candidates.is_empty() {
-        return Vec::new();
+        return HashSearchOutcome::Completed(Vec::new());
     }
 
     let cached_entries = hash_cache
@@ -276,20 +375,13 @@ fn find_hash_matches_with_cache(
         progress_bar
     };
 
-    let abort_flag = Arc::new(AtomicBool::new(false));
-    #[cfg(not(test))]
-    {
-        let handler_flag = Arc::clone(&abort_flag);
-        let _ = ctrlc::set_handler(move || {
-            handler_flag.store(true, Ordering::SeqCst);
-        });
-    }
-
     let total_hash_files = cache_misses.len();
     let mut pending_checkpoint: Vec<CalculatedFileHash> = Vec::with_capacity(HASH_CHECKPOINT_INTERVAL);
+    let mut interrupted = false;
     for (index, candidate) in cache_misses.iter().enumerate() {
         if abort_flag.load(Ordering::SeqCst) {
-            print_yellow!("Interrupted while hashing; flushing computed hashes to cache...");
+            print_yellow!("Interrupted while hashing, flushing computed hashes to cache...");
+            interrupted = true;
             break;
         }
         progress_bar.set_message(format!(
@@ -305,14 +397,23 @@ fn find_hash_matches_with_cache(
                 if pending_checkpoint.len() >= HASH_CHECKPOINT_INTERVAL {
                     flush_hash_checkpoint(hash_cache.as_deref_mut(), &mut pending_checkpoint);
                 }
+                on_file_hashed(index);
             }
             Err(error) => print_yellow!("Could not hash file: {error:#}"),
         }
     }
+    if !interrupted && abort_flag.load(Ordering::SeqCst) {
+        print_yellow!("Interrupted while hashing, flushing computed hashes to cache...");
+        interrupted = true;
+    }
     progress_bar.finish_and_clear();
     flush_hash_checkpoint(hash_cache, &mut pending_checkpoint);
 
-    group_hash_matches(&hash_values)
+    if interrupted {
+        HashSearchOutcome::Interrupted
+    } else {
+        HashSearchOutcome::Completed(group_hash_matches(&hash_values))
+    }
 }
 
 /// Flush accumulated calculated hashes into the shared `ScanCache` and clear the buffer.
@@ -565,7 +666,10 @@ mod test_hash_matches {
     fn disabled_hash_comparison_finds_nothing() {
         let files = vec![DupeFileInfo::new(PathBuf::from("missing.mp4"), "mp4".to_string())];
 
-        assert_eq!(find_hash_matches(&files, false, false, true), [] as [Vec<usize>; 0]);
+        assert_eq!(
+            find_hash_matches(&files, false, false, true),
+            HashSearchOutcome::Completed(Vec::new())
+        );
     }
 
     #[test]
@@ -673,6 +777,47 @@ mod test_collect_metadata {
                 .get(&path)
                 .is_none_or(|info| info.codec.as_deref() != Some("hevc") && info.size_bytes == Some(11)),
             "a size mismatch should not use the cached entry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_hash_interruption {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn interruption_flushes_computed_hashes_and_returns_interrupted() {
+        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
+        let first_path = temp_directory.path().join("first.mp4");
+        let second_path = temp_directory.path().join("second.mp4");
+        let third_path = temp_directory.path().join("third.mp4");
+        fs::write(&first_path, b"same bytes").unwrap();
+        fs::write(&second_path, b"same bytes").unwrap();
+        fs::write(&third_path, b"same bytes").unwrap();
+
+        let files = vec![
+            DupeFileInfo::new(first_path, "mp4".to_string()),
+            DupeFileInfo::new(second_path, "mp4".to_string()),
+            DupeFileInfo::new(third_path, "mp4".to_string()),
+        ];
+        let database_path = temp_directory.path().join("hash-cache.db");
+        let mut cache = ScanCache::open_at(&database_path).expect("should open hash cache");
+        let abort_flag = AtomicBool::new(false);
+
+        let outcome = find_hash_matches_inner(&files, false, Some(&mut cache), &abort_flag, |index| {
+            if index == 0 {
+                abort_flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        assert_eq!(outcome, HashSearchOutcome::Interrupted);
+        let cached = cache.get_all_hashes().expect("should read flushed hash cache");
+        assert_eq!(
+            cached.len(),
+            1,
+            "the hash computed before interruption must be flushed while remaining files are skipped"
         );
     }
 }
