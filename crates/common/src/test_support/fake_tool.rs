@@ -177,7 +177,7 @@ mod test_fake_tool {
         fake_tool(
             &bin,
             "greet",
-            "#!/bin/sh\nprintf 'hello %s\\n' \"$1\" >&2\necho \"$2\"\nexit 3\n",
+            "#!/bin/sh\nprintf 'hello %s\\n' \"$1\" >&2\nprintf '%s\\n' \"$2\"\nexit 3\n",
         );
 
         let output = Command::new("greet")
