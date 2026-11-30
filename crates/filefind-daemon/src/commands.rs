@@ -21,6 +21,7 @@ use filefind_common::{Config, DaemonStateInfo, Database, IpcClient};
 use tracing::{error, info};
 
 use crate::daemon::{Daemon, DaemonOptions};
+#[cfg(windows)]
 use crate::mft::detect_ntfs_volumes;
 use crate::scanner::validate_configured_roots;
 

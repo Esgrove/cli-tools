@@ -1054,6 +1054,10 @@ mod tests {
 
 #[cfg(test)]
 mod test_prune_presence_safety {
+    #[cfg(unix)]
+    use std::fs::{self, File};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use filefind_common::FileEntry;
     use filefind_common::types::{IndexedVolume, VolumeType};
@@ -1109,8 +1113,6 @@ mod test_prune_presence_safety {
     #[cfg(unix)]
     #[test]
     fn permission_denied_directory_preserves_indexed_descendants() {
-        use std::os::unix::fs::PermissionsExt;
-
         let database = Database::open_in_memory().unwrap();
         let temp = tempdir().unwrap();
         let volume_id = database

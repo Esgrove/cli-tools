@@ -539,6 +539,10 @@ pub fn unique_sibling_path(path: &Path, extension: &str) -> PathBuf {
 /// A final symbolic link is not followed.
 /// Returns `None` when the path cannot be opened, and on platforms other than Windows.
 #[must_use]
+#[cfg_attr(
+    not(windows),
+    expect(clippy::missing_const_for_fn, reason = "the Windows body calls a non-const function")
+)]
 pub fn file_reference(path: &Path) -> Option<u64> {
     #[cfg(windows)]
     {

@@ -40,37 +40,48 @@ pub const MFT_ENUM_VIDEO_DRIVE: &str = "mft_enum_m_videos.bin";
 
 /// Journal records of the photo drive: two photo folders moved up out of a wrapper folder,
 /// the wrapper sent to the recycle bin, and later deleted for good.
+#[cfg(windows)]
 pub const USN_PHOTO_FOLDER_MOVE: &str = "usn_g_photo_folder_move.bin";
 
 /// Journal records of the video drive: a video folder moved between folders three times,
 /// and a video file moved to another folder and then renamed twice.
+#[cfg(windows)]
 pub const USN_VIDEO_MOVES: &str = "usn_m_video_moves.bin";
 
 /// Journal records of a nested photo folder copied in to a second drive while it is moved from the photo drive.
+#[cfg(windows)]
 pub const USN_PHOTO_FOLDER_COPY_IN: &str = "usn_s_photo_folder_copy_in.bin";
 
 /// Journal records of the same nested photo folder deleted from the photo drive after the copy.
+#[cfg(windows)]
 pub const USN_PHOTO_FOLDER_DELETE_OUT: &str = "usn_g_photo_folder_delete_out.bin";
 
 /// Journal records of videos `TeraCopy` moved from the second drive to the photo drive, deleted from the second drive.
+#[cfg(windows)]
 pub const USN_VIDEOS_MOVED_TO_G: &str = "usn_s_videos_moved_to_g.bin";
 
 /// Journal records of the same videos `TeraCopy` copied in to the photo drive.
+#[cfg(windows)]
 pub const USN_VIDEOS_MOVED_FROM_S: &str = "usn_g_videos_moved_from_s.bin";
 
 /// Journal records of videos `TeraCopy` moved from the second drive to a Samba share, deleted from the second drive.
+#[cfg(windows)]
 pub const USN_VIDEOS_MOVED_TO_Z: &str = "usn_s_videos_moved_to_z.bin";
 
 /// Watcher events of the Samba share while `TeraCopy` copied the same videos in.
+#[cfg(windows)]
 pub const WATCH_VIDEOS_MOVED_FROM_S: &str = "watch_z_videos_moved_from_s.jsonl";
 
 /// A slice of watcher events of the Samba share during a batch of in-place video renames.
+#[cfg(windows)]
 pub const WATCH_RENAMES: &str = "watch_z_renames.jsonl";
 
 /// Journal records of videos renamed within their folders on the second drive, some of them three times.
+#[cfg(windows)]
 pub const USN_VIDEO_RENAMES: &str = "usn_s_video_renames.bin";
 
 /// One watcher event of a fixture, at its time after the first event of the fixture.
+#[cfg(windows)]
 #[derive(Debug, Clone)]
 pub struct CapturedWatcherEvent {
     /// Milliseconds after the first event of the fixture.
@@ -106,6 +117,7 @@ pub fn fixture_buffers(name: &str) -> Vec<Vec<u8>> {
 }
 
 /// Read the watcher events of a JSON lines fixture written by the `watch_capture` example.
+#[cfg(windows)]
 pub fn fixture_watcher_events(name: &str) -> Vec<CapturedWatcherEvent> {
     let path = fixture_path(name);
     let text =
