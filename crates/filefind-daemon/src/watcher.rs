@@ -420,7 +420,7 @@ pub async fn scan_directory(root: &Path, exclude_patterns: &[String]) -> Result<
 /// Returns the changes the watcher would send to the daemon.
 #[cfg(all(test, windows))]
 pub fn replay_captured_events(
-    events: &[crate::test_fixtures::CapturedWatcherEvent],
+    events: &[crate::test_fixtures::replay::CapturedWatcherEvent],
     scope: &IndexScope,
     debounce: Duration,
     rebase_path: impl Fn(&str) -> PathBuf,
