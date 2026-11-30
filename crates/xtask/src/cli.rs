@@ -77,7 +77,7 @@ pub struct Args {
     pub dryrun: bool,
 
     /// Print commands as they run
-    #[arg(short = 'v', long)]
+    #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
 }
 
@@ -819,6 +819,10 @@ mod test_argument_parsing {
                 install: true,
             }))
         ));
+
+        let verbose =
+            parse_args(["xtask", "completion", "zsh", "--verbose"], None, None).expect("global --verbose should parse");
+        assert!(verbose.args.verbose);
     }
 
     #[test]

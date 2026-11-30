@@ -497,34 +497,26 @@ fn worker_loop(state: &Arc<(Mutex<SchedulerState>, Condvar)>, ctx: &TaskContext,
         let log_path = ctx.log_dir.join(format!("{task_id}.log"));
         let task_ctx = ctx.with_task_id(&task_id);
 
-        if ctx.dry_run {
-            ctx.reporter.on_dry_run(&task_id, &dry_summary);
-        } else {
+        if !ctx.dry_run {
             ctx.reporter.on_task_start(&task_id, &task_label, &resources);
         }
 
         let started = Instant::now();
-        let outcome = if ctx.dry_run {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (next_task.action)(&task_ctx, &log_path)
-            }));
-            TaskOutcome::DryRun
-        } else {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (next_task.action)(&task_ctx, &log_path)
-            })) {
-                Ok(Ok(TaskActionResult::Passed)) => TaskOutcome::Passed,
-                Ok(Ok(TaskActionResult::Skipped(reason))) => TaskOutcome::Skipped(reason),
-                Ok(Ok(TaskActionResult::DryRun)) => TaskOutcome::DryRun,
-                Ok(Err(err)) => TaskOutcome::Failed(format!("{err:#}")),
-                Err(payload) => {
-                    let message = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown panic");
-                    TaskOutcome::Failed(format!("Task panicked: {message}"))
-                }
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (next_task.action)(&task_ctx, &log_path)
+        })) {
+            Ok(Ok(_)) if ctx.dry_run => TaskOutcome::DryRun,
+            Ok(Ok(TaskActionResult::Passed)) => TaskOutcome::Passed,
+            Ok(Ok(TaskActionResult::Skipped(reason))) => TaskOutcome::Skipped(reason),
+            Ok(Ok(TaskActionResult::DryRun)) => TaskOutcome::DryRun,
+            Ok(Err(err)) => TaskOutcome::Failed(format!("{err:#}")),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                TaskOutcome::Failed(format!("Task panicked: {message}"))
             }
         };
         let duration = started.elapsed();
@@ -537,7 +529,9 @@ fn worker_loop(state: &Arc<(Mutex<SchedulerState>, Condvar)>, ctx: &TaskContext,
             log_path: (!ctx.dry_run).then_some(log_path),
         };
 
-        if !ctx.dry_run {
+        if ctx.dry_run && !outcome.is_failure() {
+            ctx.reporter.on_dry_run(&task_id, &dry_summary);
+        } else {
             ctx.reporter.on_task_finish(&report, &ctx.repo_root);
         }
 
@@ -944,5 +938,32 @@ mod test_scheduler {
             TaskOutcome::Passed
         );
         let _ = std::fs::remove_dir_all(&ctx.log_dir);
+    }
+
+    #[test]
+    fn dry_run_propagates_action_errors_and_panics_as_failures() {
+        let mut ctx = test_context("dry-run-failures");
+        ctx.dry_run = true;
+
+        let mut failing = noop_task("bad-var", 1, &[], &[]);
+        failing.action = Box::new(|_, _| bail!("Variable ${{MISSING}} is not set"));
+        let blocked_child = noop_task("dependent", 2, &["bad-var"], &[]);
+        let mut panicker = noop_task("panicker", 3, &[], &[]);
+        panicker.action = Box::new(|_, _| panic!("dry-run panic"));
+
+        let summary = run_schedule(vec![failing, blocked_child, panicker], &ctx, 2, false, "all").unwrap();
+        assert!(!summary.is_success());
+        assert!(matches!(
+            summary.reports.iter().find(|r| r.id == "bad-var").unwrap().outcome,
+            TaskOutcome::Failed(ref msg) if msg.contains("MISSING")
+        ));
+        assert!(matches!(
+            summary.reports.iter().find(|r| r.id == "dependent").unwrap().outcome,
+            TaskOutcome::Blocked(_)
+        ));
+        assert!(matches!(
+            summary.reports.iter().find(|r| r.id == "panicker").unwrap().outcome,
+            TaskOutcome::Failed(ref msg) if msg.contains("dry-run panic")
+        ));
     }
 }

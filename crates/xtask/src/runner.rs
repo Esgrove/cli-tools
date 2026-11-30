@@ -19,7 +19,7 @@ use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, RequiredCommandConfig, TaskConfig, TaskFile};
 use crate::flag_usage::flags_used_by;
 use crate::listing::{ListedTask, TaskListSection, print_task_lists};
-use crate::process::{CommandSpec, command_exists, require_command};
+use crate::process::CommandSpec;
 use crate::scheduler::{
     SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, run_schedule, validate_graph,
 };
@@ -467,7 +467,19 @@ fn build_action(
     root: &Path,
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
 ) -> Result<TaskAction> {
+    let profile = match &task.env_profile {
+        Some(name) => task_file
+            .env_profiles
+            .get(name)
+            .cloned()
+            .with_context(|| format!("Task '{}' uses unknown env_profile '{name}'", task.id))?,
+        None => EnvProfile::default(),
+    };
     let optional_commands = task.optional_commands(&steps);
+    let check_steps = steps.clone();
+    let check_profile = profile.clone();
+    let check_env = task.env.clone();
+    let check_root = root.to_path_buf();
     let action: TaskAction = if let Some(name) = &task.builtin {
         let Some(builtin) = builtins.get(name) else {
             bail!("Task '{}' uses unknown builtin '{name}'", task.id);
@@ -475,20 +487,31 @@ fn build_action(
         let builtin = Arc::clone(builtin);
         Box::new(move |context, log_path| builtin.run(context, log_path))
     } else {
-        build_command_action(task, steps, task_file, flags, root)?
+        build_command_action(task, steps, profile, flags, root)
     };
     let require_commands = task.require_commands.clone();
     Ok(Box::new(move |context, log_path| {
         if !context.dry_run {
-            if let Some(missing) = optional_commands
-                .iter()
-                .find(|command| !command_exists(command.as_parts().0))
-            {
+            if let Some(missing) = optional_commands.iter().find(|command| {
+                !task_command_exists(
+                    command.as_parts().0,
+                    &check_steps,
+                    &check_profile,
+                    &check_env,
+                    &check_root,
+                    context,
+                )
+            }) {
                 return skip_for_missing_command(context, log_path, missing);
             }
             for requirement in &require_commands {
                 let (name, hint) = requirement.as_parts();
-                require_command(name, hint)?;
+                if !task_command_exists(name, &check_steps, &check_profile, &check_env, &check_root, context) {
+                    if let Some(message) = hint {
+                        bail!("{message}");
+                    }
+                    bail!("Required command '{name}' not found.");
+                }
             }
         }
         action(context, log_path)
@@ -499,18 +522,10 @@ fn build_action(
 fn build_command_action(
     task: &TaskConfig,
     steps: Vec<CommandStepConfig>,
-    task_file: &TaskFile,
+    profile: EnvProfile,
     flags: &BTreeMap<String, bool>,
     root: &Path,
-) -> Result<TaskAction> {
-    let profile = match &task.env_profile {
-        Some(name) => task_file
-            .env_profiles
-            .get(name)
-            .cloned()
-            .with_context(|| format!("Task '{}' uses unknown env_profile '{name}'", task.id))?,
-        None => EnvProfile::default(),
-    };
+) -> TaskAction {
     let task_env = task.env.clone();
     let notes = task.notes.clone();
     let flag_env: Vec<(String, String)> = flags
@@ -519,7 +534,7 @@ fn build_command_action(
         .collect();
     let root = root.to_path_buf();
 
-    Ok(Box::new(move |context, log_path| {
+    Box::new(move |context, log_path| {
         if context.dry_run {
             for step in &steps {
                 let _ = materialize_step(step, context, &root, &profile, &task_env)?;
@@ -546,7 +561,34 @@ fn build_command_action(
             context.add_note(note.clone());
         }
         Ok(TaskActionResult::Passed)
-    }))
+    })
+}
+
+/// Whether `name` exists in the task's working directory and environment or any matching step's overrides.
+fn task_command_exists(
+    name: &str,
+    steps: &[CommandStepConfig],
+    profile: &EnvProfile,
+    task_env: &BTreeMap<String, String>,
+    root: &Path,
+    context: &TaskContext,
+) -> bool {
+    let mut base_probe = CommandSpec::new(name, root);
+    for key in &profile.remove {
+        base_probe = base_probe.env_remove(key);
+    }
+    for (key, value) in profile.set.iter().chain(task_env) {
+        let resolved = expand_variables(value, context).unwrap_or_else(|_| value.clone());
+        base_probe = base_probe.env(key, resolved);
+    }
+    if base_probe.command_exists(name) {
+        return true;
+    }
+    steps
+        .iter()
+        .filter(|step| step.argv.first().is_none_or(|program| program == name))
+        .filter_map(|step| materialize_step(step, context, root, profile, task_env).ok())
+        .any(|spec| spec.command_exists(name))
 }
 
 /// Skip the task because `missing` is not on `PATH`,

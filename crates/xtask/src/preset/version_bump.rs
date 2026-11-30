@@ -296,6 +296,7 @@ fn update_dependency_table(dependencies: &mut dyn TableLike, bumped: &BTreeMap<S
 
 /// The requirement `current` pointing at `new_version`, keeping a single comparison operator such as `=` or `~`.
 ///
+/// Pure wildcards such as `*` stay unchanged, and wildcard segments such as `1.*` keep their wildcards.
 /// The new version keeps the precision of the requirement, so `0.3` becomes `0.4` rather than `0.4.0`,
 /// unless the new version is a pre-release, which needs every part.
 /// A requirement with several comparisons becomes the plain new version.
@@ -304,17 +305,33 @@ fn updated_requirement(current: &str, new_version: &str) -> String {
     if current.contains(',') {
         return new_version.to_owned();
     }
-    let version_start = current
-        .find(|character: char| character.is_ascii_digit())
-        .unwrap_or(current.len());
+    let Some(version_start) = current.find(|character: char| character.is_ascii_digit()) else {
+        return current.to_owned();
+    };
     let operator = current.get(..version_start).unwrap_or_default().trim();
-    let current_parts = current.get(version_start..).unwrap_or_default().split('.').count();
+    let req_parts: Vec<&str> = current.get(version_start..).unwrap_or_default().split('.').collect();
+    let is_wildcard = |part: &str| part == "*" || part.eq_ignore_ascii_case("x");
     let version = if new_version.contains('-') {
         new_version.to_owned()
+    } else if req_parts.iter().copied().any(is_wildcard) {
+        let new_parts: Vec<&str> = new_version.split('.').collect();
+        req_parts
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, &part)| {
+                if is_wildcard(part) {
+                    part
+                } else {
+                    new_parts.get(index).copied().unwrap_or(part)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
     } else {
         new_version
             .split('.')
-            .take(current_parts.clamp(1, 3))
+            .take(req_parts.len().clamp(1, 3))
             .collect::<Vec<_>>()
             .join(".")
     };
@@ -405,6 +422,16 @@ mod test_updated_requirement {
     #[test]
     fn replaces_several_comparisons() {
         assert_eq!(updated_requirement(">=1.0, <2.0", "2.0.0"), "2.0.0");
+    }
+
+    #[test]
+    fn preserves_pure_and_segment_wildcards() {
+        assert_eq!(updated_requirement("*", "1.2.4"), "*");
+        assert_eq!(updated_requirement(" * ", "2.0.0"), "*");
+        assert_eq!(updated_requirement("1.*", "2.3.4"), "2.*");
+        assert_eq!(updated_requirement("1.2.*", "1.3.0"), "1.3.*");
+        assert_eq!(updated_requirement("=1.*", "2.0.0"), "=2.*");
+        assert_eq!(updated_requirement("1.x", "2.3.4"), "2.x");
     }
 }
 
@@ -563,5 +590,35 @@ path = "../app"
 
         assert!(bump_workspace(&metadata, BumpLevel::Patch).is_err());
         assert_eq!(tree.read("Cargo.toml"), manifest);
+    }
+
+    #[test]
+    fn bump_workspace_leaves_pure_wildcard_intact_and_updates_wildcard_segments() {
+        let tree = TempTree::new();
+        let root_manifest = concat!(
+            "[workspace]\nmembers = [\"crates/*\"]\n\n",
+            "[workspace.package]\nversion = \"1.2.3\"\n\n",
+            "[workspace.dependencies]\n",
+            "any_core = { path = \"crates/core\", package = \"core\", version = \"*\" }\n",
+            "major_core = { path = \"crates/core\", package = \"core\", version = \"1.*\" }\n",
+        );
+        tree.file_with("Cargo.toml", root_manifest);
+        let metadata = CargoMetadata {
+            packages: vec![package(&tree, "core", CORE_MANIFEST)],
+            workspace_root: tree.path().display().to_string(),
+        };
+
+        bump_workspace(&metadata, BumpLevel::Major).unwrap();
+
+        let updated = tree.read("Cargo.toml");
+        assert!(updated.contains("version = \"2.0.0\""), "{updated}");
+        assert!(
+            updated.contains("any_core = { path = \"crates/core\", package = \"core\", version = \"*\" }"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("major_core = { path = \"crates/core\", package = \"core\", version = \"2.*\" }"),
+            "{updated}"
+        );
     }
 }
