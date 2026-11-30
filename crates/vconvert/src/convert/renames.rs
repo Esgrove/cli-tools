@@ -68,21 +68,23 @@ impl VideoConvert<'_> {
 
             let is_stale_label_rename = (!file.info.is_target_codec() && file.file.has_target_codec_label())
                 || (!file.info.is_10_bit() && file.file.has_10bit_label());
-            if self.options.overwrite
+            let replaces_existing_target = self.options.overwrite
                 && !is_stale_label_rename
                 && std::fs::symlink_metadata(&file.output_path).is_ok()
-                && !cli_tools_common::paths_refer_to_same_entry(&file.file.path, &file.output_path)
-            {
-                match self.delete_file(&file.output_path) {
+                && !cli_tools_common::paths_refer_to_same_entry(&file.file.path, &file.output_path);
+            if replaces_existing_target {
+                match self.rename_over_existing_target(&file.file.path, &file.output_path) {
                     Ok(()) => {
+                        renamed_count += 1;
                         let _ = database.remove_cached_path(&file.output_path);
+                        let _ = database.move_cached_path(&file.file.path, &file.output_path);
                     }
                     Err(error) => {
                         failed_count += 1;
-                        self.observer.delete_failed(&file.output_path, &error);
-                        continue;
+                        self.observer.rename_failed(&file.file.path, &error);
                     }
                 }
+                continue;
             }
 
             match cli_tools_common::safe_rename(&file.file.path, &file.output_path, OverwritePolicy::Skip) {
@@ -305,6 +307,11 @@ mod test_rename_overwrite_disposal {
                 .unwrap()
                 .push(format!("renamed:{from_name}->{to_name}"));
         }
+
+        fn delete_failed(&self, path: &Path, _error: &anyhow::Error) {
+            let name = cli_tools_common::path_to_filename_string(path);
+            self.events.lock().unwrap().push(format!("delete_failed:{name}"));
+        }
     }
 
     #[test]
@@ -379,5 +386,84 @@ mod test_rename_overwrite_disposal {
         assert_eq!(std::fs::read(&existing).unwrap(), b"existing-real");
         assert_eq!(std::fs::read(&stale).unwrap(), b"stale-h264");
         assert!(recorder.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_target_codec_rename_with_overwrite_preserves_existing_target_and_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Database::open_in_memory().unwrap();
+        let missing_source = directory.path().join("Movie.mp4");
+        let existing_target = directory.path().join("Movie.x265.mp4");
+        std::fs::write(&existing_target, b"old-target").unwrap();
+        database
+            .batch_upsert_scanned_files(&[(existing_target.as_path(), &video_info("hevc"))])
+            .unwrap();
+
+        let recorder = DisposalRecorder::default();
+        let converter = VideoConvert::new(
+            ConvertOptions {
+                overwrite: true,
+                delete: true,
+                ..ConvertOptions::default()
+            },
+            &recorder,
+        );
+
+        let renamed = converter.process_renames(
+            &[processable(&missing_source, "hevc")],
+            &AtomicBool::new(false),
+            &mut database,
+            None,
+        );
+
+        assert_eq!(renamed, (0, 1));
+        assert_eq!(
+            std::fs::read(&existing_target).expect("existing target should survive failed rename"),
+            b"old-target"
+        );
+        assert!(
+            database
+                .get_all_scanned_files()
+                .unwrap()
+                .contains_key(existing_target.to_string_lossy().as_ref()),
+            "existing target cache entry should survive failed rename"
+        );
+        assert!(recorder.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cleanup_failure_after_rename_preserves_backup_and_reports_move() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("Movie.mp4");
+        let existing_target = directory.path().join("Movie.x265.mp4");
+        std::fs::write(&source, b"new-hevc").unwrap();
+        std::fs::write(&existing_target, b"old-target").unwrap();
+
+        let recorder = DisposalRecorder::default();
+        let converter = VideoConvert::new(
+            ConvertOptions {
+                overwrite: true,
+                delete: false,
+                ..ConvertOptions::default()
+            },
+            &recorder,
+        );
+
+        let mut preserved_backup = None;
+        converter
+            .rename_over_existing_target_with(&source, &existing_target, |backup, _| {
+                preserved_backup = Some(backup.to_path_buf());
+                anyhow::bail!("trash unavailable")
+            })
+            .expect("installed replacement should succeed even when backup disposal fails");
+
+        let backup_path = preserved_backup.expect("backup path should be passed to disposal");
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&existing_target).unwrap(), b"new-hevc");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"old-target");
+        assert_eq!(
+            *recorder.events.lock().unwrap(),
+            vec!["delete_failed:Movie.x265.mp4", "renamed:Movie.mp4->Movie.x265.mp4"]
+        );
     }
 }
