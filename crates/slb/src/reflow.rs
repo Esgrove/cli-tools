@@ -1264,6 +1264,32 @@ mod test_repeated_dashes {
     }
 
     #[test]
+    fn a_dash_starting_a_line_is_not_joined_by_mid_clause_reflow() {
+        let options = FormatOptions {
+            rules: RuleSet::from_kinds(&[ViolationKind::MidClauseBreak, ViolationKind::EmDash]),
+            ..FormatOptions::with_width(47)
+        };
+        let lines = ["od", "-- ot hou", "odel; the .", "Theothey are", "-- stnge"];
+        let first = reflow_paragraph(&paragraph(&lines, ""), &options, true)
+            .lines
+            .expect("mid-clause lines before the trailing dash should reflow");
+        assert_eq!(
+            first,
+            vec![
+                "od".to_string(),
+                "-- ot hou odel; the . Theothey are".to_string(),
+                "-- stnge".to_string(),
+            ]
+        );
+        let refs: Vec<&str> = first.iter().map(String::as_str).collect();
+        let second = reflow_paragraph(&paragraph(&refs, ""), &options, true);
+        assert_eq!(
+            second.lines, None,
+            "reflow should settle without joining the leading dash"
+        );
+    }
+
+    #[test]
     fn adjacent_dashes_across_lines_are_left_for_a_person() {
         let options = FormatOptions {
             rules: RuleSet::from_kinds(&[ViolationKind::EmDash]),
