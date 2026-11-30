@@ -57,11 +57,31 @@ struct Heredoc {
     strip_tabs: bool,
 }
 
+impl ImageChange {
+    /// Check if the new image tag pins a three-component patch version.
+    #[must_use]
+    pub fn used_full_version(&self) -> bool {
+        let without_digest = self.new.split_once('@').map_or(self.new.as_str(), |(before, _)| before);
+        let Some((_, tag)) = without_digest.rsplit_once(':') else {
+            return false;
+        };
+        ImageTag::parse(tag)
+            .version
+            .is_some_and(|version| version.matches('.').count() >= 2)
+    }
+}
+
 impl DockerfileUpdate {
     /// Check if the rewrite changed anything.
     #[must_use]
     pub const fn is_changed(&self) -> bool {
         !self.changes.is_empty()
+    }
+
+    /// Check if any changed image pinned a three-component patch version.
+    #[must_use]
+    pub fn used_full_version(&self) -> bool {
+        self.changes.iter().any(ImageChange::used_full_version)
     }
 }
 
@@ -607,6 +627,17 @@ mod test_update_dockerfile {
     fn keeps_content_without_trailing_newline() {
         let result = update("FROM rust:1.90");
         assert_eq!(result.content, "FROM rust:1.100");
+    }
+
+    #[test]
+    fn reports_whether_a_full_patch_version_was_used() {
+        let major_minor = update("FROM rust:1.94-alpine3.20\n");
+        assert!(major_minor.is_changed());
+        assert!(!major_minor.used_full_version());
+
+        let full = update("FROM rust:1.94.0-alpine3.20\n");
+        assert!(full.is_changed());
+        assert!(full.used_full_version());
     }
 }
 
