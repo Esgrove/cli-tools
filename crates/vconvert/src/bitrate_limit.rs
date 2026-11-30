@@ -292,3 +292,14 @@ mod test_minimum_bitrate_display {
         );
     }
 }
+
+#[cfg(test)]
+mod test_high_frame_rate_boundary {
+    use super::*;
+
+    #[test]
+    fn threshold_boundary_uses_standard_tier_and_above_uses_high_fps_tier() {
+        assert!(!is_high_frame_rate(HIGH_FRAME_RATE_THRESHOLD));
+        assert!(is_high_frame_rate(HIGH_FRAME_RATE_THRESHOLD + 0.01));
+    }
+}
