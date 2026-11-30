@@ -124,7 +124,7 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
 ///
 /// Completed renames are appended to `changes`, so callers can update file indexes afterwards.
 pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<PathChange>) -> Result<()> {
-    let mut directories = directories_to_rename(path, config.recurse)?;
+    let mut directories = directories_to_rename(path, config.recurse, config.year_first, config.swap_year);
     // Renaming a parent first would leave the stored paths of its subdirectories pointing nowhere,
     // so the deepest directories are renamed first.
     directories.sort_by_key(|directory| std::cmp::Reverse(directory.path.components().count()));
@@ -339,22 +339,25 @@ fn files_to_rename(path: &PathBuf, file_extensions: &[String], recurse: bool) ->
     Ok((files, root))
 }
 
-/// Get list of directories to process
-fn directories_to_rename(path: PathBuf, recurse: bool) -> Result<Vec<RenameItem>> {
+/// Collect directories beneath `path` whose names contain a date that can be reordered.
+fn directories_to_rename(path: PathBuf, recurse: bool, year_first: bool, swap_year: bool) -> Vec<RenameItem> {
     let mut directories_to_rename = Vec::new();
 
-    let walker = WalkDir::new(path).min_depth(1).max_depth(if recurse { 100 } else { 1 });
+    let walker = WalkDir::new(path)
+        .follow_links(false)
+        .min_depth(1)
+        .max_depth(if recurse { 100 } else { 1 });
 
     for entry in walker
         .into_iter()
         .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
+        .filter_map(std::result::Result::ok)
     {
-        let entry = entry.context("Failed to read directory entry")?;
-        if entry.path().is_dir() {
+        if entry.file_type().is_dir() {
             let Some(filename) = entry.file_name().to_str() else {
                 continue;
             };
-            if let Some(new_name) = Date::reorder_directory_date(filename) {
+            if let Some(new_name) = Date::reorder_directory_date_with_options(filename, year_first, swap_year) {
                 directories_to_rename.push(RenameItem {
                     path: entry.path().to_path_buf(),
                     filename: filename.to_string(),
@@ -364,10 +367,10 @@ fn directories_to_rename(path: PathBuf, recurse: bool) -> Result<Vec<RenameItem>
         }
     }
 
-    // Case-insensitive sort by filename
+    // Case-insensitive sort by filename.
     directories_to_rename.sort_by_cached_key(|rename_item| rename_item.filename.to_lowercase());
 
-    Ok(directories_to_rename)
+    directories_to_rename
 }
 
 #[cfg(test)]
@@ -512,7 +515,7 @@ mod test_rename_discovery {
         create_subdir(dir_path, "25.12.2023 Christmas");
         create_subdir(dir_path, "01.01.2024 New Year");
 
-        let result = directories_to_rename(dir_path.to_path_buf(), false).unwrap();
+        let result = directories_to_rename(dir_path.to_path_buf(), false, false, false);
 
         assert_eq!(result.len(), 2);
         // Should be sorted case-insensitively
@@ -528,7 +531,7 @@ mod test_rename_discovery {
         create_subdir(dir_path, "no_date_here");
         create_subdir(dir_path, "another_folder");
 
-        let result = directories_to_rename(dir_path.to_path_buf(), false).unwrap();
+        let result = directories_to_rename(dir_path.to_path_buf(), false, false, false);
 
         assert!(result.is_empty());
     }
@@ -541,7 +544,7 @@ mod test_rename_discovery {
         // Create directory with correct YYYY-MM-DD format
         create_subdir(dir_path, "2023-12-25 Christmas");
 
-        let result = directories_to_rename(dir_path.to_path_buf(), false).unwrap();
+        let result = directories_to_rename(dir_path.to_path_buf(), false, false, false);
 
         // Should not include directories already in correct format
         assert!(result.is_empty());
@@ -555,7 +558,7 @@ mod test_rename_discovery {
         let subdir = create_subdir(dir_path, "25.12.2023 Parent");
         create_subdir(&subdir, "01.01.2024 Child");
 
-        let result = directories_to_rename(dir_path.to_path_buf(), false).unwrap();
+        let result = directories_to_rename(dir_path.to_path_buf(), false, false, false);
 
         // Should only find the parent directory
         assert_eq!(result.len(), 1);
@@ -570,7 +573,7 @@ mod test_rename_discovery {
         let subdir = create_subdir(dir_path, "25.12.2023 Parent");
         create_subdir(&subdir, "01.01.2024 Child");
 
-        let result = directories_to_rename(dir_path.to_path_buf(), true).unwrap();
+        let result = directories_to_rename(dir_path.to_path_buf(), true, false, false);
 
         // Should find both directories
         assert_eq!(result.len(), 2);
@@ -585,7 +588,7 @@ mod test_rename_discovery {
         create_subdir(dir_path, "01.01.2024 apple");
         create_subdir(dir_path, "15.06.2023 Mango");
 
-        let result = directories_to_rename(dir_path.to_path_buf(), false).unwrap();
+        let result = directories_to_rename(dir_path.to_path_buf(), false, false, false);
 
         assert_eq!(result.len(), 3);
         // Should be sorted case-insensitively: apple, Mango, Zebra
@@ -1300,5 +1303,73 @@ mod test_path_changes {
                 tree.join("2021-05-01 Trip")
             )]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_directory_options_and_symlinks {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn directory_mode_honors_year_first_and_swap_year() {
+        let tree = TempTree::new();
+        tree.dir("12.06.11 Trip");
+        tree.dir("archive_2005.12.23");
+
+        let year_first_config = Config {
+            directory_mode: true,
+            year_first: true,
+            ..Config::default()
+        };
+        date_flip_directories(tree.path().to_path_buf(), &year_first_config, &mut Vec::new()).unwrap();
+        assert!(
+            tree.exists("2012-06-11 Trip"),
+            "year_first should interpret 12.06.11 as 2012-06-11, got {:?}",
+            tree.dirs()
+        );
+
+        let swap_tree = TempTree::new();
+        swap_tree.dir("archive_2005.12.23");
+        let swap_config = Config {
+            directory_mode: true,
+            swap_year: true,
+            ..Config::default()
+        };
+        date_flip_directories(swap_tree.path().to_path_buf(), &swap_config, &mut Vec::new()).unwrap();
+        assert!(
+            swap_tree.exists("2023-12-05_archive"),
+            "swap_year should swap 2005.12.23 to 2023-12-05, got {:?}",
+            swap_tree.dirs()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_mode_does_not_rename_directory_symlinks() {
+        let tree = TempTree::new();
+        tree.dir("outside/Target");
+        tree.dir("walked/Real 01.02.2020");
+        let Some(link_path) = tree.try_symlink("outside/Target", "walked/Link 05.06.2020") else {
+            return;
+        };
+
+        let config = Config {
+            directory_mode: true,
+            recurse: true,
+            ..Config::default()
+        };
+        date_flip_directories(tree.join("walked"), &config, &mut Vec::new()).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link_path).is_ok(),
+            "directory symlink should not be renamed"
+        );
+        assert!(
+            std::fs::symlink_metadata(tree.join("walked/2020-06-05 Link")).is_err(),
+            "directory symlink target name should not be created"
+        );
+        assert!(tree.exists("walked/2020-02-01 Real"));
     }
 }

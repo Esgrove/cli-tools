@@ -243,3 +243,18 @@ fn directory_dryrun_reports_two_directories_flipping_to_the_same_name() {
         "the dry run should report the collision the real run hits:\n{preview}"
     );
 }
+
+#[test]
+fn directory_mode_forwards_year_and_swap_flags() {
+    let year_tree = TempTree::new();
+    year_tree.dir("trips/12.06.11 Trip");
+    let year_output = run_flipdate(&year_tree, &["trips", "--dir", "--year"]);
+    assert!(year_output.status.success(), "{year_output:?}");
+    assert!(year_tree.exists("trips/2012-06-11 Trip"));
+
+    let swap_tree = TempTree::new();
+    swap_tree.dir("trips/archive_2005.12.23");
+    let swap_output = run_flipdate(&swap_tree, &["trips", "--dir", "--swap"]);
+    assert!(swap_output.status.success(), "{swap_output:?}");
+    assert!(swap_tree.exists("trips/2023-12-05_archive"));
+}
