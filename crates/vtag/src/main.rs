@@ -15,21 +15,9 @@ use colored::Colorize;
 use git2::{Oid, Repository};
 use regex::Regex;
 
-/// Captures the arguments of a `CMake` `project()` call, including parentheses inside quoted strings.
-static CMAKE_PROJECT_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?is)\bproject\s*\(((?:[^"()]|"(?:[^"\\]|\\.)*")*)\)"#).expect("Invalid regex"));
-
-/// Matches one quoted or unquoted `CMake` project argument.
-static CMAKE_ARGUMENT_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)"((?:[^"\\]|\\.)*)"|([^"\s]+)"#).expect("Invalid regex"));
-
 /// Matches a complete `CMake` version with one to four numeric components.
 static CMAKE_VERSION_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[0-9]+(?:\.[0-9]+){0,3}\z").expect("Invalid regex"));
-
-/// Matches the project name (e.g. `project("AudioBatch" ...)` or `project(AudioBatch ...)`).
-static CMAKE_NAME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bproject\s*\(\s*["']?([^"'\s)]+)["']?"#).expect("Invalid regex"));
 
 #[derive(Parser, Debug)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Create git version tags for a project (CMake, Python, Rust)")]
@@ -614,86 +602,195 @@ fn cmake_bracket_open(text: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Strip `#` line comments and `#[[...]]` bracket comments from `CMakeLists.txt` content,
-/// while preserving quoted strings and `[[...]]` bracket arguments.
-fn strip_cmake_comments(content: &str) -> String {
-    let mut output = String::with_capacity(content.len());
-    let mut index = 0;
+/// Advance `index` past a `#` line comment or `#[[...]]` bracket comment starting at `index`.
+fn skip_cmake_comment(content: &str, index: usize) -> usize {
+    let after_hash = content.get(index + 1..).unwrap_or_default();
+    if let Some((open_len, equals)) = cmake_bracket_open(after_hash) {
+        let closing = format!("]{}]", "=".repeat(equals));
+        let after_open = index + 1 + open_len;
+        if let Some(end_rel) = content.get(after_open..).and_then(|text| text.find(&closing)) {
+            return after_open + end_rel + closing.len();
+        }
+        return content.len();
+    }
     let bytes = content.as_bytes();
-    while index < content.len() {
-        let rest = content.get(index..).unwrap_or_default();
-        if let Some(ch) = rest.chars().next() {
-            match ch {
-                '"' => {
-                    output.push('"');
-                    index += 1;
-                    let mut escaped = false;
-                    while let Some(next_char) = content.get(index..).and_then(|s| s.chars().next()) {
-                        output.push(next_char);
+    let mut cursor = index + 1;
+    while cursor < bytes.len() && bytes.get(cursor) != Some(&b'\n') {
+        cursor += 1;
+    }
+    cursor
+}
+
+/// Read a `CMake` quoted argument starting at the opening `"` and return `(value, next_index)`.
+fn read_cmake_quoted_argument(content: &str, start: usize) -> (String, usize) {
+    let mut index = start + 1;
+    let mut value = String::new();
+    let mut escaped = false;
+    while let Some(character) = content.get(index..).and_then(|text| text.chars().next()) {
+        index += character.len_utf8();
+        if escaped {
+            value.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            break;
+        } else {
+            value.push(character);
+        }
+    }
+    (value, index)
+}
+
+/// Read a `CMake` bracket argument (`[[...]]`, `[=[...]=]`, ...) if one starts at `start`.
+fn read_cmake_bracket_argument(content: &str, start: usize) -> Option<(String, usize)> {
+    let rest = content.get(start..)?;
+    let (open_len, equals) = cmake_bracket_open(rest)?;
+    let closing = format!("]{}]", "=".repeat(equals));
+    let after_open = start + open_len;
+    content
+        .get(after_open..)
+        .and_then(|text| text.find(&closing))
+        .map_or_else(
+            || {
+                let body = content.get(after_open..).unwrap_or_default();
+                Some((body.to_owned(), content.len()))
+            },
+            |end_rel| {
+                let body = content.get(after_open..after_open + end_rel).unwrap_or_default();
+                let body = body
+                    .strip_prefix("\r\n")
+                    .or_else(|| body.strip_prefix('\n'))
+                    .unwrap_or(body);
+                Some((body.to_owned(), after_open + end_rel + closing.len()))
+            },
+        )
+}
+
+/// Read a balanced `CMake` command argument list starting right after `(`, returning `(arguments, next_index, closed)`.
+fn read_cmake_command_arguments(content: &str, start: usize, collect: bool) -> (Vec<String>, usize, bool) {
+    let mut arguments = Vec::new();
+    let mut index = start;
+    let mut depth = 1usize;
+
+    while let Some(character) = content.get(index..).and_then(|text| text.chars().next()) {
+        match character {
+            c if c.is_whitespace() => index += c.len_utf8(),
+            '#' => index = skip_cmake_comment(content, index),
+            '(' => {
+                depth += 1;
+                index += 1;
+            }
+            ')' => {
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return (arguments, index, true);
+                }
+            }
+            '"' => {
+                let (value, next) = read_cmake_quoted_argument(content, index);
+                if collect && depth == 1 {
+                    arguments.push(value);
+                }
+                index = next;
+            }
+            '[' if read_cmake_bracket_argument(content, index).is_some() => {
+                if let Some((value, next)) = read_cmake_bracket_argument(content, index) {
+                    if collect && depth == 1 {
+                        arguments.push(value);
+                    }
+                    index = next;
+                }
+            }
+            _ => {
+                let arg_start = index;
+                let mut escaped = false;
+                while let Some(next_char) = content.get(index..).and_then(|text| text.chars().next()) {
+                    if escaped {
+                        escaped = false;
                         index += next_char.len_utf8();
-                        if escaped {
-                            escaped = false;
-                        } else if next_char == '\\' {
-                            escaped = true;
-                        } else if next_char == '"' {
-                            break;
-                        }
-                    }
-                }
-                '[' => {
-                    if let Some((open_len, equals)) = cmake_bracket_open(rest) {
-                        let closing = format!("]{}]", "=".repeat(equals));
-                        let after_open = index + open_len;
-                        if let Some(end_rel) = content.get(after_open..).and_then(|s| s.find(&closing)) {
-                            let end = after_open + end_rel + closing.len();
-                            if let Some(segment) = content.get(index..end) {
-                                output.push_str(segment);
-                            }
-                            index = end;
-                            continue;
-                        }
-                    }
-                    output.push('[');
-                    index += 1;
-                }
-                '#' => {
-                    let after_hash = content.get(index + 1..).unwrap_or_default();
-                    if let Some((open_len, equals)) = cmake_bracket_open(after_hash) {
-                        let closing = format!("]{}]", "=".repeat(equals));
-                        let after_open = index + 1 + open_len;
-                        if let Some(end_rel) = content.get(after_open..).and_then(|s| s.find(&closing)) {
-                            index = after_open + end_rel + closing.len();
-                            continue;
-                        }
-                        break;
-                    }
-                    // Skip to end of line, keeping the newline.
-                    while index < bytes.len() && bytes.get(index) != Some(&b'\n') {
+                    } else if next_char == '\\' {
+                        escaped = true;
                         index += 1;
+                    } else if next_char.is_whitespace() || matches!(next_char, '(' | ')' | '#' | '"') {
+                        break;
+                    } else {
+                        index += next_char.len_utf8();
                     }
                 }
-                other => {
-                    output.push(other);
-                    index += other.len_utf8();
+                if collect
+                    && depth == 1
+                    && let Some(token) = content.get(arg_start..index)
+                {
+                    arguments.push(token.to_owned());
+                }
+            }
+        }
+    }
+
+    (arguments, index, false)
+}
+
+/// Scan `CMakeLists.txt` lexically and return the arguments of every real top-level `project(...)` command.
+///
+/// Comments, quoted arguments, and bracket arguments of other commands are skipped as literals,
+/// so text resembling `project(...)` inside strings or comments is never mistaken for a command.
+fn cmake_project_calls(content: &str) -> Vec<Vec<String>> {
+    let mut calls = Vec::new();
+    let mut index = 0;
+
+    while let Some(character) = content.get(index..).and_then(|text| text.chars().next()) {
+        if character.is_whitespace() {
+            index += character.len_utf8();
+        } else if character == '#' {
+            index = skip_cmake_comment(content, index);
+        } else if character == '"' {
+            let (_, next) = read_cmake_quoted_argument(content, index);
+            index = next;
+        } else if character == '['
+            && let Some((_, next)) = read_cmake_bracket_argument(content, index)
+        {
+            index = next;
+        } else if character.is_ascii_alphabetic() || character == '_' {
+            let ident_start = index;
+            while let Some(next_char) = content.get(index..).and_then(|text| text.chars().next()) {
+                if next_char.is_ascii_alphanumeric() || next_char == '_' {
+                    index += next_char.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = content.get(ident_start..index).unwrap_or_default();
+            while let Some(next_char) = content.get(index..).and_then(|text| text.chars().next()) {
+                if matches!(next_char, ' ' | '\t') {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            if content.get(index..).is_some_and(|rest| rest.starts_with('(')) {
+                let is_project = ident.eq_ignore_ascii_case("project");
+                let (arguments, next, closed) = read_cmake_command_arguments(content, index + 1, is_project);
+                index = next;
+                if is_project && closed {
+                    calls.push(arguments);
                 }
             }
         } else {
-            break;
+            index += character.len_utf8();
         }
     }
-    output
+
+    calls
 }
 
 /// Parse the package or project name from manifest content.
 fn parse_project_name(content: &str, project_type: ProjectType) -> Option<String> {
     match project_type {
-        ProjectType::CMake => {
-            let stripped = strip_cmake_comments(content);
-            CMAKE_NAME_REGEX
-                .captures(&stripped)
-                .and_then(|captures| captures.get(1))
-                .map(|name| name.as_str().to_string())
-        }
+        ProjectType::CMake => cmake_project_calls(content)
+            .into_iter()
+            .find_map(|arguments| arguments.into_iter().next().filter(|name| !name.is_empty())),
         ProjectType::Python => {
             let toml_value: toml::Value = toml::from_str(content).ok()?;
             toml_value
@@ -832,20 +929,14 @@ fn resolve_workspace_path(package_directory: &Path, explicit_workspace: &Path) -
 
 /// Parse the literal `VERSION` argument from a `CMake` `project()` declaration.
 fn parse_cmake_version(content: &str) -> Option<String> {
-    let stripped = strip_cmake_comments(content);
-    CMAKE_PROJECT_REGEX
-        .captures_iter(&stripped)
-        .filter_map(|project| project.get(1))
-        .find_map(|project| cmake_project_version(project.as_str()))
+    cmake_project_calls(content)
+        .into_iter()
+        .find_map(|arguments| cmake_project_version(&arguments))
 }
 
 /// Find the version among the project arguments without treating other option values as keywords.
-fn cmake_project_version(project: &str) -> Option<String> {
-    let mut arguments = CMAKE_ARGUMENT_REGEX
-        .captures_iter(project)
-        .filter_map(|argument| argument.get(1).or_else(|| argument.get(2)))
-        .map(|argument| argument.as_str())
-        .skip(1);
+fn cmake_project_version(project_arguments: &[String]) -> Option<String> {
+    let mut arguments = project_arguments.iter().map(String::as_str).skip(1);
     while let Some(argument) = arguments.next() {
         if argument.eq_ignore_ascii_case("VERSION") {
             let version = arguments.next()?;
@@ -1711,6 +1802,27 @@ project(RealApp VERSION 1.2.3)
             parse_project_name(content, ProjectType::CMake).as_deref(),
             Some("RealApp")
         );
+    }
+
+    #[test]
+    fn cmake_ignores_quoted_and_bracket_project_calls_for_name_and_version() {
+        let with_real = "\
+set(example \"escaped \\\" quote project(FakeA VERSION 9.9.9)\")
+set(doc [=[project(FakeB VERSION 8.8.8)]=])
+PrOjEcT(RealApp DESCRIPTION \"has (parens) and \\\"quotes\\\"\" VERSION 1.2.3)
+";
+        assert_eq!(parse_cmake_version(with_real).as_deref(), Some("1.2.3"));
+        assert_eq!(
+            parse_project_name(with_real, ProjectType::CMake).as_deref(),
+            Some("RealApp")
+        );
+
+        let fake_only = "\
+set(example \"project(FakeA VERSION 9.9.9)\")
+set(doc [[project(FakeB VERSION 8.8.8)]])
+";
+        assert_eq!(parse_cmake_version(fake_only), None);
+        assert_eq!(parse_project_name(fake_only, ProjectType::CMake), None);
     }
 
     #[test]
