@@ -214,3 +214,62 @@ mod test_file_stem {
         assert_eq!(file_stem("😀.😀.png"), "😀.😀");
     }
 }
+
+#[cfg(test)]
+mod test_duplicate_progress_reporting {
+    use super::*;
+    use crate::types::{IndexedVolume, VolumeType};
+
+    #[test]
+    fn report_duplicate_progress_fires_at_interval_and_completion() {
+        let mut updates = Vec::new();
+        report_duplicate_progress(1, 10, &mut |done, total| updates.push((done, total)));
+        assert_eq!(updates, Vec::new());
+
+        report_duplicate_progress(DUPLICATE_PROGRESS_UPDATE_INTERVAL, 500_000, &mut |done, total| {
+            updates.push((done, total));
+        });
+        assert_eq!(updates, vec![(DUPLICATE_PROGRESS_UPDATE_INTERVAL, 500_000)]);
+
+        report_duplicate_progress(10, 10, &mut |done, total| updates.push((done, total)));
+        assert_eq!(updates, vec![(DUPLICATE_PROGRESS_UPDATE_INTERVAL, 500_000), (10, 10)]);
+    }
+
+    #[test]
+    fn find_duplicates_with_progress_reports_stem_and_collection_completion() {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "vol".to_string(),
+                "/data".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        for (name, full_path) in [
+            ("clip.mp4", "/data/a/clip.mp4"),
+            ("clip.mkv", "/data/b/clip.mkv"),
+            ("unique.txt", "/data/unique.txt"),
+        ] {
+            database
+                .insert_file(&FileEntry::new(
+                    volume_id,
+                    name.to_string(),
+                    full_path.to_string(),
+                    false,
+                ))
+                .unwrap();
+        }
+
+        let mut progress = Vec::new();
+        let groups = database
+            .find_duplicates_with_progress(|done, total| progress.push((done, total)))
+            .unwrap();
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "clip");
+        assert_eq!(groups[0].1.len(), 2);
+        // Three files -> total_work = 6; stem phase finishes at (3, 6) and collection at (6, 6).
+        assert!(progress.contains(&(3, 6)), "progress was {progress:?}");
+        assert_eq!(progress.last().copied(), Some((6, 6)));
+    }
+}

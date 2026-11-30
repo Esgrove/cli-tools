@@ -1174,3 +1174,81 @@ mod test_unicode_root_suffix {
         assert!(scope.is_included("C:\\İİ\\visible.txt", None));
     }
 }
+
+#[cfg(test)]
+mod test_scope_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn subtree_entry_inclusion_checks_root_boundary_and_unc_paths() {
+        let unix_scope = IndexScope::new(vec!["/media".to_string()], Vec::new(), vec!["*/secret".to_string()]);
+        // `subtree_root` itself matches `*/secret`, sitting exactly at `separator_index == root_len`.
+        assert!(!unix_scope.is_subtree_entry_included("/media/secret/file.txt", "/media/secret", None));
+        assert!(unix_scope.is_subtree_entry_included("/media/public/file.txt", "/media/public", None));
+
+        // UNC paths start with `/` when forward-slashed, yet must be handled as Windows-style paths.
+        let unc_scope = IndexScope::new(
+            vec!["//server/share".to_string()],
+            vec!["blocked".to_string()],
+            Vec::new(),
+        );
+        assert!(!unc_scope.is_subtree_entry_included("//server/share/blocked/file.txt", "//server/share", None));
+    }
+
+    #[test]
+    fn path_within_root_and_specificity_cover_slash_roots_mixed_styles_and_components() {
+        assert!(is_path_within_root("/data/file.txt", "/"));
+        assert!(!is_path_within_root("relative/file.txt", "/"));
+        assert!(!is_path_within_root("/data/file.txt", "///root_missing"));
+        assert!(!is_path_within_root(r"C:\data\file.txt", "/data"));
+        assert!(!is_path_within_root("/data/file.txt", r"C:\data"));
+
+        let root_slash = PreparedRoot::new("/");
+        assert!(root_slash.contains(&PathForms::new("/alpha/file.txt")));
+        assert!(!root_slash.contains(&PathForms::new("relative.txt")));
+        assert!(!PreparedRoot::new(r"C:\data").contains(&PathForms::new("/data/file.txt")));
+        assert!(!PreparedRoot::new("/data").contains(&PathForms::new(r"C:\data\file.txt")));
+
+        assert_eq!(root_specificity("/data/sub").components, 2);
+        assert_eq!(root_specificity(r"C:\Users\Docs").components, 3);
+    }
+
+    #[test]
+    fn backslash_exclude_glob_matches_unix_path_via_windows_form() {
+        assert!(matches_exclude_globs(
+            "/data/secret/file.txt",
+            &[r"*\secret\*".to_string()]
+        ));
+        assert!(!matches_exclude_globs(
+            "/data/public/file.txt",
+            &[r"*\secret\*".to_string()]
+        ));
+    }
+
+    #[test]
+    fn hidden_component_checks_unrelated_root_and_forward_slash_windows_paths() {
+        // When `matched_root` does not contain `path`, the entry name itself is still checked.
+        assert!(has_hidden_component_within_root("/other/.secret", Some("/data")));
+        assert!(!has_hidden_component_within_root("/other/visible.txt", Some("/data")));
+
+        // Forward-slash Windows path with a hidden intermediate directory inside the root.
+        assert!(has_hidden_component_within_root(
+            "C:/data/.hidden/file.txt",
+            Some(r"C:\data")
+        ));
+        assert_eq!(
+            relative_suffix_after_root("C:/data/sub/file.txt", r"C:\data"),
+            "sub/file.txt"
+        );
+    }
+
+    #[test]
+    fn glob_matches_backtracks_after_mid_pattern_star_and_handles_trailing_stars() {
+        let backtrack_pattern: Vec<char> = "ab*xd".chars().collect();
+        assert!(glob_matches(&"abxcxd".chars().collect::<Vec<_>>(), &backtrack_pattern));
+        assert!(!glob_matches(&"abxcxe".chars().collect::<Vec<_>>(), &backtrack_pattern));
+
+        let trailing_star: Vec<char> = "foo**".chars().collect();
+        assert!(glob_matches(&"foo".chars().collect::<Vec<_>>(), &trailing_star));
+    }
+}
