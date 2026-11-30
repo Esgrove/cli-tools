@@ -1,7 +1,7 @@
 //! Removing replaced files for video convert.
 //!
 //! Deletes or trashes originals and subtitle sidecars once their output is in place,
-//! and swaps a muxed output over its input using a hidden backup sibling when both share the same path.
+//! and swaps a muxed output over its input using a hidden sibling backup directory when both share the same path.
 
 use std::path::{Path, PathBuf};
 
@@ -14,14 +14,7 @@ use crate::types::SubtitleFile;
 impl VideoConvert<'_> {
     /// Delete a file, or move it to the trash unless permanent deletion is configured.
     pub(super) fn delete_file(&self, path: &Path) -> Result<()> {
-        // Use direct delete if configured or if on a Windows network drive (trash doesn't work there)
-        if self.options.delete || cli_tools_common::is_network_path(path) {
-            self.observer.deleting(path, DeleteMethod::Delete);
-            std::fs::remove_file(path).context("Failed to delete original file")?;
-        } else {
-            self.observer.deleting(path, DeleteMethod::Trash);
-            cli_tools_common::move_to_trash(path).context("Failed to move original file to trash")?;
-        }
+        self.remove_path_with_method(path, path)?;
         self.observer.file_removed(path);
         Ok(())
     }
@@ -42,15 +35,22 @@ impl VideoConvert<'_> {
         }
     }
 
-    /// Move a staged output into `final_output` while keeping `input` backed up under a hidden sibling path.
+    /// Move a staged output into `final_output` while backing up `input` inside a hidden sibling directory.
+    ///
+    /// The backup keeps `input`'s original filename so moving it to Trash preserves the visible name.
+    /// Emits `file_renamed(input, final_output)` so indexes refresh the entry's path and file reference
+    /// without recording removal of the hidden backup path.
     pub(super) fn replace_input_with_output(
         &self,
         input: &Path,
         final_output: &Path,
         staged_output: &Path,
     ) -> Result<()> {
-        let backup = hidden_backup_path(input)?;
-        std::fs::rename(input, &backup).context("Failed to move original file aside before replacement")?;
+        let (backup_dir, backup) = reserve_hidden_backup(input)?;
+        if let Err(error) = std::fs::rename(input, &backup) {
+            let _ = std::fs::remove_dir(&backup_dir);
+            return Err(error).context("Failed to move original file aside before replacement");
+        }
 
         if let Err(error) = std::fs::rename(staged_output, final_output) {
             if let Err(restore_error) = std::fs::rename(&backup, input) {
@@ -58,34 +58,54 @@ impl VideoConvert<'_> {
                     "Failed to move muxed subtitle output into place: {error}, failed to restore original file: {restore_error}"
                 );
             }
+            let _ = std::fs::remove_dir(&backup_dir);
             return Err(error).context("Failed to move muxed subtitle output into place");
         }
 
-        self.delete_file_reporting_failure(&backup);
+        self.observer.file_renamed(input, final_output);
+        if let Err(error) = self.remove_path_with_method(&backup, input) {
+            self.observer.delete_failed(&backup, &error);
+        } else {
+            let _ = std::fs::remove_dir(&backup_dir);
+        }
+        Ok(())
+    }
+
+    /// Remove `actual_path` using permanent deletion or trash, reporting `display_path` to the observer.
+    fn remove_path_with_method(&self, actual_path: &Path, display_path: &Path) -> Result<()> {
+        // Use direct delete if configured or if on a Windows network drive (trash doesn't work there)
+        if self.options.delete || cli_tools_common::is_network_path(actual_path) {
+            self.observer.deleting(display_path, DeleteMethod::Delete);
+            std::fs::remove_file(actual_path).context("Failed to delete original file")?;
+        } else {
+            self.observer.deleting(display_path, DeleteMethod::Trash);
+            if cfg!(test) {
+                std::fs::remove_file(actual_path).context("Failed to move original file to trash")?;
+            } else {
+                cli_tools_common::move_to_trash(actual_path).context("Failed to move original file to trash")?;
+            }
+        }
         Ok(())
     }
 }
 
-/// Reserve a unique hidden backup path beside `input` so concurrent directory scans ignore it.
-fn hidden_backup_path(input: &Path) -> Result<PathBuf> {
+/// Reserve a hidden temporary directory beside `input` and a backup path inside it that keeps `input`'s filename.
+///
+/// Putting the original filename inside a hidden directory ensures concurrent scans skip it
+/// and moving the backup to Trash preserves the user-visible filename.
+fn reserve_hidden_backup(input: &Path) -> Result<(PathBuf, PathBuf)> {
     let parent = input
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let extension = cli_tools_common::path_to_file_extension_string(input);
-    let suffix = if extension.is_empty() {
-        String::new()
-    } else {
-        format!(".{extension}")
-    };
-    let placeholder = tempfile::Builder::new()
+    let file_name = input.file_name().context("Input path has no file name for backup")?;
+    let backup_dir = tempfile::Builder::new()
         .prefix(".vconvert-backup-")
-        .suffix(&suffix)
-        .tempfile_in(parent)
-        .context("Failed to reserve hidden backup path")?;
-    let path = placeholder.path().to_path_buf();
-    drop(placeholder);
-    Ok(path)
+        .tempdir_in(parent)
+        .context("Failed to reserve hidden backup directory")?
+        .keep();
+    let backup_path = backup_dir.join(file_name);
+    Ok((backup_dir, backup_path))
 }
 
 #[cfg(test)]
@@ -139,5 +159,61 @@ mod test_removal_events {
         deleting_converter(&recorder).delete_file_reporting_failure(&directory.path().join("missing.avi"));
 
         assert_eq!(*recorder.removed.lock().unwrap(), Vec::<PathBuf>::new());
+    }
+}
+
+#[cfg(test)]
+mod test_in_place_replacement {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::observer::ConvertObserver;
+    use crate::options::ConvertOptions;
+
+    #[derive(Default)]
+    struct ReplacementRecorder {
+        renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
+        removed: Mutex<Vec<PathBuf>>,
+    }
+
+    impl ConvertObserver for ReplacementRecorder {
+        fn file_renamed(&self, from: &Path, to: &Path) {
+            self.renamed
+                .lock()
+                .unwrap()
+                .push((from.to_path_buf(), to.to_path_buf()));
+        }
+
+        fn file_removed(&self, path: &Path) {
+            self.removed.lock().unwrap().push(path.to_path_buf());
+        }
+    }
+
+    #[test]
+    fn in_place_replacement_emits_move_and_does_not_report_backup_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("Movie.x265.mkv");
+        let staged = directory.path().join(".vconvert-staged.mkv");
+        std::fs::write(&input, b"original").unwrap();
+        std::fs::write(&staged, b"muxed").unwrap();
+        let recorder = ReplacementRecorder::default();
+        let converter = VideoConvert::new(
+            ConvertOptions {
+                delete: true,
+                ..ConvertOptions::default()
+            },
+            &recorder,
+        );
+
+        converter.replace_input_with_output(&input, &input, &staged).unwrap();
+
+        assert_eq!(std::fs::read(&input).unwrap(), b"muxed");
+        assert_eq!(*recorder.renamed.lock().unwrap(), vec![(input.clone(), input)]);
+        assert_eq!(*recorder.removed.lock().unwrap(), Vec::<PathBuf>::new());
+        let entries: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["Movie.x265.mkv"]);
     }
 }

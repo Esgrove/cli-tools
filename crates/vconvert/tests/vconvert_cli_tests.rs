@@ -132,6 +132,7 @@ impl Sandbox {
             .env("CLI_TOOLS_DB", self.root.path().join("home/cli-tools.db"))
             .env("FILEFIND_DB", self.root.path().join("home/filefind.db"))
             .env("FILEFIND_CONFIG", self.root.path().join("home/filefind.toml"))
+            .env("VCONVERT_LOG_DIR", self.root.path().join("home/logs"))
             // The shared config lookup treats a set manifest directory as a test run and reads a fixture config.
             .env_remove("CARGO_MANIFEST_DIR")
             .env_remove("XDG_CONFIG_HOME")
@@ -600,4 +601,72 @@ fn a_missing_ffmpeg_stops_a_real_run_but_not_a_dry_run() {
         "{output:?}"
     );
     assert_eq!(file_names(&sandbox.videos()), ["show.mkv"]);
+}
+
+#[test]
+fn movie_mode_preserves_uppercase_and_mixed_case_subtitle_language_tags() {
+    let sandbox = Sandbox::new(MOVIE_FFMPEG);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+    let movie = sandbox.videos().join("MixedCase.x265.mkv");
+    fs::write(
+        &movie,
+        b"hevc original video\nsubtitle=ENG\nsubtitle=eng\nsubtitle=FIN\nsubtitle=ger\n",
+    )
+    .unwrap();
+
+    let output = sandbox.run(&["--movie", "--delete"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let contents = fs::read_to_string(&movie).unwrap();
+    assert!(contents.contains("subtitle=ENG\n"), "lost ENG track: {contents}");
+    assert!(contents.contains("subtitle=eng\n"), "lost eng track: {contents}");
+    assert!(contents.contains("subtitle=FIN\n"), "lost FIN track: {contents}");
+    assert!(!contents.contains("subtitle=ger\n"), "kept ger track: {contents}");
+}
+
+#[test]
+fn movie_mode_uses_mkv_container_for_non_mkv_input_with_embedded_subtitles() {
+    let sandbox = Sandbox::new(MOVIE_FFMPEG);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+    let broadcast = sandbox.videos().join("Broadcast.ts");
+    fs::write(
+        &broadcast,
+        b"h264 original broadcast with plenty of payload data\nsubtitle=eng\n",
+    )
+    .unwrap();
+
+    let output = sandbox.run(&["--movie", "--all", "--delete"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(file_names(&sandbox.videos()), ["Broadcast.x265.mkv"]);
+}
+
+#[test]
+fn log_dir_env_var_redirects_run_log_files() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    let custom_logs = sandbox.root.path().join("custom-logs");
+    fs::write(
+        sandbox.videos().join("show.mkv"),
+        b"h264 original video payload larger than fake output",
+    )
+    .unwrap();
+
+    let output = sandbox
+        .command(&["--delete"])
+        .env("VCONVERT_LOG_DIR", &custom_logs)
+        .output()
+        .expect("vconvert should run");
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(custom_logs.is_dir(), "expected custom log dir to be created");
+    let log_files = file_names(&custom_logs);
+    assert!(
+        log_files.iter().any(|name| {
+            name.starts_with("video_convert_")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("log"))
+        }),
+        "expected log file in custom log dir, got: {log_files:?}"
+    );
 }

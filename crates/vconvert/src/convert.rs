@@ -24,7 +24,7 @@ use rayon::prelude::*;
 
 use crate::classification::database_output_conflict_with_mode;
 use crate::database::{Database, PendingAction, PendingDiskState, PendingFile};
-use crate::ffmpeg::{probe_video_info, register_lock_owner, unregister_lock_owner};
+use crate::ffmpeg::{probe_movie_stream_state, probe_video_info, register_lock_owner, unregister_lock_owner};
 use crate::helpers::disk_space_shortage;
 use crate::observer::{ConvertObserver, FilePosition, Operation};
 use crate::options::ConvertOptions;
@@ -119,7 +119,8 @@ impl<'a> VideoConvert<'a> {
         let lock_scope = RunLockScope::open(database, self.options.dry_run);
         let lock_store = lock_scope.as_ref().map(|scope| &scope.store);
 
-        let (analysis_output, mut stats) = self.analyze_files(candidate_files, database, subtitle_matches, abort_flag);
+        let (analysis_output, mut stats) =
+            self.analyze_files(candidate_files, database, subtitle_matches, abort_flag, lock_store);
         if !analysis_output.renames.is_empty() && !abort_flag.load(Ordering::SeqCst) {
             let (renamed, failed) = self.process_renames(&analysis_output.renames, abort_flag, database, lock_store);
             stats.files_renamed = renamed;
@@ -232,15 +233,8 @@ impl<'a> VideoConvert<'a> {
                 }));
             }
             let is_subtitle_mux = pending_file.action == PendingAction::SubtitleMux;
-            // The row was classified and its output path chosen in the mode of the run that saved it.
-            let effective_movie_mode = pending_file.movie_mode || is_subtitle_mux;
             let subtitles = subtitle_matches.remove(&video_file.path).unwrap_or_default();
-            let info = if pending_file.bit_depth >= 8 {
-                pending_file.to_video_info()
-            } else {
-                probe_video_info(&pending_file.full_path).unwrap_or_else(|_| pending_file.to_video_info())
-            };
-            let processable = ProcessableFile::for_mode(video_file, info, subtitles, effective_movie_mode);
+            let processable = build_pending_processable(&pending_file, video_file, subtitles);
             // The output may have appeared since the scan, so the scan time checks are repeated here.
             // A blocked row is dropped from the database and a new scan classifies the file again.
             if let Some(reason) = database_output_conflict_with_mode(
@@ -421,11 +415,12 @@ impl<'a> VideoConvert<'a> {
                     if let Err(error) = database.remove_pending_file(&file.file.path) {
                         self.observer.database_removal_failed(&file.file.path, &error);
                     }
+                    let _ = database.remove_cached_path(&file.file.path);
+                    if file.file.path != file.output_path {
+                        let _ = database.remove_cached_path(&file.output_path);
+                    }
                     if let Some(ref output_info) = output_info {
                         let _ = database.upsert_scanned_file(&file.output_path, output_info);
-                    }
-                    if !cli_tools_common::paths_refer_to_same_file(&file.file.path, &file.output_path) {
-                        let _ = database.remove_cached_path(&file.file.path);
                     }
                 }
             } else if let Some(ref owner_id) = claimed_owner {
@@ -459,6 +454,31 @@ impl Drop for RunLockScope {
         unregister_lock_owner(self.store.owner_id());
         let _ = self.store.release_all_owned();
     }
+}
+
+/// Build a [`ProcessableFile`] from a pending database row using the mode that originally queued it.
+fn build_pending_processable(
+    pending_file: &PendingFile,
+    video_file: VideoFile,
+    subtitles: Vec<crate::types::SubtitleFile>,
+) -> ProcessableFile {
+    let effective_movie_mode = pending_file.movie_mode || pending_file.action == PendingAction::SubtitleMux;
+    let info = if pending_file.bit_depth >= 8 {
+        pending_file.to_video_info()
+    } else {
+        probe_video_info(&pending_file.full_path).unwrap_or_else(|_| pending_file.to_video_info())
+    };
+    let has_retained_embedded_subtitles = effective_movie_mode
+        && subtitles.is_empty()
+        && video_file.needs_mkv_for_embedded_subtitles(true)
+        && probe_movie_stream_state(&pending_file.full_path).is_ok_and(|state| state.has_retained_subtitles);
+    ProcessableFile::for_mode_with_embedded_subtitles(
+        video_file,
+        info,
+        subtitles,
+        effective_movie_mode,
+        has_retained_embedded_subtitles,
+    )
 }
 
 /// Builders shared by the converter tests in this module and its submodules.

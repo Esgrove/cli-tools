@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use rayon::iter::Either;
 use rayon::prelude::*;
 
@@ -40,6 +41,7 @@ impl VideoConvert<'_> {
         database: &mut Database,
         mut subtitle_matches: HashMap<PathBuf, Vec<SubtitleFile>>,
         abort_flag: &AtomicBool,
+        lock_store: Option<&ActiveLockStore>,
     ) -> (AnalysisOutput, RunStats) {
         let start = Instant::now();
         let total_files = files.len();
@@ -116,6 +118,7 @@ impl VideoConvert<'_> {
             resolve_output_collisions(results),
             database,
             abort_flag,
+            lock_store,
             total_files,
             start,
         )
@@ -127,6 +130,7 @@ impl VideoConvert<'_> {
         results: Vec<AnalysisResult>,
         database: &Database,
         abort_flag: &AtomicBool,
+        lock_store: Option<&ActiveLockStore>,
         total_files: usize,
         start: Instant,
     ) -> (AnalysisOutput, RunStats) {
@@ -162,6 +166,20 @@ impl VideoConvert<'_> {
                             source_duration,
                         } = &reason
                     {
+                        let _lock_guard = if !self.options.dry_run
+                            && let Some(store) = lock_store
+                        {
+                            match store.try_acquire(&[file.path.clone(), target_path.clone()], "delete-duplicate") {
+                                Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
+                                Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+                                    self.observer.file_locked(&file.path, &holder.tool, holder.pid);
+                                    continue;
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        };
                         let outcome = self.delete_duplicate(&file.path, target_path, *source_duration);
                         if outcome.removes_source() {
                             analysis_stats.duplicates_deleted += 1;
@@ -344,7 +362,7 @@ mod test_analyze_cached_files {
         let observer = RecordingObserver::default();
         let converter = VideoConvert::new(ConvertOptions::default(), &observer);
 
-        let (output, _) = converter.analyze_files(files, &mut database, HashMap::new(), &AtomicBool::new(false));
+        let (output, _) = converter.analyze_files(files, &mut database, HashMap::new(), &AtomicBool::new(false), None);
 
         assert_eq!(names(&output.conversions), ["a.mkv", "b.mkv", "show.mkv"]);
         assert_eq!(
@@ -370,7 +388,8 @@ mod test_analyze_cached_files {
         let observer = RecordingObserver::default();
         let converter = VideoConvert::new(ConvertOptions::default(), &observer);
 
-        let (output, stats) = converter.analyze_files(files, &mut database, HashMap::new(), &AtomicBool::new(true));
+        let (output, stats) =
+            converter.analyze_files(files, &mut database, HashMap::new(), &AtomicBool::new(true), None);
 
         assert!(output.conversions.is_empty());
         assert!(output.remuxes.is_empty());
@@ -382,5 +401,68 @@ mod test_analyze_cached_files {
             [CacheCheck { hits: 3, misses: 0 }]
         );
         assert!(observer.skipped.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_duplicate_deletion_locks {
+    use std::sync::Mutex;
+
+    use cli_tools_common::test_support::TempTree;
+    use cli_tools_db::locks::ActiveLockStore;
+
+    use super::super::test_helpers::video_info;
+    use super::*;
+    use crate::observer::ConvertObserver;
+    use crate::options::ConvertOptions;
+
+    #[derive(Default)]
+    struct LockObserver {
+        locked: Mutex<Vec<PathBuf>>,
+    }
+
+    impl ConvertObserver for LockObserver {
+        fn file_locked(&self, path: &Path, _holder_tool: &str, _holder_pid: u32) {
+            self.locked.lock().unwrap().push(path.to_path_buf());
+        }
+    }
+
+    #[test]
+    fn duplicate_deletion_skips_file_locked_by_another_tool() {
+        let tree = TempTree::new();
+        let db_path = tree.join("cli-tools.db");
+        let source = tree.file_with("Movie.mkv", b"h264 source bytes");
+        let output = tree.file_with("Movie.x265.mp4", b"hevc output bytes");
+        let mut database = Database::open_at(&db_path).expect("open db");
+        let source_file = VideoFile::new_with_metadata(&source);
+        let source_info = VideoInfo {
+            size_bytes: source_file.size_bytes,
+            ..video_info("h264")
+        };
+        database
+            .batch_upsert_scanned_files(&[(source.as_path(), &source_info)])
+            .expect("seed scan cache");
+
+        let other_tool = ActiveLockStore::open_at(db_path, "vres").expect("open lock store");
+        let _guard = other_tool
+            .try_acquire(std::slice::from_ref(&source), "rename")
+            .expect("acquire lock");
+
+        let observer = LockObserver::default();
+        let options = ConvertOptions {
+            paths: vec![source.clone()],
+            extensions: vec!["mkv".to_string(), "mp4".to_string()],
+            delete_duplicates: true,
+            delete: true,
+            ..ConvertOptions::default()
+        };
+
+        let _ = VideoConvert::new(options, &observer)
+            .run(&mut database, &AtomicBool::new(false))
+            .expect("run");
+
+        assert!(source.is_file(), "locked duplicate source must not be deleted");
+        assert!(output.is_file());
+        assert_eq!(*observer.locked.lock().unwrap(), vec![source]);
     }
 }

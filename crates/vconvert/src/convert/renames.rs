@@ -1,7 +1,9 @@
 //! Codec label renames for video convert.
 //!
-//! Renames files that already use a target codec so their names carry the codec label,
-//! never replacing an existing file.
+//! Renames files to add missing target-codec labels or strip stale codec and bit-depth labels.
+//! Stale-label renames never replace an existing file.
+//! Target-codec renames replace a non-input existing file only when `overwrite` is enabled,
+//! disposing of the replaced target through Trash or deletion first so indexes and caches stay accurate.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -27,11 +29,6 @@ impl VideoConvert<'_> {
         let total = files.len();
         let mut renamed_count = 0;
         let mut failed_count = 0;
-        let policy = if self.options.overwrite {
-            OverwritePolicy::Overwrite
-        } else {
-            OverwritePolicy::Skip
-        };
 
         for (index, file) in files.iter().enumerate() {
             if abort_flag.load(Ordering::SeqCst) {
@@ -69,7 +66,26 @@ impl VideoConvert<'_> {
                 None
             };
 
-            match cli_tools_common::safe_rename(&file.file.path, &file.output_path, policy) {
+            let is_stale_label_rename = (!file.info.is_target_codec() && file.file.has_target_codec_label())
+                || (!file.info.is_10_bit() && file.file.has_10bit_label());
+            if self.options.overwrite
+                && !is_stale_label_rename
+                && std::fs::symlink_metadata(&file.output_path).is_ok()
+                && !cli_tools_common::paths_refer_to_same_entry(&file.file.path, &file.output_path)
+            {
+                match self.delete_file(&file.output_path) {
+                    Ok(()) => {
+                        let _ = database.remove_cached_path(&file.output_path);
+                    }
+                    Err(error) => {
+                        failed_count += 1;
+                        self.observer.delete_failed(&file.output_path, &error);
+                        continue;
+                    }
+                }
+            }
+
+            match cli_tools_common::safe_rename(&file.file.path, &file.output_path, OverwritePolicy::Skip) {
                 Ok(RenameOutcome::SkippedExisting) => self.observer.rename_skipped_existing(&file.output_path),
                 Ok(_) => {
                     renamed_count += 1;
@@ -251,5 +267,117 @@ mod test_rename_events {
         );
 
         assert_eq!(*recorder.renamed.lock().unwrap(), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod test_rename_overwrite_disposal {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use super::super::test_helpers::{processable, video_info};
+    use super::*;
+    use crate::observer::{ConvertObserver, DeleteMethod};
+    use crate::options::ConvertOptions;
+    use crate::types::VideoFile;
+
+    #[derive(Default)]
+    struct DisposalRecorder {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl ConvertObserver for DisposalRecorder {
+        fn deleting(&self, path: &Path, method: DeleteMethod) {
+            let name = cli_tools_common::path_to_filename_string(path);
+            self.events.lock().unwrap().push(format!("deleting:{method:?}:{name}"));
+        }
+
+        fn file_removed(&self, path: &Path) {
+            let name = cli_tools_common::path_to_filename_string(path);
+            self.events.lock().unwrap().push(format!("removed:{name}"));
+        }
+
+        fn file_renamed(&self, from: &Path, to: &Path) {
+            let from_name = cli_tools_common::path_to_filename_string(from);
+            let to_name = cli_tools_common::path_to_filename_string(to);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("renamed:{from_name}->{to_name}"));
+        }
+    }
+
+    #[test]
+    fn target_codec_rename_with_overwrite_disposes_existing_target_before_renaming() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Database::open_in_memory().unwrap();
+        let source = directory.path().join("Movie.mp4");
+        let existing_target = directory.path().join("Movie.x265.mp4");
+        std::fs::write(&source, b"new-hevc").unwrap();
+        std::fs::write(&existing_target, b"old-target").unwrap();
+        database
+            .batch_upsert_scanned_files(&[(existing_target.as_path(), &video_info("hevc"))])
+            .unwrap();
+
+        let recorder = DisposalRecorder::default();
+        let converter = VideoConvert::new(
+            ConvertOptions {
+                overwrite: true,
+                delete: true,
+                ..ConvertOptions::default()
+            },
+            &recorder,
+        );
+
+        let renamed = converter.process_renames(
+            &[processable(&source, "hevc")],
+            &AtomicBool::new(false),
+            &mut database,
+            None,
+        );
+
+        assert_eq!(renamed, (1, 0));
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&existing_target).unwrap(), b"new-hevc");
+        assert_eq!(
+            *recorder.events.lock().unwrap(),
+            vec![
+                "deleting:Delete:Movie.x265.mp4",
+                "removed:Movie.x265.mp4",
+                "renamed:Movie.mp4->Movie.x265.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_label_rename_never_overwrites_existing_file_even_with_overwrite() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Database::open_in_memory().unwrap();
+        let stale = directory.path().join("show.x265.mkv");
+        let existing = directory.path().join("show.mkv");
+        std::fs::write(&stale, b"stale-h264").unwrap();
+        std::fs::write(&existing, b"existing-real").unwrap();
+        let file = ProcessableFile::new(
+            VideoFile::new(&stale, 10),
+            video_info("h264"),
+            existing.clone(),
+            Vec::new(),
+        );
+        let recorder = DisposalRecorder::default();
+        let converter = VideoConvert::new(
+            ConvertOptions {
+                overwrite: true,
+                delete: true,
+                ..ConvertOptions::default()
+            },
+            &recorder,
+        );
+
+        let renamed = converter.process_renames(&[file], &AtomicBool::new(false), &mut database, None);
+
+        assert_eq!(renamed, (0, 0));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing-real");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"stale-h264");
+        assert!(recorder.events.lock().unwrap().is_empty());
     }
 }

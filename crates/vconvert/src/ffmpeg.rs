@@ -65,6 +65,15 @@ pub struct ConversionOptions<'a> {
     encoder: ResolvedEncoder,
 }
 
+/// Summary of internal audio and subtitle streams for movie-mode classification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MovieStreamState {
+    /// Whether movie-mode stream filtering would drop any internal audio or subtitle tracks.
+    pub(crate) processing_required: bool,
+    /// Whether movie-mode stream mapping retains at least one embedded subtitle track.
+    pub(crate) has_retained_subtitles: bool,
+}
+
 /// Unique language tags of the audio and subtitle streams of one file.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MovieStreamLanguages {
@@ -72,6 +81,15 @@ struct MovieStreamLanguages {
     audio: BTreeSet<String>,
     /// Lowercased subtitle stream language tags, with "und" for untagged streams.
     subtitle: BTreeSet<String>,
+}
+
+/// Probed stream language counts and exact raw tag spellings grouped by canonical lowercase tag.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProbedStreamLanguages {
+    /// Number of streams per canonical lowercase language tag, with "und" for untagged streams.
+    counts: BTreeMap<String, usize>,
+    /// Exact raw non-empty language tag spellings present for each canonical lowercase tag.
+    raw_tags: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a> ConversionOptions<'a> {
@@ -184,14 +202,13 @@ pub fn build_conversion_command(options: &ConversionOptions<'_>) -> Result<Comma
         for subtitle_file in options.subtitle_files {
             command.arg("-i").arg(safe_ffmpeg_path(&subtitle_file.path));
         }
-        let audio_languages = probe_stream_languages(options.input, "a")?;
-        let subtitle_counts = probe_stream_language_counts(options.input, "s")?;
-        let subtitle_languages = subtitle_counts.keys().cloned().collect();
+        let audio_languages = probe_probed_stream_languages(options.input, "a")?;
+        let subtitle_languages = probe_probed_stream_languages(options.input, "s")?;
         add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
         add_external_subtitle_maps(
             &mut command,
             options.subtitle_files,
-            selected_subtitle_count(&subtitle_counts),
+            selected_subtitle_count(&subtitle_languages.counts),
         );
     } else {
         command.args(["-map", "0:V:0", "-map", "0:a?", "-sn"]);
@@ -276,11 +293,14 @@ pub(crate) fn build_movie_mux_command(
         command.arg("-i").arg(safe_ffmpeg_path(&subtitle_file.path));
     }
 
-    let audio_languages = probe_stream_languages(input, "a")?;
-    let subtitle_counts = probe_stream_language_counts(input, "s")?;
-    let subtitle_languages = subtitle_counts.keys().cloned().collect();
+    let audio_languages = probe_probed_stream_languages(input, "a")?;
+    let subtitle_languages = probe_probed_stream_languages(input, "s")?;
     add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
-    add_external_subtitle_maps(&mut command, subtitle_files, selected_subtitle_count(&subtitle_counts));
+    add_external_subtitle_maps(
+        &mut command,
+        subtitle_files,
+        selected_subtitle_count(&subtitle_languages.counts),
+    );
     command.args(["-c", "copy"]);
     if transcode_audio {
         command.args(["-c:a", "aac", "-b:a", "128k"]);
@@ -446,11 +466,24 @@ pub fn probe_stream_languages(input: &Path, stream_type: &str) -> Result<BTreeSe
 /// # Errors
 /// Returns an error if the stream languages cannot be probed.
 pub fn movie_stream_processing_required(input: &Path) -> Result<bool> {
+    Ok(probe_movie_stream_state(input)?.processing_required)
+}
+
+/// Probe internal audio and subtitle streams to determine movie-mode filtering and container needs.
+///
+/// # Errors
+/// Returns an error if the stream languages cannot be probed.
+pub(crate) fn probe_movie_stream_state(input: &Path) -> Result<MovieStreamState> {
     let languages = probe_movie_stream_languages(input)?;
-    Ok(stream_languages_require_movie_processing(
-        &languages.audio,
-        &languages.subtitle,
-    ))
+    let processing_required = stream_languages_require_movie_processing(&languages.audio, &languages.subtitle);
+    let has_retained_subtitles = languages
+        .subtitle
+        .iter()
+        .any(|language| MOVIE_SUBTITLE_LANGUAGES.contains(&language.as_str()));
+    Ok(MovieStreamState {
+        processing_required,
+        has_retained_subtitles,
+    })
 }
 
 /// Validate subtitle mux output before deleting or replacing any source files.
@@ -566,18 +599,20 @@ pub(crate) fn validate_movie_subtitles(input: &Path, output: &Path, sidecars: &[
     let mut expected_named = probe_stream_language_counts(input, "s")?;
     expected_named.retain(|language, _| MOVIE_SUBTITLE_LANGUAGES.contains(&language.as_str()));
     let retained_embedded_total: usize = expected_named.values().sum();
-    let mut unnamed_sidecar_count = 0usize;
+    let mut expected_sidecar_tracks = 0usize;
     for sidecar in sidecars {
-        if let Some(language) = sidecar.language() {
+        let track_count = external_subtitle_stream_count(sidecar);
+        expected_sidecar_tracks += track_count;
+        if track_count == 1
+            && let Some(language) = sidecar.language()
+        {
             *expected_named.entry(language.to_owned()).or_default() += 1;
-        } else {
-            unnamed_sidecar_count += 1;
         }
     }
 
     let actual = probe_stream_language_counts(output, "s")?;
     let actual_total: usize = actual.values().sum();
-    let expected_min_total = retained_embedded_total + sidecars.len();
+    let expected_min_total = retained_embedded_total + expected_sidecar_tracks;
     if actual_total < expected_min_total {
         anyhow::bail!("Output has {actual_total} subtitle tracks, expected at least {expected_min_total}");
     }
@@ -586,7 +621,6 @@ pub(crate) fn validate_movie_subtitles(input: &Path, output: &Path, sidecars: &[
             anyhow::bail!("Output is missing expected {language} subtitle tracks");
         }
     }
-    let _ = unnamed_sidecar_count;
     Ok(())
 }
 
@@ -619,8 +653,8 @@ fn ffmpeg_input_path(path: &Path) -> PathBuf {
     cli_tools_media::video_info::ffmpeg_input_path(path)
 }
 
-/// Count each language separately, including multiple tracks with the same tag.
-fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTreeMap<String, usize>> {
+/// Probe stream language counts and exact raw spellings for one ffmpeg stream type.
+fn probe_probed_stream_languages(input: &Path, stream_type: &str) -> Result<ProbedStreamLanguages> {
     let input_path = ffmpeg_input_path(input);
     let output = Command::new("ffprobe")
         .args([
@@ -646,20 +680,36 @@ fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTree
         );
     }
 
-    Ok(parse_stream_language_counts(&String::from_utf8_lossy(&output.stdout)))
+    Ok(parse_probed_stream_languages(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Parse `index,language` lines from ffprobe, lowercasing tags and using `"und"` for untagged streams.
-fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+/// Count each language separately, including multiple tracks with the same tag.
+fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTreeMap<String, usize>> {
+    Ok(probe_probed_stream_languages(input, stream_type)?.counts)
+}
+
+/// Parse `index,language` lines from ffprobe into canonical counts and exact raw tag spellings.
+fn parse_probed_stream_languages(stdout: &str) -> ProbedStreamLanguages {
+    let mut probed = ProbedStreamLanguages::default();
     for line in stdout.lines().map(str::trim) {
-        let (index, language) = line.split_once(',').unwrap_or((line, ""));
+        let (index, raw_language) = line.split_once(',').unwrap_or((line, ""));
         if index.trim().parse::<usize>().is_err() {
             continue;
         }
-        *counts.entry(normalized_language_tag(language)).or_default() += 1;
+        let trimmed = raw_language.trim();
+        let canonical = normalized_language_tag(trimmed);
+        *probed.counts.entry(canonical.clone()).or_default() += 1;
+        if !trimmed.is_empty() {
+            probed.raw_tags.entry(canonical).or_default().insert(trimmed.to_owned());
+        }
     }
-    counts
+    probed
+}
+
+/// Parse `index,language` lines from ffprobe, lowercasing tags and using `"und"` for untagged streams.
+#[cfg(test)]
+fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
+    parse_probed_stream_languages(stdout).counts
 }
 
 /// Probe the audio and subtitle stream languages with one ffprobe run.
@@ -749,18 +799,23 @@ fn stream_languages_require_movie_processing(
 }
 
 /// Add movie-mode stream mapping for real video streams and selected language tracks.
+///
+/// Each preferred language maps every exact raw tag spelling found in the input,
+/// since `ffmpeg` metadata stream specifiers compare tag values case-sensitively.
 fn add_movie_mode_stream_maps(
     command: &mut Command,
-    audio_languages: &BTreeSet<String>,
-    subtitle_languages: &BTreeSet<String>,
+    audio_languages: &ProbedStreamLanguages,
+    subtitle_languages: &ProbedStreamLanguages,
 ) {
     command.args(["-map", "0:V"]);
 
     let mut mapped_audio = false;
     for &language in MOVIE_AUDIO_LANGUAGES {
-        if audio_languages.contains(language) {
-            command.arg("-map").arg(format!("0:a:m:language:{language}"));
-            mapped_audio = true;
+        if let Some(raw_tags) = audio_languages.raw_tags.get(language) {
+            for raw_tag in raw_tags {
+                command.arg("-map").arg(format!("0:a:m:language:{raw_tag}"));
+                mapped_audio = true;
+            }
         }
     }
     if !mapped_audio {
@@ -768,8 +823,10 @@ fn add_movie_mode_stream_maps(
     }
 
     for &language in MOVIE_SUBTITLE_LANGUAGES {
-        if subtitle_languages.contains(language) {
-            command.arg("-map").arg(format!("0:s:m:language:{language}"));
+        if let Some(raw_tags) = subtitle_languages.raw_tags.get(language) {
+            for raw_tag in raw_tags {
+                command.arg("-map").arg(format!("0:s:m:language:{raw_tag}"));
+            }
         }
     }
 
@@ -789,23 +846,66 @@ fn selected_subtitle_count(subtitle_counts: &BTreeMap<String, usize>) -> usize {
         .sum()
 }
 
+/// Count how many subtitle tracks an external sidecar contributes to the output.
+///
+/// Single-track text subtitles contribute one stream.
+/// `VobSub` `.idx` files can declare multiple `id:` tracks, falling back to `ffprobe` and then 1.
+fn external_subtitle_stream_count(subtitle_file: &SubtitleFile) -> usize {
+    let is_vobsub = subtitle_file.paired_sub_path.is_some() || subtitle_file.extension == "idx";
+    if !is_vobsub {
+        return 1;
+    }
+    if let Ok(bytes) = std::fs::read(&subtitle_file.path) {
+        let idx_tracks = count_vobsub_idx_tracks(&String::from_utf8_lossy(&bytes));
+        if idx_tracks > 0 {
+            return idx_tracks;
+        }
+        if let Ok(probed) = probe_stream_count(&subtitle_file.path, "s")
+            && probed > 0
+        {
+            return probed;
+        }
+    }
+    1
+}
+
+/// Count track header lines (`id: ...`) in a `VobSub` `.idx` file.
+fn count_vobsub_idx_tracks(contents: &str) -> usize {
+    contents
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            trimmed.len() >= 3
+                && trimmed
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("id:"))
+        })
+        .count()
+}
+
 /// Map external subtitle sidecars and set inferred output languages.
 ///
-/// Paired `VobSub` `.idx`/`.sub` files may contain multiple language tracks, so all tracks are mapped with `:s`.
+/// Paired `VobSub` `.idx`/`.sub` files may contain multiple language tracks, so all tracks are mapped with `:s`
+/// and subsequent output subtitle indices advance by each sidecar's stream count.
 /// Single-track text subtitles map `:s:0` and tag their inferred language when known.
 fn add_external_subtitle_maps(command: &mut Command, subtitle_files: &[SubtitleFile], first_output_index: usize) {
+    let mut next_output_index = first_output_index;
     for (offset, subtitle_file) in subtitle_files.iter().enumerate() {
         let is_vobsub = subtitle_file.paired_sub_path.is_some() || subtitle_file.extension == "idx";
+        let stream_count = external_subtitle_stream_count(subtitle_file);
         if is_vobsub {
             command.arg("-map").arg(format!("{}:s", offset + 1));
         } else {
             command.arg("-map").arg(format!("{}:s:0", offset + 1));
         }
-        if let Some(language) = subtitle_file.language() {
+        if stream_count == 1
+            && let Some(language) = subtitle_file.language()
+        {
             command
-                .arg(format!("-metadata:s:s:{}", first_output_index + offset))
+                .arg(format!("-metadata:s:s:{next_output_index}"))
                 .arg(format!("language={language}"));
         }
+        next_output_index += stream_count;
     }
 }
 
@@ -1040,18 +1140,21 @@ mod test_command_helpers {
     use super::test_helpers::{command_args, has_arg_pair};
     use super::*;
 
+    fn probed_from_tags(tags: &[&str]) -> ProbedStreamLanguages {
+        let stdout = tags
+            .iter()
+            .enumerate()
+            .map(|(index, tag)| format!("{index},{tag}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parse_probed_stream_languages(&stdout)
+    }
+
     #[test]
     fn movie_mode_maps_only_allowed_audio_and_subtitle_languages_that_exist() {
         let mut command = Command::new("ffmpeg");
-        let audio_languages = BTreeSet::from([
-            "eng".to_string(),
-            "fin".to_string(),
-            "fra".to_string(),
-            "fre".to_string(),
-            "jpn".to_string(),
-            "ger".to_string(),
-        ]);
-        let subtitle_languages = BTreeSet::from(["eng".to_string(), "swe".to_string(), "spa".to_string()]);
+        let audio_languages = probed_from_tags(&["eng", "fin", "fra", "fre", "jpn", "ger"]);
+        let subtitle_languages = probed_from_tags(&["eng", "swe", "spa"]);
 
         add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
         let args = command_args(&command);
@@ -1077,10 +1180,29 @@ mod test_command_helpers {
     }
 
     #[test]
+    fn movie_mode_maps_exact_raw_case_for_mixed_and_uppercase_tags() {
+        let mut command = Command::new("ffmpeg");
+        let audio_languages = probed_from_tags(&["ENG", "eng", "FIN", "ger"]);
+        let subtitle_languages = probed_from_tags(&["Eng", "FIN", "spa"]);
+
+        add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
+        let args = command_args(&command);
+
+        assert!(has_arg_pair(&args, "-map", "0:a:m:language:ENG"));
+        assert!(has_arg_pair(&args, "-map", "0:a:m:language:eng"));
+        assert!(has_arg_pair(&args, "-map", "0:a:m:language:FIN"));
+        assert!(!has_arg_pair(&args, "-map", "0:a:m:language:fin"));
+        assert!(has_arg_pair(&args, "-map", "0:s:m:language:Eng"));
+        assert!(has_arg_pair(&args, "-map", "0:s:m:language:FIN"));
+        assert!(!has_arg_pair(&args, "-map", "0:s:m:language:eng"));
+        assert!(!has_arg_pair(&args, "-map", "0:s:m:language:fin"));
+    }
+
+    #[test]
     fn movie_mode_falls_back_to_all_audio_when_no_preferred_language_exists() {
         let mut command = Command::new("ffmpeg");
-        let audio_languages = BTreeSet::from(["und".to_string()]);
-        let subtitle_languages = BTreeSet::new();
+        let audio_languages = probed_from_tags(&[""]);
+        let subtitle_languages = ProbedStreamLanguages::default();
 
         add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
         let args = command_args(&command);
@@ -1375,6 +1497,30 @@ mod test_external_subtitle_maps {
         add_external_subtitle_maps(&mut command, &[], 1);
 
         assert_eq!(command_args(&command), [] as [String; 0]);
+    }
+
+    #[test]
+    fn multi_track_vobsub_advances_output_index_for_subsequent_srt() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let idx = temp_dir.path().join("Movie.idx");
+        let sub = temp_dir.path().join("Movie.sub");
+        let srt = temp_dir.path().join("Movie.Finnish.srt");
+        std::fs::write(
+            &idx,
+            "# VobSub index file, v7\nid: en, index: 0\ntimestamp: 00:00:01:000, filepos: 000000000\nid: sv, index: 1\ntimestamp: 00:00:02:000, filepos: 000000800\n",
+        )
+        .expect("write idx");
+        std::fs::write(&sub, b"subdata").expect("write sub");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nHei\n").expect("write srt");
+
+        let subtitle_files = [SubtitleFile::new(&idx, Some(sub)), SubtitleFile::new(&srt, None)];
+        let mut command = Command::new("ffmpeg");
+        add_external_subtitle_maps(&mut command, &subtitle_files, 1);
+
+        assert_eq!(
+            command_args(&command),
+            ["-map", "1:s", "-map", "2:s:0", "-metadata:s:s:3", "language=fin"]
+        );
     }
 }
 
