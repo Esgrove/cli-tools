@@ -380,10 +380,11 @@ fn process_file_in_batch(
     if dryrun {
         batch.previewed_sources.insert(file_with_suffix.to_path_buf());
     } else {
-        rename_to_original_name(file_with_suffix, &file_without_suffix, has_conflict, action)?;
-        batch
-            .completed
-            .push(PathChange::moved_file(file_with_suffix, &file_without_suffix));
+        rename_to_original_name(file_with_suffix, &file_without_suffix, has_conflict, action, || {
+            batch
+                .completed
+                .push(PathChange::moved_file(file_with_suffix, &file_without_suffix));
+        })?;
     }
 
     Ok(if has_conflict {
@@ -394,23 +395,29 @@ fn process_file_in_batch(
 }
 
 /// Rename the suffixed file to its original name, deleting or trashing a conflicting file first.
+///
+/// Calls `on_installed` as soon as the replacement is in place on disk,
+/// so a later trash failure still records the completed move.
 fn rename_to_original_name(
     file_with_suffix: &Path,
     file_without_suffix: &Path,
     has_conflict: bool,
     action: ConflictAction,
+    on_installed: impl FnOnce(),
 ) -> Result<()> {
     if has_conflict {
         match action {
             ConflictAction::Delete => {
                 safe_rename(file_with_suffix, file_without_suffix, OverwritePolicy::Overwrite)?;
+                on_installed();
             }
             ConflictAction::Trash { dispose, .. } => {
-                replace_with_trash(file_with_suffix, file_without_suffix, dispose)?;
+                replace_with_trash_notifying(file_with_suffix, file_without_suffix, dispose, on_installed)?;
             }
         }
     } else {
         std::fs::rename(file_with_suffix, file_without_suffix)?;
+        on_installed();
     }
     Ok(())
 }
@@ -421,10 +428,21 @@ fn trash_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Stage the old destination on the same volume, then trash it only after the replacement is installed.
+#[cfg(test)]
 fn replace_with_trash(
     source: &Path,
     target: &Path,
     trash_file: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    replace_with_trash_notifying(source, target, trash_file, || {})
+}
+
+/// Stage the old destination on the same volume, notify once installed, then trash the staged backup.
+fn replace_with_trash_notifying(
+    source: &Path,
+    target: &Path,
+    trash_file: impl FnOnce(&Path) -> std::io::Result<()>,
+    on_installed: impl FnOnce(),
 ) -> Result<()> {
     let parent = target
         .parent()
@@ -435,7 +453,7 @@ fn replace_with_trash(
         .tempdir_in(parent)?
         .keep();
     let backup = backup_directory.join(file_name);
-    let result = replace_and_trash_backup(source, target, &backup, trash_file);
+    let result = replace_and_trash_backup(source, target, &backup, trash_file, on_installed);
     // Never recursively clean up the backup directory, because it may still hold the old destination.
     let _ = std::fs::remove_dir(backup_directory);
     result
@@ -447,6 +465,7 @@ fn replace_and_trash_backup(
     target: &Path,
     backup: &Path,
     trash_file: impl FnOnce(&Path) -> std::io::Result<()>,
+    on_installed: impl FnOnce(),
 ) -> Result<()> {
     std::fs::rename(target, backup).context("Could not stage old destination")?;
 
@@ -460,6 +479,8 @@ fn replace_and_trash_backup(
         }
         return Err(error).context("Could not install replacement");
     }
+
+    on_installed();
 
     trash_file(backup).with_context(|| {
         format!(
@@ -1240,5 +1261,37 @@ mod test_path_changes {
 
         assert!(tree.exists("videos/gamma_1.mp4"));
         assert_eq!(changes, Vec::new());
+    }
+
+    #[test]
+    fn trash_failure_after_install_still_reports_completed_move() {
+        let tree = TempTree::new();
+        tree.file_with("videos/clip.mp4", "old");
+        tree.file_with("videos/clip_1.mp4", "new");
+        let mut changes = Vec::new();
+        let action = ConflictAction::Trash {
+            is_network: |_| false,
+            dispose: |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "trash unavailable",
+                ))
+            },
+        };
+
+        let summary = rename_files(&tree.join("videos"), false, false, action, &mut changes);
+
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.renamed, 0);
+        assert!(!tree.exists("videos/clip_1.mp4"));
+        assert_eq!(tree.read("videos/clip.mp4"), "new");
+        let videos = tree.join("videos");
+        assert_eq!(
+            changes,
+            vec![PathChange::moved_file(
+                videos.join("clip_1.mp4"),
+                videos.join("clip.mp4")
+            )]
+        );
     }
 }
