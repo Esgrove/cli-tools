@@ -105,7 +105,7 @@ pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
             FileKind::Python => pyproject_width(directory).or_else(|| flake8_width(directory)),
             FileKind::JavaScript => prettier_width(directory),
             FileKind::Markdown => markdownlint_width(directory).or_else(|| prettier_width(directory)),
-            FileKind::CLike => clang_format_width(directory),
+            FileKind::CLike | FileKind::CSharp => clang_format_width(directory),
             _ => None,
         };
         if specific.is_some() {

@@ -33,9 +33,12 @@ pub(super) struct CommentStyle {
 pub enum FileKind {
     /// Rust source with `//`, `///`, and `//!` comments.
     Rust,
-    /// C, C++, Java, Kotlin, Swift, C#, and similar languages with `//` and `/* */` comments.
+    /// C, C++, Java, Kotlin, Swift, and similar languages with `//` and `/* */` comments.
     #[cfg_attr(feature = "cli", value(name = "c"))]
     CLike,
+    /// C# source with `//` and `/* */` comments and `@"..."` verbatim strings.
+    #[cfg_attr(feature = "cli", value(name = "csharp"))]
+    CSharp,
     /// JavaScript and TypeScript with template literals.
     #[cfg_attr(feature = "cli", value(name = "javascript"))]
     JavaScript,
@@ -74,6 +77,7 @@ impl FileKind {
     pub const ALL: &[Self] = &[
         Self::Rust,
         Self::CLike,
+        Self::CSharp,
         Self::JavaScript,
         Self::Go,
         Self::Groovy,
@@ -120,8 +124,9 @@ impl FileKind {
     pub fn from_extension(extension: &str) -> Option<Self> {
         let kind = match extension.to_ascii_lowercase().as_str() {
             "rs" => Self::Rust,
-            "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "java" | "kt" | "kts" | "swift" | "cs"
-            | "scala" | "dart" | "m" | "mm" => Self::CLike,
+            "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "java" | "kt" | "kts" | "swift" | "scala"
+            | "dart" | "m" | "mm" => Self::CLike,
+            "cs" => Self::CSharp,
             "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Self::JavaScript,
             "go" => Self::Go,
             "groovy" | "gvy" | "gradle" | "jenkinsfile" => Self::Groovy,
@@ -155,7 +160,7 @@ impl FileKind {
                 block: Some(C_BLOCK),
                 docstrings: false,
             },
-            Self::CLike | Self::JavaScript | Self::Go => CommentStyle {
+            Self::CLike | Self::CSharp | Self::JavaScript | Self::Go => CommentStyle {
                 line_markers: &["///", "//"],
                 block: Some(C_BLOCK),
                 docstrings: false,
@@ -197,6 +202,7 @@ impl FileKind {
             self,
             Self::Rust
                 | Self::CLike
+                | Self::CSharp
                 | Self::JavaScript
                 | Self::Go
                 | Self::Groovy
@@ -287,7 +293,7 @@ mod test_file_kind_extensions {
             ("java", FileKind::CLike),
             ("kt", FileKind::CLike),
             ("swift", FileKind::CLike),
-            ("cs", FileKind::CLike),
+            ("cs", FileKind::CSharp),
             ("scala", FileKind::CLike),
             ("dart", FileKind::CLike),
             ("mm", FileKind::CLike),
