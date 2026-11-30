@@ -1363,3 +1363,108 @@ mod test_root_relative_paths {
         assert_eq!(nearest_containing_root(Path::new("/other/file.mp4"), &roots), None);
     }
 }
+
+#[cfg(test)]
+mod test_utils_edge_cases {
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn name_filter_is_empty_and_matches_path_check_both_lists() {
+        let empty = NameFilter::new(&[], &[]).unwrap();
+        assert!(empty.is_empty());
+
+        let include_only = NameFilter::new(&["*.mp4".to_string()], &[]).unwrap();
+        assert!(!include_only.is_empty());
+        assert!(include_only.matches_path(Path::new("/videos/clip.mp4")));
+        assert!(!include_only.matches_path(Path::new("/videos/clip.mkv")));
+
+        let exclude_only = NameFilter::new(&[], &["*.tmp".to_string()]).unwrap();
+        assert!(!exclude_only.is_empty());
+        assert!(exclude_only.matches_path(Path::new("/videos/clip.mp4")));
+        assert!(!exclude_only.matches_path(Path::new("/videos/clip.tmp")));
+    }
+
+    #[test]
+    fn find_command_handles_explicit_paths_and_empty_names() {
+        assert_eq!(find_command(""), None);
+        assert_eq!(find_command_in("", OsStr::new("")), None);
+
+        let dir = TempDir::new().unwrap();
+        let tool = dir.path().join("mytool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let explicit = tool.to_string_lossy().into_owned();
+        assert_eq!(find_command(&explicit), Some(tool.clone()));
+        assert_eq!(find_command_in(&explicit, OsStr::new("")), Some(tool));
+        assert_eq!(find_command("/nonexistent/dir/mytool"), None);
+        assert_eq!(find_command_in("/nonexistent/dir/mytool", OsStr::new("")), None);
+
+        // A relative path with a separator must not be searched inside PATH directories.
+        let nested_dir = dir.path().join("nested");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let nested_tool = nested_dir.join("subtool");
+        std::fs::write(&nested_tool, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&nested_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find_command_in("nested/subtool", dir.path().as_os_str()), None);
+    }
+
+    #[test]
+    fn data_dir_and_data_file_path_point_under_cli_tools() {
+        let dir = data_dir().unwrap();
+        assert_eq!(dir.file_name().and_then(OsStr::to_str), Some("cli-tools"));
+
+        let file = data_file_path("cli-tools.db").unwrap();
+        assert_eq!(file, dir.join("cli-tools.db"));
+    }
+
+    #[test]
+    fn strip_ansi_codes_preserves_plain_brackets_and_bare_escape() {
+        assert_eq!(strip_ansi_codes("[1080p] movie"), "[1080p] movie");
+        assert_eq!(strip_ansi_codes("before\x1bafter"), "before\x1bafter");
+    }
+
+    #[test]
+    fn glob_to_regex_source_handles_class_escapes_double_dash_commas_and_unclosed_delimiters() {
+        let escaped_class = Regex::new(&glob_to_regex_source(r"[\]a]").unwrap()).unwrap();
+        assert!(escaped_class.is_match("]"));
+        assert!(escaped_class.is_match("a"));
+        assert!(!escaped_class.is_match("b"));
+
+        let escaped_dash = Regex::new(&glob_to_regex_source(r"[a\-z]").unwrap()).unwrap();
+        assert!(escaped_dash.is_match("-"));
+        assert!(!escaped_dash.is_match("b"));
+
+        let double_dash = Regex::new(&glob_to_regex_source("[a--z]").unwrap()).unwrap();
+        assert!(double_dash.is_match("a"));
+        assert!(double_dash.is_match("-"));
+
+        let double_star_mid = Regex::new(&glob_to_regex_source("a**b").unwrap()).unwrap();
+        assert!(double_star_mid.is_match("a/foo/b"));
+        assert!(!double_star_mid.is_match("a/foo/c"));
+
+        let double_star_late = Regex::new(&glob_to_regex_source("abc**d").unwrap()).unwrap();
+        assert!(double_star_late.is_match("abc/x/d"));
+        assert!(!double_star_late.is_match("abc/x/e"));
+
+        let literal_comma = Regex::new(&glob_to_regex_source("a,b.txt").unwrap()).unwrap();
+        assert!(literal_comma.is_match("a,b.txt"));
+        assert!(!literal_comma.is_match("a"));
+        assert!(!literal_comma.is_match("b.txt"));
+
+        assert_eq!(glob_to_regex_source("[abc"), None);
+        assert_eq!(glob_to_regex_source("{a,b"), None);
+        assert_eq!(glob_to_regex_source("[a\\"), None);
+    }
+}
