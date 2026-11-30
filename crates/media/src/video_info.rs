@@ -101,10 +101,12 @@ impl VideoInfo {
     /// Fields that are missing or unparseable in the output are `None`.
     /// When both `bits_per_raw_sample` and `pix_fmt` are present,
     /// `bits_per_raw_sample` always takes precedence regardless of line order.
+    /// Positive sub-kilobit bitrates (`1..=999` bps) fall back to `Some(1)` only when no `>= 1000` bps tag appears.
     #[must_use]
     pub fn parse_ffprobe_output(output: &str) -> Self {
         let mut codec: Option<String> = None;
         let mut bitrate_kbps: Option<u64> = None;
+        let mut sub_kbps_bitrate = false;
         let mut size_bytes: Option<u64> = None;
         let mut duration: Option<f64> = None;
         let mut frames_per_second: Option<f64> = None;
@@ -124,9 +126,12 @@ impl VideoInfo {
                     "bit_rate" | "BPS" | "BPS-eng" | "TAG:BPS" | "TAG:BPS-eng" => {
                         if bitrate_kbps.is_none()
                             && let Ok(bps) = value.parse::<u64>()
-                            && bps > 0
                         {
-                            bitrate_kbps = Some(bps / 1000);
+                            if bps >= 1000 {
+                                bitrate_kbps = Some(bps / 1000);
+                            } else if bps > 0 {
+                                sub_kbps_bitrate = true;
+                            }
                         }
                     }
                     "size" => {
@@ -181,7 +186,7 @@ impl VideoInfo {
             rotation,
             duration,
             codec,
-            bitrate_kbps,
+            bitrate_kbps: bitrate_kbps.or_else(|| sub_kbps_bitrate.then_some(1)),
             frames_per_second: frames_per_second.or(average_frames_per_second),
             bit_depth: bits_per_raw_sample.or(pix_fmt_depth),
         }
@@ -1430,5 +1435,28 @@ duration=10.0
         let av1_pos = summary.find("av1 (1)").expect("av1 present");
         let hevc_pos = summary.find("hevc (1)").expect("hevc present");
         assert!(av1_pos < hevc_pos, "expected alphabetical tie-break: {summary}");
+    }
+}
+
+#[cfg(test)]
+mod test_sub_kbps_bitrate_fallback {
+    use super::*;
+
+    #[test]
+    fn sub_kilobit_placeholder_does_not_shadow_later_valid_bitrate() {
+        let with_tag_bps = "codec_name=hevc\nwidth=1920\nheight=1080\nbit_rate=500\nTAG:BPS=8000000\n";
+        let info_tag = VideoInfo::parse_ffprobe_output(with_tag_bps);
+        assert_eq!(info_tag.bitrate_kbps, Some(8000));
+
+        let with_format_bitrate = "codec_name=h264\nwidth=1920\nheight=1080\nbit_rate=1\nbit_rate=4500000\n";
+        let info_format = VideoInfo::parse_ffprobe_output(with_format_bitrate);
+        assert_eq!(info_format.bitrate_kbps, Some(4500));
+    }
+
+    #[test]
+    fn genuinely_low_bitrate_clip_falls_back_to_one_kbps() {
+        let tiny_clip = "codec_name=h264\nwidth=64\nheight=64\nduration=1.0\nbit_rate=650\n";
+        let info = VideoInfo::parse_ffprobe_output(tiny_clip);
+        assert_eq!(info.bitrate_kbps, Some(1));
     }
 }

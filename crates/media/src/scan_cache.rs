@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cli_tools_db::sqlite;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 use crate::Resolution;
 use crate::file_hash::{FileFingerprint, fingerprint_file};
@@ -466,7 +466,7 @@ impl ScanCache {
         Ok(())
     }
 
-    /// Remove cached scan and hash rows for a deleted file path.
+    /// Remove cached scan, hash, and pending rows for a deleted file path.
     ///
     /// # Errors
     /// Returns an error if the delete transaction fails.
@@ -477,6 +477,9 @@ impl ScanCache {
         let tx = sqlite::immediate_transaction(&mut self.connection)?;
         tx.execute("DELETE FROM scanned_files WHERE full_path = ?1", params![path_str])?;
         tx.execute("DELETE FROM file_hashes WHERE full_path = ?1", params![path_str])?;
+        if sqlite::table_exists(&tx, "main", "pending_files")? {
+            tx.execute("DELETE FROM pending_files WHERE full_path = ?1", params![path_str])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -644,15 +647,37 @@ impl ScanCache {
 
 /// Ensure the `scanned_files` and `file_hashes` tables exist and migrate from legacy `vconvert.db` once.
 ///
+/// Legacy rows are imported inside the initial migration transaction before the v2 frame-rate cleanup runs,
+/// so invalid legacy frame rates are pruned and a failed import rolls back cleanly instead of marking v2 complete.
+///
 /// # Errors
 /// Returns an error if schema migration or legacy data import fails.
 pub fn ensure_schema(connection: &mut Connection, legacy_vconvert_db: Option<&Path>) -> Result<()> {
-    let was_uninitialized = sqlite::current_component_version(connection, COMPONENT_NAME)? == 0;
+    let initial_version = sqlite::current_component_version(connection, COMPONENT_NAME)?;
+    if initial_version >= SCHEMA_VERSION {
+        return Ok(());
+    }
 
-    sqlite::migrate_component(connection, COMPONENT_NAME, SCHEMA_VERSION, |tx, current_version| {
-        if current_version < 1 {
-            tx.execute_batch(
-                r"
+    let attached_legacy = if initial_version == 0
+        && let Some(legacy_path) = legacy_vconvert_db
+        && let Some(legacy_str) = legacy_path.to_str()
+    {
+        connection
+            .execute("ATTACH DATABASE ?1 AS legacy", params![legacy_str])
+            .with_context(|| format!("Failed to attach legacy database {}", legacy_path.display()))?;
+        true
+    } else {
+        false
+    };
+
+    let migration_result = sqlite::migrate_component(
+        connection,
+        COMPONENT_NAME,
+        SCHEMA_VERSION,
+        |tx, current_version| {
+            if current_version < 1 {
+                tx.execute_batch(
+                    r"
                 CREATE TABLE IF NOT EXISTS scanned_files (
                     id INTEGER PRIMARY KEY,
                     full_path TEXT NOT NULL UNIQUE,
@@ -682,33 +707,41 @@ pub fn ensure_schema(connection: &mut Connection, legacy_vconvert_db: Option<&Pa
 
                 CREATE INDEX IF NOT EXISTS idx_file_hashes_hash ON file_hashes(blake3_hash);
                 ",
-            )
-            .context("Failed to create scanned_files and file_hashes tables")?;
-        }
+                )
+                .context("Failed to create scanned_files and file_hashes tables")?;
 
-        if current_version < 2 {
-            sqlite::add_column_if_missing(tx, "scanned_files", "bit_depth", "INTEGER NOT NULL DEFAULT 0")?;
-            sqlite::add_column_if_missing(tx, "scanned_files", "modified_time_ns", "INTEGER NOT NULL DEFAULT 0")?;
-            sqlite::add_column_if_missing(tx, "scanned_files", "coded_width", "INTEGER NOT NULL DEFAULT 0")?;
-            sqlite::add_column_if_missing(tx, "scanned_files", "coded_height", "INTEGER NOT NULL DEFAULT 0")?;
-            sqlite::add_column_if_missing(tx, "scanned_files", "rotation", "INTEGER NOT NULL DEFAULT 0")?;
-            tx.execute_batch(
+                if attached_legacy {
+                    import_legacy_media_tables(tx)?;
+                }
+            }
+
+            if current_version < 2 {
+                sqlite::add_column_if_missing(tx, "scanned_files", "bit_depth", "INTEGER NOT NULL DEFAULT 0")?;
+                sqlite::add_column_if_missing(tx, "scanned_files", "modified_time_ns", "INTEGER NOT NULL DEFAULT 0")?;
+                sqlite::add_column_if_missing(tx, "scanned_files", "coded_width", "INTEGER NOT NULL DEFAULT 0")?;
+                sqlite::add_column_if_missing(tx, "scanned_files", "coded_height", "INTEGER NOT NULL DEFAULT 0")?;
+                sqlite::add_column_if_missing(tx, "scanned_files", "rotation", "INTEGER NOT NULL DEFAULT 0")?;
+                tx.execute_batch(
                 r"
                 DROP INDEX IF EXISTS idx_scanned_path;
                 DROP INDEX IF EXISTS idx_file_hashes_path;
-                DELETE FROM scanned_files WHERE (frames_per_second > 0.0 AND frames_per_second < 1.0) OR frames_per_second > 240.0;
+                DELETE FROM scanned_files WHERE (frames_per_second != 0.0 AND frames_per_second < 1.0) OR frames_per_second > 240.0;
                 ",
             )
             .context("Failed to finalize media_cache v2 migration")?;
-        }
-        Ok(())
-    })?;
+            }
+            Ok(())
+        },
+    );
 
-    if was_uninitialized && let Some(legacy_path) = legacy_vconvert_db {
-        import_legacy_media_tables(connection, legacy_path)?;
+    if attached_legacy {
+        let detach_result = connection.execute("DETACH DATABASE legacy", []);
+        migration_result?;
+        detach_result.context("Failed to detach legacy database")?;
+        return Ok(());
     }
 
-    Ok(())
+    migration_result
 }
 
 /// Return whether `path` is confirmed missing on a currently mounted volume.
@@ -783,47 +816,45 @@ fn volume_mount_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Copy `scanned_files` and `file_hashes` rows from a legacy `vconvert.db` into `cli-tools.db`.
-fn import_legacy_media_tables(connection: &mut Connection, legacy_path: &Path) -> Result<()> {
-    sqlite::import_from_legacy_database(connection, legacy_path, |tx| {
-        if sqlite::table_exists(tx, "legacy", "scanned_files")? {
-            let has_bit_depth = sqlite::column_exists(tx, "legacy", "scanned_files", "bit_depth")?;
-            let has_mtime_ns = sqlite::column_exists(tx, "legacy", "scanned_files", "modified_time_ns")?;
-            let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
-            let mtime_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
-            tx.execute(
-                &format!(
-                    r"
-                    INSERT OR IGNORE INTO main.scanned_files (
-                        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                        coded_width, coded_height, rotation, frames_per_second, bit_depth,
-                        scanned_time, modified_time_ns
-                    )
-                    SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                           width, height, 0, frames_per_second, {bit_depth_expr},
-                           scanned_time, {mtime_expr}
-                    FROM legacy.scanned_files
-                    "
-                ),
-                [],
-            )
-            .context("Failed to import legacy scanned_files rows")?;
-        }
-        if sqlite::table_exists(tx, "legacy", "file_hashes")? {
-            tx.execute(
+/// Copy `scanned_files` and `file_hashes` rows from an attached `legacy` database into `main`.
+fn import_legacy_media_tables(tx: &Transaction<'_>) -> Result<()> {
+    if sqlite::table_exists(tx, "legacy", "scanned_files")? {
+        let has_bit_depth = sqlite::column_exists(tx, "legacy", "scanned_files", "bit_depth")?;
+        let has_mtime_ns = sqlite::column_exists(tx, "legacy", "scanned_files", "modified_time_ns")?;
+        let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
+        let mtime_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
+        tx.execute(
+            &format!(
                 r"
-                INSERT OR IGNORE INTO main.file_hashes (
-                    full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time
+                INSERT OR IGNORE INTO main.scanned_files (
+                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
+                    coded_width, coded_height, rotation, frames_per_second, bit_depth,
+                    scanned_time, modified_time_ns
                 )
-                SELECT full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time
-                FROM legacy.file_hashes
-                ",
-                [],
+                SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
+                       width, height, 0, frames_per_second, {bit_depth_expr},
+                       scanned_time, {mtime_expr}
+                FROM legacy.scanned_files
+                "
+            ),
+            [],
+        )
+        .context("Failed to import legacy scanned_files rows")?;
+    }
+    if sqlite::table_exists(tx, "legacy", "file_hashes")? {
+        tx.execute(
+            r"
+            INSERT OR IGNORE INTO main.file_hashes (
+                full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time
             )
-            .context("Failed to import legacy file_hashes rows")?;
-        }
-        Ok(())
-    })
+            SELECT full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time
+            FROM legacy.file_hashes
+            ",
+            [],
+        )
+        .context("Failed to import legacy file_hashes rows")?;
+    }
+    Ok(())
 }
 
 /// Current Unix timestamp in seconds.
@@ -1120,5 +1151,157 @@ mod test_scan_cache_upsert {
 
         assert_eq!(cache.batch_upsert(&[(first, &info), (second, &info)]).unwrap(), 0);
         assert!(cache.get_all().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_scan_cache_bugfixes {
+    use super::*;
+
+    #[test]
+    fn remove_cached_path_also_deletes_matching_pending_files_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cli-tools.db");
+        let deleted = Path::new("/videos/deleted.mkv");
+        let kept = Path::new("/videos/kept.mkv");
+
+        let info = VideoInfo {
+            size_bytes: Some(1_000_000),
+            resolution: Resolution::from_options(Some(1920), Some(1080)),
+            coded_resolution: Resolution::from_options(Some(1920), Some(1080)),
+            rotation: None,
+            duration: Some(60.0),
+            codec: Some("h264".to_string()),
+            bitrate_kbps: Some(4000),
+            frames_per_second: Some(24.0),
+            bit_depth: Some(8),
+        };
+        let hash = CachedFileHash {
+            size_bytes: 1_000_000,
+            modified_time_ns: 99,
+            blake3_hash: "feedface".to_string(),
+        };
+
+        let mut cache = ScanCache::open_at(&db_path).unwrap();
+        cache.batch_upsert(&[(deleted, &info), (kept, &info)]).unwrap();
+        cache.batch_upsert_hashes(&[(deleted, &hash), (kept, &hash)]).unwrap();
+
+        // Removing when pending_files table does not exist yet must succeed cleanly.
+        cache.remove_cached_path(Path::new("/videos/nonexistent.mkv")).unwrap();
+
+        cache
+            .connection
+            .execute_batch(
+                r"
+                CREATE TABLE pending_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE
+                );
+                INSERT INTO pending_files (full_path) VALUES ('/videos/deleted.mkv'), ('/videos/kept.mkv');
+                ",
+            )
+            .unwrap();
+
+        cache.remove_cached_path(deleted).unwrap();
+
+        assert!(!cache.get_all().unwrap().contains_key("/videos/deleted.mkv"));
+        assert!(!cache.get_all_hashes().unwrap().contains_key("/videos/deleted.mkv"));
+
+        let deleted_pending: i64 = cache
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM pending_files WHERE full_path = '/videos/deleted.mkv'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let kept_pending: i64 = cache
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM pending_files WHERE full_path = '/videos/kept.mkv'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_pending, 0);
+        assert_eq!(kept_pending, 1);
+    }
+
+    #[test]
+    fn legacy_import_prunes_invalid_fps_and_retries_after_failed_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("vconvert.db");
+        let unified_path = dir.path().join("cli-tools.db");
+
+        // Write a corrupt legacy database so the initial open fails during legacy import.
+        std::fs::write(&legacy_path, b"not a valid sqlite database").unwrap();
+        assert!(
+            ScanCache::open_at(&unified_path).is_err(),
+            "corrupt legacy vconvert.db should fail schema initialization"
+        );
+
+        // Also verify rollback when ATTACH succeeds and the in-transaction SELECT fails.
+        std::fs::remove_file(&legacy_path).unwrap();
+        let broken_schema_conn = sqlite::open_at(&legacy_path).unwrap();
+        broken_schema_conn
+            .execute_batch("CREATE TABLE scanned_files (id INTEGER PRIMARY KEY, full_path TEXT NOT NULL);")
+            .unwrap();
+        drop(broken_schema_conn);
+        assert!(
+            ScanCache::open_at(&unified_path).is_err(),
+            "broken legacy scanned_files schema should roll back migration"
+        );
+
+        // Replace with a valid legacy database containing both valid and out-of-range FPS rows.
+        std::fs::remove_file(&legacy_path).unwrap();
+        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        legacy_conn
+            .execute_batch(
+                r"
+                CREATE TABLE scanned_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE,
+                    size_bytes INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    bitrate_kbps INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    frames_per_second REAL NOT NULL,
+                    bit_depth INTEGER NOT NULL DEFAULT 8,
+                    scanned_time INTEGER NOT NULL,
+                    modified_time_ns INTEGER NOT NULL DEFAULT 123
+                );
+                INSERT INTO scanned_files (
+                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
+                    frames_per_second, bit_depth, scanned_time, modified_time_ns
+                ) VALUES
+                    ('/videos/valid.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 24.0, 10, 100, 123),
+                    ('/videos/zero_fps.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 0.0, 10, 100, 123),
+                    ('/videos/too_slow.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 0.5, 10, 100, 123),
+                    ('/videos/too_fast.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 1000.0, 10, 100, 123);
+                ",
+            )
+            .unwrap();
+        drop(legacy_conn);
+
+        let cache = ScanCache::open_at(&unified_path).unwrap();
+        let videos = cache.get_all().unwrap();
+        assert!(
+            videos.contains_key("/videos/valid.mkv"),
+            "retry after failed legacy import must import valid rows"
+        );
+        assert!(
+            videos.contains_key("/videos/zero_fps.mkv"),
+            "unknown 0.0 fps rows must be preserved"
+        );
+        assert!(
+            !videos.contains_key("/videos/too_slow.mkv"),
+            "imported sub-1fps legacy rows must be pruned by v2 cleanup"
+        );
+        assert!(
+            !videos.contains_key("/videos/too_fast.mkv"),
+            "imported >240fps legacy rows must be pruned by v2 cleanup"
+        );
     }
 }
