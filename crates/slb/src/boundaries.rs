@@ -80,7 +80,7 @@ const CLAUSE_PAIRS: &[(&str, &str)] = &[
 pub(super) const PHRASE_CONJUNCTIONS: &[&str] = &["and", "or", "but", "nor"];
 
 /// Words that clearly leave a clause unfinished when they end a line.
-const DANGLING_WORDS: &[&str] = &[
+pub(super) const DANGLING_WORDS: &[&str] = &[
     "the", "a", "an", "of", "to", "in", "on", "for", "with", "by", "from", "at", "into", "and", "or", "but", "is",
     "are", "be", "was", "were", "that", "which", "this", "these", "those", "its", "their", "as", "not", "no", "any",
     "all", "each", "every", "same", "than", "very", "more", "most",
