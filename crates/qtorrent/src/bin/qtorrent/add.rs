@@ -7,11 +7,12 @@
 //! and the interactive questions live in `prompt`.
 
 mod display;
+mod pending_state;
 mod printer;
 mod prompt;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use colored::Colorize;
@@ -24,12 +25,14 @@ use crate::QtorrentArgs;
 use crate::client;
 use crate::config::Config;
 
+use pending_state::{PendingSetupStage, PendingSetupStore, PendingTorrentSetup, server_key};
 use printer::EventPrinter;
 
 /// Main handler for adding torrents to qBittorrent.
 pub struct QTorrent {
     config: Config,
     names: NameSuggester,
+    pending_state_path: Option<PathBuf>,
 }
 
 impl QTorrent {
@@ -52,7 +55,18 @@ impl QTorrent {
     /// Create a `QTorrent` from a finished config and an optional dots formatting config.
     fn from_config(config: Config, dot_rename: Option<DotRenameConfig>) -> Self {
         let names = NameSuggester::new(config.naming.clone(), dot_rename);
-        Self { config, names }
+        Self {
+            config,
+            names,
+            pending_state_path: None,
+        }
+    }
+
+    /// Override the persistent pending-setup state file path for isolated tests.
+    #[cfg(test)]
+    fn with_pending_state_path(mut self, path: PathBuf) -> Self {
+        self.pending_state_path = Some(path);
+        self
     }
 
     /// Run the main workflow to add torrents.
@@ -124,6 +138,8 @@ impl QTorrent {
         let mut client = client::connect(&self.config.connection, self.config.verbose).await?;
         let adder = TorrentAdder::new(&client, &self.config.add_options, &self.names);
         let mut printer = EventPrinter::new(self.config.verbose);
+        let server = server_key(&self.config.connection.host, self.config.connection.port);
+        let mut pending_store = PendingSetupStore::load(self.pending_state_path.as_deref());
 
         // Get the list of existing torrents to check for duplicates
         let mut existing_torrents: HashMap<_, _> = client
@@ -172,6 +188,48 @@ impl QTorrent {
                     stats.inc_skipped();
                     continue;
                 };
+
+                if let Some(pending) = pending_store.get(&server, &info_hash).cloned() {
+                    println!(
+                        "  {} Resuming unfinished filtered setup in qBittorrent for: {}",
+                        "↻".cyan(),
+                        existing_name.cyan()
+                    );
+                    let verify_priorities = pending.stage == PendingSetupStage::VerifyPriorities;
+                    let start_torrent = !pending.keep_paused;
+                    let resume_result = adder
+                        .resume_filtered_setup(
+                            &info_hash,
+                            &pending.excluded_indices,
+                            verify_priorities,
+                            start_torrent,
+                            &mut printer,
+                        )
+                        .await;
+                    let progress = printer.take_progress();
+                    match resume_result {
+                        Ok(()) => {
+                            pending_store.remove(&server, &info_hash);
+                            stats.inc_success(info.included_size);
+                            if let Some(directory) = downloaded_directory.as_deref() {
+                                move_torrent_file(&torrent_path, directory, index_changes);
+                            }
+                        }
+                        Err(error) => {
+                            if verify_priorities && progress.priorities_verified {
+                                pending_store.upsert(PendingTorrentSetup {
+                                    stage: PendingSetupStage::StartTorrent,
+                                    ..pending
+                                });
+                            }
+                            existing_torrents.insert(info_hash, None);
+                            stats.inc_error();
+                            cli_tools_common::print_error!("{error}");
+                        }
+                    }
+                    continue;
+                }
+
                 println!(
                     "  {} Already exists in qBittorrent as: {}",
                     "⊘".yellow(),
@@ -211,6 +269,9 @@ impl QTorrent {
                 continue;
             }
 
+            // If a torrent was removed from qBittorrent externally, clear any stale pending setup record.
+            pending_store.remove(&server, &info_hash);
+
             let add_confirmed_by_collision = if let Some(existing) = downloaded_collision.as_deref() {
                 if !confirm_collision(existing, "Add anyway?")? {
                     println!("{}", "Skipped.".yellow());
@@ -248,18 +309,35 @@ impl QTorrent {
             }
 
             let display_name = info.display_name().into_owned();
+            let excluded_indices = info.excluded_indices.clone();
             let add_result = adder.add(info, &mut printer).await;
-            if printer.take_add_acknowledged() {
-                existing_torrents.insert(info_hash, add_result.is_ok().then_some(display_name));
+            let progress = printer.take_progress();
+            if progress.add_acknowledged {
+                existing_torrents.insert(info_hash.clone(), add_result.is_ok().then_some(display_name));
             }
             match add_result {
                 Ok(size) => {
+                    pending_store.remove(&server, &info_hash);
                     stats.inc_success(size);
                     if let Some(directory) = downloaded_directory.as_deref() {
                         move_torrent_file(&torrent_path, directory, index_changes);
                     }
                 }
                 Err(error) => {
+                    if progress.add_acknowledged && !excluded_indices.is_empty() {
+                        let stage = if progress.priorities_verified {
+                            PendingSetupStage::StartTorrent
+                        } else {
+                            PendingSetupStage::VerifyPriorities
+                        };
+                        pending_store.upsert(PendingTorrentSetup {
+                            server: server.clone(),
+                            info_hash,
+                            excluded_indices,
+                            keep_paused: self.config.add_options.paused,
+                            stage,
+                        });
+                    }
                     stats.inc_error();
                     cli_tools_common::print_error!("{error}");
                 }
@@ -396,6 +474,8 @@ fn update_filefind_index(changes: &[cli_tools_common::PathChange]) {
 #[cfg(test)]
 mod test_add_workflow {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use clap::Parser;
     use serde_bytes::ByteBuf;
@@ -758,6 +838,184 @@ mod test_add_workflow {
 
         assert!(credentials_error.to_string().contains("credentials not configured"));
         assert!(empty_error.to_string().contains("No torrent files found"));
+    }
+
+    /// Stateful loopback mock tracking filtered-add retries across invocations.
+    struct FilteredRetryHarness {
+        directory: TorrentDirectory,
+        port: u16,
+        fail_files: Arc<AtomicBool>,
+        fail_start: Arc<AtomicBool>,
+        add_count: Arc<AtomicUsize>,
+        prio_count: Arc<AtomicUsize>,
+        start_count: Arc<AtomicUsize>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl FilteredRetryHarness {
+        async fn start(release_name: &str) -> Result<Self> {
+            let directory = TorrentDirectory::new();
+            let mut torrent = Torrent::from_buffer(&std::fs::read(&directory.torrent_path)?)?;
+            torrent.info.name = Some(release_name.to_owned());
+            torrent.info.length = None;
+            torrent.info.files = Some(vec![
+                cli_tools_qtorrent::torrent::File {
+                    length: 1_000_000,
+                    path: vec!["movie.mp4".to_owned()],
+                    ..Default::default()
+                },
+                cli_tools_qtorrent::torrent::File {
+                    length: 10_000,
+                    path: vec!["cover.jpg".to_owned()],
+                    ..Default::default()
+                },
+            ]);
+            std::fs::write(&directory.torrent_path, serde_bencode::to_bytes(&torrent)?)?;
+            let list_after_add = torrent_list_with(&directory.info_hash());
+            let files_json = format!(
+                r#"[{{"index":0,"name":"{release_name}/movie.mp4","priority":1,"size":1000000}},{{"index":1,"name":"{release_name}/cover.jpg","priority":0,"size":10000}}]"#
+            );
+
+            let added = Arc::new(AtomicBool::new(false));
+            let fail_files = Arc::new(AtomicBool::new(true));
+            let fail_start = Arc::new(AtomicBool::new(false));
+            let add_count = Arc::new(AtomicUsize::new(0));
+            let prio_count = Arc::new(AtomicUsize::new(0));
+            let start_count = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+            let port = crate::test_server::serve_with(session_routes("[]".to_owned()), {
+                let added = Arc::clone(&added);
+                let fail_files = Arc::clone(&fail_files);
+                let fail_start = Arc::clone(&fail_start);
+                let add_count = Arc::clone(&add_count);
+                let prio_count = Arc::clone(&prio_count);
+                let start_count = Arc::clone(&start_count);
+                let events = Arc::clone(&events);
+                move |request| {
+                    if request.starts_with("GET /api/v2/torrents/info") {
+                        let body = if added.load(Ordering::SeqCst) {
+                            list_after_add.clone()
+                        } else {
+                            "[]".to_owned()
+                        };
+                        return Some(route("/api/v2/torrents/info", 200, body));
+                    }
+                    if request.starts_with("POST /api/v2/torrents/add ") {
+                        add_count.fetch_add(1, Ordering::SeqCst);
+                        added.store(true, Ordering::SeqCst);
+                        events.lock().unwrap().push("add");
+                        return Some(route("/api/v2/torrents/add", 200, "Ok."));
+                    }
+                    if request.starts_with("POST /api/v2/torrents/filePrio") {
+                        prio_count.fetch_add(1, Ordering::SeqCst);
+                        events.lock().unwrap().push("filePrio");
+                        return Some(route("/api/v2/torrents/filePrio", 200, ""));
+                    }
+                    if request.starts_with("GET /api/v2/torrents/files") {
+                        events.lock().unwrap().push("files");
+                        return Some(if fail_files.load(Ordering::SeqCst) {
+                            route("/api/v2/torrents/files", 500, "")
+                        } else {
+                            route("/api/v2/torrents/files", 200, files_json.clone())
+                        });
+                    }
+                    if request.starts_with("POST /api/v2/torrents/start") {
+                        start_count.fetch_add(1, Ordering::SeqCst);
+                        events.lock().unwrap().push("start");
+                        return Some(if fail_start.load(Ordering::SeqCst) {
+                            route("/api/v2/torrents/start", 500, "")
+                        } else {
+                            route("/api/v2/torrents/start", 200, "")
+                        });
+                    }
+                    None
+                }
+            })
+            .await;
+
+            Ok(Self {
+                directory,
+                port,
+                fail_files,
+                fail_start,
+                add_count,
+                prio_count,
+                start_count,
+                events,
+            })
+        }
+
+        fn state_path(&self) -> PathBuf {
+            self.directory.root.join("pending-setup.json")
+        }
+
+        fn app(&self, extra: &[&str]) -> QTorrent {
+            connected_qtorrent(&self.directory, self.port, extra).with_pending_state_path(self.state_path())
+        }
+    }
+
+    #[tokio::test]
+    async fn resumes_unfinished_filtered_add_across_runs_without_resubmitting_or_prematurely_archiving() -> Result<()> {
+        let harness = FilteredRetryHarness::start("Release").await?;
+        harness.fail_start.store(true, Ordering::SeqCst);
+
+        // Run 1: add is acknowledged, then priority verification fails. Input stays in place.
+        assert!(harness.app(&[]).run().await.is_err());
+        assert_eq!(harness.add_count.load(Ordering::SeqCst), 1);
+        assert!(harness.directory.torrent_path.is_file());
+        assert!(!harness.directory.moved_torrent_path().exists());
+
+        // Run 2: priority verification succeeds, then start fails. Must not resubmit or archive yet.
+        harness.fail_files.store(false, Ordering::SeqCst);
+        assert!(harness.app(&[]).run().await.is_err());
+        assert_eq!(harness.add_count.load(Ordering::SeqCst), 1);
+        assert!(harness.prio_count.load(Ordering::SeqCst) >= 1);
+        assert_eq!(harness.start_count.load(Ordering::SeqCst), 1);
+        let run2_events = harness.events.lock().unwrap().clone();
+        let last_file_prio = run2_events.iter().rposition(|event| *event == "filePrio").unwrap();
+        let first_start = run2_events.iter().position(|event| *event == "start").unwrap();
+        assert!(last_file_prio < first_start, "events: {run2_events:?}");
+        assert!(harness.directory.torrent_path.is_file());
+        assert!(!harness.directory.moved_torrent_path().exists());
+        let prio_after_run_2 = harness.prio_count.load(Ordering::SeqCst);
+
+        // Run 3: start succeeds without re-running filePrio or add, and archives the input file.
+        harness.fail_start.store(false, Ordering::SeqCst);
+        harness.app(&[]).run().await?;
+        assert_eq!(harness.add_count.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.prio_count.load(Ordering::SeqCst), prio_after_run_2);
+        assert_eq!(harness.start_count.load(Ordering::SeqCst), 2);
+        assert!(!harness.directory.torrent_path.exists());
+        assert!(harness.directory.moved_torrent_path().is_file());
+        assert!(!harness.state_path().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resumed_paused_filtered_add_respects_original_paused_intent_and_ignores_ordinary_duplicates() -> Result<()>
+    {
+        let harness = FilteredRetryHarness::start("PausedRelease").await?;
+
+        // Run 1 with --paused fails priority verification.
+        assert!(harness.app(&["--paused"]).run().await.is_err());
+        assert!(harness.directory.torrent_path.is_file());
+
+        // Run 2 without --paused still honors the original paused intent: verifies priorities, never starts, archives.
+        harness.fail_files.store(false, Ordering::SeqCst);
+        harness.app(&[]).run().await?;
+        assert!(harness.prio_count.load(Ordering::SeqCst) >= 1);
+        assert_eq!(harness.start_count.load(Ordering::SeqCst), 0);
+        assert!(harness.directory.moved_torrent_path().is_file());
+
+        // Ordinary duplicate (no pending record): must not receive filePrio or start requests.
+        let prio_before_duplicate = harness.prio_count.load(Ordering::SeqCst);
+        std::fs::copy(harness.directory.moved_torrent_path(), &harness.directory.torrent_path)?;
+        std::fs::remove_file(harness.directory.moved_torrent_path())?;
+        harness.app(&[]).run().await?;
+        assert_eq!(harness.prio_count.load(Ordering::SeqCst), prio_before_duplicate);
+        assert_eq!(harness.start_count.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 }
 
