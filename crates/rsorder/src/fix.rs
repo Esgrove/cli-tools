@@ -33,6 +33,20 @@ struct Piece<'source> {
 /// # Errors
 /// Returns an error if an item shares a line with the item before it, which the pieces cannot represent.
 pub fn render_region(source: &str, region: &Region, newline: &str) -> Result<String> {
+    if !region_own_order_needs_change(region) {
+        let mut output = String::with_capacity(region.end.saturating_sub(region.start));
+        let mut cursor = region.start;
+        for unit in &region.units {
+            for nested in &unit.nested {
+                output.push_str(slice(source, cursor..nested.start)?);
+                output.push_str(&render_region(source, nested, newline)?);
+                cursor = nested.end;
+            }
+        }
+        output.push_str(slice(source, cursor..region.end)?);
+        return Ok(output);
+    }
+
     let prefix_end = if starts_line(source, region.start) {
         region.start
     } else {
@@ -171,6 +185,24 @@ fn unit_piece<'source>(
     })
 }
 
+/// Return whether the units directly inside `region` are out of order and require moving.
+fn region_own_order_needs_change(region: &Region) -> bool {
+    let mut previous_key: Option<SortKey> = None;
+    for unit in &region.units {
+        match unit.placement {
+            Placement::Barrier => previous_key = None,
+            Placement::FollowPrevious => {}
+            Placement::Ranked(key) => {
+                if previous_key.is_some_and(|previous| key < previous) {
+                    return true;
+                }
+                previous_key = Some(key);
+            }
+        }
+    }
+    false
+}
+
 /// Return the piece indices in their sorted order, keeping barriers in place.
 fn sorted_order(pieces: &[Piece<'_>]) -> Vec<usize> {
     let mut run = 0_usize;
@@ -268,6 +300,22 @@ mod test_fix_source {
     #[test]
     fn an_ordered_file_needs_no_fix() {
         assert_eq!(fix_source("const A: u8 = 1;\n\npub fn entry() {}\n").unwrap(), None);
+    }
+
+    #[test]
+    fn unchanged_one_line_nested_region_does_not_block_outer_fix() {
+        let code = "mod nested { fn local() {} }\nfn helper() {}\npub fn entry() {}\n";
+        let result = fixed(code);
+        assert_eq!(
+            result,
+            "mod nested { fn local() {} }\n\npub fn entry() {}\n\nfn helper() {}\n"
+        );
+        assert_eq!(fix_source(&result).unwrap(), None);
+
+        let one_line_impl = "struct Thing;\nimpl Thing { fn local(&self) {} }\nfn helper() {}\npub fn entry() {}\n";
+        let fixed_impl = fixed(one_line_impl);
+        assert!(fixed_impl.contains("impl Thing { fn local(&self) {} }"), "{fixed_impl}");
+        assert_eq!(fix_source(&fixed_impl).unwrap(), None);
     }
 
     #[test]
