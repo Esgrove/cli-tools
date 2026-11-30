@@ -235,8 +235,7 @@ impl MftScanner {
         debug!("Read {} MFT entries", mft_entries.len());
 
         // Resolve full paths, dropping ignored and filtered out entries before reading file sizes
-        let lowercase_filters: Vec<String> = path_filters.iter().map(|filter| filter.to_lowercase()).collect();
-        let file_entries = self.resolve_entries(&mft_entries, &lowercase_filters, Self::get_file_size);
+        let file_entries = self.resolve_entries(&mft_entries, path_filters, Self::get_file_size);
         debug!("Resolved {} file entries with paths", file_entries.len());
 
         if path_filters.is_empty() {
@@ -377,16 +376,17 @@ impl MftScanner {
     /// Resolve full paths for all MFT entries and build the file entries to index.
     ///
     /// Entries under an ignored path such as the recycle bin are dropped,
-    /// and so are entries outside `lowercase_filters` when it is not empty.
-    /// The filters are lowercase path prefixes matched against the lowercased full path.
+    /// and so are entries outside `path_filters` when it is not empty.
+    /// Filters are normalized to lowercase backslash prefixes matched on a path component boundary.
     /// `file_size` is only called for the files that are kept.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn resolve_entries(
         &self,
         mft_entries: &[MftEntry],
-        lowercase_filters: &[String],
+        path_filters: &[String],
         file_size: impl Fn(&str) -> u64,
     ) -> Vec<FileEntry> {
+        let normalized_filters = normalize_path_filters(path_filters);
         // Build a map of file reference -> entry for path resolution
         let mut ref_to_entry: HashMap<u64, &MftEntry> = HashMap::with_capacity(mft_entries.len());
         for entry in mft_entries {
@@ -418,11 +418,11 @@ impl MftScanner {
                 continue;
             }
 
-            if !lowercase_filters.is_empty() {
+            if !path_filters.is_empty() {
                 let lowercase_path = full_path.to_lowercase();
-                if !lowercase_filters
+                if !normalized_filters
                     .iter()
-                    .any(|filter| lowercase_path.starts_with(filter.as_str()))
+                    .any(|filter| matches_normalized_filter(&lowercase_path, filter))
                 {
                     continue;
                 }
@@ -873,6 +873,25 @@ fn join_drive_path(drive_letter: char, ancestor_path: &str, name: &str) -> Strin
     }
     full_path.push_str(name);
     full_path
+}
+
+/// Normalize MFT path filters to lowercase backslash prefixes without trailing separators.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_path_filters(path_filters: &[String]) -> Vec<String> {
+    path_filters
+        .iter()
+        .map(|filter| filter.replace('/', "\\").trim_end_matches('\\').to_lowercase())
+        .filter(|filter| !filter.is_empty())
+        .collect()
+}
+
+/// Return whether `lowercase_path` matches a normalized MFT path filter on a component boundary.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn matches_normalized_filter(lowercase_path: &str, normalized_filter: &str) -> bool {
+    lowercase_path == normalized_filter
+        || lowercase_path
+            .strip_prefix(normalized_filter)
+            .is_some_and(|remainder| remainder.starts_with('\\'))
 }
 
 #[cfg(test)]
@@ -2142,10 +2161,10 @@ mod test_resolve_entries {
     }
 
     #[test]
-    fn filter_is_a_plain_prefix_match() {
+    fn filter_matches_on_component_boundary() {
         let entries = vec![make_entry(30, 5, "Users", true), make_entry(31, 5, "UsersBackup", true)];
         let (resolved, _) = resolve_recording_sizes('C', &entries, &["C:\\Users"]);
-        assert_eq!(paths(&resolved), vec!["C:\\Users", "C:\\UsersBackup"]);
+        assert_eq!(paths(&resolved), vec!["C:\\Users"]);
     }
 
     #[test]
@@ -2723,5 +2742,53 @@ mod test_collect_enumeration {
         .unwrap();
         let header = fixture_buffers(MFT_ENUM_PHOTO_DRIVE)[0][..8].try_into().unwrap();
         assert_eq!(starts, [0, u64::from_le_bytes(header)]);
+    }
+}
+
+#[cfg(test)]
+mod test_path_filter_boundaries {
+    use super::tests::{make_entry, make_test_scanner};
+    use super::*;
+
+    fn sample_entries() -> Vec<MftEntry> {
+        vec![
+            make_entry(30, 5, "Users", true),
+            make_entry(31, 30, "Alice", true),
+            make_entry(32, 31, "notes.txt", false),
+            make_entry(40, 5, "UsersBackup", true),
+            make_entry(41, 40, "secret.txt", false),
+        ]
+    }
+
+    #[test]
+    fn path_filter_enforces_component_boundary() {
+        let scanner = make_test_scanner('C');
+        let entries = sample_entries();
+        let filters = vec!["c:\\users".to_string()];
+
+        let resolved = scanner.resolve_entries(&entries, &filters, |_| 1);
+        let paths: Vec<&str> = resolved.iter().map(|entry| entry.full_path.as_str()).collect();
+
+        assert_eq!(
+            paths,
+            vec!["C:\\Users", "C:\\Users\\Alice", "C:\\Users\\Alice\\notes.txt"]
+        );
+    }
+
+    #[test]
+    fn path_filter_normalizes_forward_and_trailing_slashes() {
+        let scanner = make_test_scanner('C');
+        let entries = sample_entries();
+
+        for raw_filter in ["C:/Users", "C:/Users/", "C:\\Users\\"] {
+            let filters = vec![raw_filter.to_string()];
+            let resolved = scanner.resolve_entries(&entries, &filters, |_| 1);
+            let paths: Vec<&str> = resolved.iter().map(|entry| entry.full_path.as_str()).collect();
+            assert_eq!(
+                paths,
+                vec!["C:\\Users", "C:\\Users\\Alice", "C:\\Users\\Alice\\notes.txt"],
+                "filter {raw_filter:?} should match C:\\Users subtree without sibling prefixes"
+            );
+        }
     }
 }
