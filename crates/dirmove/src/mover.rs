@@ -1320,3 +1320,88 @@ mod test_already_in_place_before_skip {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod test_mover_mutation_gaps {
+    use super::*;
+    use cli_tools_common::TargetReservations;
+    use cli_tools_common::test_support::TempTree;
+
+    #[derive(Default)]
+    struct ProgressAndEventRecorder {
+        progress_bytes: u64,
+        rename_failed: bool,
+        duplicate_targets: usize,
+    }
+
+    impl MoveObserver for ProgressAndEventRecorder {
+        fn on_event(&mut self, event: MoveEvent<'_>) {
+            match event {
+                MoveEvent::RenameFailed { .. } => self.rename_failed = true,
+                MoveEvent::DuplicateName(_) => self.duplicate_targets += 1,
+                _ => {}
+            }
+        }
+
+        fn on_progress(&mut self, bytes: u64) {
+            self.progress_bytes += bytes;
+        }
+    }
+
+    #[test]
+    fn preview_file_moves_with_reservations_records_moves_and_duplicate_targets() {
+        let tree = TempTree::new();
+        tree.file_with("first/clip.mp4", "one");
+        tree.file_with("second/clip.mp4", "two");
+        tree.dir("dest");
+
+        let mut reservations = TargetReservations::new();
+        let mut recorder = ProgressAndEventRecorder::default();
+        let report = preview_file_moves_with_reservations(
+            &tree.join("dest"),
+            &[tree.join("first/clip.mp4"), tree.join("second/clip.mp4")],
+            false,
+            &mut reservations,
+            &mut recorder,
+        )
+        .unwrap();
+
+        assert_eq!(report.moved_count(), 1);
+        assert_eq!(report.skipped_files.len(), 1);
+        assert_eq!(recorder.duplicate_targets, 1);
+        assert!(tree.exists("first/clip.mp4"));
+        assert!(tree.exists("second/clip.mp4"));
+    }
+
+    #[test]
+    fn failed_rename_emits_rename_failed_and_advances_progress_for_non_empty_file() {
+        let tree = TempTree::new();
+        tree.file_with("src/item.mp4", "payload");
+        tree.dir("dest/item.mp4");
+
+        let mut direct_recorder = ProgressAndEventRecorder::default();
+        assert!(
+            move_single_file(
+                &tree.join("src/item.mp4"),
+                &tree.join("dest/item.mp4"),
+                7,
+                true,
+                &mut direct_recorder,
+            )
+            .is_err()
+        );
+        assert!(direct_recorder.rename_failed);
+
+        let mut batch_recorder = ProgressAndEventRecorder::default();
+        let report = move_files_to_target_dir(
+            &tree.join("dest"),
+            &[tree.join("src/item.mp4")],
+            true,
+            &mut batch_recorder,
+        )
+        .unwrap();
+
+        assert_eq!(report.failed_files.len(), 1);
+        assert_eq!(batch_recorder.progress_bytes, 7);
+    }
+}
