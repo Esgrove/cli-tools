@@ -798,12 +798,31 @@ impl Database {
     }
 
     /// Initialize shared media cache, active locks, and `pending_files` schemas via versioned migrations.
+    ///
+    /// Legacy `pending_files` rows are imported inside the initial migration transaction
+    /// so a failed import rolls back cleanly instead of recording the schema version as initialized.
     fn initialize_with_legacy(&mut self, legacy_vconvert_db: Option<&Path>) -> Result<()> {
         cli_tools_db::locks::ensure_schema(&mut self.connection)?;
         ensure_media_cache_schema(&mut self.connection, legacy_vconvert_db)?;
 
-        let was_uninitialized = sqlite::current_component_version(&self.connection, PENDING_COMPONENT)? == 0;
-        sqlite::migrate_component(
+        let initial_version = sqlite::current_component_version(&self.connection, PENDING_COMPONENT)?;
+        if initial_version >= PENDING_SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        let attached_legacy = if initial_version == 0
+            && let Some(legacy_path) = legacy_vconvert_db
+            && let Some(legacy_str) = legacy_path.to_str()
+        {
+            self.connection
+                .execute("ATTACH DATABASE ?1 AS legacy", params![legacy_str])
+                .with_context(|| format!("Failed to attach legacy database {}", legacy_path.display()))?;
+            true
+        } else {
+            false
+        };
+
+        let migration_result = sqlite::migrate_component(
             &mut self.connection,
             PENDING_COMPONENT,
             PENDING_SCHEMA_VERSION,
@@ -853,6 +872,9 @@ impl Database {
                     sqlite::add_column_if_missing(tx, "pending_files", "movie_mode", "INTEGER NOT NULL DEFAULT 0")?;
                     sqlite::add_column_if_missing(tx, "pending_files", "claimed_by", "TEXT")?;
                     sqlite::add_column_if_missing(tx, "pending_files", "claimed_at", "INTEGER")?;
+                    if attached_legacy && current_version == 0 {
+                        import_attached_legacy_pending_files(tx)?;
+                    }
                     tx.execute_batch(
                         "DELETE FROM pending_files WHERE frames_per_second < 1.0 OR frames_per_second > 240.0;",
                     )
@@ -860,13 +882,16 @@ impl Database {
                 }
                 Ok(())
             },
-        )?;
+        );
 
-        if was_uninitialized && let Some(legacy_path) = legacy_vconvert_db {
-            import_legacy_pending_files(&mut self.connection, legacy_path)?;
+        if attached_legacy {
+            let detach_result = self.connection.execute("DETACH DATABASE legacy", []);
+            migration_result?;
+            detach_result.context("Failed to detach legacy database")?;
+            return Ok(());
         }
 
-        Ok(())
+        migration_result
     }
 
     #[cfg(test)]
@@ -1129,39 +1154,37 @@ fn row_to_pending_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingFile>
     })
 }
 
-/// Copy `pending_files` rows from a legacy `vconvert.db` into `cli-tools.db`.
-fn import_legacy_pending_files(connection: &mut Connection, legacy_path: &Path) -> Result<()> {
-    sqlite::import_from_legacy_database(connection, legacy_path, |tx| {
-        if !sqlite::table_exists(tx, "legacy", "pending_files")? {
-            return Ok(());
-        }
-        let has_bit_depth = sqlite::column_exists(tx, "legacy", "pending_files", "bit_depth")?;
-        let has_mtime_ns = sqlite::column_exists(tx, "legacy", "pending_files", "modified_time_ns")?;
-        let has_disk_size = sqlite::column_exists(tx, "legacy", "pending_files", "disk_size_bytes")?;
-        let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
-        let mtime_ns_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
-        let disk_size_expr = if has_disk_size { "disk_size_bytes" } else { "NULL" };
-        tx.execute(
-            &format!(
-                r"
-                INSERT OR IGNORE INTO main.pending_files (
-                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                    frames_per_second, bit_depth, action, movie_mode, created_time,
-                    modified_time, modified_time_ns, disk_size_bytes
-                )
-                SELECT full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                       frames_per_second, {bit_depth_expr}, action,
-                       CASE WHEN action = 'subtitle_mux' THEN 1 ELSE 0 END,
-                       created_time, modified_time, {mtime_ns_expr}, {disk_size_expr}
-                FROM legacy.pending_files
-                WHERE frames_per_second >= 1.0 AND frames_per_second <= 240.0
-                "
-            ),
-            [],
-        )
-        .context("Failed to import legacy pending_files rows")?;
-        Ok(())
-    })
+/// Copy `pending_files` rows from an already-attached `legacy` database inside the initial migration transaction.
+fn import_attached_legacy_pending_files(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    if !sqlite::table_exists(tx, "legacy", "pending_files")? {
+        return Ok(());
+    }
+    let has_bit_depth = sqlite::column_exists(tx, "legacy", "pending_files", "bit_depth")?;
+    let has_mtime_ns = sqlite::column_exists(tx, "legacy", "pending_files", "modified_time_ns")?;
+    let has_disk_size = sqlite::column_exists(tx, "legacy", "pending_files", "disk_size_bytes")?;
+    let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
+    let mtime_ns_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
+    let disk_size_expr = if has_disk_size { "disk_size_bytes" } else { "NULL" };
+    tx.execute(
+        &format!(
+            r"
+            INSERT OR IGNORE INTO main.pending_files (
+                full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
+                frames_per_second, bit_depth, action, movie_mode, created_time,
+                modified_time, modified_time_ns, disk_size_bytes
+            )
+            SELECT full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
+                   frames_per_second, {bit_depth_expr}, action,
+                   CASE WHEN action = 'subtitle_mux' THEN 1 ELSE 0 END,
+                   created_time, modified_time, {mtime_ns_expr}, {disk_size_expr}
+            FROM legacy.pending_files
+            WHERE frames_per_second >= 1.0 AND frames_per_second <= 240.0
+            "
+        ),
+        [],
+    )
+    .context("Failed to import legacy pending_files rows")?;
+    Ok(())
 }
 
 /// Read modified time (seconds and nanoseconds) and disk size in a single `stat()` call.
@@ -3202,6 +3225,84 @@ mod test_unified_db_and_leasing {
         assert_eq!(row.bit_depth, 10);
         assert_eq!(row.action, PendingAction::Convert);
         assert!(legacy_path.is_file());
+    }
+
+    #[test]
+    fn failed_legacy_pending_import_rolls_back_schema_version_and_retries_once_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("vconvert.db");
+        let unified_path = dir.path().join("cli-tools.db");
+
+        // Create a legacy database whose pending_files table is malformed (missing required columns).
+        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        legacy_conn
+            .execute_batch("CREATE TABLE pending_files (id INTEGER PRIMARY KEY, full_path TEXT NOT NULL);")
+            .unwrap();
+        drop(legacy_conn);
+
+        assert!(
+            Database::open_at(&unified_path).is_err(),
+            "opening with a broken legacy pending_files schema should fail"
+        );
+        let check_conn = sqlite::open_at(&unified_path).unwrap();
+        assert_eq!(
+            sqlite::current_component_version(&check_conn, PENDING_COMPONENT).unwrap(),
+            0,
+            "failed legacy import must not mark pending schema as initialized"
+        );
+        drop(check_conn);
+
+        // Repair the legacy database and reopen.
+        // The pending row must now import.
+        std::fs::remove_file(&legacy_path).unwrap();
+        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        legacy_conn
+            .execute_batch(
+                r"
+                CREATE TABLE pending_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE,
+                    extension TEXT NOT NULL,
+                    codec TEXT NOT NULL,
+                    bitrate_kbps INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    frames_per_second REAL NOT NULL,
+                    bit_depth INTEGER NOT NULL DEFAULT 10,
+                    action TEXT NOT NULL,
+                    created_time INTEGER NOT NULL,
+                    modified_time INTEGER
+                );
+                INSERT INTO pending_files (
+                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
+                    frames_per_second, bit_depth, action, created_time
+                ) VALUES ('/legacy/repaired.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100);
+                ",
+            )
+            .unwrap();
+        drop(legacy_conn);
+
+        let db = Database::open_at(&unified_path).unwrap();
+        let row = db
+            .get_pending_file(Path::new("/legacy/repaired.mkv"))
+            .unwrap()
+            .expect("repaired legacy pending row should import on retry");
+        assert_eq!(row.bit_depth, 10);
+
+        // Removing the imported row and reopening must not re-import it from the legacy file.
+        db.remove_pending_file(Path::new("/legacy/repaired.mkv")).unwrap();
+        drop(db);
+
+        let reopened = Database::open_at(&unified_path).unwrap();
+        assert!(
+            reopened
+                .get_pending_file(Path::new("/legacy/repaired.mkv"))
+                .unwrap()
+                .is_none(),
+            "already-initialized database must not re-import removed legacy rows"
+        );
     }
 }
 
