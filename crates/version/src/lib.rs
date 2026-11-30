@@ -112,13 +112,24 @@ mod test_version_info {
         );
     }
 
+    /// Check whether a commit string is empty or a valid short hexadecimal SHA.
+    fn is_valid_short_commit(commit: &str) -> bool {
+        commit.is_empty() || (commit.len() >= 8 && commit.chars().all(|character| character.is_ascii_hexdigit()))
+    }
+
     #[test]
     fn commit_is_short_hex_or_empty() {
-        assert!(
-            GIT_COMMIT.is_empty()
-                || (GIT_COMMIT.len() == 8 && GIT_COMMIT.chars().all(|character| character.is_ascii_hexdigit())),
-            "unexpected commit: {GIT_COMMIT}"
-        );
+        assert!(is_valid_short_commit(GIT_COMMIT), "unexpected commit: {GIT_COMMIT}");
+    }
+
+    #[test]
+    fn accepts_expanded_short_commit_hashes() {
+        assert!(is_valid_short_commit(""));
+        assert!(is_valid_short_commit("bb1888da"));
+        assert!(is_valid_short_commit("bb1888da9"));
+        assert!(is_valid_short_commit("bb1888da90ef"));
+        assert!(!is_valid_short_commit("bb1888d"));
+        assert!(!is_valid_short_commit("bb1888dg"));
     }
 
     #[test]
