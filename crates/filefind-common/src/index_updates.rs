@@ -125,6 +125,101 @@ impl IndexUpdater {
         report
     }
 
+    /// Apply a simultaneous batch of file moves (such as staged swaps or chains) in one transaction.
+    ///
+    /// Resolves aliased roots and destination scope up front, snapshots all indexed source rows before mutating,
+    /// and never inserts unindexed sources.
+    #[must_use]
+    pub fn apply_simultaneous_file_moves(&self, changes: &[PathChange]) -> IndexUpdateReport {
+        let mut report = IndexUpdateReport::default();
+        if changes.is_empty() {
+            return report;
+        }
+        let stored_roots = match self.collect_stored_roots() {
+            Ok(roots) => roots,
+            Err(error) => {
+                report.errors.push(format!("{error:#}"));
+                return report;
+            }
+        };
+
+        let mut resolved_moves = Vec::with_capacity(changes.len());
+        for change in changes {
+            let PathChange::Moved {
+                from,
+                to,
+                is_directory: false,
+            } = change
+            else {
+                report.errors.push(format!(
+                    "{}: Simultaneous file move batch only accepts file moves",
+                    change.source().display()
+                ));
+                return report;
+            };
+
+            let from_abs = match absolute_path_string(from) {
+                Ok(path) => path,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error:#}", from.display()));
+                    return report;
+                }
+            };
+            let to_abs = match absolute_path_string(to) {
+                Ok(path) => path,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error:#}", to.display()));
+                    return report;
+                }
+            };
+
+            let resolved_from = match self.find_indexed_entry(&from_abs, &stored_roots) {
+                Ok(Some(matched)) => matched.stored_path,
+                Ok(None) => resolve_destination_path(&from_abs, &stored_roots),
+                Err(error) => {
+                    report.errors.push(format!("{}: {error:#}", from.display()));
+                    return report;
+                }
+            };
+            let resolved_to = resolve_destination_path(&to_abs, &stored_roots);
+            let in_scope = match self.is_indexed_location(&resolved_to) {
+                Ok(in_scope) => in_scope,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error:#}", to.display()));
+                    return report;
+                }
+            };
+            let new_name = crate::scope::extract_entry_name(&resolved_to).to_string();
+            let (new_path, mft_reference) = if in_scope {
+                let reference = if self.database.is_on_ntfs_volume(&resolved_to).unwrap_or(false) {
+                    file_reference(Path::new(&resolved_to))
+                } else {
+                    None
+                };
+                (Some(resolved_to), reference)
+            } else {
+                (None, None)
+            };
+
+            resolved_moves.push(crate::SimultaneousFileMove {
+                old_path: resolved_from,
+                new_path,
+                new_name,
+                mft_reference,
+            });
+        }
+
+        match self.database.reconcile_simultaneous_file_moves(&resolved_moves) {
+            Ok(counts) => {
+                report.moved = counts.moved;
+                report.removed = counts.removed;
+                report.not_indexed = counts.not_indexed;
+            }
+            Err(error) => report.errors.push(format!("{error:#}")),
+        }
+        report
+    }
+
     /// Collect deduplicated volume mount points and configured roots in stored spelling.
     fn collect_stored_roots(&self) -> Result<Vec<String>> {
         let mut seen = HashSet::new();
@@ -342,6 +437,20 @@ pub fn update_default_index(changes: &[PathChange]) -> Vec<String> {
         return Vec::new();
     }
     update_index_with_config(&UserConfig::load(), changes)
+}
+
+/// Apply a simultaneous batch of file moves to the user's filefind index, when there is one,
+/// and return the warnings to show.
+#[must_use]
+pub fn update_default_index_simultaneous_file_moves(changes: &[PathChange]) -> Vec<String> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    match IndexUpdater::open_with_config(&UserConfig::load()) {
+        Ok(Some(updater)) => updater.apply_simultaneous_file_moves(changes).errors,
+        Ok(None) => Vec::new(),
+        Err(error) => vec![format!("{error:#}")],
+    }
 }
 
 /// Apply `changes` to the index named by `config` and return the warnings to show.

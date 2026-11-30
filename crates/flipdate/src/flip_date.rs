@@ -242,7 +242,7 @@ fn execute_planned_renames(
             if let Err(error) = cli_tools_common::safe_rename(&item.path, &temporary, OverwritePolicy::Error)
                 .with_context(|| format!("Failed to stage {}", item.path.display()))
             {
-                return Err(recover_staged_sources(planned, &staged_sources, error));
+                return Err(recover_staged_sources(planned, &staged_sources, changes, error));
             }
             staged_sources.push(Some(temporary));
         } else {
@@ -260,7 +260,8 @@ fn execute_planned_renames(
                 if let Some(temporary) = staged.take()
                     && let Err(error) = restore_staged_source(&temporary, &item.path)
                 {
-                    return Err(recover_staged_sources(planned, &staged_sources, error));
+                    changes.push(PathChange::moved_file(&item.path, &temporary));
+                    return Err(recover_staged_sources(planned, &staged_sources, changes, error));
                 }
                 eprintln!("{}", "File already exists".yellow());
             }
@@ -270,7 +271,7 @@ fn execute_planned_renames(
                     changes.push(PathChange::moved_file(&item.path, new_path));
                 }
             }
-            Err(error) => return Err(recover_staged_sources(planned, &staged_sources, error)),
+            Err(error) => return Err(recover_staged_sources(planned, &staged_sources, changes, error)),
         }
     }
 
@@ -278,16 +279,18 @@ fn execute_planned_renames(
 }
 
 /// Restore pending inputs after a failure without undoing completed renames.
-/// Attach a recovery path to the error for every input that cannot be restored.
+/// Attach a recovery path to the error and record the staged location in `changes` for every input that cannot be restored.
 fn recover_staged_sources(
     planned: &[(RenameItem, PathBuf)],
     staged_sources: &[Option<PathBuf>],
+    changes: &mut Vec<PathChange>,
     mut error: anyhow::Error,
 ) -> anyhow::Error {
     for ((item, _), staged) in planned.iter().zip(staged_sources) {
         if let Some(temporary) = staged
             && let Err(recovery_error) = restore_staged_source(temporary, &item.path)
         {
+            changes.push(PathChange::moved_file(&item.path, temporary));
             error = error.context(format!("{recovery_error:#}"));
         }
     }

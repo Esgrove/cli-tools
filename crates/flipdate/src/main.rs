@@ -80,7 +80,12 @@ fn main() -> anyhow::Result<()> {
     } else {
         flip_date::date_flip_files(&path, &config, &mut changes)
     };
-    for warning in filefind_common::update_default_index(&changes) {
+    let warnings = if config.directory_mode {
+        filefind_common::update_default_index(&changes)
+    } else {
+        filefind_common::update_default_index_simultaneous_file_moves(&changes)
+    };
+    for warning in warnings {
         cli_tools_common::print_yellow!("Could not update the filefind index: {warning}");
     }
     result
