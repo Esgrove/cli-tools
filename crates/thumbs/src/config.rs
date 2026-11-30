@@ -184,7 +184,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Validate that grid dimensions, scale width, job count, custom font path, and JPEG quality are usable.
+    /// Validate that grid dimensions, scale width, font size, job count, custom font path, and JPEG quality are usable.
     fn validate(&self) -> Result<()> {
         if self.cols_landscape == 0 || self.cols_portrait == 0 {
             anyhow::bail!("Number of columns must be greater than 0");
@@ -199,6 +199,9 @@ impl Config {
         }
         if self.scale_width == 0 {
             anyhow::bail!("Thumbnail scale width must be greater than 0");
+        }
+        if self.font_size == Some(0) {
+            anyhow::bail!("Font size must be greater than 0");
         }
         if self.jobs == 0 {
             anyhow::bail!("Number of jobs must be greater than 0");
@@ -382,6 +385,7 @@ mod test_config_from_args {
             vec!["thumbs", "--cols", "0"],
             vec!["thumbs", "--rows", "0"],
             vec!["thumbs", "--scale", "0"],
+            vec!["thumbs", "--fontsize", "0"],
             vec!["thumbs", "--quality", "0"],
             vec!["thumbs", "--quality", "32"],
             vec!["thumbs", "--cols", "100000", "--rows", "100000"],
