@@ -36,6 +36,11 @@ static RE_WHITESPACE: LazyLock<Regex> =
 static RE_ITEM_DATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]{2}\.[0-9]{2}\.").expect("Failed to create regex pattern for item date"));
 
+static RE_TRAILING_SUM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?P<before>\S.*?)\s+)??(?P<sum>-?(?:\d{1,3}(?:[ \u{00a0}]\d{3})+|\d+),\d+)$")
+        .expect("Failed to create regex pattern for trailing sum")
+});
+
 // Replace a pattern with replacement
 static REPLACE_PAIRS: [(&str, &str); 11] = [
     ("4029357733", ""),
@@ -539,15 +544,22 @@ fn split_item_text(input: &str) -> (String, String, String) {
     )
 }
 
-/// Split into `(before, after)` from the last double space, falling back to the last whitespace.
+/// Split into `(before, after)` by matching a trailing Finvoice decimal sum first,
+/// then falling back to the last double space or last whitespace.
 fn split_from_last_whitespaces(s: &str) -> (&str, &str) {
-    let trimmed = s.trim_end();
+    let trimmed = s.trim();
+    if let Some(captures) = RE_TRAILING_SUM.captures(trimmed)
+        && let Some(sum) = captures.name("sum")
+    {
+        let before = captures.name("before").map_or("", |group| group.as_str().trim());
+        return (before, sum.as_str().trim());
+    }
     if let Some((before, after)) = trimmed.rsplit_once("  ") {
         (before.trim(), after.trim())
     } else if let Some((before, after)) = trimmed.rsplit_once(char::is_whitespace) {
         (before.trim(), after.trim())
     } else {
-        ("", trimmed.trim())
+        ("", trimmed)
     }
 }
 
@@ -2274,5 +2286,45 @@ mod test_print_statistics {
     #[test]
     fn no_items_reports_a_zero_average() {
         print_statistics(&[], &[], 1, true, 3);
+    }
+}
+
+#[cfg(test)]
+mod test_space_grouped_thousand_sums {
+    use cli_tools_common::assert_f64_eq;
+
+    use super::*;
+
+    #[test]
+    fn splits_long_merchant_with_single_space_before_thousand_grouped_sum() {
+        let (date, name, sum) = split_item_text("25.05. Osto VERY LONG MERCHANT NAME HELSINKI 1 488,90");
+        assert_eq!(date, "25.05.");
+        assert_eq!(name, "Osto VERY LONG MERCHANT NAME HELSINKI");
+        assert_eq!(sum, "1 488,90");
+
+        let items = extract_items(
+            &["25.05. Osto VERY LONG MERCHANT NAME HELSINKI 1 488,90".to_string()],
+            StatementMonth { year: 2026, month: 6 },
+        )
+        .expect("item should parse");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "VERY LONG MERCHANT NAME HELSINKI");
+        assert_f64_eq(items[0].sum, 1488.90);
+    }
+
+    #[test]
+    fn splits_tab_negative_and_million_grouped_sums() {
+        let (date, name, sum) = split_item_text("25.05. Osto VERY LONG MERCHANT NAME HELSINKI\t1 488,90");
+        assert_eq!(date, "25.05.");
+        assert_eq!(name, "Osto VERY LONG MERCHANT NAME HELSINKI");
+        assert_eq!(sum, "1 488,90");
+
+        let (_, refund_name, refund_sum) = split_item_text("25.05. Hyvitys MERCHANT HELSINKI -1 488,90");
+        assert_eq!(refund_name, "Hyvitys MERCHANT HELSINKI");
+        assert_eq!(refund_sum, "-1 488,90");
+
+        let (_, large_name, large_sum) = split_item_text("25.05. Osto MERCHANT HELSINKI 1 234 567,89");
+        assert_eq!(large_name, "Osto MERCHANT HELSINKI");
+        assert_eq!(large_sum, "1 234 567,89");
     }
 }
