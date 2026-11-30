@@ -32,6 +32,8 @@ pub struct SharedState {
     pub notes: Vec<String>,
     /// Warnings printed at the end of the run, such as an optional task skipped for a missing command.
     pub warnings: Vec<String>,
+    /// Custom recovery commands shown on the `Re-run:` line if a task fails, keyed by task ID.
+    pub rerun_hints: BTreeMap<String, String>,
 }
 
 /// Context passed to every task action.
@@ -96,6 +98,8 @@ pub struct TaskReport {
     pub duration: Duration,
     /// Path to the task's log file (when executed).
     pub log_path: Option<PathBuf>,
+    /// Optional task-supplied recovery command shown in the failure recap instead of the task selector.
+    pub rerun_hint: Option<String>,
 }
 
 /// Aggregate result of a full scheduler run.
@@ -226,6 +230,13 @@ impl TaskContext {
     /// Add a line to the warnings printed at the end of the run.
     pub fn add_warning(&self, warning: impl Into<String>) {
         self.lock_shared().warnings.push(warning.into());
+    }
+
+    /// Record a task-specific recovery command to show on the `Re-run:` line if this task fails.
+    pub fn set_rerun_hint(&self, hint: impl Into<String>) {
+        if let Some(id) = &self.task_id {
+            self.lock_shared().rerun_hints.insert(id.clone(), hint.into());
+        }
     }
 
     /// Append a status note to `log_path` and push it to the task's live preview.
@@ -521,12 +532,14 @@ fn worker_loop(state: &Arc<(Mutex<SchedulerState>, Condvar)>, ctx: &TaskContext,
         };
         let duration = started.elapsed();
 
+        let rerun_hint = ctx.lock_shared().rerun_hints.remove(&task_id);
         let report = TaskReport {
             id: task_id.clone(),
             label: task_label,
             outcome: outcome.clone(),
             duration,
             log_path: (!ctx.dry_run).then_some(log_path),
+            rerun_hint,
         };
 
         if ctx.dry_run && !outcome.is_failure() {
@@ -604,6 +617,7 @@ fn mark_blocked_tasks(guard: &mut SchedulerState, fail_fast: bool) -> Vec<Blocke
                         outcome: TaskOutcome::Blocked(blocked.reason),
                         duration: Duration::ZERO,
                         log_path: None,
+                        rerun_hint: None,
                     },
                 );
             }

@@ -154,6 +154,11 @@ pub(super) fn commit_cargo_files(
     if context.dry_run {
         return Ok(TaskActionResult::DryRun);
     }
+    // Re-running the task selector would pull in prerequisite bump/update tasks again,
+    // so always replace the default rerun hint with safe recovery guidance first.
+    context.set_rerun_hint(
+        "Resolve the error and commit the changed Cargo.toml and Cargo.lock files manually without re-running bump",
+    );
     let root = &context.repo_root;
     let changed = changed_tracked_cargo_files(root)?;
     if changed.is_empty() {
@@ -172,12 +177,11 @@ pub(super) fn commit_cargo_files(
     // Committing the changed paths commits only them, leaving anything else already staged in the index.
     // Naming the files instead of the glob pathspecs keeps git from failing on a pattern that matches no tracked file,
     // such as an untracked or ignored Cargo.lock.
-    context.run_logged(
-        &CommandSpec::new("git", root)
-            .args(["commit", "--message", message.as_str(), "--"])
-            .args(changed.iter().map(String::as_str)),
-        log_path,
-    )?;
+    let commit_spec = CommandSpec::new("git", root)
+        .args(["commit", "--message", message.as_str(), "--"])
+        .args(changed.iter().map(String::as_str));
+    context.set_rerun_hint(commit_spec.display_line());
+    context.run_logged(&commit_spec, log_path)?;
     context.add_note(format!("Committed: {message}"));
     Ok(TaskActionResult::Passed)
 }
