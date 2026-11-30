@@ -1,6 +1,8 @@
 #!/bin/bash
 set -eo pipefail
 
+# Benchmark the SIMD byte scanning kernels and the pipelines that use them, and write a Markdown summary table.
+
 # Import common functions
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=./common.sh
@@ -17,10 +19,10 @@ OPTIONS: All options are optional
     -h | --help
         Display these instructions.
 
-    --quick
+    -q | --quick
         Shorter warm up and measurement times, noisier but much faster.
 
-    --summary-only
+    -s | --summary-only
         Skip running benchmarks and only print the summary of the saved baselines.
 
     -v | --verbose
@@ -36,10 +38,10 @@ while [ $# -gt 0 ]; do
             echo "$USAGE"
             exit 0
             ;;
-        --quick)
+        -q | --quick)
             CRITERION_ARGS+=(--warm-up-time 1 --measurement-time 2)
             ;;
-        --summary-only)
+        -s | --summary-only)
             SUMMARY_ONLY=true
             ;;
         -v | --verbose)
