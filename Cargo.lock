@@ -873,6 +873,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+ "unicode-normalization",
  "walkdir",
 ]
 

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::anyhow;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 use cli_tools_common::file_handling::TargetReservations;
@@ -65,12 +66,12 @@ struct ProbeAttempt {
     result: anyhow::Result<VideoInfo>,
 }
 
-/// Sources of one rename run that have not been renamed yet.
+/// Sources of one rename run that have not been vacated yet.
 ///
-/// A target that is one of them is left alone,
-/// so overwrite never replaces a file before its own rename runs.
+/// A target that is still one of them is left alone,
+/// so overwrite never replaces a file before its own rename succeeds and moves it away.
 struct PendingSources {
-    /// Source paths grouped by their lowercase spelling, confirmed on disk when checked.
+    /// Source paths grouped by their NFC-normalized lowercase spelling, confirmed on disk when checked.
     by_key: HashMap<String, Vec<PathBuf>>,
 }
 
@@ -84,25 +85,25 @@ impl PendingSources {
         Self { by_key }
     }
 
-    /// Return whether `target` is the same entry as a source that has not been renamed yet.
-    fn contains(&self, target: &Path) -> bool {
+    /// Return whether `target` is the same entry as a different pending source.
+    fn contains_other(&self, target: &Path, source: &Path) -> bool {
         self.by_key.get(&Self::key(target)).is_some_and(|sources| {
             sources
                 .iter()
-                .any(|source| cli_tools_common::paths_refer_to_same_entry(source, target))
+                .any(|pending| pending != source && cli_tools_common::paths_refer_to_same_entry(pending, target))
         })
     }
 
-    /// Remove a source whose rename is about to run.
-    fn mark_started(&mut self, source: &Path) {
+    /// Remove a source after a rename has moved it away from its original path.
+    fn mark_vacated(&mut self, source: &Path) {
         if let Some(sources) = self.by_key.get_mut(&Self::key(source)) {
             sources.retain(|pending| pending != source);
         }
     }
 
-    /// Group possible spellings of the same path by case.
+    /// Group possible spellings of the same path by NFC normalization and case.
     fn key(path: &Path) -> String {
-        path.to_string_lossy().to_lowercase()
+        path.to_string_lossy().nfc().collect::<String>().to_lowercase()
     }
 }
 
@@ -211,8 +212,7 @@ fn add_resolution_labels(
     let mut reservations = TargetReservations::new();
     let mut pending_sources = PendingSources::new(files_to_process.iter().map(|(result, _)| result.file.as_path()));
     for (result, new_path) in files_to_process {
-        pending_sources.mark_started(&result.file);
-        if pending_sources.contains(&new_path) {
+        if pending_sources.contains_other(&new_path, &result.file) {
             counts.failed += 1;
             cli_tools_common::print_error!(
                 "Skipping {}, its target {} is another file that has not been renamed yet",
@@ -251,6 +251,9 @@ fn add_resolution_labels(
             Ok(()) => {
                 counts.succeeded += 1;
                 if !config.dryrun {
+                    if !cli_tools_common::paths_refer_to_same_entry(&result.file, &new_path) {
+                        pending_sources.mark_vacated(&result.file);
+                    }
                     counts.changes.push(PathChange::moved_file(&result.file, &new_path));
                     if let Some(scan_cache) = cache.as_deref_mut() {
                         let _ = scan_cache.move_cached_path(&result.file, &new_path);
@@ -1839,5 +1842,120 @@ mod test_run_status {
     fn any_success_or_no_work_passes() {
         assert!(!all_requested_work_failed(false, 0, &counts(0, 0), &counts(0, 0)));
         assert!(!all_requested_work_failed(true, 1, &counts(0, 0), &counts(1, 1)));
+    }
+}
+
+#[cfg(test)]
+mod test_pending_sources {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    fn overwrite_config(root: &Path) -> Config {
+        Config {
+            debug: false,
+            delete_limit: None,
+            no_cache: true,
+            dryrun: false,
+            overwrite: true,
+            path: root.to_path_buf(),
+            recurse: false,
+            verbose: false,
+        }
+    }
+
+    #[test]
+    fn overwrite_three_file_chain_never_clobbers_skipped_sources() {
+        let tree = TempTree::new();
+        let file_a = tree.file_with("A.720p.mp4", "first");
+        let file_b = tree.file_with("A.480p.mp4", "second");
+        let file_c = tree.file_with("A.2560x1440.mp4", "third");
+        let results = vec![
+            FFProbeResult {
+                file: file_a,
+                resolution: Resolution::new(640, 480),
+            },
+            FFProbeResult {
+                file: file_b,
+                resolution: Resolution::new(1280, 720),
+            },
+            FFProbeResult {
+                file: file_c,
+                resolution: Resolution::new(1280, 720),
+            },
+        ];
+
+        add_resolution_labels(&overwrite_config(tree.path()), results, None, None);
+
+        let mut contents: Vec<String> = std::fs::read_dir(tree.path())
+            .expect("read directory")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("read"))
+            .collect();
+        contents.sort();
+        assert_eq!(contents, ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn overwrite_never_clobbers_a_locked_source() {
+        let tree = TempTree::new();
+        let db_path = tree.join("cli-tools.db");
+        let locked = tree.file_with("clip.1080p.mp4", "locked");
+        let locked_target = tree.join("clip.720p.mp4");
+        let incoming = tree.file_with("clip.2560x1440.mp4", "incoming");
+
+        let other_tool = ActiveLockStore::open_at(db_path.clone(), "vconvert").expect("lock store");
+        let _guard = other_tool
+            .try_acquire(std::slice::from_ref(&locked_target), "convert")
+            .expect("acquire lock");
+        let vres_locks = ActiveLockStore::open_at(db_path, "vres").expect("lock store");
+
+        let results = vec![
+            FFProbeResult {
+                file: locked.clone(),
+                resolution: Resolution::new(1280, 720),
+            },
+            FFProbeResult {
+                file: incoming.clone(),
+                resolution: Resolution::new(1920, 1080),
+            },
+        ];
+
+        add_resolution_labels(&overwrite_config(tree.path()), results, None, Some(&vres_locks));
+
+        assert_eq!(std::fs::read_to_string(&locked).expect("read locked"), "locked");
+        assert_eq!(std::fs::read_to_string(&incoming).expect("read incoming"), "incoming");
+    }
+
+    #[test]
+    fn pending_source_key_normalizes_nfd_and_nfc_equivalently() {
+        let nfd = Path::new("cafe\u{0301}.1080p.mp4");
+        let nfc = Path::new("caf\u{00e9}.1080p.mp4");
+        assert_eq!(PendingSources::key(nfd), PendingSources::key(nfc));
+    }
+
+    #[test]
+    fn overwrite_protects_pending_source_across_nfd_and_nfc_spellings() {
+        let tree = TempTree::new();
+        let incoming = tree.file_with("cafe\u{0301}.2560x1440.mp4", "incoming");
+        let pending = tree.file_with("cafe\u{0301}.1080p.mp4", "pending");
+        let results = vec![
+            FFProbeResult {
+                file: incoming,
+                resolution: Resolution::new(1920, 1080),
+            },
+            FFProbeResult {
+                file: pending,
+                resolution: Resolution::new(3840, 2160),
+            },
+        ];
+
+        add_resolution_labels(&overwrite_config(tree.path()), results, None, None);
+
+        let mut contents: Vec<String> = std::fs::read_dir(tree.path())
+            .expect("read directory")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("read"))
+            .collect();
+        contents.sort();
+        assert_eq!(contents, ["incoming", "pending"]);
     }
 }

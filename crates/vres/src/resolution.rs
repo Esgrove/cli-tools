@@ -54,7 +54,11 @@ impl FFProbeResult {
             path_str.red()
         );
         if !dryrun {
-            cli_tools_common::trash_or_delete(&self.file)?;
+            if cfg!(test) {
+                std::fs::remove_file(&self.file)?;
+            } else {
+                cli_tools_common::trash_or_delete(&self.file)?;
+            }
         }
         Ok(())
     }
