@@ -49,6 +49,7 @@ pub fn collect_files(paths: &[PathBuf], config: &Config) -> Result<Vec<(PathBuf,
         // so the exclude list stays as the safety net everywhere else.
         let filter_excludes = Arc::clone(&exclude_patterns);
         let root_for_filter = root.clone();
+        let repo_root_for_filter = config.repo_root.clone();
         let walker = WalkBuilder::new(&root)
             .standard_filters(false)
             .git_ignore(config.use_gitignore)
@@ -78,7 +79,16 @@ pub fn collect_files(paths: &[PathBuf], config: &Config) -> Result<Vec<(PathBuf,
                     .path()
                     .strip_prefix(&root_for_filter)
                     .unwrap_or_else(|_| entry.path());
-                !is_excluded(relative, &filter_excludes)
+                if is_excluded(relative, &filter_excludes) {
+                    return false;
+                }
+                if let Some(repo_root) = &repo_root_for_filter
+                    && let Ok(repo_relative) = entry.path().strip_prefix(repo_root)
+                    && is_excluded(repo_relative, &filter_excludes)
+                {
+                    return false;
+                }
+                true
             })
             .build();
         for entry in walker.filter_map(Result::ok) {
@@ -497,6 +507,21 @@ mod test_collect_files {
             files.iter().any(|(path, _)| path.ends_with("Cargo.toml")),
             "the working directory should be walked: {files:?}"
         );
+    }
+
+    #[test]
+    fn repo_relative_excludes_apply_when_walking_a_subdirectory() {
+        let directory = temporary_directory();
+        write(&directory, "crates/slb/src/lib.rs", "// keep\n");
+        write(&directory, "crates/slb/tests/fixtures/example.rs", "// skip\n");
+        let canonical_root =
+            cli_tools_common::resolve_input_path(Some(directory.path())).expect("temporary directory should resolve");
+        let mut config = config_with(vec!["crates/slb/tests/fixtures"], vec![]);
+        config.repo_root = Some(canonical_root);
+
+        let files = collect_files(&[directory.path().join("crates/slb")], &config).expect("collecting should succeed");
+
+        assert_eq!(collected_names(&files), vec!["lib.rs"]);
     }
 
     #[test]

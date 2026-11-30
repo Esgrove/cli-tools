@@ -833,6 +833,106 @@ fn fix_mode_colors_only_the_summary_line() {
 }
 
 #[test]
+fn repo_config_excludes_paths_from_root_and_subdirectory() {
+    let directory = temporary_directory();
+    std::fs::create_dir(directory.path().join(".git")).expect("git marker should be created");
+    write_file(&directory, "slb.toml", "exclude = [\"crates/tool/tests/fixtures\"]\n");
+    write_file(&directory, "crates/tool/src/lib.rs", "/// Short comment.\n");
+    write_file(&directory, "crates/tool/tests/fixtures/bad.rs", TWO_SENTENCES);
+
+    let from_root = run(&[&argument(directory.path()), "-w", "40"]);
+    assert_eq!(exit_code(&from_root), 0, "{}", stdout(&from_root));
+    assert!(
+        stdout(&from_root).contains("Checked 2 files, no violations"),
+        "{}",
+        stdout(&from_root)
+    );
+
+    let sub_dir = directory.path().join("crates/tool");
+    let from_sub = run(&[&argument(&sub_dir), "-w", "40"]);
+    assert_eq!(exit_code(&from_sub), 0, "{}", stdout(&from_sub));
+    assert!(
+        stdout(&from_sub).contains("Checked 1 file, no violations"),
+        "{}",
+        stdout(&from_sub)
+    );
+}
+
+#[test]
+fn dot_slb_toml_is_discovered_and_overrides_user_config() {
+    let directory = temporary_directory();
+    let user_config = write_file(&directory, "user.toml", "[slb]\nwidth = 120\n");
+    let repo_dir = directory.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).expect("git marker should be created");
+    write_file(&directory, "repo/.slb.toml", "width = 40\n");
+    let file = write_file(&directory, "repo/src/lib.rs", TWO_SENTENCES);
+
+    let from_repo = Command::new(env!("CARGO_BIN_EXE_slb"))
+        .env("CLI_TOOLS_CONFIG", &user_config)
+        .args([&argument(&file), "--verbose"])
+        .output()
+        .expect("the slb binary should run");
+    assert_eq!(exit_code(&from_repo), 1, "{}", stdout(&from_repo));
+    assert!(
+        stdout(&from_repo).contains("width 40 from width in "),
+        "{}",
+        stdout(&from_repo)
+    );
+
+    let cli_override = Command::new(env!("CARGO_BIN_EXE_slb"))
+        .env("CLI_TOOLS_CONFIG", &user_config)
+        .args([&argument(&file), "-w", "120"])
+        .output()
+        .expect("the slb binary should run");
+    assert_eq!(exit_code(&cli_override), 0, "{}", stdout(&cli_override));
+}
+
+#[test]
+fn explicit_config_flag_loads_override_and_rejects_missing_file() {
+    let directory = temporary_directory();
+    let custom = write_file(&directory, "custom.toml", "width = 40\n");
+    let file = write_file(&directory, "lib.rs", TWO_SENTENCES);
+
+    let output = run(&["--config", &argument(&custom), &argument(&file)]);
+    assert_eq!(exit_code(&output), 1, "{}", stdout(&output));
+    assert!(stdout(&output).contains("too-long"), "{}", stdout(&output));
+
+    let missing = directory.path().join("missing.toml");
+    let failed = run(&["--config", &argument(&missing), &argument(&file)]);
+    assert_eq!(exit_code(&failed), 2);
+    assert!(
+        stderr(&failed).contains("Failed to read config file"),
+        "{}",
+        stderr(&failed)
+    );
+}
+
+#[test]
+fn repo_config_discovery_stops_at_git_root() {
+    let directory = temporary_directory();
+    write_file(&directory, "slb.toml", "width = 40\n");
+    std::fs::create_dir_all(directory.path().join("inner/.git")).expect("git marker should be created");
+    let file = write_file(&directory, "inner/lib.rs", TWO_SENTENCES);
+
+    let output = run(&[&argument(&file)]);
+    assert_eq!(exit_code(&output), 0, "{}", stdout(&output));
+}
+
+#[test]
+fn stdin_filepath_discovers_repo_config() {
+    let directory = temporary_directory();
+    write_file(&directory, "slb.toml", "width = 40\n");
+    let file = write_file(&directory, "src/lib.rs", "");
+
+    let output = run_with_stdin(&["--stdin", "--stdin-filepath", &argument(&file)], TWO_SENTENCES);
+    assert_eq!(exit_code(&output), 0);
+    assert_eq!(
+        stdout(&output),
+        "/// One sentence\n/// that is already quite long.\n/// Another sentence follows it here.\n"
+    );
+}
+
+#[test]
 fn the_completion_subcommand_prints_a_script() {
     let output = run(&["completion", "bash"]);
 
