@@ -117,6 +117,17 @@ pub struct Boundary {
     pub word_fallback: bool,
 }
 
+/// A matched pair of brackets in a token sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BracketPair {
+    /// Index of the token holding the opening bracket.
+    pub open: usize,
+    /// Index of the token holding the closing bracket.
+    pub close: usize,
+    /// Delimiter kind of the pair.
+    pub kind: BracketKind,
+}
+
 /// One bracket or emphasis span boundary, at a token position, opening or closing the span.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SpanEvent {
@@ -128,6 +139,13 @@ pub(super) struct SpanEvent {
 
 /// Collects the group opening and closing events of one token at the given position.
 type EventCollector = fn(&Token, usize, &mut Vec<SpanEvent>);
+
+/// Kind of bracket delimiter that opened a matched span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BracketKind {
+    Parenthesis,
+    Other,
+}
 
 /// Whether the token at `index` ends a sentence and the following token starts a new one.
 #[must_use]
@@ -256,6 +274,45 @@ pub(super) fn token_depths(tokens: &[Token<'_>], collect: EventCollector) -> Vec
     matched_depths(&mut events, tokens.len())
 }
 
+/// Matched bracket pairs in a slice of tokens, ignoring stray openers and closers.
+pub(super) fn matched_bracket_pairs(tokens: &[Token<'_>]) -> Vec<BracketPair> {
+    let mut open_stack = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        collect_bracket_pairs_for_token(token, index, &mut open_stack, &mut pairs);
+    }
+    pairs
+}
+
+/// Nesting depth before each token position derived from a list of matched bracket pairs.
+///
+/// Returns an empty vector when no pair spans more than one token, since every depth is then zero.
+pub(super) fn bracket_depths_from_pairs(pairs: &[BracketPair], count: usize) -> Vec<usize> {
+    let mut deltas = vec![0isize; count + 1];
+    let mut any_span = false;
+    for pair in pairs {
+        if pair.open < pair.close {
+            any_span = true;
+            if let Some(slot) = deltas.get_mut(pair.open + 1) {
+                *slot += 1;
+            }
+            if let Some(slot) = deltas.get_mut(pair.close + 1) {
+                *slot -= 1;
+            }
+        }
+    }
+    if !any_span {
+        return Vec::new();
+    }
+    let mut depths = Vec::with_capacity(count + 1);
+    let mut depth = 0isize;
+    for delta in deltas {
+        depth += delta;
+        depths.push(usize::try_from(depth).unwrap_or_default());
+    }
+    depths
+}
+
 /// Whether each paragraph line ends inside a group that closes on a later line.
 ///
 /// Returns an empty vector when the lines hold no groups.
@@ -274,6 +331,68 @@ pub(super) fn lines_ending_inside(line_tokens: &[Vec<Token<'_>>], collect: Event
         .skip(1)
         .map(|depth| depth > 0)
         .collect()
+}
+
+/// Whether each paragraph line ends inside a bracket pair that fits on one line and closes on a later line.
+///
+/// Parentheses wider than the line budget that would hold them on their own cannot stay on one line,
+/// so a break inside them is judged by the clause boundaries around it instead of forcing a join.
+pub(super) fn lines_ending_inside_fitting_brackets(
+    line_tokens: &[Vec<Token<'_>>],
+    first_budget: usize,
+    rest_budget: usize,
+) -> Vec<bool> {
+    let total_tokens: usize = line_tokens.iter().map(Vec::len).sum();
+    let mut widths = Vec::with_capacity(total_tokens + 1);
+    let mut token_lines = Vec::with_capacity(total_tokens);
+    widths.push(0);
+    let mut running_width = 0;
+    let mut flat_index = 0;
+    let mut open_stack = Vec::new();
+    let mut pairs = Vec::new();
+    for (line_index, tokens) in line_tokens.iter().enumerate() {
+        for token in tokens {
+            if flat_index > 0 {
+                running_width += 1;
+            }
+            running_width += token.width();
+            widths.push(running_width);
+            token_lines.push(line_index);
+            collect_bracket_pairs_for_token(token, flat_index, &mut open_stack, &mut pairs);
+            flat_index += 1;
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut deltas = vec![0isize; line_tokens.len() + 1];
+    let mut any_spans_lines = false;
+    for pair in pairs {
+        if is_oversized_parenthesis(pair, &widths, first_budget, rest_budget) {
+            continue;
+        }
+        let open_line = token_lines.get(pair.open).copied().unwrap_or_default();
+        let close_line = token_lines.get(pair.close).copied().unwrap_or_default();
+        if open_line < close_line {
+            any_spans_lines = true;
+            if let Some(slot) = deltas.get_mut(open_line) {
+                *slot += 1;
+            }
+            if let Some(slot) = deltas.get_mut(close_line) {
+                *slot -= 1;
+            }
+        }
+    }
+    if !any_spans_lines {
+        return Vec::new();
+    }
+    let mut ending_inside = Vec::with_capacity(line_tokens.len());
+    let mut depth = 0isize;
+    for delta in deltas.into_iter().take(line_tokens.len()) {
+        depth += delta;
+        ending_inside.push(depth > 0);
+    }
+    ending_inside
 }
 
 /// Append the bracket characters of the token as span events.
@@ -354,8 +473,38 @@ pub(super) fn collect_quote_events(token: &Token<'_>, position: usize, events: &
 /// Find all break candidates between the tokens, ranked by quality.
 #[must_use]
 pub fn find_boundaries(tokens: &[Token<'_>], options: &FormatOptions) -> Vec<Boundary> {
-    let mut boundaries = Vec::new();
     let depths = token_depths(tokens, collect_bracket_events);
+    find_boundaries_with_depths(tokens, options, &depths)
+}
+
+/// Find all break candidates between the tokens, unlocking parentheses wider than their line budget.
+///
+/// A parenthetical that fits on a line of its own stays protected so a break never splits it.
+/// One wider than the budget cannot sit intact on any line,
+/// so its own outer brackets are skipped while inner fitting brackets, quotes, and emphasis stay protected.
+pub(super) fn find_boundaries_in_budget(
+    tokens: &[Token<'_>],
+    options: &FormatOptions,
+    widths: &[usize],
+    first_budget: usize,
+    rest_budget: usize,
+) -> Vec<Boundary> {
+    let pairs = matched_bracket_pairs(tokens);
+    let depths = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        let fitting: Vec<BracketPair> = pairs
+            .into_iter()
+            .filter(|pair| !is_oversized_parenthesis(*pair, widths, first_budget, rest_budget))
+            .collect();
+        bracket_depths_from_pairs(&fitting, tokens.len())
+    };
+    find_boundaries_with_depths(tokens, options, &depths)
+}
+
+/// Find all break candidates using precomputed bracket nesting depths.
+fn find_boundaries_with_depths(tokens: &[Token<'_>], options: &FormatOptions, depths: &[usize]) -> Vec<Boundary> {
+    let mut boundaries = Vec::new();
     let emphasis = token_depths(tokens, collect_emphasis_events);
     let quotes = token_depths(tokens, collect_quote_events);
     // The rank of the token before the boundary is the rank the previous boundary looked up,
@@ -411,6 +560,51 @@ pub fn find_boundaries(tokens: &[Token<'_>], options: &FormatOptions) -> Vec<Bou
         });
     }
     boundaries
+}
+
+/// Record bracket openers and match closers for one token into `open_stack` and `pairs`.
+fn collect_bracket_pairs_for_token(
+    token: &Token<'_>,
+    position: usize,
+    open_stack: &mut Vec<(usize, BracketKind)>,
+    pairs: &mut Vec<BracketPair>,
+) {
+    let core = if token.is_atom() { "" } else { token.core.as_ref() };
+    for part in [token.leading.as_ref(), core, token.trailing.as_ref()] {
+        for byte in part.bytes() {
+            match byte {
+                b'(' => open_stack.push((position, BracketKind::Parenthesis)),
+                b'[' | b'{' => open_stack.push((position, BracketKind::Other)),
+                b')' | b']' | b'}' => {
+                    if let Some((open, open_kind)) = open_stack.pop() {
+                        let kind = if byte == b')' && open_kind == BracketKind::Parenthesis {
+                            BracketKind::Parenthesis
+                        } else {
+                            BracketKind::Other
+                        };
+                        pairs.push(BracketPair {
+                            open,
+                            close: position,
+                            kind,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether a matched parenthesis pair is wider than the line budget that would hold it on its own.
+fn is_oversized_parenthesis(pair: BracketPair, widths: &[usize], first_budget: usize, rest_budget: usize) -> bool {
+    if pair.kind != BracketKind::Parenthesis || pair.open >= pair.close {
+        return false;
+    }
+    let span_budget = if pair.open == 0 { first_budget } else { rest_budget };
+    let head = widths.get(pair.open).copied().unwrap_or_default();
+    let tail = widths.get(pair.close + 1).copied().unwrap_or_default();
+    let width = tail.saturating_sub(head).saturating_sub(usize::from(pair.open > 0));
+    width > span_budget
 }
 
 /// Whether a line could break after a comma, a colon, or a sentence end somewhere within it.
@@ -928,6 +1122,41 @@ mod test_brackets {
                 "a curly bracket was left open in {line:?} of {reflowed:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_oversized_parenthetical_breaks_at_its_clause_boundaries() {
+        let lines = [
+            "(both environments target the dev service and read `SERVICE_ADMIN_AUTH_TOKEN_VAL` from Secret Store `latest` at container revision startup).",
+        ];
+        let options = FormatOptions::with_width(120);
+        let outcome = reflow_paragraph(&paragraph(&lines, "      "), &options, true);
+        let expected = vec![
+            "(both environments target the dev service".to_string(),
+            "and read `SERVICE_ADMIN_AUTH_TOKEN_VAL` from Secret Store `latest` at container revision startup)."
+                .to_string(),
+        ];
+        assert_eq!(outcome.lines, Some(expected.clone()));
+        assert_eq!(summary(&outcome), vec![(ViolationKind::LineTooLong, true)]);
+
+        let second_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let second = reflow_paragraph(&paragraph(&second_refs, "      "), &options, true);
+        assert_eq!(second.lines, None);
+        assert!(second.violations.is_empty(), "{:?}", second.violations);
+    }
+
+    #[test]
+    fn fitting_inner_brackets_stay_protected_inside_an_oversized_parenthetical() {
+        let lines = [
+            "(the outer parenthetical holds (alpha, beta, or gamma) and continues far beyond the configured line width limit).",
+        ];
+        let options = FormatOptions::with_width(70);
+        let outcome = reflow_paragraph(&paragraph(&lines, ""), &options, true);
+        let reflowed = outcome.lines.expect("the oversized parenthetical should break");
+        assert!(
+            reflowed.iter().any(|line| line.contains("(alpha, beta, or gamma)")),
+            "the fitting inner parenthetical must stay intact: {reflowed:?}"
+        );
     }
 }
 

@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::boundaries::{
     clause_rank, collect_bracket_events, collect_emphasis_events, collect_quote_events, ends_sentence,
-    is_mid_clause_break, is_sentence_end, lines_ending_inside, token_depths,
+    is_mid_clause_break, is_sentence_end, lines_ending_inside, lines_ending_inside_fitting_brackets, token_depths,
 };
 use super::line_breaks::comfortable_fill;
 use super::options::FormatOptions;
@@ -60,12 +60,15 @@ pub(super) fn build_segments<'text>(
     let mut violations = Vec::new();
     let mut current: Option<Segment> = None;
     let pack_sentences = options.packs_sentences() || list_item_fits_on_one_line(paragraph, options);
-    let inside_brackets = lines_ending_inside(&line_tokens, collect_bracket_events);
-    let inside_emphasis = lines_ending_inside(&line_tokens, collect_emphasis_events);
-    let inside_quotes = lines_ending_inside(&line_tokens, collect_quote_events);
+    let first_budget = options
+        .max_width
+        .saturating_sub(prefix_width(&paragraph.first_prefix, options.tab_width));
     let rest_budget = options
         .max_width
         .saturating_sub(prefix_width(&paragraph.rest_prefix, options.tab_width));
+    let inside_brackets = lines_ending_inside_fitting_brackets(&line_tokens, first_budget, rest_budget);
+    let inside_emphasis = lines_ending_inside(&line_tokens, collect_emphasis_events);
+    let inside_quotes = lines_ending_inside(&line_tokens, collect_quote_events);
     for (index, tokens) in line_tokens.into_iter().enumerate() {
         let hard_break = paragraph.hard_breaks.get(index).copied().unwrap_or_default();
         let Some(mut segment) = current.take() else {
