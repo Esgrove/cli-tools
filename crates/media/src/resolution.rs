@@ -1656,3 +1656,51 @@ mod test_remove_dimensions {
         );
     }
 }
+
+#[cfg(test)]
+mod test_exact_label_borrowed_fast_path {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn exact_known_horizontal_and_vertical_labels_are_borrowed() {
+        let cases = [
+            (640, 480, "480p"),
+            (720, 480, "480p"),
+            (720, 540, "540p"),
+            (960, 540, "540p"),
+            (720, 544, "544p"),
+            (720, 576, "576p"),
+            (800, 600, "600p"),
+            (1280, 720, "720p"),
+            (1920, 1080, "1080p"),
+            (2560, 1440, "1440p"),
+            (3840, 2160, "2160p"),
+            (480, 640, "Vertical.480p"),
+            (480, 720, "Vertical.480p"),
+            (540, 720, "Vertical.540p"),
+            (540, 960, "Vertical.540p"),
+            (544, 720, "Vertical.544p"),
+            (576, 720, "Vertical.576p"),
+            (600, 800, "Vertical.600p"),
+            (720, 1280, "Vertical.720p"),
+            (1080, 1920, "Vertical.1080p"),
+            (1440, 2560, "Vertical.1440p"),
+            (2160, 3840, "Vertical.2160p"),
+        ];
+
+        for (width, height, expected) in cases {
+            let label = Resolution::new(width, height).label();
+            assert!(
+                matches!(label, Cow::Borrowed(value) if value == expected),
+                "Expected borrowed label {expected:?} for {width}x{height}, got {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn square_resolution_uses_unprefixed_dimensions() {
+        assert_eq!(Resolution::new(1080, 1080).label(), "1080x1080");
+    }
+}
