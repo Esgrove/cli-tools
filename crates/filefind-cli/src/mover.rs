@@ -604,13 +604,20 @@ fn prompt_confirmation() -> Result<bool> {
 /// Returns an error if the space cannot be determined or is insufficient.
 fn check_disk_space(destination: &Path, required_bytes: u64) -> Result<()> {
     let available = try_available_disk_space(destination)?;
+    ensure_enough_space(required_bytes, available)
+}
 
-    if available < required_bytes {
+/// Check that the required number of bytes fits in the available space.
+///
+/// # Errors
+/// Returns an error showing the required and available space and the shortfall when the space is insufficient.
+fn ensure_enough_space(required_bytes: u64, available_bytes: u64) -> Result<()> {
+    if available_bytes < required_bytes {
         bail!(
             "Not enough disk space at destination.\nRequired: {}\nAvailable: {}\nShortfall: {}",
             format_size(required_bytes),
-            format_size(available),
-            format_size(required_bytes - available)
+            format_size(available_bytes),
+            format_size(required_bytes - available_bytes)
         );
     }
 
@@ -2083,26 +2090,21 @@ mod tests {
     }
 
     #[test]
-    fn test_check_disk_space_exactly_available() {
-        let temp_dir = TempDir::new().expect("failed to create temp dir");
-        let available = try_available_disk_space(temp_dir.path()).expect("failed to get available space");
-        // Free space can change between the two calls, so stay just below the observed value
-        // while still exercising the near-boundary success case.
-        let required = available.saturating_sub(4096);
-        let result = check_disk_space(temp_dir.path(), required);
-        assert!(
-            result.is_ok(),
-            "Requesting slightly less than the observed available space should succeed"
-        );
+    fn test_ensure_enough_space_exactly_available() {
+        let result = ensure_enough_space(1_000_000, 1_000_000);
+        assert!(result.is_ok(), "Requesting exactly the available space should succeed");
     }
 
     #[test]
-    fn test_check_disk_space_one_over_available() {
-        let temp_dir = TempDir::new().expect("failed to create temp dir");
-        let available = try_available_disk_space(temp_dir.path()).expect("failed to get available space");
-        // Requesting one byte more than available should fail
-        let result = check_disk_space(temp_dir.path(), available + 1);
+    fn test_ensure_enough_space_one_over_available() {
+        let result = ensure_enough_space(1_000_001, 1_000_000);
         assert!(result.is_err(), "Requesting one byte more than available should fail");
+    }
+
+    #[test]
+    fn test_ensure_enough_space_nothing_available() {
+        assert!(ensure_enough_space(0, 0).is_ok());
+        assert!(ensure_enough_space(1, 0).is_err());
     }
 
     // --- normalize_extended_prefix tests ---
