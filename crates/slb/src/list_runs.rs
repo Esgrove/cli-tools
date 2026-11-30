@@ -4,8 +4,9 @@
 //! so a line may end before it or after it but not between two of its items.
 //! The run has to fit the budget, since a list too long for one line has to break somewhere.
 
+use super::boundaries::DANGLING_WORDS;
 use super::rank::Rank;
-use super::token::Token;
+use super::token::{Token, TokenKind};
 use super::tokenizer::contains_word;
 
 /// Conjunctions that introduce the last item of a list.
@@ -55,7 +56,12 @@ fn list_run_end(tokens: &[Token<'_>], start: usize) -> Option<usize> {
         end += 1;
     }
     // The last item closes the list, so a run that reaches the end of the text is not one.
-    (end < tokens.len()).then_some(end + 1)
+    // A dangling word such as "a" or "the" opens a multi word phrase rather than standing as its own item.
+    let last = tokens.get(end)?;
+    if last.kind == TokenKind::Word && contains_word(DANGLING_WORDS, &last.core) {
+        return None;
+    }
+    Some(end + 1)
 }
 
 /// Width of the tokens `from..to` set on one line.
@@ -109,6 +115,12 @@ mod test_list_runs {
     #[test]
     fn a_list_that_reaches_the_end_of_the_text_is_not_one() {
         assert!(run_ends("alpha, beta, gamma,").iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_dangling_word_after_the_conjunction_is_not_a_single_word_list_item() {
+        let ends = run_ends("(`Direct` v1, `ProxyChannel`, and a private loopback worker behind the public port)");
+        assert!(ends.iter().all(Option::is_none), "{ends:?}");
     }
 
     #[test]
