@@ -73,6 +73,30 @@ pub struct DirectoryMoveOutcome {
     pub pruned_directories: Vec<String>,
 }
 
+/// One resolved file move in a simultaneous batch, such as a staged rename swap or chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimultaneousFileMove {
+    /// Stored index key of the source file before the batch ran.
+    pub old_path: String,
+    /// Stored index key of the destination file, or `None` when the destination is outside the index scope.
+    pub new_path: Option<String>,
+    /// New file name for `new_path` when it stays in scope.
+    pub new_name: String,
+    /// Current NTFS file reference at the destination, when the destination sits on an NTFS volume.
+    pub mft_reference: Option<u64>,
+}
+
+/// Counts of index updates performed by [`Database::reconcile_simultaneous_file_moves`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SimultaneousMoveCounts {
+    /// Indexed entries relocated to an in-scope destination.
+    pub moved: usize,
+    /// Indexed entries removed because their destination fell out of scope.
+    pub removed: usize,
+    /// Sources that were not present in the index.
+    pub not_indexed: usize,
+}
+
 impl Database {
     /// Open or create a database at the specified path.
     ///
@@ -1040,6 +1064,128 @@ impl Database {
         }
         transaction.commit()?;
         Ok(true)
+    }
+
+    /// Reconcile a simultaneous batch of file moves in one transaction, snapshotting every indexed source row
+    /// before removing or rewriting any destination row so cycles and chains never lose entries or swap metadata.
+    ///
+    /// Unindexed sources are never inserted,
+    /// and moves whose resolved source and destination match are treated as no-ops.
+    ///
+    /// # Errors
+    /// Returns an error if duplicate resolved source or destination paths appear in `moves`,
+    /// if an in-scope destination does not belong to an indexed volume, or if the transaction fails.
+    pub fn reconcile_simultaneous_file_moves(&self, moves: &[SimultaneousFileMove]) -> Result<SimultaneousMoveCounts> {
+        if moves.is_empty() {
+            return Ok(SimultaneousMoveCounts::default());
+        }
+
+        let mut seen_sources = std::collections::HashSet::with_capacity(moves.len());
+        let mut seen_destinations = std::collections::HashSet::with_capacity(moves.len());
+        let mut destination_volumes = Vec::with_capacity(moves.len());
+
+        for item in moves {
+            if !seen_sources.insert(item.old_path.as_str()) {
+                anyhow::bail!(
+                    "Duplicate source path in simultaneous file move batch: {}",
+                    item.old_path
+                );
+            }
+            if let Some(ref dest) = item.new_path {
+                if !seen_destinations.insert(dest.as_str()) {
+                    anyhow::bail!("Duplicate destination path in simultaneous file move batch: {dest}");
+                }
+                destination_volumes.push(self.get_volume_id_for_path(dest)?);
+            } else {
+                destination_volumes.push(None);
+            }
+        }
+
+        let transaction = self.connection.unchecked_transaction()?;
+
+        // Phase 1: Snapshot every indexed source row and validate destination volume ownership before mutating.
+        let mut snapshots = Vec::new();
+        let mut destinations_to_clear = Vec::new();
+        let mut counts = SimultaneousMoveCounts::default();
+
+        for (item, indexed_volume) in moves.iter().zip(destination_volumes) {
+            if item.new_path.as_deref() == Some(item.old_path.as_str()) {
+                continue;
+            }
+            let source_row: Option<FileEntry> = transaction
+                .query_row(
+                    "SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference \
+                     FROM files WHERE full_path = ?1",
+                    rusqlite::params![item.old_path],
+                    row_to_file_entry,
+                )
+                .optional()?;
+
+            if let Some(ref dest) = item.new_path {
+                destinations_to_clear.push(dest.as_str());
+            }
+
+            let Some(entry) = source_row else {
+                counts.not_indexed += 1;
+                continue;
+            };
+
+            let target_volume_id = if let Some(ref dest) = item.new_path {
+                let existing_dest_volume: Option<i64> = transaction
+                    .query_row(
+                        "SELECT volume_id FROM files WHERE full_path = ?1",
+                        rusqlite::params![dest],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(volume_id) = existing_dest_volume.or(indexed_volume) else {
+                    anyhow::bail!("Destination volume is not indexed: {dest}");
+                };
+                Some(volume_id)
+            } else {
+                None
+            };
+
+            snapshots.push((entry, item, target_volume_id));
+        }
+
+        // Phase 2: Remove all snapshotted sources and clear any replaced destination rows before reinserting.
+        for (entry, _, _) in &snapshots {
+            transaction.execute(
+                "DELETE FROM files WHERE full_path = ?1",
+                rusqlite::params![entry.full_path],
+            )?;
+        }
+        for dest in destinations_to_clear {
+            transaction.execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![dest])?;
+        }
+
+        // Phase 3: Insert every snapshotted in-scope source at its new destination with its original metadata.
+        for (entry, item, target_volume_id) in snapshots {
+            let (Some(dest), Some(volume_id)) = (&item.new_path, target_volume_id) else {
+                counts.removed += 1;
+                continue;
+            };
+            transaction.execute(
+                "INSERT INTO files (volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    volume_id,
+                    entry.parent_id,
+                    item.new_name,
+                    dest,
+                    entry.is_directory,
+                    i64::try_from(entry.size).unwrap_or(i64::MAX),
+                    entry.created_time.map(system_time_to_unix),
+                    entry.modified_time.map(system_time_to_unix),
+                    item.mft_reference.and_then(|reference| i64::try_from(reference).ok()),
+                ],
+            )?;
+            counts.moved += 1;
+        }
+
+        transaction.commit()?;
+        Ok(counts)
     }
 
     /// Remove the source index entry after verifying the destination contains identical bytes.

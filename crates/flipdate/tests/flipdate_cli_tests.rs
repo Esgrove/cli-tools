@@ -9,6 +9,7 @@
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::TempTree;
+use filefind_common::Database;
 use filefind_common::test_support::IndexFixture;
 
 /// Run the binary with the given arguments and an isolated home directory.
@@ -257,4 +258,105 @@ fn directory_mode_forwards_year_and_swap_flags() {
     let swap_output = run_flipdate(&swap_tree, &["trips", "--dir", "--swap"]);
     assert!(swap_output.status.success(), "{swap_output:?}");
     assert!(swap_tree.exists("trips/2023-12-05_archive"));
+}
+
+#[test]
+fn swap_and_chain_preserve_both_index_rows_and_their_metadata() {
+    let tree = TempTree::new();
+    let swap_first = tree.file_with("media/photo 2005.12.23.jpg", "short A");
+    let swap_second = tree.file_with("media/photo 2023.12.05.jpg", "much longer B payload");
+    let chain_first = tree.file_with("media/05.12.2023.jpg", "chain first");
+    let chain_second = tree.file_with("media/2023.12.05.jpg", "chain second longer");
+    let db_path = tree.join("home/filefind.db");
+    let index = IndexFixture::create(
+        &db_path,
+        &tree.join("media"),
+        &[swap_first, swap_second, chain_first, chain_second],
+    );
+
+    let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
+    assert!(output.status.success(), "{output:?}");
+
+    assert_eq!(tree.read("media/photo 2023.12.05.jpg"), "short A");
+    assert_eq!(tree.read("media/photo 2005.12.23.jpg"), "much longer B payload");
+    assert_eq!(tree.read("media/2023.12.05.jpg"), "chain first");
+    assert_eq!(tree.read("media/2005.12.23.jpg"), "chain second longer");
+
+    assert_eq!(
+        index.indexed_paths(),
+        vec![
+            "2005.12.23.jpg",
+            "2023.12.05.jpg",
+            "photo 2005.12.23.jpg",
+            "photo 2023.12.05.jpg",
+        ]
+    );
+
+    let database = Database::open(&db_path).expect("open index db");
+    let media_root = tree.join("media");
+    let size_for = |name: &str| {
+        database
+            .get_file_by_path(&media_root.join(name).to_string_lossy())
+            .expect("query entry")
+            .unwrap_or_else(|| panic!("missing indexed row for {name}"))
+            .size
+    };
+    assert_eq!(size_for("photo 2023.12.05.jpg"), 7);
+    assert_eq!(size_for("photo 2005.12.23.jpg"), 21);
+    assert_eq!(size_for("2023.12.05.jpg"), 11);
+    assert_eq!(size_for("2005.12.23.jpg"), 19);
+}
+
+#[test]
+fn swap_with_one_unindexed_input_never_inserts_the_unindexed_file() {
+    let tree = TempTree::new();
+    let indexed_source = tree.file_with("media/photo 2005.12.23.jpg", "short A");
+    tree.file_with("media/photo 2023.12.05.jpg", "unindexed payload");
+    let db_path = tree.join("home/filefind.db");
+    let index = IndexFixture::create(&db_path, &tree.join("media"), &[indexed_source]);
+
+    let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
+    assert!(output.status.success(), "{output:?}");
+
+    assert_eq!(tree.read("media/photo 2023.12.05.jpg"), "short A");
+    assert_eq!(tree.read("media/photo 2005.12.23.jpg"), "unindexed payload");
+    assert_eq!(index.indexed_paths(), vec!["photo 2023.12.05.jpg"]);
+
+    let database = Database::open(&db_path).expect("open index db");
+    let media_root = tree.join("media");
+    let entry = database
+        .get_file_by_path(&media_root.join("photo 2023.12.05.jpg").to_string_lossy())
+        .expect("query entry")
+        .expect("moved indexed entry");
+    assert_eq!(entry.size, 7);
+}
+
+#[test]
+fn partial_chain_failure_reconciles_completed_move_and_preserved_recovery_path() {
+    let tree = TempTree::new();
+    let first = tree.file_with("media/05.12.2023.jpg", "first chain");
+    let second = tree.file_with("media/2023.12.05.jpg", "second chain longer");
+    tree.dir("media/2005.12.23.jpg");
+    let db_path = tree.join("home/filefind.db");
+    let index = IndexFixture::create(&db_path, &tree.join("media"), &[first, second]);
+
+    let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
+    assert!(!output.status.success(), "{output:?}");
+
+    assert_eq!(
+        index.indexed_paths(),
+        vec!["2023.12.05.jpg", "2023.12.05.jpg.flipdate-tmp"]
+    );
+    let database = Database::open(&db_path).expect("open index db");
+    let media_root = tree.join("media");
+    let first_entry = database
+        .get_file_by_path(&media_root.join("2023.12.05.jpg").to_string_lossy())
+        .expect("query first")
+        .expect("first moved row");
+    let recovery_entry = database
+        .get_file_by_path(&media_root.join("2023.12.05.jpg.flipdate-tmp").to_string_lossy())
+        .expect("query recovery")
+        .expect("recovery row");
+    assert_eq!(first_entry.size, 11);
+    assert_eq!(recovery_entry.size, 19);
 }
