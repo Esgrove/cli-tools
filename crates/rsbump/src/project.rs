@@ -21,7 +21,9 @@ use cli_tools_common::{command_exists, count_label, get_relative_path_or_filenam
 
 use crate::discovery::{find_dockerfiles, find_member_manifests, find_nested_projects};
 use crate::dockerfile::update_dockerfile;
-use crate::manifest::{FieldLocation, ManifestUpdate, RustVersion, has_workspace_table, update_rust_version};
+use crate::manifest::{
+    FieldLocation, ManifestUpdate, RustVersion, VersionChange, has_workspace_table, update_rust_version,
+};
 use crate::registry::DigestResolver;
 
 /// Options that control which steps run.
@@ -210,11 +212,19 @@ pub enum ReportEntry {
     NothingToCommit,
 }
 
+/// Whether the Rust version changed in a project and with what precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RustUpdate {
+    Unchanged,
+    MajorMinor,
+    Full,
+}
+
 /// What bumping one workspace member manifest did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemberUpdate {
     /// The member's own rust-version was raised.
-    Updated,
+    Updated(RustUpdate),
     /// The member's own rust-version is already at least the target.
     Current,
     /// The member has no rust-version of its own, for example because it inherits the workspace value.
@@ -367,6 +377,21 @@ impl CommandResult {
     }
 }
 
+impl RustUpdate {
+    /// Return whether any Rust version field or image changed.
+    const fn is_changed(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+
+    /// Format the target version at the precision used by the changes.
+    fn format_version(self, target: RustVersion) -> String {
+        match self {
+            Self::Full => target.to_string(),
+            Self::Unchanged | Self::MajorMinor => target.major_minor(),
+        }
+    }
+}
+
 impl BumpObserver for () {}
 
 /// Check that the external tools the options need are installed.
@@ -481,21 +506,21 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
         return report;
     }
 
-    let mut rust_changed = match bump_manifest(&mut report, context, scope) {
-        Ok(changed) => changed,
+    let mut rust_update = match bump_manifest(&mut report, context, scope) {
+        Ok(update) => update,
         Err(error) => {
             report.fail(format!("{error:#}"));
             return report;
         }
     };
     match bump_dockerfiles(&mut report, context, &scope.nested) {
-        Ok(changed) => rust_changed |= changed,
+        Ok(update) => rust_update = rust_update.max(update),
         Err(error) => {
             report.fail(format!("{error:#}"));
             return report;
         }
     }
-    if rust_changed {
+    if rust_update.is_changed() {
         report.outcome = Outcome::Updated;
     }
 
@@ -503,7 +528,7 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
         return report;
     }
 
-    if !rust_changed
+    if !rust_update.is_changed()
         && !options.dry_run
         && (options.update || options.check)
         && git.is_repository
@@ -514,30 +539,30 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
     }
 
     if options.commit && !options.dry_run {
-        commit_changes(&mut report, git, rust_changed, context, &scope.nested);
+        commit_changes(&mut report, git, rust_update, context, &scope.nested);
     }
     report
 }
 
 /// Bump `rust-version` in the project manifest.
 ///
-/// Returns whether the manifest changed.
-fn bump_manifest(report: &mut Report, context: &RunContext, scope: &ProjectScope) -> Result<bool> {
+/// Returns whether the manifest changed and with what version precision.
+fn bump_manifest(report: &mut Report, context: &RunContext, scope: &ProjectScope) -> Result<RustUpdate> {
     let path = report.root.join("Cargo.toml");
-    let mut members_changed = false;
+    let mut members_update = RustUpdate::Unchanged;
     let mut member_has_field = false;
     for member in &scope.members {
         match bump_member_manifest(report, context, member)? {
-            MemberUpdate::Updated => {
-                members_changed = true;
+            MemberUpdate::Updated(update) => {
+                members_update = members_update.max(update);
                 member_has_field = true;
             }
             MemberUpdate::Current => member_has_field = true,
             MemberUpdate::NoField => {}
         }
     }
-    let root_changed = bump_root_manifest(report, context, &path, &scope.original, member_has_field)?;
-    Ok(root_changed || members_changed)
+    let root_update = bump_root_manifest(report, context, &path, &scope.original, member_has_field)?;
+    Ok(root_update.max(members_update))
 }
 
 /// Bump `rust-version` in the project root manifest.
@@ -549,12 +574,13 @@ fn bump_root_manifest(
     path: &Path,
     original: &str,
     member_has_field: bool,
-) -> Result<bool> {
+) -> Result<RustUpdate> {
     match update_rust_version(original, context.target)? {
         ManifestUpdate::Updated {
             changes,
             content: updated,
         } => {
+            let rust_update = manifest_rust_update(&changes);
             for change in changes {
                 report.push(ReportEntry::RustVersionBumped {
                     manifest: "Cargo.toml".to_string(),
@@ -564,18 +590,18 @@ fn bump_root_manifest(
                 });
             }
             write_or_record_diff(report, context.options, path, "Cargo.toml", original, updated)?;
-            Ok(true)
+            Ok(rust_update)
         }
         ManifestUpdate::Current(version) => {
             report.push(ReportEntry::RustVersionCurrent(version));
-            Ok(false)
+            Ok(RustUpdate::Unchanged)
         }
         ManifestUpdate::NoField => {
             if !member_has_field {
                 report.missing_rust_version = true;
                 report.push(ReportEntry::NoRustVersion);
             }
-            Ok(false)
+            Ok(RustUpdate::Unchanged)
         }
     }
 }
@@ -589,6 +615,7 @@ fn bump_member_manifest(report: &mut Report, context: &RunContext, path: &Path) 
             changes,
             content: updated,
         } => {
+            let rust_update = manifest_rust_update(&changes);
             for change in changes {
                 report.push(ReportEntry::RustVersionBumped {
                     manifest: relative.clone(),
@@ -598,20 +625,31 @@ fn bump_member_manifest(report: &mut Report, context: &RunContext, path: &Path) 
                 });
             }
             write_or_record_diff(report, context.options, path, &relative, &original, updated)?;
-            Ok(MemberUpdate::Updated)
+            Ok(MemberUpdate::Updated(rust_update))
         }
         ManifestUpdate::Current(_) => Ok(MemberUpdate::Current),
         ManifestUpdate::NoField => Ok(MemberUpdate::NoField),
     }
 }
 
+/// Determine the version precision used by manifest changes.
+fn manifest_rust_update(changes: &[VersionChange]) -> RustUpdate {
+    if changes.is_empty() {
+        RustUpdate::Unchanged
+    } else if changes.iter().any(|change| change.new.matches('.').count() >= 2) {
+        RustUpdate::Full
+    } else {
+        RustUpdate::MajorMinor
+    }
+}
+
 /// Pin the `rust` images in the project Dockerfiles.
 ///
-/// Returns whether any Dockerfile changed.
-fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[PathBuf]) -> Result<bool> {
+/// Returns whether any Dockerfile changed and with what version precision.
+fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[PathBuf]) -> Result<RustUpdate> {
     let root = report.root.clone();
     let resolve = |tag: &str| context.resolver.resolve(tag);
-    let mut changed = false;
+    let mut rust_update = RustUpdate::Unchanged;
     let dockerfiles = find_dockerfiles(&root, nested_roots);
     if !dockerfiles.is_empty() {
         context.observer.on_step_started(&root, "Pinning rust Docker images");
@@ -629,7 +667,12 @@ fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[P
         if !update.is_changed() {
             continue;
         }
-        changed = true;
+        let file_update = if update.used_full_version() {
+            RustUpdate::Full
+        } else {
+            RustUpdate::MajorMinor
+        };
+        rust_update = rust_update.max(file_update);
         for change in &update.changes {
             report.push(ReportEntry::ImagePinned {
                 path: display.clone(),
@@ -639,7 +682,7 @@ fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[P
         }
         write_or_record_diff(report, context.options, &path, &display, &original, update.content)?;
     }
-    Ok(changed)
+    Ok(rust_update)
 }
 
 /// Write the updated contents, or record them as a diff in a dry run.
@@ -720,7 +763,7 @@ fn run_cargo_steps(report: &mut Report, options: Options, observer: &dyn BumpObs
 fn commit_changes(
     report: &mut Report,
     git: GitState,
-    rust_changed: bool,
+    rust_update: RustUpdate,
     context: &RunContext,
     nested_roots: &[PathBuf],
 ) {
@@ -751,7 +794,7 @@ fn commit_changes(
         }
     }
 
-    let message = commit_message(context.target, rust_changed, context.options.update);
+    let message = commit_message(context.target, rust_update, context.options.update);
     let pathspecs = pathspecs(&root, nested_roots);
     let mut commit_args = vec!["commit", "--only", "--message", message.as_str(), "--"];
     commit_args.extend(pathspecs.iter().map(String::as_str));
@@ -763,13 +806,13 @@ fn commit_changes(
 }
 
 /// Commit message describing what changed.
-fn commit_message(target: RustVersion, rust_changed: bool, updated_dependencies: bool) -> String {
-    let version = target.major_minor();
-    match (rust_changed, updated_dependencies) {
-        (true, true) => format!("Update Rust to {version} and dependencies"),
-        (true, false) => format!("Update Rust to {version}"),
-        (false, true) => "Update dependencies".to_string(),
-        (false, false) => "Apply clippy fixes".to_string(),
+fn commit_message(target: RustVersion, rust_update: RustUpdate, updated_dependencies: bool) -> String {
+    let version = rust_update.format_version(target);
+    match (rust_update.is_changed(), updated_dependencies) {
+        (true, true) => format!("rust: update to {version} and dependencies"),
+        (true, false) => format!("rust: update to {version}"),
+        (false, true) => "rust: update dependencies".to_string(),
+        (false, false) => "rust: apply clippy fixes".to_string(),
     }
 }
 
@@ -887,17 +930,34 @@ fn read_lines(stream: impl Read, on_line: &(dyn Fn(&str) + Sync)) -> String {
 mod test_commit_message {
     use super::*;
 
-    const TARGET: RustVersion = RustVersion::new(1, 100, 0);
+    const TARGET: RustVersion = RustVersion::new(1, 100, 1);
 
     #[test]
     fn describes_changes() {
         assert_eq!(
-            commit_message(TARGET, true, true),
-            "Update Rust to 1.100 and dependencies"
+            commit_message(TARGET, RustUpdate::MajorMinor, true),
+            "rust: update to 1.100 and dependencies"
         );
-        assert_eq!(commit_message(TARGET, true, false), "Update Rust to 1.100");
-        assert_eq!(commit_message(TARGET, false, true), "Update dependencies");
-        assert_eq!(commit_message(TARGET, false, false), "Apply clippy fixes");
+        assert_eq!(
+            commit_message(TARGET, RustUpdate::MajorMinor, false),
+            "rust: update to 1.100"
+        );
+        assert_eq!(
+            commit_message(TARGET, RustUpdate::Full, true),
+            "rust: update to 1.100.1 and dependencies"
+        );
+        assert_eq!(
+            commit_message(TARGET, RustUpdate::Full, false),
+            "rust: update to 1.100.1"
+        );
+        assert_eq!(
+            commit_message(TARGET, RustUpdate::Unchanged, true),
+            "rust: update dependencies"
+        );
+        assert_eq!(
+            commit_message(TARGET, RustUpdate::Unchanged, false),
+            "rust: apply clippy fixes"
+        );
     }
 }
 
@@ -1024,7 +1084,7 @@ mod test_git_state {
                 is_repository: true,
                 is_dirty: false,
             },
-            true,
+            RustUpdate::MajorMinor,
             &context,
             &[],
         );
@@ -1042,6 +1102,136 @@ mod test_git_state {
             !committed_files.contains("untracked.env"),
             "untracked files must never be staged or committed: {committed_files}"
         );
+    }
+
+    /// Initialize a git repository with a single commit and return its canonical root.
+    fn init_repo(files: &[(&str, &str)]) -> (TempDir, PathBuf) {
+        let temp = TempDir::new().expect("temp dir");
+        let root = dunce::canonicalize(temp.path()).expect("canonical");
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "--quiet"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        for (relative, content) in files {
+            let path = root.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create directories");
+            }
+            fs::write(path, content).expect("write file");
+        }
+        run_git(&["add", "."]);
+        run_git(&["commit", "--quiet", "-m", "initial"]);
+        (temp, root)
+    }
+
+    #[test]
+    fn commit_uses_full_version_when_manifest_uses_three_components() {
+        let (_temp, root) = init_repo(&[("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.100.0\"\n")]);
+        let resolver = DigestResolver::new().expect("resolver");
+        let roots = vec![root.clone()];
+        let commit_lock = Mutex::new(());
+        let context = RunContext {
+            target: RustVersion::new(1, 100, 1),
+            options: Options {
+                commit: true,
+                ..Options::default()
+            },
+            resolver: &resolver,
+            roots: &roots,
+            commit_lock: &commit_lock,
+            observer: &(),
+        };
+
+        let report = process_project(
+            &root,
+            GitState {
+                is_repository: true,
+                is_dirty: false,
+            },
+            &context,
+        );
+        assert!(report.committed, "{:?}", report.entries);
+        let subject = run_command(&root, "git", &["log", "-1", "--pretty=format:%s"])
+            .expect("git log")
+            .stdout;
+        assert_eq!(subject, "rust: update to 1.100.1");
+    }
+
+    #[test]
+    fn commit_uses_major_minor_when_manifest_uses_two_components() {
+        let (_temp, root) = init_repo(&[("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.99\"\n")]);
+        let resolver = DigestResolver::new().expect("resolver");
+        let roots = vec![root.clone()];
+        let commit_lock = Mutex::new(());
+        let context = RunContext {
+            target: RustVersion::new(1, 100, 1),
+            options: Options {
+                commit: true,
+                ..Options::default()
+            },
+            resolver: &resolver,
+            roots: &roots,
+            commit_lock: &commit_lock,
+            observer: &(),
+        };
+
+        let report = process_project(
+            &root,
+            GitState {
+                is_repository: true,
+                is_dirty: false,
+            },
+            &context,
+        );
+        assert!(report.committed, "{:?}", report.entries);
+        let subject = run_command(&root, "git", &["log", "-1", "--pretty=format:%s"])
+            .expect("git log")
+            .stdout;
+        assert_eq!(subject, "rust: update to 1.100");
+    }
+
+    #[test]
+    fn commit_uses_full_version_when_dockerfile_uses_three_components() {
+        let (_temp, root) = init_repo(&[
+            ("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.100\"\n"),
+            ("Dockerfile", "FROM rust:1.100.0-slim AS builder\n"),
+        ]);
+        let resolver = DigestResolver::new().expect("resolver");
+        let roots = vec![root.clone()];
+        let commit_lock = Mutex::new(());
+        let context = RunContext {
+            target: RustVersion::new(1, 100, 1),
+            options: Options {
+                commit: true,
+                ..Options::default()
+            },
+            resolver: &resolver,
+            roots: &roots,
+            commit_lock: &commit_lock,
+            observer: &(),
+        };
+
+        let report = process_project(
+            &root,
+            GitState {
+                is_repository: true,
+                is_dirty: false,
+            },
+            &context,
+        );
+        assert!(report.committed, "{:?}", report.entries);
+        let subject = run_command(&root, "git", &["log", "-1", "--pretty=format:%s"])
+            .expect("git log")
+            .stdout;
+        assert_eq!(subject, "rust: update to 1.100.1");
     }
 }
 
