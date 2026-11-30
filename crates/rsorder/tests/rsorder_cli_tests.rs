@@ -17,12 +17,25 @@ const FIXED: &str = "/// Entry.\npub fn entry() {}\n\nfn helper() {}\n";
 /// A file that is already in order.
 const ORDERED: &str = "pub fn entry() {}\n\nfn helper() {}\n";
 
-/// Run the binary in `directory` with the given arguments.
+/// Run the binary in `directory` with the given arguments and color disabled.
 fn run(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rsorder"))
         .current_dir(directory)
         .env("CLI_TOOLS_CONFIG", "")
         .env("NO_COLOR", "1")
+        .args(arguments)
+        .output()
+        .expect("the rsorder binary should run")
+}
+
+/// Run the binary in `directory` with ANSI color output forced on.
+fn run_colored(directory: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rsorder"))
+        .current_dir(directory)
+        .env("CLI_TOOLS_CONFIG", "")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env("CLICOLOR_FORCE", "1")
         .args(arguments)
         .output()
         .expect("the rsorder binary should run")
@@ -66,7 +79,7 @@ mod test_check_mode {
         tree.file_with("src/lib.rs", ORDERED);
         let output = run(tree.path(), &[]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        assert!(stdout(&output).contains("Checked 1 file, no violations"));
+        assert!(stdout(&output).contains("Checked 1 file, no issues found"));
     }
 
     #[test]
@@ -118,6 +131,7 @@ mod test_check_mode {
         let output = run(tree.path(), &[]);
         assert_eq!(output.status.code(), Some(1));
         assert!(stderr(&output).contains("parse error at line 1"), "{}", stderr(&output));
+        assert!(!stdout(&output).contains("no issues found"), "{}", stdout(&output));
     }
 
     #[test]
@@ -185,12 +199,58 @@ mod test_fix_mode {
     }
 
     #[test]
+    fn ordered_files_report_no_issues_found() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", ORDERED);
+        let output = run(tree.path(), &["-f"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains("Checked 1 file, no issues found"), "{text}");
+        assert!(!text.contains("fixed 0"), "{text}");
+    }
+
+    #[test]
     fn a_file_that_cannot_be_fixed_is_left_unchanged_and_fails_the_run() {
         let tree = TempTree::new();
         tree.file_with("src/lib.rs", "fn a() {} pub fn b() {}\n");
         let output = run(tree.path(), &["-f"]);
         assert_eq!(output.status.code(), Some(1));
         assert!(stderr(&output).contains("shares a line"), "{}", stderr(&output));
+        assert!(!stdout(&output).contains("no issues found"), "{}", stdout(&output));
         assert_eq!(tree.read("src/lib.rs"), "fn a() {} pub fn b() {}\n");
+    }
+
+    #[test]
+    fn summary_color_reflects_whether_changes_were_needed_or_made() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", MISPLACED);
+
+        let check_colored = stdout(&run_colored(tree.path(), &[]));
+        assert!(
+            check_colored.contains("\x1b[33mChecked 1 file, found 1 violation in 1 file\x1b[0m"),
+            "{check_colored:?}"
+        );
+
+        let fixed_colored = stdout(&run_colored(tree.path(), &["-f"]));
+        assert!(
+            fixed_colored.contains("\x1b[33mChecked 1 file, fixed 1 file\x1b[0m"),
+            "{fixed_colored:?}"
+        );
+
+        let clean_fix_colored = stdout(&run_colored(tree.path(), &["-f"]));
+        assert!(
+            clean_fix_colored.contains("\x1b[32mChecked 1 file, no issues found\x1b[0m"),
+            "{clean_fix_colored:?}"
+        );
+
+        let clean_check_colored = stdout(&run_colored(tree.path(), &[]));
+        assert!(
+            clean_check_colored.contains("\x1b[32mChecked 1 file, no issues found\x1b[0m"),
+            "{clean_check_colored:?}"
+        );
+
+        let plain = stdout(&run(tree.path(), &["-f"]));
+        assert!(!plain.contains("\x1b["), "{plain:?}");
+        assert!(plain.contains("Checked 1 file, no issues found"), "{plain:?}");
     }
 }
