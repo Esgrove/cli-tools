@@ -14,7 +14,7 @@
 //!
 //! Clean scan is automatically used when the database is new or empty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -151,7 +151,11 @@ pub async fn scan_single_path(database: &mut Database, scan_path: &Path, config:
     let path_type = classify_path(scan_path);
     debug!("Detected path type: {}", path_type);
 
-    let scope = IndexScope::from_daemon_config(&config.daemon);
+    let scope = IndexScope::new(
+        vec![scan_path.to_string_lossy().into_owned()],
+        config.daemon.exclude.clone(),
+        config.daemon.exclude_patterns.clone(),
+    );
 
     let count = match path_type {
         PathType::NtfsDriveRoot => {
@@ -348,50 +352,28 @@ pub async fn scan_configured_paths(database: &mut Database, config: &Config) -> 
     report_scan_completion(total_entries, failed_paths, total_start)
 }
 
-/// Scan an NTFS volume using the MFT scanner.
-pub fn scan_ntfs_volume(database: &mut Database, drive_letter: char) -> Result<usize> {
-    scan_ntfs_volume_filtered(database, drive_letter, &[])
-}
-
 /// Scan an NTFS volume using the MFT scanner with path filtering.
 ///
 /// If `path_filters` is empty, indexes the entire drive.
 /// Otherwise, only indexes files under the specified paths.
+#[cfg(all(test, windows))]
 pub fn scan_ntfs_volume_filtered(
     database: &mut Database,
     drive_letter: char,
     path_filters: &[String],
 ) -> Result<usize> {
-    let scanner = MftScanner::new(drive_letter)?;
-
-    // Get volume info
-    let volume_info = scanner.get_volume_info()?;
-    let volume_id = database.upsert_volume(&volume_info)?;
-
-    let starting_usn = UsnMonitor::new(drive_letter, 0)
-        .ok()
-        .and_then(|monitor| monitor.query_journal().ok())
-        .map(|info| info.next_usn);
-
-    // Scan the MFT with optional path filtering
-    let mut entries = scanner.scan_filtered(path_filters)?;
-
-    // Update volume_id for all entries
-    for entry in &mut entries {
-        entry.volume_id = volume_id;
-    }
-
-    // Insert entries into database
-    let count = entries.len();
-    database.insert_files_batch(&entries)?;
-
-    // Replay changes since before enumeration on the next monitor poll.
-    if let Some(usn) = starting_usn {
-        database.update_volume_usn(volume_id, usn)?;
-        debug!("Stored pre-scan USN {} for volume {}", usn, drive_letter);
-    }
-
-    Ok(count)
+    let start = Instant::now();
+    let output = scan_ntfs_volume_sync(drive_letter, path_filters)?;
+    let scope = IndexScope::new(path_filters.to_vec(), Vec::new(), Vec::new());
+    apply_mft_scan_output(
+        database,
+        output,
+        format!("{drive_letter}:"),
+        start.elapsed(),
+        &scope,
+        false,
+        read_stale_references_usn,
+    )
 }
 
 /// Scan a directory and insert entries into the database.
@@ -416,10 +398,10 @@ pub async fn scan_directory_to_db(
     scan_directory_to_db_with_scope(database, path, &scope, clean_scan).await
 }
 
-/// Scan local directories using MFT with path filtering, fallback to directory walking.
 /// Find deleted MFT references that were not subsequently recreated or renamed.
+#[cfg(test)]
 pub fn deleted_references(changes: &[UsnChange]) -> Vec<u64> {
-    let mut deleted = std::collections::HashSet::new();
+    let mut deleted = HashSet::new();
     for change in changes {
         if change.is_delete() {
             deleted.insert(change.file_reference);
@@ -484,13 +466,16 @@ async fn scan_local_directories(drive_letter: char, paths: Vec<String>, scope: A
 
     // Try MFT scan first
     match scan_ntfs_volume_sync(drive_letter, &paths) {
-        Ok(output) => vec![ScanResult::Success {
-            label,
-            volume_info: output.volume_info,
-            entries: filter_excluded_entries(output.entries, &scope),
-            elapsed: start.elapsed(),
-            current_usn: output.current_usn,
-        }],
+        Ok(output) => {
+            let volume_mount = output.volume_info.mount_point.clone();
+            vec![ScanResult::Success {
+                label,
+                volume_info: output.volume_info,
+                entries: filter_included_entries(output.entries, &scope, Some(&volume_mount)),
+                elapsed: start.elapsed(),
+                current_usn: output.current_usn,
+            }]
+        }
         Err(mft_error) => {
             // Fallback to directory walking for each path
             debug!(
@@ -536,19 +521,44 @@ async fn try_mft_with_fallback(
     scope: &IndexScope,
     clean_scan: bool,
 ) -> Result<usize> {
-    let mft_result = if path_filters.is_empty() {
-        scan_ntfs_volume(database, drive_letter)
-    } else {
-        scan_ntfs_volume_filtered(database, drive_letter, path_filters)
-    };
-
-    match mft_result {
-        Ok(count) => Ok(count),
+    let start = Instant::now();
+    match scan_ntfs_volume_sync(drive_letter, path_filters) {
+        Ok(output) => apply_mft_scan_output(
+            database,
+            output,
+            scan_path.to_string_lossy().into_owned(),
+            start.elapsed(),
+            scope,
+            clean_scan,
+            read_stale_references_usn,
+        ),
         Err(err) => {
             debug!("MFT scan failed: {}, falling back to directory scan", err);
             scan_directory_to_db_with_scope(database, scan_path, scope, clean_scan).await
         }
     }
+}
+
+/// Filter an MFT scan output through `scope` and ingest it into `database`, honoring `clean_scan`.
+fn apply_mft_scan_output(
+    database: &mut Database,
+    output: NtfsScanOutput,
+    label: String,
+    elapsed: std::time::Duration,
+    scope: &IndexScope,
+    clean_scan: bool,
+    read_stale_references: impl FnOnce(char, i64) -> Result<Vec<u64>>,
+) -> Result<usize> {
+    let volume_mount = output.volume_info.mount_point.clone();
+    let entries = filter_included_entries(output.entries, scope, Some(&volume_mount));
+    let result = ScanResult::Success {
+        label,
+        volume_info: output.volume_info,
+        entries,
+        elapsed,
+        current_usn: output.current_usn,
+    };
+    process_scan_result_with(database, result, clean_scan, read_stale_references)
 }
 
 /// Scan a path using directory walking.
@@ -814,13 +824,16 @@ fn scan_ntfs_drive(drive_letter: char, scope: &IndexScope) -> ScanResult {
     let label = format!("{drive_letter}:");
     let start = Instant::now();
     match scan_ntfs_volume_sync(drive_letter, &[]) {
-        Ok(output) => ScanResult::Success {
-            label,
-            volume_info: output.volume_info,
-            entries: filter_excluded_entries(output.entries, scope),
-            elapsed: start.elapsed(),
-            current_usn: output.current_usn,
-        },
+        Ok(output) => {
+            let volume_mount = output.volume_info.mount_point.clone();
+            ScanResult::Success {
+                label,
+                volume_info: output.volume_info,
+                entries: filter_included_entries(output.entries, scope, Some(&volume_mount)),
+                elapsed: start.elapsed(),
+                current_usn: output.current_usn,
+            }
+        }
         Err(error) => ScanResult::Failed {
             label,
             error: error.to_string(),
@@ -828,11 +841,11 @@ fn scan_ntfs_drive(drive_letter: char, scope: &IndexScope) -> ScanResult {
     }
 }
 
-/// Keep only entries not excluded by the shared [`IndexScope`].
-fn filter_excluded_entries(entries: Vec<FileEntry>, scope: &IndexScope) -> Vec<FileEntry> {
+/// Keep only entries accepted by the shared [`IndexScope`], enforcing both configured roots and exclusion rules.
+fn filter_included_entries(entries: Vec<FileEntry>, scope: &IndexScope, volume_mount: Option<&str>) -> Vec<FileEntry> {
     entries
         .into_iter()
-        .filter(|entry| !scope.is_excluded(&entry.full_path, scope.most_specific_root(&entry.full_path)))
+        .filter(|entry| scope.is_included(&entry.full_path, volume_mount))
         .collect()
 }
 
@@ -900,22 +913,35 @@ fn process_scan_result_with(
             let count = entries.len();
             database.insert_files_batch(&entries)?;
 
-            if !clean_scan && let (Some(prev_usn), Some(_)) = (previous_usn, current_usn) {
-                let drive_letter = volume_info.mount_point.chars().next().unwrap_or('C');
-                match read_stale_references(drive_letter, prev_usn) {
-                    Ok(stale_references) => {
-                        let stale_removed = database.delete_files_by_mft_references(volume_id, &stale_references)?;
-                        if stale_removed > 0 {
-                            debug!("{} - Removed {} stale entries via USN journal", label, stale_removed);
-                        }
+            if !clean_scan {
+                if entries.iter().any(|entry| entry.mft_reference.is_some()) {
+                    let stale_paths_removed = database.delete_stale_mft_paths(volume_id, &entries)?;
+                    if stale_paths_removed > 0 {
+                        debug!(
+                            "{} - Removed {} stale MFT paths from offline renames or slot reuse",
+                            label, stale_paths_removed
+                        );
                     }
-                    Err(error) => {
-                        // The journal no longer holds every change since the previous scan, for example
-                        // after the daemon was stopped longer than the journal keeps changes,
-                        // so the new scan replaces every entry of the volume.
-                        warn!("{label} - Replacing the indexed entries, the USN journal is unusable: {error:#}");
-                        database.delete_files_for_volume(volume_id)?;
-                        database.insert_files_batch(&entries)?;
+                }
+
+                if let (Some(prev_usn), Some(_)) = (previous_usn, current_usn) {
+                    let drive_letter = volume_info.mount_point.chars().next().unwrap_or('C');
+                    match read_stale_references(drive_letter, prev_usn) {
+                        Ok(stale_references) => {
+                            let stale_removed =
+                                evict_absent_stale_references(database, volume_id, &entries, stale_references)?;
+                            if stale_removed > 0 {
+                                debug!("{} - Removed {} stale entries via USN journal", label, stale_removed);
+                            }
+                        }
+                        Err(error) => {
+                            // The journal no longer holds every change since the previous scan, for example
+                            // after the daemon was stopped longer than the journal keeps changes,
+                            // so the new scan replaces every entry of the volume.
+                            warn!("{label} - Replacing the indexed entries, the USN journal is unusable: {error:#}");
+                            database.delete_files_for_volume(volume_id)?;
+                            database.insert_files_batch(&entries)?;
+                        }
                     }
                 }
             }
@@ -940,13 +966,64 @@ fn process_scan_result_with(
     }
 }
 
-/// Read the MFT references of the entries deleted since `last_usn` from the USN journal of `drive_letter`.
+/// Remove stale MFT references from `volume_id` that did not appear in the current scan's `entries`.
+///
+/// Any directory still indexed under an absent stale reference has its subtree removed as well,
+/// so directories moved out of scope offline do not leave orphaned descendant rows behind.
+fn evict_absent_stale_references(
+    database: &Database,
+    volume_id: i64,
+    entries: &[FileEntry],
+    stale_references: Vec<u64>,
+) -> Result<usize> {
+    if stale_references.is_empty() {
+        return Ok(0);
+    }
+
+    let present_references: HashSet<u64> = entries.iter().filter_map(|entry| entry.mft_reference).collect();
+    let absent_references: Vec<u64> = stale_references
+        .into_iter()
+        .filter(|reference| !present_references.contains(reference))
+        .collect();
+    if absent_references.is_empty() {
+        return Ok(0);
+    }
+
+    let mut total_removed = 0usize;
+    for &reference in &absent_references {
+        if let Some(old_path) = database.get_path_by_mft_reference(volume_id, reference)?
+            && let Some(old_entry) = database.get_file_by_path(&old_path)?
+            && old_entry.is_directory
+            && old_entry.mft_reference == Some(reference)
+        {
+            total_removed += database.delete_files_under_path(&old_path)?;
+        }
+    }
+    total_removed += database.delete_files_by_mft_references(volume_id, &absent_references)?;
+    Ok(total_removed)
+}
+
+/// Collect MFT references whose indexed path may have been removed or moved since the last scan.
+///
+/// Any reference with a delete or old-name rename record is included even if a later create
+/// or new-name rename reused or moved it, because the destination may lie outside the current scope.
+fn stale_candidate_references(changes: &[UsnChange]) -> Vec<u64> {
+    let mut candidates = HashSet::new();
+    for change in changes {
+        if change.is_delete() || change.is_rename_old() {
+            candidates.insert(change.file_reference);
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+/// Read the MFT references that may have become stale since `last_usn` from the USN journal of `drive_letter`.
 ///
 /// Fails when the journal cannot be opened or read, including when `last_usn` was already purged.
 fn read_stale_references_usn(drive_letter: char, last_usn: i64) -> Result<Vec<u64>> {
     let mut usn_monitor = UsnMonitor::new(drive_letter, last_usn)?;
     let (changes, _new_usn) = usn_monitor.read_all_changes()?;
-    let stale_references = deleted_references(&changes);
+    let stale_references = stale_candidate_references(&changes);
     debug!(
         "{}: Found {} stale entries from USN journal ({} total changes)",
         drive_letter,
@@ -1072,7 +1149,7 @@ mod tests {
         .map(|path| FileEntry::new(1, "file".into(), path.into(), false))
         .collect();
         let scope = IndexScope::new(Vec::new(), vec!["Cache".into()], vec!["*.tmp".into()]);
-        let filtered = filter_excluded_entries(entries, &scope);
+        let filtered = filter_included_entries(entries, &scope, Some("C:"));
 
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].full_path, "C:\\Docs\\keep.txt");
@@ -2822,5 +2899,198 @@ mod test_stale_entry_cleanup {
         assert_eq!(count, 2);
         assert_eq!(indexed_paths(&database), ["G:\\Data\\added.mkv", "G:\\Data\\kept.mkv"]);
         assert_eq!(database.get_volume_last_usn('G').unwrap(), Some(CURRENT_USN));
+    }
+}
+
+#[cfg(test)]
+mod test_incremental_ntfs_reconciliation {
+    use super::*;
+
+    const PREVIOUS_USN: i64 = 1_000;
+    const CURRENT_USN: i64 = 2_000;
+    const REASON_CREATE: u32 = 0x0000_0100;
+    const REASON_DELETE: u32 = 0x0000_0200;
+    const REASON_RENAME_OLD: u32 = 0x0000_1000;
+    const REASON_RENAME_NEW: u32 = 0x0000_2000;
+
+    fn make_entry(volume_id: i64, path: &str, reference: u64, is_directory: bool) -> FileEntry {
+        let name = path.rsplit('\\').next().unwrap().to_string();
+        let mut entry = FileEntry::new(volume_id, name, path.to_string(), is_directory);
+        entry.mft_reference = Some(reference);
+        entry
+    }
+
+    fn make_change(usn: i64, reference: u64, name: &str, reason: u32, is_directory: bool) -> UsnChange {
+        UsnChange {
+            usn,
+            file_reference: reference,
+            parent_reference: 5,
+            name: name.to_string(),
+            reason,
+            attributes: if is_directory { 0x10 } else { 0x20 },
+            is_directory,
+        }
+    }
+
+    fn seed_volume(entries: &[(&str, u64, bool)]) -> Database {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database.update_volume_usn(volume_id, PREVIOUS_USN).unwrap();
+        let file_entries: Vec<FileEntry> = entries
+            .iter()
+            .map(|&(path, reference, is_directory)| make_entry(volume_id, path, reference, is_directory))
+            .collect();
+        database.insert_files_batch(&file_entries).unwrap();
+        database
+    }
+
+    fn scan_result(entries: &[(&str, u64, bool)]) -> ScanResult {
+        let file_entries = entries
+            .iter()
+            .map(|&(path, reference, is_directory)| make_entry(0, path, reference, is_directory))
+            .collect();
+        ScanResult::Success {
+            label: "G:".into(),
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: file_entries,
+            elapsed: std::time::Duration::from_millis(5),
+            current_usn: Some(CURRENT_USN),
+        }
+    }
+
+    fn indexed_paths(database: &Database) -> Vec<String> {
+        let mut paths: Vec<String> = database
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn incremental_scan_evicts_old_path_of_offline_renamed_file_within_scope() {
+        let mut database = seed_volume(&[("G:\\Data\\old.mkv", 10, false), ("G:\\Data\\kept.mkv", 11, false)]);
+        let result = scan_result(&[("G:\\Data\\renamed.mkv", 10, false), ("G:\\Data\\kept.mkv", 11, false)]);
+
+        process_scan_result_with(&mut database, result, false, |_, _| Ok(Vec::new())).unwrap();
+
+        assert_eq!(
+            indexed_paths(&database),
+            vec!["G:\\Data\\kept.mkv", "G:\\Data\\renamed.mkv"]
+        );
+    }
+
+    #[test]
+    fn incremental_scan_evicts_old_path_when_mft_slot_reused_in_scope() {
+        let mut database = seed_volume(&[("G:\\Data\\deleted.mkv", 10, false), ("G:\\Data\\kept.mkv", 11, false)]);
+        let result = scan_result(&[("G:\\Data\\reused.mkv", 10, false), ("G:\\Data\\kept.mkv", 11, false)]);
+        let changes = [
+            make_change(1_010, 10, "deleted.mkv", REASON_DELETE, false),
+            make_change(1_020, 10, "reused.mkv", REASON_CREATE, false),
+        ];
+
+        process_scan_result_with(&mut database, result, false, |_, _| {
+            Ok(stale_candidate_references(&changes))
+        })
+        .unwrap();
+
+        assert_eq!(
+            indexed_paths(&database),
+            vec!["G:\\Data\\kept.mkv", "G:\\Data\\reused.mkv"]
+        );
+    }
+
+    #[test]
+    fn incremental_scan_evicts_offline_rename_and_slot_reuse_outside_scope() {
+        let mut database = seed_volume(&[
+            ("G:\\Data\\moved_out.mkv", 10, false),
+            ("G:\\Data\\reused_outside.mkv", 20, false),
+            ("G:\\Data\\kept.mkv", 11, false),
+        ]);
+        let result = scan_result(&[("G:\\Data\\kept.mkv", 11, false)]);
+        let changes = [
+            make_change(1_010, 10, "moved_out.mkv", REASON_RENAME_OLD, false),
+            make_change(1_020, 10, "moved_out.mkv", REASON_RENAME_NEW, false),
+            make_change(1_030, 20, "reused_outside.mkv", REASON_DELETE, false),
+            make_change(1_040, 20, "excluded.tmp", REASON_CREATE, false),
+        ];
+
+        process_scan_result_with(&mut database, result, false, |_, _| {
+            Ok(stale_candidate_references(&changes))
+        })
+        .unwrap();
+
+        assert_eq!(indexed_paths(&database), vec!["G:\\Data\\kept.mkv"]);
+    }
+
+    #[test]
+    fn incremental_scan_evicts_subtree_of_directory_renamed_outside_scope() {
+        let mut database = seed_volume(&[
+            ("G:\\Data\\Album", 100, true),
+            ("G:\\Data\\Album\\photo.jpg", 101, false),
+            ("G:\\Data\\kept.mkv", 11, false),
+        ]);
+        let result = scan_result(&[("G:\\Data\\kept.mkv", 11, false)]);
+        let changes = [
+            make_change(1_010, 100, "Album", REASON_RENAME_OLD, true),
+            make_change(1_020, 100, "Album", REASON_RENAME_NEW, true),
+        ];
+
+        process_scan_result_with(&mut database, result, false, |_, _| {
+            Ok(stale_candidate_references(&changes))
+        })
+        .unwrap();
+
+        assert_eq!(indexed_paths(&database), vec!["G:\\Data\\kept.mkv"]);
+    }
+
+    #[test]
+    fn filter_entries_enforces_configured_root_scope() {
+        let entries = [
+            "C:\\Docs\\keep.txt",
+            "C:\\DocsBackup\\outside.txt",
+            "C:\\Docs\\skip.tmp",
+        ]
+        .into_iter()
+        .map(|path| FileEntry::new(1, "file".into(), path.into(), false))
+        .collect();
+        let scope = IndexScope::new(vec!["C:\\Docs".into()], Vec::new(), vec!["*.tmp".into()]);
+
+        let filtered = filter_included_entries(entries, &scope, Some("C:"));
+        let paths: Vec<&str> = filtered.iter().map(|entry| entry.full_path.as_str()).collect();
+        assert_eq!(paths, vec!["C:\\Docs\\keep.txt"]);
+    }
+
+    #[test]
+    fn apply_mft_scan_output_honors_clean_scan_and_scope_inclusion() {
+        let mut database = seed_volume(&[("G:\\Data\\stale.mkv", 10, false), ("G:\\Data\\kept.mkv", 11, false)]);
+        let output = NtfsScanOutput {
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: vec![
+                make_entry(0, "G:\\Data\\kept.mkv", 11, false),
+                make_entry(0, "G:\\Data\\ignored.tmp", 12, false),
+                make_entry(0, "G:\\DataBackup\\outside.mkv", 13, false),
+            ],
+            current_usn: Some(CURRENT_USN),
+        };
+        let scope = IndexScope::new(vec!["G:\\Data".into()], Vec::new(), vec!["*.tmp".into()]);
+
+        let count = apply_mft_scan_output(
+            &mut database,
+            output,
+            "G:\\Data".into(),
+            std::time::Duration::from_millis(5),
+            &scope,
+            true,
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(indexed_paths(&database), vec!["G:\\Data\\kept.mkv"]);
     }
 }

@@ -8,15 +8,15 @@
 //! so watched network and non-NTFS drives follow renames like the USN journal does for NTFS drives.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 
-use filefind_common::IndexScope;
-use filefind_common::scope::path_to_utf8;
+use filefind_common::scope::{is_windows_style_path, path_to_utf8};
 use filefind_common::types::FileChangeEvent;
+use filefind_common::{IndexScope, extract_drive_letter_from_str};
 use tracing::warn;
 
 /// Changes waiting for their debounce period, keyed by the path they apply to.
@@ -46,6 +46,11 @@ struct PendingChange {
 struct PendingRenameSource {
     /// Original path before the rename.
     path: PathBuf,
+    /// Watched root or volume key used to keep rename pairing within one root or volume.
+    scope_key: Option<String>,
+    /// Whether the old path was excluded.
+    /// Kept as a placeholder so its paired destination does not steal an earlier source.
+    excluded: bool,
     /// Timestamp when the old-name event was observed.
     seen_at: Instant,
     /// Arrival order of the old-name event.
@@ -82,24 +87,33 @@ impl PendingEvents {
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                 for path in event.paths {
-                    if !is_excluded(&path) {
-                        let sequence = self.next_sequence();
-                        self.rename_sources.push_back(PendingRenameSource {
-                            path,
-                            seen_at: now,
-                            sequence,
-                        });
-                    }
+                    let excluded = is_excluded(&path);
+                    let scope_key = rename_scope_key(&path, scope);
+                    let sequence = self.next_sequence();
+                    self.rename_sources.push_back(PendingRenameSource {
+                        path,
+                        scope_key,
+                        excluded,
+                        seen_at: now,
+                        sequence,
+                    });
                 }
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
                 for path in event.paths {
-                    let source = self.rename_sources.pop_front().map(|pending| pending.path);
+                    let scope_key = rename_scope_key(&path, scope);
+                    let source = self
+                        .rename_sources
+                        .iter()
+                        .rposition(|pending| pending.scope_key == scope_key)
+                        .and_then(|index| self.rename_sources.remove(index));
                     match (source, is_excluded(&path)) {
-                        (Some(source), false) => self.rename(source, path, now),
-                        (Some(source), true) => self.insert(source.clone(), FileChangeEvent::Deleted(source), now),
-                        (None, false) => self.insert(path.clone(), FileChangeEvent::Created(path), now),
-                        (None, true) => {}
+                        (Some(source), false) if !source.excluded => self.rename(source.path, path, now),
+                        (Some(source), true) if !source.excluded => {
+                            self.insert(source.path.clone(), FileChangeEvent::Deleted(source.path), now);
+                        }
+                        (_, false) => self.insert(path.clone(), FileChangeEvent::Created(path), now),
+                        (_, true) => {}
                     }
                 }
             }
@@ -152,8 +166,11 @@ impl PendingEvents {
             if now.duration_since(pending.seen_at) < debounce {
                 break;
             }
-            due.push((pending.sequence, FileChangeEvent::Deleted(pending.path.clone())));
-            self.rename_sources.pop_front();
+            if let Some(pending) = self.rename_sources.pop_front()
+                && !pending.excluded
+            {
+                due.push((pending.sequence, FileChangeEvent::Deleted(pending.path)));
+            }
         }
         self.changes.retain(|_path, pending| {
             if now.duration_since(pending.first_seen) >= debounce {
@@ -171,6 +188,7 @@ impl PendingEvents {
         let mut all: Vec<(u64, FileChangeEvent)> = self
             .rename_sources
             .drain(..)
+            .filter(|pending| !pending.excluded)
             .map(|pending| (pending.sequence, FileChangeEvent::Deleted(pending.path)))
             .collect();
         all.extend(
@@ -243,6 +261,38 @@ impl PendingEvents {
 fn in_arrival_order(mut changes: Vec<(u64, FileChangeEvent)>) -> Vec<FileChangeEvent> {
     changes.sort_unstable_by_key(|(sequence, _)| *sequence);
     changes.into_iter().map(|(_, change)| change).collect()
+}
+
+/// Compute the watched-root or volume key used to keep rename pairing within one root or volume.
+fn rename_scope_key(path: &Path, scope: &IndexScope) -> Option<String> {
+    let path_str = path.to_string_lossy();
+    if let Some(root) = scope.most_specific_root(&path_str) {
+        if is_windows_style_path(root) {
+            return Some(format!(
+                "root:{}",
+                root.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+            ));
+        }
+        let trimmed = root.trim_end_matches('/');
+        let normalized = if trimmed.is_empty() { "/" } else { trimmed };
+        return Some(format!("root:{normalized}"));
+    }
+    if let Some(drive) = extract_drive_letter_from_str(&path_str) {
+        return Some(format!("drive:{drive}"));
+    }
+    if let Some(share) = unc_share_prefix(&path_str) {
+        return Some(format!("unc:{share}"));
+    }
+    None
+}
+
+/// Extract the lowercase `\\server\share` prefix from a UNC path, if `path` is a UNC path.
+fn unc_share_prefix(path: &str) -> Option<String> {
+    let remainder = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"))?;
+    let mut parts = remainder.split(['\\', '/']).filter(|part| !part.is_empty());
+    let server = parts.next()?;
+    let share = parts.next()?;
+    Some(format!(r"\\{}\{}", server.to_lowercase(), share.to_lowercase()))
 }
 
 #[cfg(test)]
@@ -574,5 +624,106 @@ mod test_pending_events {
                 ])
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_rename_pairing_safety {
+    use super::*;
+
+    const DEBOUNCE: Duration = Duration::from_millis(100);
+
+    fn rename(mode: RenameMode, paths: &[&str]) -> Event {
+        paths
+            .iter()
+            .fold(Event::new(EventKind::Modify(ModifyKind::Name(mode))), |event, path| {
+                event.add_path(PathBuf::from(path))
+            })
+    }
+
+    fn describe(changes: &[FileChangeEvent]) -> Vec<String> {
+        let mut described: Vec<String> = changes.iter().map(ToString::to_string).collect();
+        described.sort();
+        described
+    }
+
+    #[test]
+    fn excluded_from_followed_by_included_to_does_not_steal_earlier_directory_from() {
+        let mut pending = PendingEvents::new();
+        let scope = IndexScope::new(vec!["Z:\\DATA".into()], Vec::new(), vec!["*.tmp".into()]);
+        let start = Instant::now();
+
+        pending.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\Projects"]), &scope, start);
+        pending.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\download.tmp"]), &scope, start);
+        pending.ingest_with_scope(rename(RenameMode::To, &["Z:\\DATA\\movie.mkv"]), &scope, start);
+
+        let changes = pending.take_due(start + DEBOUNCE, DEBOUNCE);
+        assert_eq!(
+            describe(&changes),
+            describe(&[
+                FileChangeEvent::Deleted(PathBuf::from("Z:\\DATA\\Projects")),
+                FileChangeEvent::Created(PathBuf::from("Z:\\DATA\\movie.mkv")),
+            ])
+        );
+    }
+
+    #[test]
+    fn cross_volume_and_cross_root_renames_never_pair() {
+        let mut pending = PendingEvents::new();
+        let scope = IndexScope::new(
+            vec!["/mnt/share_a".into(), "/mnt/share_b".into()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let start = Instant::now();
+
+        pending.ingest_with_scope(rename(RenameMode::From, &["/mnt/share_a/folder"]), &scope, start);
+        pending.ingest_with_scope(rename(RenameMode::To, &["/mnt/share_b/new.txt"]), &scope, start);
+
+        assert_eq!(
+            describe(&pending.take_due(start + DEBOUNCE, DEBOUNCE)),
+            describe(&[
+                FileChangeEvent::Deleted(PathBuf::from("/mnt/share_a/folder")),
+                FileChangeEvent::Created(PathBuf::from("/mnt/share_b/new.txt")),
+            ])
+        );
+
+        let mut drive_pending = PendingEvents::new();
+        let empty_scope = IndexScope::default();
+        drive_pending.ingest_with_scope(rename(RenameMode::From, &["X:\\folder"]), &empty_scope, start);
+        drive_pending.ingest_with_scope(rename(RenameMode::To, &["Z:\\file.txt"]), &empty_scope, start);
+
+        assert_eq!(
+            describe(&drive_pending.take_due(start + DEBOUNCE, DEBOUNCE)),
+            describe(&[
+                FileChangeEvent::Deleted(PathBuf::from("X:\\folder")),
+                FileChangeEvent::Created(PathBuf::from("Z:\\file.txt")),
+            ])
+        );
+
+        let mut unc_pending = PendingEvents::new();
+        unc_pending.ingest_with_scope(rename(RenameMode::From, &[r"\\nas\share1\folder"]), &empty_scope, start);
+        unc_pending.ingest_with_scope(rename(RenameMode::To, &[r"\\nas\share2\file.txt"]), &empty_scope, start);
+
+        assert_eq!(
+            describe(&unc_pending.take_due(start + DEBOUNCE, DEBOUNCE)),
+            describe(&[
+                FileChangeEvent::Deleted(PathBuf::from(r"\\nas\share1\folder")),
+                FileChangeEvent::Created(PathBuf::from(r"\\nas\share2\file.txt")),
+            ])
+        );
+    }
+
+    #[test]
+    fn unpaired_excluded_from_is_silently_discarded() {
+        let mut pending = PendingEvents::new();
+        let scope = IndexScope::new(vec!["Z:\\DATA".into()], Vec::new(), vec!["*.tmp".into()]);
+        let start = Instant::now();
+
+        pending.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\orphan.tmp"]), &scope, start);
+        assert!(pending.take_due(start + DEBOUNCE, DEBOUNCE).is_empty());
+
+        pending.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\orphan2.tmp"]), &scope, start);
+        assert!(pending.take_all().is_empty());
     }
 }
