@@ -3268,6 +3268,13 @@ mod test_stale_pending_cleanup {
     }
 
     /// A path on a volume that is not mounted, when this system has one to offer.
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "linux"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only Windows and other platforms can return None"
+        )
+    )]
     fn offline_path() -> Option<PathBuf> {
         #[cfg(windows)]
         {

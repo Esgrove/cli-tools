@@ -418,7 +418,7 @@ pub async fn scan_directory(root: &Path, exclude_patterns: &[String]) -> Result<
 ///
 /// `rebase_path` maps each captured path to the path to replay, such as a temporary directory standing in for a share.
 /// Returns the changes the watcher would send to the daemon.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub fn replay_captured_events(
     events: &[crate::test_fixtures::CapturedWatcherEvent],
     scope: &IndexScope,

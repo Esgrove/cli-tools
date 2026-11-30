@@ -155,6 +155,10 @@ pub struct UsnJournalInfo {
 }
 
 /// The changes of one or more consecutive journal reads and the USN to continue from.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only the Windows journal reads and the tests use the fields")
+)]
 #[derive(Debug)]
 struct JournalRead {
     /// The changes in journal order.
