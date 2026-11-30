@@ -36,20 +36,15 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-if [ -z "$(command -v cargo)" ]; then
-    print_error_and_exit "Cargo not found in path. Maybe install rustup?"
-fi
-if [ -z "$(command -v jq)" ]; then
-    print_error_and_exit "jq not found in path. Install jq to read Cargo's build output."
-fi
+require_build_tools
 
 cd "$REPO_ROOT"
 
 print_magenta "Building binaries..."
 # Cargo reports the actual executable paths, including for redirected targets.
-artifacts=$(cargo build --release --workspace --bins --message-format=json-render-diagnostics |
-    jq -Rc 'fromjson? | objects | select(.reason == "compiler-artifact" and .executable != null and
-        (.target.kind | index("bin"))) | {name: .target.name, executable}')
+artifacts_file=$(mktemp)
+trap 'rm -f "$artifacts_file"' EXIT
+collect_cargo_binary_artifacts "$artifacts_file" --release --workspace --bins
 
 # Check all replacements before moving any existing binary.
 executables=()
@@ -57,18 +52,9 @@ replacements=()
 executable_names=$(get_rust_executable_names)
 while IFS= read -r executable; do
     [ -n "$executable" ] || continue
-    if ! replacement=$(jq -esj --arg name "${executable%.exe}" \
-        'map(select(.name == $name) | .executable) | select(length == 1) | first' <<< "$artifacts"); then
-        print_error_and_exit "Expected exactly one Cargo replacement for $executable."
-    fi
-    if [ "$BASH_PLATFORM" = "windows" ]; then
-        replacement=$(cygpath -u -- "$replacement")
-    fi
-    if [ ! -f "$replacement" ] || [ ! -x "$replacement" ]; then
-        print_error_and_exit "Replacement for $executable is not an executable file: $replacement"
-    fi
+    resolve_binary_artifact "$artifacts_file" "$executable"
     executables+=("$executable")
-    replacements+=("$replacement")
+    replacements+=("$RESOLVED_BINARY_ARTIFACT")
 done <<< "$executable_names"
 
 for index in "${!executables[@]}"; do

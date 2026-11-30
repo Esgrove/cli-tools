@@ -49,6 +49,9 @@ done
 if [ -z "$(command -v cargo)" ]; then
     print_error_and_exit "Cargo not found in path. Maybe install rustup?"
 fi
+if [ -z "$(command -v jq)" ]; then
+    print_error_and_exit "jq not found in path. Install jq to read Cargo's build output."
+fi
 
 # Print the names of the long running filefind processes that are currently running.
 # A running executable is locked on Windows, so cargo install cannot replace it.
@@ -80,14 +83,7 @@ cd "$REPO_ROOT"
 if [ "$FORCE" = true ]; then
     print_yellow "Forcing recompilation..."
 
-    # Remove existing release binaries to force recompilation with current version number.
-    if [ -d "target/release" ]; then
-        for executable in $(get_rust_executable_names); do
-            rm -f "target/release/${executable}"
-        done
-    fi
-
-    # Touch source files to ensure recompilation
+    # Touch source files to ensure recompilation without guessing the target directory.
     find crates -path "*/src/*" -name "*.rs" -exec touch {} \;
 fi
 

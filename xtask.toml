@@ -125,11 +125,13 @@ command = ["bash", "fuzz.sh"]
 label = "Release build of every binary"
 priority = 1
 locks = ["cargo-target"]
-command = ["cargo", "build", "--release", "--locked", "--workspace", "--bins"]
+require_commands = ["cargo", "jq"]
+command = ["bash", "copy-binaries.sh", "--build-only"]
 
 [tasks.copy-binaries]
 label = "Copy the binaries to the Cargo bin directory"
 deps = ["cargo-build-release"]
+require_commands = ["jq"]
 command = ["bash", "copy-binaries.sh"]
 
 [tasks.shell-completions]

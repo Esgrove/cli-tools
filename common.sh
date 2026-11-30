@@ -96,3 +96,44 @@ run_xtask() {
     cargo run --quiet --locked --manifest-path "$REPO_ROOT/Cargo.toml" --package cli-tools-xtask --bin xtask -- \
         --config "$REPO_ROOT/xtask.toml" "$@"
 }
+
+# Verify that cargo and jq are available on PATH for reading Cargo's JSON build output.
+require_build_tools() {
+    if [ -z "$(command -v cargo)" ]; then
+        print_error_and_exit "Cargo not found in path. Maybe install rustup?"
+    fi
+    if [ -z "$(command -v jq)" ]; then
+        print_error_and_exit "jq not found in path. Install jq to read Cargo's build output."
+    fi
+}
+
+# Run `cargo build` with the given arguments and write `{name, executable}` JSON lines for binary targets to `manifest_path`.
+collect_cargo_binary_artifacts() {
+    local manifest_path="$1"
+    shift
+    mkdir -p "$(dirname "$manifest_path")"
+    cargo build "$@" --message-format=json-render-diagnostics |
+        jq -Rc 'fromjson? | objects | select(.reason == "compiler-artifact" and .executable != null and
+            (.target.kind | index("bin"))) | {name: .target.name, executable}' > "$manifest_path"
+}
+
+# Resolve the unique built executable path for `executable` from `manifest_path`,
+# converting Windows paths via cygpath and verifying that the replacement is an executable file.
+# Stores the resolved path in RESOLVED_BINARY_ARTIFACT without spawning a subshell.
+resolve_binary_artifact() {
+    local manifest_path="$1"
+    local executable="$2"
+    local replacement
+    if ! replacement=$(jq -esj --arg name "${executable%.exe}" \
+        'map(select(.name == $name) | .executable) | select(length == 1) | first' "$manifest_path"); then
+        print_error_and_exit "Expected exactly one Cargo replacement for $executable."
+    fi
+    if [ "$BASH_PLATFORM" = "windows" ]; then
+        replacement=$(cygpath -u -- "$replacement")
+    fi
+    if [ ! -f "$replacement" ] || [ ! -x "$replacement" ]; then
+        print_error_and_exit "Replacement for $executable is not an executable file: $replacement"
+    fi
+    RESOLVED_BINARY_ARTIFACT="$replacement"
+    export RESOLVED_BINARY_ARTIFACT
+}
