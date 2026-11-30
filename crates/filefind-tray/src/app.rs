@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -583,10 +583,46 @@ fn start_daemon() -> Result<()> {
 fn start_daemon() -> Result<()> {
     let current_exe = std::env::current_exe().ok();
     let daemon_path = resolve_daemon_executable(current_exe.as_deref());
-    Command::new(&daemon_path)
+    run_daemon_launcher(&daemon_path)
+}
+
+/// Run the Unix `filefindd start` launcher and wait for it to exit so no zombie child remains.
+///
+/// Captures the launcher's output and returns an error including its exit status and output
+/// when launching fails.
+#[cfg(not(windows))]
+fn run_daemon_launcher(daemon_path: &Path) -> Result<()> {
+    let output = Command::new(daemon_path)
         .arg("start")
-        .spawn()
+        .stdin(Stdio::null())
+        .output()
         .with_context(|| format!("Failed to start daemon process {}", daemon_path.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let details = stderr.trim();
+        if details.is_empty() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stdout_details = stdout.trim();
+            if stdout_details.is_empty() {
+                anyhow::bail!(
+                    "Daemon launcher {} exited with status {}",
+                    daemon_path.display(),
+                    output.status
+                );
+            }
+            anyhow::bail!(
+                "Daemon launcher {} exited with status {}: {stdout_details}",
+                daemon_path.display(),
+                output.status
+            );
+        }
+        anyhow::bail!(
+            "Daemon launcher {} exited with status {}: {details}",
+            daemon_path.display(),
+            output.status
+        );
+    }
 
     Ok(())
 }
@@ -849,5 +885,77 @@ mod test_about_metadata {
         }
         assert!(credits.contains("Built:"));
         assert!(credits.contains(" UTC"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(windows))]
+mod test_unix_daemon_launcher {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    /// Write an executable shell script at `path`.
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn launcher_reports_nonzero_exit_and_stderr() {
+        let temp = tempdir().unwrap();
+        let script = temp.path().join("fake-filefindd");
+        write_script(&script, "#!/bin/sh\necho 'daemon failed to bind socket' >&2\nexit 7\n");
+
+        let error = run_daemon_launcher(&script).expect_err("non-zero launcher exit should return an error");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("daemon failed to bind socket"),
+            "error should include launcher stderr: {message}"
+        );
+    }
+
+    #[test]
+    fn launcher_reaps_child_process_without_leaving_zombie() {
+        let temp = tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let script = temp.path().join("fake-filefindd");
+        write_script(
+            &script,
+            &format!("#!/bin/sh\necho $$ > '{}'\nexit 0\n", pid_file.display()),
+        );
+
+        run_daemon_launcher(&script).unwrap();
+
+        // Give an unreaped child a moment to finish if spawn() returned early.
+        let mut pid = String::new();
+        for _ in 0..20 {
+            if let Ok(content) = fs::read_to_string(&pid_file)
+                && !content.trim().is_empty()
+            {
+                pid = content.trim().to_string();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!pid.is_empty(), "launcher script should have run and recorded its PID");
+
+        // Wait briefly for the child to exit if spawn() did not wait on it.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let ps_output = Command::new("ps").args(["-o", "stat=", "-p", &pid]).output().unwrap();
+        let state = String::from_utf8_lossy(&ps_output.stdout).trim().to_string();
+        assert!(
+            !state.starts_with('Z'),
+            "launcher child {pid} was left as a zombie process (state={state:?})"
+        );
     }
 }
