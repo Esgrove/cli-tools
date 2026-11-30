@@ -318,29 +318,76 @@ impl Date {
     }
 
     /// Check if directory name contains a matching date and reorder it.
+    #[must_use]
     pub fn reorder_directory_date(name: &str) -> Option<String> {
+        Self::reorder_directory_date_with_options(name, false, false)
+    }
+
+    /// Check if directory name contains a matching date and reorder it into a leading `YYYY-MM-DD` prefix.
+    ///
+    /// Supports `DD.MM.YYYY`, `YYYY.MM.DD` (swapping day and two-digit year suffix when `swap_year` is `true`),
+    /// and two-digit short dates (`DD.MM.YY`, or `YY.MM.DD` when `year_first` is `true`).
+    #[must_use]
+    pub fn reorder_directory_date_with_options(name: &str, year_first: bool, swap_year: bool) -> Option<String> {
         // Handle dd.mm.yyyy format
         if let Some((date_range, date)) =
             find_first_matching_date(&RE_DD_MM_YYYY, name, has_non_digit_boundaries, |captures| {
                 Self::parse_date_from_match(name, captures)
             })
         {
-            let before = name.get(..date_range.start)?;
-            let after = name.get(date_range.end..)?;
-            let remainder = Self::format_directory_remainder(before, after);
-            return Some(format!("{}{remainder}", date.dash_format()));
+            return Self::format_directory_date(name, date_range, &date);
         }
+
         // Handle yyyy.mm.dd format
-        if let Some((date_range, date)) =
+        if let Some((date_range, valid_date)) =
             find_first_matching_date(&RE_YYYY_MM_DD, name, has_non_digit_boundaries, |captures| {
                 Self::parse_date_from_match(name, captures)
             })
         {
-            let before = name.get(..date_range.start)?;
-            let after = name.get(date_range.end..)?;
-            let remainder = Self::format_directory_remainder(before, after);
-            return Some(format!("{}{remainder}", date.dash_format()));
+            let date = if swap_year { valid_date.swap_year()? } else { valid_date };
+            return Self::format_directory_date(name, date_range, &date);
         }
+
+        // Handle short dates (dd.mm.yy, or yy.mm.dd when year_first is set)
+        if let Some((date_range, date)) =
+            find_first_matching_date(&RE_SHORT_DATE_DAY_FIRST, name, has_non_alnum_boundaries, |captures| {
+                let date_str = captures.name("date")?.as_str();
+                let numbers: Vec<&str> = date_str
+                    .split('.')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                let [first, month, third] = numbers.as_slice() else {
+                    return None;
+                };
+                (year_first && first.len() == 2)
+                    .then(|| Self::parse_from_short(first, month, third))
+                    .flatten()
+                    .or_else(|| Self::parse_from_short(third, month, first))
+            })
+        {
+            return Self::format_directory_date(name, date_range, &date);
+        }
+
+        // Handle short dates in yy.mm.dd order (for example 00.12.25) when year_first is set
+        if year_first
+            && let Some((date_range, date)) =
+                find_first_matching_date(&RE_SHORT_DATE_YEAR_FIRST, name, has_non_alnum_boundaries, |captures| {
+                    let date_str = captures.name("date")?.as_str();
+                    let numbers: Vec<&str> = date_str
+                        .split('.')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    let [year, month, day] = numbers.as_slice() else {
+                        return None;
+                    };
+                    Self::parse_from_short(year, month, day)
+                })
+        {
+            return Self::format_directory_date(name, date_range, &date);
+        }
+
         None
     }
 
@@ -357,6 +404,14 @@ impl Date {
             return Cow::Owned(replaced);
         }
         Cow::Borrowed(name)
+    }
+
+    /// Place `date` in `YYYY-MM-DD` form ahead of the surrounding directory text outside `date_range`.
+    fn format_directory_date(name: &str, date_range: Range<usize>, date: &Self) -> Option<String> {
+        let before = name.get(..date_range.start)?;
+        let after = name.get(date_range.end..)?;
+        let remainder = Self::format_directory_remainder(before, after);
+        Some(format!("{}{remainder}", date.dash_format()))
     }
 
     /// Format the text surrounding a date removed from a directory name.
@@ -1896,6 +1951,51 @@ mod directory_tests {
         );
 
         assert_eq!(Date::replace_file_date_with_directory_date("2024.09.09"), "2024-09-09");
+    }
+
+    #[test]
+    fn directory_date_options_support_swap_year_and_short_dates() {
+        assert_eq!(
+            Date::reorder_directory_date_with_options("archive_2005.12.23", false, true),
+            Some("2023-12-05_archive".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("2005.12.23 photos", false, true),
+            Some("2023-12-05 photos".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("2001.01.31", false, true),
+            None
+        );
+
+        assert_eq!(
+            Date::reorder_directory_date_with_options("photos_20.12.23", false, false),
+            Some("2023-12-20_photos".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("12.06.11 trip", false, false),
+            Some("2011-06-12 trip".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("12.06.11 trip", true, false),
+            Some("2012-06-11 trip".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("photos_23.12.20", true, false),
+            Some("2023-12-20_photos".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("00.12.25 holiday", true, false),
+            Some("2000-12-25 holiday".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("99.06.15 archive", true, false),
+            Some("1999-06-15 archive".to_string())
+        );
+        assert_eq!(
+            Date::reorder_directory_date_with_options("Show 01.04.22nd Live", false, false),
+            None
+        );
     }
 }
 

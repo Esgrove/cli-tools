@@ -185,6 +185,22 @@ mod test_show_diff {
 mod test_diff_lines {
     use super::*;
 
+    /// Disables terminal colors for one test and clears the global override when dropped.
+    struct ColorOverrideGuard;
+
+    impl ColorOverrideGuard {
+        fn disable() -> Self {
+            colored::control::set_override(false);
+            Self
+        }
+    }
+
+    impl Drop for ColorOverrideGuard {
+        fn drop(&mut self) {
+            colored::control::unset_override();
+        }
+    }
+
     #[test]
     fn lists_removed_and_added_lines_with_a_header() {
         let lines = diff_lines(
@@ -224,7 +240,7 @@ mod test_diff_lines {
 
     #[test]
     fn stacked_alignment_uses_character_columns_for_utf8() {
-        colored::control::set_override(false);
+        let _color_guard = ColorOverrideGuard::disable();
         let (old, new) = color_diff("äää.shared.txt", "a.shared.txt", true);
         let old_pos = old.find(".shared.txt").unwrap();
         let new_pos = new.find(".shared.txt").unwrap();
