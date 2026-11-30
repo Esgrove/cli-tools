@@ -7,6 +7,7 @@
 //! so already-migrated opens take no write lock.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,18 +26,19 @@ const BUSY_TIMEOUT_SECS: u64 = 30;
 
 /// Resolve the path to the unified `cli-tools.db` file.
 ///
-/// Honors `CLI_TOOLS_DB` when set to a non-empty path.
+/// Honors `CLI_TOOLS_DB` when set to a non-empty path,
+/// and returns an error when `CLI_TOOLS_DB` is set to an empty value.
+/// Rejects unisolated lookups inside workspace test processes so tests cannot open the user's database.
 /// Otherwise uses `data_local_dir()/cli-tools/cli-tools.db`.
 ///
 /// # Errors
-/// Returns an error if the local data directory cannot be determined.
+/// Returns an error if `CLI_TOOLS_DB` is empty,
+/// if called from a workspace test without `CLI_TOOLS_DB`,
+/// or if the local data directory cannot be determined.
 pub fn database_path() -> Result<PathBuf> {
-    if let Some(override_path) = env::var_os(DATABASE_PATH_ENV)
-        && !override_path.is_empty()
-    {
-        return Ok(PathBuf::from(override_path));
-    }
-    cli_tools_common::data_file_path(DATABASE_FILENAME)
+    let override_path = env::var_os(DATABASE_PATH_ENV);
+    let in_workspace_test = cfg!(test) || current_process_is_workspace_test();
+    resolve_database_path(override_path.as_deref(), in_workspace_test)
 }
 
 /// Return a sibling legacy database path (such as `vconvert.db` or `dirmove.db`)
@@ -324,6 +326,78 @@ fn ensure_parent_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the unified database path from an optional environment override and test-context flag.
+fn resolve_database_path(override_path: Option<&OsStr>, in_workspace_test: bool) -> Result<PathBuf> {
+    if let Some(path) = override_path {
+        if path.is_empty() {
+            anyhow::bail!("{DATABASE_PATH_ENV} is empty, disabling default database");
+        }
+        return Ok(PathBuf::from(path));
+    }
+    if in_workspace_test {
+        anyhow::bail!("{DATABASE_PATH_ENV} must be set to use the default database during workspace tests");
+    }
+    cli_tools_common::data_file_path(DATABASE_FILENAME)
+}
+
+/// Return whether the current process is running inside a Cargo or nextest test in this workspace.
+fn current_process_is_workspace_test() -> bool {
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let target_tmpdir = env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from);
+    let nextest_active = env::var_os("NEXTEST").is_some();
+    let current_exe = env::current_exe().ok();
+    is_workspace_test_context(
+        manifest_dir.as_deref(),
+        target_tmpdir.as_deref(),
+        nextest_active,
+        current_exe.as_deref(),
+    )
+}
+
+/// Return whether `directory` lies inside this Cargo workspace, two levels above `crates/db`.
+fn is_inside_workspace(directory: &Path) -> bool {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|workspace_root| directory.starts_with(workspace_root))
+}
+
+/// Return whether the supplied process metadata identifies a workspace test runner or child process.
+///
+/// Cargo sets `CARGO_MANIFEST_DIR` for both `cargo test` and `cargo run`,
+/// so `cargo run` is excluded by requiring `CARGO_TARGET_TMPDIR`, `NEXTEST`,
+/// or a hashed Cargo test executable path.
+fn is_workspace_test_context(
+    manifest_dir: Option<&Path>,
+    target_tmpdir: Option<&Path>,
+    nextest_active: bool,
+    current_exe: Option<&Path>,
+) -> bool {
+    if !manifest_dir.is_some_and(is_inside_workspace) {
+        return false;
+    }
+    if target_tmpdir.is_some() || nextest_active {
+        return true;
+    }
+    current_exe.is_some_and(exe_is_cargo_test_binary)
+}
+
+/// Return whether an executable path looks like a Cargo test binary (`<name>-<16 hex chars>` in `deps` or `build`).
+fn exe_is_cargo_test_binary(exe_path: &Path) -> bool {
+    let Some(stem) = exe_path.file_stem().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let has_cargo_hash = stem
+        .rsplit_once('-')
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if !has_cargo_hash {
+        return false;
+    }
+    exe_path
+        .components()
+        .any(|component| matches!(component.as_os_str().to_str(), Some("deps" | "build")))
+}
+
 #[cfg(test)]
 mod test_sqlite_core {
     use super::*;
@@ -401,5 +475,87 @@ mod test_sqlite_core {
             .unwrap();
         assert_eq!(count, 2);
         assert!(legacy_path.is_file());
+    }
+}
+
+#[cfg(test)]
+mod test_database_path_isolation {
+    use super::*;
+
+    #[test]
+    fn unisolated_workspace_tests_reject_default_database_lookup() {
+        if env::var_os(DATABASE_PATH_ENV).is_some() {
+            return;
+        }
+        assert!(
+            database_path().is_err(),
+            "workspace tests without CLI_TOOLS_DB must not resolve to the user's real cli-tools.db"
+        );
+        assert!(open_default().is_err());
+        assert!(open_read_only_default().is_err());
+    }
+
+    #[test]
+    fn resolve_database_path_handles_empty_explicit_and_test_contexts() {
+        assert!(
+            resolve_database_path(Some(OsStr::new("")), false).is_err(),
+            "empty CLI_TOOLS_DB must disable the default database rather than falling through"
+        );
+        assert!(resolve_database_path(Some(OsStr::new("")), true).is_err());
+
+        let custom = Path::new("/tmp/custom-cli-tools.db");
+        assert_eq!(resolve_database_path(Some(custom.as_os_str()), true).unwrap(), custom);
+        assert_eq!(resolve_database_path(Some(custom.as_os_str()), false).unwrap(), custom);
+
+        assert!(resolve_database_path(None, true).is_err());
+        if let Ok(expected) = cli_tools_common::data_file_path(DATABASE_FILENAME) {
+            assert_eq!(resolve_database_path(None, false).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn workspace_test_detection_distinguishes_tests_from_cargo_run() {
+        let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cargo_run_exe = Path::new("/tmp/target/debug/vstats");
+        let deps_test_exe = Path::new("/tmp/target/debug/deps/cli_tools_db-0123456789abcdef");
+        let build_test_exe = Path::new("/tmp/target/debug/build/cli-tools-db/out/cli_tools_db-0123456789abcdef");
+        let external_manifest = Path::new("/tmp/external-crate");
+
+        assert!(!is_workspace_test_context(
+            Some(workspace_manifest),
+            None,
+            false,
+            Some(cargo_run_exe),
+        ));
+        assert!(is_workspace_test_context(
+            Some(workspace_manifest),
+            None,
+            false,
+            Some(deps_test_exe),
+        ));
+        assert!(is_workspace_test_context(
+            Some(workspace_manifest),
+            None,
+            false,
+            Some(build_test_exe),
+        ));
+        assert!(is_workspace_test_context(
+            Some(workspace_manifest),
+            Some(Path::new("/tmp/target/tmp")),
+            false,
+            Some(cargo_run_exe),
+        ));
+        assert!(is_workspace_test_context(
+            Some(workspace_manifest),
+            None,
+            true,
+            Some(cargo_run_exe),
+        ));
+        assert!(!is_workspace_test_context(
+            Some(external_manifest),
+            Some(Path::new("/tmp/target/tmp")),
+            true,
+            Some(deps_test_exe),
+        ));
     }
 }
