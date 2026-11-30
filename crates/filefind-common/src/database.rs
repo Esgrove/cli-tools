@@ -62,6 +62,17 @@ pub struct BatchInsertError {
     pub error: anyhow::Error,
 }
 
+/// Outcome of reconciling a moved directory subtree against an [`crate::IndexScope`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DirectoryMoveOutcome {
+    /// Number of rebased entries retained under the destination subtree.
+    pub moved: usize,
+    /// Number of rebased entries pruned because their new path or an ancestor became excluded.
+    pub pruned: usize,
+    /// Rebased paths of indexed directories that were pruned, for keeping directory path caches consistent.
+    pub pruned_directories: Vec<String>,
+}
+
 impl Database {
     /// Open or create a database at the specified path.
     ///
@@ -655,6 +666,59 @@ impl Database {
         Ok(updated)
     }
 
+    /// Replace stale destination entries, rebase a directory subtree, update volume ownership,
+    /// and prune any rebased descendants that `scope` now excludes, all in one transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the destination is not inside an indexed volume
+    /// or if the database transaction cannot be committed.
+    pub fn reconcile_moved_directory_in_scope(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_name: &str,
+        scope: &crate::IndexScope,
+    ) -> Result<DirectoryMoveOutcome> {
+        if old_path == new_path {
+            return Ok(DirectoryMoveOutcome::default());
+        }
+
+        let destination_volume = self.get_volume_for_path(new_path)?;
+        let transaction = self.connection.unchecked_transaction()?;
+
+        let source_rows = query_subtree_rows(&transaction, old_path)?;
+        if source_rows.is_empty() {
+            return Ok(DirectoryMoveOutcome::default());
+        }
+
+        let Some(target_volume) = destination_volume else {
+            anyhow::bail!("Destination volume is not indexed: {new_path}");
+        };
+
+        delete_subtree_rows(&transaction, new_path)?;
+        rebase_subtree_rows(&transaction, old_path, new_path, new_name, target_volume.volume_id)?;
+
+        let mut outcome = DirectoryMoveOutcome::default();
+        let mut delete_row = transaction.prepare("DELETE FROM files WHERE id = ?1")?;
+        for (row_id, old_full_path, is_directory) in source_rows {
+            let suffix = old_full_path.get(old_path.len()..).unwrap_or_default();
+            let rebased_path = format!("{new_path}{suffix}");
+            if scope.is_subtree_entry_included(&rebased_path, new_path, Some(&target_volume.mount_point)) {
+                outcome.moved += 1;
+            } else {
+                delete_row.execute(rusqlite::params![row_id])?;
+                outcome.pruned += 1;
+                if is_directory {
+                    outcome.pruned_directories.push(rebased_path);
+                }
+            }
+        }
+        drop(delete_row);
+
+        transaction.commit()?;
+        Ok(outcome)
+    }
+
     /// Delete files by their MFT reference numbers for a specific volume.
     ///
     /// This is used for incremental cleanup based on USN journal changes.
@@ -1066,6 +1130,81 @@ fn windows_backslash_spelling(path: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(path)
     }
+}
+
+/// Query `(id, full_path, is_directory)` for a directory and every descendant under `root_path`.
+fn query_subtree_rows(transaction: &rusqlite::Transaction<'_>, root_path: &str) -> Result<Vec<(i64, String, bool)>> {
+    let sql = if is_unix_path_key(root_path) {
+        "SELECT id, full_path, is_directory FROM files WHERE full_path = ?1 \
+         OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'"
+    } else {
+        "SELECT id, full_path, is_directory FROM files WHERE full_path = ?1 \
+         OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/')"
+    };
+    let mut statement = transaction.prepare(sql)?;
+    let rows = statement
+        .query_map(rusqlite::params![root_path], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Delete any existing entries occupying `target_path` or its descendants inside `transaction`.
+fn delete_subtree_rows(transaction: &rusqlite::Transaction<'_>, target_path: &str) -> Result<usize> {
+    let deleted = if is_unix_path_key(target_path) {
+        transaction.execute(
+            "DELETE FROM files WHERE full_path = ?1 \
+             OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
+            rusqlite::params![target_path],
+        )?
+    } else {
+        let backslash_new = windows_backslash_spelling(target_path);
+        transaction.execute(
+            "DELETE FROM files WHERE full_path IN (?1, ?2) \
+             OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
+             OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/')",
+            rusqlite::params![target_path, backslash_new],
+        )?
+    };
+    Ok(deleted)
+}
+
+/// Rebase `old_path` and every descendant row to `new_path` under `target_volume_id` inside `transaction`.
+fn rebase_subtree_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    old_path: &str,
+    new_path: &str,
+    new_name: &str,
+    target_volume_id: i64,
+) -> Result<usize> {
+    let updated = if is_unix_path_key(old_path) {
+        transaction.execute(
+            "UPDATE files \
+             SET full_path = ?2 || substr(full_path, length(?1) + 1), \
+                 name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END, \
+                 mft_reference = CASE WHEN volume_id = ?4 THEN mft_reference ELSE NULL END, \
+                 volume_id = ?4 \
+             WHERE full_path = ?1 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
+            rusqlite::params![old_path, new_path, new_name, target_volume_id],
+        )?
+    } else {
+        transaction.execute(
+            "UPDATE files \
+             SET full_path = ?2 || substr(full_path, length(?1) + 1), \
+                 name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END, \
+                 mft_reference = CASE WHEN volume_id = ?4 THEN mft_reference ELSE NULL END, \
+                 volume_id = ?4 \
+             WHERE full_path = ?1 \
+                OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/')",
+            rusqlite::params![old_path, new_path, new_name, target_volume_id],
+        )?
+    };
+    Ok(updated)
 }
 
 /// Convert a database row to a `FileEntry`.

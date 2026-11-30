@@ -981,15 +981,22 @@ impl Daemon {
             if let Some(old_path) = old_path
                 && old_path != path
             {
-                if let Some(ref database) = self.database
-                    && let Err(error) = database.rebase_files_under_path(&old_path, path, &change.name)
-                {
-                    error!("Failed to rebase renamed directory {}: {}", old_path, error);
-                    return false;
+                let mut pruned_directories = Vec::new();
+                if let Some(ref database) = self.database {
+                    match database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope) {
+                        Ok(outcome) => pruned_directories = outcome.pruned_directories,
+                        Err(error) => {
+                            error!("Failed to rebase renamed directory {}: {}", old_path, error);
+                            return false;
+                        }
+                    }
                 }
                 // A directory moved in from outside the index has no indexed entries to rebase,
                 // and the created event that follows the rename walks and indexes its contents.
                 self.path_cache.rebase_subtree(drive_letter, &old_path, path);
+                for pruned in pruned_directories {
+                    self.path_cache.remove_subtree(drive_letter, &pruned);
+                }
             }
             self.path_cache.insert(key, path.to_string());
         } else if change.is_create() {
@@ -1118,7 +1125,7 @@ impl Daemon {
         if previous.is_some_and(|entry| entry.is_directory) {
             // Do not rebase an indexed directory subtree under a destination that exists on disk as a regular file.
             if to_metadata.as_ref().is_none_or(std::fs::Metadata::is_dir) {
-                return Self::rename_indexed_directory(db, from, to);
+                return self.rename_indexed_directory(db, from, to);
             }
             if !from.exists()
                 && let Err(error) = db.delete_files_under_path(&from_str)
@@ -1287,6 +1294,36 @@ impl Daemon {
         Ok(())
     }
 
+    /// Move an indexed directory and every entry under it to the renamed path in one transaction,
+    /// pruning any descendants that become excluded at their new paths.
+    fn rename_indexed_directory(&self, db: &Database, from: &Path, to: &Path) -> bool {
+        let from_str = from.to_string_lossy();
+        let to_str = to.to_string_lossy();
+        let new_name = filefind_common::scope::extract_entry_name(&to_str);
+
+        match db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope) {
+            Ok(outcome) => {
+                debug!(
+                    "Moved {} indexed entries (pruned {}) from {} to {}",
+                    outcome.moved,
+                    outcome.pruned,
+                    from.display(),
+                    to.display()
+                );
+                true
+            }
+            Err(error) => {
+                error!(
+                    "Failed to move indexed directory {} -> {}: {}",
+                    from.display(),
+                    to.display(),
+                    error
+                );
+                false
+            }
+        }
+    }
+
     /// Convert a USN change to a file change event.
     fn usn_change_to_event(change: &UsnChange, full_path: &str) -> Option<FileChangeEvent> {
         let path = PathBuf::from(full_path);
@@ -1325,34 +1362,6 @@ impl Daemon {
             return false;
         }
         true
-    }
-
-    /// Move an indexed directory and every entry under it to the renamed path in one transaction.
-    fn rename_indexed_directory(db: &Database, from: &Path, to: &Path) -> bool {
-        let from_str = from.to_string_lossy();
-        let to_str = to.to_string_lossy();
-        let new_name = filefind_common::scope::extract_entry_name(&to_str);
-
-        match db.reconcile_moved_directory(&from_str, &to_str, new_name) {
-            Ok(moved) => {
-                debug!(
-                    "Moved {} indexed entries from {} to {}",
-                    moved,
-                    from.display(),
-                    to.display()
-                );
-                true
-            }
-            Err(error) => {
-                error!(
-                    "Failed to move indexed directory {} -> {}: {}",
-                    from.display(),
-                    to.display(),
-                    error
-                );
-                false
-            }
-        }
     }
 }
 
@@ -4203,6 +4212,132 @@ mod test_usn_drive_isolation {
                 .get_file_by_path("C:\\old.txt")
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_moved_directory_exclusions {
+    use super::*;
+    use filefind_common::{IndexedVolume, VolumeType};
+
+    #[test]
+    fn watcher_directory_rename_prunes_newly_excluded_descendants() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["/data".to_string()];
+        config.daemon.exclude_patterns = vec!["*/Published/private.txt".to_string(), "*/Published/secret".to_string()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "path:/data".to_string(),
+                "/data".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        for (path, is_dir) in [
+            ("/data/Draft", true),
+            ("/data/Draft/keep.txt", false),
+            ("/data/Draft/private.txt", false),
+            ("/data/Draft/secret", true),
+            ("/data/Draft/secret/nested.txt", false),
+            ("/data/DraftBackup/stay.txt", false),
+        ] {
+            let name = path.rsplit('/').next().unwrap().to_string();
+            database
+                .insert_file(&FileEntry::new(volume_id, name, path.to_string(), is_dir))
+                .unwrap();
+        }
+        daemon.database = Some(database);
+        daemon.build_path_cache().unwrap();
+
+        let applied = daemon.handle_change_event_with_reference(
+            FileChangeEvent::Renamed {
+                from: PathBuf::from("/data/Draft"),
+                to: PathBuf::from("/data/Published"),
+            },
+            None,
+        );
+        assert!(applied);
+
+        let mut remaining: Vec<String> = daemon
+            .database
+            .as_ref()
+            .unwrap()
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec![
+                "/data/DraftBackup/stay.txt",
+                "/data/Published",
+                "/data/Published/keep.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn usn_directory_rename_prunes_excluded_descendants_and_updates_path_cache() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["C:\\Work".to_string()];
+        config.daemon.exclude_patterns = vec!["*/Published/private.txt".to_string(), "*/Published/secret".to_string()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "VOL-C".to_string(),
+                "C:".to_string(),
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        for (path, reference, is_dir) in [
+            ("C:\\Work\\Draft", 100, true),
+            ("C:\\Work\\Draft\\keep.txt", 101, false),
+            ("C:\\Work\\Draft\\private.txt", 102, false),
+            ("C:\\Work\\Draft\\secret", 103, true),
+            ("C:\\Work\\Draft\\secret\\hidden.txt", 104, false),
+        ] {
+            let name = path.rsplit('\\').next().unwrap().to_string();
+            let mut entry = FileEntry::new(volume_id, name, path.to_string(), is_dir);
+            entry.mft_reference = Some(reference);
+            database.insert_file(&entry).unwrap();
+        }
+        daemon.database = Some(database);
+        daemon.build_path_cache().unwrap();
+
+        let change = UsnChange {
+            usn: 500,
+            file_reference: 100,
+            parent_reference: 5,
+            name: "Published".to_string(),
+            reason: 0x0000_2000,
+            attributes: 0x10,
+            is_directory: true,
+        };
+        assert!(daemon.update_directory_index('C', &change, "C:\\Work\\Published"));
+
+        let mut remaining: Vec<String> = daemon
+            .database
+            .as_ref()
+            .unwrap()
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["C:\\Work\\Published", "C:\\Work\\Published\\keep.txt"]);
+        assert_eq!(
+            daemon.path_cache.get(&DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 103,
+            }),
+            None,
+            "excluded nested directory should be evicted from path_cache"
         );
     }
 }

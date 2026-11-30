@@ -29,7 +29,7 @@ pub mod test_support;
 pub mod types;
 
 pub use config::{CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config};
-pub use database::{Database, VolumeStats};
+pub use database::{Database, DirectoryMoveOutcome, VolumeStats};
 pub use index_updates::{IndexUpdateReport, IndexUpdater, update_default_index};
 #[cfg(feature = "ipc")]
 pub use ipc::{

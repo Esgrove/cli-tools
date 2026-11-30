@@ -188,15 +188,20 @@ impl IndexUpdater {
         // so entries on an NTFS volume take the reference they have on disk after the move.
         let reads_references = self.database.is_on_ntfs_volume(&resolved_to)?;
         if is_directory {
-            let moved = self
-                .database
-                .reconcile_moved_directory(&resolved_from, &resolved_to, &new_name)?;
-            if moved > 0 && reads_references {
+            let outcome = self.database.reconcile_moved_directory_in_scope(
+                &resolved_from,
+                &resolved_to,
+                &new_name,
+                &self.scope,
+            )?;
+            if outcome.moved > 0 && reads_references {
                 self.database
                     .refresh_mft_references_under_path(&resolved_to, |path| file_reference(Path::new(path)))?;
             }
-            return Ok(if moved > 0 {
+            return Ok(if outcome.moved > 0 {
                 ChangeOutcome::Moved
+            } else if outcome.pruned > 0 {
+                ChangeOutcome::Removed
             } else {
                 ChangeOutcome::NotIndexed
             });
@@ -1518,5 +1523,118 @@ mod test_moved_file_references {
 
         drives.assert_indexed_with_reference(drives.first_volume, &renamed);
         drives.assert_indexed_with_reference(drives.first_volume, &renamed.join("beach.jpg"));
+    }
+}
+
+#[cfg(test)]
+mod test_moved_directory_exclusions {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    #[test]
+    fn directory_move_prunes_newly_excluded_nested_directory_and_leaf_while_keeping_allowed_sibling_and_neighbor() {
+        let tree = TempTree::new();
+        let root = tree.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                format!("path:{root_str}"),
+                root_str.clone(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        let seed = [
+            ("Draft", true),
+            ("Draft/keep.txt", false),
+            ("Draft/private.txt", false),
+            ("Draft/secret", true),
+            ("Draft/secret/deep", true),
+            ("Draft/secret/deep/hidden.txt", false),
+            ("DraftBackup", true),
+            ("DraftBackup/stay.txt", false),
+        ];
+        for (relative, is_dir) in seed {
+            let full = root.join(relative).to_string_lossy().into_owned();
+            let name = Path::new(relative).file_name().unwrap().to_string_lossy().into_owned();
+            database
+                .insert_file(&FileEntry::new(volume_id, name, full, is_dir))
+                .unwrap();
+        }
+
+        let scope = IndexScope::new(
+            vec![root_str],
+            Vec::new(),
+            vec!["*/Published/private.txt".to_string(), "*/Published/secret".to_string()],
+        );
+        let updater = IndexUpdater { database, scope };
+
+        let report = updater.apply(&[PathChange::moved_directory(root.join("Draft"), root.join("Published"))]);
+        assert_eq!(report.errors, Vec::<String>::new());
+
+        let mut remaining: Vec<String> = updater
+            .database
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| {
+                Path::new(&entry.full_path)
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        remaining.sort();
+
+        assert_eq!(
+            remaining,
+            vec!["DraftBackup", "DraftBackup/stay.txt", "Published", "Published/keep.txt",]
+        );
+    }
+
+    #[test]
+    fn directory_move_without_parent_row_still_prunes_newly_excluded_children() {
+        let tree = TempTree::new();
+        let root = tree.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                format!("path:{root_str}"),
+                root_str.clone(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        for relative in ["Draft/keep.txt", "Draft/private.txt"] {
+            let full = root.join(relative).to_string_lossy().into_owned();
+            let name = Path::new(relative).file_name().unwrap().to_string_lossy().into_owned();
+            database
+                .insert_file(&FileEntry::new(volume_id, name, full, false))
+                .unwrap();
+        }
+
+        let scope = IndexScope::new(vec![root_str], Vec::new(), vec!["*/Published/private.txt".to_string()]);
+        let updater = IndexUpdater { database, scope };
+
+        let report = updater.apply(&[PathChange::moved_directory(root.join("Draft"), root.join("Published"))]);
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(report.moved, 1);
+
+        let remaining: Vec<String> = updater
+            .database
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![root.join("Published/keep.txt").to_string_lossy().into_owned()]
+        );
     }
 }
