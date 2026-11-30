@@ -344,6 +344,7 @@ mod test_interactive_reporter {
             outcome: TaskOutcome::Passed,
             duration: Duration::from_millis(500),
             log_path: None,
+            rerun_hint: None,
         };
         reporter.on_task_finish(&done, Path::new("."));
         let expanded_msg = reporter

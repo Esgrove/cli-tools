@@ -3,6 +3,8 @@
 //! They cover task file discovery from nested directories, project flags,
 //! variables and notes exported between tasks, and the end of run output.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -814,4 +816,136 @@ fn task_subprocesses_do_not_inherit_xtask_delegated() {
         stderr(&output)
     );
     assert!(stdout(&output).contains("PASS  invoke-child"), "{}", stdout(&output));
+}
+
+/// Build a temporary Git repository with a workspace package, a separate fuzz lockfile,
+/// and an `xtask.toml` matching the repository's `fuzz-lock-update` bump override.
+#[cfg(unix)]
+fn create_bump_retry_repository() -> TempTree {
+    let repo = TempTree::new();
+    repo.file_with(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.file_with("src/lib.rs", "pub fn demo() {}\n");
+    repo.file_with(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    repo.file_with(
+        "fuzz/Cargo.toml",
+        "[package]\nname = \"demo-fuzz\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\ndemo = { path = \"..\" }\n",
+    );
+    repo.file_with("fuzz/src/lib.rs", "pub fn fuzz_entry() { demo::demo(); }\n");
+    repo.file_with(
+        "fuzz/Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"demo-fuzz\"\nversion = \"0.1.0\"\ndependencies = [\n \"demo\",\n]\n",
+    );
+    repo.file_with(
+        "xtask.toml",
+        concat!(
+            "[flags.commit]\nshort = \"c\"\nhelp = \"Commit\"\n\n",
+            "[groups.bump]\nhelp = \"Bump\"\ntasks = [\"rust-cargo-files-clean\", \"rust-bump-version\", \"fuzz-lock-update\", \"rust-commit-version\"]\nfail_fast = true\n\n",
+            "[rust_preset]\ncommit_message = \"build: bump version to {version}\"\n\n",
+            "[tasks.fuzz-lock-update]\nlabel = \"Update fuzz lock\"\ndeps = [\"rust-bump-version\"]\ncommand = [\"cargo\", \"update\", \"--offline\", \"--workspace\", \"--manifest-path\", \"fuzz/Cargo.toml\"]\n\n",
+            "[tasks.rust-commit-version]\nlabel = \"Commit version\"\nwhen = \"commit\"\ndeps = [\"fuzz-lock-update\"]\nbuiltin = \"rust-commit-version\"\n",
+        ),
+    );
+    repo.file_with("notes.txt", "initial\n");
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_bump_commit_rerun_hint_commits_once_without_rebumping_or_taking_unrelated_staged_changes() {
+    let repo = create_bump_retry_repository();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git should run");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        out
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // Stage an unrelated change that must remain staged and stay out of the version bump commit.
+    repo.file_with("notes.txt", "unrelated staged edit\n");
+    run_git(&["add", "notes.txt"]);
+
+    // Reject the first commit attempt to simulate a transient signing or hook failure.
+    let hook = repo.file_with(
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\necho signing unavailable >&2\nexit 1\n",
+    );
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+    let first_run = run_xtask(repo.path(), &["bump", "-c"]);
+    assert!(!first_run.status.success(), "hook should make bump -c fail");
+    let first_output = stdout(&first_run);
+    assert!(
+        repo.read("Cargo.toml").contains("version = \"0.1.1\""),
+        "first run should have bumped to 0.1.1:\n{}",
+        repo.read("Cargo.toml")
+    );
+
+    let rerun_command = first_output
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("Re-run: "))
+        .unwrap_or_else(|| panic!("expected a Re-run hint in output:\n{first_output}"))
+        .trim()
+        .to_owned();
+    assert!(
+        !rerun_command.contains("rust-commit-version"),
+        "commit failure retry hint must not re-run the bump dependency graph: {rerun_command}"
+    );
+
+    std::fs::remove_file(&hook).expect("remove rejecting hook");
+    let xtask_bin_dir = Path::new(env!("CARGO_BIN_EXE_xtask")).parent().unwrap();
+    let path_env = format!(
+        "{}:{}",
+        xtask_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let retry = Command::new("sh")
+        .args(["-c", &rerun_command])
+        .current_dir(repo.path())
+        .env("PATH", path_env)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("retry command should execute");
+    assert!(
+        retry.status.success(),
+        "retry command `{rerun_command}` failed: {retry:?}"
+    );
+
+    assert!(
+        repo.read("Cargo.toml").contains("version = \"0.1.1\""),
+        "retrying the failed commit must not bump the version a second time:\n{}",
+        repo.read("Cargo.toml")
+    );
+    assert!(
+        repo.read("fuzz/Cargo.lock").contains("version = \"0.1.1\""),
+        "fuzz lockfile should retain 0.1.1"
+    );
+    let subject = String::from_utf8_lossy(&run_git(&["log", "-1", "--pretty=%s"]).stdout)
+        .trim()
+        .to_owned();
+    assert_eq!(subject, "build: bump version to 0.1.1");
+
+    let staged = String::from_utf8_lossy(&run_git(&["diff", "--cached", "--name-only"]).stdout)
+        .trim()
+        .to_owned();
+    assert_eq!(staged, "notes.txt", "unrelated staged work must remain staged");
 }

@@ -133,9 +133,13 @@ impl Reporter {
             ));
             lines.push(header.to_string());
             lines.push(format!("  Error:  {err}"));
+            let rerun_hint = report
+                .rerun_hint
+                .clone()
+                .unwrap_or_else(|| self.config.rerun_command(&report.id));
             if let Some(log_path) = report.log_path.as_deref().filter(|path| path.is_file()) {
                 lines.push(format!("  Log:    {}", display_relative_path(log_path, repo_root)));
-                lines.push(format!("  Re-run: {}", self.config.rerun_command(&report.id)));
+                lines.push(format!("  Re-run: {rerun_hint}"));
                 let tail = collect_failure_tail(log_path, max_tail);
                 if !tail.is_empty() {
                     lines.push(format!("  Last {} line(s):", tail.len()));
@@ -144,7 +148,7 @@ impl Reporter {
                     }
                 }
             } else {
-                lines.push(format!("  Re-run: {}", self.config.rerun_command(&report.id)));
+                lines.push(format!("  Re-run: {rerun_hint}"));
             }
             if self.config.github_actions {
                 lines.push("::endgroup::".to_owned());
@@ -197,6 +201,7 @@ mod test_summary {
             outcome: TaskOutcome::Passed,
             duration: Duration::from_millis(400),
             log_path: None,
+            rerun_hint: None,
         };
         let clippy_report = TaskReport {
             id: "cargo-clippy".to_owned(),
@@ -204,6 +209,7 @@ mod test_summary {
             outcome: TaskOutcome::Failed("Command exited with status 101\ndetails".to_owned()),
             duration: Duration::from_millis(14_200),
             log_path: Some(clippy_log),
+            rerun_hint: None,
         };
         let sqlx_report = TaskReport {
             id: "sqlx-check".to_owned(),
@@ -211,6 +217,7 @@ mod test_summary {
             outcome: TaskOutcome::Blocked("prerequisite 'cargo-clippy' did not pass".to_owned()),
             duration: Duration::ZERO,
             log_path: None,
+            rerun_hint: None,
         };
 
         reporter.on_task_finish(&fmt_report, &repo_root);
@@ -279,6 +286,7 @@ mod test_summary {
                 outcome: TaskOutcome::Skipped("slb not found".to_owned()),
                 duration: Duration::ZERO,
                 log_path: None,
+                rerun_hint: None,
             }],
             wall_duration: Duration::from_millis(100),
             log_dir: repo_root.join("target/xtask-logs"),
