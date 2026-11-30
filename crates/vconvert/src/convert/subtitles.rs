@@ -368,3 +368,34 @@ mod test_subtitle_matching_directories {
         );
     }
 }
+
+#[cfg(test)]
+mod test_collect_all_sibling_videos {
+    use super::*;
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn collects_sibling_videos_once_and_skips_non_video_files() {
+        let tree = TempTree::new();
+        tree.file_with("active_one.mp4", "v1");
+        tree.file_with("active_two.mkv", "v2");
+        tree.file_with("sibling.mov", "v3");
+        tree.file_with("notes.txt", "text");
+
+        let active = vec![
+            VideoFile::new(&tree.path().join("active_one.mp4"), 2),
+            VideoFile::new(&tree.path().join("active_two.mkv"), 2),
+            VideoFile::new(Path::new("bare_filename.mp4"), 2),
+        ];
+
+        let collected = VideoConvert::collect_all_sibling_videos(&active);
+        let paths: Vec<PathBuf> = collected.into_iter().map(|video| video.path).collect();
+
+        assert_eq!(paths.len(), 4);
+        assert!(paths.contains(&tree.path().join("active_one.mp4")));
+        assert!(paths.contains(&tree.path().join("active_two.mkv")));
+        assert!(paths.contains(&tree.path().join("sibling.mov")));
+        assert!(paths.contains(&PathBuf::from("bare_filename.mp4")));
+        assert!(!paths.contains(&tree.path().join("notes.txt")));
+    }
+}

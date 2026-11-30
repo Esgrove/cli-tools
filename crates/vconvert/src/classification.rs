@@ -2335,3 +2335,118 @@ mod test_database_output_conflict {
         assert!(database_output_conflict(&file, true, &mut TargetReservations::new()).is_some());
     }
 }
+
+#[cfg(test)]
+mod test_classification_mutation_gaps {
+    use super::*;
+    use crate::bitrate_limit::MinimumBitrate;
+
+    fn sample_h264_info(duration: f64, bit_depth: u8) -> VideoInfo {
+        VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 15_000,
+            duration,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth,
+            size_bytes: 1024,
+            warning: None,
+        }
+    }
+
+    fn sample_filter() -> AnalysisFilter {
+        AnalysisFilter {
+            min_bitrate: MinimumBitrate::Fixed(1_000),
+            max_bitrate: None,
+            min_duration: None,
+            max_duration: None,
+            min_resolution: None,
+            overwrite: false,
+        }
+    }
+
+    #[test]
+    fn conversion_has_retained_subtitles_checks_movie_mode_sidecars_and_container() {
+        let filter = sample_filter();
+        let info = sample_h264_info(120.0, 8);
+        let avi = VideoFile::new(Path::new("/tmp/film.avi"), 1024);
+        let mp4 = VideoFile::new(Path::new("/tmp/film.mp4"), 1024);
+        let retained_state = Some(MovieStreamState {
+            processing_required: false,
+            has_retained_subtitles: true,
+        });
+        let no_subs_state = Some(MovieStreamState {
+            processing_required: false,
+            has_retained_subtitles: false,
+        });
+
+        let mut request = ClassificationRequest::new(&filter, &info, true, Vec::new());
+        request.movie_stream_state = retained_state;
+        assert!(request.conversion_has_retained_subtitles(&avi).unwrap());
+
+        let mut no_subs_request = ClassificationRequest::new(&filter, &info, true, Vec::new());
+        no_subs_request.movie_stream_state = no_subs_state;
+        assert!(!no_subs_request.conversion_has_retained_subtitles(&avi).unwrap());
+
+        let mut non_movie = ClassificationRequest::new(&filter, &info, false, Vec::new());
+        non_movie.movie_stream_state = retained_state;
+        assert!(!non_movie.conversion_has_retained_subtitles(&avi).unwrap());
+
+        let mut with_sidecar = ClassificationRequest::new(
+            &filter,
+            &info,
+            true,
+            vec![SubtitleFile::new(Path::new("/tmp/film.srt"), None)],
+        );
+        with_sidecar.movie_stream_state = retained_state;
+        assert!(!with_sidecar.conversion_has_retained_subtitles(&avi).unwrap());
+
+        let mut mp4_request = ClassificationRequest::new(&filter, &info, true, Vec::new());
+        mp4_request.movie_stream_state = retained_state;
+        assert!(!mp4_request.conversion_has_retained_subtitles(&mp4).unwrap());
+    }
+
+    #[test]
+    fn stale_label_result_keeps_valid_ten_bit_label() {
+        let filter = sample_filter();
+        let ten_bit_info = sample_h264_info(120.0, 10);
+        let file = VideoFile::new(Path::new("/tmp/clip.10bit.mp4"), 1024);
+        let request = ClassificationRequest::new(&filter, &ten_bit_info, false, Vec::new());
+
+        assert!(request.stale_label_result(&file, false).is_none());
+    }
+
+    #[test]
+    fn conversion_skip_reason_accepts_exact_min_and_max_duration_boundaries() {
+        let filter = AnalysisFilter {
+            min_duration: Some(60.0),
+            max_duration: Some(300.0),
+            ..sample_filter()
+        };
+        let at_min = sample_h264_info(60.0, 8);
+        let at_max = sample_h264_info(300.0, 8);
+
+        assert!(
+            ClassificationRequest::new(&filter, &at_min, false, Vec::new())
+                .conversion_skip_reason()
+                .is_none()
+        );
+        assert!(
+            ClassificationRequest::new(&filter, &at_max, false, Vec::new())
+                .conversion_skip_reason()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn has_included_extension_matches_only_configured_extensions() {
+        let options = ConvertOptions {
+            extensions: vec!["mp4".to_string(), "mkv".to_string()],
+            ..ConvertOptions::default()
+        };
+        assert!(has_included_extension(&options, Path::new("movie.mp4")));
+        assert!(has_included_extension(&options, Path::new("movie.MKV")));
+        assert!(!has_included_extension(&options, Path::new("notes.txt")));
+    }
+}
