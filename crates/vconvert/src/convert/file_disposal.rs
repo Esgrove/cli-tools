@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use cli_tools_common::OverwritePolicy;
 
 use super::VideoConvert;
 use crate::observer::DeleteMethod;
@@ -68,6 +69,71 @@ impl VideoConvert<'_> {
         } else {
             let _ = std::fs::remove_dir(&backup_dir);
         }
+        Ok(())
+    }
+
+    /// Replace an existing non-directory `target` with `source`, staging `target` aside until the rename succeeds.
+    ///
+    /// If installing `source` fails, `target` is restored without emitting removal or rename events.
+    /// Once `source` is installed, the staged backup is deleted or trashed.
+    /// On successful disposal `file_removed(target)` is emitted before `file_renamed(source, target)`.
+    /// If disposal fails, the backup is preserved, `delete_failed` is reported, and `file_renamed` is still emitted.
+    pub(super) fn rename_over_existing_target(&self, source: &Path, target: &Path) -> Result<()> {
+        self.rename_over_existing_target_with(source, target, |backup, display_path| {
+            self.remove_path_with_method(backup, display_path)
+        })
+    }
+
+    /// Testable implementation of [`Self::rename_over_existing_target`] accepting a custom disposal callback.
+    pub(super) fn rename_over_existing_target_with(
+        &self,
+        source: &Path,
+        target: &Path,
+        dispose: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
+        std::fs::symlink_metadata(source)
+            .with_context(|| format!("Failed to inspect source file {}", source.display()))?;
+        if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir()) {
+            anyhow::bail!("Refusing to replace existing directory: {}", target.display());
+        }
+
+        let (backup_dir, backup) = reserve_hidden_backup(target)?;
+        if let Err(error) = std::fs::rename(target, &backup) {
+            let _ = std::fs::remove_dir(&backup_dir);
+            return Err(error).context("Failed to move existing output aside before replacement");
+        }
+
+        if let Err(error) = cli_tools_common::safe_rename(source, target, OverwritePolicy::Error) {
+            if std::fs::symlink_metadata(target).is_ok() {
+                anyhow::bail!(
+                    "Failed to rename {} to {}: {error}. Could not restore existing output because another entry appeared; original output is preserved at {}",
+                    source.display(),
+                    target.display(),
+                    backup.display()
+                );
+            }
+            if let Err(restore_error) = std::fs::rename(&backup, target) {
+                anyhow::bail!(
+                    "Failed to rename {} to {}: {error}. Failed to restore existing output: {restore_error}; original output is preserved at {}",
+                    source.display(),
+                    target.display(),
+                    backup.display()
+                );
+            }
+            let _ = std::fs::remove_dir(&backup_dir);
+            return Err(error.into());
+        }
+
+        match dispose(&backup, target) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir(&backup_dir);
+                self.observer.file_removed(target);
+            }
+            Err(error) => {
+                self.observer.delete_failed(&backup, &error);
+            }
+        }
+        self.observer.file_renamed(source, target);
         Ok(())
     }
 
