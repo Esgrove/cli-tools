@@ -2,7 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::{fmt, fs};
 
@@ -51,6 +51,17 @@ struct PathFilters {
     include: Vec<PathPattern>,
     /// Compiled exclude patterns.
     exclude: Vec<PathPattern>,
+    /// Compiled OR pre-filter patterns from literal substitutes and removals.
+    include_any: Vec<IncludeAnyPattern>,
+}
+
+/// One literal pre-filter pattern with its raw text and normalized replacement form.
+#[derive(Debug)]
+struct IncludeAnyPattern {
+    /// Pattern text as configured.
+    raw: String,
+    /// Pattern normalized with the same separator and case rules as [`DotFormat`].
+    normalized: Option<String>,
 }
 
 /// One include or exclude pattern compiled from the config.
@@ -202,12 +213,49 @@ impl DotRename {
 
         let included = filters.include.is_empty() || filters.include.iter().any(&matches_pattern);
         let excluded = filters.exclude.iter().any(&matches_pattern);
-        let included_any = self.config.include_any.is_empty()
-            || self
-                .config
-                .include_any
-                .iter()
-                .any(|pattern| filename.contains(pattern) || relative().contains(pattern));
+        let included_any = filters.include_any.is_empty() || {
+            let normalized_filename = OnceCell::new();
+            let normalized_relative_parts = OnceCell::new();
+            let formatter = self.formatter();
+            filters.include_any.iter().any(|pattern| {
+                if filename.contains(pattern.raw.as_str())
+                    || (filters.root_is_dir && relative().contains(pattern.raw.as_str()))
+                {
+                    return true;
+                }
+                let Some(normalized) = pattern.normalized.as_deref() else {
+                    return false;
+                };
+                if normalized_filename
+                    .get_or_init(|| formatter.normalize_for_replacement(&filename))
+                    .contains(normalized)
+                {
+                    return true;
+                }
+                if !filters.root_is_dir {
+                    return false;
+                }
+                normalized_relative_parts
+                    .get_or_init(|| {
+                        path.strip_prefix(&self.root).map_or_else(
+                            |_| Vec::new(),
+                            |relative_path| {
+                                relative_path
+                                    .components()
+                                    .filter_map(|component| match component {
+                                        Component::Normal(part) => {
+                                            Some(formatter.normalize_for_replacement(&os_str_to_string(part)))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            },
+                        )
+                    })
+                    .iter()
+                    .any(|part| part.contains(normalized))
+            })
+        };
 
         included && !excluded && included_any
     }
@@ -384,50 +432,69 @@ impl DotRename {
         results
     }
 
-    /// Move all files recursively from source directory to target directory
-    fn move_directory_contents(&self, source_dir: &Path, target_dir: &Path) -> Result<bool> {
-        let mut any_files_moved = false;
+    /// Move all non-directory entries recursively from source directory to target directory,
+    /// skipping targets already reserved earlier in the batch.
+    fn move_directory_contents(
+        &self,
+        source_dir: &Path,
+        target_dir: &Path,
+        reservations: &mut TargetReservations,
+    ) -> Result<bool> {
+        let mut any_entries_moved = false;
+        let policy = if self.config.overwrite {
+            OverwritePolicy::Overwrite
+        } else {
+            OverwritePolicy::Skip
+        };
 
         for entry in WalkDir::new(source_dir)
             .into_iter()
             .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.file_type().is_file())
+            .filter(|entry| !entry.file_type().is_dir())
         {
-            let source_file = entry.path();
-            let relative_path = source_file.strip_prefix(source_dir)?;
-            let target_file = target_dir.join(relative_path);
-            cli_tools_common::check_destination_parents(target_dir, &target_file)?;
+            let source_entry = entry.path();
+            let relative_path = source_entry.strip_prefix(source_dir)?;
+            let target_entry = target_dir.join(relative_path);
+            cli_tools_common::check_destination_parents(target_dir, &target_entry)?;
 
-            // Create parent directories if they don't exist
-            if let Some(parent) = target_file.parent() {
+            if reservations.contains(&target_entry) {
+                println!(
+                    "{}",
+                    format!("Skipping reserved file: {}", target_entry.display()).yellow()
+                );
+                continue;
+            }
+
+            // Create parent directories if they do not exist.
+            if let Some(parent) = target_entry.parent() {
                 fs::create_dir_all(parent)?;
             }
 
-            if fs::symlink_metadata(&target_file).is_ok() {
-                if self.config.overwrite {
-                    if self.config.verbose {
-                        println!("Overwriting existing file: {}", target_file.display());
-                    }
-                    fs::rename(source_file, &target_file)?;
-                    self.record_change(PathChange::moved_file(source_file, &target_file));
-                    any_files_moved = true;
-                } else {
+            let existed = fs::symlink_metadata(&target_entry).is_ok();
+            match cli_tools_common::safe_rename(source_entry, &target_entry, policy)? {
+                RenameOutcome::SkippedExisting => {
                     println!(
                         "{}",
-                        format!("Skipping existing file: {}", target_file.display()).yellow()
+                        format!("Skipping existing file: {}", target_entry.display()).yellow()
                     );
                 }
-            } else {
-                if self.config.verbose {
-                    println!("Moving file: {}", target_file.display());
+                RenameOutcome::Renamed | RenameOutcome::CaseRenamed => {
+                    if self.config.verbose {
+                        if existed {
+                            println!("Overwriting existing file: {}", target_entry.display());
+                        } else {
+                            println!("Moving file: {}", target_entry.display());
+                        }
+                    }
+                    reservations.reserve(&target_entry);
+                    self.record_change(PathChange::moved_file(source_entry, &target_entry));
+                    any_entries_moved = true;
                 }
-                fs::rename(source_file, &target_file)?;
-                self.record_change(PathChange::moved_file(source_file, &target_file));
-                any_files_moved = true;
+                RenameOutcome::Unchanged => {}
             }
         }
 
-        Ok(any_files_moved)
+        Ok(any_entries_moved)
     }
 
     /// Remove empty directories recursively from the bottom up
@@ -537,7 +604,7 @@ impl DotRename {
                     println!("Merging directory: {old_str} -> {new_str}");
                 }
 
-                match self.move_directory_contents(path, new_path) {
+                match self.move_directory_contents(path, new_path, &mut reservations) {
                     Ok(_files_moved) => {
                         // Try to remove the source directory and any empty parent directories
                         if let Err(e) = self.remove_empty_directories(path) {
@@ -842,12 +909,20 @@ impl fmt::Display for DotRename {
 }
 
 impl PathFilters {
-    /// Compile the include and exclude patterns of `config` for the given root.
+    /// Compile the include, exclude, and literal pre-filter patterns of `config` for the given root.
     fn new(root: &Path, config: &DotRenameConfig) -> Self {
         Self {
             root_is_dir: root.is_dir(),
             include: config.include.iter().map(|pattern| PathPattern::new(pattern)).collect(),
             exclude: config.exclude.iter().map(|pattern| PathPattern::new(pattern)).collect(),
+            include_any: config
+                .include_any
+                .iter()
+                .map(|pattern| IncludeAnyPattern {
+                    raw: pattern.clone(),
+                    normalized: DotFormat::normalize_literal_pattern(pattern, config.convert_case),
+                })
+                .collect(),
         }
     }
 }
@@ -3467,5 +3542,154 @@ mod test_path_changed {
     fn non_ascii_changes_are_detected() {
         assert!(DotRename::path_changed(Path::new("dir/É.txt"), Path::new("dir/é.txt")));
         assert!(!DotRename::path_changed(Path::new("dir/Ü.txt"), Path::new("dir/Ü.txt")));
+    }
+}
+
+#[cfg(test)]
+mod test_batch_merge_and_filter_alignment {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn multiple_sources_merging_into_existing_dir_under_force_do_not_overwrite_each_other() {
+        let tree = TempTree::new();
+        tree.dir("Some Dir");
+        tree.file_with("some-dir/shared.txt", "from dash");
+        tree.file_with("some-dir/only_dash.txt", "dash");
+        tree.file_with("some_dir/shared.txt", "from underscore");
+        tree.file_with("some_dir/only_underscore.txt", "underscore");
+
+        let mut renamer = DotRename::new(
+            tree.path().to_path_buf(),
+            DotRenameConfig {
+                rename_directories: true,
+                overwrite: true,
+                ..Default::default()
+            },
+            false,
+        );
+        renamer.run().expect("directory merge run should succeed");
+
+        assert_eq!(fs::read_to_string(tree.join("Some Dir/only_dash.txt")).unwrap(), "dash");
+        assert_eq!(
+            fs::read_to_string(tree.join("Some Dir/only_underscore.txt")).unwrap(),
+            "underscore"
+        );
+
+        let moved_shared = fs::read_to_string(tree.join("Some Dir/shared.txt")).unwrap();
+        let dash_left = tree.join("some-dir/shared.txt");
+        let underscore_left = tree.join("some_dir/shared.txt");
+        let surviving_contents: Vec<String> = [dash_left, underscore_left]
+            .into_iter()
+            .filter(|path| path.is_file())
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+
+        assert_eq!(
+            surviving_contents.len(),
+            1,
+            "the colliding file from the second source directory must survive instead of being overwritten"
+        );
+        assert_ne!(
+            moved_shared, surviving_contents[0],
+            "both source contents must be preserved across the target and surviving source"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merging_directory_moves_symlinks_as_well_as_files() {
+        let tree = TempTree::new();
+        let external = tree.file_with("external.txt", "target");
+        tree.dir("Some Dir");
+        let source = tree.dir("some_dir");
+        tree.file_with("some_dir/regular.txt", "regular");
+        std::os::unix::fs::symlink(&external, source.join("linked.txt")).unwrap();
+
+        let mut renamer = DotRename::new(
+            tree.path().to_path_buf(),
+            DotRenameConfig {
+                rename_directories: true,
+                ..Default::default()
+            },
+            false,
+        );
+        renamer.run().expect("directory merge run should succeed");
+
+        let moved_link = tree.join("Some Dir/linked.txt");
+        assert!(
+            fs::symlink_metadata(&moved_link).is_ok_and(|meta| meta.file_type().is_symlink()),
+            "symlink should be moved into the merged target directory"
+        );
+        assert_eq!(fs::read_link(&moved_link).unwrap(), external);
+        assert!(!source.exists(), "emptied source directory should be removed");
+    }
+
+    #[test]
+    fn include_any_matches_spaced_dotted_and_case_converted_patterns() {
+        let spaced_tree = TempTree::new();
+        spaced_tree.file_with("alpha some words.txt", "a");
+        spaced_tree.file_with("beta.some.words.txt", "b");
+        spaced_tree.file_with("unrelated file.txt", "u");
+
+        DotRename::new(
+            spaced_tree.path().to_path_buf(),
+            DotRenameConfig {
+                include_any: vec!["some words".to_string()],
+                replace: vec![("some words".to_string(), String::new())],
+                ..Default::default()
+            },
+            true,
+        )
+        .run()
+        .unwrap();
+
+        assert!(spaced_tree.exists("Alpha.txt"));
+        assert!(spaced_tree.exists("Beta.txt"));
+        assert!(spaced_tree.exists("unrelated file.txt"));
+
+        let dotted_tree = TempTree::new();
+        dotted_tree.file_with("alpha some words.txt", "a");
+        dotted_tree.file_with("beta_some_words.txt", "b");
+        dotted_tree.file_with("unrelated file.txt", "u");
+
+        DotRename::new(
+            dotted_tree.path().to_path_buf(),
+            DotRenameConfig {
+                include_any: vec!["some.words".to_string()],
+                replace: vec![("some.words".to_string(), String::new())],
+                ..Default::default()
+            },
+            true,
+        )
+        .run()
+        .unwrap();
+
+        assert!(dotted_tree.exists("Alpha.txt"));
+        assert!(dotted_tree.exists("Beta.txt"));
+        assert!(dotted_tree.exists("unrelated file.txt"));
+
+        let case_tree = TempTree::new();
+        case_tree.file_with("alpha_FOO_clip.txt", "a");
+        case_tree.file_with("beta_foo_clip.txt", "b");
+        case_tree.file_with("unrelated file.txt", "u");
+
+        DotRename::new(
+            case_tree.path().to_path_buf(),
+            DotRenameConfig {
+                convert_case: true,
+                include_any: vec!["FOO".to_string()],
+                replace: vec![("FOO".to_string(), String::new())],
+                ..Default::default()
+            },
+            true,
+        )
+        .run()
+        .unwrap();
+
+        assert!(case_tree.exists("Alpha.Clip.txt"));
+        assert!(case_tree.exists("Beta.Clip.txt"));
+        assert!(case_tree.exists("unrelated file.txt"));
     }
 }
