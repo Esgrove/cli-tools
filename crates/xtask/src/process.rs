@@ -1,7 +1,6 @@
 //! Subprocess execution and per-task log streaming helpers.
 
 use std::collections::BTreeMap;
-#[cfg(windows)]
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -165,20 +164,52 @@ impl CommandSpec {
         parts.join(" ")
     }
 
+    /// Whether `name` resolves to an executable in this command's working directory and `PATH`.
+    #[must_use]
+    pub fn command_exists(&self, name: &str) -> bool {
+        let candidate = Path::new(name);
+        if candidate.components().count() > 1 {
+            let resolved = if candidate.is_relative() {
+                self.cwd.join(candidate)
+            } else {
+                candidate.to_path_buf()
+            };
+            let probe = ensure_multi_component_path(&resolved);
+            return find_command(&probe.to_string_lossy()).is_some();
+        }
+        let path_value: std::borrow::Cow<'_, OsStr> = if let Some(override_path) = self.path_override() {
+            std::borrow::Cow::Borrowed(OsStr::new(override_path))
+        } else if self.removes_path() {
+            return false;
+        } else if let Some(process_path) = std::env::var_os("PATH") {
+            std::borrow::Cow::Owned(process_path)
+        } else {
+            return false;
+        };
+        std::env::split_paths(&*path_value).any(|directory| {
+            let base = if directory.is_relative() {
+                self.cwd.join(directory)
+            } else {
+                directory
+            };
+            let full = ensure_multi_component_path(&base.join(name));
+            find_command(&full.to_string_lossy()).is_some()
+        })
+    }
+
     /// The `PATH` this command sets for its child, if it sets one.
     ///
     /// Windows treats variable names case-insensitively, so a `Path` key counts as well.
     fn path_override(&self) -> Option<&str> {
         self.env_set
             .iter()
-            .find(|(key, _)| {
-                if cfg!(windows) {
-                    key.eq_ignore_ascii_case("PATH")
-                } else {
-                    key.as_str() == "PATH"
-                }
-            })
+            .find(|(key, _)| is_path_env_key(key))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether `PATH` is explicitly removed without being set again in `env_set`.
+    fn removes_path(&self) -> bool {
+        self.env_remove.iter().any(|key| is_path_env_key(key))
     }
 }
 
@@ -257,7 +288,7 @@ pub fn run_logged(spec: &CommandSpec, log_path: &Path, sink: Option<&OutputSink>
     append_log_line(log_path, &format!("$ {display}"))?;
 
     if let Some(pipe_program) = spec.pipe_through.first()
-        && command_exists(pipe_program)
+        && spec.command_exists(pipe_program)
     {
         return run_piped(spec, log_path, sink);
     }
@@ -395,39 +426,65 @@ pub fn shell_quote(value: &str) -> String {
 
 /// Build a `Command` from `spec` with its working directory and environment overrides applied.
 fn build_command(spec: &CommandSpec) -> Command {
-    let mut cmd = Command::new(resolve_program_with_path(&spec.program, spec.path_override()));
+    let mut cmd = Command::new(resolve_spec_program(&spec.program, spec));
     cmd.args(&spec.args).current_dir(&spec.cwd);
-    for &key in CARGO_RUN_ENV_VARS {
-        cmd.env_remove(key);
-    }
-    for key in &spec.env_remove {
-        cmd.env_remove(key);
-    }
-    for (key, value) in &spec.env_set {
-        cmd.env(key, value);
-    }
+    apply_spec_environment(&mut cmd, spec);
     cmd
 }
 
 /// Build the `pipe_through` child command inheriting `spec`'s working directory and environment overrides.
 fn build_pipe_command(pipe_program: &str, pipe_args: &[String], spec: &CommandSpec) -> Command {
-    let mut pipe_cmd = Command::new(resolve_program_with_path(pipe_program, spec.path_override()));
+    let mut pipe_cmd = Command::new(resolve_spec_program(pipe_program, spec));
     pipe_cmd
         .args(pipe_args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_spec_environment(&mut pipe_cmd, spec);
+    pipe_cmd
+}
+
+/// Apply `spec`'s clean environment rules and explicit variable overrides to `command`.
+fn apply_spec_environment(command: &mut Command, spec: &CommandSpec) {
     for &key in CARGO_RUN_ENV_VARS {
-        pipe_cmd.env_remove(key);
+        command.env_remove(key);
     }
+    command.env_remove(crate::DELEGATED_ENV);
     for key in &spec.env_remove {
-        pipe_cmd.env_remove(key);
+        command.env_remove(key);
     }
     for (key, value) in &spec.env_set {
-        pipe_cmd.env(key, value);
+        command.env(key, value);
     }
-    pipe_cmd
+}
+
+/// Resolve `program` against `spec.cwd` when given as a relative path with separators,
+/// or against `spec`'s `PATH` override on Windows.
+fn resolve_spec_program(program: &str, spec: &CommandSpec) -> PathBuf {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 && candidate.is_relative() {
+        return spec.cwd.join(candidate);
+    }
+    resolve_program_with_path(program, spec.path_override())
+}
+
+/// Return whether `key` names the `PATH` environment variable on the current platform.
+fn is_path_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case("PATH")
+    } else {
+        key == "PATH"
+    }
+}
+
+/// Ensure `path` has at least two path components so `find_command` checks it as a file path rather than on `PATH`.
+fn ensure_multi_component_path(path: &Path) -> PathBuf {
+    if path.components().count() > 1 {
+        path.to_path_buf()
+    } else {
+        Path::new(".").join(path)
+    }
 }
 
 /// Run `spec` with combined output piped through `spec.pipe_through`, keeping the main command's exit status.
@@ -719,5 +776,60 @@ mod test_resolve_program {
 
         assert!(resolved.is_absolute(), "{}", resolved.display());
         assert_eq!(Some(resolved), find_command("cargo"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod test_subprocess_env_and_pipe_lookup {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Create an executable POSIX shell script at `path` with `body`.
+    fn write_executable_script(path: &Path, body: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions)?;
+        Ok(())
+    }
+
+    #[test]
+    fn run_logged_uses_pipe_command_from_spec_path_override_and_cwd() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let custom_bin = temp_dir.path().join("custom-bin");
+        write_executable_script(
+            &custom_bin.join("xtask-custom-pipe-filter"),
+            "sed 's/raw/from-path-override/'",
+        )
+        .unwrap();
+        write_executable_script(
+            &temp_dir.path().join("tools/rel-pipe-filter.sh"),
+            "sed 's/raw/from-relative-cwd/'",
+        )
+        .unwrap();
+
+        let system_path = std::env::var("PATH").unwrap_or_default();
+        let combined_path = format!("{}:{system_path}", custom_bin.display());
+
+        let path_log = temp_dir.path().join("path.log");
+        let path_spec = CommandSpec::new("sh", temp_dir.path())
+            .args(["-c", "printf 'raw\\n'"])
+            .env("PATH", combined_path)
+            .with_pipe_through(["xtask-custom-pipe-filter"]);
+        run_logged(&path_spec, &path_log, None).unwrap();
+        let path_logged = std::fs::read_to_string(&path_log).unwrap();
+        assert!(path_logged.contains("from-path-override"), "{path_logged}");
+
+        let cwd_log = temp_dir.path().join("cwd.log");
+        let cwd_spec = CommandSpec::new("sh", temp_dir.path())
+            .args(["-c", "printf 'raw\\n'"])
+            .with_pipe_through(["./tools/rel-pipe-filter.sh"]);
+        run_logged(&cwd_spec, &cwd_log, None).unwrap();
+        let cwd_logged = std::fs::read_to_string(&cwd_log).unwrap();
+        assert!(cwd_logged.contains("from-relative-cwd"), "{cwd_logged}");
     }
 }

@@ -179,6 +179,7 @@ fn run_xtask(directory: &Path, args: &[&str]) -> Output {
         .current_dir(directory)
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
+        .env("CLI_TOOLS_CONFIG", "")
         .env("HOME", directory)
         .output()
         .expect("xtask should start")
@@ -341,6 +342,15 @@ fn version_and_completion_do_not_hand_the_run_over_to_the_project_runner() {
         String::from_utf8_lossy(&completion.stderr)
     );
     assert!(text.contains("#compdef xtask"), "{text}");
+
+    let verbose_completion = run_xtask(repository.path(), &["completion", "zsh", "--verbose"]);
+    assert!(
+        verbose_completion.status.success(),
+        "{}\n{}",
+        stdout(&verbose_completion),
+        String::from_utf8_lossy(&verbose_completion.stderr)
+    );
+    assert!(stdout(&verbose_completion).contains("#compdef xtask"));
 }
 
 #[test]
@@ -734,4 +744,74 @@ fn list_shows_the_tasks_their_conditions_turn_off_in_place() {
         text,
         "update (1 task, 1 off):\n  upgrade         Upgrade\n  commit-changes  Commit (off, when commit; needs upgrade)\n"
     );
+}
+
+#[test]
+fn dryrun_fails_on_undefined_variable_and_conflicting_bump_flags() {
+    let missing_var_repo = repository_with_tasks(
+        r#"
+[[tasks]]
+id = "deploy"
+label = "Deploy"
+command = ["echo", "${XTASK_DEFINITELY_UNDEFINED_VAR_991}"]
+"#,
+    );
+    let missing_out = run_xtask(missing_var_repo.path(), &["--dryrun"]);
+    assert!(!missing_out.status.success(), "{}", stdout(&missing_out));
+    assert!(
+        stdout(&missing_out).contains("XTASK_DEFINITELY_UNDEFINED_VAR_991"),
+        "{}",
+        stdout(&missing_out)
+    );
+
+    let cargo_repo = TempTree::with_entries(&[".git/"]);
+    cargo_repo.file_with(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    cargo_repo.file("src/lib.rs");
+    let conflict_out = run_xtask(cargo_repo.path(), &["--dryrun", "-m", "-n", "bump"]);
+    assert!(!conflict_out.status.success(), "{}", stdout(&conflict_out));
+    assert!(
+        stdout(&conflict_out).contains("Choose only one of major, minor, and patch"),
+        "{}",
+        stdout(&conflict_out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn task_subprocesses_do_not_inherit_xtask_delegated() {
+    let outer = TempTree::with_entries(&[".git/"]);
+    outer.dir("child/.git");
+    outer.file_with(
+        "child/xtask.toml",
+        "[settings]\nrunner = [\"sh\", \"-c\", \"echo child-delegated=$XTASK_DELEGATED; exit 0\", \"runner\"]\n\
+         [[tasks]]\nid = \"noop\"\nlabel = \"Noop\"\ncommand = [\"sh\", \"-c\", \"echo skipped-delegation; exit 1\"]\n",
+    );
+    outer.file_with(
+        "xtask.toml",
+        format!(
+            "[[tasks]]\nid = \"invoke-child\"\nlabel = \"Invoke child\"\ncommand = [{:?}, \"--output\", \"plain\", \"--color\", \"never\", \"-C\", \"child/xtask.toml\"]\n",
+            env!("CARGO_BIN_EXE_xtask")
+        ),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["--output", "plain", "--color", "never"])
+        .current_dir(outer.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("HOME", outer.path())
+        .env("XTASK_DELEGATED", "1")
+        .output()
+        .expect("xtask should start");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("PASS  invoke-child"), "{}", stdout(&output));
 }

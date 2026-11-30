@@ -60,7 +60,7 @@ use crate::cli::{UserConfig, XtaskCommand, find_config_argument, parse_args};
 use crate::preset::ProjectTasks;
 
 /// Environment variable set when the generic binary hands a run over to a project runner.
-const DELEGATED_ENV: &str = "XTASK_DELEGATED";
+pub(crate) const DELEGATED_ENV: &str = "XTASK_DELEGATED";
 
 /// Configures and starts a task run.
 #[derive(Default)]
