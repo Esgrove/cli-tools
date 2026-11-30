@@ -74,6 +74,27 @@ struct CategorizedPaths {
     inaccessible_paths: Vec<String>,
 }
 
+/// Per-drive coverage metadata derived from categorized configured roots before spawning scan tasks.
+struct DriveCoverageContext {
+    /// Drives that have at least one inaccessible configured root.
+    inaccessible_drives: HashSet<char>,
+    /// Drives being scanned as whole drive roots.
+    full_drive_roots: HashSet<char>,
+    /// Accessible local subdirectories grouped by drive letter.
+    covered_local_paths_by_drive: HashMap<char, Vec<String>>,
+}
+
+/// Portion of an indexed volume that one scan result covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScanCoverage {
+    /// Complete configured coverage of the volume, owning volume-wide reconciliation and USN bookmark updates.
+    VolumeComplete,
+    /// Coverage limited to specific component-bounded subtrees on the volume.
+    ///
+    /// Reconciles only those subtrees without running volume-wide stale eviction or advancing the drive-wide bookmark.
+    Subtrees(Vec<String>),
+}
+
 /// Categorized paths for scanning.
 /// Result from a scan operation.
 enum ScanResult {
@@ -112,6 +133,45 @@ impl CategorizedPaths {
             + self.mapped_network_drives.len()
             + self.unc_paths.len()
             + self.plain_directories.len()
+    }
+}
+
+impl DriveCoverageContext {
+    /// Build drive coverage metadata from categorized roots before spawning scan tasks.
+    fn from_categorized(categorized: &CategorizedPaths) -> Self {
+        Self {
+            inaccessible_drives: categorized
+                .inaccessible_paths
+                .iter()
+                .filter_map(|path| extract_drive_letter(Path::new(path)))
+                .collect(),
+            full_drive_roots: categorized.ntfs_drive_roots.iter().copied().collect(),
+            covered_local_paths_by_drive: categorized.local_paths_by_drive.clone(),
+        }
+    }
+
+    /// Determine whether a configured scan result covers every configured root on its volume.
+    fn coverage_for(&self, result: &ScanResult, partial: bool) -> ScanCoverage {
+        let ScanResult::Success {
+            volume_info,
+            current_usn: Some(_),
+            ..
+        } = result
+        else {
+            return ScanCoverage::VolumeComplete;
+        };
+        let Some(drive_letter) = extract_drive_letter(Path::new(&volume_info.mount_point)) else {
+            return ScanCoverage::VolumeComplete;
+        };
+        if self.full_drive_roots.contains(&drive_letter) {
+            return ScanCoverage::VolumeComplete;
+        }
+        if (partial || self.inaccessible_drives.contains(&drive_letter))
+            && let Some(paths) = self.covered_local_paths_by_drive.get(&drive_letter)
+        {
+            return ScanCoverage::Subtrees(paths.clone());
+        }
+        ScanCoverage::VolumeComplete
     }
 }
 
@@ -378,6 +438,7 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
     };
 
     let inaccessible_paths = categorized.inaccessible_paths.clone();
+    let coverage_context = DriveCoverageContext::from_categorized(&categorized);
 
     let total_tasks = categorized.task_count();
     if total_tasks == 1 {
@@ -422,7 +483,14 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
                         } if !clean_scan && !partial => Some(volume_info.serial_number.clone()),
                         _ => None,
                     };
-                    match process_scan_result(database, scan_result, clean_scan && !partial) {
+                    let coverage = coverage_context.coverage_for(&scan_result, partial);
+                    match process_scan_result_with_coverage(
+                        database,
+                        scan_result,
+                        clean_scan && !partial,
+                        &coverage,
+                        read_stale_references_usn,
+                    ) {
                         Ok(count) => {
                             total_entries += count;
                             if let Some(serial) = non_ntfs_serial {
@@ -570,15 +638,23 @@ async fn try_mft_with_fallback(
 ) -> Result<usize> {
     let start = Instant::now();
     match scan_ntfs_volume_sync(drive_letter, path_filters) {
-        Ok(output) => apply_mft_scan_output(
-            database,
-            output,
-            scan_path.to_string_lossy().into_owned(),
-            start.elapsed(),
-            scope,
-            clean_scan,
-            read_stale_references_usn,
-        ),
+        Ok(output) => {
+            let coverage = if path_filters.is_empty() {
+                ScanCoverage::VolumeComplete
+            } else {
+                ScanCoverage::Subtrees(path_filters.to_vec())
+            };
+            apply_mft_scan_output_with_coverage(
+                database,
+                output,
+                scan_path.to_string_lossy().into_owned(),
+                start.elapsed(),
+                scope,
+                clean_scan,
+                &coverage,
+                read_stale_references_usn,
+            )
+        }
         Err(err) => {
             debug!("MFT scan failed: {}, falling back to directory scan", err);
             scan_directory_to_db_with_scope(database, scan_path, scope, clean_scan).await
@@ -587,6 +663,9 @@ async fn try_mft_with_fallback(
 }
 
 /// Filter an MFT scan output through `scope` and ingest it into `database`, honoring `clean_scan`.
+///
+/// Infers subtree coverage whenever `scope.roots` narrows the scan to subdirectories below the volume root.
+#[cfg(test)]
 fn apply_mft_scan_output(
     database: &mut Database,
     output: NtfsScanOutput,
@@ -594,7 +673,35 @@ fn apply_mft_scan_output(
     elapsed: std::time::Duration,
     scope: &IndexScope,
     clean_scan: bool,
-    read_stale_references: impl FnOnce(char, i64) -> Result<Vec<u64>>,
+    read_stale_references: impl FnOnce(char, i64, Option<i64>) -> Result<Vec<u64>>,
+) -> Result<usize> {
+    let coverage = infer_scope_coverage(scope);
+    apply_mft_scan_output_with_coverage(
+        database,
+        output,
+        label,
+        elapsed,
+        scope,
+        clean_scan,
+        &coverage,
+        read_stale_references,
+    )
+}
+
+/// Filter an MFT scan output through `scope` and ingest it into `database` under explicit `coverage`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "MFT ingestion threads database, scan output, scope, coverage, and a testable journal reader"
+)]
+fn apply_mft_scan_output_with_coverage(
+    database: &mut Database,
+    output: NtfsScanOutput,
+    label: String,
+    elapsed: std::time::Duration,
+    scope: &IndexScope,
+    clean_scan: bool,
+    coverage: &ScanCoverage,
+    read_stale_references: impl FnOnce(char, i64, Option<i64>) -> Result<Vec<u64>>,
 ) -> Result<usize> {
     let volume_mount = output.volume_info.mount_point.clone();
     let entries = filter_included_entries(output.entries, scope, Some(&volume_mount));
@@ -605,7 +712,22 @@ fn apply_mft_scan_output(
         elapsed,
         current_usn: output.current_usn,
     };
-    process_scan_result_with(database, result, clean_scan, read_stale_references)
+    process_scan_result_with_coverage(database, result, clean_scan, coverage, read_stale_references)
+}
+
+/// Derive scan coverage from `scope.roots` when no explicit coverage was supplied.
+#[cfg(test)]
+fn infer_scope_coverage(scope: &IndexScope) -> ScanCoverage {
+    if scope.roots.is_empty()
+        || scope
+            .roots
+            .iter()
+            .any(|root| filefind_common::is_drive_root(Path::new(root)))
+    {
+        ScanCoverage::VolumeComplete
+    } else {
+        ScanCoverage::Subtrees(scope.roots.clone())
+    }
 }
 
 /// Scan a path using directory walking.
@@ -911,26 +1033,43 @@ fn filter_entries_owned_by_root(entries: Vec<FileEntry>, root: &str, scope: &Ind
         .collect()
 }
 
-/// Process a single scan result and write it to the database.
-///
-/// # Arguments
-/// * `database` - Database to store entries in
-/// * `result` - Scan result to process
-/// * `clean_scan` - If true, deletes existing entries before inserting new ones.
-///   If false, performs incremental update with stale entry cleanup.
+/// Process a single scan result and write it to the database assuming complete volume coverage.
+#[cfg(test)]
 fn process_scan_result(database: &mut Database, result: ScanResult, clean_scan: bool) -> Result<usize> {
-    process_scan_result_with(database, result, clean_scan, read_stale_references_usn)
+    process_scan_result_with_coverage(
+        database,
+        result,
+        clean_scan,
+        &ScanCoverage::VolumeComplete,
+        read_stale_references_usn,
+    )
 }
 
-/// Process a scan result, finding the entries deleted since the previous scan with `read_stale_references`.
-///
-/// `read_stale_references` receives the drive letter and the USN stored by the previous scan,
-/// and returns the MFT references of the entries deleted since then.
+/// Process a scan result assuming complete volume coverage, using `read_stale_references` for journal cleanup.
+#[cfg(test)]
 fn process_scan_result_with(
     database: &mut Database,
     result: ScanResult,
     clean_scan: bool,
     read_stale_references: impl FnOnce(char, i64) -> Result<Vec<u64>>,
+) -> Result<usize> {
+    process_scan_result_with_coverage(
+        database,
+        result,
+        clean_scan,
+        &ScanCoverage::VolumeComplete,
+        |drive_letter, last_usn, _| read_stale_references(drive_letter, last_usn),
+    )
+}
+
+/// Process a scan result under explicit `coverage`, finding entries deleted
+/// before `current_usn` with `read_stale_references` when the scan owns the volume bookmark.
+fn process_scan_result_with_coverage(
+    database: &mut Database,
+    result: ScanResult,
+    clean_scan: bool,
+    coverage: &ScanCoverage,
+    read_stale_references: impl FnOnce(char, i64, Option<i64>) -> Result<Vec<u64>>,
 ) -> Result<usize> {
     match result {
         ScanResult::Success {
@@ -940,10 +1079,37 @@ fn process_scan_result_with(
             elapsed,
             current_usn,
         } => {
-            // Get the previous USN before upserting the volume (which may update it)
-            let previous_usn = database.get_volume_last_usn(volume_info.mount_point.chars().next().unwrap_or('C'))?;
+            // Read the previous USN by volume serial before upserting volume metadata.
+            let previous_usn = database
+                .get_volume_by_serial(&volume_info.serial_number)?
+                .and_then(|volume| volume.last_usn);
 
             let volume_id = database.upsert_volume(&volume_info)?;
+
+            for entry in &mut entries {
+                entry.volume_id = volume_id;
+            }
+            let count = entries.len();
+
+            if let ScanCoverage::Subtrees(subtrees) = coverage {
+                // Reconcile only the targeted component-bounded subtrees without touching sibling folders
+                // or advancing the volume-wide USN bookmark.
+                for subtree in subtrees {
+                    let trimmed = trim_subtree_trailing_separators(subtree);
+                    let deleted = database.delete_files_under_path(trimmed)?;
+                    if deleted > 0 {
+                        debug!("{label} - Reconciled subtree {trimmed}: replaced {deleted} existing entries");
+                    }
+                }
+                database.insert_files_batch(&entries)?;
+                info!(
+                    "{} Scanned {} entries in {:.2}s",
+                    label,
+                    format_number(count as u64),
+                    elapsed.as_secs_f64()
+                );
+                return Ok(count);
+            }
 
             if clean_scan {
                 // Clean scan: delete all existing entries first
@@ -954,10 +1120,6 @@ fn process_scan_result_with(
             }
             // For non-NTFS without USN, pruning will be done after all scans complete
 
-            for entry in &mut entries {
-                entry.volume_id = volume_id;
-            }
-            let count = entries.len();
             database.insert_files_batch(&entries)?;
 
             if !clean_scan {
@@ -973,7 +1135,7 @@ fn process_scan_result_with(
 
                 if let (Some(prev_usn), Some(_)) = (previous_usn, current_usn) {
                     let drive_letter = volume_info.mount_point.chars().next().unwrap_or('C');
-                    match read_stale_references(drive_letter, prev_usn) {
+                    match read_stale_references(drive_letter, prev_usn, current_usn) {
                         Ok(stale_references) => {
                             let stale_removed =
                                 evict_absent_stale_references(database, volume_id, &entries, stale_references)?;
@@ -1013,6 +1175,12 @@ fn process_scan_result_with(
     }
 }
 
+/// Strip trailing path separators from a subtree root without truncating bare filesystem roots.
+fn trim_subtree_trailing_separators(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() { path } else { trimmed }
+}
+
 /// Remove stale MFT references from `volume_id` that did not appear in the current scan's `entries`.
 ///
 /// Any directory still indexed under an absent stale reference has its subtree removed as well,
@@ -1050,13 +1218,14 @@ fn evict_absent_stale_references(
     Ok(total_removed)
 }
 
-/// Collect MFT references whose indexed path may have been removed or moved since the last scan.
-///
-/// Any reference with a delete or old-name rename record is included even if a later create
-/// or new-name rename reused or moved it, because the destination may lie outside the current scope.
-fn stale_candidate_references(changes: &[UsnChange]) -> Vec<u64> {
+/// Collect MFT references whose indexed path may have been removed or moved since the last scan,
+/// optionally bounding cleanup to records strictly before `max_usn` so post-snapshot events remain for live replay.
+fn stale_candidate_references_before(changes: &[UsnChange], max_usn: Option<i64>) -> Vec<u64> {
     let mut candidates = HashSet::new();
     for change in changes {
+        if max_usn.is_some_and(|limit| change.usn >= limit) {
+            continue;
+        }
         if change.is_delete() || change.is_rename_old() {
             candidates.insert(change.file_reference);
         }
@@ -1064,13 +1233,23 @@ fn stale_candidate_references(changes: &[UsnChange]) -> Vec<u64> {
     candidates.into_iter().collect()
 }
 
-/// Read the MFT references that may have become stale since `last_usn` from the USN journal of `drive_letter`.
+/// Collect MFT references whose indexed path may have been removed or moved since the last scan.
+///
+/// Any reference with a delete or old-name rename record is included even if a later create
+/// or new-name rename reused or moved it, because the destination may lie outside the current scope.
+#[cfg(test)]
+fn stale_candidate_references(changes: &[UsnChange]) -> Vec<u64> {
+    stale_candidate_references_before(changes, None)
+}
+
+/// Read the MFT references that may have become stale
+/// since `last_usn` and before `max_usn` from the USN journal of `drive_letter`.
 ///
 /// Fails when the journal cannot be opened or read, including when `last_usn` was already purged.
-fn read_stale_references_usn(drive_letter: char, last_usn: i64) -> Result<Vec<u64>> {
+fn read_stale_references_usn(drive_letter: char, last_usn: i64, max_usn: Option<i64>) -> Result<Vec<u64>> {
     let mut usn_monitor = UsnMonitor::new(drive_letter, last_usn)?;
     let (changes, _new_usn) = usn_monitor.read_all_changes()?;
-    let stale_references = stale_candidate_references(&changes);
+    let stale_references = stale_candidate_references_before(&changes, max_usn);
     debug!(
         "{}: Found {} stale entries from USN journal ({} total changes)",
         drive_letter,
@@ -1162,6 +1341,53 @@ mod tests {
                 .expect("search files")
                 .len(),
             16
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires elevated access to a disposable NTFS scan directory"]
+    async fn test_live_targeted_scan_preserves_sibling_folder_bookmark() {
+        let temp = tempdir().expect("create disposable directory");
+        let photos = temp.path().join("Photos");
+        let other = temp.path().join("Other");
+        fs::create_dir(&photos).expect("create photos");
+        fs::create_dir(&other).expect("create other");
+        fs::write(photos.join("photo.jpg"), b"photo").expect("write photo");
+        fs::write(other.join("existing.txt"), b"existing").expect("write existing");
+
+        let drive = extract_drive_letter(temp.path()).expect("drive letter");
+        let mut config = Config::default();
+        config.daemon.paths = vec![
+            photos.to_string_lossy().into_owned(),
+            other.to_string_lossy().into_owned(),
+        ];
+
+        let mut database = Database::open_in_memory().expect("open database");
+        scan_configured_paths(&mut database, &config)
+            .await
+            .expect("initial configured scan");
+        let bookmark_before = database.get_volume_last_usn(drive).expect("read bookmark");
+        assert!(bookmark_before.is_some());
+
+        // Create a file in sibling Other while daemon is stopped, then run targeted scan on Photos.
+        fs::write(other.join("created_offline.txt"), b"offline").expect("write sibling file");
+        scan_single_path(&mut database, &photos, &config)
+            .await
+            .expect("targeted scan of Photos");
+
+        assert_eq!(
+            database
+                .get_volume_last_usn(drive)
+                .expect("read bookmark after targeted scan"),
+            bookmark_before,
+            "targeted scan of Photos must not advance the drive-wide USN bookmark past Other's offline create"
+        );
+        assert!(
+            database
+                .get_file_by_path(&other.join("existing.txt").to_string_lossy())
+                .expect("query sibling")
+                .is_some()
         );
     }
 
@@ -3133,11 +3359,168 @@ mod test_incremental_ntfs_reconciliation {
             std::time::Duration::from_millis(5),
             &scope,
             true,
-            |_, _| Ok(Vec::new()),
+            |_, _, _| Ok(Vec::new()),
         )
         .unwrap();
 
         assert_eq!(count, 1);
         assert_eq!(indexed_paths(&database), vec!["G:\\Data\\kept.mkv"]);
+    }
+
+    #[test]
+    fn targeted_subtree_scan_preserves_sibling_rows_and_volume_usn_bookmark() {
+        let mut database = seed_volume(&[
+            ("G:\\Data\\stale.mkv", 10, false),
+            ("G:\\Data\\kept.mkv", 11, false),
+            ("G:\\DataBackup\\neighbor.mkv", 20, false),
+            ("G:\\Other\\sibling.mkv", 30, false),
+        ]);
+        let output = NtfsScanOutput {
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: vec![
+                make_entry(0, "G:\\Data\\kept.mkv", 11, false),
+                make_entry(0, "G:\\Data\\added.mkv", 12, false),
+            ],
+            current_usn: Some(CURRENT_USN),
+        };
+        let scope = IndexScope::new(vec!["G:\\Data".into()], Vec::new(), Vec::new());
+
+        let count = apply_mft_scan_output(
+            &mut database,
+            output,
+            "G:\\Data".into(),
+            std::time::Duration::from_millis(5),
+            &scope,
+            false,
+            |_, _, _| anyhow::bail!("journal expired"),
+        )
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(
+            indexed_paths(&database),
+            vec![
+                "G:\\DataBackup\\neighbor.mkv",
+                "G:\\Data\\added.mkv",
+                "G:\\Data\\kept.mkv",
+                "G:\\Other\\sibling.mkv",
+            ]
+        );
+        assert_eq!(
+            database.get_volume_last_usn('G').unwrap(),
+            Some(PREVIOUS_USN),
+            "targeted subtree scan must not advance the drive-wide USN bookmark"
+        );
+    }
+
+    #[test]
+    fn targeted_clean_scan_preserves_sibling_folders_and_volume_usn_bookmark() {
+        let mut database = seed_volume(&[
+            ("G:\\Data\\stale.mkv", 10, false),
+            ("G:\\Data\\kept.mkv", 11, false),
+            ("G:\\DataBackup\\neighbor.mkv", 20, false),
+            ("G:\\Other\\sibling.mkv", 30, false),
+        ]);
+        let output = NtfsScanOutput {
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: vec![make_entry(0, "G:\\Data\\kept.mkv", 11, false)],
+            current_usn: Some(CURRENT_USN),
+        };
+        let scope = IndexScope::new(vec!["G:\\Data".into()], Vec::new(), Vec::new());
+
+        let count = apply_mft_scan_output(
+            &mut database,
+            output,
+            "G:\\Data".into(),
+            std::time::Duration::from_millis(5),
+            &scope,
+            true,
+            |_, _, _| Ok(vec![30]),
+        )
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(
+            indexed_paths(&database),
+            vec![
+                "G:\\DataBackup\\neighbor.mkv",
+                "G:\\Data\\kept.mkv",
+                "G:\\Other\\sibling.mkv",
+            ]
+        );
+        assert_eq!(
+            database.get_volume_last_usn('G').unwrap(),
+            Some(PREVIOUS_USN),
+            "targeted clean scan must not advance the drive-wide USN bookmark"
+        );
+    }
+
+    #[test]
+    fn complete_volume_coverage_evicts_pre_scan_stale_rows_and_advances_bookmark() {
+        let mut database = seed_volume(&[
+            ("G:\\Data\\deleted_before.mkv", 10, false),
+            ("G:\\Data\\kept.mkv", 11, false),
+            ("G:\\Other\\deleted_after_snapshot.mkv", 12, false),
+        ]);
+        let output = NtfsScanOutput {
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: vec![
+                make_entry(0, "G:\\Data\\kept.mkv", 11, false),
+                make_entry(0, "G:\\Other\\deleted_after_snapshot.mkv", 12, false),
+            ],
+            current_usn: Some(CURRENT_USN),
+        };
+        let changes = [
+            make_change(1_500, 10, "deleted_before.mkv", REASON_DELETE, false),
+            make_change(CURRENT_USN, 12, "deleted_after_snapshot.mkv", REASON_DELETE, false),
+            make_change(CURRENT_USN + 10, 99, "later.mkv", REASON_DELETE, false),
+        ];
+        let scope = IndexScope::new(vec!["G:".into()], Vec::new(), Vec::new());
+
+        let count = apply_mft_scan_output_with_coverage(
+            &mut database,
+            output,
+            "G:".into(),
+            std::time::Duration::from_millis(5),
+            &scope,
+            false,
+            &ScanCoverage::VolumeComplete,
+            |_, _, max_usn| {
+                assert_eq!(max_usn, Some(CURRENT_USN));
+                Ok(stale_candidate_references_before(&changes, max_usn))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(
+            indexed_paths(&database),
+            vec!["G:\\Data\\kept.mkv", "G:\\Other\\deleted_after_snapshot.mkv"]
+        );
+        assert_eq!(database.get_volume_last_usn('G').unwrap(), Some(CURRENT_USN));
+    }
+
+    #[test]
+    fn configured_scan_coverage_marks_drive_with_inaccessible_sibling_as_subtree_only() {
+        let result = scan_result(&[("G:\\Photos\\a.jpg", 1, false)]);
+        let partial_context = DriveCoverageContext {
+            inaccessible_drives: HashSet::from(['G']),
+            full_drive_roots: HashSet::new(),
+            covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
+        };
+        assert_eq!(
+            partial_context.coverage_for(&result, false),
+            ScanCoverage::Subtrees(vec!["G:\\Photos".to_string()])
+        );
+
+        let complete_context = DriveCoverageContext {
+            inaccessible_drives: HashSet::new(),
+            full_drive_roots: HashSet::new(),
+            covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
+        };
+        assert_eq!(
+            complete_context.coverage_for(&result, false),
+            ScanCoverage::VolumeComplete
+        );
     }
 }
