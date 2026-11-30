@@ -11,6 +11,7 @@
 use anyhow::{Result, bail};
 
 use crate::layout::{Placement, Region, SortKey, Unit};
+use crate::rank::{is_test_module, item_invokes_macro, unexported_macro_rules_name};
 use crate::source::slice;
 
 /// Text of one unit, ready to be placed in a new order.
@@ -98,13 +99,18 @@ pub fn render_region(source: &str, region: &Region, newline: &str) -> Result<Str
 /// Return an error unless `fixed` is a valid reordering of `original`.
 ///
 /// The fixed text must parse, hold the same number of items, consist of the same non-blank lines,
+/// keep every unexported `macro_rules!` definition ahead of items that invoke it,
 /// and pass the order check.
 ///
 /// # Errors
 /// Returns an error describing the first failed check.
 pub fn verify(original: &str, fixed: &str) -> Result<()> {
-    let item_count = |text: &str| crate::source::with_parsed(text, |file, _| Ok(file.items.len()));
-    if item_count(original)? != item_count(fixed)? {
+    let original_count = crate::source::with_parsed(original, |file, _| Ok(file.items.len()))?;
+    let fixed_count = crate::source::with_parsed(fixed, |file, _| {
+        verify_macro_order(&file.items)?;
+        Ok(file.items.len())
+    })?;
+    if original_count != fixed_count {
         bail!("the reordered text has a different number of items");
     }
     if non_blank_lines(original) != non_blank_lines(fixed) {
@@ -214,6 +220,32 @@ fn non_blank_lines(text: &str) -> Vec<&str> {
         .collect();
     lines.sort_unstable();
     lines
+}
+
+/// Reject any region where an unexported `macro_rules! name` appears after an item invoking `name!`.
+fn verify_macro_order(items: &[syn::Item]) -> Result<()> {
+    let end = items
+        .iter()
+        .position(|item| matches!(item, syn::Item::Mod(module) if is_test_module(module)))
+        .unwrap_or(items.len());
+    let region_items = items.get(..end).unwrap_or(items);
+    for (macro_index, item) in region_items.iter().enumerate() {
+        if let Some(name) = unexported_macro_rules_name(item)
+            && region_items
+                .get(..macro_index)
+                .unwrap_or_default()
+                .iter()
+                .any(|earlier| item_invokes_macro(earlier, &name))
+        {
+            bail!("the reordered text places `macro_rules! {name}` after an item that invokes `{name}!`");
+        }
+        if let syn::Item::Mod(module) = item
+            && let Some((_, nested_items)) = &module.content
+        {
+            verify_macro_order(nested_items)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -375,5 +407,92 @@ mod test_verify {
         assert!(verify("fn a() {}\npub fn b() {}\n", "pub fn c() {}\n\nfn a() {}\n").is_err());
         assert!(verify("fn a() {}\npub fn b() {}\n", "fn a() {}\n").is_err());
         assert!(verify("fn a() {}\npub fn b() {}\n", "fn a() {}\n\npub fn b() {}\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_textually_scoped_macros {
+    use super::verify;
+    use crate::{check_source, fix_source};
+
+    #[test]
+    fn unexported_macro_rules_acts_as_barrier_when_invoked_in_region() {
+        let code = concat!(
+            "fn setup() {}\n\n",
+            "macro_rules! local_value {\n    () => { 42 };\n}\n\n",
+            "fn helper() {}\n\n",
+            "pub fn entry() -> u8 {\n    vec![local_value!()][0]\n}\n",
+        );
+        let fixed = fix_source(code)
+            .expect("fix_source should succeed")
+            .expect("items after barrier should reorder");
+        assert_eq!(
+            fixed,
+            concat!(
+                "fn setup() {}\n\n",
+                "macro_rules! local_value {\n    () => { 42 };\n}\n\n",
+                "pub fn entry() -> u8 {\n    vec![local_value!()][0]\n}\n\n",
+                "fn helper() {}\n",
+            )
+        );
+        assert_eq!(check_source(&fixed).expect("check_source"), Vec::new());
+    }
+
+    #[test]
+    fn constant_invoking_unexported_macro_does_not_move_above_macro_definition() {
+        let code = concat!(
+            "pub struct Header;\n\n",
+            "macro_rules! magic {\n    () => { 7 };\n}\n\n",
+            "const MAGIC: u8 = magic!();\n",
+        );
+        assert_eq!(check_source(code).expect("check_source"), Vec::new());
+        assert_eq!(fix_source(code).expect("fix_source"), None);
+    }
+
+    #[test]
+    fn verify_rejects_unexported_macro_placed_after_its_invocation() {
+        let original = concat!(
+            "macro_rules! local_macro {\n    () => { 1 };\n}\n\n",
+            "pub fn entry() -> u8 {\n    local_macro!()\n}\n",
+        );
+        let invalid_reordering = concat!(
+            "pub fn entry() -> u8 {\n    local_macro!()\n}\n\n",
+            "macro_rules! local_macro {\n    () => { 1 };\n}\n",
+        );
+        let error = verify(original, invalid_reordering).expect_err("must reject macro after invocation");
+        assert!(error.to_string().contains("local_macro"), "{error}");
+    }
+
+    #[test]
+    fn exported_and_test_only_macros_still_follow_previous_item() {
+        let exported = concat!(
+            "fn helper() {\n    exported_macro!();\n}\n\n",
+            "pub fn print_msg() {}\n\n",
+            "#[macro_export]\nmacro_rules! exported_macro {\n    () => {};\n}\n",
+        );
+        assert_eq!(
+            fix_source(exported).expect("fix_source").expect("should move"),
+            concat!(
+                "pub fn print_msg() {}\n\n",
+                "#[macro_export]\nmacro_rules! exported_macro {\n    () => {};\n}\n\n",
+                "fn helper() {\n    exported_macro!();\n}\n",
+            )
+        );
+
+        let test_only = concat!(
+            "fn helper() {}\n\n",
+            "pub fn api() {}\n\n",
+            "macro_rules! test_macro {\n    () => { 1 };\n}\n\n",
+            "#[cfg(test)]\nmod test_macro_call {\n    #[test]\n    fn calls_it() {\n        let _ = test_macro!();\n    }\n}\n",
+        );
+        assert_eq!(
+            fix_source(test_only).expect("fix_source").expect("should move"),
+            concat!(
+                "pub fn api() {}\n\n",
+                "macro_rules! test_macro {\n    () => { 1 };\n}\n\n",
+                "fn helper() {}\n\n",
+                "#[cfg(test)]\nmod test_macro_call {\n    #[test]\n    fn calls_it() {\n        let _ = test_macro!();\n    }\n}\n",
+            )
+        );
     }
 }

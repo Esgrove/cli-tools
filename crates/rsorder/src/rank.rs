@@ -212,6 +212,29 @@ pub fn has_inner_attribute(attributes: &[Attribute]) -> bool {
         .any(|attribute| matches!(attribute.style, syn::AttrStyle::Inner(_)))
 }
 
+/// Return the unraw name of an unexported `macro_rules!` item, or `None` for any other item or `#[macro_export]`.
+pub fn unexported_macro_rules_name(item: &Item) -> Option<String> {
+    let Item::Macro(call) = item else {
+        return None;
+    };
+    if path_name(&call.mac.path) != "macro_rules" {
+        return None;
+    }
+    if call
+        .attrs
+        .iter()
+        .any(|attribute| attribute.path().is_ident("macro_export"))
+    {
+        return None;
+    }
+    call.ident.as_ref().map(ident_name)
+}
+
+/// Return whether `item`'s token stream contains an invocation `macro_name!`.
+pub fn item_invokes_macro(item: &Item, macro_name: &str) -> bool {
+    tokens_invoke_macro(item.to_token_stream(), macro_name)
+}
+
 /// Classify an item-level macro call by what it defines.
 ///
 /// `macro_rules!` follows the item before it, calls that define statics sort with the statics,
@@ -398,6 +421,33 @@ fn compact_tokens(tokens: &impl ToTokens) -> String {
 /// Return the last segment of a path as a string.
 fn path_name(path: &syn::Path) -> String {
     path.segments.last().map_or_default(|segment| segment.ident.to_string())
+}
+
+/// Return the identifier text with any leading `r#` raw prefix removed.
+fn ident_name(ident: &proc_macro2::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").map_or_else(|| raw.clone(), str::to_owned)
+}
+
+/// Scan `tokens` recursively through groups for `Ident == macro_name` immediately followed by `!`.
+fn tokens_invoke_macro(tokens: TokenStream, macro_name: &str) -> bool {
+    let mut iterator = tokens.into_iter().peekable();
+    while let Some(tree) = iterator.next() {
+        match tree {
+            TokenTree::Group(group) => {
+                if tokens_invoke_macro(group.stream(), macro_name) {
+                    return true;
+                }
+            }
+            TokenTree::Ident(ident) if ident_name(&ident) == macro_name => {
+                if matches!(iterator.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

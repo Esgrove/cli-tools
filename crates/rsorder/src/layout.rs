@@ -11,7 +11,10 @@ use std::ops::Range;
 use syn::spanned::Spanned;
 use syn::{ImplItem, Item, ItemImpl, ItemMod};
 
-use crate::rank::{ItemClass, RankClass, classify_impl_item, classify_item, has_inner_attribute, is_test_module};
+use crate::rank::{
+    ItemClass, RankClass, classify_impl_item, classify_item, has_inner_attribute, is_test_module, item_invokes_macro,
+    unexported_macro_rules_name,
+};
 use crate::source::LineIndex;
 
 /// Ordered part of a file, inline module, or inherent impl block.
@@ -75,11 +78,13 @@ pub fn file_region(file: &syn::File, index: &LineIndex<'_>) -> Region {
 fn item_region(items: &[Item], start: usize, end: usize, index: &LineIndex<'_>) -> Region {
     let mut classified = Vec::new();
     let mut region_end = end;
-    for item in items {
+    let mut item_limit = items.len();
+    for (position, item) in items.iter().enumerate() {
         if let Item::Mod(module) = item
             && is_test_module(module)
         {
             region_end = index.range(item.span()).start;
+            item_limit = position;
             break;
         }
         let (class, label) = classify_item(item);
@@ -93,10 +98,12 @@ fn item_region(items: &[Item], start: usize, end: usize, index: &LineIndex<'_>) 
         };
         classified.push((class, unit));
     }
+    let region_items = items.get(..item_limit).unwrap_or(items);
     let type_positions = type_positions(&classified);
     let units = classified
         .into_iter()
-        .map(|(class, mut unit)| {
+        .enumerate()
+        .map(|(item_index, (class, mut unit))| {
             unit.placement = match class {
                 ItemClass::Ranked(class) => Placement::Ranked(SortKey { class, position: 0 }),
                 ItemClass::Impl { type_name } => Placement::Ranked(SortKey {
@@ -106,7 +113,21 @@ fn item_region(items: &[Item], start: usize, end: usize, index: &LineIndex<'_>) 
                         .unwrap_or(usize::MAX),
                 }),
                 ItemClass::Barrier => Placement::Barrier,
-                ItemClass::FollowPrevious => Placement::FollowPrevious,
+                ItemClass::FollowPrevious => {
+                    let invoked_in_region = region_items
+                        .get(item_index)
+                        .and_then(unexported_macro_rules_name)
+                        .is_some_and(|macro_name| {
+                            region_items.iter().enumerate().any(|(other_index, other)| {
+                                other_index != item_index && item_invokes_macro(other, &macro_name)
+                            })
+                        });
+                    if invoked_in_region {
+                        Placement::Barrier
+                    } else {
+                        Placement::FollowPrevious
+                    }
+                }
             };
             unit
         })
