@@ -145,12 +145,16 @@ pub fn preview_file_moves(
 ///
 /// Windows tells file links and directory links apart,
 /// so the new link keeps the kind of the source link and a directory link is removed as a directory.
-pub(crate) fn move_symlink_via_temp(source: &Path, destination: &Path) -> anyhow::Result<()> {
+pub(crate) fn move_symlink_via_temp(
+    source: &Path,
+    destination: &Path,
+    policy: cli_tools_common::OverwritePolicy,
+) -> anyhow::Result<()> {
     let link_target = fs::read_link(source)?;
     let is_directory_link = is_directory_symlink(source);
     let temporary = unique_sibling_path(destination, "dirmove-tmp");
     create_symlink(&link_target, &temporary, is_directory_link)?;
-    if let Err(error) = fs::rename(&temporary, destination) {
+    if let Err(error) = cli_tools_common::safe_rename(&temporary, destination, policy) {
         let _ = remove_symlink(&temporary, is_directory_link);
         return Err(anyhow::Error::new(error).context(format!(
             "Failed to move recreated symlink into place at {}",
@@ -330,7 +334,7 @@ fn move_single_file(
     }
 
     if fs::symlink_metadata(source).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        move_symlink_via_temp(source, destination)?;
+        move_symlink_via_temp(source, destination, policy)?;
         observer.on_progress(expected_size);
         return Ok(());
     }
@@ -345,7 +349,7 @@ fn move_single_file(
         return Err(error);
     }
     observer.on_event(MoveEvent::HashVerified(&source_hash));
-    if let Err(error) = fs::rename(&temporary, destination) {
+    if let Err(error) = cli_tools_common::safe_rename(&temporary, destination, policy) {
         let _ = remove_failed_destination(&temporary);
         return Err(anyhow::Error::new(error).context(format!(
             "Failed to move verified copy into place at {}. Original file preserved.",
@@ -1099,7 +1103,8 @@ mod test_move_single_file {
         tree.dir("destination");
         let destination = tree.join("destination/link");
 
-        move_symlink_via_temp(&source, &destination).expect("the directory link should be recreated");
+        move_symlink_via_temp(&source, &destination, cli_tools_common::OverwritePolicy::Error)
+            .expect("the directory link should be recreated");
 
         assert!(fs::symlink_metadata(&destination).unwrap().file_type().is_symlink());
         assert!(fs::symlink_metadata(&source).is_err());

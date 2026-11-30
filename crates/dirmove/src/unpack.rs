@@ -494,11 +494,16 @@ impl Unpacker {
             touched_directories.insert(source_parent.to_path_buf());
         }
 
-        if let Err(rename_error) = std::fs::rename(source, target) {
+        let policy = if self.overwrite {
+            cli_tools_common::OverwritePolicy::Overwrite
+        } else {
+            cli_tools_common::OverwritePolicy::Error
+        };
+        if let Err(rename_error) = cli_tools_common::safe_rename(source, target, policy) {
             if !crate::mover::is_cross_device_error(&rename_error) {
                 return Err(rename_error.into());
             }
-            copy_file_via_temp_and_remove(source, target)?;
+            copy_file_via_temp_and_remove(source, target, policy)?;
         }
 
         Ok(EntryMove::Moved)
@@ -528,9 +533,13 @@ impl Unpacker {
 impl UnpackObserver for () {}
 
 /// Copy `source` (or recreate it when it is a symlink) through a temporary sibling and remove `source`.
-fn copy_file_via_temp_and_remove(source: &Path, target: &Path) -> Result<()> {
+fn copy_file_via_temp_and_remove(
+    source: &Path,
+    target: &Path,
+    policy: cli_tools_common::OverwritePolicy,
+) -> Result<()> {
     if std::fs::symlink_metadata(source).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return crate::mover::move_symlink_via_temp(source, target);
+        return crate::mover::move_symlink_via_temp(source, target, policy);
     }
 
     let temporary = cli_tools_common::unique_sibling_path(target, "dirmove-tmp");
@@ -538,7 +547,7 @@ fn copy_file_via_temp_and_remove(source: &Path, target: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
-    if let Err(error) = std::fs::rename(&temporary, target) {
+    if let Err(error) = cli_tools_common::safe_rename(&temporary, target, policy) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
@@ -1590,10 +1599,18 @@ mod test_unpack_trees {
             return;
         }
 
-        super::copy_file_via_temp_and_remove(&tree.join("source_link.txt"), &tree.join("dest_link.txt"))
-            .expect("recreate symlink");
-        super::copy_file_via_temp_and_remove(&tree.join("broken_link.txt"), &tree.join("dest_broken.txt"))
-            .expect("recreate broken symlink");
+        super::copy_file_via_temp_and_remove(
+            &tree.join("source_link.txt"),
+            &tree.join("dest_link.txt"),
+            cli_tools_common::OverwritePolicy::Error,
+        )
+        .expect("recreate symlink");
+        super::copy_file_via_temp_and_remove(
+            &tree.join("broken_link.txt"),
+            &tree.join("dest_broken.txt"),
+            cli_tools_common::OverwritePolicy::Error,
+        )
+        .expect("recreate broken symlink");
 
         assert!(
             tree.join("dest_link.txt")
