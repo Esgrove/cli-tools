@@ -114,15 +114,21 @@ fn item_region(items: &[Item], start: usize, end: usize, index: &LineIndex<'_>) 
                 }),
                 ItemClass::Barrier => Placement::Barrier,
                 ItemClass::FollowPrevious => {
-                    let invoked_in_region = region_items
+                    let is_macro_barrier = region_items
                         .get(item_index)
                         .and_then(unexported_macro_rules_name)
                         .is_some_and(|macro_name| {
-                            region_items.iter().enumerate().any(|(other_index, other)| {
+                            let invoked_in_region = region_items.iter().enumerate().any(|(other_index, other)| {
                                 other_index != item_index && item_invokes_macro(other, &macro_name)
-                            })
+                            });
+                            let followed_by_external_mod = region_items
+                                .get(item_index + 1..)
+                                .unwrap_or_default()
+                                .iter()
+                                .any(item_contains_external_mod);
+                            invoked_in_region || followed_by_external_mod
                         });
-                    if invoked_in_region {
+                    if is_macro_barrier {
                         Placement::Barrier
                     } else {
                         Placement::FollowPrevious
@@ -211,6 +217,18 @@ fn impl_unit(member: &ImplItem, index: &LineIndex<'_>) -> Unit {
             Placement::Ranked(SortKey { class, position: 0 })
         }),
         nested: Vec::new(),
+    }
+}
+
+/// Return whether `item` is an external `mod name;` declaration,
+/// or an inline module containing one, whose separate file could invoke a textually scoped macro.
+fn item_contains_external_mod(item: &Item) -> bool {
+    let Item::Mod(module) = item else {
+        return false;
+    };
+    match &module.content {
+        None => true,
+        Some((_, nested_items)) => nested_items.iter().any(item_contains_external_mod),
     }
 }
 

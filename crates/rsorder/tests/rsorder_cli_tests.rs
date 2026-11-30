@@ -253,4 +253,48 @@ mod test_fix_mode {
         assert!(!plain.contains("\x1b["), "{plain:?}");
         assert!(plain.contains("Checked 1 file, no issues found"), "{plain:?}");
     }
+
+    #[test]
+    fn fix_preserves_textual_macro_scope_for_external_module_and_compiles() {
+        let tree = TempTree::new();
+        let lib_rs = tree.file_with(
+            "src/lib.rs",
+            concat!(
+                "fn setup() {}\n\n",
+                "macro_rules! local_value {\n    () => { 7 };\n}\n\n",
+                "fn helper() {}\n\n",
+                "mod consumer;\n\n",
+                "pub fn entry() -> u8 {\n    consumer::VALUE\n}\n",
+            ),
+        );
+        tree.file_with("src/consumer.rs", "pub const VALUE: u8 = local_value!();\n");
+        let out_dir = tree.dir("out");
+
+        let compile = || {
+            Command::new("rustc")
+                .args(["--edition", "2024", "--crate-type", "lib", "--out-dir"])
+                .arg(&out_dir)
+                .arg(&lib_rs)
+                .output()
+                .expect("rustc should run")
+        };
+
+        let before = compile();
+        assert!(before.status.success(), "{}", stderr(&before));
+
+        let fixed = run(tree.path(), &["--fix"]);
+        assert_eq!(fixed.status.code(), Some(0), "{}", stderr(&fixed));
+        let rewritten = tree.read("src/lib.rs");
+        assert!(
+            rewritten.find("macro_rules! local_value").unwrap() < rewritten.find("mod consumer;").unwrap(),
+            "mod consumer must stay after macro_rules!:\n{rewritten}"
+        );
+        assert!(
+            rewritten.find("pub fn entry").unwrap() < rewritten.find("fn helper").unwrap(),
+            "unrelated sortable items after the macro should still sort:\n{rewritten}"
+        );
+
+        let after = compile();
+        assert!(after.status.success(), "{}", stderr(&after));
+    }
 }

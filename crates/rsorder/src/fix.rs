@@ -495,4 +495,37 @@ mod test_textually_scoped_macros {
             )
         );
     }
+
+    #[test]
+    fn external_mod_and_nested_external_mod_stay_after_unexported_macro_rules() {
+        let direct = concat!(
+            "fn setup() {}\n\n",
+            "macro_rules! local_value {\n    () => { 7 };\n}\n\n",
+            "fn helper() {}\n\n",
+            "mod consumer;\n\n",
+            "pub fn entry() {}\n",
+        );
+        let fixed = fix_source(direct)
+            .expect("fix_source should succeed")
+            .expect("items after macro barrier should reorder");
+        assert_eq!(
+            fixed,
+            concat!(
+                "fn setup() {}\n\n",
+                "macro_rules! local_value {\n    () => { 7 };\n}\n\n",
+                "mod consumer;\n\n",
+                "pub fn entry() {}\n\n",
+                "fn helper() {}\n",
+            )
+        );
+        assert_eq!(check_source(&fixed).expect("check_source"), Vec::new());
+
+        let nested = concat!(
+            "fn setup() {}\n\n",
+            "macro_rules! local_value {\n    () => { 7 };\n}\n\n",
+            "mod wrapper {\n    mod consumer;\n}\n",
+        );
+        assert_eq!(check_source(nested).expect("check_source"), Vec::new());
+        assert_eq!(fix_source(nested).expect("fix_source"), None);
+    }
 }
