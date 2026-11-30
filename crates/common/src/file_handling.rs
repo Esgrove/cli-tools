@@ -22,7 +22,7 @@ pub use path_change::PathChange;
 pub use progress_copy::CopyProgress;
 
 /// Mask of the 48-bit MFT record number in an NTFS file reference, without the 16-bit sequence number.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const FILE_REFERENCE_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Planned destination paths for one batch of renames or moves.
@@ -189,7 +189,7 @@ pub fn directory_is_case_sensitive(directory: &Path) -> io::Result<bool> {
 /// or if the target is a different existing entry and the policy is [`OverwritePolicy::Error`],
 /// or the policy is [`OverwritePolicy::Overwrite`] and the target is a directory.
 pub fn safe_rename(source: &Path, target: &Path, policy: OverwritePolicy) -> io::Result<RenameOutcome> {
-    let _source_metadata = fs::symlink_metadata(source)?;
+    let source_metadata = fs::symlink_metadata(source)?;
 
     if source == target {
         return Ok(RenameOutcome::Unchanged);
@@ -224,8 +224,11 @@ pub fn safe_rename(source: &Path, target: &Path, policy: OverwritePolicy) -> io:
                 // while keeping the inode alive through the target entry.
                 if same_entry_metadata_without_following(source, target).is_some_and(|(is_directory, _)| !is_directory)
                 {
-                    fs::remove_file(source)?;
+                    remove_file_or_symlink(source)?;
                     return Ok(RenameOutcome::Renamed);
+                }
+                if should_remove_target_before_overwrite(&source_metadata, &target_metadata) {
+                    remove_existing_target(target, &target_metadata)?;
                 }
             }
         }
@@ -321,10 +324,12 @@ pub fn move_file_by_copy(
         drop(temp_file);
         let _ = fs::remove_file(&temp_path);
         let mut visited = HashSet::new();
-        copy_symlink(source, &temp_path, &mut visited)?;
-        let publish_result = publish_copy(&temp_path, source, destination, policy);
+        let publish_result = (|| -> io::Result<MoveResult> {
+            copy_symlink(source, &temp_path, &mut visited)?;
+            publish_copy(&temp_path, source, destination, policy)
+        })();
         if publish_result.is_err() {
-            let _ = fs::remove_file(&temp_path);
+            remove_staging_path(&temp_path);
         }
         return publish_result;
     }
@@ -339,7 +344,7 @@ pub fn move_file_by_copy(
         publish_copy(&temp_path, source, destination, policy)
     })();
     if copy_result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+        remove_staging_path(&temp_path);
     }
     copy_result
 }
@@ -546,9 +551,7 @@ pub fn unique_sibling_path(path: &Path, extension: &str) -> PathBuf {
 pub fn file_reference(path: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
-        windows_file_identity(path, false).map(|((_, index_high, index_low), _)| {
-            ((u64::from(index_high) << 32) | u64::from(index_low)) & FILE_REFERENCE_MASK
-        })
+        windows_file_identity(path, false).and_then(|(id, _)| windows_file_reference(id))
     }
     #[cfg(not(windows))]
     {
@@ -608,12 +611,86 @@ fn publish_copy(
 ) -> io::Result<MoveResult> {
     match safe_rename(temp_path, destination, policy)? {
         RenameOutcome::SkippedExisting => {
-            let _ = fs::remove_file(temp_path);
+            remove_staging_path(temp_path);
             Ok(MoveResult::SkippedExisting)
         }
         RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => {
-            fs::remove_file(source)?;
+            remove_file_or_symlink(source)?;
             Ok(MoveResult::CopiedAndRemoved)
+        }
+    }
+}
+
+/// Return whether an existing non-directory `target` must be unlinked before `fs::rename(source, target)`.
+fn should_remove_target_before_overwrite(source_metadata: &fs::Metadata, target_metadata: &fs::Metadata) -> bool {
+    if source_metadata.is_dir() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+
+        if source_metadata.file_type().is_symlink_dir() || target_metadata.file_type().is_symlink_dir() {
+            return true;
+        }
+        if !target_metadata.file_type().is_symlink() && target_metadata.permissions().readonly() {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = target_metadata;
+    false
+}
+
+/// Remove a non-directory `target` before replacing it when the platform `rename` cannot overwrite it directly.
+fn remove_existing_target(target: &Path, target_metadata: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    if !target_metadata.file_type().is_symlink() && target_metadata.permissions().readonly() {
+        let mut writable = target_metadata.permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "clearing the read-only flag is intended here"
+        )]
+        writable.set_readonly(false);
+        fs::set_permissions(target, writable)?;
+    }
+    #[cfg(not(windows))]
+    let _ = target_metadata;
+    remove_file_or_symlink(target)
+}
+
+/// Remove a regular file or symbolic link without following it.
+///
+/// Windows represents directory symlinks as directory reparse points that must be unlinked with `remove_dir`
+/// rather than `remove_file`.
+fn remove_file_or_symlink(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+
+        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
+/// Remove a temporary staging file, symlink, or directory on rollback or skip.
+fn remove_staging_path(path: &Path) {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let mut permissions = metadata.permissions();
+            if !metadata.file_type().is_symlink() && permissions.readonly() {
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "clearing the read-only flag is intended here"
+                )]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(path, permissions);
+            }
+            let _ = remove_file_or_symlink(path);
         }
     }
 }
@@ -695,40 +772,7 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
     let modified = metadata.modified()?;
     let permissions = metadata.permissions();
 
-    let target_existed = fs::symlink_metadata(target).is_ok();
-    if target_existed
-        && let Ok(target_meta) = fs::metadata(target)
-        && target_meta.permissions().readonly()
-        && !paths_refer_to_same_file(source, target)
-    {
-        let mut writable = target_meta.permissions();
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "clearing the read-only flag is intended here"
-        )]
-        writable.set_readonly(false);
-        fs::set_permissions(target, writable)?;
-    }
-
-    // Compare the open files before truncating, so a path change cannot invalidate the check.
-    let target_file = fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(target)?;
-    #[cfg(unix)]
-    let same_file = same_unix_file_identity(&metadata, &target_file.metadata()?);
-    #[cfg(windows)]
-    let same_file = {
-        use std::os::windows::io::AsRawHandle;
-
-        let (source_id, _) = windows_file_information(source_file.as_raw_handle())?;
-        let (target_id, _) = windows_file_information(target_file.as_raw_handle())?;
-        source_id != (0, 0, 0) && source_id == target_id
-    };
-    #[cfg(not(any(unix, windows)))]
-    let same_file = paths_refer_to_same_file(source, target);
-    if same_file {
+    if paths_refer_to_same_file(source, target) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -738,14 +782,56 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
             ),
         ));
     }
-    // An existing target is replaced only once the copy is complete,
-    // so a failed or stopped copy leaves its previous content in place.
+
+    let target_existed = match fs::symlink_metadata(target) {
+        Ok(target_meta) if target_meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("Cannot copy file onto existing directory: {}", target.display()),
+            ));
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    };
+
+    // An existing target (including a dangling symlink) is staged through a sibling temporary file
+    // without opening or mutating the target before the copy finishes.
     let (mut written_file, temporary_path) = if target_existed {
-        drop(target_file);
         let (temporary_file, temporary_path) = create_unique_sibling_file(target, "copy-tmp", None)?;
         (temporary_file, Some(temporary_path))
     } else {
-        (target_file, None)
+        match fs::OpenOptions::new().write(true).create_new(true).open(target) {
+            Ok(target_file) => {
+                #[cfg(unix)]
+                let same_file = same_unix_file_identity(&metadata, &target_file.metadata()?);
+                #[cfg(windows)]
+                let same_file = {
+                    use std::os::windows::io::AsRawHandle;
+
+                    let (source_id, _) = windows_file_information(source_file.as_raw_handle())?;
+                    let (target_id, _) = windows_file_information(target_file.as_raw_handle())?;
+                    same_windows_file_id(source_id, target_id)
+                };
+                #[cfg(not(any(unix, windows)))]
+                let same_file = paths_refer_to_same_file(source, target);
+                if same_file {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Cannot copy {} onto the same file at {}",
+                            source.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+                (target_file, None)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let (temporary_file, temporary_path) = create_unique_sibling_file(target, "copy-tmp", None)?;
+                (temporary_file, Some(temporary_path))
+            }
+            Err(error) => return Err(error),
+        }
     };
     let written_path = temporary_path.as_deref().unwrap_or(target);
 
@@ -762,14 +848,62 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
     let published = copy_result.and_then(|bytes| {
         fs::set_permissions(written_path, permissions)?;
         if let Some(temporary_path) = &temporary_path {
-            fs::rename(temporary_path, target)?;
+            replace_target_with_staged_copy(temporary_path, target)?;
         }
         Ok(bytes)
     });
     if published.is_err() {
-        let _ = fs::remove_file(written_path);
+        remove_staging_path(written_path);
     }
     published
+}
+
+/// Rename a completed `.copy-tmp` file over `target`, clearing read-only permissions on a non-symlink target only right
+/// before the rename and restoring them if the rename fails.
+fn replace_target_with_staged_copy(temporary_path: &Path, target: &Path) -> io::Result<()> {
+    let mut restored_permissions = None;
+    if let Ok(target_meta) = fs::symlink_metadata(target) {
+        if target_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("Cannot copy file onto existing directory: {}", target.display()),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+
+            if target_meta.file_type().is_symlink_dir() {
+                fs::remove_dir(target)?;
+            }
+        }
+        if !target_meta.file_type().is_symlink() && target_meta.permissions().readonly() {
+            let original = target_meta.permissions();
+            let mut writable = original.clone();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "clearing the read-only flag is intended here"
+            )]
+            writable.set_readonly(false);
+            #[cfg(windows)]
+            {
+                fs::set_permissions(target, writable)?;
+                restored_permissions = Some(original);
+            }
+            #[cfg(not(windows))]
+            if fs::set_permissions(target, writable).is_ok() {
+                restored_permissions = Some(original);
+            }
+        }
+    }
+
+    if let Err(error) = fs::rename(temporary_path, target) {
+        if let Some(original) = restored_permissions {
+            let _ = fs::set_permissions(target, original);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Recreate a symbolic link at the target.
@@ -990,7 +1124,7 @@ fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u3
 
         let information = windows_file_information(handle);
         _ = CloseHandle(handle);
-        information.ok().filter(|(id, _)| *id != (0, 0, 0))
+        information.ok().filter(|(id, _)| has_valid_windows_file_id(*id))
     }
 }
 
@@ -1030,6 +1164,34 @@ fn paths_refer_to_same_file_by_canonical_path(left: &Path, right: &Path) -> bool
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+/// Return whether a Windows `(volume_serial, index_high, index_low)` tuple carries a non-zero file index.
+///
+/// Some Windows network redirectors
+/// and virtual filesystems return a non-zero volume serial number with a zero file index,
+/// which must not collapse distinct files into one identity.
+#[cfg(any(windows, test))]
+const fn has_valid_windows_file_id(id: (u32, u32, u32)) -> bool {
+    let (_, index_high, index_low) = id;
+    index_high != 0 || index_low != 0
+}
+
+/// Compare two Windows `(volume_serial, index_high, index_low)` tuples when both carry usable file indices.
+#[cfg(any(windows, test))]
+fn same_windows_file_id(left: (u32, u32, u32), right: (u32, u32, u32)) -> bool {
+    has_valid_windows_file_id(left) && left == right
+}
+
+/// Extract the 48-bit NTFS file reference from a Windows `(volume_serial, index_high, index_low)` tuple.
+#[cfg(any(windows, test))]
+fn windows_file_reference(id: (u32, u32, u32)) -> Option<u64> {
+    if !has_valid_windows_file_id(id) {
+        return None;
+    }
+    let (_, index_high, index_low) = id;
+    let reference = ((u64::from(index_high) << 32) | u64::from(index_low)) & FILE_REFERENCE_MASK;
+    (reference != 0).then_some(reference)
 }
 
 #[cfg(test)]
@@ -1529,6 +1691,75 @@ mod test_move_file_by_copy {
         assert_eq!(calls.get(), 0);
         assert_eq!(tree.read("target/notes.txt"), "contents");
     }
+
+    #[test]
+    fn publishing_staged_directory_over_appeared_destination_cleans_up_staging() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/link_placeholder", "source");
+        tree.file_with("target/link.move-tmp/nested.txt", "staged");
+        let staged_dir = tree.join("target/link.move-tmp");
+        let destination = tree.file_with("target/link", "appeared meanwhile");
+
+        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Skip).unwrap();
+
+        assert_eq!(result, MoveResult::SkippedExisting);
+        assert!(!staged_dir.exists(), "staged directory should be removed");
+        assert_eq!(tree.read("target/link"), "appeared meanwhile");
+    }
+
+    #[test]
+    fn publishing_staged_directory_with_overwrite_replaces_existing_file() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/link_placeholder", "source");
+        tree.file_with("target/link.move-tmp/nested.txt", "staged");
+        let staged_dir = tree.join("target/link.move-tmp");
+        let destination = tree.file_with("target/link", "old file");
+
+        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Overwrite).unwrap();
+
+        assert_eq!(result, MoveResult::CopiedAndRemoved);
+        assert!(!source.exists());
+        assert!(!staged_dir.exists());
+        assert_eq!(tree.read("target/link/nested.txt"), "staged");
+    }
+
+    #[test]
+    fn failed_directory_publish_cleans_up_staging_directory() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/link_placeholder", "source");
+        tree.file_with("target/link.move-tmp/nested.txt", "staged");
+        let staged_dir = tree.join("target/link.move-tmp");
+        let destination = tree.file_with("target/link", "existing");
+
+        let error = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Error).unwrap_err();
+        remove_staging_path(&staged_dir);
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            !staged_dir.exists(),
+            "failed publish cleanup must remove staged directory"
+        );
+        assert_eq!(tree.read("source/link_placeholder"), "source");
+        assert_eq!(tree.read("target/link"), "existing");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moves_directory_symlink_by_copy_and_removes_source_link() {
+        let tree = TempTree::new();
+        tree.file_with("real/episode.mkv", "video");
+        let Some(source_link) = tree.try_symlink("real", "source/show_link") else {
+            return;
+        };
+        let destination = tree.dir("target").join("show_link");
+
+        let result = move_file_by_copy(&source_link, &destination, OverwritePolicy::Error, None, None).unwrap();
+
+        assert_eq!(result, MoveResult::CopiedAndRemoved);
+        assert!(fs::symlink_metadata(&source_link).is_err());
+        assert_eq!(tree.read("real/episode.mkv"), "video");
+        assert_eq!(tree.read("target/show_link/episode.mkv"), "video");
+    }
 }
 
 #[cfg(test)]
@@ -1612,6 +1843,140 @@ mod test_copy_file_with_times {
         assert_eq!(copy_file_with_times(&source, &target).unwrap(), 3);
         assert_eq!(tree.read("source.txt"), "new");
         assert_eq!(tree.read("target.txt"), "new");
+    }
+
+    #[test]
+    fn refuses_to_copy_a_read_only_file_onto_itself_with_invalid_input() {
+        let tree = TempTree::new();
+        let readonly = tree.file_with("readonly.txt", "locked");
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).unwrap();
+
+        let error = copy_file_with_times(&readonly, &readonly).unwrap_err();
+
+        let mut writable = fs::metadata(&readonly).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "restoring write permission so temporary directory cleanup succeeds"
+        )]
+        writable.set_readonly(false);
+        let _ = fs::set_permissions(&readonly, writable);
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(tree.read("readonly.txt"), "locked");
+    }
+
+    #[test]
+    fn replaces_dangling_symlink_target_without_creating_referent() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "copied");
+        tree.dir("referent_dir");
+        let Some(dangling_in_existing_dir) = tree.try_symlink("referent_dir/should_not_exist.txt", "dangling.txt")
+        else {
+            return;
+        };
+        let Some(dangling_in_missing_dir) = tree.try_symlink("missing_dir/missing.txt", "broken.txt") else {
+            return;
+        };
+
+        copy_file_with_times(&source, &dangling_in_existing_dir).unwrap();
+        copy_file_with_times(&source, &dangling_in_missing_dir).unwrap();
+
+        assert!(!fs::symlink_metadata(&dangling_in_existing_dir).unwrap().is_symlink());
+        assert_eq!(tree.read("dangling.txt"), "copied");
+        assert!(!tree.exists("referent_dir/should_not_exist.txt"));
+        assert!(!fs::symlink_metadata(&dangling_in_missing_dir).unwrap().is_symlink());
+        assert_eq!(tree.read("broken.txt"), "copied");
+    }
+
+    #[test]
+    fn replaces_symlink_to_read_only_file_without_mutating_referent() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "replacement");
+        let protected = tree.file_with("protected.txt", "keep");
+        let mut permissions = fs::metadata(&protected).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&protected, permissions).unwrap();
+        let Some(link_target) = tree.try_symlink("protected.txt", "target_link.txt") else {
+            let mut writable = fs::metadata(&protected).unwrap().permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "restoring write permission so temporary directory cleanup succeeds"
+            )]
+            writable.set_readonly(false);
+            let _ = fs::set_permissions(&protected, writable);
+            return;
+        };
+
+        copy_file_with_times(&source, &link_target).unwrap();
+
+        let protected_readonly = fs::metadata(&protected).unwrap().permissions().readonly();
+        let mut writable = fs::metadata(&protected).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "restoring write permission so temporary directory cleanup succeeds"
+        )]
+        writable.set_readonly(false);
+        let _ = fs::set_permissions(&protected, writable);
+
+        assert!(protected_readonly, "referent file must stay read-only");
+        assert_eq!(tree.read("protected.txt"), "keep");
+        assert!(!fs::symlink_metadata(&link_target).unwrap().is_symlink());
+        assert_eq!(tree.read("target_link.txt"), "replacement");
+    }
+
+    #[test]
+    fn stopped_copy_preserves_read_only_permissions_on_existing_target() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", vec![7_u8; 3 * 1024 * 1024]);
+        let target = tree.file_with("target.bin", "keep");
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target, permissions).unwrap();
+
+        let error = copy_file_with_times_reporting(&source, &target, Some(&|_| false)).unwrap_err();
+
+        let target_readonly = fs::metadata(&target).unwrap().permissions().readonly();
+        let mut writable = fs::metadata(&target).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "restoring write permission so temporary directory cleanup succeeds"
+        )]
+        writable.set_readonly(false);
+        let _ = fs::set_permissions(&target, writable);
+
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(target_readonly, "existing target must remain read-only on failed copy");
+        assert_eq!(tree.read("target.bin"), "keep");
+    }
+
+    #[test]
+    fn failed_staged_rename_restores_read_only_permissions_on_target() {
+        let tree = TempTree::new();
+        let missing_temporary = tree.join("missing.copy-tmp");
+        let target = tree.file_with("target.txt", "keep");
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target, permissions).unwrap();
+
+        let error = replace_target_with_staged_copy(&missing_temporary, &target).unwrap_err();
+
+        let target_readonly = fs::metadata(&target).unwrap().permissions().readonly();
+        let mut writable = fs::metadata(&target).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "restoring write permission so temporary directory cleanup succeeds"
+        )]
+        writable.set_readonly(false);
+        let _ = fs::set_permissions(&target, writable);
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            target_readonly,
+            "failed rename must restore target read-only permissions"
+        );
+        assert_eq!(tree.read("target.txt"), "keep");
     }
 }
 
@@ -1836,6 +2201,22 @@ mod test_file_reference {
     fn missing_path_has_no_reference() {
         let tree = TempTree::new();
         assert_eq!(file_reference(&tree.join("missing.mp4")), None);
+    }
+
+    #[test]
+    fn zero_file_index_with_nonzero_volume_serial_is_rejected() {
+        assert!(!has_valid_windows_file_id((0, 0, 0)));
+        assert!(!has_valid_windows_file_id((0xABCD_1234, 0, 0)));
+        assert!(!same_windows_file_id((0xABCD_1234, 0, 0), (0xABCD_1234, 0, 0)));
+        assert_eq!(windows_file_reference((0xABCD_1234, 0, 0)), None);
+
+        assert!(has_valid_windows_file_id((0xABCD_1234, 0, 42)));
+        assert!(has_valid_windows_file_id((0xABCD_1234, 1, 0)));
+        assert!(same_windows_file_id((0xABCD_1234, 0, 42), (0xABCD_1234, 0, 42)));
+        assert_eq!(
+            windows_file_reference((0xABCD_1234, 0x0005_0001, 2)),
+            Some((1_u64 << 32) | 2)
+        );
     }
 
     #[test]
