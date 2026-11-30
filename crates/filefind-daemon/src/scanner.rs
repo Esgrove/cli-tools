@@ -36,6 +36,17 @@ use crate::pruner::prune_multiple_volumes;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::scan_directory_with_scope;
 
+/// Outcome of scanning all configured roots, distinguishing unavailable roots from failed scan tasks.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfiguredScanOutcome {
+    /// Total number of entries indexed across all successful roots.
+    pub total_entries: usize,
+    /// Configured roots that could not be accessed when the scan started.
+    pub inaccessible_paths: Vec<String>,
+    /// Number of accessible scan tasks that failed.
+    pub failed_tasks: usize,
+}
+
 /// Output of a synchronous NTFS MFT scan before database ingestion.
 struct NtfsScanOutput {
     /// Volume metadata read from the NTFS volume.
@@ -77,6 +88,20 @@ enum ScanResult {
     },
     /// Scan failed.
     Failed { label: String, error: String },
+}
+
+impl ConfiguredScanOutcome {
+    /// Whether any configured root was inaccessible or any scan task failed.
+    #[must_use]
+    pub const fn has_failures(&self) -> bool {
+        !self.inaccessible_paths.is_empty() || self.failed_tasks > 0
+    }
+
+    /// Whether any accessible scan task failed.
+    #[must_use]
+    pub const fn has_task_failures(&self) -> bool {
+        self.failed_tasks > 0
+    }
 }
 
 impl CategorizedPaths {
@@ -124,6 +149,21 @@ pub async fn run_scan(path: Option<PathBuf>, config: &Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Run a configured scan for the daemon and return a structured outcome
+/// so unavailable roots can be retried without stalling live updates on healthy roots.
+///
+/// # Errors
+/// Returns an error if the database cannot be opened or if no configured root is accessible.
+pub async fn run_configured_scan(config: &Config) -> Result<ConfiguredScanOutcome> {
+    let database_path = config.database_path();
+    if let Some(parent) = database_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut database = Database::open(&database_path)?;
+    debug!("Database: {}", database_path.display());
+    scan_configured_paths_outcome(&mut database, config).await
 }
 
 /// Scan a single path, automatically detecting the appropriate scanning strategy.
@@ -256,100 +296,12 @@ pub fn validate_configured_roots(config: &Config) -> Result<()> {
 /// * `database` - Database to store entries in
 /// * `config` - Configuration settings
 pub async fn scan_configured_paths(database: &mut Database, config: &Config) -> Result<()> {
-    validate_configured_roots(config)?;
-    let clean_scan = should_clean_scan(database, config)?;
-    let total_start = Instant::now();
-
-    let Some(categorized) = collect_paths_to_scan(config) else {
-        anyhow::bail!(
-            "No accessible index paths found. Check [daemon].paths in {}",
-            Config::expected_config_path().display()
-        );
-    };
-
-    let inaccessible_count = categorized.inaccessible_paths.len();
-
-    let total_tasks = categorized.task_count();
-    if total_tasks == 1 {
-        info!("Scanning 1 path...");
-    } else {
-        info!("Scanning {} paths...", total_tasks);
+    let outcome = scan_configured_paths_outcome(database, config).await?;
+    let failed_paths = outcome.inaccessible_paths.len() + outcome.failed_tasks;
+    if failed_paths > 0 {
+        anyhow::bail!("{failed_paths} scan path(s) failed; other paths were indexed");
     }
-
-    let scope = Arc::new(IndexScope::from_daemon_config(&config.daemon));
-
-    // Track which volumes need pruning (non-NTFS volumes in incremental mode)
-    let mut non_ntfs_volume_ids: Vec<i64> = Vec::new();
-    let tasks = spawn_scan_tasks(categorized, &scope);
-
-    // Capture the maximum file ID before processing any results.
-    // This allows the pruner to skip entries that are inserted during this scan.
-    let max_id_before_scan = database.get_max_file_id().unwrap_or_else(|error| {
-        warn!("Failed to get max file ID, pruner will check all entries: {}", error);
-        0
-    });
-    if max_id_before_scan > 0 {
-        debug!("Max file ID before scan: {}", max_id_before_scan);
-    }
-
-    // Process results as they complete using FuturesUnordered
-    let mut futures: FuturesUnordered<_> = tasks.into_iter().collect();
-    let mut total_entries = 0usize;
-    let mut failed_paths = inaccessible_count;
-
-    while let Some(result) = futures.next().await {
-        match result {
-            Ok(scan_results) => {
-                let partial = scan_results
-                    .iter()
-                    .any(|result| matches!(result, ScanResult::Failed { .. }));
-                for scan_result in scan_results {
-                    let non_ntfs_serial = match &scan_result {
-                        ScanResult::Success {
-                            volume_info,
-                            current_usn: None,
-                            ..
-                        } if !clean_scan && !partial => Some(volume_info.serial_number.clone()),
-                        _ => None,
-                    };
-                    match process_scan_result(database, scan_result, clean_scan && !partial) {
-                        Ok(count) => {
-                            total_entries += count;
-                            if let Some(serial) = non_ntfs_serial {
-                                match database.get_volume_by_serial(&serial) {
-                                    Ok(Some(volume)) => non_ntfs_volume_ids.extend(volume.id),
-                                    Ok(None) => {}
-                                    Err(error) => warn!("Could not identify volume to prune {serial}: {error}"),
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            warn!("Scan result could not be indexed: {error:#}");
-                            failed_paths += 1;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                warn!("Scan task failed: {error}");
-                failed_paths += 1;
-            }
-        }
-    }
-
-    // For incremental scan, prune non-NTFS volumes that don't have USN support
-    // Only check entries that existed before this scan started (id <= max_id_before_scan)
-    if !clean_scan && !non_ntfs_volume_ids.is_empty() {
-        info!("Pruning {} non-NTFS volume(s)...", non_ntfs_volume_ids.len());
-        prune_non_ntfs_volumes(
-            database,
-            &non_ntfs_volume_ids,
-            max_id_before_scan,
-            config.daemon.verbose,
-        );
-    }
-
-    report_scan_completion(total_entries, failed_paths, total_start)
+    Ok(())
 }
 
 /// Scan an NTFS volume using the MFT scanner with path filtering.
@@ -412,6 +364,113 @@ pub fn deleted_references(changes: &[UsnChange]) -> Vec<u64> {
     deleted.into_iter().collect()
 }
 
+/// Scan all configured paths or auto-detected NTFS volumes and report unavailable roots separately from task failures.
+async fn scan_configured_paths_outcome(database: &mut Database, config: &Config) -> Result<ConfiguredScanOutcome> {
+    validate_configured_roots(config)?;
+    let clean_scan = should_clean_scan(database, config)?;
+    let total_start = Instant::now();
+
+    let Some(categorized) = collect_paths_to_scan(config) else {
+        anyhow::bail!(
+            "No accessible index paths found. Check [daemon].paths in {}",
+            Config::expected_config_path().display()
+        );
+    };
+
+    let inaccessible_paths = categorized.inaccessible_paths.clone();
+
+    let total_tasks = categorized.task_count();
+    if total_tasks == 1 {
+        info!("Scanning 1 path...");
+    } else {
+        info!("Scanning {} paths...", total_tasks);
+    }
+
+    let scope = Arc::new(IndexScope::from_daemon_config(&config.daemon));
+
+    // Track which volumes need pruning (non-NTFS volumes in incremental mode)
+    let mut non_ntfs_volume_ids: Vec<i64> = Vec::new();
+    let tasks = spawn_scan_tasks(categorized, &scope);
+
+    // Capture the maximum file ID before processing any results.
+    // This allows the pruner to skip entries that are inserted during this scan.
+    let max_id_before_scan = database.get_max_file_id().unwrap_or_else(|error| {
+        warn!("Failed to get max file ID, pruner will check all entries: {}", error);
+        0
+    });
+    if max_id_before_scan > 0 {
+        debug!("Max file ID before scan: {}", max_id_before_scan);
+    }
+
+    // Process results as they complete using FuturesUnordered
+    let mut futures: FuturesUnordered<_> = tasks.into_iter().collect();
+    let mut total_entries = 0usize;
+    let mut failed_tasks = 0usize;
+
+    while let Some(result) = futures.next().await {
+        match result {
+            Ok(scan_results) => {
+                let partial = scan_results
+                    .iter()
+                    .any(|result| matches!(result, ScanResult::Failed { .. }));
+                for scan_result in scan_results {
+                    let non_ntfs_serial = match &scan_result {
+                        ScanResult::Success {
+                            volume_info,
+                            current_usn: None,
+                            ..
+                        } if !clean_scan && !partial => Some(volume_info.serial_number.clone()),
+                        _ => None,
+                    };
+                    match process_scan_result(database, scan_result, clean_scan && !partial) {
+                        Ok(count) => {
+                            total_entries += count;
+                            if let Some(serial) = non_ntfs_serial {
+                                match database.get_volume_by_serial(&serial) {
+                                    Ok(Some(volume)) => non_ntfs_volume_ids.extend(volume.id),
+                                    Ok(None) => {}
+                                    Err(error) => warn!("Could not identify volume to prune {serial}: {error}"),
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            warn!("Scan result could not be indexed: {error:#}");
+                            failed_tasks += 1;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                warn!("Scan task failed: {error}");
+                failed_tasks += 1;
+            }
+        }
+    }
+
+    // For incremental scan, prune non-NTFS volumes that don't have USN support
+    // Only check entries that existed before this scan started (id <= max_id_before_scan)
+    if !clean_scan && !non_ntfs_volume_ids.is_empty() {
+        info!("Pruning {} non-NTFS volume(s)...", non_ntfs_volume_ids.len());
+        prune_non_ntfs_volumes(
+            database,
+            &non_ntfs_volume_ids,
+            max_id_before_scan,
+            config.daemon.verbose,
+        );
+    }
+
+    info!(
+        "Scan complete: {} entries in {:.2}s",
+        format_number(total_entries as u64),
+        total_start.elapsed().as_secs_f64()
+    );
+    Ok(ConfiguredScanOutcome {
+        total_entries,
+        inaccessible_paths,
+        failed_tasks,
+    })
+}
+
 /// Scan a directory using the shared [`IndexScope`] and store entries in the database.
 async fn scan_directory_to_db_with_scope(
     database: &mut Database,
@@ -446,18 +505,6 @@ async fn scan_directory_to_db_with_scope(
     database.insert_files_batch(&file_entries)?;
 
     Ok(count)
-}
-
-fn report_scan_completion(total_entries: usize, failed_paths: usize, started: Instant) -> Result<()> {
-    info!(
-        "Scan complete: {} entries in {:.2}s",
-        format_number(total_entries as u64),
-        started.elapsed().as_secs_f64()
-    );
-    if failed_paths > 0 {
-        anyhow::bail!("{failed_paths} scan path(s) failed; other paths were indexed");
-    }
-    Ok(())
 }
 
 async fn scan_local_directories(drive_letter: char, paths: Vec<String>, scope: Arc<IndexScope>) -> Vec<ScanResult> {
