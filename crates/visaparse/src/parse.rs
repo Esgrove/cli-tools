@@ -37,7 +37,7 @@ static RE_ITEM_DATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]{2}\.[0-9]{2}\.").expect("Failed to create regex pattern for item date"));
 
 static RE_TRAILING_SUM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?P<before>\S.*?)\s+)??(?P<sum>-?(?:\d{1,3}(?:[ \u{00a0}]\d{3})+|\d+),\d+)$")
+    Regex::new(r"^(?:(?P<before>\S.*?)\s+)??(?P<sum>-?(?:\d{1,3}(?:[ \u{00a0}\u{202f}]\d{3})+|\d+),\d+)$")
         .expect("Failed to create regex pattern for trailing sum")
 });
 
@@ -493,7 +493,7 @@ fn format_sum(value: &str) -> Result<f64> {
     let parsed = value
         .trim()
         .replace(',', ".")
-        .replace([' ', '\u{00a0}'], "")
+        .replace([' ', '\u{00a0}', '\u{202f}'], "")
         .parse::<f64>()
         .with_context(|| format!("Failed to parse sum as float: {value}"))?;
     if !parsed.is_finite() {
@@ -2326,5 +2326,31 @@ mod test_space_grouped_thousand_sums {
         let (_, large_name, large_sum) = split_item_text("25.05. Osto MERCHANT HELSINKI 1 234 567,89");
         assert_eq!(large_name, "Osto MERCHANT HELSINKI");
         assert_eq!(large_sum, "1 234 567,89");
+    }
+
+    #[test]
+    fn parses_narrow_no_break_space_grouped_amounts_from_xml() {
+        let xml_content = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <InvoiceDate Format=\"CCYYMMDD\">20260301</InvoiceDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>05.02. Osto CAFE  1&#x202F;234,56</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>06.02. Hyvitys REFUND  -1&#x202F;234&#x202F;567,89</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let directory = tempfile::TempDir::new().unwrap();
+        let xml_path = directory.path().join("statement.xml");
+        std::fs::write(&xml_path, xml_content).unwrap();
+
+        let items = parse_files(directory.path(), vec![xml_path], false).expect("XML statement should parse");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "CAFE");
+        assert_f64_eq(items[0].sum, 1234.56);
+        assert_eq!(items[1].name, "HYVITYS REFUND");
+        assert_f64_eq(items[1].sum, -1_234_567.89);
     }
 }
