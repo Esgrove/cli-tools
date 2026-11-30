@@ -134,10 +134,6 @@ pub struct CliConfig {
     #[serde(default)]
     pub case_sensitive: bool,
 
-    /// Show hidden files in results.
-    #[serde(default)]
-    pub show_hidden: bool,
-
     /// Emit OSC 8 terminal hyperlinks so result paths can be opened with a modifier click.
     #[serde(default)]
     pub hyperlinks: HyperlinkMode,
@@ -312,7 +308,6 @@ impl Default for CliConfig {
             max_results: default_max_results(),
             color: true,
             case_sensitive: false,
-            show_hidden: false,
             hyperlinks: HyperlinkMode::default(),
             hyperlink_scheme: default_hyperlink_scheme(),
         }
@@ -448,9 +443,9 @@ const fn default_format() -> OutputFormat {
     OutputFormat::Grouped
 }
 
-/// Default maximum number of results to display.
+/// Default maximum number of results to display (0 means unlimited).
 const fn default_max_results() -> usize {
-    100
+    0
 }
 
 /// Default boolean value for config flags that default to enabled.
@@ -497,7 +492,7 @@ mod tests {
         let config = UserConfig::default();
         assert_eq!(config.daemon.paths, [] as [std::string::String; 0]);
         assert_eq!(config.daemon.scan_interval_seconds, 3600);
-        assert_eq!(config.cli.max_results, 100);
+        assert_eq!(config.cli.max_results, 0);
         assert!(config.cli.color);
         assert_eq!(config.cli.format, OutputFormat::Grouped);
     }
@@ -526,10 +521,9 @@ mod tests {
         let config = CliConfig::default();
 
         assert_eq!(config.format, OutputFormat::Grouped);
-        assert_eq!(config.max_results, 100);
+        assert_eq!(config.max_results, 0);
         assert!(config.color);
         assert!(!config.case_sensitive);
-        assert!(!config.show_hidden);
         assert_eq!(config.hyperlinks, HyperlinkMode::Auto);
         assert_eq!(config.hyperlink_scheme, "file");
     }
@@ -575,7 +569,7 @@ mod tests {
         // Should return default config
         assert_eq!(config.daemon.paths, [] as [std::string::String; 0]);
         assert_eq!(config.daemon.scan_interval_seconds, 3600);
-        assert_eq!(config.cli.max_results, 100);
+        assert_eq!(config.cli.max_results, 0);
     }
 
     #[test]
@@ -638,7 +632,6 @@ format = "grouped"
 max_results = 50
 color = false
 case_sensitive = true
-show_hidden = true
 "#;
 
         temp_file.write_all(config_content.as_bytes()).expect("write config");
@@ -653,7 +646,6 @@ show_hidden = true
         assert_eq!(config.cli.max_results, 50);
         assert!(!config.cli.color);
         assert!(config.cli.case_sensitive);
-        assert!(config.cli.show_hidden);
     }
 
     #[test]
@@ -693,7 +685,7 @@ max_results = 200
         // Should return default config on parse error
         let config = UserConfig::load_from_path(Some(temp_file.path()));
         assert_eq!(config.daemon.paths, [] as [std::string::String; 0]);
-        assert_eq!(config.cli.max_results, 100);
+        assert_eq!(config.cli.max_results, 0);
     }
 
     #[test]
@@ -777,7 +769,7 @@ exclude_patterns = ["*.tmp", "*.bak", "~*"]
 
     #[test]
     fn test_default_max_results_value() {
-        assert_eq!(default_max_results(), 100);
+        assert_eq!(default_max_results(), 0);
     }
 
     #[test]
@@ -1152,5 +1144,32 @@ mod test_strict_config_loading {
         fs::write(&broken, "[daemon\npaths = [").unwrap();
         let error = UserConfig::load_from_path_strict(Some(&broken)).unwrap_err();
         assert!(error.to_string().contains("broken.toml"), "{error:#}");
+    }
+}
+
+#[cfg(test)]
+mod test_cli_config_defaults_and_compatibility {
+    use super::*;
+
+    #[test]
+    fn default_max_results_is_unlimited() {
+        assert_eq!(default_max_results(), 0);
+        assert_eq!(CliConfig::default().max_results, 0);
+        assert_eq!(UserConfig::default().cli.max_results, 0);
+    }
+
+    #[test]
+    fn unknown_legacy_show_hidden_key_is_ignored_when_parsing_toml() {
+        let config: UserConfig = toml::from_str(
+            r"
+[cli]
+show_hidden = true
+color = false
+",
+        )
+        .unwrap();
+
+        assert_eq!(config.cli.max_results, 0);
+        assert!(!config.cli.color);
     }
 }
