@@ -11,6 +11,8 @@ source "$DIR/common.sh"
 
 JOBS_DEFAULT=4
 JOBS="${CARGO_MUTANTS_JOBS:-$JOBS_DEFAULT}"
+JOBSERVER_TASKS_DEFAULT=8
+JOBSERVER_TASKS="${CARGO_MUTANTS_JOBSERVER_TASKS:-$JOBSERVER_TASKS_DEFAULT}"
 OUTPUT_ROOT="target/mutants"
 DIFF_MODE=false
 DIFF_REF=""
@@ -57,6 +59,10 @@ OPTIONS: All options are optional
 
     -j | --jobs <N>
         Number of parallel cargo-mutants workers. Defaults to $JOBS_DEFAULT or CARGO_MUTANTS_JOBS.
+
+    -T | --jobserver-tasks <N>
+        Maximum parallel compiler and test tasks across all workers.
+        Defaults to $JOBSERVER_TASKS_DEFAULT or CARGO_MUTANTS_JOBSERVER_TASKS.
 
     -i | --iterate
         Skip mutants that were already caught in previous runs in the same output directory.
@@ -125,11 +131,18 @@ run_diff_mode() {
     if [ "$LIST_ONLY" = true ]; then
         args+=(--list)
     else
+        local nextest_threads=$((JOBSERVER_TASKS / JOBS))
+        if [ "$nextest_threads" -lt 1 ]; then
+            nextest_threads=1
+        fi
         mkdir -p "$output_dir"
-        args+=(-j "$JOBS" -o "$output_dir")
+        args+=(-j "$JOBS" --jobserver-tasks "$JOBSERVER_TASKS" -o "$output_dir")
         if [ "$ITERATE" = true ]; then
             args+=(--iterate)
         fi
+        print_magenta "Running cargo-mutants on git diff"
+        NEXTEST_TEST_THREADS="$nextest_threads" cargo mutants "${args[@]}"
+        return 0
     fi
 
     print_magenta "Running cargo-mutants on git diff"
@@ -226,14 +239,19 @@ run_target() {
         return 0
     fi
 
+    local nextest_threads=$((JOBSERVER_TASKS / JOBS))
+    if [ "$nextest_threads" -lt 1 ]; then
+        nextest_threads=1
+    fi
+
     mkdir -p "$output_dir"
-    args+=(-j "$JOBS" -o "$output_dir")
+    args+=(-j "$JOBS" --jobserver-tasks "$JOBSERVER_TASKS" -o "$output_dir")
     if [ "$ITERATE" = true ]; then
         args+=(--iterate)
     fi
 
     print_magenta "Running cargo-mutants for target: $target"
-    cargo mutants "${args[@]}"
+    NEXTEST_TEST_THREADS="$nextest_threads" cargo mutants "${args[@]}"
 }
 
 while [ $# -gt 0 ]; do
@@ -261,6 +279,12 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || print_usage_and_exit "Missing value for $1"
             [[ "$2" =~ ^[1-9][0-9]*$ ]] || print_usage_and_exit "$1 needs a positive whole number, got '$2'"
             JOBS="$2"
+            shift
+            ;;
+        -T | --jobserver-tasks)
+            [ $# -ge 2 ] || print_usage_and_exit "Missing value for $1"
+            [[ "$2" =~ ^[1-9][0-9]*$ ]] || print_usage_and_exit "$1 needs a positive whole number, got '$2'"
+            JOBSERVER_TASKS="$2"
             shift
             ;;
         -i | --iterate)
