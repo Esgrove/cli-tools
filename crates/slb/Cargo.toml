@@ -17,6 +17,10 @@ name = "slb"
 path = "src/bin/slb/main.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "slb_cli_tests"
+required-features = ["cli"]
+
 [features]
 default = ["cli"]
 # Dependencies of the slb binary, left out by library users with `default-features = false`.
@@ -51,9 +55,10 @@ walkdir = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-version = { workspace = true }
+criterion = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
-criterion = { workspace = true }
+walkdir = { workspace = true }
 
 [[bench]]
 name = "semantic_line_breaks"

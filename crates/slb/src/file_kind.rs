@@ -70,6 +70,26 @@ pub enum FileKind {
 }
 
 impl FileKind {
+    /// Every supported file kind.
+    pub const ALL: &[Self] = &[
+        Self::Rust,
+        Self::CLike,
+        Self::JavaScript,
+        Self::Go,
+        Self::Groovy,
+        Self::Python,
+        Self::Shell,
+        Self::Toml,
+        Self::Yaml,
+        Self::Dockerfile,
+        Self::Makefile,
+        Self::CMake,
+        Self::Ruby,
+        Self::Sql,
+        Self::Lua,
+        Self::Markdown,
+    ];
+
     /// Detect the file kind from the file extension or well known file name.
     ///
     /// A Jenkins pipeline named like `Jenkinsfile.release` has no extension to go by,
@@ -246,6 +266,12 @@ mod test_file_kind {
         assert!(!FileKind::CMake.supports_trailing_comment_check());
         assert!(!FileKind::Markdown.supports_trailing_comment_check());
         assert!(!FileKind::Lua.supports_trailing_comment_check());
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn all_constant_matches_value_enum_variants() {
+        assert_eq!(FileKind::ALL, FileKind::value_variants());
     }
 }
 

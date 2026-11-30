@@ -69,16 +69,17 @@ impl WidthResolver {
     /// Directories that inherit an `.editorconfig` cache per file so filename globs
     /// such as `[README.md]` vs `[*.md]` resolve independently.
     pub fn resolve(&mut self, file: &Path, kind: FileKind) -> Option<WidthSource> {
-        let key_path = if has_editorconfig_ancestor(file) {
-            file.to_path_buf()
+        let resolved_file = resolve_against_current_dir(file);
+        let key_path = if has_editorconfig_ancestor(&resolved_file) {
+            resolved_file.as_ref().to_path_buf()
         } else {
-            file.parent().map_or_else(PathBuf::new, Path::to_path_buf)
+            resolved_file.parent().map_or_else(PathBuf::new, Path::to_path_buf)
         };
         let key = (key_path, kind);
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
-        let result = discover_width(file, kind);
+        let result = discover_width(&resolved_file, kind);
         self.cache.insert(key, result.clone());
         result
     }
@@ -87,13 +88,7 @@ impl WidthResolver {
 /// Walk up from the file's directory and return the first applicable line width limit.
 #[must_use]
 pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
-    let resolved_file: std::borrow::Cow<'_, Path> = if file.is_absolute() {
-        std::borrow::Cow::Borrowed(file)
-    } else if let Ok(current_dir) = std::env::current_dir() {
-        std::borrow::Cow::Owned(current_dir.join(file))
-    } else {
-        std::borrow::Cow::Borrowed(file)
-    };
+    let resolved_file = resolve_against_current_dir(file);
     let start = resolved_file.parent()?;
     let mut editorconfig_off = false;
     for directory in start.ancestors() {
@@ -121,6 +116,17 @@ pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
         }
     }
     None
+}
+
+/// Resolve a relative file path against the current working directory.
+fn resolve_against_current_dir(file: &Path) -> std::borrow::Cow<'_, Path> {
+    if file.is_absolute() {
+        std::borrow::Cow::Borrowed(file)
+    } else if let Ok(current_dir) = std::env::current_dir() {
+        std::borrow::Cow::Owned(current_dir.join(file))
+    } else {
+        std::borrow::Cow::Borrowed(file)
+    }
 }
 
 /// Whether `file` or any of its ancestor directories contains an `.editorconfig` file.
@@ -941,6 +947,74 @@ mod test_width_resolver {
         assert_eq!(
             resolver.resolve(&readme_md, FileKind::Markdown).map(|s| s.width),
             Some(120)
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_width_resolver_relative_paths {
+    use super::test_helpers::*;
+    use super::*;
+
+    #[test]
+    fn resolves_relative_paths_against_parent_editorconfig_without_poisoning_cache() {
+        const CHILD_ENV: &str = "SLB_WIDTH_RESOLVER_SUBPROCESS_CWD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut readme_first = WidthResolver::new();
+            assert_eq!(
+                readme_first
+                    .resolve(Path::new("README.md"), FileKind::Markdown)
+                    .map(|source| source.width),
+                Some(120)
+            );
+            assert_eq!(
+                readme_first
+                    .resolve(Path::new("NOTES.md"), FileKind::Markdown)
+                    .map(|source| source.width),
+                Some(80)
+            );
+
+            let mut notes_first = WidthResolver::new();
+            assert_eq!(
+                notes_first
+                    .resolve(Path::new("NOTES.md"), FileKind::Markdown)
+                    .map(|source| source.width),
+                Some(80)
+            );
+            assert_eq!(
+                notes_first
+                    .resolve(Path::new("README.md"), FileKind::Markdown)
+                    .map(|source| source.width),
+                Some(120)
+            );
+            return;
+        }
+
+        let root = temp_root();
+        write_file(
+            root.path(),
+            ".editorconfig",
+            "root = true\n\n[*.md]\nmax_line_length = 80\n\n[README.md]\nmax_line_length = 120\n",
+        );
+        let child_dir = root.path().join("sub");
+        std::fs::create_dir_all(&child_dir).expect("create child directory");
+
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .current_dir(&child_dir)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "project_config::test_width_resolver_relative_paths::resolves_relative_paths_against_parent_editorconfig_without_poisoning_cache",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

@@ -17,7 +17,6 @@
 //! and for having no fixable violation left at that fixed point.
 //! Set `PROPTEST_CASES` to run more cases than the default.
 
-use clap::ValueEnum;
 use cli_tools_slb::{FileKind, FormatOptions, RuleSet, ViolationKind, check, format};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
@@ -154,7 +153,7 @@ fn document() -> impl Strategy<Value = String> {
 
 /// Any file kind.
 fn file_kind() -> impl Strategy<Value = FileKind> {
-    prop::sample::select(FileKind::value_variants().to_vec())
+    prop::sample::select(FileKind::ALL.to_vec())
 }
 
 /// Any combination of rules.
