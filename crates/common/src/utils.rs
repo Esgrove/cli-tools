@@ -593,7 +593,7 @@ fn glob_to_regex_source(glob: &str) -> Option<String> {
                 index += 2;
                 continue;
             } else if matches!(character, '[' | ']' | '^' | '&' | '~')
-                || (character == '-' && chars.get(index + 1) == Some(&'-'))
+                || (character == '-' && (at_negated_first || chars.get(index + 1) == Some(&'-')))
             {
                 pattern.push('\\');
                 pattern.push(character);
@@ -860,6 +860,35 @@ mod test_glob_escapes_and_boundaries {
     #[test]
     fn unmatched_closing_brace_is_rejected() {
         assert!(glob_to_regex("foo}.txt").is_none());
+    }
+
+    #[test]
+    fn negated_character_class_with_leading_hyphen_treats_hyphen_as_literal() {
+        let hyphen_zero = glob_to_regex("[!-0]").expect("[!-0] should compile");
+        assert!(!hyphen_zero.is_match("-"));
+        assert!(!hyphen_zero.is_match("0"));
+        assert!(!hyphen_zero.is_match("/"));
+        assert!(hyphen_zero.is_match("."));
+        assert!(hyphen_zero.is_match("a"));
+
+        let hyphen_z = glob_to_regex("[!-z]").expect("[!-z] should compile");
+        assert!(!hyphen_z.is_match("-"));
+        assert!(!hyphen_z.is_match("z"));
+        assert!(!hyphen_z.is_match("/"));
+        assert!(hyphen_z.is_match("a"));
+        assert!(hyphen_z.is_match("0"));
+
+        let hyphen_dot = glob_to_regex("[!-.]").expect("[!-.] should compile");
+        assert!(!hyphen_dot.is_match("-"));
+        assert!(!hyphen_dot.is_match("."));
+        assert!(!hyphen_dot.is_match("/"));
+        assert!(hyphen_dot.is_match("a"));
+
+        let caret_hyphen_dot = glob_to_regex("[^-.]").expect("[^-.] should compile");
+        assert!(!caret_hyphen_dot.is_match("-"));
+        assert!(!caret_hyphen_dot.is_match("."));
+        assert!(!caret_hyphen_dot.is_match("/"));
+        assert!(caret_hyphen_dot.is_match("a"));
     }
 }
 

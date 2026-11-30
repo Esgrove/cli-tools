@@ -118,15 +118,19 @@ proptest! {
     }
 
     #[test]
-    fn reorder_directory_date_starts_with_a_dash_date(name in dated_filename()) {
-        if let Some(reordered) = Date::reorder_directory_date(&name) {
+    fn reorder_directory_date_starts_with_a_dash_date(
+        name in dated_filename(),
+        year_first: bool,
+        swap_year: bool,
+    ) {
+        if let Some(reordered) = Date::reorder_directory_date_with_options(&name, year_first, swap_year) {
             let date = reordered.get(..10).unwrap_or_default();
             prop_assert_eq!(date.split('-').count(), 3, "{} became {}", name, reordered);
         }
     }
 
     #[test]
-    fn reorder_directory_date_never_panics(text in "\\PC{0,60}") {
-        let _ = Date::reorder_directory_date(&text);
+    fn reorder_directory_date_never_panics(text in "\\PC{0,60}", year_first: bool, swap_year: bool) {
+        let _ = Date::reorder_directory_date_with_options(&text, year_first, swap_year);
     }
 }
