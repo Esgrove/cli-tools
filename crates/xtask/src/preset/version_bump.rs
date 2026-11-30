@@ -39,6 +39,21 @@ struct ManifestDocument {
     document: DocumentMut,
 }
 
+/// A single parsed comparator inside a Cargo version requirement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Comparator {
+    /// Comparison operator.
+    op: ReqOp,
+    /// Major component, or `0` for a pure wildcard (`*`).
+    major: u64,
+    /// Optional minor component.
+    minor: Option<u64>,
+    /// Optional patch component.
+    patch: Option<u64>,
+    /// Pre-release label, empty when absent.
+    pre_release: String,
+}
+
 /// The version part a bump increments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BumpLevel {
@@ -48,6 +63,19 @@ pub(super) enum BumpLevel {
     Minor,
     /// Increment the patch version.
     Patch,
+}
+
+/// Comparison operator of a Cargo version requirement comparator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReqOp {
+    Exact,
+    Greater,
+    GreaterEq,
+    Less,
+    LessEq,
+    Tilde,
+    Caret,
+    Any,
 }
 
 impl Version {
@@ -122,6 +150,136 @@ impl ManifestDocument {
     }
 }
 
+impl Comparator {
+    /// Return whether `version` satisfies this comparator under Cargo's semver rules.
+    fn matches(&self, version: &Version) -> bool {
+        match self.op {
+            ReqOp::Any => true,
+            ReqOp::Exact => self.matches_exact(version),
+            ReqOp::Greater => self.matches_greater(version),
+            ReqOp::GreaterEq => self.matches_greater_eq(version),
+            ReqOp::Less => self.matches_less(version),
+            ReqOp::LessEq => self.matches_less_eq(version),
+            ReqOp::Tilde => self.matches_tilde(version),
+            ReqOp::Caret => self.matches_caret(version),
+        }
+    }
+
+    /// Match `=major[.minor[.patch[-pre]]]`.
+    fn matches_exact(&self, version: &Version) -> bool {
+        if version.major != self.major {
+            return false;
+        }
+        if let Some(minor) = self.minor
+            && version.minor != minor
+        {
+            return false;
+        }
+        if let Some(patch) = self.patch
+            && version.patch != patch
+        {
+            return false;
+        }
+        self.pre_release == version.pre_release
+    }
+
+    /// Match `>major[.minor[.patch[-pre]]]`.
+    fn matches_greater(&self, version: &Version) -> bool {
+        if version.major != self.major {
+            return version.major > self.major;
+        }
+        let Some(minor) = self.minor else {
+            return false;
+        };
+        if version.minor != minor {
+            return version.minor > minor;
+        }
+        let Some(patch) = self.patch else {
+            return false;
+        };
+        if version.patch != patch {
+            return version.patch > patch;
+        }
+        compare_pre_release(&version.pre_release, &self.pre_release).is_gt()
+    }
+
+    /// Match `>=major[.minor[.patch[-pre]]]`.
+    fn matches_greater_eq(&self, version: &Version) -> bool {
+        let target = (self.major, self.minor.unwrap_or(0), self.patch.unwrap_or(0));
+        let actual = (version.major, version.minor, version.patch);
+        match actual.cmp(&target) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => compare_pre_release(&version.pre_release, &self.pre_release).is_ge(),
+        }
+    }
+
+    /// Match `<major[.minor[.patch[-pre]]]`.
+    fn matches_less(&self, version: &Version) -> bool {
+        if version.major != self.major {
+            return version.major < self.major;
+        }
+        let Some(minor) = self.minor else {
+            return false;
+        };
+        if version.minor != minor {
+            return version.minor < minor;
+        }
+        let Some(patch) = self.patch else {
+            return false;
+        };
+        if version.patch != patch {
+            return version.patch < patch;
+        }
+        compare_pre_release(&version.pre_release, &self.pre_release).is_lt()
+    }
+
+    /// Match `<=major[.minor[.patch[-pre]]]`.
+    fn matches_less_eq(&self, version: &Version) -> bool {
+        if version.major != self.major {
+            return version.major < self.major;
+        }
+        let Some(minor) = self.minor else {
+            return true;
+        };
+        if version.minor != minor {
+            return version.minor < minor;
+        }
+        let Some(patch) = self.patch else {
+            return true;
+        };
+        if version.patch != patch {
+            return version.patch < patch;
+        }
+        compare_pre_release(&version.pre_release, &self.pre_release).is_le()
+    }
+
+    /// Match `~major[.minor[.patch[-pre]]]`.
+    fn matches_tilde(&self, version: &Version) -> bool {
+        if !self.matches_greater_eq(version) || version.major != self.major {
+            return false;
+        }
+        self.minor.is_none_or(|minor| version.minor == minor)
+    }
+
+    /// Match `^major[.minor[.patch[-pre]]]` (also the bare Cargo default).
+    fn matches_caret(&self, version: &Version) -> bool {
+        if !self.matches_greater_eq(version) {
+            return false;
+        }
+        if self.major > 0 {
+            return version.major == self.major;
+        }
+        let Some(minor) = self.minor else {
+            return version.major == 0;
+        };
+        if minor > 0 {
+            return version.major == 0 && version.minor == minor;
+        }
+        version.major == 0 && version.minor == 0 && self.patch.is_none_or(|patch| version.patch == patch)
+    }
+}
+
 impl BumpLevel {
     /// Lowercase name of the version part.
     pub(super) const fn name(self) -> &'static str {
@@ -188,16 +346,31 @@ pub(super) fn bump_workspace(metadata: &CargoMetadata, level: BumpLevel) -> Resu
         bail!("The workspace has no package or workspace version to bump");
     }
 
-    let mut changed = Vec::new();
+    let mut planned_writes = Vec::new();
     for (path, manifest) in &mut documents {
         update_dependency_requirements(&mut manifest.document, &bumped);
         if let Some(text) = manifest.changed_text() {
-            cli_tools_common::write_atomically(path, text)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-            changed.push(path.clone());
+            planned_writes.push((path.clone(), text));
         }
     }
+
+    let mut changed = Vec::with_capacity(planned_writes.len());
+    for (path, text) in planned_writes {
+        cli_tools_common::write_atomically(&path, text)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+        changed.push(path);
+    }
     Ok(changed)
+}
+
+/// Compare two semver pre-release labels, where an empty label (a release) is greater than any pre-release.
+fn compare_pre_release(left: &str, right: &str) -> std::cmp::Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => left.cmp(right),
+    }
 }
 
 /// The `workspace.package.version` value of the root manifest.
@@ -294,14 +467,31 @@ fn update_dependency_table(dependencies: &mut dyn TableLike, bumped: &BTreeMap<S
     }
 }
 
-/// The requirement `current` pointing at `new_version`, keeping a single comparison operator such as `=` or `~`.
+/// The requirement `current` pointing at `new_version`, keeping a single comparison operator such as `=` or `~`
+/// when the rewritten requirement still accepts `new_version` under Cargo's semver rules.
 ///
 /// Pure wildcards such as `*` stay unchanged, and wildcard segments such as `1.*` keep their wildcards.
 /// The new version keeps the precision of the requirement, so `0.3` becomes `0.4` rather than `0.4.0`,
 /// unless the new version is a pre-release, which needs every part.
-/// A requirement with several comparisons becomes the plain new version.
+/// When rewriting would exclude `new_version` (for example `<2.0.0` or `>1.1`), the original constraint is kept
+/// if it still matches `new_version`, otherwise the plain `new_version` caret requirement is used.
 fn updated_requirement(current: &str, new_version: &str) -> String {
-    let current = current.trim();
+    let trimmed = current.trim();
+    let candidate = proposed_requirement(trimmed, new_version);
+    let Ok(parsed_version) = Version::parse(new_version) else {
+        return candidate;
+    };
+    if requirement_matches_version(&candidate, &parsed_version) {
+        return candidate;
+    }
+    if requirement_matches_version(trimmed, &parsed_version) {
+        return trimmed.to_owned();
+    }
+    new_version.to_owned()
+}
+
+/// Build the style-preserving requirement candidate before checking whether Cargo accepts `new_version` for it.
+fn proposed_requirement(current: &str, new_version: &str) -> String {
     if current.contains(',') {
         return new_version.to_owned();
     }
@@ -336,6 +526,104 @@ fn updated_requirement(current: &str, new_version: &str) -> String {
             .join(".")
     };
     format!("{operator}{version}")
+}
+
+/// Return whether Cargo's semver rules accept `version` for `requirement`.
+fn requirement_matches_version(requirement: &str, version: &Version) -> bool {
+    let trimmed = requirement.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut comparators = Vec::new();
+    for part in trimmed.split(',') {
+        let Some(comparator) = parse_comparator(part) else {
+            return false;
+        };
+        comparators.push(comparator);
+    }
+    if !comparators.iter().all(|comparator| comparator.matches(version)) {
+        return false;
+    }
+    if !version.pre_release.is_empty() {
+        return comparators.iter().any(|comparator| {
+            !comparator.pre_release.is_empty()
+                && comparator.major == version.major
+                && comparator.minor == Some(version.minor)
+                && comparator.patch == Some(version.patch)
+        });
+    }
+    true
+}
+
+/// Parse one comparator of a Cargo semver requirement.
+fn parse_comparator(text: &str) -> Option<Comparator> {
+    let trimmed = text.trim();
+    if trimmed == "*" || trimmed.eq_ignore_ascii_case("x") {
+        return Some(Comparator {
+            op: ReqOp::Any,
+            major: 0,
+            minor: None,
+            patch: None,
+            pre_release: String::new(),
+        });
+    }
+    let (op, rest) = [
+        (">=", ReqOp::GreaterEq),
+        ("<=", ReqOp::LessEq),
+        (">", ReqOp::Greater),
+        ("<", ReqOp::Less),
+        ("=", ReqOp::Exact),
+        ("~", ReqOp::Tilde),
+        ("^", ReqOp::Caret),
+    ]
+    .into_iter()
+    .find_map(|(prefix, op)| trimmed.strip_prefix(prefix).map(|rest| (op, rest)))
+    .unwrap_or((ReqOp::Caret, trimmed));
+    let rest = rest.trim();
+    let without_build = rest.split_once('+').map_or(rest, |(head, _)| head);
+    let (numbers, pre_release) = without_build.split_once('-').unwrap_or((without_build, ""));
+    let parts: Vec<&str> = numbers.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let is_wild = |part: &str| part == "*" || part.eq_ignore_ascii_case("x");
+    let major = parts.first()?.parse::<u64>().ok()?;
+    let minor = match parts.get(1).copied() {
+        None => None,
+        Some(part) if is_wild(part) => {
+            if parts.len() == 3 {
+                return None;
+            }
+            return Some(Comparator {
+                op: ReqOp::Exact,
+                major,
+                minor: None,
+                patch: None,
+                pre_release: String::new(),
+            });
+        }
+        Some(part) => Some(part.parse::<u64>().ok()?),
+    };
+    let patch = match parts.get(2).copied() {
+        None => None,
+        Some(part) if is_wild(part) => {
+            return Some(Comparator {
+                op: ReqOp::Exact,
+                major,
+                minor,
+                patch: None,
+                pre_release: String::new(),
+            });
+        }
+        Some(part) => Some(part.parse::<u64>().ok()?),
+    };
+    Some(Comparator {
+        op,
+        major,
+        minor,
+        patch,
+        pre_release: pre_release.to_owned(),
+    })
 }
 
 /// Replace the string value of `item`, keeping the whitespace and comments around it.
@@ -432,6 +720,15 @@ mod test_updated_requirement {
         assert_eq!(updated_requirement("1.2.*", "1.3.0"), "1.3.*");
         assert_eq!(updated_requirement("=1.*", "2.0.0"), "=2.*");
         assert_eq!(updated_requirement("1.x", "2.3.4"), "2.x");
+    }
+
+    #[test]
+    fn strict_inequalities_never_exclude_the_new_version() {
+        assert_eq!(updated_requirement("<2.0.0", "1.2.4"), "<2.0.0");
+        assert_eq!(updated_requirement("<2.0.0", "2.0.0"), "2.0.0");
+        assert_eq!(updated_requirement(">1.1", "1.2.0"), ">1.1");
+        assert_eq!(updated_requirement(">1.1.0", "1.2.4"), ">1.1.0");
+        assert_eq!(updated_requirement(">1.5.0", "1.2.4"), "1.2.4");
     }
 }
 
@@ -619,6 +916,43 @@ path = "../app"
         assert!(
             updated.contains("major_core = { path = \"crates/core\", package = \"core\", version = \"2.*\" }"),
             "{updated}"
+        );
+    }
+
+    #[test]
+    fn bumped_strict_path_dependency_resolves_offline_with_cargo() {
+        let tree = TempTree::new();
+        tree.file_with(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        );
+        let core_manifest = "[package]\nname = \"core\"\nversion = \"1.2.3\"\nedition = \"2024\"\n";
+        let app_manifest = concat!(
+            "[package]\nname = \"app\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\n",
+            "[dependencies]\ncore = { path = \"../core\", version = \"<2.0.0\" }\n",
+        );
+        tree.file_with("crates/core/src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+        tree.file_with("crates/app/src/lib.rs", "pub fn run() -> u8 { core::answer() }\n");
+        let metadata = CargoMetadata {
+            packages: vec![
+                package(&tree, "core", core_manifest),
+                package(&tree, "app", app_manifest),
+            ],
+            workspace_root: tree.path().display().to_string(),
+        };
+
+        bump_workspace(&metadata, BumpLevel::Patch).unwrap();
+
+        let update = std::process::Command::new("cargo")
+            .args(["metadata", "--offline", "--format-version", "1"])
+            .current_dir(tree.path())
+            .output()
+            .expect("cargo metadata should run");
+        assert!(
+            update.status.success(),
+            "cargo metadata rejected bumped path requirement:\n{}\nmanifest:\n{}",
+            String::from_utf8_lossy(&update.stderr),
+            tree.read("crates/app/Cargo.toml")
         );
     }
 }
