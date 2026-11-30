@@ -1747,3 +1747,245 @@ mod test_moved_directory_exclusions {
         );
     }
 }
+
+#[cfg(test)]
+mod test_index_updates_mutation_gaps {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn apply_simultaneous_file_moves_swaps_indexed_files_and_reports_counts() {
+        let tree = TempTree::new();
+        let root = tree.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                format!("path:{root_str}"),
+                root_str.clone(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        let first = root.join("a.txt");
+        let second = root.join("b.txt");
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "a.txt".to_string(),
+                first.to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "b.txt".to_string(),
+                second.to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+
+        let updater = IndexUpdater {
+            database,
+            scope: IndexScope::new(vec![root_str], Vec::new(), Vec::new()),
+        };
+        let report = updater.apply_simultaneous_file_moves(&[
+            PathChange::moved_file(&first, &second),
+            PathChange::moved_file(&second, &first),
+        ]);
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(report.moved, 2);
+    }
+
+    #[test]
+    fn collect_stored_roots_skips_empty_entries_and_deduplicates() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .upsert_volume(&IndexedVolume::new(
+                "empty".to_string(),
+                String::new(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        database
+            .upsert_volume(&IndexedVolume::new(
+                "vol1".to_string(),
+                "/media/one".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        let updater = IndexUpdater {
+            database,
+            scope: IndexScope::new(
+                vec![String::new(), "/media/two".to_string(), "/media/one".to_string()],
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+        let roots = updater.collect_stored_roots().unwrap();
+        assert_eq!(roots, vec!["/media/two".to_string(), "/media/one".to_string()]);
+    }
+
+    #[test]
+    fn apply_move_treats_indexed_directory_row_as_directory_and_reports_pruned_only_moves_as_removed() {
+        let tree = TempTree::new();
+        let root = tree.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                format!("path:{root_str}"),
+                root_str.clone(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        // Directory row + child moved using a file move hint (`is_directory = false`):
+        // the stored `is_directory = true` flag must still move its subtree.
+        let dir_old = root.join("DirA");
+        let dir_new = root.join("DirB");
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "DirA".to_string(),
+                dir_old.to_string_lossy().into_owned(),
+                true,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "child.txt".to_string(),
+                dir_old.join("child.txt").to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+
+        let updater = IndexUpdater {
+            database,
+            scope: IndexScope::new(vec![root_str], Vec::new(), vec!["*/Pruned/*".to_string()]),
+        };
+
+        let moved_report = updater.apply(&[PathChange::moved_file(&dir_old, &dir_new)]);
+        assert_eq!(moved_report.moved, 1);
+        assert!(
+            updater
+                .database
+                .get_file_by_path(&dir_new.join("child.txt").to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
+
+        // Move a subtree without a parent row so all descendants get pruned under `*/Pruned/*`:
+        // `outcome.moved == 0` and `outcome.pruned > 0` must report `removed == 1`.
+        let orphan_dir = root.join("Orphan");
+        updater
+            .database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "secret.txt".to_string(),
+                orphan_dir.join("secret.txt").to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+        let pruned_report = updater.apply(&[PathChange::moved_directory(&orphan_dir, root.join("Pruned"))]);
+        assert_eq!(pruned_report.moved, 0);
+        assert_eq!(pruned_report.removed, 1);
+
+        // Remove a subtree without a parent row via `apply_removal`.
+        let removable_dir = root.join("Removable");
+        updater
+            .database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "inside.txt".to_string(),
+                removable_dir.join("inside.txt").to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+        let remove_report = updater.apply(&[PathChange::removed_directory(&removable_dir)]);
+        assert_eq!(remove_report.removed, 1);
+        assert_eq!(remove_report.not_indexed, 0);
+    }
+
+    #[test]
+    fn textual_relative_depth_and_destination_resolution_prefer_exact_matches() {
+        assert_eq!(textual_relative_depth("/media", "/media"), 0);
+        assert_eq!(textual_relative_depth("/media/a/b", "/media"), 2);
+        assert_eq!(textual_relative_depth("/media//a", "/media"), 1);
+
+        #[cfg(unix)]
+        {
+            let tree = TempTree::new();
+            let real_dir = tree.path().join("real");
+            let alias_one = tree.path().join("alias_one");
+            let alias_two = tree.path().join("alias_two");
+            std::fs::create_dir(&real_dir).unwrap();
+            symlink(&real_dir, &alias_one).unwrap();
+            symlink(&real_dir, &alias_two).unwrap();
+
+            let real_str = real_dir.to_string_lossy().into_owned();
+            let alias_one_str = alias_one.to_string_lossy().into_owned();
+            let alias_two_str = alias_two.to_string_lossy().into_owned();
+
+            // Exact textual match wins over symlink alias at the same relative depth.
+            let dest = alias_one.join("clip.mp4").to_string_lossy().into_owned();
+            let resolved = resolve_destination_path(&dest, &[real_str, alias_one_str.clone()]);
+            assert_eq!(resolved, dest);
+
+            // Ambiguous aliased entries and subtrees at the same depth return None.
+            let database = Database::open_in_memory().unwrap();
+            let vol_one = database
+                .upsert_volume(&IndexedVolume::new(
+                    "v1".to_string(),
+                    alias_one_str.clone(),
+                    VolumeType::Local,
+                ))
+                .unwrap();
+            let vol_two = database
+                .upsert_volume(&IndexedVolume::new(
+                    "v2".to_string(),
+                    alias_two_str.clone(),
+                    VolumeType::Local,
+                ))
+                .unwrap();
+            for (vol_id, base) in [(vol_one, &alias_one), (vol_two, &alias_two)] {
+                database
+                    .insert_file(&FileEntry::new(
+                        vol_id,
+                        "dup.txt".to_string(),
+                        base.join("sub/dup.txt").to_string_lossy().into_owned(),
+                        false,
+                    ))
+                    .unwrap();
+            }
+            let updater = IndexUpdater {
+                database,
+                scope: IndexScope::new(
+                    vec![alias_one_str.clone(), alias_two_str.clone()],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
+            let roots = vec![alias_one_str, alias_two_str];
+            assert!(
+                updater
+                    .find_indexed_entry(&real_dir.join("sub/dup.txt").to_string_lossy(), &roots)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                updater
+                    .find_indexed_subtree(&real_dir.join("sub").to_string_lossy(), &roots)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
