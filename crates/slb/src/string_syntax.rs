@@ -21,6 +21,7 @@ const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
     python_expressions: false,
     rust_raw_strings: false,
     cpp_raw_strings: false,
+    csharp_verbatim_strings: false,
     dollar_quotes: false,
     bracket_strings: false,
     backslash_escapes: true,
@@ -69,6 +70,8 @@ pub struct StringSyntax {
     pub(super) rust_raw_strings: bool,
     /// Whether C++11 raw strings (`R"delim(...)delim"`) exist.
     pub(super) cpp_raw_strings: bool,
+    /// Whether C# verbatim strings (`@"..."`, `$@"..."`, `@$"..."`) exist.
+    pub(super) csharp_verbatim_strings: bool,
     /// Whether SQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) exist.
     pub(super) dollar_quotes: bool,
     /// Whether Lua/CMake bracket strings (`[[...]]`, `[=[...]=]`) exist.
@@ -158,7 +161,11 @@ impl StringSyntax {
                 b'`'
             },
             if self.heredoc { b'<' } else { b'/' },
-            if self.dollar_quotes { b'$' } else { b'/' },
+            if self.dollar_quotes || self.csharp_verbatim_strings {
+                b'$'
+            } else {
+                b'/'
+            },
             if self.bracket_strings || self.python_expressions {
                 b'['
             } else {
@@ -169,7 +176,13 @@ impl StringSyntax {
             if self.python_expressions { b')' } else { b'/' },
             if self.python_expressions { b'{' } else { b'/' },
             if self.python_expressions { b'}' } else { b'/' },
-            if self.ruby_literals { b'%' } else { b'/' },
+            if self.ruby_literals {
+                b'%'
+            } else if self.csharp_verbatim_strings {
+                b'@'
+            } else {
+                b'/'
+            },
             b'/',
         ]
     }
@@ -184,6 +197,10 @@ pub(super) const fn first_byte_or_slash(text: &str) -> u8 {
 }
 
 /// String syntax for languages the trailing comment scanner supports.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single table mapping every file kind to its string syntax"
+)]
 pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
     let base = BASE_STRING_SYNTAX;
     let hash = HASH_STRING_SYNTAX;
@@ -197,6 +214,11 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         FileKind::CLike => StringSyntax {
             triple_quotes: true,
             cpp_raw_strings: true,
+            ..base
+        },
+        FileKind::CSharp => StringSyntax {
+            triple_quotes: true,
+            csharp_verbatim_strings: true,
             ..base
         },
         FileKind::JavaScript => StringSyntax {

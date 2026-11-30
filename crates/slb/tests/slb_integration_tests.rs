@@ -75,6 +75,11 @@ fn python_docstring_fixture() {
 }
 
 #[test]
+fn csharp_verbatim_strings_fixture() {
+    assert_fixture("csharp_verbatim_strings.in.cs", "csharp_verbatim_strings.out.cs");
+}
+
+#[test]
 fn markdown_document_fixture() {
     assert_fixture("markdown_document.in.md", "markdown_document.out.md");
 }

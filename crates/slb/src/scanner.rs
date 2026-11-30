@@ -27,8 +27,11 @@ const SINGLE_QUOTED_SET: ByteSet = ByteSet::new(b"'\\");
 /// Bytes that can change the state inside a backtick quoted string.
 const BACKTICK_QUOTED_SET: ByteSet = ByteSet::new(b"`\\");
 
-/// Bytes that can change the state inside a Rust raw string.
+/// Bytes that can change the state inside a Rust raw string or plain C# verbatim string.
 const RAW_STRING_SET: ByteSet = ByteSet::new(b"\"");
+
+/// Bytes that can change the state inside an interpolated C# verbatim string (`$@"..."` or `@$"..."`).
+const VERBATIM_INTERPOLATED_SET: ByteSet = ByteSet::new(b"\"{");
 
 /// Bytes that can change the state inside a JavaScript template literal.
 const TEMPLATE_SET: ByteSet = ByteSet::new(b"\\`$");
@@ -100,6 +103,11 @@ pub enum ScanState {
     InTripleQuote(char),
     /// Inside a Rust raw string closed by a quote followed by the given number of hashes.
     InRawString(usize),
+    /// Inside a C# verbatim string (`@"..."`, `$@"..."`, or `@$"..."`).
+    InVerbatimString {
+        /// Whether `{` opens an interpolation expression.
+        interpolated: bool,
+    },
     /// Inside a multi-line string closed by an exact delimiter (C++ raw strings, SQL dollar quotes, Lua/CMake brackets).
     InDelimitedString(String),
     /// Inside a JavaScript template literal.
@@ -351,7 +359,8 @@ const fn significant_set<'a>(state: &ScanState, syntax: &'a StringSyntax) -> Opt
             _ => None,
         },
         ScanState::InEscapedString => Some(&SINGLE_QUOTED_SET),
-        ScanState::InRawString(_) => Some(&RAW_STRING_SET),
+        ScanState::InRawString(_) | ScanState::InVerbatimString { interpolated: false } => Some(&RAW_STRING_SET),
+        ScanState::InVerbatimString { interpolated: true } => Some(&VERBATIM_INTERPOLATED_SET),
         ScanState::InTemplate => Some(&TEMPLATE_SET),
         ScanState::InBacktickRaw => Some(&BACKTICK_RAW_SET),
         ScanState::InTemplateFrames(_)
@@ -468,6 +477,7 @@ fn continue_state(state: ScanState, chars: LineChars<'_>, index: &mut usize, syn
                 state
             }
         }
+        ScanState::InVerbatimString { interpolated } => continue_verbatim_string(chars, index, interpolated),
         ScanState::InDelimitedString(ref closing) => {
             if rest_starts_with(chars, *index, closing) {
                 *index += closing.chars().count();
@@ -499,6 +509,36 @@ fn continue_state(state: ScanState, chars: LineChars<'_>, index: &mut usize, syn
         | ScanState::InHeredoc(_)
         | ScanState::InBlockScalar(_)
         | ScanState::Uncertain => state,
+    }
+}
+
+/// Advance a C# verbatim string (`@"..."`, `$@"..."`, or `@$"..."`).
+///
+/// Doubled quotes escape a literal quote, backslashes are literal,
+/// and an unescaped `{` inside an interpolated verbatim string conservatively yields `ScanState::Uncertain`.
+fn continue_verbatim_string(chars: LineChars<'_>, index: &mut usize, interpolated: bool) -> ScanState {
+    let Some(character) = char_at(chars, *index) else {
+        return ScanState::InVerbatimString { interpolated };
+    };
+    if character == '"' {
+        if char_at(chars, *index + 1) == Some('"') {
+            *index += 2;
+            ScanState::InVerbatimString { interpolated }
+        } else {
+            *index += 1;
+            ScanState::Normal
+        }
+    } else if interpolated && character == '{' {
+        if char_at(chars, *index + 1) == Some('{') {
+            *index += 2;
+            ScanState::InVerbatimString { interpolated }
+        } else {
+            *index = chars.len();
+            ScanState::Uncertain
+        }
+    } else {
+        *index += 1;
+        ScanState::InVerbatimString { interpolated }
     }
 }
 
@@ -550,31 +590,7 @@ fn scan_normal(
         cursor.index += syntax.line_marker.chars().count();
         return NormalStep::Continue(ScanState::Normal);
     }
-    if syntax.cpp_raw_strings
-        && character == 'R'
-        && let Some((after_open, closing)) = match_cpp_raw_string_start(chars, index)
-    {
-        cursor.index = after_open;
-        return NormalStep::Continue(ScanState::InDelimitedString(closing));
-    }
-    if syntax.dollar_quotes
-        && character == '$'
-        && let Some((after_open, closing)) = match_dollar_quote_start(chars, index)
-    {
-        cursor.index = after_open;
-        return NormalStep::Continue(ScanState::InDelimitedString(closing));
-    }
-    if syntax.bracket_strings
-        && character == '['
-        && let Some((after_open, closing)) = match_bracket_string_start(chars, index)
-    {
-        cursor.index = after_open;
-        return NormalStep::Continue(ScanState::InDelimitedString(closing));
-    }
-    if syntax.ruby_literals
-        && character == '%'
-        && let Some(state) = open_ruby_percent(chars, cursor)
-    {
+    if let Some(state) = try_open_special_string(chars, cursor, syntax, character) {
         return NormalStep::Continue(state);
     }
     if character == '\'' && opens_escaped_single_quote(chars, index, syntax) {
@@ -953,6 +969,59 @@ fn continue_template(
         ScanState::InTemplate
     } else {
         ScanState::InTemplateFrames(frames)
+    }
+}
+
+/// Try to open a language-specific multiline string literal at `cursor.index`.
+fn try_open_special_string(
+    chars: LineChars<'_>,
+    cursor: &mut Cursor,
+    syntax: &StringSyntax,
+    character: char,
+) -> Option<ScanState> {
+    let index = cursor.index;
+    if syntax.cpp_raw_strings
+        && character == 'R'
+        && let Some((after_open, closing)) = match_cpp_raw_string_start(chars, index)
+    {
+        cursor.index = after_open;
+        return Some(ScanState::InDelimitedString(closing));
+    }
+    if syntax.csharp_verbatim_strings
+        && let Some((after_open, interpolated)) = match_csharp_verbatim_start(chars, index)
+    {
+        cursor.index = after_open;
+        return Some(ScanState::InVerbatimString { interpolated });
+    }
+    if syntax.dollar_quotes
+        && character == '$'
+        && let Some((after_open, closing)) = match_dollar_quote_start(chars, index)
+    {
+        cursor.index = after_open;
+        return Some(ScanState::InDelimitedString(closing));
+    }
+    if syntax.bracket_strings
+        && character == '['
+        && let Some((after_open, closing)) = match_bracket_string_start(chars, index)
+    {
+        cursor.index = after_open;
+        return Some(ScanState::InDelimitedString(closing));
+    }
+    if syntax.ruby_literals && character == '%' {
+        return open_ruby_percent(chars, cursor);
+    }
+    None
+}
+
+/// Match a C# verbatim string opener (`@"`, `$@"`, or `@$"`) at `index`,
+/// returning `(index_after_quote, interpolated)`.
+fn match_csharp_verbatim_start(chars: LineChars<'_>, index: usize) -> Option<(usize, bool)> {
+    let first = char_at(chars, index)?;
+    let second = char_at(chars, index + 1)?;
+    match (first, second) {
+        ('@', '"') => Some((index + 2, false)),
+        ('$', '@') | ('@', '$') if char_at(chars, index + 2) == Some('"') => Some((index + 3, true)),
+        _ => None,
     }
 }
 
