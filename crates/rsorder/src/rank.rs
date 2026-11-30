@@ -298,11 +298,9 @@ fn method_class(function: &ImplItemFn) -> RankClass {
         .first()
         .is_some_and(|argument| matches!(argument, FnArg::Receiver(_)));
     let returns_self = returns_self(&signature.output);
-    if name == "new"
-        || name == "default"
-        || name.starts_with("from_")
-        || (returns_self && (!has_receiver || name.starts_with("with_")))
-    {
+    let is_constructor_name =
+        name == "new" || name.starts_with("new_") || name == "default" || name.starts_with("from_");
+    if (!has_receiver && (is_constructor_name || returns_self)) || (returns_self && name.starts_with("with_")) {
         return RankClass::Constructor;
     }
     match (is_public(&function.vis), has_receiver) {
@@ -608,6 +606,10 @@ mod test_classify_impl_item {
             Some(RankClass::Constructor)
         );
         assert_eq!(
+            class_of("pub fn new_from_env() -> anyhow::Result<SharedState> { todo!() }"),
+            Some(RankClass::Constructor)
+        );
+        assert_eq!(
             class_of("pub fn open_at(path: PathBuf) -> Result<Self> { todo!() }"),
             Some(RankClass::Constructor)
         );
@@ -665,6 +667,18 @@ mod test_classify_impl_item {
     fn methods_returning_self_without_the_builder_prefix_are_methods() {
         assert_eq!(
             class_of("pub fn normalized(&self) -> Self { todo!() }"),
+            Some(RankClass::PublicMethod)
+        );
+    }
+
+    #[test]
+    fn methods_with_receiver_and_constructor_prefix_are_methods() {
+        assert_eq!(
+            class_of("pub(crate) fn new_path_if_needed(&self) -> anyhow::Result<Option<PathBuf>> { todo!() }"),
+            Some(RankClass::PublicMethod)
+        );
+        assert_eq!(
+            class_of("pub fn from_cache(&self, key: &str) -> Option<Value> { todo!() }"),
             Some(RankClass::PublicMethod)
         );
     }

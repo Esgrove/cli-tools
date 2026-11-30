@@ -410,7 +410,7 @@ Order items within a Rust file or module as follows:
 7. The `#[cfg(test)]` module.
 
 Within an inherent `impl` block, put associated constants and types first, then constructors and factories:
-`new`, `default`, `from_*`, associated functions whose return type holds `Self`,
+`new`, `new_*`, `default`, `from_*`, associated functions whose return type holds `Self`,
 such as `Self`, `Result<Self>`, `Option<Self>`, `Arc<Self>`, or `(Self, Receiver)`,
 and builder-style `with_*` methods that return `Self`, also inside a `Result`.
 Order the remaining methods by visibility first, then by receiver:
