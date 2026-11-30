@@ -6,7 +6,9 @@
 //! Stale locks from crashed processes expire automatically via TTL or same-host PID liveness checks.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,6 +16,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError},
+    System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+};
 
 use crate::sqlite;
 
@@ -435,11 +442,6 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-
         const STILL_ACTIVE: u32 = 259;
 
         // SAFETY: `OpenProcess` and `GetExitCodeProcess` read process state and `CloseHandle` releases the handle.
@@ -463,19 +465,115 @@ pub fn is_process_alive(pid: u32) -> bool {
 }
 
 /// Normalize a file path into a stable canonical lock key, even when the target does not exist yet.
+///
+/// Relative paths are resolved against the current working directory first.
+/// The deepest existing ancestor is canonicalized to resolve symbolic links,
+/// remaining `.` and `..` segments are collapsed lexically,
+/// case is folded on Windows and macOS,
+/// and non-UTF-8 bytes are percent-encoded losslessly so distinct paths never collide.
 #[must_use]
 pub fn normalize_lock_path(path: &Path) -> String {
-    if let Ok(canonical) = dunce::canonicalize(path) {
-        return canonical.to_string_lossy().into_owned();
+    let current_dir = env::current_dir().ok();
+    normalize_lock_path_with_cwd(path, current_dir.as_deref())
+}
+
+/// Normalize `path` into a stable lock key using `current_dir` to resolve relative paths.
+fn normalize_lock_path_with_cwd(path: &Path, current_dir: Option<&Path>) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(canonical_parent) = dunce::canonicalize(parent)
-        && let Some(file_name) = path.file_name()
-    {
-        return canonical_parent.join(file_name).to_string_lossy().into_owned();
+
+    let resolved = if path.is_relative() {
+        current_dir.map_or_else(|| path.to_path_buf(), |cwd| cwd.join(path))
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut components = resolved.components();
+    let mut remaining_reversed = Vec::new();
+    let mut canonical_base: Option<PathBuf> = None;
+
+    loop {
+        let candidate = components.as_path();
+        if !candidate.as_os_str().is_empty()
+            && let Ok(canonical) = dunce::canonicalize(candidate)
+        {
+            canonical_base = Some(canonical);
+            break;
+        }
+        let Some(component) = components.next_back() else {
+            break;
+        };
+        remaining_reversed.push(component);
     }
-    path.to_string_lossy().into_owned()
+
+    let mut normalized = canonical_base.unwrap_or_default();
+    let mut saw_parent_dir = false;
+    for component in remaining_reversed.into_iter().rev() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                pop_lexical_component(&mut normalized);
+                saw_parent_dir = true;
+            }
+            Component::Normal(name) => {
+                normalized.push(name);
+                if saw_parent_dir && let Ok(re_canonicalized) = dunce::canonicalize(&normalized) {
+                    normalized = re_canonicalized;
+                }
+            }
+        }
+    }
+
+    encode_lock_key(&normalized)
+}
+
+/// Pop one lexical path segment for `..` without crossing a filesystem root or collapsing leading `..`.
+fn pop_lexical_component(path: &mut PathBuf) {
+    match path.components().next_back() {
+        Some(Component::Normal(_)) => {
+            path.pop();
+        }
+        Some(Component::RootDir | Component::Prefix(_)) => {}
+        Some(Component::ParentDir) | None => {
+            path.push(Component::ParentDir.as_os_str());
+        }
+        Some(Component::CurDir) => {
+            path.pop();
+            path.push(Component::ParentDir.as_os_str());
+        }
+    }
+}
+
+/// Encode a normalized path into an injective `String` lock key, folding case on Windows and macOS.
+fn encode_lock_key(path: &Path) -> String {
+    let fold_case = cfg!(any(windows, target_os = "macos"));
+    encode_os_str_lossless(path.as_os_str(), fold_case)
+}
+
+/// Losslessly encode an [`OsStr`] as UTF-8, escaping `%` as `%%` and invalid UTF-8 bytes as `%XX`.
+fn encode_os_str_lossless(value: &OsStr, fold_case: bool) -> String {
+    let bytes = value.as_encoded_bytes();
+    let mut encoded = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            if character == '%' {
+                encoded.push_str("%%");
+            } else if fold_case {
+                for lower in character.to_lowercase() {
+                    encoded.push(lower);
+                }
+            } else {
+                encoded.push(character);
+            }
+        }
+        for &byte in chunk.invalid() {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// Normalize and deduplicate a list of paths into stable lock keys.
@@ -824,5 +922,161 @@ mod test_active_locks {
         assert_eq!(released, 1);
         assert_eq!(store.list_live_locks().unwrap(), [] as [LockInfo; 0]);
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod test_lock_path_normalization {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn bare_and_dot_relative_paths_match_absolute_lock_key() {
+        let cwd = env::current_dir().unwrap();
+        let bare = Path::new("uncreated_cli_tools_lock_test.mp4");
+        let dot_relative = Path::new("./uncreated_cli_tools_lock_test.mp4");
+        let nested_relative = Path::new("missing_dir/../uncreated_cli_tools_lock_test.mp4");
+        let absolute = cwd.join("uncreated_cli_tools_lock_test.mp4");
+
+        let bare_key = normalize_lock_path(bare);
+        assert_eq!(bare_key, normalize_lock_path(dot_relative));
+        assert_eq!(bare_key, normalize_lock_path(nested_relative));
+        assert_eq!(bare_key, normalize_lock_path(&absolute));
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cli-tools.db");
+        let owner_one = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let owner_two = ActiveLockStore::open_at(db_path, "vres").unwrap();
+
+        let guard = match owner_one.try_acquire(&[bare.to_path_buf()], "convert").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(info) => panic!("unexpected lock: {info:?}"),
+        };
+
+        assert!(owner_two.is_locked_by_other(dot_relative).unwrap().is_some());
+        assert!(owner_two.is_locked_by_other(&absolute).unwrap().is_some());
+        drop(guard);
+    }
+
+    #[test]
+    fn multi_level_uncreated_paths_resolve_ancestors_and_dot_segments() {
+        let dir = TempDir::new().unwrap();
+        let real_dir = dir.path().join("real_output");
+        std::fs::create_dir(&real_dir).unwrap();
+
+        let direct = real_dir.join("season_01/episodes/out.mp4");
+        let with_dots = real_dir.join("season_01/./draft/../episodes/out.mp4");
+        assert_eq!(normalize_lock_path(&direct), normalize_lock_path(&with_dots));
+
+        #[cfg(unix)]
+        {
+            let link_dir = dir.path().join("linked_output");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let via_symlink = link_dir.join("season_01/episodes/out.mp4");
+            let via_parent_traversal = dir.path().join("uncreated/../linked_output/season_01/episodes/out.mp4");
+            assert_eq!(normalize_lock_path(&via_symlink), normalize_lock_path(&direct));
+            assert_eq!(normalize_lock_path(&via_parent_traversal), normalize_lock_path(&direct));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn case_folding_matches_across_uncreated_and_created_paths() {
+        let dir = TempDir::new().unwrap();
+        let upper_uncreated = dir.path().join("SubDir/Movie.X265.MP4");
+        let lower_uncreated = dir.path().join("subdir/movie.x265.mp4");
+        assert_eq!(
+            normalize_lock_path(&upper_uncreated),
+            normalize_lock_path(&lower_uncreated)
+        );
+
+        let db_path = dir.path().join("cli-tools.db");
+        let converter = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let scanner = ActiveLockStore::open_at(db_path, "vres").unwrap();
+
+        let target = dir.path().join("Movie.X265.MP4");
+        let guard = match converter.try_acquire(std::slice::from_ref(&target), "convert").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(info) => panic!("unexpected lock: {info:?}"),
+        };
+
+        std::fs::write(&target, b"encoding").unwrap();
+        assert!(scanner.is_locked_by_other(&target).unwrap().is_some());
+        assert!(
+            scanner
+                .is_locked_by_other(&dir.path().join("movie.x265.mp4"))
+                .unwrap()
+                .is_some()
+        );
+        drop(guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_encode_distinct_lock_keys() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join(OsStr::from_bytes(b"clip_\xff.mp4"));
+        let second = dir.path().join(OsStr::from_bytes(b"clip_\xfe.mp4"));
+        let literal_percent = dir.path().join("clip_%FF.mp4");
+
+        let first_key = normalize_lock_path(&first);
+        let second_key = normalize_lock_path(&second);
+        let percent_key = normalize_lock_path(&literal_percent);
+        assert_ne!(first_key, second_key);
+        assert_ne!(first_key, percent_key);
+        assert_ne!(second_key, percent_key);
+
+        let db_path = dir.path().join("cli-tools.db");
+        let owner_one = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let owner_two = ActiveLockStore::open_at(db_path, "vres").unwrap();
+
+        let guard = match owner_one.try_acquire(&[first], "convert").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(info) => panic!("unexpected lock: {info:?}"),
+        };
+        assert!(owner_two.is_locked_by_other(&second).unwrap().is_none());
+        assert!(owner_two.is_locked_by_other(&literal_percent).unwrap().is_none());
+        drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_utf8_wide_paths_encode_distinct_lock_keys() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let dir = TempDir::new().unwrap();
+        let make_wide = |surrogate: u16| {
+            let mut units: Vec<u16> = "clip_".encode_utf16().collect();
+            units.push(surrogate);
+            units.extend(".mp4".encode_utf16());
+            dir.path().join(OsString::from_wide(&units))
+        };
+        let first = make_wide(0xD800);
+        let second = make_wide(0xDC00);
+        let literal_percent = dir.path().join("clip_%ED%A0%80.mp4");
+
+        let first_key = normalize_lock_path(&first);
+        let second_key = normalize_lock_path(&second);
+        let percent_key = normalize_lock_path(&literal_percent);
+        assert_ne!(first_key, second_key);
+        assert_ne!(first_key, percent_key);
+        assert_ne!(second_key, percent_key);
+    }
+
+    #[test]
+    fn empty_path_and_custom_cwd_normalize_cleanly() {
+        assert_eq!(normalize_lock_path(Path::new("")), "");
+
+        let dir = TempDir::new().unwrap();
+        let relative = Path::new("sub/../out.mp4");
+        let absolute = dir.path().join("out.mp4");
+        assert_eq!(
+            normalize_lock_path_with_cwd(relative, Some(dir.path())),
+            normalize_lock_path(&absolute)
+        );
     }
 }
