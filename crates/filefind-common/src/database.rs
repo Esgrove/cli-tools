@@ -13,7 +13,6 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension};
 use tracing::{debug, trace};
 
-use crate::get_volume_prefix;
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
 mod duplicates;
@@ -578,7 +577,7 @@ impl Database {
     /// Returns `0` without modifying destination entries if no source row or descendant is indexed.
     ///
     /// # Errors
-    /// Returns an error if the destination volume is unindexed on a cross-volume move
+    /// Returns an error if the destination is not inside an indexed volume
     /// or if the database transaction cannot be committed.
     pub fn reconcile_moved_directory(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize> {
         if old_path == new_path {
@@ -588,34 +587,29 @@ impl Database {
         let destination_volume = self.get_volume_id_for_path(new_path)?;
         let transaction = self.connection.unchecked_transaction()?;
 
-        let source_volume: Option<i64> = if is_unix_path_key(old_path) {
-            transaction
-                .query_row(
-                    "SELECT volume_id FROM files WHERE full_path = ?1 \
-                     OR substr(full_path, 1, length(?1) + 1) = ?1 || '/' LIMIT 1",
-                    rusqlite::params![old_path],
-                    |row| row.get(0),
-                )
-                .optional()?
+        let source_exists: bool = if is_unix_path_key(old_path) {
+            transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1 \
+                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/')",
+                rusqlite::params![old_path],
+                |row| row.get(0),
+            )?
         } else {
-            transaction
-                .query_row(
-                    "SELECT volume_id FROM files WHERE full_path = ?1 \
-                     OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') LIMIT 1",
-                    rusqlite::params![old_path],
-                    |row| row.get(0),
-                )
-                .optional()?
+            transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1 \
+                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/'))",
+                rusqlite::params![old_path],
+                |row| row.get(0),
+            )?
         };
 
-        let Some(source_volume_id) = source_volume else {
+        if !source_exists {
             return Ok(0);
-        };
-
-        if destination_volume.is_none() && get_volume_prefix(old_path) != get_volume_prefix(new_path) {
-            anyhow::bail!("Destination volume is not indexed: {new_path}");
         }
-        let target_volume_id = destination_volume.unwrap_or(source_volume_id);
+
+        let Some(target_volume_id) = destination_volume else {
+            anyhow::bail!("Destination volume is not indexed: {new_path}");
+        };
 
         // Clear any stale entries occupying the destination subtree inside the same transaction.
         if is_unix_path_key(new_path) {
@@ -709,6 +703,31 @@ impl Database {
             );
         }
 
+        Ok(total_deleted)
+    }
+
+    /// Delete stale rows on `volume_id` whose MFT reference belongs to a different path in `entries`.
+    ///
+    /// Entries without an MFT reference are skipped.
+    /// Returns the number of stale rows removed.
+    ///
+    /// # Errors
+    /// Returns an error if the database transaction fails.
+    pub fn delete_stale_mft_paths(&self, volume_id: i64, entries: &[FileEntry]) -> Result<usize> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut total_deleted = 0usize;
+        {
+            let mut statement = transaction
+                .prepare("DELETE FROM files WHERE volume_id = ?1 AND mft_reference = ?2 AND full_path != ?3")?;
+            for entry in entries {
+                let Some(reference) = entry.mft_reference else {
+                    continue;
+                };
+                let reference_i64 = i64::try_from(reference).unwrap_or(i64::MAX);
+                total_deleted += statement.execute(rusqlite::params![volume_id, reference_i64, entry.full_path])?;
+            }
+        }
+        transaction.commit()?;
         Ok(total_deleted)
     }
 
@@ -906,7 +925,8 @@ impl Database {
     /// Returns false without changing the index if the source row is missing.
     ///
     /// # Errors
-    /// Returns an error if the database update cannot be committed.
+    /// Returns an error if the destination is not inside an indexed volume
+    /// or if the database update cannot be committed.
     pub fn reconcile_moved_file(
         &self,
         old_path: &str,
@@ -933,23 +953,21 @@ impl Database {
                 |row| row.get(0),
             )
             .optional()?;
-        if destination_volume_id.or(indexed_volume).is_none()
-            && get_volume_prefix(old_path) != get_volume_prefix(new_path)
-        {
+        let Some(target_volume_id) = destination_volume_id.or(indexed_volume) else {
             anyhow::bail!("Destination volume is not indexed: {new_path}");
-        }
+        };
         if overwrite || old_path != new_path {
             transaction.execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![new_path])?;
         }
 
         let rows_affected = transaction.execute(
             "UPDATE files SET full_path = ?1, name = ?2, mft_reference = ?5, \
-             volume_id = COALESCE(?4, volume_id) WHERE full_path = ?3",
+             volume_id = ?4 WHERE full_path = ?3",
             rusqlite::params![
                 new_path,
                 new_name,
                 old_path,
-                destination_volume_id.or(indexed_volume),
+                target_volume_id,
                 mft_reference.and_then(|reference| i64::try_from(reference).ok()),
             ],
         )?;
@@ -963,7 +981,7 @@ impl Database {
     /// Remove the source index entry after verifying the destination contains identical bytes.
     ///
     /// # Errors
-    /// Returns an error if the database transaction fails or the destination volume is unknown.
+    /// Returns an error if the database transaction fails or the destination volume is not indexed.
     pub fn reconcile_identical_file(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<bool> {
         let destination_volume = self.get_volume_id_for_path(new_path)?;
         let transaction = self.connection.unchecked_transaction()?;
@@ -972,19 +990,16 @@ impl Database {
             rusqlite::params![new_path],
             |row| row.get(0),
         )?;
-        if !destination_exists
-            && destination_volume.is_none()
-            && get_volume_prefix(old_path) != get_volume_prefix(new_path)
-        {
-            anyhow::bail!("Destination volume is not indexed: {new_path}");
-        }
         let updated = if destination_exists {
             transaction.execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![old_path])?
         } else {
+            let Some(target_volume_id) = destination_volume else {
+                anyhow::bail!("Destination volume is not indexed: {new_path}");
+            };
             transaction.execute(
                 "UPDATE files SET full_path = ?1, name = ?2, mft_reference = NULL, \
-                 volume_id = COALESCE(?4, volume_id) WHERE full_path = ?3",
-                rusqlite::params![new_path, new_name, old_path, destination_volume],
+                 volume_id = ?4 WHERE full_path = ?3",
+                rusqlite::params![new_path, new_name, old_path, target_volume_id],
             )?
         };
         if updated != 1 {
@@ -4824,5 +4839,141 @@ mod test_find_duplicates_stems {
             .insert_files_batch(&[FileEntry::new(volume_id, "data".into(), "C:\\data".into(), true)])
             .unwrap();
         assert_eq!(groups(&database), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod test_unix_out_of_root_reconciliation {
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    fn unix_database_with_root(root: &str) -> (Database, i64) {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("UNIX-ROOT".into(), root.into(), VolumeType::Local))
+            .unwrap();
+        (database, volume_id)
+    }
+
+    #[test]
+    fn reconcile_moved_file_rejects_unindexed_unix_destination() {
+        let (database, volume_id) = unix_database_with_root("/data/indexed");
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "a.txt".into(),
+                "/data/indexed/a.txt".into(),
+                false,
+            ))
+            .unwrap();
+
+        let result = database.reconcile_moved_file("/data/indexed/a.txt", "/outside/a.txt", "a.txt", false, None);
+
+        assert!(
+            result.is_err(),
+            "move outside indexed Unix root should fail: {result:?}"
+        );
+        assert!(database.get_file_by_path("/data/indexed/a.txt").unwrap().is_some());
+        assert!(database.get_file_by_path("/outside/a.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn reconcile_moved_directory_rejects_unindexed_unix_destination() {
+        let (database, volume_id) = unix_database_with_root("/data/indexed");
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "show".into(),
+                "/data/indexed/show".into(),
+                true,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "ep1.mkv".into(),
+                "/data/indexed/show/ep1.mkv".into(),
+                false,
+            ))
+            .unwrap();
+
+        let result = database.reconcile_moved_directory("/data/indexed/show", "/outside/show", "show");
+
+        assert!(
+            result.is_err(),
+            "directory move outside indexed Unix root should fail: {result:?}"
+        );
+        assert!(database.get_file_by_path("/data/indexed/show").unwrap().is_some());
+        assert!(database.get_file_by_path("/outside/show").unwrap().is_none());
+        assert!(database.get_file_by_path("/outside/show/ep1.mkv").unwrap().is_none());
+    }
+
+    #[test]
+    fn reconcile_identical_file_rejects_unindexed_unix_destination() {
+        let (database, volume_id) = unix_database_with_root("/data/indexed");
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "a.txt".into(),
+                "/data/indexed/a.txt".into(),
+                false,
+            ))
+            .unwrap();
+
+        let result = database.reconcile_identical_file("/data/indexed/a.txt", "/outside/a.txt", "a.txt");
+
+        assert!(
+            result.is_err(),
+            "reconciling identical file into unindexed Unix root should fail: {result:?}"
+        );
+        assert!(database.get_file_by_path("/data/indexed/a.txt").unwrap().is_some());
+        assert!(database.get_file_by_path("/outside/a.txt").unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod test_delete_stale_mft_paths {
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    #[test]
+    fn removes_stale_rows_sharing_mft_reference_on_same_volume() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_c = database
+            .upsert_volume(&IndexedVolume::new("NTFS-C".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let volume_d = database
+            .upsert_volume(&IndexedVolume::new("NTFS-D".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+
+        let mut old_entry = FileEntry::new(volume_c, "old.txt".into(), r"C:\old.txt".into(), false);
+        old_entry.mft_reference = Some(100);
+        let mut other_volume_entry = FileEntry::new(volume_d, "same_ref.txt".into(), r"D:\same_ref.txt".into(), false);
+        other_volume_entry.mft_reference = Some(100);
+        let mut unaffected_entry = FileEntry::new(volume_c, "keep.txt".into(), r"C:\keep.txt".into(), false);
+        unaffected_entry.mft_reference = Some(200);
+        let null_ref_entry = FileEntry::new(volume_c, "noref.txt".into(), r"C:\noref.txt".into(), false);
+
+        database
+            .insert_files_batch(&[old_entry, other_volume_entry, unaffected_entry, null_ref_entry])
+            .unwrap();
+
+        let mut renamed_entry = FileEntry::new(volume_c, "new.txt".into(), r"C:\new.txt".into(), false);
+        renamed_entry.mft_reference = Some(100);
+        let new_null_ref = FileEntry::new(volume_c, "other_noref.txt".into(), r"C:\other_noref.txt".into(), false);
+        database
+            .insert_files_batch(&[renamed_entry.clone(), new_null_ref.clone()])
+            .unwrap();
+
+        let removed = database
+            .delete_stale_mft_paths(volume_c, &[renamed_entry, new_null_ref])
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(database.get_file_by_path(r"C:\old.txt").unwrap().is_none());
+        assert!(database.get_file_by_path(r"C:\new.txt").unwrap().is_some());
+        assert!(database.get_file_by_path(r"D:\same_ref.txt").unwrap().is_some());
+        assert!(database.get_file_by_path(r"C:\keep.txt").unwrap().is_some());
+        assert!(database.get_file_by_path(r"C:\noref.txt").unwrap().is_some());
     }
 }

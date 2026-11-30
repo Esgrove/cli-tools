@@ -599,11 +599,29 @@ pub fn extract_entry_name(path: &str) -> &str {
 }
 
 /// Extract the relative portion of `path` strictly after `root`.
+///
+/// Windows-style roots are matched component by component in lowercase,
+/// so slicing stays on valid boundaries in `path` even when case folding changes UTF-8 byte lengths.
 fn relative_suffix_after_root<'a>(path: &'a str, root: &str) -> &'a str {
     if is_windows_style_path(root) || is_windows_style_path(path) || cfg!(windows) {
         let trimmed_root = root.trim_end_matches(['\\', '/']);
-        let path_len = trimmed_root.len();
-        return path.get(path_len..).unwrap_or_default().trim_start_matches(['\\', '/']);
+        if trimmed_root.is_empty() {
+            return path.trim_start_matches(['\\', '/']);
+        }
+        let mut remaining = path;
+        for root_component in trimmed_root.split(['\\', '/']) {
+            let (path_component, rest) = remaining.find(['\\', '/']).map_or((remaining, ""), |separator_index| {
+                (
+                    remaining.get(..separator_index).unwrap_or_default(),
+                    remaining.get(separator_index + 1..).unwrap_or_default(),
+                )
+            });
+            if path_component.to_lowercase() != root_component.to_lowercase() {
+                return "";
+            }
+            remaining = rest;
+        }
+        return remaining.trim_start_matches(['\\', '/']);
     }
 
     let trimmed_root = root.trim_end_matches('/');
@@ -1050,5 +1068,65 @@ mod test_scope_prepared_rules {
                 "{path}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_unicode_root_suffix {
+    use super::*;
+
+    #[test]
+    fn hidden_detection_handles_asymmetric_utf8_case_folding_roots() {
+        // 'Ⱥ' (2 bytes) lowercases to 'ⱥ' (3 bytes).
+        assert!(has_hidden_component_within_root(
+            r"C:\ȺȺ\.secret\file.txt",
+            Some(r"C:\ⱥⱥ")
+        ));
+        assert!(has_hidden_component_within_root(
+            r"C:\ⱥⱥ\.secret\file.txt",
+            Some(r"C:\ȺȺ")
+        ));
+        assert!(!has_hidden_component_within_root(
+            r"C:\.hidden_parent\ȺȺ\visible.txt",
+            Some(r"C:\.hidden_parent\ⱥⱥ")
+        ));
+
+        // 'ẞ' (3 bytes) lowercases to 'ß' (2 bytes).
+        assert!(has_hidden_component_within_root(r"C:\ßß\.hidden.txt", Some(r"C:\ẞẞ")));
+        assert!(has_hidden_component_within_root(r"C:\ẞẞ\.hidden.txt", Some(r"C:\ßß")));
+
+        // 'İ' (2 bytes) lowercases to "i\u{307}" (3 bytes).
+        assert!(has_hidden_component_within_root(
+            "C:\\İİ\\.hidden.txt",
+            Some("C:\\i\u{307}i\u{307}")
+        ));
+        assert!(has_hidden_component_within_root(
+            "C:\\i\u{307}i\u{307}\\.hidden.txt",
+            Some("C:\\İİ")
+        ));
+
+        // Greek final sigma changes form at the end of a component ("ΟΔΟΣ" -> "οδος").
+        assert!(has_hidden_component_within_root(
+            r"C:\ΟΔΟΣ\.hidden.txt",
+            Some(r"C:\οδος")
+        ));
+        assert!(has_hidden_component_within_root(
+            r"C:\οδος\.hidden.txt",
+            Some(r"C:\ΟΔΟΣ")
+        ));
+    }
+
+    #[test]
+    fn scope_inclusion_excludes_hidden_entries_under_case_length_changing_roots() {
+        let scope = IndexScope::new(
+            vec![r"C:\ⱥⱥ".to_string(), "C:\\i\u{307}i\u{307}".to_string()],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(!scope.is_included(r"C:\ȺȺ\.git\config", None));
+        assert!(scope.is_included(r"C:\ȺȺ\visible.txt", None));
+        assert!(!scope.is_included("C:\\İİ\\.env", None));
+        assert!(scope.is_included("C:\\İİ\\visible.txt", None));
     }
 }
