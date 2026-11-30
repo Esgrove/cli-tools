@@ -1570,3 +1570,57 @@ mod test_find_prefix_merge_pairs {
         );
     }
 }
+
+#[cfg(test)]
+mod test_merge_mutation_gaps {
+    use super::*;
+    use cli_tools_common::TargetReservations;
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn merge_with_reservations_blocks_duplicate_files_and_merges_subdirectories() {
+        let tree = TempTree::new();
+        tree.file_with("src1/shared.txt", "from-1");
+        tree.file_with("src1/nested/a.txt", "a");
+        tree.file_with("src2/shared.txt", "from-2");
+        tree.file_with("src2/nested/b.txt", "b");
+        tree.dir("target");
+
+        let mut reservations = TargetReservations::new();
+        let merger = DirectoryMerger::new(true, false);
+
+        merger
+            .merge_with_reservations(&tree.join("src1"), &tree.join("target"), &mut reservations, &mut ())
+            .unwrap();
+        merger
+            .merge_with_reservations(&tree.join("src2"), &tree.join("target"), &mut reservations, &mut ())
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(tree.join("target/shared.txt")).unwrap(),
+            "from-1"
+        );
+        assert!(tree.exists("src2/shared.txt"));
+        assert_eq!(std::fs::read_to_string(tree.join("target/nested/a.txt")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(tree.join("target/nested/b.txt")).unwrap(), "b");
+    }
+
+    #[test]
+    fn merge_skips_entry_containing_nested_target_directory() {
+        let tree = TempTree::new();
+        tree.file_with("source/keep.txt", "k");
+        tree.file_with("source/container/nested_target/existing.txt", "e");
+
+        let merger = DirectoryMerger::new(false, false);
+        merger
+            .merge(
+                &tree.join("source"),
+                &tree.join("source/container/nested_target"),
+                &mut (),
+            )
+            .unwrap();
+
+        assert!(tree.exists("source/container/nested_target/keep.txt"));
+        assert!(tree.exists("source/container/nested_target/existing.txt"));
+    }
+}

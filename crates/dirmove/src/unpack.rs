@@ -1885,3 +1885,90 @@ mod test_unpack_events {
         );
     }
 }
+
+#[cfg(test)]
+mod test_unpack_mutation_gaps {
+    use super::*;
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn count_candidates_reports_unwanted_and_unpack_directory_totals() {
+        let empty_tree = TempTree::new();
+        let empty_unpacker = Unpacker::new(vec!["subs".to_string()], false, false);
+        assert_eq!(
+            empty_unpacker.count_candidates(&[empty_tree.path().to_path_buf()], true),
+            (0, 0)
+        );
+
+        let tree = TempTree::with_entries(&["a/.unwanted/junk.txt", "b/.unwanted/junk2.txt", "c/subs/en.srt"]);
+        let unpacker = Unpacker::new(vec!["subs".to_string()], false, false);
+        assert_eq!(unpacker.count_candidates(&[tree.path().to_path_buf()], true), (2, 1));
+    }
+
+    #[test]
+    fn move_directory_respects_overwrite_and_creates_missing_target_parent() {
+        let tree = TempTree::new();
+        tree.file_with("src_dir/a.txt", "from-src");
+        tree.file_with("existing_dir/b.txt", "existing");
+
+        let no_overwrite = Unpacker::new(Vec::<String>::new(), false, false);
+        let mut touched = HashSet::new();
+        let skipped = no_overwrite
+            .move_directory(
+                &tree.join("src_dir"),
+                &tree.join("existing_dir"),
+                tree.path(),
+                &mut touched,
+            )
+            .unwrap();
+        assert_eq!(skipped, EntryMove::SkippedExisting);
+
+        let with_overwrite = Unpacker::new(Vec::<String>::new(), true, false);
+        let moved = with_overwrite
+            .move_directory(
+                &tree.join("src_dir"),
+                &tree.join("new_parent/moved_dir"),
+                tree.path(),
+                &mut touched,
+            )
+            .unwrap();
+        assert_eq!(moved, EntryMove::Moved);
+        assert!(tree.exists("new_parent/moved_dir/a.txt"));
+        assert!(touched.contains(&tree.join("new_parent")));
+    }
+
+    #[test]
+    fn move_file_returns_error_for_non_cross_device_failure() {
+        let tree = TempTree::new();
+        tree.file_with("source.txt", "data");
+        tree.dir("target_dir");
+
+        let unpacker = Unpacker::new(Vec::<String>::new(), true, false);
+        let mut touched = HashSet::new();
+        assert!(
+            unpacker
+                .move_file(
+                    &tree.join("source.txt"),
+                    &tree.join("target_dir"),
+                    tree.path(),
+                    &mut touched
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prune_empty_directories_removes_empty_root_and_keeps_untouched_sibling() {
+        let tree = TempTree::with_entries(&["root/untouched_empty/"]);
+        let mut touched = HashSet::new();
+        let pruned = prune_empty_directories(&tree.join("root"), &mut touched);
+        assert_eq!(pruned, Vec::<PathBuf>::new());
+        assert!(tree.exists("root/untouched_empty"));
+
+        let empty_root_tree = TempTree::with_entries(&["empty_root/"]);
+        let mut empty_touched = HashSet::new();
+        let pruned_root = prune_empty_directories(&empty_root_tree.join("empty_root"), &mut empty_touched);
+        assert_eq!(pruned_root, vec![empty_root_tree.join("empty_root")]);
+        assert!(!empty_root_tree.exists("empty_root"));
+    }
+}

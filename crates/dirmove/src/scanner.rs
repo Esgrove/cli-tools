@@ -735,3 +735,32 @@ mod test_missing_input_root {
         assert_eq!(named.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod test_scanner_mutation_gaps {
+    use super::*;
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn scan_options_accessors_return_configured_values() {
+        let options = ScanOptions::new(vec!["*.mp4".to_string()], vec!["draft*".to_string()], true);
+        assert_eq!(options.include(), &["*.mp4".to_string()]);
+        assert_eq!(options.exclude(), &["draft*".to_string()]);
+        assert!(options.recurse());
+
+        let defaults = ScanOptions::default();
+        assert!(!defaults.recurse());
+    }
+
+    #[test]
+    fn collect_input_directories_skips_excluded_visible_directories() {
+        let tree = TempTree::with_entries(&["KeepDir/", "SkipMe/", ".hidden/"]);
+        let roots = Roots::new(vec![tree.path().to_path_buf()], vec![tree.path().to_path_buf()]);
+        let options = ScanOptions::new(Vec::<String>::new(), vec!["skipme".to_string()], false);
+        let filter = NameFilter::default();
+        let scanner = Scanner::new(&roots, &options, &filter);
+
+        let dirs = scanner.collect_input_directories().unwrap();
+        assert_eq!(dirs, vec![tree.join("KeepDir")]);
+    }
+}

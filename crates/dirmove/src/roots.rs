@@ -445,3 +445,28 @@ mod test_merge_display_path_with_several_inputs {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod test_roots_mutation_gaps {
+    use super::*;
+    use crate::types::DirectoryInfo;
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn directory_display_path_and_source_root_candidate_resolve_nested_paths() {
+        let tree = TempTree::with_entries(&["input/sub/clip.mp4", "input/Show/", "output/nested/Show/"]);
+        let roots = Roots::new(
+            vec![tree.join("input")],
+            vec![tree.join("output"), tree.join("output/nested")],
+        );
+
+        let info = DirectoryInfo::new(tree.join("output/nested/Show"));
+        assert_eq!(roots.directory_display_path(&info), "Show");
+
+        let same_root = Roots::new(vec![tree.join("input")], vec![tree.join("input")]);
+        assert_eq!(
+            same_root.move_to_display_path(&tree.join("input/Show"), &[tree.join("input/sub/clip.mp4")]),
+            "Show"
+        );
+    }
+}
