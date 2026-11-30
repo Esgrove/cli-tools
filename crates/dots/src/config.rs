@@ -258,16 +258,24 @@ impl DotRenameConfig {
     /// Returns an error if the config file cannot be read or parsed.
     pub fn from_user_config() -> anyhow::Result<Self> {
         let user_config = DotsConfig::get_user_config()?;
+        Self::from_dots_config(user_config)
+    }
+
+    /// Build a `DotRenameConfig` from an already loaded [`DotsConfig`].
+    ///
+    /// # Errors
+    /// Returns an error if any configured regex pattern is invalid.
+    fn from_dots_config(user_config: DotsConfig) -> anyhow::Result<Self> {
         let config_regex = DotsConfig::compile_regex_patterns(user_config.regex_replace)?;
 
         let move_date_after_prefix = user_config
             .move_date_after_prefix
             .into_iter()
-            .map(|mut s| {
-                if !s.ends_with('.') {
-                    s.push('.');
+            .map(|mut prefix| {
+                if !prefix.ends_with('.') {
+                    prefix.push('.');
                 }
-                s
+                prefix
             })
             .collect::<Vec<_>>();
 
@@ -657,6 +665,67 @@ mod from_user_config_tests {
         assert_eq!(config.replace[0], ("SAMPLE.TEXT".to_string(), "REPLACED".to_string()));
         assert!(config.move_to_start.iter().any(|pattern| pattern.is_match("repack")));
         assert!(config.regex_replace[0].0.is_match("2024.01.31"));
+    }
+
+    #[test]
+    fn from_dots_config_normalizes_prefixes_and_derives_implied_flags() {
+        let base = DotRenameConfig::from_dots_config(DotsConfig {
+            move_date_after_prefix: vec!["Studio".to_string(), "Channel.".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(base.move_date_after_prefix, vec!["Studio.", "Channel."]);
+        assert!(!base.prefix_dir);
+        assert!(!base.suffix_dir);
+        assert!(!base.recurse);
+
+        let with_prefix_dir = DotRenameConfig::from_dots_config(DotsConfig {
+            prefix_dir: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_prefix_dir.prefix_dir);
+        assert!(!with_prefix_dir.recurse);
+
+        let with_prefix_dir_start = DotRenameConfig::from_dots_config(DotsConfig {
+            prefix_dir_start: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_prefix_dir_start.prefix_dir);
+
+        let with_prefix_dir_recursive = DotRenameConfig::from_dots_config(DotsConfig {
+            prefix_dir_recursive: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_prefix_dir_recursive.prefix_dir);
+        assert!(with_prefix_dir_recursive.recurse);
+
+        let with_suffix_dir = DotRenameConfig::from_dots_config(DotsConfig {
+            suffix_dir: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_suffix_dir.suffix_dir);
+        assert!(!with_suffix_dir.recurse);
+
+        let with_suffix_dir_recursive = DotRenameConfig::from_dots_config(DotsConfig {
+            suffix_dir_recursive: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_suffix_dir_recursive.suffix_dir);
+        assert!(with_suffix_dir_recursive.recurse);
+
+        let with_recurse_only = DotRenameConfig::from_dots_config(DotsConfig {
+            recurse: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_recurse_only.recurse);
+        assert!(!with_recurse_only.prefix_dir);
+        assert!(!with_recurse_only.suffix_dir);
     }
 }
 

@@ -3693,3 +3693,198 @@ mod test_batch_merge_and_filter_alignment {
         assert!(case_tree.exists("unrelated file.txt"));
     }
 }
+
+#[cfg(test)]
+mod test_rename_mutation_gaps {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+    use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn single_file_root_does_not_match_include_any_against_parent_directory() {
+        let tree = TempTree::new();
+        tree.file_with("match_dir/unrelated_file.txt", "data");
+        let file = tree.path().join("match_dir/unrelated_file.txt");
+
+        let renamer = DotRename::new(
+            file.clone(),
+            DotRenameConfig {
+                include_any: vec!["match_dir".to_string()],
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(!renamer.matches_filters(&file));
+
+        // A dotless separator-only pattern has no normalized form, so single-file raw matching relies on filename.
+        tree.file_with("space name.txt", "data");
+        let spaced_file = tree.path().join("space name.txt");
+        let space_renamer = DotRename::new(
+            spaced_file.clone(),
+            DotRenameConfig {
+                include_any: vec![" ".to_string()],
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(space_renamer.matches_filters(&spaced_file));
+
+        // Directory root matches a file via the normalized form of its parent subdirectory.
+        tree.file_with("nested_dir/clip.txt", "data");
+        let nested_file = tree.path().join("nested_dir/clip.txt");
+        let dir_renamer = DotRename::new(
+            tree.path().to_path_buf(),
+            DotRenameConfig {
+                include_any: vec!["nested.dir".to_string()],
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(dir_renamer.matches_filters(&nested_file));
+    }
+
+    #[test]
+    fn recursive_prefix_and_suffix_modes_each_gather_files_independently() {
+        let prefix_tree = TempTree::new();
+        prefix_tree.file_with("Album/track one.mp3", "a");
+        let mut prefix_renamer = DotRename::new(
+            prefix_tree.path().to_path_buf(),
+            DotRenameConfig {
+                prefix_dir_recursive: true,
+                recurse: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let prefix_pairs = prefix_renamer.gather_files_to_rename().unwrap();
+        assert_eq!(prefix_pairs.len(), 1);
+        assert!(prefix_pairs[0].1.ends_with("Album.Track.One.mp3"));
+
+        let suffix_tree = TempTree::new();
+        suffix_tree.file_with("Album/track one.mp3", "a");
+        let mut suffix_renamer = DotRename::new(
+            suffix_tree.path().to_path_buf(),
+            DotRenameConfig {
+                suffix_dir_recursive: true,
+                recurse: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let suffix_pairs = suffix_renamer.gather_files_to_rename().unwrap();
+        assert_eq!(suffix_pairs.len(), 1);
+        assert!(suffix_pairs[0].1.ends_with("Track.One.Album.mp3"));
+    }
+
+    #[test]
+    fn directory_merge_increments_renamed_count() {
+        let tree = TempTree::new();
+        tree.file_with("my_dir/a.txt", "a");
+        tree.file_with("My Dir/b.txt", "b");
+        let source = tree.path().join("my_dir");
+        let target = tree.path().join("My Dir");
+
+        let renamer = DotRename::new(
+            tree.path().to_path_buf(),
+            DotRenameConfig {
+                rename_directories: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let renamed_count = renamer.rename_paths(&[(source, target)]);
+        assert_eq!(renamed_count, 1);
+    }
+
+    #[test]
+    fn configure_prefix_suffix_deduplicates_patterns_and_respects_explicit_suffix() {
+        let tree = TempTree::new();
+        let folder = tree.path().join("Studio");
+        std::fs::create_dir(&folder).unwrap();
+
+        let existing_regex = Regex::new(r"(Studio\.){2,}").unwrap();
+        let mut prefix_renamer = DotRename::new(
+            folder.clone(),
+            DotRenameConfig {
+                prefix_dir: true,
+                deduplicate_patterns: vec![(existing_regex, "Studio.".to_string())],
+                ..Default::default()
+            },
+            true,
+        );
+        prefix_renamer.configure_prefix_suffix_from_directory().unwrap();
+        assert_eq!(prefix_renamer.config.deduplicate_patterns.len(), 1);
+        assert_eq!(prefix_renamer.config.prefix.as_deref(), Some("Studio"));
+
+        let mut suffix_renamer = DotRename::new(
+            folder,
+            DotRenameConfig {
+                suffix_dir: true,
+                suffix: Some("Explicit".to_string()),
+                ..Default::default()
+            },
+            true,
+        );
+        suffix_renamer.configure_prefix_suffix_from_directory().unwrap();
+        assert_eq!(suffix_renamer.config.suffix.as_deref(), Some("Explicit"));
+    }
+
+    #[test]
+    fn classify_target_ignores_earlier_entries_and_distinct_same_key_candidates() {
+        let tree = TempTree::new();
+        tree.file_with("source.txt", "src");
+        tree.file_with("target.txt", "tgt");
+        tree.file_with("other.txt", "other");
+        let source = tree.path().join("source.txt");
+        let target = tree.path().join("target.txt");
+        let other = tree.path().join("other.txt");
+
+        let renamer = DotRename::new(
+            tree.path().to_path_buf(),
+            DotRenameConfig {
+                overwrite: true,
+                ..Default::default()
+            },
+            true,
+        );
+
+        // Candidate at index 0 refers to target, but index 0 < current index 1 so it is not pending.
+        let mut earlier_sources = HashMap::new();
+        earlier_sources.insert(
+            DotRename::source_lookup_key(&target),
+            vec![(0_usize, target.as_path()), (2_usize, other.as_path())],
+        );
+        let disposition = renamer.classify_target(&source, &target, 1, &earlier_sources, &TargetReservations::new());
+        assert!(matches!(disposition, RenameTarget::Available));
+    }
+
+    #[test]
+    fn source_lookup_key_folds_case_and_distinguishes_paths() {
+        let upper = DotRename::source_lookup_key(Path::new("/Media/Clip.MP4"));
+        let lower = DotRename::source_lookup_key(Path::new("/media/clip.mp4"));
+        let other = DotRename::source_lookup_key(Path::new("/media/other.mp4"));
+        assert_eq!(upper, lower);
+        assert_ne!(upper, other);
+    }
+
+    #[test]
+    fn display_includes_root_path_and_config() {
+        let renamer = DotRename::new(PathBuf::from("/tmp/sample_root"), DotRenameConfig::default(), true);
+        let rendered = format!("{renamer}");
+        assert!(rendered.contains("Root: /tmp/sample_root"));
+        assert!(rendered.contains("Config:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_changed_compares_non_utf8_paths() {
+        let first = Path::new(OsStr::from_bytes(b"dir/\xffa.txt"));
+        let second = Path::new(OsStr::from_bytes(b"dir/\xffb.txt"));
+        assert!(DotRename::path_changed(first, second));
+        assert!(!DotRename::path_changed(first, first));
+    }
+}

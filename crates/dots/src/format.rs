@@ -1729,3 +1729,61 @@ mod test_replacement_normalization_and_no_expand {
         assert_eq!(cased.format_name("my_foo_file"), "My.File");
     }
 }
+
+#[cfg(test)]
+mod test_format_mutation_gaps {
+    use super::*;
+    use crate::DotsConfig;
+
+    #[test]
+    fn format_name_without_prefix_suffix_runs_all_reordering_and_removal_steps() {
+        let config = DotRenameConfig {
+            move_to_start: DotsConfig::compile_word_boundary_patterns(vec!["Lead".to_string()]).unwrap(),
+            move_to_end: DotsConfig::compile_word_boundary_patterns(vec!["Tail".to_string()]).unwrap(),
+            move_date_after_prefix: vec!["Lead.".to_string()],
+            remove_from_start: DotsConfig::compile_remove_from_start_patterns(vec!["Junk".to_string()]).unwrap(),
+            ..Default::default()
+        };
+        let formatter = DotFormat::new(&config);
+
+        assert_eq!(
+            formatter.format_name_without_prefix_suffix("Junk.Junk.Tail.Title.Lead.2023.05.01"),
+            "Lead.2023.05.01.Junk.Title.Tail"
+        );
+    }
+
+    #[test]
+    fn normalize_literal_pattern_distinguishes_dots_from_dotless_separators() {
+        assert_eq!(DotFormat::normalize_literal_pattern(".", false), Some(".".to_string()));
+        assert_eq!(DotFormat::normalize_literal_pattern(" ", false), None);
+        assert_eq!(DotFormat::normalize_literal_pattern("@@@", false), None);
+    }
+
+    #[test]
+    fn move_date_after_prefix_moves_valid_standalone_year_and_skips_future_year() {
+        let config = DotRenameConfig {
+            move_date_after_prefix: vec!["Studio.".to_string()],
+            ..Default::default()
+        };
+        let formatter = DotFormat::new(&config);
+
+        assert_eq!(formatter.format_name("Studio.Clip.2020"), "Studio.2020.Clip");
+        assert_eq!(formatter.format_name("Studio.Clip.2099"), "Studio.Clip.2099");
+    }
+
+    #[test]
+    fn apply_prefix_handles_existing_leading_and_middle_prefix() {
+        assert_eq!(DotFormat::apply_prefix("Show.Episode", "Show"), "Show.Episode");
+        assert_eq!(
+            DotFormat::apply_prefix("Episode.Show.Part", "Show"),
+            "Show.Episode..Part"
+        );
+    }
+
+    #[test]
+    fn remove_special_characters_retains_underscores_and_ampersands() {
+        let mut text = String::from("a_b&c@d");
+        DotFormat::remove_special_characters(&mut text);
+        assert_eq!(text, "a_b&cd");
+    }
+}
