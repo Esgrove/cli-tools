@@ -233,7 +233,11 @@ pub fn is_mid_clause_break(
     let (Some(last), Some(first)) = (line_a.last(), line_b.first()) else {
         return false;
     };
-    if last.ends_sentence_punctuation() || last.ends_clause_punctuation() || last.ends_with_opener() {
+    if last.ends_sentence_punctuation()
+        || last.ends_clause_punctuation()
+        || last.ends_with_opener()
+        || first.kind == TokenKind::Dash
+    {
         return false;
     }
     if last.trailing.contains([')', ']', '"', '\'']) || first.leading.contains(['(', '[', '"', '\'']) {
