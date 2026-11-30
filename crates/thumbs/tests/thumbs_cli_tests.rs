@@ -28,6 +28,7 @@ case $output in
 esac
 case $input in
     *good.mp4) echo 'test thumbnail' > "$output";;
+    *empty.mp4) exit 0;;
     *) echo 'test thumbnail failure' >&2; exit 1;;
 esac
 "#,
@@ -91,4 +92,34 @@ fn a_missing_ffmpeg_stops_the_run_with_one_error() {
         "{output:?}"
     );
     assert!(!tree.exists("videos/Screens"));
+}
+
+#[test]
+fn empty_ffmpeg_output_fails_and_preserves_existing_thumbnail_under_force() {
+    let tree = TempTree::with_entries(&["videos/empty.mp4"]);
+
+    let first = run(&tree, &[]);
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains("0 successful, 1 failed"),
+        "{first:?}"
+    );
+    assert!(!tree.exists("videos/Screens/empty.jpg"));
+    let leftover: Vec<_> = std::fs::read_dir(tree.join("videos/Screens"))
+        .expect("screens dir should exist")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "staged temp file should be cleaned up: {leftover:?}"
+    );
+
+    tree.file_with("videos/Screens/empty.jpg", "valid thumbnail");
+    let forced = run(&tree, &["--force"]);
+    assert_eq!(forced.status.code(), Some(1), "{forced:?}");
+    assert_eq!(
+        tree.read("videos/Screens/empty.jpg"),
+        "valid thumbnail",
+        "--force must not overwrite an existing thumbnail with an empty ffmpeg output"
+    );
 }
