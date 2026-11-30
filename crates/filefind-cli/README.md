@@ -317,7 +317,7 @@ CLI settings can be configured in `~/.config/filefind.toml`:
 format = "grouped"
 
 # Maximum number of results to show (0 = unlimited)
-max_results = 100
+max_results = 0
 
 # Enable colored output
 color = true
@@ -325,8 +325,11 @@ color = true
 # Case-sensitive search by default
 case_sensitive = false
 
-# Show hidden files in results
-show_hidden = false
+# Emit clickable terminal hyperlinks (OSC 8) for result paths: "auto", "always", or "never"
+hyperlinks = "auto"
+
+# URI scheme used for terminal hyperlinks
+hyperlink_scheme = "file"
 ```
 
 ## Requirements

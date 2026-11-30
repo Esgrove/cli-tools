@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use regex::Regex;
 
+use filefind_common::IndexScope;
 use filefind_common::config::{OutputFormat, UserConfig};
 use filefind_common::{build_path_mappings, resolve_unc_to_mapped_path};
 
@@ -46,6 +47,12 @@ pub struct CliConfig {
     /// Maximum files to show per directory in grouped output
     pub files_per_dir: usize,
 
+    /// Maximum number of results to show (0 for unlimited)
+    pub max_results: usize,
+
+    /// Enable colored output
+    pub color: bool,
+
     /// Output format
     pub output_format: OutputFormat,
 
@@ -62,6 +69,9 @@ pub struct CliConfig {
     /// Applied to search results before printing.
     pub path_mappings: HashMap<String, String>,
 
+    /// Shared root and exclusion policy from `[daemon]` used when reconciling moved files.
+    pub index_scope: IndexScope,
+
     /// Destination directory for moving matching files.
     pub move_to: Option<PathBuf>,
 
@@ -73,15 +83,23 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// Build a search config by merging user config with CLI arguments.
+    /// Build a search config by loading the user config and merging it with CLI arguments.
     ///
     /// CLI arguments take precedence over user config values.
     ///
     /// # Errors
     /// Returns an error if regex mode is enabled and the pattern is invalid.
     pub fn from_args(args: FileFindCli) -> Result<Self> {
-        let user_config = UserConfig::load();
+        Self::from_args_with_config(args, &UserConfig::load())
+    }
 
+    /// Build a search config by merging an explicit `user_config` with CLI arguments.
+    ///
+    /// CLI arguments take precedence over user config values.
+    ///
+    /// # Errors
+    /// Returns an error if regex mode is enabled and the pattern is invalid.
+    pub fn from_args_with_config(args: FileFindCli, user_config: &UserConfig) -> Result<Self> {
         // Trim patterns and filter empty strings
         let trimmed_patterns: Vec<String> = args
             .patterns
@@ -123,6 +141,10 @@ impl CliConfig {
         // Hyperlink mode: CLI arg overrides user config
         let hyperlink_mode = args.links.unwrap_or(user_config.cli.hyperlinks);
 
+        let database_path = user_config.database_path();
+        let path_mappings = build_path_mappings(&[], &user_config.daemon.path_mappings);
+        let index_scope = IndexScope::from_daemon_config(&user_config.daemon);
+
         Ok(Self {
             command: args.command,
             patterns,
@@ -133,11 +155,14 @@ impl CliConfig {
             files_only: args.files,
             directories_only: args.dirs,
             files_per_dir: args.limit,
+            max_results: user_config.cli.max_results,
+            color: user_config.cli.color,
             output_format,
             sort_by: args.sort.unwrap_or(SortBy::Name),
             verbose: args.verbose,
-            database_path: user_config.database_path(),
-            path_mappings: build_path_mappings(&[], &user_config.daemon.path_mappings),
+            database_path,
+            path_mappings,
+            index_scope,
             move_to: args.move_to,
             force_overwrite: args.force,
             hyperlinks: Hyperlinker::new(hyperlink_mode, &user_config.cli.hyperlink_scheme),
@@ -405,7 +430,7 @@ mod tests {
     fn test_from_args_trims_patterns() {
         let mut args = args_with_patterns(vec!["  some.name  ", "  other  "]);
         args.exact = true; // Use exact to see trimmed patterns without expansion
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["some.name", "other"]);
     }
 
@@ -413,7 +438,7 @@ mod tests {
     fn test_from_args_filters_empty_patterns() {
         let mut args = args_with_patterns(vec!["some.name", "", "  ", "other"]);
         args.exact = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["some.name", "other"]);
     }
 
@@ -421,7 +446,7 @@ mod tests {
     fn test_from_args_exact_disables_expansion() {
         let mut args = args_with_patterns(vec!["some.name"]);
         args.exact = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["some.name"]);
     }
 
@@ -429,21 +454,21 @@ mod tests {
     fn test_from_args_regex_disables_expansion() {
         let mut args = args_with_patterns(vec!["some.name"]);
         args.regex = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["some.name"]);
     }
 
     #[test]
     fn test_from_args_expands_by_default() {
         let args = args_with_patterns(vec!["some.name"]);
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["some.name", "some name", "somename"]);
     }
 
     #[test]
     fn test_from_args_multiple_patterns_expanded() {
         let args = args_with_patterns(vec!["some.name", "test.file"]);
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(
             config.patterns,
             vec![
@@ -460,7 +485,7 @@ mod tests {
     #[test]
     fn test_from_args_mixed_patterns() {
         let args = args_with_patterns(vec!["some.name", "plain", "*.txt"]);
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(
             config.patterns,
             vec!["some.name", "some name", "somename", "plain", "*.txt"]
@@ -471,7 +496,7 @@ mod tests {
     fn test_from_args_all_mode_disables_expansion() {
         let mut args = args_with_patterns(vec!["some.name", "test.file"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         // AND mode should not expand patterns
         assert_eq!(config.patterns, vec!["some.name", "test.file"]);
         assert!(config.match_all);
@@ -481,7 +506,7 @@ mod tests {
     fn test_from_args_all_mode_single_pattern() {
         let mut args = args_with_patterns(vec!["config"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["config"]);
         assert!(config.match_all);
     }
@@ -490,7 +515,7 @@ mod tests {
     fn test_from_args_all_mode_with_globs() {
         let mut args = args_with_patterns(vec!["*.txt", "*config*"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["*.txt", "*config*"]);
         assert!(config.match_all);
     }
@@ -500,7 +525,7 @@ mod tests {
         let mut args = args_with_patterns(vec![r"\d+", r"\.txt$"]);
         args.all = true;
         args.regex = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec![r"\d+", r"\.txt$"]);
         assert!(config.match_all);
         assert!(config.regex);
@@ -510,7 +535,7 @@ mod tests {
     fn test_from_args_all_mode_empty_patterns() {
         let mut args = args_with_patterns(vec![]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, [] as [std::string::String; 0]);
         assert!(config.match_all);
     }
@@ -519,7 +544,7 @@ mod tests {
     fn test_from_args_all_mode_trims_and_filters() {
         let mut args = args_with_patterns(vec!["  config  ", "", "  ", "json"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         // Should trim whitespace and filter empty patterns
         assert_eq!(config.patterns, vec!["config", "json"]);
         assert!(config.match_all);
@@ -530,7 +555,7 @@ mod tests {
         // In AND mode, dot patterns should NOT be expanded
         let mut args = args_with_patterns(vec!["some.config", "test.json"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         // Patterns should remain as-is, not expanded
         assert_eq!(config.patterns, vec!["some.config", "test.json"]);
     }
@@ -540,7 +565,7 @@ mod tests {
         // Mix of plain, glob, and dot-separated patterns
         let mut args = args_with_patterns(vec!["config", "*.json", "test.file"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["config", "*.json", "test.file"]);
         assert!(config.match_all);
     }
@@ -550,7 +575,7 @@ mod tests {
         let mut args = args_with_patterns(vec!["Config", "JSON"]);
         args.all = true;
         args.case = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["Config", "JSON"]);
         assert!(config.match_all);
         assert!(config.case_sensitive);
@@ -559,7 +584,7 @@ mod tests {
     #[test]
     fn test_from_args_default_is_or_mode() {
         let args = args_with_patterns(vec!["config", "json"]);
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert!(!config.match_all); // Default should be OR mode (match_all = false)
     }
 
@@ -569,7 +594,7 @@ mod tests {
         let mut args = args_with_patterns(vec!["some.name"]);
         args.all = true;
         args.exact = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["some.name"]);
         assert!(config.match_all);
     }
@@ -578,7 +603,7 @@ mod tests {
     fn test_from_args_all_mode_many_patterns() {
         let mut args = args_with_patterns(vec!["a", "b", "c", "d", "e"]);
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec!["a", "b", "c", "d", "e"]);
         assert!(config.match_all);
     }
@@ -588,7 +613,7 @@ mod tests {
         // Multiple regex patterns should use OR mode by default (match_all = false)
         let mut args = args_with_patterns(vec![r"\d+", r"\.txt$"]);
         args.regex = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert!(!config.match_all); // Should be OR mode by default
         assert!(config.regex);
         assert_eq!(config.patterns, vec![r"\d+", r"\.txt$"]);
@@ -600,7 +625,7 @@ mod tests {
         let mut args = args_with_patterns(vec![r"\d+", r"\.txt$"]);
         args.regex = true;
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert!(config.match_all); // Should be AND mode with --all
         assert!(config.regex);
         assert_eq!(config.patterns, vec![r"\d+", r"\.txt$"]);
@@ -611,7 +636,7 @@ mod tests {
         // Single regex pattern in OR mode
         let mut args = args_with_patterns(vec![r"test.*file"]);
         args.regex = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert!(!config.match_all);
         assert!(config.regex);
     }
@@ -622,7 +647,7 @@ mod tests {
         let mut args = args_with_patterns(vec![r"test.*file"]);
         args.regex = true;
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert!(config.match_all);
         assert!(config.regex);
     }
@@ -632,7 +657,7 @@ mod tests {
         // Regex mode should not expand patterns regardless of dots
         let mut args = args_with_patterns(vec![r"some\.name", r"test\.file"]);
         args.regex = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         // Patterns should NOT be expanded in regex mode
         assert_eq!(config.patterns, vec![r"some\.name", r"test\.file"]);
         assert!(!config.match_all); // Default OR mode
@@ -644,7 +669,7 @@ mod tests {
         let mut args = args_with_patterns(vec![r"config\.json", r"settings"]);
         args.regex = true;
         args.all = true;
-        let config = CliConfig::from_args(args).unwrap();
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).unwrap();
         assert_eq!(config.patterns, vec![r"config\.json", r"settings"]);
         assert!(config.match_all);
         assert!(config.regex);
@@ -656,7 +681,7 @@ mod tests {
     fn test_from_args_links_never_disables_hyperlinks() {
         let mut args = args_with_patterns(vec!["test"]);
         args.links = Some(HyperlinkMode::Never);
-        let config = CliConfig::from_args(args).expect("Failed to build config");
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).expect("Failed to build config");
         assert!(!config.hyperlinks.is_enabled());
     }
 
@@ -664,7 +689,7 @@ mod tests {
     fn test_from_args_links_always_enables_hyperlinks() {
         let mut args = args_with_patterns(vec!["test"]);
         args.links = Some(HyperlinkMode::Always);
-        let config = CliConfig::from_args(args).expect("Failed to build config");
+        let config = CliConfig::from_args_with_config(args, &UserConfig::default()).expect("Failed to build config");
         assert!(config.hyperlinks.is_enabled());
     }
 
@@ -709,5 +734,78 @@ mod tests {
                 "OutputFormatArg::{arg:?} should convert to OutputFormat::{expected:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_user_config_integration {
+    use filefind_common::config::HyperlinkMode;
+
+    use super::*;
+
+    fn default_args(patterns: Vec<&str>) -> FileFindCli {
+        FileFindCli {
+            command: None,
+            patterns: patterns.into_iter().map(String::from).collect(),
+            all: false,
+            regex: false,
+            case: false,
+            drive: Vec::new(),
+            files: false,
+            dirs: false,
+            limit: 20,
+            output: None,
+            list: false,
+            name: false,
+            sort: Some(SortBy::Name),
+            links: Some(HyperlinkMode::Never),
+            info: false,
+            verbose: false,
+            exact: false,
+            move_to: None,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn from_args_with_config_reads_cli_and_daemon_scope_settings() {
+        let mut user_config = UserConfig::default();
+        user_config.cli.max_results = 42;
+        user_config.cli.color = false;
+        user_config.cli.case_sensitive = true;
+        user_config.daemon.paths = vec!["/data/indexed".to_string()];
+        user_config.daemon.exclude = vec!["cache".to_string()];
+        user_config.daemon.exclude_patterns = vec!["*.tmp".to_string()];
+
+        let config = CliConfig::from_args_with_config(default_args(vec!["report"]), &user_config).unwrap();
+
+        assert_eq!(config.max_results, 42);
+        assert!(!config.color);
+        assert!(config.case_sensitive);
+        assert!(
+            config
+                .index_scope
+                .is_included("/data/indexed/report.txt", Some("/data/indexed"))
+        );
+        assert!(!config.index_scope.is_included("/data/outside/report.txt", None));
+        assert!(
+            !config
+                .index_scope
+                .is_included("/data/indexed/cache/report.txt", Some("/data/indexed"))
+        );
+        assert!(
+            !config
+                .index_scope
+                .is_included("/data/indexed/report.tmp", Some("/data/indexed"))
+        );
+    }
+
+    #[test]
+    fn default_user_config_sets_unlimited_results_and_color_enabled() {
+        let config = CliConfig::from_args_with_config(default_args(vec!["report"]), &UserConfig::default()).unwrap();
+
+        assert_eq!(config.max_results, 0);
+        assert!(config.color);
+        assert!(!config.case_sensitive);
     }
 }

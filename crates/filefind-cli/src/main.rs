@@ -194,6 +194,10 @@ fn main() -> Result<()> {
     // Build the final config from user config and CLI args
     let config = CliConfig::from_args(args)?;
 
+    if !config.color {
+        colored::control::set_override(false);
+    }
+
     // Check the database exists for all commands that need it
     if !config.database_path.exists() {
         print_error!("Database not found at: {}", config.database_path.display());

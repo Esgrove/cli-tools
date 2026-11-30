@@ -216,11 +216,21 @@ fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) ->
         SortBy::Size => results.sort_unstable_by_key(|item| Reverse(item.display.size)),
     }
 
+    if config.files_only {
+        results.retain(|item| !item.display.is_directory);
+    }
+    if config.max_results > 0 && !config.directories_only {
+        results.truncate(config.max_results);
+    }
+
     // Separate directories and files using the display view for rendering.
-    let (directories, files): (Vec<_>, Vec<_>) = results
+    let (mut directories, files): (Vec<_>, Vec<_>) = results
         .iter()
         .map(|item| &item.display)
         .partition(|entry| entry.is_directory);
+    if config.max_results > 0 && config.directories_only {
+        directories.truncate(config.max_results);
+    }
 
     // Collect patterns to highlight (only simple patterns, not regex or glob)
     let simple_patterns: Vec<&str> = if config.regex {
@@ -273,6 +283,7 @@ fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) ->
             database,
             config.force_overwrite,
             &config.path_mappings,
+            &config.index_scope,
         );
     }
 
@@ -865,9 +876,9 @@ fn search_any_pattern(config: &CliConfig, database: &Database) -> Result<Vec<Fil
         let pattern_results = if config.regex {
             database.search_by_regex(pattern, config.case_sensitive, usize::MAX)?
         } else if pattern.contains('*') || pattern.contains('?') {
-            database.search_by_glob(pattern, usize::MAX)?
+            database.search_by_glob_with_case(pattern, config.case_sensitive, usize::MAX)?
         } else {
-            database.search_by_name(pattern, usize::MAX)?
+            database.search_by_name_with_case(pattern, config.case_sensitive, usize::MAX)?
         };
 
         // Deduplicate results across patterns by row ID, which is unique per indexed path
@@ -908,10 +919,10 @@ fn search_all_patterns(config: &CliConfig, database: &Database) -> Result<Vec<Fi
         database.search_by_regexes_all(&config.patterns, config.case_sensitive, usize::MAX)
     } else if all_glob {
         // All glob patterns - use SQL-level AND
-        database.search_by_globs_all(&config.patterns, usize::MAX)
+        database.search_by_globs_all_with_case(&config.patterns, config.case_sensitive, usize::MAX)
     } else if !any_glob {
         // All plain name patterns - use SQL-level AND
-        database.search_by_names_all(&config.patterns, usize::MAX)
+        database.search_by_names_all_with_case(&config.patterns, config.case_sensitive, usize::MAX)
     } else {
         // Mixed glob and plain patterns - fall back to multiple queries with intersection
         search_all_patterns_mixed(config, database)
@@ -926,17 +937,17 @@ fn search_all_patterns_mixed(config: &CliConfig, database: &Database) -> Result<
         return Ok(Vec::new());
     };
     let mut results: Vec<FileEntry> = if first_pattern.contains('*') || first_pattern.contains('?') {
-        database.search_by_glob(first_pattern, usize::MAX)?
+        database.search_by_glob_with_case(first_pattern, config.case_sensitive, usize::MAX)?
     } else {
-        database.search_by_name(first_pattern, usize::MAX)?
+        database.search_by_name_with_case(first_pattern, config.case_sensitive, usize::MAX)?
     };
 
     // For each additional pattern, filter results to only those that also match
     for pattern in config.patterns.iter().skip(1) {
         let pattern_results: HashSet<String> = if pattern.contains('*') || pattern.contains('?') {
-            database.search_by_glob(pattern, usize::MAX)?
+            database.search_by_glob_with_case(pattern, config.case_sensitive, usize::MAX)?
         } else {
-            database.search_by_name(pattern, usize::MAX)?
+            database.search_by_name_with_case(pattern, config.case_sensitive, usize::MAX)?
         }
         .into_iter()
         .map(|entry| entry.full_path)
@@ -957,9 +968,9 @@ fn search_all_patterns_mixed(config: &CliConfig, database: &Database) -> Result<
 #[cfg(test)]
 mod tests {
     use cli_tools_common::strip_ansi_codes;
-    use filefind_common::Database;
     use filefind_common::config::HyperlinkMode;
     use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+    use filefind_common::{Database, IndexScope};
     use tempfile::tempdir;
 
     use super::*;
@@ -1036,11 +1047,14 @@ mod tests {
             files_only: false,
             directories_only: false,
             files_per_dir: 20,
+            max_results: 0,
+            color: true,
             output_format: filefind_common::config::OutputFormat::Grouped,
             sort_by: SortBy::Name,
             verbose: false,
             database_path: PathBuf::new(),
             path_mappings: HashMap::new(),
+            index_scope: IndexScope::default(),
             move_to: None,
             force_overwrite: false,
             hyperlinks: Hyperlinker::disabled(),
@@ -2524,6 +2538,8 @@ mod tests {
 
 #[cfg(test)]
 mod test_mapped_search_entries {
+    use filefind_common::IndexScope;
+
     use super::*;
     use crate::hyperlink::Hyperlinker;
 
@@ -2547,11 +2563,14 @@ mod test_mapped_search_entries {
             files_only: false,
             directories_only: false,
             files_per_dir: 20,
+            max_results: 0,
+            color: true,
             output_format: OutputFormat::List,
             sort_by: SortBy::Name,
             verbose: false,
             database_path: PathBuf::from("test.db"),
             path_mappings,
+            index_scope: IndexScope::default(),
             move_to: None,
             force_overwrite: false,
             hyperlinks: Hyperlinker::disabled(),
@@ -2571,6 +2590,7 @@ mod test_mapped_search_entries {
 
 #[cfg(test)]
 mod test_readonly_rendering {
+    use filefind_common::IndexScope;
     use filefind_common::types::{IndexedVolume, VolumeType};
     use tempfile::TempDir;
 
@@ -2626,11 +2646,14 @@ mod test_readonly_rendering {
                 files_only: false,
                 directories_only: false,
                 files_per_dir: 20,
+                max_results: 0,
+                color: true,
                 output_format: format,
                 sort_by: SortBy::Name,
                 verbose: false,
                 database_path: temp.path().join("filefind.db"),
                 path_mappings: HashMap::new(),
+                index_scope: IndexScope::default(),
                 move_to: None,
                 force_overwrite: false,
                 hyperlinks: Hyperlinker::disabled(),
@@ -2877,5 +2900,216 @@ mod test_buffered_output {
         assert_eq!(output_outcome(Ok(())).unwrap(), OutputOutcome::Written);
         let failure = output_outcome(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
         assert!(failure.is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_case_sensitive_search {
+    use filefind_common::Database;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+
+    use super::tests::search_config;
+    use super::*;
+    use crate::test_utils::make_file;
+
+    fn case_database() -> Database {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("CASE-TEST".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let files = vec![
+            FileEntry {
+                volume_id,
+                ..make_file("README.md", "C:\\Projects\\README.md", 100)
+            },
+            FileEntry {
+                volume_id,
+                ..make_file("readme.txt", "C:\\Projects\\readme.txt", 100)
+            },
+            FileEntry {
+                volume_id,
+                ..make_file("Report_Final.TXT", "C:\\Projects\\Report_Final.TXT", 100)
+            },
+            FileEntry {
+                volume_id,
+                ..make_file("report_final.txt", "C:\\Projects\\report_final.txt", 100)
+            },
+            FileEntry {
+                volume_id,
+                ..make_file("Report_Final.txt", "C:\\Projects\\Report_Final.txt", 100)
+            },
+        ];
+        database.insert_files_batch(&files).unwrap();
+        database
+    }
+
+    #[test]
+    fn plain_search_honors_case_sensitive() {
+        let database = case_database();
+        let config = CliConfig {
+            case_sensitive: true,
+            ..search_config(vec!["README"])
+        };
+        let results = search_any_pattern(&config, &database).unwrap();
+        let names: Vec<&str> = results.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["README.md"]);
+    }
+
+    #[test]
+    fn glob_search_honors_case_sensitive() {
+        let database = case_database();
+        let config = CliConfig {
+            case_sensitive: true,
+            ..search_config(vec!["README*"])
+        };
+        let results = search_any_pattern(&config, &database).unwrap();
+        let names: Vec<&str> = results.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["README.md"]);
+    }
+
+    #[test]
+    fn all_patterns_plain_glob_and_mixed_honor_case_sensitive() {
+        let database = case_database();
+
+        let all_plain = CliConfig {
+            match_all: true,
+            case_sensitive: true,
+            ..search_config(vec!["Report", "TXT"])
+        };
+        let plain_names: Vec<String> = search_all_patterns(&all_plain, &database)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(plain_names, vec!["Report_Final.TXT"]);
+
+        let all_glob = CliConfig {
+            match_all: true,
+            case_sensitive: true,
+            ..search_config(vec!["Report*", "*.TXT"])
+        };
+        let glob_names: Vec<String> = search_all_patterns(&all_glob, &database)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(glob_names, vec!["Report_Final.TXT"]);
+
+        let mixed = CliConfig {
+            match_all: true,
+            case_sensitive: true,
+            ..search_config(vec!["Report", "*.TXT"])
+        };
+        let mixed_names: Vec<String> = search_all_patterns(&mixed, &database)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(mixed_names, vec!["Report_Final.TXT"]);
+    }
+}
+
+#[cfg(test)]
+mod test_max_results {
+    use filefind_common::Database;
+    use filefind_common::config::OutputFormat;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+
+    use super::tests::{search_config, search_output};
+    use super::*;
+    use crate::test_utils::{make_dir, make_file};
+
+    fn limit_database() -> Database {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_c = database
+            .upsert_volume(&IndexedVolume::new("LIM-C".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let volume_d = database
+            .upsert_volume(&IndexedVolume::new("LIM-D".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let entries = vec![
+            FileEntry {
+                volume_id: volume_c,
+                ..make_dir("item_dir_1", "C:\\a_item_dir_1")
+            },
+            FileEntry {
+                volume_id: volume_c,
+                ..make_dir("item_dir_2", "C:\\a_item_dir_2")
+            },
+            FileEntry {
+                volume_id: volume_c,
+                ..make_dir("item_dir_3", "C:\\a_item_dir_3")
+            },
+            FileEntry {
+                volume_id: volume_c,
+                ..make_file("item_1.txt", "C:\\files\\item_1.txt", 10)
+            },
+            FileEntry {
+                volume_id: volume_c,
+                ..make_file("item_2.txt", "C:\\files\\item_2.txt", 20)
+            },
+            FileEntry {
+                volume_id: volume_d,
+                ..make_file("item_3.txt", "D:\\files\\item_3.txt", 30)
+            },
+            FileEntry {
+                volume_id: volume_d,
+                ..make_file("item_4.txt", "D:\\files\\item_4.txt", 40)
+            },
+        ];
+        database.insert_files_batch(&entries).unwrap();
+        database
+    }
+
+    #[test]
+    fn max_results_caps_entries_after_filtering_and_zero_is_unlimited() {
+        let database = limit_database();
+
+        let unlimited = CliConfig {
+            output_format: OutputFormat::List,
+            max_results: 0,
+            ..search_config(vec!["item_"])
+        };
+        assert_eq!(search_output(&unlimited, &database).lines().count(), 7);
+
+        let capped = CliConfig {
+            output_format: OutputFormat::List,
+            max_results: 3,
+            ..search_config(vec!["item_"])
+        };
+        assert_eq!(search_output(&capped, &database).lines().count(), 3);
+
+        // With files_only, directories that sort earlier must not consume the max_results budget.
+        let files_only = CliConfig {
+            output_format: OutputFormat::List,
+            files_only: true,
+            max_results: 2,
+            ..search_config(vec!["item_"])
+        };
+        let file_lines: Vec<String> = search_output(&files_only, &database)
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(file_lines, vec!["C:\\files\\item_1.txt", "C:\\files\\item_2.txt"]);
+
+        // With directories_only, only directories count toward max_results.
+        let dirs_only = CliConfig {
+            output_format: OutputFormat::List,
+            directories_only: true,
+            max_results: 2,
+            ..search_config(vec!["item_"])
+        };
+        let dir_lines: Vec<String> = search_output(&dirs_only, &database).lines().map(String::from).collect();
+        assert_eq!(dir_lines, vec!["C:\\a_item_dir_1", "C:\\a_item_dir_2"]);
+
+        // With a drive filter, entries on other drives must not consume the max_results budget.
+        let drive_d = CliConfig {
+            output_format: OutputFormat::List,
+            drives: vec!["D".to_string()],
+            max_results: 2,
+            ..search_config(vec!["item_"])
+        };
+        let drive_d_lines: Vec<String> = search_output(&drive_d, &database).lines().map(String::from).collect();
+        assert_eq!(drive_d_lines, vec!["D:\\files\\item_3.txt", "D:\\files\\item_4.txt"]);
     }
 }

@@ -23,6 +23,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use cli_tools_common::{file_reference, format_size, print_error, print_green, print_yellow, try_available_disk_space};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use filefind_common::IndexScope;
 use filefind_common::database::Database;
 #[cfg(windows)]
 use filefind_common::get_volume_prefix;
@@ -47,6 +48,14 @@ pub struct MoveCandidate {
     pub source_path: PathBuf,
     /// Path formatted for user output and skip reports.
     pub display_path: String,
+}
+
+/// Resolved stored database key and index-scope status for a move destination.
+struct DestinationTarget {
+    /// Stored database path key for the destination.
+    key: String,
+    /// Whether the destination stays within the configured index scope.
+    in_scope: bool,
 }
 
 /// Temporary backup directory holding an overwritten destination until reconciliation succeeds.
@@ -89,6 +98,8 @@ struct MoveContext<'a> {
     lock_store: Option<&'a ActiveLockStore>,
     /// Optional mapping from UNC prefix to mapped drive letter for reverse-mapping stored keys.
     path_mappings: Option<&'a HashMap<String, String>>,
+    /// Shared root and exclusion policy deciding whether moved destinations stay indexed.
+    index_scope: &'a IndexScope,
 }
 
 /// Summary of a completed move operation.
@@ -174,6 +185,7 @@ pub fn move_files(
     database: &Database,
     force_overwrite: bool,
     path_mappings: &HashMap<String, String>,
+    index_scope: &IndexScope,
 ) -> Result<()> {
     if candidates.is_empty() {
         println!("{}", "No files found to move.".yellow());
@@ -224,7 +236,7 @@ pub fn move_files(
     let total_size: u64 = filter_result
         .files_to_move
         .iter()
-        .map(|candidate| candidate.entry.size)
+        .map(|candidate| candidate_live_size(candidate))
         .sum();
     let required_space = cross_device_candidate_size(&filter_result.files_to_move, &destination);
 
@@ -281,6 +293,7 @@ pub fn move_files(
         abort_flag: &abort_flag,
         lock_store: lock_store.as_ref(),
         path_mappings: Some(path_mappings),
+        index_scope,
     };
 
     // Execute the moves with progress
@@ -349,6 +362,11 @@ fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
         .sum()
 }
 
+/// Return the current on-disk byte length of `candidate`, falling back to its indexed size if metadata is unavailable.
+fn candidate_live_size(candidate: &MoveCandidate) -> u64 {
+    fs::symlink_metadata(&candidate.source_path).map_or(candidate.entry.size, |metadata| metadata.len())
+}
+
 /// Calculate the total size of move candidates that require a cross-device copy.
 #[cfg(windows)]
 fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
@@ -363,7 +381,7 @@ fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path
                 _ => true,
             }
         })
-        .map(|candidate| candidate.entry.size)
+        .map(|candidate| candidate_live_size(candidate))
         .sum()
 }
 
@@ -383,7 +401,7 @@ fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path
                 _ => true,
             }
         })
-        .map(|candidate| candidate.entry.size)
+        .map(|candidate| candidate_live_size(candidate))
         .sum()
 }
 
@@ -670,6 +688,8 @@ fn execute_candidate_moves(
         let dest_path = context.destination.join(&*file_name);
         let source_path = candidate.source_path.as_path();
 
+        let candidate_size = candidate_live_size(candidate);
+
         let _lock_guard = match context
             .lock_store
             .map(|store| store.try_acquire(&[source_path.to_path_buf(), dest_path.clone()], "move"))
@@ -680,7 +700,7 @@ fn execute_candidate_moves(
                     path: candidate.display_path.clone(),
                     reason: SkipReason::LockedByOtherTool(holder.tool),
                 });
-                progress_bar.inc(candidate.entry.size);
+                progress_bar.inc(candidate_size);
                 continue;
             }
             Some(Err(error)) => {
@@ -700,9 +720,9 @@ fn execute_candidate_moves(
             &progress_bar,
             context,
         ) {
-            Ok(()) => {
+            Ok(moved_size) => {
                 summary.moved += 1;
-                summary.total_size_moved += candidate.entry.size;
+                summary.total_size_moved += moved_size;
             }
             Err(MoveError::Aborted) => {
                 summary.aborted = true;
@@ -715,7 +735,7 @@ fn execute_candidate_moves(
                     print_error!("Failed to move {}: {error}", candidate.display_path);
                 });
                 // Advance progress bar past this file so totals stay correct
-                progress_bar.inc(candidate.entry.size);
+                progress_bar.inc(candidate_size);
             }
         }
     }
@@ -801,14 +821,19 @@ fn files_have_same_contents(source: &Path, destination: &Path) -> Result<bool> {
     Ok(hash_file(source)? == hash_file(destination)?)
 }
 
+/// Remove a duplicate source file whose bytes match the destination and reconcile the index.
+///
+/// When `target.in_scope` is false, the source row is deleted from the index
+/// without retaining an out-of-scope destination path.
 fn deduplicate_identical_file(
     file: &FileEntry,
     source: &Path,
-    destination_key: &str,
+    target: &DestinationTarget,
     file_name: &str,
+    source_size: u64,
     progress_bar: &ProgressBar,
     database: &Database,
-) -> Result<(), MoveError> {
+) -> Result<u64, MoveError> {
     let parent = source
         .parent()
         .ok_or_else(|| MoveError::Failed(anyhow::anyhow!("Source has no parent directory")))?;
@@ -819,7 +844,13 @@ fn deduplicate_identical_file(
     let staged_source = backup.path().join(file_name);
     fs::rename(source, &staged_source).map_err(|error| MoveError::Failed(error.into()))?;
 
-    match database.reconcile_identical_file(&file.full_path, destination_key, file_name) {
+    let reconciliation = if target.in_scope {
+        database.reconcile_identical_file(&file.full_path, &target.key, file_name)
+    } else {
+        database.delete_file_by_path(&file.full_path)
+    };
+
+    match reconciliation {
         Ok(true) => {
             if let Err(error) = fs::remove_file(&staged_source) {
                 let preserved = backup.keep();
@@ -829,14 +860,14 @@ fn deduplicate_identical_file(
                     error
                 );
             }
-            progress_bar.inc(file.size);
-            Ok(())
+            progress_bar.inc(source_size);
+            Ok(source_size)
         }
         result => {
             let error = match result {
                 Ok(false) => anyhow::anyhow!("Source path was absent from the index: {}", file.full_path),
                 Err(error) => error,
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(source_size),
             };
             if fs::symlink_metadata(source).is_ok() || fs::rename(&staged_source, source).is_err() {
                 let preserved = backup.keep();
@@ -888,6 +919,9 @@ fn resolve_stored_destination_key(destination: &Path, path_mappings: Option<&Has
     destination_str.into_owned()
 }
 
+/// Move one indexed file to `destination` and reconcile or remove its database entry.
+///
+/// Returns the live on-disk byte size moved.
 fn move_indexed_file(
     file: &FileEntry,
     source: &Path,
@@ -895,12 +929,85 @@ fn move_indexed_file(
     file_name: &str,
     progress_bar: &ProgressBar,
     context: &MoveContext<'_>,
-) -> Result<(), MoveError> {
+) -> Result<u64, MoveError> {
+    move_indexed_file_with(
+        file,
+        source,
+        destination,
+        file_name,
+        progress_bar,
+        context,
+        move_single_file,
+    )
+}
+
+/// Resolve the database key and index-scope status for `destination`.
+fn resolve_destination_target(destination: &Path, context: &MoveContext<'_>) -> Result<DestinationTarget, MoveError> {
+    let key = resolve_stored_destination_key(destination, context.path_mappings);
+    let volume = context.database.get_volume_for_path(&key).map_err(MoveError::Failed)?;
+    let in_scope = context
+        .index_scope
+        .is_included(&key, volume.as_ref().map(|entry| entry.mount_point.as_str()));
+    Ok(DestinationTarget { key, in_scope })
+}
+
+/// Reconcile a moved file in `database`, or remove the source entry when `target` is outside scope.
+fn reconcile_moved_entry(
+    file: &FileEntry,
+    destination: &Path,
+    file_name: &str,
+    target: &DestinationTarget,
+    overwrite_existing: bool,
+    database: &Database,
+) -> Result<bool> {
+    if !target.in_scope {
+        return database.delete_file_by_path(&file.full_path);
+    }
+
+    // A rename keeps the file reference and a copy gets a new one,
+    // so the moved file takes the reference it has at the destination when that volume stores references.
+    let reference = if matches!(database.is_on_ntfs_volume(&target.key), Ok(true)) {
+        file_reference(destination)
+    } else {
+        None
+    };
+    database.reconcile_moved_file(&file.full_path, &target.key, file_name, overwrite_existing, reference)
+}
+
+/// Stage an existing destination entry into a sibling temporary directory before overwriting it.
+fn stage_destination_backup(
+    destination: &Path,
+    file_name: &str,
+    parent: &Path,
+) -> Result<DestinationBackup, MoveError> {
+    let directory = tempfile::Builder::new()
+        .prefix(".filefind-backup-")
+        .tempdir_in(parent)
+        .map_err(|error| MoveError::Failed(error.into()))?;
+    let backup_path = directory.path().join(file_name);
+    fs::rename(destination, &backup_path).map_err(|error| MoveError::Failed(error.into()))?;
+    Ok(DestinationBackup { directory, backup_path })
+}
+
+/// Move one indexed file using a caller-supplied transfer function, verifying against the live on-disk size.
+///
+/// Destinations outside `context.index_scope` remove the source row from the index
+/// rather than keeping an out-of-scope destination entry.
+fn move_indexed_file_with(
+    file: &FileEntry,
+    source: &Path,
+    destination: &Path,
+    file_name: &str,
+    progress_bar: &ProgressBar,
+    context: &MoveContext<'_>,
+    transfer: impl Fn(&Path, &Path, u64, &ProgressBar, &AtomicBool) -> Result<(), MoveError>,
+) -> Result<u64, MoveError> {
     reject_unexpected_destination(destination, context.force_overwrite)?;
 
     let source_meta = fs::symlink_metadata(source).map_err(|error| MoveError::Failed(error.into()))?;
+    let source_size = source_meta.len();
     let dest_meta = fs::symlink_metadata(destination).ok();
-    let destination_key = resolve_stored_destination_key(destination, context.path_mappings);
+    let target = resolve_destination_target(destination, context)?;
 
     if let Some(ref existing_dest_meta) = dest_meta {
         if existing_dest_meta.file_type().is_dir() {
@@ -931,8 +1038,9 @@ fn move_indexed_file(
                     return deduplicate_identical_file(
                         file,
                         source,
-                        &destination_key,
+                        &target,
                         file_name,
+                        source_size,
                         progress_bar,
                         context.database,
                     );
@@ -944,18 +1052,12 @@ fn move_indexed_file(
     }
 
     let backup = if dest_meta.is_some() {
-        let directory = tempfile::Builder::new()
-            .prefix(".filefind-backup-")
-            .tempdir_in(context.destination)
-            .map_err(|error| MoveError::Failed(error.into()))?;
-        let backup_path = directory.path().join(file_name);
-        fs::rename(destination, &backup_path).map_err(|error| MoveError::Failed(error.into()))?;
-        Some(DestinationBackup { directory, backup_path })
+        Some(stage_destination_backup(destination, file_name, context.destination)?)
     } else {
         None
     };
 
-    if let Err(error) = move_single_file(source, destination, file.size, progress_bar, context.abort_flag) {
+    if let Err(error) = transfer(source, destination, source_size, progress_bar, context.abort_flag) {
         if fs::symlink_metadata(destination).is_ok() {
             if let Some(backup) = backup {
                 let preserved = backup.directory.keep();
@@ -971,19 +1073,13 @@ fn move_indexed_file(
         return Err(error);
     }
 
-    // A rename keeps the file reference and a copy gets a new one,
-    // so the moved file takes the reference it has at the destination when that volume stores references.
-    let reference = if matches!(context.database.is_on_ntfs_volume(&destination_key), Ok(true)) {
-        file_reference(destination)
-    } else {
-        None
-    };
-    let reconciliation = context.database.reconcile_moved_file(
-        &file.full_path,
-        &destination_key,
+    let reconciliation = reconcile_moved_entry(
+        file,
+        destination,
         file_name,
+        &target,
         backup.is_some(),
-        reference,
+        context.database,
     );
     if matches!(reconciliation, Ok(true)) {
         if let Some(backup) = backup
@@ -996,15 +1092,15 @@ fn move_indexed_file(
                 error
             );
         }
-        return Ok(());
+        return Ok(source_size);
     }
 
     let error = match reconciliation {
         Ok(false) => anyhow::anyhow!("Source path was absent from the index: {}", file.full_path),
         Err(error) => error,
-        Ok(true) => return Ok(()),
+        Ok(true) => return Ok(source_size),
     };
-    rollback_unreconciled_move(source, destination, file.size, progress_bar, backup, error)
+    rollback_unreconciled_move(source, destination, source_size, progress_bar, backup, error, &transfer)
 }
 
 /// Move a file back to `source` and restore any replaced destination backup when index reconciliation fails.
@@ -1015,11 +1111,12 @@ fn rollback_unreconciled_move(
     progress_bar: &ProgressBar,
     backup: Option<DestinationBackup>,
     reconciliation_error: anyhow::Error,
-) -> Result<(), MoveError> {
+    transfer: &impl Fn(&Path, &Path, u64, &ProgressBar, &AtomicBool) -> Result<(), MoveError>,
+) -> Result<u64, MoveError> {
     let rollback = if fs::symlink_metadata(source).is_ok() {
         Err(anyhow::anyhow!("Source path already exists; cannot safely roll back"))
     } else {
-        move_single_file(
+        transfer(
             destination,
             source,
             size,
@@ -2517,15 +2614,15 @@ mod tests {
         );
     }
 
-    fn overwrite_test_database() -> Database {
+    fn overwrite_test_database(root: &Path) -> Database {
         let database = Database::open_in_memory().expect("open database");
         database
             .upsert_volume(&IndexedVolume {
                 id: None,
                 serial_number: "MOVE-TEST".into(),
                 label: None,
-                mount_point: "C:".into(),
-                volume_type: VolumeType::Ntfs,
+                mount_point: root.to_string_lossy().into_owned(),
+                volume_type: VolumeType::Local,
                 is_online: true,
                 last_scan_time: None,
                 last_usn: None,
@@ -2545,7 +2642,7 @@ mod tests {
         let free_source = source_dir.join("free.mkv");
         fs::write(&locked_source, "locked").expect("write locked source");
         fs::write(&free_source, "free").expect("write free source");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         let locked_entry = make_file("converting.mkv", &locked_source.to_string_lossy(), 6);
         let free_entry = make_file("free.mkv", &free_source.to_string_lossy(), 4);
         database.insert_file(&locked_entry).expect("index locked source");
@@ -2569,6 +2666,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: Some(&mover_locks),
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let summary = execute_moves(&[&locked_entry, &free_entry], 10, 0, Vec::new(), &context);
 
@@ -2611,7 +2709,7 @@ mod tests {
         fs::create_dir_all(&dest_dir).expect("destination directory");
         let source = source_dir.join("data.txt");
         fs::write(&source, "contents").expect("write source");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         let entry = make_file("data.txt", &source.to_string_lossy(), 8);
         database.insert_file(&entry).expect("index source");
         let mover_locks =
@@ -2625,6 +2723,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: Some(&mover_locks),
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let summary = execute_moves(&[&entry], 8, 0, Vec::new(), &context);
 
@@ -2648,7 +2747,7 @@ mod tests {
         let destination = dest_dir.join("data.txt");
         fs::write(&source, "new contents").expect("write source");
         fs::write(&destination, "old contents").expect("write destination");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         let source_entry = make_file("data.txt", &source.to_string_lossy(), 12);
         let dest_entry = make_file("data.txt", &destination.to_string_lossy(), 12);
         database.insert_file(&source_entry).expect("index source");
@@ -2661,6 +2760,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
 
         assert!(
@@ -2707,7 +2807,7 @@ mod tests {
         let destination = dest_dir.join("data.txt");
         fs::write(&source, "same bytes").expect("write source");
         fs::write(&destination, "same bytes").expect("write destination");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         let source_entry = make_file("data.txt", &source.to_string_lossy(), 10);
         let dest_entry = make_file("data.txt", &destination.to_string_lossy(), 42);
         database.insert_file(&source_entry).expect("index source");
@@ -2720,6 +2820,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
 
         assert!(
@@ -2760,7 +2861,7 @@ mod tests {
         let destination = temp.path().join("destination.txt");
         fs::write(&source, "source").expect("write source");
         fs::write(&destination, "destination").expect("write destination");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         let abort_flag = AtomicBool::new(false);
         let context = MoveContext {
             destination: temp.path(),
@@ -2769,6 +2870,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let source_entry = make_file("source.txt", &source.to_string_lossy(), 6);
 
@@ -2801,7 +2903,7 @@ mod tests {
         let destination = dest_dir.join("data.txt");
         fs::write(&source, "new contents").expect("write source");
         fs::write(&destination, "old contents").expect("write destination");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         database
             .insert_file(&make_file("data.txt", &destination.to_string_lossy(), 12))
             .expect("index destination");
@@ -2814,6 +2916,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
 
         assert!(
@@ -2850,7 +2953,7 @@ mod tests {
         let source = temp.path().join("missing.txt");
         let destination = dest_dir.join("missing.txt");
         fs::write(&destination, "old contents").expect("write destination");
-        let database = overwrite_test_database();
+        let database = overwrite_test_database(temp.path());
         let abort_flag = AtomicBool::new(false);
         let context = MoveContext {
             destination: &dest_dir,
@@ -2859,6 +2962,7 @@ mod tests {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let source_entry = make_file("missing.txt", &source.to_string_lossy(), 12);
 
@@ -2988,6 +3092,7 @@ mod test_safe_moves_unix {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
 
         let result = move_indexed_file(
@@ -3042,6 +3147,7 @@ mod test_safe_moves_unix {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
 
         let result = move_indexed_file(
@@ -3097,6 +3203,7 @@ mod test_safe_moves_unix {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let result = move_indexed_file(
             &source_entry,
@@ -3137,6 +3244,7 @@ mod test_safe_moves_unix {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let result = move_indexed_file(
             &source_entry,
@@ -3179,6 +3287,7 @@ mod test_safe_moves_unix {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
         let result = move_indexed_file(
             &source_entry,
@@ -3283,6 +3392,7 @@ mod test_safe_moves_unix {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: Some(&mappings),
+            index_scope: &IndexScope::default(),
         };
         let summary = execute_candidate_moves(&[&candidate], 9, 0, Vec::new(), &context);
         assert_eq!(summary.moved, 1);
@@ -3343,6 +3453,7 @@ mod test_moved_file_reference {
             abort_flag: &abort_flag,
             lock_store: None,
             path_mappings: None,
+            index_scope: &IndexScope::default(),
         };
 
         let result = move_indexed_file(
@@ -3366,6 +3477,346 @@ mod test_moved_file_reference {
                 .delete_files_by_mft_references(volume_id, &[reference])
                 .unwrap(),
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_live_size_and_scope {
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+
+    use filefind_common::Database;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+    use indicatif::ProgressBar;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn move_uses_live_disk_size_when_file_grew_since_indexing() {
+        let temp = TempDir::new().unwrap();
+        let source_dir = temp.path().join("source");
+        let dest_dir = temp.path().join("dest");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let source = source_dir.join("growing.bin");
+        let live_bytes = vec![b'a'; 64];
+        fs::write(&source, &live_bytes).unwrap();
+
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "LIVE-SIZE".into(),
+                temp.path().to_string_lossy().into_owned(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let stale_entry = FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name: "growing.bin".into(),
+            full_path: source.to_string_lossy().into_owned(),
+            is_directory: false,
+            size: 5,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        };
+        database.insert_file(&stale_entry).unwrap();
+
+        let abort_flag = AtomicBool::new(false);
+        let context = MoveContext {
+            destination: &dest_dir,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &IndexScope::default(),
+        };
+        let progress_bar = ProgressBar::hidden();
+        progress_bar.set_length(64);
+        let destination = dest_dir.join("growing.bin");
+
+        let result = move_indexed_file(
+            &stale_entry,
+            &source,
+            &destination,
+            "growing.bin",
+            &progress_bar,
+            &context,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(progress_bar.position(), 64);
+        assert_eq!(fs::read(&destination).unwrap(), live_bytes);
+    }
+
+    #[test]
+    fn cross_device_copy_and_rollback_verify_against_live_disk_size() {
+        let temp = TempDir::new().unwrap();
+        let source_dir = temp.path().join("source");
+        let dest_dir = temp.path().join("dest");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let source = source_dir.join("growing_copy.bin");
+        let live_bytes = vec![b'z'; 96];
+        fs::write(&source, &live_bytes).unwrap();
+
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "COPY-LIVE".into(),
+                temp.path().to_string_lossy().into_owned(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let stale_entry = FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name: "growing_copy.bin".into(),
+            full_path: source.to_string_lossy().into_owned(),
+            is_directory: false,
+            size: 8,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        };
+        database.insert_file(&stale_entry).unwrap();
+
+        let abort_flag = AtomicBool::new(false);
+        let default_scope = IndexScope::default();
+        let context = MoveContext {
+            destination: &dest_dir,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &default_scope,
+        };
+        let progress_bar = ProgressBar::hidden();
+        progress_bar.set_length(96);
+        let destination = dest_dir.join("growing_copy.bin");
+
+        // Exercise verified copy path directly (simulating a cross-device move).
+        let moved_size = move_indexed_file_with(
+            &stale_entry,
+            &source,
+            &destination,
+            "growing_copy.bin",
+            &progress_bar,
+            &context,
+            move_by_verified_copy,
+        )
+        .expect("cross-device copy should verify against live 96-byte size, not stale 8-byte size");
+        assert_eq!(moved_size, 96);
+        assert_eq!(progress_bar.position(), 96);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination).unwrap(), live_bytes);
+
+        // Now simulate a failed reconciliation rollback via verified copy on another grown file.
+        let unindexed_source = source_dir.join("unindexed_growth.bin");
+        fs::write(&unindexed_source, &live_bytes).unwrap();
+        let unindexed_entry = FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name: "unindexed_growth.bin".into(),
+            full_path: unindexed_source.to_string_lossy().into_owned(),
+            is_directory: false,
+            size: 8,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        };
+        let rollback_dest = dest_dir.join("unindexed_growth.bin");
+        let rollback_bar = ProgressBar::hidden();
+        rollback_bar.set_length(96);
+
+        let rollback_result = move_indexed_file_with(
+            &unindexed_entry,
+            &unindexed_source,
+            &rollback_dest,
+            "unindexed_growth.bin",
+            &rollback_bar,
+            &context,
+            move_by_verified_copy,
+        );
+        assert!(rollback_result.is_err(), "missing DB row should trigger rollback");
+        assert_eq!(fs::read(&unindexed_source).unwrap(), live_bytes);
+        assert!(!rollback_dest.exists());
+        assert_eq!(rollback_bar.position(), 0);
+    }
+
+    /// Create an indexed file entry for `path` under `volume_id`.
+    fn make_indexed_entry(volume_id: i64, path: &Path, size: u64) -> FileEntry {
+        FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            full_path: path.to_string_lossy().into_owned(),
+            is_directory: false,
+            size,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        }
+    }
+
+    #[test]
+    fn move_out_of_scope_removes_source_from_index() {
+        let temp = TempDir::new().unwrap();
+        let indexed_root = temp.path().join("indexed");
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&indexed_root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let source_outside = indexed_root.join("export.txt");
+        let source_identical = indexed_root.join("dup.txt");
+        let dest_identical = outside_dir.join("dup.txt");
+        fs::write(&source_outside, "export").unwrap();
+        fs::write(&source_identical, "same").unwrap();
+        fs::write(&dest_identical, "same").unwrap();
+
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "SCOPE-TEST".into(),
+                indexed_root.to_string_lossy().into_owned(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let entry_outside = make_indexed_entry(volume_id, &source_outside, 6);
+        let entry_identical = make_indexed_entry(volume_id, &source_identical, 4);
+        database.insert_file(&entry_outside).unwrap();
+        database.insert_file(&entry_identical).unwrap();
+
+        let scope = IndexScope::new(
+            vec![indexed_root.to_string_lossy().into_owned()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let abort_flag = AtomicBool::new(false);
+
+        let outside_context = MoveContext {
+            destination: &outside_dir,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &scope,
+        };
+        let dest_outside = outside_dir.join("export.txt");
+        move_indexed_file(
+            &entry_outside,
+            &source_outside,
+            &dest_outside,
+            "export.txt",
+            &ProgressBar::hidden(),
+            &outside_context,
+        )
+        .unwrap();
+        assert!(!source_outside.exists());
+        assert_eq!(fs::read_to_string(&dest_outside).unwrap(), "export");
+        assert!(database.get_file_by_path(&entry_outside.full_path).unwrap().is_none());
+        assert!(
+            database
+                .get_file_by_path(&dest_outside.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+
+        // Force deduplication against an identical file outside configured roots deletes source without indexing destination.
+        let force_outside_context = MoveContext {
+            destination: &outside_dir,
+            force_overwrite: true,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &scope,
+        };
+        move_indexed_file(
+            &entry_identical,
+            &source_identical,
+            &dest_identical,
+            "dup.txt",
+            &ProgressBar::hidden(),
+            &force_outside_context,
+        )
+        .unwrap();
+        assert!(!source_identical.exists());
+        assert_eq!(fs::read_to_string(&dest_identical).unwrap(), "same");
+        assert!(database.get_file_by_path(&entry_identical.full_path).unwrap().is_none());
+        assert!(
+            database
+                .get_file_by_path(&dest_identical.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn move_into_excluded_dir_removes_source_from_index() {
+        let temp = TempDir::new().unwrap();
+        let indexed_root = temp.path().join("indexed");
+        let excluded_dir = indexed_root.join("ignored");
+        fs::create_dir_all(&excluded_dir).unwrap();
+
+        let source_excluded = indexed_root.join("skip.txt");
+        fs::write(&source_excluded, "skip").unwrap();
+
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "EXCL-TEST".into(),
+                indexed_root.to_string_lossy().into_owned(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let entry_excluded = make_indexed_entry(volume_id, &source_excluded, 4);
+        database.insert_file(&entry_excluded).unwrap();
+
+        let scope = IndexScope::new(
+            vec![indexed_root.to_string_lossy().into_owned()],
+            vec!["ignored".to_string()],
+            Vec::new(),
+        );
+        let abort_flag = AtomicBool::new(false);
+        let excluded_context = MoveContext {
+            destination: &excluded_dir,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &scope,
+        };
+        let dest_excluded = excluded_dir.join("skip.txt");
+        move_indexed_file(
+            &entry_excluded,
+            &source_excluded,
+            &dest_excluded,
+            "skip.txt",
+            &ProgressBar::hidden(),
+            &excluded_context,
+        )
+        .unwrap();
+        assert!(!source_excluded.exists());
+        assert_eq!(fs::read_to_string(&dest_excluded).unwrap(), "skip");
+        assert!(database.get_file_by_path(&entry_excluded.full_path).unwrap().is_none());
+        assert!(
+            database
+                .get_file_by_path(&dest_excluded.to_string_lossy())
+                .unwrap()
+                .is_none()
         );
     }
 }
