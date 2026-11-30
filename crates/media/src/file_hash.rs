@@ -58,26 +58,9 @@ pub fn hash_file(path: &Path) -> anyhow::Result<blake3::Hash> {
 ///
 /// # Errors
 /// Returns an error when the file cannot be opened or read.
-pub fn hash_file_with_progress(path: &Path, mut report_progress: impl FnMut(u64)) -> anyhow::Result<blake3::Hash> {
-    let mut file = std::fs::File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0; HASH_BUFFER_SIZE];
-
-    loop {
-        let bytes_read = file
-            .read(&mut buffer)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        if bytes_read == 0 {
-            break;
-        }
-        let Some(chunk) = buffer.get(..bytes_read) else {
-            anyhow::bail!("Read more bytes than the buffer capacity from {}", path.display());
-        };
-        hasher.update(chunk);
-        report_progress(bytes_read as u64);
-    }
-
-    Ok(hasher.finalize())
+pub fn hash_file_with_progress(path: &Path, report_progress: impl FnMut(u64)) -> anyhow::Result<blake3::Hash> {
+    let file = std::fs::File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    hash_reader_with_progress(file, path, report_progress)
 }
 
 /// Calculate a BLAKE3 hash and reject it if the file changed while being read.
@@ -102,6 +85,32 @@ pub fn hash_file_if_unchanged_with_progress(
     let hash = hash_file_with_progress(path, report_progress)?;
     verify_file_unchanged(path, expected)?;
     Ok(hash)
+}
+
+/// Calculate the BLAKE3 hash from a [`Read`] stream using sequential buffered reads.
+fn hash_reader_with_progress(
+    mut reader: impl Read,
+    path: &Path,
+    mut report_progress: impl FnMut(u64),
+) -> anyhow::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0; HASH_BUFFER_SIZE];
+
+    loop {
+        let bytes_read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(bytes_read) => bytes_read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).with_context(|| format!("Failed to read {}", path.display())),
+        };
+        let Some(chunk) = buffer.get(..bytes_read) else {
+            anyhow::bail!("Read more bytes than the buffer capacity from {}", path.display());
+        };
+        hasher.update(chunk);
+        report_progress(bytes_read as u64);
+    }
+
+    Ok(hasher.finalize())
 }
 
 /// Convert a [`std::time::SystemTime`] to signed nanoseconds relative to the Unix epoch.
@@ -233,5 +242,55 @@ mod test_file_hash {
         let result = hash_file_if_unchanged_with_progress(&path, stale_fingerprint, |_| {});
 
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_file_hash_interrupted {
+    use std::io;
+
+    use super::*;
+
+    struct IntermittentInterruptedReader<'a> {
+        data: &'a [u8],
+        offset: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for IntermittentInterruptedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.offset >= self.data.len() {
+                return Ok(0);
+            }
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            let remaining = &self.data[self.offset..];
+            let count = remaining.len().min(buf.len()).min(7);
+            buf[..count].copy_from_slice(&remaining[..count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn retries_interrupted_reads_and_reports_exact_progress() {
+        let payload = b"interrupted stream contents across multiple small chunks";
+        let reader = IntermittentInterruptedReader {
+            data: payload,
+            offset: 0,
+            interrupt_next: true,
+        };
+        let mut reported_bytes = 0u64;
+
+        let hash = hash_reader_with_progress(reader, Path::new("interrupted.bin"), |n| {
+            reported_bytes += n;
+        })
+        .expect("interrupted reads should be retried");
+
+        assert_eq!(reported_bytes, payload.len() as u64);
+        assert_eq!(hash, blake3::hash(payload));
     }
 }
