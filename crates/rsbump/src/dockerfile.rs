@@ -3,7 +3,8 @@
 //! Finds `FROM` lines that use the official `rust` image,
 //! and pins their tag to the target Rust version while keeping the image variant,
 //! so `rust:1-slim-trixie` becomes `rust:1.100-slim-trixie`.
-//! A digest on the line is replaced with the digest of the new tag.
+//! Every candidate tag is verified against the registry before rewriting,
+//! and a digest on the line is replaced with the digest of the new tag.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -144,7 +145,8 @@ pub fn is_dockerfile(path: &Path) -> bool {
 /// Rewrite every `rust` base image in the Dockerfile content to the target version.
 ///
 /// `resolve_digest` returns the digest for a `rust` image tag, or `None` when the tag does not exist.
-/// It is only called for lines that already pin a digest.
+/// It is called for every line whose tag would change or that pins a digest,
+/// leaving the line unchanged with a warning when the tag is missing or cannot be verified.
 pub fn update_dockerfile(
     content: &str,
     target: RustVersion,
@@ -376,30 +378,36 @@ fn rewrite_line(
     }
     let new_tag = tag.with_version(target);
 
-    let new_digest = match old_digest {
-        None => None,
-        Some(_) => match resolve_digest(&new_tag) {
-            Ok(Some(digest)) => Some(digest),
-            Ok(None) => {
-                update
-                    .warnings
-                    .push(format!("Image tag rust:{new_tag} not found, keeping {}", line.trim()));
-                return None;
-            }
-            Err(error) => {
-                update
-                    .warnings
-                    .push(format!("Failed to resolve digest for rust:{new_tag}: {error:#}"));
-                return None;
-            }
-        },
+    let old_reference = line.get(image.start()..reference_end)?.to_string();
+    let new_tag_reference = format!("{}:{new_tag}", image.as_str());
+    if old_digest.is_none() && new_tag_reference == old_reference {
+        return None;
+    }
+
+    let new_digest = match resolve_digest(&new_tag) {
+        Ok(Some(digest)) => digest,
+        Ok(None) => {
+            update
+                .warnings
+                .push(format!("Image tag rust:{new_tag} not found, keeping {}", line.trim()));
+            return None;
+        }
+        Err(error) => {
+            let message = if old_digest.is_some() {
+                format!("Failed to resolve digest for rust:{new_tag}: {error:#}")
+            } else {
+                format!("Failed to verify image tag rust:{new_tag}: {error:#}")
+            };
+            update.warnings.push(message);
+            return None;
+        }
     };
 
-    let old_reference = line.get(image.start()..reference_end)?.to_string();
-    let new_reference = new_digest.map_or_else(
-        || format!("{}:{new_tag}", image.as_str()),
-        |digest| format!("{}:{new_tag}@{digest}", image.as_str()),
-    );
+    let new_reference = if old_digest.is_some() {
+        format!("{new_tag_reference}@{new_digest}")
+    } else {
+        new_tag_reference
+    };
     if new_reference == old_reference {
         return None;
     }
@@ -466,7 +474,11 @@ mod test_update_dockerfile {
 
     #[expect(clippy::unnecessary_wraps, reason = "matches the resolver signature")]
     fn fake_resolver(tag: &str) -> Result<Option<String>> {
-        Ok((tag == "1.100-slim-trixie").then(|| NEW_DIGEST.to_string()))
+        let exists = matches!(
+            tag,
+            "1.100" | "1.100-slim" | "1.100-slim-trixie" | "1.100-alpine" | "1.100-alpine3.20" | "1.100.0-alpine3.20"
+        );
+        Ok(exists.then(|| NEW_DIGEST.to_string()))
     }
 
     fn update(content: &str) -> DockerfileUpdate {
@@ -617,10 +629,66 @@ mod test_update_dockerfile {
 
     #[test]
     fn missing_tag_keeps_line_and_warns() {
-        let content = format!("FROM rust:1-alpine@{OLD_DIGEST}\n");
+        let content = format!("FROM rust:1-missing@{OLD_DIGEST}\n");
         let result = update(&content);
         assert_eq!(result.content, content);
+        assert!(!result.is_changed());
         assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("rust:1.100-missing not found"));
+    }
+
+    #[test]
+    fn missing_tag_without_digest_keeps_line_and_warns() {
+        let content = "FROM rust:1.100.0-trixie AS builder\n";
+        let result = update_dockerfile(content, RustVersion::new(1, 100, 1), &|_| Ok(None));
+        assert_eq!(result.content, content);
+        assert!(!result.is_changed());
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("rust:1.100.1-trixie not found"));
+    }
+
+    #[test]
+    fn resolver_error_without_digest_keeps_line_and_warns() {
+        let content = "FROM rust:1.100.0-trixie AS builder\n";
+        let result = update_dockerfile(content, RustVersion::new(1, 100, 1), &|_| {
+            anyhow::bail!("network timeout")
+        });
+        assert_eq!(result.content, content);
+        assert!(!result.is_changed());
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("Failed to verify image tag rust:1.100.1-trixie"));
+    }
+
+    #[test]
+    fn resolver_error_with_digest_keeps_line_and_warns() {
+        let content = format!("FROM rust:1-slim-trixie@{OLD_DIGEST} AS builder\n");
+        let result = update_dockerfile(&content, TARGET, &|_| anyhow::bail!("network timeout"));
+        assert_eq!(result.content, content);
+        assert!(!result.is_changed());
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("Failed to resolve digest for rust:1.100-slim-trixie"));
+    }
+
+    #[test]
+    fn already_current_without_digest_skips_registry_lookup() {
+        let content = "FROM rust:1.100-slim\n";
+        let result = update_dockerfile(content, TARGET, &|tag| {
+            anyhow::bail!("unexpected registry lookup for {tag}")
+        });
+        assert_eq!(result.content, content);
+        assert!(!result.is_changed());
+        assert_eq!(result.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn newer_pin_without_digest_skips_registry_lookup() {
+        let content = "FROM rust:1.101-slim\n";
+        let result = update_dockerfile(content, TARGET, &|tag| {
+            anyhow::bail!("unexpected registry lookup for {tag}")
+        });
+        assert_eq!(result.content, content);
+        assert!(!result.is_changed());
+        assert_eq!(result.warnings, Vec::<String>::new());
     }
 
     #[test]

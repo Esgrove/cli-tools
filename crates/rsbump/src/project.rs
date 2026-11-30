@@ -24,7 +24,7 @@ use crate::dockerfile::update_dockerfile;
 use crate::manifest::{
     FieldLocation, ManifestUpdate, RustVersion, VersionChange, has_workspace_table, update_rust_version,
 };
-use crate::registry::DigestResolver;
+use crate::registry::{DigestResolver, ImageResolver};
 
 /// Options that control which steps run.
 #[derive(Debug, Clone, Copy, Default)]
@@ -50,8 +50,8 @@ pub struct RunContext<'a> {
     pub target: RustVersion,
     /// Step options.
     pub options: Options,
-    /// Docker Hub digest lookup.
-    pub resolver: &'a DigestResolver,
+    /// Docker Hub image tag and digest lookup.
+    pub resolver: &'a dyn ImageResolver,
     /// Every discovered project root, used to keep nested projects apart.
     pub roots: &'a [PathBuf],
     /// Serializes git commits, since projects can share a repository.
@@ -1204,7 +1204,10 @@ mod test_git_state {
             ("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.100\"\n"),
             ("Dockerfile", "FROM rust:1.100.0-slim AS builder\n"),
         ]);
-        let resolver = DigestResolver::new().expect("resolver");
+        let resolver = |tag: &str| {
+            Ok((tag == "1.100.1-slim")
+                .then(|| "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string()))
+        };
         let roots = vec![root.clone()];
         let commit_lock = Mutex::new(());
         let context = RunContext {
@@ -1233,6 +1236,38 @@ mod test_git_state {
             .stdout;
         assert_eq!(subject, "rust: update to 1.100.1");
     }
+
+    #[test]
+    fn missing_docker_image_tag_leaves_dockerfile_unchanged_and_warns() {
+        let (_temp, root) = init_repo(&[
+            ("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.100\"\n"),
+            ("Dockerfile", "FROM rust:1.100.0-trixie AS builder\n"),
+        ]);
+        let resolver = |_: &str| Ok(None);
+        let roots = vec![root.clone()];
+        let commit_lock = Mutex::new(());
+        let context = RunContext {
+            target: RustVersion::new(1, 100, 1),
+            options: Options::default(),
+            resolver: &resolver,
+            roots: &roots,
+            commit_lock: &commit_lock,
+            observer: &(),
+        };
+
+        let report = process_project(&root, GitState::default(), &context);
+
+        assert_eq!(report.outcome, Outcome::Unchanged, "{:?}", report.entries);
+        assert_eq!(
+            fs::read_to_string(root.join("Dockerfile")).expect("read Dockerfile"),
+            "FROM rust:1.100.0-trixie AS builder\n"
+        );
+        assert!(report.entries.iter().any(|entry| matches!(
+            entry,
+            ReportEntry::DockerfileWarning { path, warning }
+                if path == "Dockerfile" && warning.contains("rust:1.100.1-trixie not found")
+        )));
+    }
 }
 
 #[cfg(test)]
@@ -1251,7 +1286,10 @@ mod test_bump_manifest {
         tree.file_with("app/Cargo.toml", "[package]\nname = 'app'\nrust-version = '1.90'\n");
         tree.file("app/src/lib.rs");
         tree.file_with("app/Dockerfile", "FROM rust:1\n");
-        let resolver = DigestResolver::new().unwrap();
+        let resolver = |tag: &str| {
+            Ok((tag == "1.100")
+                .then(|| "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string()))
+        };
         let context = RunContext {
             target: RustVersion::new(1, 100, 0),
             options: Options::default(),
