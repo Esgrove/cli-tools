@@ -491,3 +491,57 @@ fn a_line_the_fix_changes_is_reported_as_fixable() {
         );
     }
 }
+
+#[test]
+fn markdown_parentheticals_and_long_links_fix_cleanly_in_one_pass() {
+    let input = concat!(
+        "This document summarizes the transport architecture proposal\n",
+        "[Transport Proxy Architecture Guide](docs/proxy-design-v2.pdf), dated 17 November 2026.\n",
+        "\n",
+        "- Plan-only check of an already built image digest:\n",
+        "  `./deploy.sh --plan-only --image-digest sha256:<64-hex>` (default mode; never pushes images).\n",
+        "   1. Apply the deployment configuration for both staging environments:\n",
+        "      (both environments target the dev service and read `SERVICE_ADMIN_AUTH_TOKEN_VAL` from Secret Store `latest` at container revision startup).\n",
+        "- `session_ttl_secs`: `3600` (optional; `null` requires `allow_unbounded_session_ttl: true`).\n",
+        "- Run the worker daemon behind a single endpoint\n",
+        "  (`Direct` v1, `ProxyChannel`, and a private loopback `worker-cli proxy --local-worker` behind the daemon's single public port),\n",
+        "  forwarding client sessions transparently.\n",
+        "- Stream framing details\n",
+        "  (authenticated/encrypted `mux` stream with `TCP_NODELAY`, 32 KiB blocks, 448 KiB buffer bound, and half-close propagation)\n",
+    );
+    let expected = concat!(
+        "This document summarizes the transport architecture proposal\n",
+        "[Transport Proxy Architecture Guide](docs/proxy-design-v2.pdf), dated 17 November 2026.\n",
+        "\n",
+        "- Plan-only check of an already built image digest:\n",
+        "  `./deploy.sh --plan-only --image-digest sha256:<64-hex>` (default mode, never pushes images).\n",
+        "   1. Apply the deployment configuration for both staging environments:\n",
+        "      (both environments target the dev service\n",
+        "      and read `SERVICE_ADMIN_AUTH_TOKEN_VAL` from Secret Store `latest` at container revision startup).\n",
+        "- `session_ttl_secs`: `3600` (optional, `null` requires `allow_unbounded_session_ttl: true`).\n",
+        "- Run the worker daemon behind a single endpoint\n",
+        "  (`Direct` v1, `ProxyChannel`,\n",
+        "  and a private loopback `worker-cli proxy --local-worker` behind the daemon's single public port),\n",
+        "  forwarding client sessions transparently.\n",
+        "- Stream framing details\n",
+        "  (authenticated/encrypted `mux` stream with `TCP_NODELAY`,\n",
+        "  32 KiB blocks, 448 KiB buffer bound, and half-close propagation)\n",
+    );
+    let options = FormatOptions::default();
+
+    let first = format(input, FileKind::Markdown, &options);
+    assert_eq!(first.fixed_text.as_deref(), Some(expected));
+    assert!(
+        first.violations.iter().all(|violation| violation.fixable),
+        "every violation should be fixable: {:?}",
+        first.violations
+    );
+
+    let second = format(expected, FileKind::Markdown, &options);
+    assert_eq!(second.fixed_text, None, "formatting again should be a no-op");
+    assert!(
+        second.violations.is_empty(),
+        "no violations should remain after formatting: {:?}",
+        second.violations
+    );
+}

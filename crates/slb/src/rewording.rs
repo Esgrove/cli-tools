@@ -7,14 +7,15 @@
 use std::ops::Range;
 
 use super::boundaries::{
-    clause_rank, collect_bracket_events, collect_emphasis_events, collect_quote_events, ends_sentence,
-    is_mid_clause_break, is_sentence_end, lines_ending_inside, lines_ending_inside_fitting_brackets, token_depths,
+    BracketKind, BracketPair, bracket_depths_from_pairs, clause_rank, collect_emphasis_events, collect_quote_events,
+    ends_sentence, is_mid_clause_break, is_sentence_end, lines_ending_inside, lines_ending_inside_fitting_brackets,
+    matched_bracket_pairs_from_refs, token_depths_from_refs,
 };
 use super::line_breaks::comfortable_fill;
 use super::options::FormatOptions;
 use super::paragraph::{HardBreak, Paragraph};
 use super::reflow::{capitalize, prefix_width};
-use super::token::{Token, TokenKind};
+use super::token::{Token, TokenKind, is_closer};
 use super::tokenizer::{RE_LOWERCASE_WORD, contains_word};
 use super::violation::{Violation, ViolationKind};
 
@@ -24,6 +25,11 @@ const FINITE_VERB_MARKERS: &[&str] = &[
     "is", "was", "were", "are", "am", "has", "have", "had", "will", "would", "could", "should", "can", "may", "might",
     "must", "does", "do", "did",
 ];
+
+/// Minimum number of tokens inside parentheses before a semicolon there is rewritten to a comma.
+///
+/// A two token pair such as `(a; b)` reads as notation rather than prose and is left alone.
+const MIN_PARENTHETICAL_TOKENS: usize = 3;
 
 /// A run of tokens that is reflowed as one unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +54,30 @@ struct DashRewrite {
     starts_new_sentence: bool,
     /// Reason the dash is left for a person to reword, when it cannot be rewritten automatically.
     unfixable: Option<&'static str>,
+}
+
+/// Planned action for one semicolon token in a paragraph.
+struct SemicolonDecision {
+    /// Index of the segment holding the semicolon token.
+    segment_index: usize,
+    /// Index of the semicolon token within its segment.
+    token_index: usize,
+    /// One based line number reported in the violation.
+    line: usize,
+    /// Whether the token following the semicolon lives in the same segment.
+    within_segment: bool,
+    /// Rewrite or refusal to apply.
+    action: SemicolonAction,
+}
+
+/// How a semicolon is rewritten, or why it is left for a person to reword.
+enum SemicolonAction {
+    Sentence {
+        capitalized_core: Option<String>,
+        force_break: bool,
+    },
+    Comma,
+    Refuse(&'static str),
 }
 
 /// Group paragraph lines into segments, joining lines that end mid-clause.
@@ -146,9 +176,18 @@ pub(super) fn reword_segments(
     if options.rules.semicolon {
         reword_semicolons(segments, options, line_offset, violations);
     }
-    if options.rules.em_dash {
+    if options.rules.em_dash
+        && segments
+            .iter()
+            .any(|segment| segment.tokens.iter().any(|token| token.kind == TokenKind::Dash))
+    {
+        let depths = paragraph_bracket_and_quote_depths(segments);
+        let mut offset = 0;
         for segment in segments.iter_mut() {
-            reword_dashes(segment, options, line_offset, violations);
+            let count = segment.tokens.len();
+            let slice = depths.get(offset..=offset + count).unwrap_or_default();
+            reword_dashes(segment, slice, options, line_offset, violations);
+            offset += count;
         }
     }
 }
@@ -228,7 +267,13 @@ fn dash_at_line_edge(previous: &Segment<'_>, next: &Segment<'_>) -> bool {
 /// When that text cannot start a sentence the dash becomes a colon instead,
 /// which introduces the rest without changing a word.
 /// A pair of dashes in one sentence encloses an aside, so both become commas.
-fn reword_dashes(segment: &mut Segment, options: &FormatOptions, line_offset: usize, violations: &mut Vec<Violation>) {
+fn reword_dashes(
+    segment: &mut Segment,
+    depths: &[usize],
+    options: &FormatOptions,
+    line_offset: usize,
+    violations: &mut Vec<Violation>,
+) {
     let dashes: Vec<usize> = segment
         .tokens
         .iter()
@@ -240,7 +285,6 @@ fn reword_dashes(segment: &mut Segment, options: &FormatOptions, line_offset: us
         return;
     }
     let count = segment.tokens.len();
-    let depths = bracket_and_quote_depths(&segment.tokens);
     let mut removed = vec![false; count];
     for index in dashes {
         let line = line_offset + segment.tokens.get(index).map_or(0, |token| token.origin_line);
@@ -275,7 +319,7 @@ fn reword_dashes(segment: &mut Segment, options: &FormatOptions, line_offset: us
             });
             continue;
         }
-        let rewrite = dash_rewrite(&segment.tokens, index, &depths, options);
+        let rewrite = dash_rewrite(&segment.tokens, index, depths, options);
         if let Some(reason) = rewrite.unfixable {
             violations.push(Violation {
                 line,
@@ -317,11 +361,13 @@ fn reword_dashes(segment: &mut Segment, options: &FormatOptions, line_offset: us
     });
 }
 
-/// Nesting depth of brackets and quotes before each token, the two spans a dash or semicolon must respect.
-fn bracket_and_quote_depths(tokens: &[Token<'_>]) -> Vec<usize> {
-    let brackets = token_depths(tokens, collect_bracket_events);
-    let quotes = token_depths(tokens, collect_quote_events);
-    (0..=tokens.len())
+/// Nesting depth of brackets and quotes before each token across every segment of the paragraph.
+fn paragraph_bracket_and_quote_depths(segments: &[Segment<'_>]) -> Vec<usize> {
+    let all_tokens: Vec<&Token<'_>> = segments.iter().flat_map(|segment| segment.tokens.iter()).collect();
+    let pairs = matched_bracket_pairs_from_refs(&all_tokens);
+    let brackets = bracket_depths_from_pairs(&pairs, all_tokens.len());
+    let quotes = token_depths_from_refs(&all_tokens, collect_quote_events);
+    (0..=all_tokens.len())
         .map(|index| brackets.get(index).copied().unwrap_or_default() + quotes.get(index).copied().unwrap_or_default())
         .collect()
 }
@@ -459,31 +505,100 @@ fn sentence_bounds(tokens: &[Token<'_>], index: usize, options: &FormatOptions) 
     start..end
 }
 
-/// Split clauses joined with a semicolon into separate sentences.
+/// Split clauses joined with a semicolon into separate sentences,
+/// or replace a semicolon inside a short parenthetical with a comma.
 fn reword_semicolons(
     segments: &mut [Segment],
     options: &FormatOptions,
     line_offset: usize,
     violations: &mut Vec<Violation>,
 ) {
-    for segment_index in 0..segments.len() {
-        let token_count = segments.get(segment_index).map_or(0, |segment| segment.tokens.len());
-        // The depths are the same for every semicolon of the segment,
-        // so scanning the brackets and quotes once keeps the pass linear in the number of tokens.
-        let depths = segments
-            .get(segment_index)
-            .map_or_default(|segment| bracket_and_quote_depths(&segment.tokens));
-        for token_index in 0..token_count {
-            let Some(segment) = segments.get(segment_index) else {
-                continue;
-            };
-            let Some(token) = segment.tokens.get(token_index) else {
-                continue;
-            };
+    let has_semicolon = segments
+        .iter()
+        .any(|segment| segment.tokens.iter().any(|token| token.trailing.ends_with(';')));
+    if !has_semicolon {
+        return;
+    }
+    let decisions = plan_semicolon_decisions(segments, options, line_offset);
+    for decision in decisions {
+        match decision.action {
+            SemicolonAction::Refuse(reason) => {
+                violations.push(Violation {
+                    line: decision.line,
+                    column: None,
+                    kind: ViolationKind::Semicolon,
+                    message: format!("semicolon joins clauses, {reason}").into(),
+                    fixable: false,
+                });
+            }
+            SemicolonAction::Comma => {
+                if let Some(segment) = segments.get_mut(decision.segment_index)
+                    && let Some(token) = segment.tokens.get_mut(decision.token_index)
+                {
+                    token.replace_trailing_end(',');
+                    segment.modified = true;
+                }
+                violations.push(Violation {
+                    line: decision.line,
+                    column: None,
+                    kind: ViolationKind::Semicolon,
+                    message: "semicolon replaced with a comma".into(),
+                    fixable: true,
+                });
+            }
+            SemicolonAction::Sentence {
+                capitalized_core,
+                force_break,
+            } => {
+                if let Some(segment) = segments.get_mut(decision.segment_index)
+                    && let Some(token) = segment.tokens.get_mut(decision.token_index)
+                {
+                    token.replace_trailing_end('.');
+                    token.force_break_after = force_break;
+                    segment.modified = true;
+                }
+                let (next_segment, next_index) = if decision.within_segment {
+                    (decision.segment_index, decision.token_index + 1)
+                } else {
+                    (decision.segment_index + 1, 0)
+                };
+                if let Some(new_core) = capitalized_core
+                    && let Some(next_segment) = segments.get_mut(next_segment)
+                    && let Some(next_token) = next_segment.tokens.get_mut(next_index)
+                {
+                    next_token.set_core(new_core);
+                    next_segment.modified = true;
+                }
+                violations.push(Violation {
+                    line: decision.line,
+                    column: None,
+                    kind: ViolationKind::Semicolon,
+                    message: "semicolon replaced with a period and a new sentence".into(),
+                    fixable: true,
+                });
+            }
+        }
+    }
+}
+
+/// Plan the rewrite or refusal for every semicolon across the segments of one paragraph.
+fn plan_semicolon_decisions(
+    segments: &[Segment<'_>],
+    options: &FormatOptions,
+    line_offset: usize,
+) -> Vec<SemicolonDecision> {
+    let all_tokens: Vec<&Token<'_>> = segments.iter().flat_map(|segment| segment.tokens.iter()).collect();
+    let bracket_pairs = matched_bracket_pairs_from_refs(&all_tokens);
+    let bracket_depths = bracket_depths_from_pairs(&bracket_pairs, all_tokens.len());
+    let quote_depths = token_depths_from_refs(&all_tokens, collect_quote_events);
+    let mut decisions = Vec::new();
+    let mut flat_offset = 0;
+    for (segment_index, segment) in segments.iter().enumerate() {
+        for (token_index, token) in segment.tokens.iter().enumerate() {
+            let flat_index = flat_offset + token_index;
             if !token.trailing.ends_with(';') {
                 continue;
             }
-            let line = line_offset + token.origin_line;
             let within_segment = token_index + 1 < segment.tokens.len();
             let crosses_segment = !within_segment && segment.hard_break == HardBreak::None;
             let next = if within_segment {
@@ -493,73 +608,168 @@ fn reword_semicolons(
             } else {
                 None
             };
-            let refusal = semicolon_refusal(&segment.tokens, token_index, next, &depths, options);
-            if let Some(reason) = refusal {
-                violations.push(Violation {
-                    line,
-                    column: None,
-                    kind: ViolationKind::Semicolon,
-                    message: format!("semicolon joins clauses, {reason}").into(),
-                    fixable: false,
-                });
-                continue;
-            }
-            let capitalized = next.and_then(|next| capitalize_token(next, options));
-            if let Some(segment) = segments.get_mut(segment_index)
-                && let Some(token) = segment.tokens.get_mut(token_index)
-            {
-                token.replace_trailing_end('.');
-                token.force_break_after = within_segment && !options.packs_sentences();
-                segment.modified = true;
-            }
-            let (next_segment, next_index) = if within_segment {
-                (segment_index, token_index + 1)
-            } else {
-                (segment_index + 1, 0)
-            };
-            if let Some(new_core) = capitalized
-                && let Some(next_segment) = segments.get_mut(next_segment)
-                && let Some(next_token) = next_segment.tokens.get_mut(next_index)
-            {
-                next_token.set_core(new_core);
-                next_segment.modified = true;
-            }
-            violations.push(Violation {
-                line,
-                column: None,
-                kind: ViolationKind::Semicolon,
-                message: "semicolon replaced with a period and a new sentence".into(),
-                fixable: true,
+            let action = semicolon_action(
+                &all_tokens,
+                flat_index,
+                next,
+                within_segment,
+                &bracket_pairs,
+                &bracket_depths,
+                &quote_depths,
+                options,
+            );
+            decisions.push(SemicolonDecision {
+                segment_index,
+                token_index,
+                line: line_offset + token.origin_line,
+                within_segment,
+                action,
             });
         }
+        flat_offset += segment.tokens.len();
+    }
+    decisions
+}
+
+/// Decide how to rewrite the semicolon at `flat_index`, or why it must be left alone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passing precomputed paragraph token tables avoids rebuilding them per semicolon"
+)]
+fn semicolon_action(
+    tokens: &[&Token<'_>],
+    flat_index: usize,
+    next: Option<&Token<'_>>,
+    within_segment: bool,
+    bracket_pairs: &[BracketPair],
+    bracket_depths: &[usize],
+    quote_depths: &[usize],
+    options: &FormatOptions,
+) -> SemicolonAction {
+    let Some(token) = tokens.get(flat_index).copied() else {
+        return SemicolonAction::Refuse("nothing follows it");
+    };
+    let Some(next) = next else {
+        return SemicolonAction::Refuse("nothing follows it");
+    };
+    if quote_depths.get(flat_index + 1).copied().unwrap_or_default() > 0 {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
+    }
+    let bracket_depth = bracket_depths.get(flat_index + 1).copied().unwrap_or_default();
+    if looks_like_code(token) || looks_like_code(next) {
+        return SemicolonAction::Refuse("the text looks like code");
+    }
+    if bracket_depth > 0 {
+        return parenthetical_semicolon_action(tokens, flat_index, next, bracket_depth, bracket_pairs, options);
+    }
+    let capitalized_core = capitalize_token(next, options);
+    if capitalized_core.is_none() && !can_start_sentence_unchanged(next) {
+        return SemicolonAction::Refuse("the next word cannot be capitalized");
+    }
+    SemicolonAction::Sentence {
+        capitalized_core,
+        force_break: within_segment && !options.packs_sentences(),
     }
 }
 
-/// Reason the semicolon after `tokens[index]` cannot be rewritten, or `None` when it can.
-fn semicolon_refusal(
-    tokens: &[Token<'_>],
-    index: usize,
-    next: Option<&Token>,
-    depths: &[usize],
+/// Decide how to rewrite a semicolon inside brackets, allowing safe rewrites inside simple parentheses.
+///
+/// A standalone parenthetical sentence such as `(First clause; second clause.)` splits into two sentences
+/// without forcing a line break.
+/// A short non-clause parenthetical without internal commas or finite auxiliary verbs,
+/// such as `(default mode; never pushes images)`, becomes comma separated.
+/// Anything else stays unfixable so code, super-commas, and comma splices are never mangled.
+fn parenthetical_semicolon_action(
+    tokens: &[&Token<'_>],
+    flat_index: usize,
+    next: &Token<'_>,
+    bracket_depth: usize,
+    bracket_pairs: &[BracketPair],
     options: &FormatOptions,
-) -> Option<&'static str> {
-    let token = tokens.get(index)?;
-    let Some(next) = next else {
-        return Some("nothing follows it");
+) -> SemicolonAction {
+    if bracket_depth != 1 {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
+    }
+    let Some(pair) = bracket_pairs
+        .iter()
+        .find(|pair| pair.kind == BracketKind::Parenthesis && pair.open <= flat_index && flat_index < pair.close)
+    else {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
     };
-    // The table holds the depth before each token,
-    // so the entry after the semicolon is the one that counts the brackets and quotes of the semicolon token.
-    // Bracket and quote free text yields an empty table, where every depth is zero.
-    if depths.get(index + 1).copied().unwrap_or_default() > 0 {
-        return Some("it is inside brackets or quotes");
+    let (Some(open_token), Some(close_token)) = (tokens.get(pair.open).copied(), tokens.get(pair.close).copied())
+    else {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
+    };
+    if !open_token.leading.contains('(') {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
     }
-    if looks_like_code(token) || looks_like_code(next) {
-        return Some("the text looks like code");
+    let has_other_semicolon = (pair.open..=pair.close)
+        .filter(|&index| index != flat_index)
+        .any(|index| tokens.get(index).is_some_and(|item| item.trailing.ends_with(';')));
+    if has_other_semicolon {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
     }
-    if capitalize_token(next, options).is_none() && !can_start_sentence_unchanged(next) {
-        return Some("the next word cannot be capitalized");
+    if starts_sentence_inside_paren(open_token) && ends_sentence_inside_paren(close_token) {
+        let capitalized_core = capitalize_token(next, options);
+        if capitalized_core.is_some() || can_start_sentence_unchanged(next) {
+            return SemicolonAction::Sentence {
+                capitalized_core,
+                force_break: false,
+            };
+        }
     }
-    None
+    if pair.close - pair.open + 1 < MIN_PARENTHETICAL_TOKENS {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
+    }
+    if parenthetical_has_comma(tokens, pair) || parenthetical_has_finite_verb(tokens, pair) {
+        return SemicolonAction::Refuse("it is inside brackets or quotes");
+    }
+    SemicolonAction::Comma
+}
+
+/// Whether the opening token of a parenthetical starts a capitalized sentence directly after `(`.
+fn starts_sentence_inside_paren(token: &Token<'_>) -> bool {
+    token.leading.ends_with('(') && token.core.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// Whether the closing token of a parenthetical ends with sentence punctuation before `)`.
+fn ends_sentence_inside_paren(token: &Token<'_>) -> bool {
+    token
+        .trailing
+        .find(')')
+        .and_then(|close| token.trailing.get(..close))
+        .is_some_and(|before| before.trim_end_matches(is_closer).ends_with(['.', '!', '?']))
+}
+
+/// Whether any token inside the parenthetical carries a prose comma before the closing `)`.
+fn parenthetical_has_comma(tokens: &[&Token<'_>], pair: &BracketPair) -> bool {
+    for index in pair.open..=pair.close {
+        let Some(token) = tokens.get(index).copied() else {
+            continue;
+        };
+        let relevant = if index == pair.close {
+            token
+                .trailing
+                .find(')')
+                .and_then(|close| token.trailing.get(..close))
+                .unwrap_or_default()
+        } else {
+            token.trailing.as_ref()
+        };
+        if relevant.contains(',') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any plain word inside the parenthetical is a finite auxiliary or copular verb.
+fn parenthetical_has_finite_verb(tokens: &[&Token<'_>], pair: &BracketPair) -> bool {
+    (pair.open..=pair.close).any(|index| {
+        tokens
+            .get(index)
+            .is_some_and(|token| token.kind == TokenKind::Word && contains_word(FINITE_VERB_MARKERS, &token.core))
+    })
 }
 
 /// Whether the token is wrapped in quotes, which makes it a name rather than a word of the sentence.
@@ -861,6 +1071,73 @@ mod test_rewording {
         let outcome = reflow(&["see b) (item two; the rest is ignored)"], 120);
         assert_eq!(outcome.lines, None);
         assert_eq!(summary(&outcome), vec![(ViolationKind::Semicolon, false)]);
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_short_parenthetical_becomes_a_comma() {
+        for (text, expected) in [
+            (
+                "`./deploy.sh --plan-only --image-digest sha256:<64-hex>` (default mode; never pushes images).",
+                "`./deploy.sh --plan-only --image-digest sha256:<64-hex>` (default mode, never pushes images).",
+            ),
+            (
+                "`session_ttl_secs`: `3600` (optional; `null` requires `allow_unbounded_session_ttl: true`).",
+                "`session_ttl_secs`: `3600` (optional, `null` requires `allow_unbounded_session_ttl: true`).",
+            ),
+        ] {
+            let outcome = reflow(&[text], 120);
+            assert_eq!(outcome.lines, Some(vec![expected.to_string()]), "{text}");
+            assert_eq!(summary(&outcome), vec![(ViolationKind::Semicolon, true)], "{text}");
+            assert_eq!(
+                outcome.violations.first().map(|violation| violation.message.as_ref()),
+                Some("semicolon replaced with a comma"),
+                "{text}"
+            );
+            let second = reflow(&[expected], 120);
+            assert_eq!(second.lines, None, "{expected}");
+            assert!(second.violations.is_empty(), "{expected}: {:?}", second.violations);
+        }
+    }
+
+    #[test]
+    fn a_standalone_parenthetical_sentence_splits_at_its_semicolon() {
+        let outcome = reflow(&["Note (First check passes; second check warns.)"], 120);
+        let expected = "Note (First check passes. Second check warns.)";
+        assert_eq!(outcome.lines, Some(vec![expected.to_string()]));
+        assert_eq!(summary(&outcome), vec![(ViolationKind::Semicolon, true)]);
+        assert_eq!(
+            outcome.violations.first().map(|violation| violation.message.as_ref()),
+            Some("semicolon replaced with a period and a new sentence")
+        );
+        let second = reflow(&[expected], 120);
+        assert_eq!(second.lines, None);
+        assert!(second.violations.is_empty(), "{:?}", second.violations);
+    }
+
+    #[test]
+    fn parenthetical_semicolons_that_are_unsafe_stay_unfixable() {
+        for text in [
+            "pair notation (a; b) stays untouched",
+            "super comma (alpha, beta; gamma delta) stays untouched",
+            "finite verb (default mode; it is skipped) stays untouched",
+            "nested group (outer (inner; rest) tail) stays untouched",
+            "multiple semicolons (first mode; second mode; third mode) stay untouched",
+            "square brackets [first mode; second mode] stay untouched",
+            "curly braces {first mode; second mode} stay untouched",
+            "quoted phrase \"first mode; second mode\" stays untouched",
+        ] {
+            let outcome = reflow(&[text], 120);
+            assert_eq!(outcome.lines, None, "{text}");
+            assert!(
+                !outcome.violations.is_empty()
+                    && outcome
+                        .violations
+                        .iter()
+                        .all(|violation| violation.kind == ViolationKind::Semicolon && !violation.fixable),
+                "{text}: {:?}",
+                outcome.violations
+            );
+        }
     }
 
     #[test]
