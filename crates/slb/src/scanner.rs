@@ -450,8 +450,9 @@ fn continue_state(state: ScanState, chars: LineChars<'_>, index: &mut usize, syn
             } else {
                 syntax.single_quote_escapes
             };
-            if is_triple(chars, *index, quote) {
-                *index += 3;
+            let run_len = quote_run_len(chars, *index, quote);
+            if run_len >= 3 {
+                *index += run_len.min(5);
                 ScanState::Normal
             } else {
                 *index += if character == '\\' && escapes { 2 } else { 1 };
@@ -1047,6 +1048,15 @@ fn is_triple(chars: LineChars<'_>, index: usize, quote: char) -> bool {
     })
 }
 
+/// Number of consecutive `quote` characters starting at `index`.
+fn quote_run_len(chars: LineChars<'_>, index: usize, quote: char) -> usize {
+    let mut length = 0;
+    while char_at(chars, index + length) == Some(quote) {
+        length += 1;
+    }
+    length
+}
+
 /// Scanner result for a line the scanner cannot interpret.
 const fn uncertain_result() -> ScanResult {
     ScanResult {
@@ -1409,5 +1419,101 @@ mod test_block_scalar_openers {
         for (line, _) in OPENERS {
             assert_eq!(normal_line_end_state(line, &syntax), ScanState::Normal, "{line:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod test_triple_quote_closers {
+    use crate::comments::test_helpers::{pair, replacement};
+    use crate::{FormatOptions, RuleSet, Violation, check, format};
+
+    use super::super::file_kind::FileKind;
+    use super::super::string_syntax::string_syntax;
+    use super::*;
+
+    #[test]
+    fn four_and_five_quote_closers_end_toml_strings_before_trailing_comments() {
+        for (code, expected_code) in [
+            (
+                r#"value = """hello "world"""" # note"#,
+                r#"value = """hello "world"""""#,
+            ),
+            (
+                r#"value = """hello ""world""""" # note"#,
+                r#"value = """hello ""world""""""#,
+            ),
+            ("value = '''hello 'world'''' # note", "value = '''hello 'world''''"),
+            ("value = '''hello ''world''''' # note", "value = '''hello ''world'''''"),
+            (r#"value = """""" # note"#, r#"value = """""""#),
+            ("value = '''''' # note", "value = ''''''"),
+        ] {
+            assert_eq!(
+                replacement(code, FileKind::Toml),
+                Some(pair("# note", expected_code)),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_multiline_four_and_five_quote_closers_do_not_swallow_following_comments() {
+        let source = concat!(
+            "title = \"\"\"\n",
+            "Say \"hello\"\n",
+            "\"\"\"\"\n",
+            "next = 1 # Explain next.\n",
+            "# First sentence that is already quite long. Second sentence on the same line.\n",
+        );
+        let options = FormatOptions {
+            rules: RuleSet::ALL,
+            ..FormatOptions::with_width(60)
+        };
+        let result = format(source, FileKind::Toml, &options);
+        let fixed = result.fixed_text.expect("trailing and prose comments should be fixed");
+        assert!(fixed.contains("# Explain next.\nnext = 1\n"), "{fixed}");
+        assert!(
+            fixed.contains("# First sentence that is already quite long.\n# Second sentence on the same line.\n"),
+            "{fixed}"
+        );
+        assert_eq!(check(&fixed, FileKind::Toml, &options).violations, [] as [Violation; 0]);
+    }
+
+    #[test]
+    fn groovy_multiline_four_and_five_quote_closers_return_to_normal_code() {
+        let syntax = string_syntax(FileKind::Groovy).expect("Groovy syntax");
+        for closer in [r#""""""#, r#"""""""#, "''''", "'''''"] {
+            let open_quote = closer.chars().next().expect("quote");
+            let result = scan_line(
+                &format!("{closer} // trailing"),
+                ScanState::InTripleQuote(open_quote),
+                &syntax,
+            );
+            assert_eq!(result.state, ScanState::Normal, "{closer}");
+            assert!(!result.uncertain, "{closer}");
+            assert_eq!(result.comment_start, Some(closer.len() + 1), "{closer}");
+        }
+
+        let groovy_source = concat!(
+            "def query = \"\"\"\n",
+            "    SELECT \"id\"\n",
+            "\"\"\"\" + \"\"\" FROM items\"\"\"\n",
+            "def count = 1 // Move this comment above.\n",
+            "// First sentence that is already quite long. Second sentence on the same line.\n",
+        );
+        let options = FormatOptions {
+            rules: RuleSet::ALL,
+            ..FormatOptions::with_width(60)
+        };
+        let fixed = format(groovy_source, FileKind::Groovy, &options)
+            .fixed_text
+            .expect("Groovy comments after 4-quote closer should be formatted");
+        assert!(
+            fixed.contains("// Move this comment above.\ndef count = 1\n"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("// First sentence that is already quite long.\n// Second sentence on the same line.\n"),
+            "{fixed}"
+        );
     }
 }
