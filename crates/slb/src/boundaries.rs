@@ -547,8 +547,9 @@ fn find_boundaries_with_depths(tokens: &[Token<'_>], options: &FormatOptions, de
             // or read as a list marker at the start of the next one.
             rank = Rank::Word;
         } else if rank == Rank::Word {
-            let closes_group = previous.trailing.contains([')', ']', '}', '"', '\'']);
-            let opens_group = current.leading.contains(['(', '[', '{', '"', '\'']);
+            let closes_group =
+                previous.trailing.contains([')', ']', '}', '"', '\'']) || previous.kind == TokenKind::Link;
+            let opens_group = current.leading.contains(['(', '[', '{', '"', '\'']) || current.kind == TokenKind::Link;
             if closes_group || opens_group {
                 rank = Rank::ClauseTier4;
             }
@@ -963,6 +964,13 @@ mod test_boundaries {
     }
 
     #[test]
+    fn ranks_markdown_link_edges_as_group_boundaries() {
+        let text = "read the [Architecture Guide](docs/guide.pdf) today";
+        assert_eq!(rank_before(text, 2), Some(Rank::ClauseTier4));
+        assert_eq!(rank_before(text, 3), Some(Rank::ClauseTier4));
+    }
+
+    #[test]
     fn word_fallbacks_exclude_protected_group_contents() {
         let options = FormatOptions::default();
         let plain = find_boundaries(&tokens("alpha beta gamma"), &options);
@@ -1156,6 +1164,26 @@ mod test_brackets {
         assert!(
             reflowed.iter().any(|line| line.contains("(alpha, beta, or gamma)")),
             "the fitting inner parenthetical must stay intact: {reflowed:?}"
+        );
+    }
+
+    #[test]
+    fn a_break_before_a_long_markdown_link_is_accepted() {
+        let lines = [
+            "This document summarizes the transport architecture proposal",
+            "[Transport Proxy Architecture Guide](docs/proxy-design-v2.pdf), dated 17 November 2026.",
+        ];
+        let options = FormatOptions::with_width(120);
+        let outcome = reflow_paragraph(&paragraph(&lines, ""), &options, true);
+        assert_eq!(outcome.lines, None);
+        assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+
+        let joined = [format!("{} {}", lines[0], lines[1])];
+        let joined_refs = [joined[0].as_str()];
+        let from_single = reflow_paragraph(&paragraph(&joined_refs, ""), &options, true);
+        assert_eq!(
+            from_single.lines,
+            Some(lines.iter().map(|line| (*line).to_string()).collect())
         );
     }
 }
