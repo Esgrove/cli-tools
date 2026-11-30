@@ -726,4 +726,26 @@ mod test_rename_pairing_safety {
         pending.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\orphan2.tmp"]), &scope, start);
         assert!(pending.take_all().is_empty());
     }
+
+    #[test]
+    fn rename_into_excluded_path_deletes_included_source_and_ignores_excluded_source() {
+        let scope = IndexScope::new(vec!["Z:\\DATA".into()], Vec::new(), vec!["*.tmp".into()]);
+        let start = Instant::now();
+
+        let mut included_to_excluded = PendingEvents::new();
+        included_to_excluded.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\keep.txt"]), &scope, start);
+        included_to_excluded.ingest_with_scope(rename(RenameMode::To, &["Z:\\DATA\\keep.tmp"]), &scope, start);
+        assert_eq!(
+            describe(&included_to_excluded.take_due(start + DEBOUNCE, DEBOUNCE)),
+            describe(&[FileChangeEvent::Deleted(PathBuf::from("Z:\\DATA\\keep.txt"))])
+        );
+
+        let mut excluded_to_excluded = PendingEvents::new();
+        excluded_to_excluded.ingest_with_scope(rename(RenameMode::From, &["Z:\\DATA\\a.tmp"]), &scope, start);
+        excluded_to_excluded.ingest_with_scope(rename(RenameMode::To, &["Z:\\DATA\\b.tmp"]), &scope, start);
+        assert_eq!(
+            describe(&excluded_to_excluded.take_due(start + DEBOUNCE, DEBOUNCE)),
+            Vec::<String>::new()
+        );
+    }
 }
