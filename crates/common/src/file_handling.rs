@@ -9,8 +9,11 @@
 //! and [`file_reference`] reads the NTFS file reference those indexes store.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::{append_extension_to_path, into_nfc};
@@ -227,9 +230,12 @@ pub fn safe_rename(source: &Path, target: &Path, policy: OverwritePolicy) -> io:
                     remove_file_or_symlink(source)?;
                     return Ok(RenameOutcome::Renamed);
                 }
-                if should_remove_target_before_overwrite(&source_metadata, &target_metadata) {
-                    remove_existing_target(target, &target_metadata)?;
+                if needs_staged_backup_before_overwrite(&source_metadata, &target_metadata) {
+                    rename_over_staged_target(source, target)?;
+                } else {
+                    rename_over_existing_file(source, target, &target_metadata)?;
                 }
+                return Ok(RenameOutcome::Renamed);
             }
         }
     }
@@ -621,42 +627,141 @@ fn publish_copy(
     }
 }
 
-/// Return whether an existing non-directory `target` must be unlinked before `fs::rename(source, target)`.
-fn should_remove_target_before_overwrite(source_metadata: &fs::Metadata, target_metadata: &fs::Metadata) -> bool {
+/// Return whether an existing non-directory `target` must be staged aside before `fs::rename(source, target)`.
+fn needs_staged_backup_before_overwrite(source_metadata: &fs::Metadata, target_metadata: &fs::Metadata) -> bool {
     if source_metadata.is_dir() {
         return true;
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-
-        if source_metadata.file_type().is_symlink_dir() || target_metadata.file_type().is_symlink_dir() {
-            return true;
-        }
-        if !target_metadata.file_type().is_symlink() && target_metadata.permissions().readonly() {
-            return true;
-        }
+    if source_metadata.file_type().is_symlink_dir() || target_metadata.file_type().is_symlink_dir() {
+        return true;
     }
     #[cfg(not(windows))]
     let _ = target_metadata;
     false
 }
 
-/// Remove a non-directory `target` before replacing it when the platform `rename` cannot overwrite it directly.
-fn remove_existing_target(target: &Path, target_metadata: &fs::Metadata) -> io::Result<()> {
+/// Rename `source` over an existing non-directory `target` without unlinking `target` up front.
+///
+/// On Windows, a read-only regular file target has its read-only flag cleared right before the rename
+/// and restored if the rename fails, so the original file and its attributes survive any error.
+fn rename_over_existing_file(source: &Path, target: &Path, target_metadata: &fs::Metadata) -> io::Result<()> {
     #[cfg(windows)]
-    if !target_metadata.file_type().is_symlink() && target_metadata.permissions().readonly() {
-        let mut writable = target_metadata.permissions();
+    let restored_permissions = if !target_metadata.file_type().is_symlink() && target_metadata.permissions().readonly()
+    {
+        let original = target_metadata.permissions();
+        let mut writable = original.clone();
         #[expect(
             clippy::permissions_set_readonly_false,
             reason = "clearing the read-only flag is intended here"
         )]
         writable.set_readonly(false);
         fs::set_permissions(target, writable)?;
-    }
+        Some(original)
+    } else {
+        None
+    };
     #[cfg(not(windows))]
     let _ = target_metadata;
-    remove_file_or_symlink(target)
+
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(windows)]
+            if let Some(original) = restored_permissions {
+                let _ = fs::set_permissions(target, original);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Move `target` into a unique hidden sibling backup directory, rename `source` into place,
+/// and discard the backup only after the rename succeeds.
+///
+/// When the rename fails, `target` is restored and the original error is returned unchanged.
+/// If restoration fails or another entry already occupies `target`, the backup is kept and named in the error.
+fn rename_over_staged_target(source: &Path, target: &Path) -> io::Result<()> {
+    rename_over_staged_target_with(source, target, |from, to| fs::rename(from, to))
+}
+
+/// Implementation of [`rename_over_staged_target`] taking the replacement step for tests.
+fn rename_over_staged_target_with(
+    source: &Path,
+    target: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let file_name = target.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Target has no file name: {}", target.display()),
+        )
+    })?;
+    let backup_directory = create_unique_sibling_directory(target, "overwrite-backup")?;
+    let backup_path = backup_directory.join(file_name);
+    if let Err(error) = fs::rename(target, &backup_path) {
+        let _ = fs::remove_dir(&backup_directory);
+        return Err(error);
+    }
+
+    match rename(source, target) {
+        Ok(()) => {
+            remove_staging_path(&backup_path);
+            let _ = fs::remove_dir(&backup_directory);
+            Ok(())
+        }
+        Err(rename_error) => {
+            if fs::symlink_metadata(target).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{rename_error}. Could not restore {} because another entry appeared. Original target is preserved at {}",
+                        target.display(),
+                        backup_path.display()
+                    ),
+                ));
+            }
+            if let Err(restore_error) = fs::rename(&backup_path, target) {
+                return Err(io::Error::other(format!(
+                    "{rename_error}. Could not restore {}: {restore_error}. Original target is preserved at {}",
+                    target.display(),
+                    backup_path.display()
+                )));
+            }
+            let _ = fs::remove_dir(&backup_directory);
+            Err(rename_error)
+        }
+    }
+}
+
+/// Create a brand-new hidden sibling directory next to `target` without colliding with existing entries.
+fn create_unique_sibling_directory(target: &Path, extension: &str) -> io::Result<PathBuf> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = target.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Target has no file name: {}", target.display()),
+        )
+    })?;
+    let mut counter: u32 = 0;
+    loop {
+        let mut directory_name = OsString::from(".");
+        directory_name.push(base_name);
+        if counter == 0 {
+            directory_name.push(".");
+            directory_name.push(extension);
+        } else {
+            directory_name.push(format!(".{counter}.{extension}"));
+        }
+        let candidate = parent.join(directory_name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                counter = counter.checked_add(1).ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Remove a regular file or symbolic link without following it.
@@ -858,52 +963,9 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
     published
 }
 
-/// Rename a completed `.copy-tmp` file over `target`, clearing read-only permissions on a non-symlink target only right
-/// before the rename and restoring them if the rename fails.
+/// Rename a completed `.copy-tmp` file over `target` using the rollback-safe overwrite path of [`safe_rename`].
 fn replace_target_with_staged_copy(temporary_path: &Path, target: &Path) -> io::Result<()> {
-    let mut restored_permissions = None;
-    if let Ok(target_meta) = fs::symlink_metadata(target) {
-        if target_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                format!("Cannot copy file onto existing directory: {}", target.display()),
-            ));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileTypeExt;
-
-            if target_meta.file_type().is_symlink_dir() {
-                fs::remove_dir(target)?;
-            }
-        }
-        if !target_meta.file_type().is_symlink() && target_meta.permissions().readonly() {
-            let original = target_meta.permissions();
-            let mut writable = original.clone();
-            #[expect(
-                clippy::permissions_set_readonly_false,
-                reason = "clearing the read-only flag is intended here"
-            )]
-            writable.set_readonly(false);
-            #[cfg(windows)]
-            {
-                fs::set_permissions(target, writable)?;
-                restored_permissions = Some(original);
-            }
-            #[cfg(not(windows))]
-            if fs::set_permissions(target, writable).is_ok() {
-                restored_permissions = Some(original);
-            }
-        }
-    }
-
-    if let Err(error) = fs::rename(temporary_path, target) {
-        if let Some(original) = restored_permissions {
-            let _ = fs::set_permissions(target, original);
-        }
-        return Err(error);
-    }
-    Ok(())
+    safe_rename(temporary_path, target, OverwritePolicy::Overwrite).map(|_| ())
 }
 
 /// Recreate a symbolic link at the target.
@@ -1301,6 +1363,9 @@ mod test_case_only_change {
 
 #[cfg(test)]
 mod test_safe_rename {
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
 
     use tempfile::TempDir;
@@ -1424,6 +1489,151 @@ mod test_safe_rename {
 
         assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
         assert_eq!(fs::read_to_string(target.join("keep.txt")).expect("read"), "keep");
+    }
+
+    #[test]
+    fn overwrite_directory_preserves_target_when_rename_fails() {
+        let directory = TempDir::new().expect("temp directory");
+        let source = directory.path().join("source");
+        fs::create_dir(&source).expect("create");
+        let payload = source.join("payload.txt");
+        let target = source.join("target.txt");
+        fs::write(&payload, "source payload").expect("write payload");
+        fs::write(&target, "existing target").expect("write target");
+
+        let error = safe_rename(&source, &target, OverwritePolicy::Overwrite)
+            .expect_err("renaming a directory onto a file inside itself should fail");
+
+        assert!(error.kind() != io::ErrorKind::NotFound, "unexpected error: {error}");
+        assert_eq!(fs::read_to_string(&payload).expect("read payload"), "source payload");
+        assert_eq!(
+            fs::read_to_string(&target).expect("target should survive failed overwrite"),
+            "existing target"
+        );
+    }
+
+    #[test]
+    fn overwrite_directory_over_existing_file_succeeds_and_cleans_backup() {
+        let directory = TempDir::new().expect("temp directory");
+        let source = directory.path().join("source");
+        fs::create_dir(&source).expect("create");
+        fs::write(source.join("payload.txt"), "new dir payload").expect("write payload");
+        let target = directory.path().join("target");
+        fs::write(&target, "old file").expect("write target");
+
+        let outcome = safe_rename(&source, &target, OverwritePolicy::Overwrite).expect("overwrite file with dir");
+
+        assert_eq!(outcome, RenameOutcome::Renamed);
+        assert!(!source.exists());
+        assert!(target.is_dir());
+        assert_eq!(
+            fs::read_to_string(target.join("payload.txt")).expect("read payload"),
+            "new dir payload"
+        );
+        let remaining_entries: Vec<String> = fs::read_dir(directory.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining_entries, vec!["target".to_string()]);
+    }
+
+    #[test]
+    fn staged_overwrite_preserves_cross_device_error_after_rollback() {
+        let directory = TempDir::new().expect("temp directory");
+        let source = directory.path().join("source");
+        let target = directory.path().join("target.txt");
+        fs::create_dir(&source).expect("create");
+        fs::write(&target, "existing").expect("write target");
+
+        let error = rename_over_staged_target_with(&source, &target, |_, _| {
+            Err(io::Error::new(io::ErrorKind::CrossesDevices, "different volume"))
+        })
+        .expect_err("simulated cross-device rename should fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::CrossesDevices);
+        assert_eq!(fs::read_to_string(&target).expect("restored target"), "existing");
+        let entries: Vec<String> = fs::read_dir(directory.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "backup directory should be removed after rollback: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn staged_overwrite_keeps_backup_when_concurrent_entry_blocks_rollback() {
+        let directory = TempDir::new().expect("temp directory");
+        let source = directory.path().join("source");
+        let target = directory.path().join("target.txt");
+        fs::create_dir(&source).expect("create");
+        fs::write(&target, "original target").expect("write target");
+
+        let error = rename_over_staged_target_with(&source, &target, |_, destination| {
+            fs::write(destination, "concurrent arrival").expect("simulate arrival");
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .expect_err("failed rename with concurrent arrival should error");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(&target).expect("concurrent arrival"),
+            "concurrent arrival"
+        );
+        let backup = directory.path().join(".target.txt.overwrite-backup").join("target.txt");
+        assert!(
+            error.to_string().contains(&*backup.to_string_lossy()),
+            "error should report preserved backup path: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&backup).expect("preserved backup"),
+            "original target"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overwrite_readonly_target_preserves_target_and_flag_when_source_cannot_rename() {
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+
+        let directory = TempDir::new().expect("temp directory");
+        let source = directory.path().join("source.txt");
+        let target = directory.path().join("target.txt");
+        fs::write(&source, "new contents").expect("write source");
+        fs::write(&target, "existing contents").expect("write target");
+
+        let mut permissions = fs::metadata(&target).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target, permissions).expect("set readonly");
+
+        // Holding source open without FILE_SHARE_DELETE forces rename to fail on Windows.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&source)
+            .expect("lock source");
+
+        let error =
+            safe_rename(&source, &target, OverwritePolicy::Overwrite).expect_err("locked source should fail to rename");
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_to_string(&source).expect("read source"), "new contents");
+        assert_eq!(
+            fs::read_to_string(&target).expect("target should survive failed overwrite"),
+            "existing contents"
+        );
+        assert!(
+            fs::metadata(&target).expect("metadata").permissions().readonly(),
+            "read-only flag should be restored on failure"
+        );
+
+        drop(lock);
+        let outcome = safe_rename(&source, &target, OverwritePolicy::Overwrite).expect("rename after unlock");
+        assert_eq!(outcome, RenameOutcome::Renamed);
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&target).expect("read replaced"), "new contents");
     }
 
     #[test]
