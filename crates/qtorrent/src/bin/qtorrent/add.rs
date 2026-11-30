@@ -308,7 +308,10 @@ impl QTorrent {
         torrents
             .into_iter()
             .map(|mut info| {
-                info.rename_to = Some(self.names.clean_suggested_name(&info));
+                let (suggested, _) = self.names.rename_options(&info);
+                if !suggested.is_empty() {
+                    info.rename_to = Some(suggested);
+                }
                 info
             })
             .collect()
@@ -755,5 +758,59 @@ mod test_add_workflow {
 
         assert!(credentials_error.to_string().contains("credentials not configured"));
         assert!(empty_error.to_string().contains("No torrent files found"));
+    }
+}
+
+#[cfg(test)]
+mod test_rename_option_normalization {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+    use serde_bytes::ByteBuf;
+    use tempfile::TempDir;
+
+    use cli_tools_qtorrent::torrent::{Info, Torrent};
+
+    use crate::config::QtorrentConfig;
+
+    use super::*;
+
+    fn write_torrent_with_internal_name(dir: &Path, filename: &str, internal_name: &str) -> PathBuf {
+        let mut torrent = Torrent::default();
+        torrent.announce = Some("http://tracker.example.com/announce".to_string());
+        torrent.info = Info {
+            name: Some(internal_name.to_string()),
+            length: Some(1_000_000),
+            piece_length: 262_144,
+            pieces: ByteBuf::from(vec![0_u8; 20]),
+            ..Info::default()
+        };
+        let path = dir.join(filename);
+        std::fs::write(&path, serde_bencode::to_bytes(&torrent).expect("serialize")).expect("write");
+        path
+    }
+
+    fn qtorrent_with_args(arguments: &[&str]) -> QTorrent {
+        let args = QtorrentArgs::try_parse_from(arguments).expect("parse args");
+        QTorrent::from_config(
+            Config::from_args_with_user_config(args, QtorrentConfig::default()),
+            None,
+        )
+    }
+
+    #[test]
+    fn yes_auto_rename_and_dryrun_preserve_internal_date_and_extension() -> Result<()> {
+        let temp = TempDir::new()?;
+        let torrent_path = write_torrent_with_internal_name(temp.path(), "Friendly.torrent", "Internal.2024.01.15.mp4");
+        let root = temp.path().to_string_lossy().into_owned();
+        let application = qtorrent_with_args(&["qtorrent", &root, "--yes", "--auto-rename", "--dryrun"]);
+        let torrents = application.parse_torrents(&[torrent_path]);
+
+        let auto_name = application.prompt_rename(&torrents[0])?;
+        let preview = application.preview_torrents(torrents);
+
+        assert_eq!(auto_name.as_deref(), Some("Friendly.2024.01.15.mp4"));
+        assert_eq!(preview[0].rename_to.as_deref(), Some("Friendly.2024.01.15.mp4"));
+        Ok(())
     }
 }

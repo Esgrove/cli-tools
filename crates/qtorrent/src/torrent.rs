@@ -76,7 +76,7 @@ pub struct Info {
     pub meta_version: Option<u8>,
     #[serde(default)]
     #[serde(rename = "root hash")]
-    pub root_hash: Option<String>,
+    pub root_hash: Option<ByteBuf>,
 }
 
 /// Represents a file within a multi-file torrent.
@@ -1506,6 +1506,21 @@ mod test_lossy_utf8_parsing {
         let torrent = Torrent::from_buffer(&data).expect("should parse");
 
         assert_eq!(torrent.name(), Some("file\u{2026}.mp4x"));
+    }
+
+    #[test]
+    fn parses_merkle_torrent_with_binary_root_hash() {
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(b"d4:infod6:lengthi100e4:name8:test.mp412:piece lengthi16384e9:root hash20:");
+        data.extend_from_slice(&[
+            0xff, 0xfe, 0x80, 0x01, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+            0x90, 0xa0,
+        ]);
+        data.extend_from_slice(b"ee");
+
+        let torrent = Torrent::from_buffer(&data).expect("binary Merkle root hash should parse");
+        assert_eq!(torrent.name(), Some("test.mp4"));
+        assert!(torrent.info.root_hash.is_some());
     }
 }
 

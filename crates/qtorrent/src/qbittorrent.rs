@@ -701,34 +701,60 @@ fn parse_add_reply(body: &str) -> Result<AddedTorrents> {
 /// Build the qBittorrent base URL from a host or URL string and port.
 ///
 /// Accepts:
-/// - Bare hostnames or IPv4 addresses (`localhost`, `192.168.1.10`)
-/// - Raw or bracketed IPv6 addresses (`::1`, `[::1]`)
+/// - Bare hostnames or IPv4 addresses (`localhost`, `192.168.1.10`) with optional `:port`
+/// - Raw or bracketed IPv6 addresses (`::1`, `[::1]`, `[::1]:9090`)
 /// - Full `http://` or `https://` URLs with optional port and path prefix (`https://qbit.example.com/qbit`)
 fn build_base_url(host: &str, port: u16) -> String {
     let trimmed = host.trim().trim_end_matches('/');
     if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let (authority, path_suffix) = rest.find('/').map_or((rest, ""), |slash| rest.split_at(slash));
-        let has_explicit_port = if authority.starts_with('[') {
-            authority
-                .rsplit_once("]:")
-                .is_some_and(|(_, port_str)| !port_str.is_empty() && port_str.bytes().all(|byte| byte.is_ascii_digit()))
-        } else {
-            authority
-                .rsplit_once(':')
-                .is_some_and(|(_, port_str)| !port_str.is_empty() && port_str.bytes().all(|byte| byte.is_ascii_digit()))
-        };
-        if has_explicit_port {
+        let (authority, path_suffix) = split_authority_and_path(rest);
+        if has_explicit_port(authority) {
             format!("{scheme}://{authority}{path_suffix}")
-        } else if authority.contains(':') && !authority.starts_with('[') {
+        } else if is_bare_ipv6(authority) {
             format!("{scheme}://[{authority}]:{port}{path_suffix}")
         } else {
             format!("{scheme}://{authority}{path_suffix}")
         }
-    } else if trimmed.contains(':') && !trimmed.starts_with('[') {
-        format!("http://[{trimmed}]:{port}")
     } else {
-        format!("http://{trimmed}:{port}")
+        let (authority, path_suffix) = split_authority_and_path(trimmed);
+        if has_explicit_port(authority) {
+            format!("http://{authority}{path_suffix}")
+        } else if is_bare_ipv6(authority) {
+            format!("http://[{authority}]:{port}{path_suffix}")
+        } else {
+            format!("http://{authority}:{port}{path_suffix}")
+        }
     }
+}
+
+/// Split a URL remainder into its authority and optional leading-slash path suffix.
+fn split_authority_and_path(text: &str) -> (&str, String) {
+    text.split_once('/').map_or((text, String::new()), |(authority, path)| {
+        (authority, format!("/{path}"))
+    })
+}
+
+/// Return whether `authority` already carries an explicit numeric `:port` suffix.
+fn has_explicit_port(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        authority
+            .rsplit_once("]:")
+            .is_some_and(|(_, port_str)| is_valid_port(port_str))
+    } else {
+        authority.split_once(':').is_some_and(|(host_part, port_str)| {
+            !host_part.is_empty() && !port_str.contains(':') && is_valid_port(port_str)
+        })
+    }
+}
+
+/// Return whether `authority` is an unbracketed IPv6 literal (containing at least two colons).
+fn is_bare_ipv6(authority: &str) -> bool {
+    !authority.starts_with('[') && authority.matches(':').count() >= 2
+}
+
+/// Return whether `port_str` is a non-empty ASCII decimal port number.
+fn is_valid_port(port_str: &str) -> bool {
+    !port_str.is_empty() && port_str.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Deserialize a Unix timestamp into `Option<i64>`, treating negative values as `None`.
@@ -813,6 +839,18 @@ mod test_client_without_network {
             "https://qbit.example.com:8443/sub"
         );
         assert_eq!(build_base_url("::1", 8080), "http://[::1]:8080");
+        assert_eq!(build_base_url("[::1]", 8080), "http://[::1]:8080");
+        assert_eq!(build_base_url("127.0.0.1:9090", 8080), "http://127.0.0.1:9090");
+        assert_eq!(build_base_url("[::1]:9090", 8080), "http://[::1]:9090");
+        assert_eq!(build_base_url("http://::1", 8080), "http://[::1]:8080");
+        assert_eq!(build_base_url("http://::1/sub/", 8080), "http://[::1]:8080/sub");
+        assert_eq!(build_base_url("http://[::1]:9090", 8080), "http://[::1]:9090");
+        assert_eq!(
+            build_base_url("http://127.0.0.1:9090/sub", 8080),
+            "http://127.0.0.1:9090/sub"
+        );
+        assert_eq!(build_base_url("fe80::1", 8080), "http://[fe80::1]:8080");
+        assert_eq!(build_base_url("localhost:9090", 8080), "http://localhost:9090");
     }
 
     #[tokio::test]
