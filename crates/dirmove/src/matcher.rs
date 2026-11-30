@@ -1254,3 +1254,43 @@ mod test_ancestor_merge_rejection {
         );
     }
 }
+
+#[cfg(test)]
+mod test_matcher_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn destination_match_info_matches_stripped_spaced_and_concatenated_forms() {
+        let info = DestinationMatchInfo {
+            index: 0,
+            spaced_name: "site photo lab",
+            normalized_name: "sitephotolab".to_string(),
+            stripped_spaced_name: Some("photo lab".to_string()),
+            stripped_normalized_name: Some("photolab".to_string()),
+        };
+
+        // Matches only via `file_name_spaced` when `file_name_spaced_stripped` differs.
+        assert_eq!(
+            info.matched_normalized_name("photo lab clip", "other clip", "unrelated"),
+            Some("photolab")
+        );
+        // Matches only via concatenated stripped normalized name (`file_name_concat`).
+        assert_eq!(
+            info.matched_normalized_name("unrelated", "unrelated", "photolabclip"),
+            Some("photolab")
+        );
+        assert_eq!(info.matched_normalized_name("other", "other", "other"), None);
+    }
+
+    #[test]
+    fn is_ancestor_or_same_directory_detects_lexical_descendant_without_disk_entries() {
+        assert!(is_ancestor_or_same_directory(
+            Path::new("/nonexistent/parent"),
+            Path::new("/nonexistent/parent/child")
+        ));
+        assert!(!is_ancestor_or_same_directory(
+            Path::new("/nonexistent/parent"),
+            Path::new("/nonexistent/sibling")
+        ));
+    }
+}

@@ -340,4 +340,13 @@ mod test_unicode_prefix_ignores {
         assert!(filter.is_ignored_prefix("ÄITI"));
         assert!(filter.is_ignored_prefix("Äiti"));
     }
+
+    #[test]
+    fn has_prefix_ignores_reflects_configured_prefixes() {
+        let empty = NameFilter::new(Vec::<String>::new(), Vec::<String>::new());
+        assert!(!empty.has_prefix_ignores());
+
+        let populated = NameFilter::new(["site"], Vec::<String>::new());
+        assert!(populated.has_prefix_ignores());
+    }
 }

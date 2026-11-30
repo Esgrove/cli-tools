@@ -2993,3 +2993,69 @@ mod test_full_flow {
         assert_eq!(dir_name, "Cool Stuff");
     }
 }
+
+#[cfg(test)]
+mod test_candidates_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn debug_and_precomputed_prefix_matching_cover_word_boundaries() {
+        let file = FileInfo::new(
+            PathBuf::from("/media/PhotoLabTV.Clip.mp4"),
+            "PhotoLabTV.Clip.mp4".to_string(),
+            "PhotoLabTV.Clip.mp4".to_string(),
+        );
+        let debug_text = format!("{file:?}");
+        assert!(debug_text.contains("PhotoLabTV.Clip.mp4"));
+
+        assert!(prefix_matches_normalized_precomputed(&file, "photolab"));
+        assert!(!prefix_matches_normalized_precomputed(&file, "other"));
+
+        let two_part = FileInfo::new(
+            PathBuf::from("/media/Photo.LabTV.mp4"),
+            "Photo.LabTV.mp4".to_string(),
+            "Photo.LabTV.mp4".to_string(),
+        );
+        assert!(two_part.filtered_parts.prefix_matches_normalized("photolab"));
+    }
+
+    #[test]
+    fn parts_are_contiguous_lowered_and_helpers_cover_boundary_and_window_cases() {
+        let original_single = vec!["PhotoLabTV".to_string()];
+        let lower_single = vec!["photolabtv".to_string()];
+        assert!(parts_are_contiguous_lowered(
+            &original_single,
+            &lower_single,
+            &["Photo", "Lab"],
+            "photolab"
+        ));
+
+        let original_multi = vec!["Photo".to_string(), "LabTV".to_string()];
+        let lower_multi = vec!["photo".to_string(), "labtv".to_string()];
+        assert!(parts_are_contiguous_lowered(
+            &original_multi,
+            &lower_multi,
+            &["PhotoLab"],
+            "photolab"
+        ));
+        assert!(parts_match_a_window(&original_multi, &["photo", "labtv"]));
+        assert!(!lowered_run_can_start_with(&lower_multi, "unrelated"));
+    }
+
+    #[test]
+    fn get_all_n_part_sequences_skips_empty_parts() {
+        assert_eq!(get_all_n_part_sequences("Alpha..Beta", 1), vec!["Alpha", "Beta"]);
+        assert_eq!(get_all_n_part_sequences(".Alpha.", 1), vec!["Alpha"]);
+    }
+
+    #[test]
+    fn original_offset_for_lowercase_prefix_handles_unicode_expansion_boundaries() {
+        // 'İ' (2 bytes) lowercases to "i\u{307}" (3 bytes), followed by 'x' (1 byte) -> 4 lowered bytes.
+        assert_eq!(original_offset_for_lowercase_prefix("İx", 0), Some(0));
+        assert_eq!(original_offset_for_lowercase_prefix("İx", 1), None);
+        assert_eq!(original_offset_for_lowercase_prefix("İx", 2), None);
+        assert_eq!(original_offset_for_lowercase_prefix("İx", 3), Some(2));
+        assert_eq!(original_offset_for_lowercase_prefix("İx", 4), Some(3));
+        assert_eq!(original_offset_for_lowercase_prefix("İx", 5), None);
+    }
+}

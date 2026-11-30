@@ -6066,3 +6066,41 @@ mod test_override_boundaries_and_unicode {
         assert!(options.has_ignored_group_part(std::iter::once("Äiti")));
     }
 }
+
+#[cfg(test)]
+mod test_grouping_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn prefix_part_count_counts_non_empty_dot_and_space_parts() {
+        assert_eq!(prefix_part_count(""), 0);
+        assert_eq!(prefix_part_count("Single"), 1);
+        assert_eq!(prefix_part_count("Alpha.Beta.Gamma"), 3);
+        assert_eq!(prefix_part_count("Alpha  Beta..Gamma"), 3);
+    }
+
+    #[test]
+    fn apply_prefix_overrides_matches_after_stripping_ignored_prefix() {
+        let name_filter = NameFilter::new(["site"], Vec::<String>::new());
+        let options = GroupingOptions::new(2, 4, Vec::<String>::new(), ["Studio.Show"]);
+        let grouper = PrefixGrouper::new(&options, &name_filter);
+
+        let mut initial = HashMap::new();
+        initial.insert(
+            "Studio".to_string(),
+            PrefixGroup {
+                files: vec![
+                    PathBuf::from("Site.Studio.Show.Ep1.mp4"),
+                    PathBuf::from("Site.Studio.Show.Ep2.mp4"),
+                ],
+                part_count: 1,
+                min_start_position: 1,
+            },
+        );
+
+        let overridden = grouper.apply_prefix_overrides(initial);
+        assert!(overridden.contains_key("Studio.Show"));
+        assert_eq!(overridden["Studio.Show"].files.len(), 2);
+        assert_eq!(overridden["Studio.Show"].part_count, 2);
+    }
+}
