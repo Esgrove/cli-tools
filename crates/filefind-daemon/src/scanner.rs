@@ -862,6 +862,11 @@ fn create_directory_volume_info(path: &Path) -> IndexedVolume {
 
 /// Categorize paths by type for scanning.
 fn categorize_paths(paths_to_scan: Vec<String>) -> CategorizedPaths {
+    categorize_paths_with(paths_to_scan, is_path_accessible)
+}
+
+/// Categorize paths by type using a caller-supplied accessibility check.
+fn categorize_paths_with(paths_to_scan: Vec<String>, is_accessible: impl Fn(&Path) -> bool) -> CategorizedPaths {
     let mut ntfs_drive_roots: Vec<char> = Vec::new();
     let mut local_paths_by_drive: HashMap<char, Vec<String>> = HashMap::new();
     let mut mapped_network_drives: Vec<PathBuf> = Vec::new();
@@ -872,7 +877,7 @@ fn categorize_paths(paths_to_scan: Vec<String>) -> CategorizedPaths {
     for path_str in paths_to_scan {
         let scan_path = PathBuf::from(&path_str);
 
-        if !is_path_accessible(&scan_path) {
+        if !is_accessible(&scan_path) {
             log_inaccessible_scan_path(&scan_path);
             inaccessible_paths.push(path_str);
             continue;
@@ -880,7 +885,9 @@ fn categorize_paths(paths_to_scan: Vec<String>) -> CategorizedPaths {
 
         match classify_path(&scan_path) {
             PathType::NtfsDriveRoot => {
-                if let Some(drive_letter) = extract_drive_letter(&scan_path) {
+                if let Some(drive_letter) = extract_drive_letter(&scan_path)
+                    && !ntfs_drive_roots.contains(&drive_letter)
+                {
                     ntfs_drive_roots.push(drive_letter);
                 }
             }
@@ -960,9 +967,9 @@ fn spawn_scan_tasks(
 
     for drive_letter in categorized.ntfs_drive_roots {
         let scope = Arc::clone(scope);
-        tasks.push(tokio::task::spawn_blocking(move || {
-            vec![scan_ntfs_drive(drive_letter, &scope)]
-        }));
+        tasks.push(tokio::spawn(
+            async move { vec![scan_drive_root(drive_letter, scope).await] },
+        ));
     }
 
     for (drive_letter, paths) in categorized.local_paths_by_drive {
@@ -988,25 +995,64 @@ fn spawn_scan_tasks(
     tasks
 }
 
-/// Scan an NTFS drive root (full drive, no filtering).
-fn scan_ntfs_drive(drive_letter: char, scope: &IndexScope) -> ScanResult {
+/// Scan a configured drive root through the MFT, falling back to directory walking for non-NTFS volumes.
+async fn scan_drive_root(drive_letter: char, scope: Arc<IndexScope>) -> ScanResult {
+    let walk_path = filefind_common::normalize_drive_root(Path::new(&format!("{drive_letter}:")));
+    let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &[]))
+        .await
+        .map_err(|error| anyhow::anyhow!("MFT scan task failed: {error}"))
+        .and_then(|result| result);
+    scan_drive_root_with(drive_letter, walk_path, scope, |_| mft_result).await
+}
+
+/// Scan a drive root through the MFT, falling back to walking `walk_path` if the volume is not NTFS.
+async fn scan_drive_root_with(
+    drive_letter: char,
+    walk_path: PathBuf,
+    scope: Arc<IndexScope>,
+    mft_scan: impl FnOnce(char) -> Result<NtfsScanOutput>,
+) -> ScanResult {
     let label = format!("{drive_letter}:");
     let start = Instant::now();
-    match scan_ntfs_volume_sync(drive_letter, &[]) {
+    match mft_scan(drive_letter) {
         Ok(output) => {
             let volume_mount = output.volume_info.mount_point.clone();
             ScanResult::Success {
                 label,
                 volume_info: output.volume_info,
-                entries: filter_included_entries(output.entries, scope, Some(&volume_mount)),
+                entries: filter_included_entries(output.entries, &scope, Some(&volume_mount)),
                 elapsed: start.elapsed(),
                 current_usn: output.current_usn,
             }
         }
-        Err(error) => ScanResult::Failed {
-            label,
-            error: error.to_string(),
-        },
+        Err(mft_error) => {
+            debug!(
+                "{label}: MFT scan failed ({mft_error}), falling back to directory scan of {}",
+                walk_path.display()
+            );
+            match scan_directory_with_scope(&walk_path, &scope).await {
+                Ok(scan_entries) => {
+                    let volume_info = create_directory_volume_info(&walk_path);
+                    let volume_mount = volume_info.mount_point.clone();
+                    let entries = filter_included_entries(
+                        scan_entries.into_iter().map(|entry| entry.into_file_entry(0)).collect(),
+                        &scope,
+                        Some(&volume_mount),
+                    );
+                    ScanResult::Success {
+                        label,
+                        volume_info,
+                        entries,
+                        elapsed: start.elapsed(),
+                        current_usn: None,
+                    }
+                }
+                Err(walk_error) => ScanResult::Failed {
+                    label,
+                    error: format!("MFT scan failed ({mft_error}); directory scan failed: {walk_error}"),
+                },
+            }
+        }
     }
 }
 
@@ -3522,5 +3568,89 @@ mod test_incremental_ntfs_reconciliation {
             complete_context.coverage_for(&result, false),
             ScanCoverage::VolumeComplete
         );
+    }
+}
+
+#[cfg(test)]
+mod test_drive_root_fallback {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn configured_drive_root_falls_back_to_directory_walk_on_mft_rejection() {
+        let tree = TempTree::new();
+        tree.file_with("docs/report.txt", "hello");
+        tree.file_with("docs/skip.tmp", "ignored");
+        let root_str = tree.path().to_string_lossy().into_owned();
+        let child_str = tree.join("docs").to_string_lossy().into_owned();
+        let scope = Arc::new(IndexScope::new(
+            vec![root_str, child_str],
+            Vec::new(),
+            vec!["*.tmp".to_string()],
+        ));
+
+        let result = scan_drive_root_with('E', tree.path().to_path_buf(), scope, |drive| {
+            anyhow::bail!("Volume {drive}:\\ is not a local NTFS volume")
+        })
+        .await;
+
+        match result {
+            ScanResult::Success {
+                entries, current_usn, ..
+            } => {
+                assert_eq!(current_usn, None, "walked non-NTFS drive must not store a USN bookmark");
+                let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+                assert!(
+                    names.contains(&"report.txt"),
+                    "walked fallback should index files under overlapping child roots: {names:?}"
+                );
+                assert!(!names.contains(&"skip.tmp"), "exclude_patterns must still apply");
+            }
+            ScanResult::Failed { error, .. } => {
+                panic!("configured drive root should fall back to directory walking on MFT rejection: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_drive_root_keeps_mft_result_when_mft_succeeds() {
+        let scope = Arc::new(IndexScope::new(
+            vec!["E:".to_string()],
+            Vec::new(),
+            vec!["*.tmp".to_string()],
+        ));
+        let result = scan_drive_root_with('E', PathBuf::from("E:\\"), scope, |_| {
+            let mut kept = FileEntry::new(0, "keep.txt".to_string(), "E:\\keep.txt".to_string(), false);
+            kept.mft_reference = Some(7);
+            let ignored = FileEntry::new(0, "skip.tmp".to_string(), "E:\\skip.tmp".to_string(), false);
+            Ok(NtfsScanOutput {
+                volume_info: IndexedVolume::new("NTFS-E".to_string(), "E:".to_string(), VolumeType::Ntfs),
+                entries: vec![kept, ignored],
+                current_usn: Some(500),
+            })
+        })
+        .await;
+
+        match result {
+            ScanResult::Success {
+                entries, current_usn, ..
+            } => {
+                assert_eq!(current_usn, Some(500));
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].full_path, "E:\\keep.txt");
+            }
+            ScanResult::Failed { error, .. } => panic!("expected MFT success: {error}"),
+        }
+    }
+
+    #[test]
+    fn categorize_paths_deduplicates_same_drive_root_and_drops_overlapping_child_roots() {
+        let categorized = categorize_paths_with(
+            vec!["e:".to_string(), "E:\\".to_string(), "E:\\Photos".to_string()],
+            |_| true,
+        );
+        assert_eq!(categorized.ntfs_drive_roots, vec!['E']);
+        assert!(categorized.local_paths_by_drive.is_empty());
     }
 }
