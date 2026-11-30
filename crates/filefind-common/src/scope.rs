@@ -198,6 +198,50 @@ impl IndexScope {
         !self.is_excluded(path, matched_root)
     }
 
+    /// Return whether `entry_path` and every ancestor directory down to `subtree_root` are included by this scope.
+    ///
+    /// A glob such as `*/Published/secret` excludes that directory even
+    /// when a deeper descendant path does not match the glob on its own,
+    /// so every intermediate ancestor under `subtree_root` is checked too.
+    #[must_use]
+    pub fn is_subtree_entry_included(&self, entry_path: &str, subtree_root: &str, volume_mount: Option<&str>) -> bool {
+        if !self.is_included(entry_path, volume_mount) {
+            return false;
+        }
+        let unix_path = entry_path.starts_with('/') && !is_windows_style_path(entry_path);
+        let trimmed_root = if unix_path {
+            subtree_root.trim_end_matches('/')
+        } else {
+            subtree_root.trim_end_matches(['\\', '/'])
+        };
+        let root_len = trimmed_root.len();
+        let mut cursor = entry_path;
+        while cursor.len() > root_len {
+            let separator_index = if unix_path {
+                cursor.rfind('/')
+            } else {
+                cursor.rfind(['\\', '/'])
+            };
+            let Some(separator_index) = separator_index else {
+                break;
+            };
+            if separator_index < root_len {
+                break;
+            }
+            let Some(ancestor) = cursor.get(..separator_index) else {
+                break;
+            };
+            if ancestor.is_empty() {
+                break;
+            }
+            if !self.is_included(ancestor, volume_mount) {
+                return false;
+            }
+            cursor = ancestor;
+        }
+        true
+    }
+
     /// Return the most specific configured root containing `path`, if any.
     #[must_use]
     pub fn most_specific_root(&self, path: &str) -> Option<&str> {
