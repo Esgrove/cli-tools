@@ -11,7 +11,7 @@ use regex::Regex;
 
 use cli_tools_common::{NameFilter, TargetReservations};
 
-use crate::ffmpeg::{movie_stream_processing_required, probe_video_info};
+use crate::ffmpeg::{MovieStreamState, probe_movie_stream_state, probe_video_info};
 use crate::options::ConvertOptions;
 use crate::types::{
     AnalysisFilter, AnalysisResult, ProcessableFile, SkipReason, SubtitleFile, VideoFile, VideoInfo, VideoInfoCache,
@@ -41,7 +41,7 @@ pub struct ClassificationRequest<'a> {
     info: &'a VideoInfo,
     movie_mode: bool,
     subtitle_files: Vec<SubtitleFile>,
-    movie_stream_processing_required: Option<bool>,
+    movie_stream_state: Option<MovieStreamState>,
 }
 
 impl<'a> ClassificationRequest<'a> {
@@ -57,51 +57,85 @@ impl<'a> ClassificationRequest<'a> {
             info,
             movie_mode,
             subtitle_files,
-            movie_stream_processing_required: None,
+            movie_stream_state: None,
         }
     }
 
     /// Classify one video file using this request.
     pub(crate) fn classify(self, file: VideoFile) -> AnalysisResult {
         let is_target_codec = self.info.is_target_codec();
-        let movie_stream_processing_required = match self.movie_stream_processing_required(&file, is_target_codec) {
-            Ok(required) => required,
+        let target_stream_state = match self.target_codec_movie_stream_state(&file, is_target_codec) {
+            Ok(state) => state,
             Err(error) => return AnalysisResult::analysis_failed(file, error.to_string()),
         };
 
         if let Some(result) = self.stale_label_result(&file, is_target_codec) {
             return result;
         }
-        if let Some(output_path) =
-            self.movie_stream_output_path(&file, is_target_codec, movie_stream_processing_required)
-        {
+        if let Some(output_path) = self.movie_stream_output_path(&file, is_target_codec, target_stream_state) {
             return self.process_movie_streams_result(file, output_path);
         }
-        if let Some(result) = self.already_converted_result(&file, is_target_codec) {
+        if let Some(result) = self.already_converted_result(&file, is_target_codec, target_stream_state) {
             return result;
         }
         if !is_target_codec && let Some(reason) = self.conversion_skip_reason() {
             return AnalysisResult::Skip { file, reason };
         }
 
-        self.processing_result(file, is_target_codec)
+        let has_retained_subtitles = if is_target_codec {
+            target_stream_state.has_retained_subtitles
+        } else {
+            match self.conversion_has_retained_subtitles(&file) {
+                Ok(retained) => retained,
+                Err(error) => return AnalysisResult::analysis_failed(file, error.to_string()),
+            }
+        };
+
+        self.processing_result(file, is_target_codec, has_retained_subtitles)
     }
 
-    /// Resolve whether movie-mode stream filtering would alter the file.
-    fn movie_stream_processing_required(&self, file: &VideoFile, is_target_codec: bool) -> Result<bool> {
+    /// Resolve movie-mode stream state for target-codec files.
+    fn target_codec_movie_stream_state(&self, file: &VideoFile, is_target_codec: bool) -> Result<MovieStreamState> {
         if !self.movie_mode || !is_target_codec {
+            return Ok(MovieStreamState::default());
+        }
+        self.movie_stream_state
+            .map_or_else(|| probe_movie_stream_state(&file.path), Ok)
+    }
+
+    /// Resolve whether a non-MKV, non-MP4 conversion input has retained embedded subtitles in movie mode.
+    fn conversion_has_retained_subtitles(&self, file: &VideoFile) -> Result<bool> {
+        if !self.movie_mode || !self.subtitle_files.is_empty() || !file.needs_mkv_for_embedded_subtitles(true) {
             return Ok(false);
         }
-        self.movie_stream_processing_required
-            .map_or_else(|| movie_stream_processing_required(&file.path), Ok)
+        Ok(self
+            .movie_stream_state
+            .map_or_else(|| probe_movie_stream_state(&file.path), Ok)?
+            .has_retained_subtitles)
     }
 
     /// Return a rename result when stale codec or bit-depth labels are present.
+    ///
+    /// Stale-label renames never overwrite an existing file, even when `overwrite` is enabled,
+    /// and report `OutputConflict` so duplicate deletion never treats a label collision as a converted duplicate.
     fn stale_label_result(&self, file: &VideoFile, is_target_codec: bool) -> Option<AnalysisResult> {
         let remove_target_codec_label = !is_target_codec && file.has_target_codec_label();
         let remove_10bit_label = !self.info.is_10_bit() && file.has_10bit_label();
         let output_path = file.get_output_path_without_stale_labels(remove_target_codec_label, remove_10bit_label)?;
-        Some(self.rename_result(file.clone(), output_path))
+        if std::fs::symlink_metadata(&output_path).is_ok()
+            && !cli_tools_common::paths_refer_to_same_entry(&output_path, &file.path)
+        {
+            return Some(AnalysisResult::Skip {
+                file: file.clone(),
+                reason: SkipReason::OutputConflict { path: output_path },
+            });
+        }
+        Some(AnalysisResult::NeedsRename(ProcessableFile::new(
+            file.clone(),
+            self.info.clone(),
+            output_path,
+            Vec::new(),
+        )))
     }
 
     /// Resolve the movie-stream output path when stream processing is required.
@@ -109,16 +143,18 @@ impl<'a> ClassificationRequest<'a> {
         &self,
         file: &VideoFile,
         is_target_codec: bool,
-        movie_stream_processing_required: bool,
+        stream_state: MovieStreamState,
     ) -> Option<PathBuf> {
         let has_external_subtitles = !self.subtitle_files.is_empty();
-        if !self.movie_mode || !is_target_codec || (!has_external_subtitles && !movie_stream_processing_required) {
+        if !self.movie_mode || !is_target_codec || (!has_external_subtitles && !stream_state.processing_required) {
             return None;
         }
+        let has_mkv_subtitles =
+            has_external_subtitles || file.needs_mkv_for_embedded_subtitles(stream_state.has_retained_subtitles);
         Some(file.get_output_path_for_mode_and_bit_depth(
             self.info.codec_suffix(),
             true,
-            has_external_subtitles,
+            has_mkv_subtitles,
             self.info.bit_depth,
         ))
     }
@@ -135,15 +171,25 @@ impl<'a> ClassificationRequest<'a> {
     }
 
     /// Return the target-container result when the file is already in a target codec.
-    fn already_converted_result(&self, file: &VideoFile, is_target_codec: bool) -> Option<AnalysisResult> {
+    fn already_converted_result(
+        &self,
+        file: &VideoFile,
+        is_target_codec: bool,
+        stream_state: MovieStreamState,
+    ) -> Option<AnalysisResult> {
         let suffix = self.info.codec_suffix();
-        let target_extension = file.target_extension(self.movie_mode, false);
+        let has_mkv_subtitles = file.needs_mkv_for_embedded_subtitles(stream_state.has_retained_subtitles);
+        let target_extension = file.target_extension(self.movie_mode, has_mkv_subtitles);
         if !is_target_codec || file.extension != target_extension {
             return None;
         }
         if !suffix.regex().is_match(&file.name) || (self.info.is_10_bit() && !file.has_10bit_label()) {
-            let output_path =
-                file.get_output_path_for_mode_and_bit_depth(suffix, self.movie_mode, false, self.info.bit_depth);
+            let output_path = file.get_output_path_for_mode_and_bit_depth(
+                suffix,
+                self.movie_mode,
+                has_mkv_subtitles,
+                self.info.bit_depth,
+            );
             return Some(self.rename_result(file.clone(), output_path));
         }
         Some(AnalysisResult::Skip {
@@ -202,11 +248,13 @@ impl<'a> ClassificationRequest<'a> {
     }
 
     /// Build the final conversion or remux result.
-    fn processing_result(self, file: VideoFile, is_target_codec: bool) -> AnalysisResult {
+    fn processing_result(self, file: VideoFile, is_target_codec: bool, has_retained_subtitles: bool) -> AnalysisResult {
+        let has_mkv_subtitles =
+            !self.subtitle_files.is_empty() || file.needs_mkv_for_embedded_subtitles(has_retained_subtitles);
         let output_path = file.get_output_path_for_mode_and_bit_depth(
             self.info.codec_suffix(),
             self.movie_mode,
-            !self.subtitle_files.is_empty(),
+            has_mkv_subtitles,
             self.info.bit_depth,
         );
         if cli_tools_common::paths_refer_to_same_file(&output_path, &file.path) {
@@ -256,19 +304,33 @@ impl<'a> ClassificationRequest<'a> {
     }
 }
 
-/// Skip results whose output path another result in the same run already claims.
+/// Skip results whose output path targets another batch input or an output already claimed in the same run.
 ///
 /// Results are ordered by input path first, so the same file wins on every run.
 /// Outputs differing only by case also collide, since they are the same file on case-insensitive file systems.
+/// An in-place movie mux whose output path is its own input path is permitted unless another batch item shares it.
 #[must_use]
 pub fn resolve_output_collisions(mut results: Vec<AnalysisResult>) -> Vec<AnalysisResult> {
     results.sort_by(|left, right| input_path(left).cmp(input_path(right)));
+    let mut unique_inputs = TargetReservations::new();
+    let mut duplicate_inputs = TargetReservations::new();
+    for result in &results {
+        let path = input_path(result);
+        if !unique_inputs.reserve(path) {
+            duplicate_inputs.reserve(path);
+        }
+    }
     let mut reservations = TargetReservations::new();
     results
         .into_iter()
         .map(
-            |result| match processable(&result).map(|file| file.output_path.clone()) {
-                Some(output_path) if !reservations.reserve(&output_path) => into_output_conflict(result, output_path),
+            |result| match processable(&result).map(|file| (file.file.path.clone(), file.output_path.clone())) {
+                Some((source_path, output_path))
+                    if targets_other_batch_input(&source_path, &output_path, &unique_inputs, &duplicate_inputs)
+                        || !reservations.reserve(&output_path) =>
+                {
+                    into_output_conflict(result, output_path)
+                }
                 _ => result,
             },
         )
@@ -436,6 +498,24 @@ const fn processable(result: &AnalysisResult) -> Option<&ProcessableFile> {
     }
 }
 
+/// Return whether `output_path` collides with the input path of a different item in the batch.
+fn targets_other_batch_input(
+    source_path: &Path,
+    output_path: &Path,
+    unique_inputs: &TargetReservations,
+    duplicate_inputs: &TargetReservations,
+) -> bool {
+    if !unique_inputs.contains(output_path) {
+        return false;
+    }
+    if duplicate_inputs.contains(output_path) {
+        return true;
+    }
+    let mut own = TargetReservations::new();
+    own.reserve(source_path);
+    !own.contains(output_path)
+}
+
 /// Turn a result into a skip caused by an output path conflict.
 fn into_output_conflict(result: AnalysisResult, path: PathBuf) -> AnalysisResult {
     match result {
@@ -460,7 +540,7 @@ mod classification_test_helpers {
             info,
             movie_mode: false,
             subtitle_files: Vec::new(),
-            movie_stream_processing_required: Some(false),
+            movie_stream_state: Some(MovieStreamState::default()),
         }
         .classify(file)
     }
@@ -486,7 +566,10 @@ mod classification_test_helpers {
             info,
             movie_mode: true,
             subtitle_files,
-            movie_stream_processing_required: Some(movie_stream_processing_required),
+            movie_stream_state: Some(MovieStreamState {
+                processing_required: movie_stream_processing_required,
+                has_retained_subtitles: false,
+            }),
         }
         .classify(file)
     }
@@ -2089,6 +2172,97 @@ mod test_resolve_output_collisions {
         ]);
 
         assert_eq!(processable_outputs(&results).len(), 2);
+    }
+
+    #[test]
+    fn output_cannot_target_another_batch_input_file() {
+        let results = resolve_output_collisions(vec![
+            rename("/videos/movie.x265.mkv", "/videos/movie.mkv"),
+            conversion("/videos/movie.mkv", "/videos/movie.x265.mkv"),
+        ]);
+
+        assert!(processable_outputs(&results).is_empty(), "{results:?}");
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(
+                    result,
+                    AnalysisResult::Skip {
+                        reason: SkipReason::OutputConflict { .. },
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn in_place_movie_mux_targeting_own_input_is_allowed() {
+        let mux = AnalysisResult::NeedsSubtitleMux(ProcessableFile::new(
+            VideoFile::new(Path::new("/videos/movie.x265.mkv"), 0),
+            h264_info(),
+            PathBuf::from("/videos/movie.x265.mkv"),
+            Vec::new(),
+        ));
+
+        let results = resolve_output_collisions(vec![mux]);
+
+        assert_eq!(
+            processable_outputs(&results),
+            vec![PathBuf::from("/videos/movie.x265.mkv")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_stale_label_collisions {
+    use super::*;
+    use crate::bitrate_limit::MinimumBitrate;
+    use crate::types::{AnalysisFilter, AnalysisResult, SkipReason, VideoFile, VideoInfo};
+
+    #[test]
+    fn stale_label_rename_never_overwrites_existing_file_even_with_overwrite() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let stale = temp_dir.path().join("movie.x265.mkv");
+        let existing = temp_dir.path().join("movie.mkv");
+        std::fs::write(&stale, b"stale").expect("write stale");
+        std::fs::write(&existing, b"existing").expect("write existing");
+
+        let info = VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 10_000,
+            size_bytes: 1_000_000,
+            duration: 3600.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            warning: None,
+        };
+
+        for overwrite in [false, true] {
+            let filter = AnalysisFilter {
+                min_bitrate: MinimumBitrate::Fixed(0),
+                max_bitrate: None,
+                min_duration: None,
+                max_duration: None,
+                min_resolution: None,
+                overwrite,
+            };
+            let result =
+                classification_test_helpers::classify_movie_file(VideoFile::new(&stale, 5), &filter, &info, Vec::new());
+            assert!(
+                matches!(
+                    result,
+                    AnalysisResult::Skip {
+                        reason: SkipReason::OutputConflict { ref path },
+                        ..
+                    } if path == &existing
+                ),
+                "expected OutputConflict for overwrite={overwrite}, got: {result:?}"
+            );
+        }
     }
 }
 

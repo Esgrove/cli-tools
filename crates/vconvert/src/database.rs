@@ -538,8 +538,17 @@ impl Database {
         }
 
         if !filter.include.is_empty() || !filter.exclude.is_empty() {
-            let name_filter = cli_tools_common::NameFilter::new(&filter.include, &filter.exclude)?;
-            files.retain(|file| name_filter.matches_path(&file.full_path));
+            if let Ok(name_filter) = cli_tools_common::NameFilter::new(&filter.include, &filter.exclude) {
+                files.retain(|file| name_filter.matches_path(&file.full_path));
+            } else {
+                files.retain(|file| {
+                    let stem = cli_tools_common::path_to_file_stem_string(&file.full_path);
+                    if filter.exclude.iter().any(|pattern| stem.contains(pattern)) {
+                        return false;
+                    }
+                    filter.include.is_empty() || filter.include.iter().any(|pattern| stem.contains(pattern))
+                });
+            }
         }
 
         if has_post_filters && let Some(limit) = filter.limit {
@@ -3381,5 +3390,49 @@ mod test_stale_pending_cleanup {
 
         assert_eq!(removed, StalePendingCounts { missing: 1, changed: 0 });
         assert_eq!(pending_paths(&database), Vec::<PathBuf>::new());
+    }
+}
+
+#[cfg(test)]
+mod test_pending_filter_literal_fallback {
+    use super::*;
+
+    fn sample_info() -> VideoInfo {
+        VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 8_000,
+            size_bytes: 1_024,
+            duration: 60.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn get_pending_files_falls_back_to_literal_substring_on_unclosed_bracket() {
+        let database = Database::open_in_memory().unwrap();
+        let matching = Path::new("/videos/[Group] Movie.mkv");
+        let excluded = Path::new("/videos/[Group] Sample.mkv");
+        let other = Path::new("/videos/Other.mkv");
+        for path in [matching, excluded, other] {
+            database
+                .upsert_pending_file(path, "mkv", &sample_info(), PendingAction::Convert)
+                .unwrap();
+        }
+
+        let filter = PendingFileFilter {
+            include: vec!["[Group".to_string()],
+            exclude: vec!["Sample".to_string()],
+            ..PendingFileFilter::default()
+        };
+
+        let files = database
+            .get_pending_files(&filter)
+            .expect("unclosed bracket pattern should fall back to literal substring matching");
+        let paths: Vec<&Path> = files.iter().map(|file| file.full_path.as_path()).collect();
+        assert_eq!(paths, vec![matching]);
     }
 }

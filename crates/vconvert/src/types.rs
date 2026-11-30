@@ -528,11 +528,11 @@ impl VideoFile {
         &self,
         suffix: Codec,
         movie_mode: bool,
-        has_external_subtitles: bool,
+        has_mkv_subtitles: bool,
         bit_depth: u8,
     ) -> PathBuf {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let target_extension = self.target_extension(movie_mode, has_external_subtitles);
+        let target_extension = self.target_extension(movie_mode, has_mkv_subtitles);
         let other_codec = match suffix {
             Codec::X265 => Codec::Av1,
             Codec::Av1 => Codec::X265,
@@ -569,12 +569,23 @@ impl VideoFile {
     }
 
     /// Return the target container extension for this file.
-    pub(crate) fn target_extension(&self, movie_mode: bool, has_external_subtitles: bool) -> &'static str {
-        if movie_mode && (self.extension == "mkv" || has_external_subtitles) {
+    ///
+    /// Movie mode preserves MKV containers and switches to MKV when external subtitles
+    /// or retained embedded subtitles from a non-MP4 container are copied.
+    pub(crate) fn target_extension(&self, movie_mode: bool, has_mkv_subtitles: bool) -> &'static str {
+        if movie_mode && (self.extension == "mkv" || has_mkv_subtitles) {
             "mkv"
         } else {
             TARGET_EXTENSION
         }
+    }
+
+    /// Return whether movie-mode embedded subtitles require switching to an MKV container.
+    ///
+    /// MKV inputs already stay MKV, and MP4-family inputs (`mp4`, `m4v`) already hold MP4-compatible subtitles,
+    /// whereas other containers such as TS, AVI, or MOV can carry subtitle codecs MP4 rejects under stream copy.
+    pub(crate) fn needs_mkv_for_embedded_subtitles(&self, has_retained_subtitles: bool) -> bool {
+        has_retained_subtitles && !matches!(self.extension.as_str(), "mkv" | "mp4" | "m4v")
     }
 
     pub(crate) fn has_10bit_label(&self) -> bool {
@@ -654,10 +665,23 @@ impl ProcessableFile {
     /// Create a processable file using the output path rules for the selected mode.
     #[must_use]
     pub fn for_mode(file: VideoFile, info: VideoInfo, subtitle_files: Vec<SubtitleFile>, movie_mode: bool) -> Self {
+        Self::for_mode_with_embedded_subtitles(file, info, subtitle_files, movie_mode, false)
+    }
+
+    /// Create a processable file using movie-mode container rules, including retained embedded subtitles.
+    pub(crate) fn for_mode_with_embedded_subtitles(
+        file: VideoFile,
+        info: VideoInfo,
+        subtitle_files: Vec<SubtitleFile>,
+        movie_mode: bool,
+        has_retained_embedded_subtitles: bool,
+    ) -> Self {
+        let has_mkv_subtitles =
+            !subtitle_files.is_empty() || file.needs_mkv_for_embedded_subtitles(has_retained_embedded_subtitles);
         let output_path = file.get_output_path_for_mode_and_bit_depth(
             info.codec_suffix(),
             movie_mode,
-            !subtitle_files.is_empty(),
+            has_mkv_subtitles,
             info.bit_depth,
         );
         Self::new(file, info, output_path, subtitle_files).with_movie_mode(movie_mode)

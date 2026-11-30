@@ -6,7 +6,7 @@
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -21,9 +21,12 @@ use jiff::ZonedDateTime;
 use crate::config::Config;
 use crate::reporter::format_file_position;
 
+/// Environment variable overriding the default run log directory.
+const LOG_DIR_ENV: &str = "VCONVERT_LOG_DIR";
+
 /// Simple file logger for conversion operations.
 /// Creates a new file for each run.
-/// Outputs to ~/logs/cli-tools/video_convert_<timestamp>.log
+/// Outputs to `VCONVERT_LOG_DIR` when set, or `~/logs/cli-tools/video_convert_<timestamp>_pid<pid>.log`.
 pub struct FileLogger {
     state: Mutex<LogState>,
 }
@@ -37,10 +40,15 @@ struct LogState {
 }
 
 impl FileLogger {
-    /// Create a new log file at `~/logs/cli-tools/video_convert_<timestamp>_pid<pid>.log`.
+    /// Create a new log file in `VCONVERT_LOG_DIR` or `~/logs/cli-tools/video_convert_<timestamp>_pid<pid>.log`.
     pub(crate) fn new() -> Result<Self> {
-        let home_dir = dirs::home_dir().context("Failed to get home directory")?;
-        let log_dir = home_dir.join("logs").join("cli-tools");
+        let log_dir = match std::env::var_os(LOG_DIR_ENV) {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => {
+                let home_dir = dirs::home_dir().context("Failed to get home directory")?;
+                home_dir.join("logs").join("cli-tools")
+            }
+        };
 
         if !log_dir.exists() {
             fs::create_dir_all(&log_dir).context("Failed to create log directory")?;
