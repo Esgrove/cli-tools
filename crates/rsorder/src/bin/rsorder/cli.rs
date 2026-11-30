@@ -12,7 +12,7 @@ use colored::Colorize;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
-use cli_tools_common::{count_label, print_error, print_yellow};
+use cli_tools_common::{count_label, print_error, print_green, print_yellow};
 use cli_tools_rsorder::Violation;
 
 use crate::config::Config;
@@ -76,6 +76,7 @@ pub fn run(config: &Config) -> Result<ExitCode> {
             violation_count,
             files_with_violations,
             fixed_count,
+            failed_count,
             config.fix,
         );
         if failed_count > 0 {
@@ -95,13 +96,25 @@ fn print_summary(
     violation_count: usize,
     files_with_violations: usize,
     fixed_count: usize,
+    failed_count: usize,
     fix: bool,
 ) {
     let checked = count_label(file_count, "file", "files");
     if fix {
-        println!("Checked {checked}, fixed {}", count_label(fixed_count, "file", "files"));
+        if fixed_count == 0 && failed_count == 0 {
+            print_green!("Checked {checked}, no issues found");
+        } else {
+            println!(
+                "{}",
+                format!("Checked {checked}, fixed {}", count_label(fixed_count, "file", "files")).yellow()
+            );
+        }
     } else if violation_count == 0 {
-        println!("{}", format!("Checked {checked}, no violations").green());
+        if failed_count == 0 {
+            print_green!("Checked {checked}, no issues found");
+        } else {
+            println!("Checked {checked}");
+        }
     } else {
         println!(
             "{}",
@@ -110,7 +123,7 @@ fn print_summary(
                 count_label(violation_count, "violation", "violations"),
                 count_label(files_with_violations, "file", "files")
             )
-            .red()
+            .yellow()
         );
     }
 }
