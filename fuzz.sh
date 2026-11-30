@@ -43,7 +43,8 @@ while [ $# -gt 0 ]; do
             FUZZ_REQUIRED=true
             ;;
         -t | --fuzz-time)
-            FUZZ_SECONDS="${2:-}"
+            [ $# -ge 2 ] || print_usage_and_exit "Missing value for $1"
+            FUZZ_SECONDS="$2"
             shift
             ;;
         -v | --verbose)

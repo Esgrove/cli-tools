@@ -71,7 +71,7 @@ replace_binary() {
 
 BIN_DIRECTORY=$(cargo_bin_directory)
 mkdir -p "$BIN_DIRECTORY"
-RELEASE_DIRECTORY="$REPO_ROOT/target/release"
+RELEASE_DIRECTORY="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release"
 
 count=0
 for executable in $(get_rust_executable_names); do
