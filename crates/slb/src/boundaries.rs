@@ -274,8 +274,32 @@ pub(super) fn token_depths(tokens: &[Token<'_>], collect: EventCollector) -> Vec
     matched_depths(&mut events, tokens.len())
 }
 
+/// Group nesting depth before each token reference, counting only the groups that are closed later.
+///
+/// Returns an empty vector when the tokens hold no groups, since every depth is then zero.
+pub(super) fn token_depths_from_refs(tokens: &[&Token<'_>], collect: EventCollector) -> Vec<usize> {
+    let mut events = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        collect(token, index, &mut events);
+    }
+    if events.is_empty() {
+        return Vec::new();
+    }
+    matched_depths(&mut events, tokens.len())
+}
+
 /// Matched bracket pairs in a slice of tokens, ignoring stray openers and closers.
 pub(super) fn matched_bracket_pairs(tokens: &[Token<'_>]) -> Vec<BracketPair> {
+    let mut open_stack = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        collect_bracket_pairs_for_token(token, index, &mut open_stack, &mut pairs);
+    }
+    pairs
+}
+
+/// Matched bracket pairs in a slice of token references, ignoring stray openers and closers.
+pub(super) fn matched_bracket_pairs_from_refs(tokens: &[&Token<'_>]) -> Vec<BracketPair> {
     let mut open_stack = Vec::new();
     let mut pairs = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
