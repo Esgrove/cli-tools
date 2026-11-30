@@ -309,3 +309,82 @@ mod test_regions {
         .unwrap();
     }
 }
+
+#[cfg(test)]
+mod test_layout_mutation_gaps {
+    use super::*;
+    use crate::source::with_parsed;
+
+    #[test]
+    fn macro_rules_only_becomes_barrier_when_external_mod_follows_it() {
+        // External mod comes BEFORE macro_rules at index 2, so the macro stays FollowPrevious.
+        let before = concat!(
+            "mod external;\n",
+            "fn setup() {}\n",
+            "macro_rules! unused { () => {}; }\n",
+            "pub fn entry() {}\n",
+        );
+        with_parsed(before, |file, index| {
+            let region = file_region(file, index);
+            assert_eq!(region.units[2].placement, Placement::FollowPrevious);
+            Ok(())
+        })
+        .unwrap();
+
+        // External mod comes AFTER macro_rules at index 2, so the macro becomes a Barrier.
+        let after = concat!(
+            "const LIMIT: u8 = 1;\n",
+            "fn setup() {}\n",
+            "macro_rules! unused { () => {}; }\n",
+            "mod external;\n",
+        );
+        with_parsed(after, |file, index| {
+            let region = file_region(file, index);
+            assert_eq!(region.units[2].placement, Placement::Barrier);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn non_type_item_sharing_name_with_external_impl_does_not_claim_local_position() {
+        let code = concat!(
+            "const External: u8 = 1;\n",
+            "pub struct Local;\n",
+            "impl Local {}\n",
+            "impl External {}\n",
+        );
+        with_parsed(code, |file, index| {
+            let region = file_region(file, index);
+            let local_impl = region.units.iter().find(|unit| unit.label == "impl Local").unwrap();
+            let external_impl = region.units.iter().find(|unit| unit.label == "impl External").unwrap();
+            assert_eq!(
+                local_impl.placement,
+                Placement::Ranked(SortKey {
+                    class: RankClass::Impl,
+                    position: 0,
+                })
+            );
+            assert_eq!(
+                external_impl.placement,
+                Placement::Ranked(SortKey {
+                    class: RankClass::Impl,
+                    position: usize::MAX,
+                })
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn inherent_impl_with_inner_attribute_has_no_nested_region() {
+        let code = "impl Demo {\n    #![allow(dead_code)]\n    fn helper(&self) {}\n    pub fn entry(&self) {}\n}\n";
+        with_parsed(code, |file, index| {
+            let region = file_region(file, index);
+            assert!(region.units[0].nested.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+}

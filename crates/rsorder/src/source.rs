@@ -152,4 +152,12 @@ mod test_with_parsed {
         assert!(slice("ä", 0..1).is_err());
         assert_eq!(slice("ab", 0..1).unwrap(), "a");
     }
+
+    #[test]
+    fn before_carriage_return_steps_back_before_crlf_ending() {
+        let text = "//! doc\r\nfn main() {}\r\n";
+        let index = LineIndex::new(text);
+        assert_eq!(index.before_carriage_return(8), 7);
+        assert_eq!(index.before_carriage_return(7), 7);
+    }
 }

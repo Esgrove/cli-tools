@@ -323,3 +323,29 @@ pub fn entry() {}
         assert!(check_source("fn broken( {}").is_err());
     }
 }
+
+#[cfg(test)]
+mod test_file_entry_points {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn check_file_and_fix_file_report_and_rewrite_on_disk() {
+        let tree = TempTree::new();
+        tree.file_with("misordered.rs", "fn helper() {}\n\npub fn entry() {}\n");
+        let path = tree.path().join("misordered.rs");
+
+        let violations = check_file(&path).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].item.name, "fn entry");
+
+        assert!(fix_file(&path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "pub fn entry() {}\n\nfn helper() {}\n"
+        );
+        assert_eq!(check_file(&path).unwrap(), Vec::new());
+        assert!(!fix_file(&path).unwrap());
+    }
+}

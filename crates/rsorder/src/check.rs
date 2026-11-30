@@ -108,3 +108,37 @@ fn label(entry: &RankedUnit<'_>) -> ItemLabel {
         class: entry.key.class,
     }
 }
+
+#[cfg(test)]
+mod test_report_run_relations {
+    use crate::{Relation, check_source};
+
+    #[test]
+    fn prefers_first_strictly_greater_earlier_item_over_equal_rank() {
+        let code = "const FIRST: u8 = 1;\nfn helper() {}\nconst SECOND: u8 = 2;\n";
+        let violations = check_source(code).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].item.name, "const SECOND");
+        assert_eq!(violations[0].relation, Relation::Before);
+        assert_eq!(violations[0].other.name, "fn helper");
+    }
+
+    #[test]
+    fn reports_after_strictly_smaller_later_item_skipping_self_and_equal_ranks() {
+        // Position 2 (fn helper) is misplaced with no earlier greater item,
+        // and must report `after fn b`, not itself or `fn tail`.
+        let code = concat!(
+            "const A: u8 = 1;\n",
+            "pub struct Item;\n",
+            "fn helper() {}\n",
+            "pub fn a() {}\n",
+            "pub fn b() {}\n",
+            "fn tail() {}\n",
+        );
+        let violations = check_source(code).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].item.name, "fn helper");
+        assert_eq!(violations[0].relation, Relation::After);
+        assert_eq!(violations[0].other.name, "fn b");
+    }
+}
