@@ -257,4 +257,13 @@ mod test_strip_ignored_prefixes_borrowing {
         assert_eq!(strip_ignored_prefixes("Movie", &prefixes), "Movie");
         assert_eq!(strip_ignored_prefixes("Movie.", &prefixes), "");
     }
+
+    #[test]
+    fn equals_ignoring_case_handles_mixed_ascii_and_unicode() {
+        // Kelvin sign U+212A lowercases to ASCII 'k', so only one side is ASCII.
+        assert!(equals_ignoring_case("\u{212A}", "k"));
+        assert!(equals_ignoring_case("k", "\u{212A}"));
+        assert!(equals_ignoring_case("\u{212A}", "K"));
+        assert!(!equals_ignoring_case("ä", "a"));
+    }
 }

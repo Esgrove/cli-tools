@@ -1290,3 +1290,35 @@ mod test_group_set {
         assert_eq!(result, vec![("small".to_string(), vec![0, 1, 2, 3])]);
     }
 }
+
+#[cfg(test)]
+mod test_find_hash_only_duplicates {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn make_file(path: &str, extension: &str) -> DupeFileInfo {
+        DupeFileInfo::new(PathBuf::from(path), extension.to_string())
+    }
+
+    #[test]
+    fn groups_valid_hash_matches_and_skips_singletons_and_out_of_bounds() {
+        let files = vec![
+            make_file("/media/Zeta.1080p.mp4", "mp4"),
+            make_file("/media/Zeta.720p.mkv", "mkv"),
+            make_file("/media/Alpha.x265.mp4", "mp4"),
+            make_file("/media/Alpha.copy.mp4", "mp4"),
+            make_file("/media/Alpha.third.mp4", "mp4"),
+            make_file("/media/Solo.mp4", "mp4"),
+        ];
+
+        let hash_groups = vec![vec![], vec![5], vec![5, 99], vec![0, 1], vec![2, 3, 4]];
+
+        let duplicates = find_hash_only_duplicates(&files, &hash_groups);
+        assert_eq!(duplicates.len(), 2);
+        assert_eq!(duplicates[0].key, "alpha");
+        assert_eq!(duplicates[0].files.len(), 3);
+        assert_eq!(duplicates[1].key, "zeta");
+        assert_eq!(duplicates[1].files.len(), 2);
+    }
+}
