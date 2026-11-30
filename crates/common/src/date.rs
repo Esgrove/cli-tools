@@ -2249,3 +2249,46 @@ mod date_struct_tests {
         assert!(date.is_some());
     }
 }
+
+#[cfg(test)]
+mod test_date_mutation_boundaries {
+    use super::*;
+
+    #[test]
+    fn current_year_is_valid_and_next_year_is_rejected() {
+        assert!(Date::try_from(*CURRENT_YEAR, 1, 1).is_some());
+        assert!(Date::try_from(*CURRENT_YEAR + 1, 1, 1).is_none());
+    }
+
+    #[test]
+    fn directory_remainder_preserves_mismatched_and_non_separator_flanks() {
+        let mismatched = Date::format_directory_remainder("Trip-", "_Photos");
+        assert_eq!(mismatched, " Trip- _Photos");
+
+        let letters = Date::format_directory_remainder("foa", "abar");
+        assert_eq!(letters, " foa abar");
+    }
+
+    #[test]
+    fn parse_month_name_recognizes_all_twelve_months() {
+        let months = [
+            ("Jan", 1),
+            ("February", 2),
+            ("Mar", 3),
+            ("April", 4),
+            ("May", 5),
+            ("Jun", 6),
+            ("July", 7),
+            ("Aug", 8),
+            ("Sep", 9),
+            ("Oct", 10),
+            ("Nov", 11),
+            ("December", 12),
+        ];
+
+        for (name, expected) in months {
+            assert_eq!(parse_month_name(name), Some(expected), "month {name}");
+        }
+        assert_eq!(parse_month_name("nope"), None);
+    }
+}

@@ -948,3 +948,22 @@ mod test_kernel_properties {
         }
     }
 }
+
+#[cfg(test)]
+mod test_byte_set_duplicates {
+    use super::*;
+
+    #[test]
+    fn duplicate_bytes_across_all_quadrants_remain_present() {
+        // Four distinct high nibbles covering every 64-byte quadrant of the 256-bit membership table.
+        const DUPLICATED: ByteSet = ByteSet::new(&[b'.', b'.', b'A', b'A', 0x80, 0x80, 0xC0, 0xC0]);
+
+        for expected in [b'.', b'A', 0x80, 0xC0] {
+            assert!(
+                DUPLICATED.contains(expected),
+                "duplicate byte {expected:#x} must stay set"
+            );
+        }
+        assert!(!DUPLICATED.contains(b'B'));
+    }
+}

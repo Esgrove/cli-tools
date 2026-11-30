@@ -691,3 +691,116 @@ mod test_batch_renamer {
         assert_eq!(fs::read_to_string(&lower_target).unwrap(), "existing-target");
     }
 }
+
+#[cfg(test)]
+mod test_batch_rename_error_and_rollback {
+    use std::error::Error;
+
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn error_display_and_source_reflect_completed_entries() {
+        let plain = BatchRenameError::from(io::Error::new(io::ErrorKind::NotFound, "missing source"));
+        assert_eq!(plain.to_string(), "missing source");
+        assert!(plain.source().is_some());
+
+        let partial = BatchRenameError {
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "commit failed"),
+            completed: vec![BatchRenameOutcome {
+                source: PathBuf::from("a.txt"),
+                target: PathBuf::from("b.txt"),
+                status: BatchRenameStatus::Renamed,
+            }],
+        };
+        assert_eq!(partial.to_string(), "commit failed after renaming 1 entries");
+        assert!(partial.source().is_some());
+    }
+
+    #[test]
+    fn restore_staged_moves_back_and_rejects_occupied_original_path() {
+        let dir = TempDir::new().unwrap();
+        let original = dir.path().join("original.txt");
+        let temporary = dir.path().join("staged.tmp");
+        fs::write(&temporary, "staged-data").unwrap();
+
+        let item = StagedEntry {
+            index: 0,
+            original_source: original.clone(),
+            temporary_path: temporary.clone(),
+            target: dir.path().join("target.txt"),
+        };
+        restore_staged(&item).unwrap();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "staged-data");
+        assert!(!temporary.exists());
+
+        fs::write(&temporary, "second-staged").unwrap();
+        let err = restore_staged(&item).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&original).unwrap(), "staged-data");
+        assert_eq!(fs::read_to_string(&temporary).unwrap(), "second-staged");
+    }
+
+    #[test]
+    fn rollback_staged_restores_remaining_entries() {
+        let dir = TempDir::new().unwrap();
+        let first_source = dir.path().join("first.txt");
+        let first_temp = dir.path().join("first.tmp");
+        let second_source = dir.path().join("second.txt");
+        let second_temp = dir.path().join("second.tmp");
+        fs::write(&first_temp, "one").unwrap();
+        fs::write(&second_temp, "two").unwrap();
+
+        let staged = vec![
+            StagedEntry {
+                index: 0,
+                original_source: first_source.clone(),
+                temporary_path: first_temp.clone(),
+                target: dir.path().join("first_out.txt"),
+            },
+            StagedEntry {
+                index: 1,
+                original_source: second_source.clone(),
+                temporary_path: second_temp.clone(),
+                target: dir.path().join("second_out.txt"),
+            },
+        ];
+
+        rollback_staged(&staged);
+        assert_eq!(fs::read_to_string(&first_source).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&second_source).unwrap(), "two");
+        assert!(!first_temp.exists());
+        assert!(!second_temp.exists());
+    }
+
+    #[test]
+    fn commit_failure_reports_only_renamed_entries_and_rolls_back_remaining() {
+        let dir = TempDir::new().unwrap();
+        let unchanged = dir.path().join("same.txt");
+        let moved_source = dir.path().join("first.txt");
+        let moved_target = dir.path().join("first_renamed.txt");
+        let failing_source = dir.path().join("second.txt");
+        let missing_dir_target = dir.path().join("no_such_dir").join("second.txt");
+        fs::write(&unchanged, "same").unwrap();
+        fs::write(&moved_source, "first").unwrap();
+        fs::write(&failing_source, "second").unwrap();
+
+        let entries = vec![
+            BatchRenameEntry::new(unchanged.clone(), unchanged.clone()),
+            BatchRenameEntry::new(moved_source.clone(), moved_target.clone()),
+            BatchRenameEntry::new(failing_source.clone(), missing_dir_target),
+        ];
+
+        let error = BatchRenamer::new(OverwritePolicy::Skip)
+            .execute(&entries)
+            .expect_err("missing target parent directory must fail commit");
+
+        assert_eq!(error.completed.len(), 1);
+        assert_eq!(error.completed.first().unwrap().source, moved_source);
+        assert_eq!(error.completed.first().unwrap().target, moved_target);
+        assert_eq!(error.completed.first().unwrap().status, BatchRenameStatus::Renamed);
+        assert_eq!(fs::read_to_string(&moved_target).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&failing_source).unwrap(), "second");
+        assert_eq!(fs::read_to_string(&unchanged).unwrap(), "same");
+    }
+}
