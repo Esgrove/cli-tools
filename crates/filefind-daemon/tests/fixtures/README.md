@@ -5,6 +5,8 @@ captured read-only with administrator rights on a Windows 11 machine with media 
 `src/test_fixtures.rs` loads them for the tests in `src/mft.rs`, `src/usn.rs`, and `src/daemon.rs`,
 so the parsing, path resolution, and the handling of moved media files
 and folders run against real data without administrator rights.
+The media move and `TeraCopy` fixtures are named in `src/test_fixtures/replay.rs`,
+since only the Windows replay tests in `src/daemon/` use them.
 
 ## Regenerating
 
