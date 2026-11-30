@@ -606,3 +606,82 @@ fn unpack_and_merge_skip_directories_with_actively_locked_files() {
         tree.snapshot()
     );
 }
+
+#[test]
+fn custom_and_normal_matches_under_force_do_not_overwrite_same_run_destination() {
+    let tree = TempTree::new();
+    tree.file_with("InboxA/Show.Alpha.S01E01.mkv", "first copy");
+    tree.file_with("InboxB/Show.Alpha.S01E01.mkv", "second copy");
+    tree.dir("Library/Show Alpha");
+    let home = TempTree::new();
+
+    let indexed = [
+        "InboxA/Show.Alpha.S01E01.mkv",
+        "InboxB/Show.Alpha.S01E01.mkv",
+        "Library/Show Alpha",
+    ]
+    .map(|relative| tree.join(relative));
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+
+    let dryrun = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--files-only",
+            "--print",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+            "--map",
+            "S01E01:Show Alpha",
+        ])
+        .args([tree.join("InboxA"), tree.join("InboxB")])
+        .output()
+        .expect("dirmove dryrun should run");
+
+    assert_success(&dryrun);
+    let dryrun_stdout = stdout(&dryrun);
+    assert_eq!(
+        dryrun_stdout.matches("Would move 1 file").count(),
+        1,
+        "dryrun should not plan a second move over the claimed destination:\n{dryrun_stdout}"
+    );
+    assert_eq!(tree.read("InboxA/Show.Alpha.S01E01.mkv"), "first copy");
+    assert_eq!(tree.read("InboxB/Show.Alpha.S01E01.mkv"), "second copy");
+    assert!(!tree.exists("Library/Show Alpha/Show.Alpha.S01E01.mkv"));
+
+    let output = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--files-only",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+            "--map",
+            "S01E01:Show Alpha",
+        ])
+        .args([tree.join("InboxA"), tree.join("InboxB")])
+        .output()
+        .expect("dirmove should run");
+
+    assert_success(&output);
+    assert!(!tree.exists("InboxA/Show.Alpha.S01E01.mkv"));
+    assert_eq!(
+        tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"),
+        "first copy",
+        "second pass must not overwrite the file moved in the first pass:\n{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        tree.read("InboxB/Show.Alpha.S01E01.mkv"),
+        "second copy",
+        "second source should remain intact when its destination was claimed earlier in the run"
+    );
+    assert_eq!(
+        index.indexed_paths(),
+        vec![
+            "InboxB/Show.Alpha.S01E01.mkv",
+            "Library/Show Alpha",
+            "Library/Show Alpha/Show.Alpha.S01E01.mkv",
+        ]
+    );
+}

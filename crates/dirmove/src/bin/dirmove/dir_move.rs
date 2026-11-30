@@ -399,7 +399,13 @@ impl DirMove {
         // Custom mappings take priority.
         // Files remain available for normal matching if a custom suggestion is skipped or fails.
         let mut consumed_files = HashSet::new();
-        let remaining_files = self.process_custom_mapping_matches(&files_in_root, directories, &mut consumed_files)?;
+        let mut claimed_destinations = TargetReservations::new();
+        let remaining_files = self.process_custom_mapping_matches(
+            &files_in_root,
+            directories,
+            &mut consumed_files,
+            &mut claimed_destinations,
+        )?;
         if remaining_files.is_empty() {
             return Ok(());
         }
@@ -418,7 +424,13 @@ impl DirMove {
                 count_label(matches.len(), "directory match", "directory matches")
             );
         }
-        self.offer_directory_matches(matches, &remaining_files, directories, &mut consumed_files)
+        self.offer_directory_matches(
+            matches,
+            &remaining_files,
+            directories,
+            &mut consumed_files,
+            &mut claimed_destinations,
+        )
     }
 
     /// Process custom mapping matches, moving files matching custom patterns to their target directories.
@@ -428,6 +440,7 @@ impl DirMove {
         files: &[PathBuf],
         directories: &[DirectoryInfo],
         consumed_files: &mut HashSet<PathBuf>,
+        claimed_destinations: &mut TargetReservations,
     ) -> anyhow::Result<Vec<PathBuf>> {
         if self.config.custom_mappings.is_empty() {
             return Ok(files.to_vec());
@@ -441,7 +454,7 @@ impl DirMove {
                     count_label(custom_matches.len(), "custom mapping match", "custom mapping matches")
                 );
             }
-            self.offer_directory_matches(custom_matches, files, directories, consumed_files)?;
+            self.offer_directory_matches(custom_matches, files, directories, consumed_files, claimed_destinations)?;
         }
 
         Ok(files
@@ -461,6 +474,7 @@ impl DirMove {
         files: &[PathBuf],
         directories: &[DirectoryInfo],
         consumed_files: &mut HashSet<PathBuf>,
+        claimed_destinations: &mut TargetReservations,
     ) -> anyhow::Result<()> {
         for directory_index in self.matcher().sorted_directory_indices(directories) {
             let Some(file_matches) = matches.remove(&directory_index) else {
@@ -483,7 +497,7 @@ impl DirMove {
             let directory = directories
                 .get(directory_index)
                 .ok_or_else(|| anyhow::anyhow!("Directory match index {directory_index} is out of bounds"))?;
-            let outcome = self.process_directory_match(directory, files, &available_files)?;
+            let outcome = self.process_directory_match(directory, files, &available_files, claimed_destinations)?;
             consumed_files.extend(outcome.consumed_files());
         }
 
@@ -496,6 +510,7 @@ impl DirMove {
         dir: &DirectoryInfo,
         source_files: &[PathBuf],
         file_matches: &[FileMatch],
+        claimed_destinations: &mut TargetReservations,
     ) -> anyhow::Result<DirectoryMatchOutcome> {
         let file_paths: Vec<_> = file_matches
             .iter()
@@ -520,8 +535,13 @@ impl DirMove {
         println!("{} Move to: {move_to_display}", "→".green());
 
         if self.config.dryrun {
-            let report =
-                mover::preview_file_moves(&dir.path, &file_paths, self.config.overwrite, &mut self.reporter())?;
+            let report = mover::preview_file_moves_with_reservations(
+                &dir.path,
+                &file_paths,
+                self.config.overwrite,
+                claimed_destinations,
+                &mut self.reporter(),
+            )?;
             println!();
             let mut consumed = report.moved_files;
             consumed.extend(report.already_in_place_files);
@@ -531,7 +551,7 @@ impl DirMove {
         let confirmed =
             self.config.auto || cli_tools_common::get_user_confirmation("Move files to this directory?", false)?;
         let outcome = if confirmed {
-            match self.move_files_to_target_dir(&dir.path, &file_paths) {
+            match self.move_files_to_target_dir(&dir.path, &file_paths, claimed_destinations) {
                 Ok(report) => {
                     let mut consumed = report.moved_files;
                     consumed.extend(report.already_in_place_files);
@@ -669,9 +689,15 @@ impl DirMove {
         }
 
         let mut moved_files: HashSet<PathBuf> = HashSet::new();
+        let mut claimed_destinations = TargetReservations::new();
         // Group names ignored during this session with the "s" answer, shared across custom mappings and prefix groups.
         let mut runtime_ignored: HashSet<String> = HashSet::new();
-        self.process_custom_mappings_create_mode(&files_with_names, &mut moved_files, &mut runtime_ignored)?;
+        self.process_custom_mappings_create_mode(
+            &files_with_names,
+            &mut moved_files,
+            &mut claimed_destinations,
+            &mut runtime_ignored,
+        )?;
 
         if self.config.debug {
             report::print_prefix_ignores_debug(self.config.name_filter.prefix_ignores(), &files_with_names);
@@ -720,6 +746,7 @@ impl DirMove {
                 &dir_name,
                 &available_files,
                 &mut moved_files,
+                &mut claimed_destinations,
                 &mut runtime_ignored,
                 group_number,
                 total_groups,
@@ -730,11 +757,16 @@ impl DirMove {
     }
 
     /// Print group information, prompt the user, and move files for a single prefix group.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group processing threads the run state, progress counts, and shared destination reservations"
+    )]
     fn process_single_group(
         &self,
         dir_name: &str,
         available_files: &[PathBuf],
         moved_files: &mut HashSet<PathBuf>,
+        claimed_destinations: &mut TargetReservations,
         runtime_ignored: &mut HashSet<String>,
         group_number: usize,
         total_groups: usize,
@@ -755,7 +787,9 @@ impl DirMove {
             return Ok(());
         };
         match prompt_result {
-            PromptResult::Confirmed(target_path) => self.move_group(&target_path, available_files, moved_files),
+            PromptResult::Confirmed(target_path) => {
+                self.move_group(&target_path, available_files, moved_files, claimed_destinations);
+            }
             PromptResult::SaveToIgnored => Self::save_ignored_group_name(dir_name, runtime_ignored),
             PromptResult::Skipped => {}
         }
@@ -770,6 +804,7 @@ impl DirMove {
         &self,
         files_with_names: &[FileInfo],
         moved_files: &mut HashSet<PathBuf>,
+        claimed_destinations: &mut TargetReservations,
         runtime_ignored: &mut HashSet<String>,
     ) -> anyhow::Result<()> {
         if self.config.custom_mappings.is_empty() {
@@ -812,7 +847,9 @@ impl DirMove {
                 continue;
             };
             match prompt_result {
-                PromptResult::Confirmed(target_path) => self.move_group(&target_path, &file_paths, moved_files),
+                PromptResult::Confirmed(target_path) => {
+                    self.move_group(&target_path, &file_paths, moved_files, claimed_destinations);
+                }
                 PromptResult::SaveToIgnored => Self::save_ignored_group_name(&dir_name, runtime_ignored),
                 PromptResult::Skipped => {}
             }
@@ -864,8 +901,14 @@ impl DirMove {
     }
 
     /// Move a confirmed group of files, recording the moved files and the directory name.
-    fn move_group(&self, target_path: &Path, files: &[PathBuf], moved_files: &mut HashSet<PathBuf>) {
-        match self.move_files_to_target_dir(target_path, files) {
+    fn move_group(
+        &self,
+        target_path: &Path,
+        files: &[PathBuf],
+        moved_files: &mut HashSet<PathBuf>,
+        claimed_destinations: &mut TargetReservations,
+    ) {
+        match self.move_files_to_target_dir(target_path, files, claimed_destinations) {
             Ok(report) => {
                 moved_files.extend(report.moved_files);
                 moved_files.extend(report.already_in_place_files);
@@ -879,7 +922,12 @@ impl DirMove {
 
     /// Move files to the target directory, creating it if needed, while holding active locks
     /// and updating shared `ScanCache` paths for moved files.
-    fn move_files_to_target_dir(&self, dir_path: &Path, files: &[PathBuf]) -> anyhow::Result<mover::MoveReport> {
+    fn move_files_to_target_dir(
+        &self,
+        dir_path: &Path,
+        files: &[PathBuf],
+        claimed_destinations: &mut TargetReservations,
+    ) -> anyhow::Result<mover::MoveReport> {
         let lock_store = self.open_lock_store();
 
         let mut unlocked_files = Vec::with_capacity(files.len());
@@ -911,8 +959,13 @@ impl DirMove {
             unlocked_files.push(file.clone());
         }
 
-        let mut report =
-            mover::move_files_to_target_dir(dir_path, &unlocked_files, self.config.overwrite, &mut self.reporter())?;
+        let mut report = mover::move_files_to_target_dir_with_reservations(
+            dir_path,
+            &unlocked_files,
+            self.config.overwrite,
+            claimed_destinations,
+            &mut self.reporter(),
+        )?;
         report.skipped_files.extend(locked_skips);
 
         if !self.config.dryrun
@@ -1089,7 +1142,12 @@ mod test_custom_mappings {
         let directories = dirmove.collect_directories()?;
 
         let mut moved_files = HashSet::new();
-        let remaining = dirmove.process_custom_mapping_matches(&files, &directories, &mut moved_files)?;
+        let remaining = dirmove.process_custom_mapping_matches(
+            &files,
+            &directories,
+            &mut moved_files,
+            &mut TargetReservations::new(),
+        )?;
 
         // "other.file.mp4" should remain since it doesn't match the pattern
         assert_eq!(remaining.len(), 1);
@@ -1145,6 +1203,7 @@ mod test_custom_mappings {
             std::slice::from_ref(&file_path),
             &directories,
             &mut consumed_files,
+            &mut TargetReservations::new(),
         )?;
 
         assert_eq!(remaining, [] as [PathBuf; 0]);
@@ -1204,7 +1263,12 @@ mod test_custom_mappings {
         let directories = vec![];
 
         let mut moved_files = HashSet::new();
-        let remaining = dirmove.process_custom_mapping_matches(&files, &directories, &mut moved_files)?;
+        let remaining = dirmove.process_custom_mapping_matches(
+            &files,
+            &directories,
+            &mut moved_files,
+            &mut TargetReservations::new(),
+        )?;
 
         // All files should remain since there are no mappings
         assert_eq!(remaining.len(), 2);
@@ -1225,7 +1289,12 @@ mod test_custom_mappings {
         let directories = dirmove.collect_directories()?;
 
         let mut moved_files = HashSet::new();
-        let remaining = dirmove.process_custom_mapping_matches(&files, &directories, &mut moved_files)?;
+        let remaining = dirmove.process_custom_mapping_matches(
+            &files,
+            &directories,
+            &mut moved_files,
+            &mut TargetReservations::new(),
+        )?;
 
         // File should be matched despite case difference
         assert_eq!(remaining, [] as [PathBuf; 0]);
@@ -1247,7 +1316,12 @@ mod test_custom_mappings {
         let directories = dirmove.collect_directories()?;
 
         let mut moved_files = HashSet::new();
-        let remaining = dirmove.process_custom_mapping_matches(&files, &directories, &mut moved_files)?;
+        let remaining = dirmove.process_custom_mapping_matches(
+            &files,
+            &directories,
+            &mut moved_files,
+            &mut TargetReservations::new(),
+        )?;
 
         assert_eq!(remaining, [] as [PathBuf; 0]);
         Ok(())
@@ -1266,7 +1340,12 @@ mod test_custom_mappings {
         let directories = vec![];
 
         let mut moved_files = HashSet::new();
-        let remaining = dirmove.process_custom_mapping_matches(&files, &directories, &mut moved_files)?;
+        let remaining = dirmove.process_custom_mapping_matches(
+            &files,
+            &directories,
+            &mut moved_files,
+            &mut TargetReservations::new(),
+        )?;
 
         // File should remain since target directory doesn't exist
         assert_eq!(remaining.len(), 1);
@@ -1288,7 +1367,12 @@ mod test_custom_mappings {
         let directories = dirmove.collect_directories()?;
 
         let mut moved_files = HashSet::new();
-        let remaining = dirmove.process_custom_mapping_matches(&files, &directories, &mut moved_files)?;
+        let remaining = dirmove.process_custom_mapping_matches(
+            &files,
+            &directories,
+            &mut moved_files,
+            &mut TargetReservations::new(),
+        )?;
 
         // File should be matched to first mapping
         assert_eq!(remaining, [] as [PathBuf; 0]);

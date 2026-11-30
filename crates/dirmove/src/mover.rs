@@ -124,7 +124,26 @@ pub fn move_files_to_target_dir(
     overwrite: bool,
     observer: &mut impl MoveObserver,
 ) -> anyhow::Result<MoveReport> {
-    process_file_moves(target_directory, files, overwrite, false, observer)
+    let mut reservations = TargetReservations::new();
+    process_file_moves(target_directory, files, overwrite, false, &mut reservations, observer)
+}
+
+/// Move files to the target directory while sharing destination reservations across multiple offers in one run.
+///
+/// Only destinations that were moved or already in place are recorded in `reservations`,
+/// so skipped or failed files never block a later valid move.
+///
+/// # Errors
+///
+/// Returns an error if the target path cannot be created or is not a directory.
+pub fn move_files_to_target_dir_with_reservations(
+    target_directory: &Path,
+    files: &[PathBuf],
+    overwrite: bool,
+    reservations: &mut TargetReservations,
+    observer: &mut impl MoveObserver,
+) -> anyhow::Result<MoveReport> {
+    process_file_moves(target_directory, files, overwrite, false, reservations, observer)
 }
 
 /// Preview file moves without creating a directory or moving files.
@@ -138,7 +157,22 @@ pub fn preview_file_moves(
     overwrite: bool,
     observer: &mut impl MoveObserver,
 ) -> anyhow::Result<MoveReport> {
-    process_file_moves(target_directory, files, overwrite, true, observer)
+    let mut reservations = TargetReservations::new();
+    process_file_moves(target_directory, files, overwrite, true, &mut reservations, observer)
+}
+
+/// Preview file moves while sharing destination reservations across multiple offers in one run.
+///
+/// # Errors
+/// Returns an error if the target path exists but is not a directory.
+pub fn preview_file_moves_with_reservations(
+    target_directory: &Path,
+    files: &[PathBuf],
+    overwrite: bool,
+    reservations: &mut TargetReservations,
+    observer: &mut impl MoveObserver,
+) -> anyhow::Result<MoveReport> {
+    process_file_moves(target_directory, files, overwrite, true, reservations, observer)
 }
 
 /// Recreate a symbolic link at `destination` via a temporary sibling and remove `source`.
@@ -178,6 +212,7 @@ fn process_file_moves(
     files: &[PathBuf],
     overwrite: bool,
     dry_run: bool,
+    shared_reservations: &mut TargetReservations,
     observer: &mut impl MoveObserver,
 ) -> anyhow::Result<MoveReport> {
     if !target_directory.exists() {
@@ -199,8 +234,8 @@ fn process_file_moves(
 
     let mut report = MoveReport::default();
     // Names are sanitized to valid UTF-8, so two sources can end up with the same destination.
-    // Overwrite only replaces files that existed before the move, never another file moved in the same batch.
-    let mut reservations = TargetReservations::new();
+    // Overwrite only replaces files that existed before the run, never a file claimed earlier in this batch or run.
+    let mut batch_reservations = TargetReservations::new();
     for (index, file_path) in files.iter().enumerate() {
         let file_name = path_to_filename_string(file_path);
         if file_name.is_empty() {
@@ -217,7 +252,7 @@ fn process_file_moves(
         let expected_size = file_sizes.get(file_path).copied().unwrap_or(0);
         let new_path = target_directory.join(&file_name);
 
-        if !reservations.reserve(&new_path) {
+        if shared_reservations.contains(&new_path) || !batch_reservations.reserve(&new_path) {
             observer.on_event(MoveEvent::DuplicateName(file_path));
             observer.on_progress(expected_size);
             report.skipped_files.push(file_path.clone());
@@ -225,6 +260,7 @@ fn process_file_moves(
         }
 
         if cli_tools_common::paths_refer_to_same_entry(file_path, &new_path) {
+            shared_reservations.reserve(&new_path);
             observer.on_event(MoveEvent::AlreadyInPlace(&new_path));
             observer.on_progress(expected_size);
             report.already_in_place_files.push(file_path.clone());
@@ -249,12 +285,14 @@ fn process_file_moves(
         }
 
         if dry_run {
+            shared_reservations.reserve(&new_path);
             report.moved_files.push(file_path.clone());
             continue;
         }
 
         match move_single_file(file_path, &new_path, expected_size, overwrite, observer) {
             Ok(()) => {
+                shared_reservations.reserve(&new_path);
                 observer.on_event(MoveEvent::Moved {
                     name: &file_name,
                     source: file_path,
@@ -1221,6 +1259,34 @@ mod test_moved_event_paths {
 
         assert_eq!(report.moved_count(), 1);
         assert_eq!(observer.moved, Vec::new());
+    }
+
+    #[test]
+    fn shared_reservations_block_already_moved_destinations_but_not_failed_or_skipped_ones() {
+        let tree = TempTree::new();
+        let target = tree.dir("target");
+        let missing = tree.join("input/missing.mkv");
+        let first = tree.file_with("first/missing.mkv", "first");
+        let second = tree.file_with("second/missing.mkv", "second");
+        let mut reservations = TargetReservations::new();
+
+        // A failed move does not claim the destination for later offers.
+        let failed_report =
+            move_files_to_target_dir_with_reservations(&target, &[missing], true, &mut reservations, &mut ()).unwrap();
+        assert_eq!(failed_report.failed_files.len(), 1);
+
+        let moved_report =
+            move_files_to_target_dir_with_reservations(&target, &[first], true, &mut reservations, &mut ()).unwrap();
+        assert_eq!(moved_report.moved_count(), 1);
+        assert_eq!(tree.read("target/missing.mkv"), "first");
+
+        // Once moved, a later offer with overwrite enabled must not overwrite the file moved earlier in the same run.
+        let second_report =
+            move_files_to_target_dir_with_reservations(&target, &[second], true, &mut reservations, &mut ()).unwrap();
+        assert_eq!(second_report.moved_count(), 0);
+        assert_eq!(second_report.skipped_files.len(), 1);
+        assert_eq!(tree.read("target/missing.mkv"), "first");
+        assert_eq!(tree.read("second/missing.mkv"), "second");
     }
 }
 
