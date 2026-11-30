@@ -156,6 +156,16 @@ pub fn run(args: &Args) -> Result<ExitCode> {
         return run_stdin(&config);
     }
 
+    if config.verbose
+        && !config.quiet
+        && let Some(path) = &config.repo_config_path
+    {
+        println!(
+            "Using config: {}",
+            cli_tools_common::path_to_string_relative(path).cyan()
+        );
+    }
+
     // A location such as "src/main.rs:14" names the file to work on,
     // so it stands in for the input path when no path was given.
     let selected_paths = config.line_selection.paths();
@@ -412,6 +422,10 @@ fn width_origin(settings: &FileSettings<'_>, config: &Config) -> String {
             "{} in {}",
             source.key,
             cli_tools_common::path_to_string_relative(&source.file)
+        ),
+        None if config.width_from_repo => config.repo_config_path.as_deref().map_or_else(
+            || "options".to_string(),
+            |path| format!("width in {}", cli_tools_common::path_to_string_relative(path)),
         ),
         None if config.width.is_some() => "options".to_string(),
         None => "default".to_string(),

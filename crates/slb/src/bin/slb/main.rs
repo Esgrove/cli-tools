@@ -59,6 +59,10 @@ pub struct Args {
     #[arg(short, long)]
     ignore_project_config: bool,
 
+    /// Path to a repository config file (default: slb.toml or .slb.toml in the target directory or a parent)
+    #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+    config: Option<PathBuf>,
+
     /// Rules to enable
     #[arg(short = 'R', long, value_delimiter = ',', value_name = "RULES")]
     rules: Vec<cli_tools_slb::ViolationKind>,
@@ -163,6 +167,7 @@ mod test_args {
         assert_eq!(args.paths, [] as [PathBuf; 0]);
         assert!(!args.fix);
         assert!(!args.print);
+        assert!(args.config.is_none());
         assert!(args.width.is_none());
         assert_eq!(args.rules, [] as [ViolationKind; 0]);
         assert!(args.kind.is_none());
@@ -179,6 +184,8 @@ mod test_args {
             "-j",
             "-w",
             "100",
+            "-c",
+            "custom.toml",
             "-R",
             "too-long,mid-clause",
             "-e",
@@ -199,6 +206,7 @@ mod test_args {
         assert!(args.fix);
         assert!(args.join_sentences);
         assert_eq!(args.width, Some(100));
+        assert_eq!(args.config, Some(PathBuf::from("custom.toml")));
         assert_eq!(args.rules.len(), 2);
         assert_eq!(args.extensions, vec!["rs", "md"]);
         assert_eq!(args.exclude, vec!["target"]);

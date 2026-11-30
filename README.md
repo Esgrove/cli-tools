@@ -855,6 +855,7 @@ Options:
   -j, --join-sentences          Also pack consecutive short sentences up to the line limit
   -w, --width <N>               Maximum line length including indentation and comment marker (default: from project config or 120)
   -i, --ignore-project-config   Do not read the line length from project config files such as .editorconfig, rustfmt.toml, or pyproject.toml
+  -c, --config <PATH>           Path to a repository config file (default: slb.toml or .slb.toml in the target directory or a parent)
   -R, --rules <RULES>           Rules to enable [possible values: too-long, mid-clause, semicolon, em-dash, trailing, docstring]
   -T, --trailing                Also move trailing comments to their own line above the code
   -l, --lines <RANGES>          Only check and fix these lines, for example "10-25" or "src/main.rs:14"
@@ -945,6 +946,20 @@ Plain ranges with more than one file would apply the same line numbers to every 
 so a location is required once the run covers more than a single file.
 Mixing plain ranges with locations in one value leaves it unclear which file the plain ranges belong to.
 With `--stdin` only plain ranges are accepted, since the text has no path.
+
+### Repository config
+
+A repository can place an `slb.toml` or `.slb.toml` file at its root (or in a subdirectory)
+to override settings from `~/.config/cli-tools.toml` using the same keys at the top level.
+`slb` walks up from the target path and stops at the git repository root,
+or loads the file given with `--config`.
+Command line options win over the repository config, which wins over the user config.
+Entries in `exclude` are added to the resolved exclude list and match relative to the config file's directory,
+so a repository can skip paths such as test fixtures even when `slb` is run from a subdirectory:
+
+```toml
+exclude = ["crates/slb/tests/fixtures"]
+```
 
 ## Xtask
 
