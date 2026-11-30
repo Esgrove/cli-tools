@@ -1,0 +1,4 @@
+# Repository specific configuration for slb.
+
+# Skip the intentionally unformatted test fixtures for slb.
+exclude = ["crates/slb/tests/fixtures"]
