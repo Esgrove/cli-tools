@@ -20,7 +20,9 @@ const COPY_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 pub struct MoveReport {
     /// Source paths that were moved successfully.
     pub moved_files: Vec<PathBuf>,
-    /// Source paths left in place because the destination already exists.
+    /// Source paths already at their destination in the target directory.
+    pub already_in_place_files: Vec<PathBuf>,
+    /// Source paths left in place because the destination already exists or is already in place.
     pub skipped_files: Vec<PathBuf>,
     /// Source paths that could not be moved.
     pub failed_files: Vec<PathBuf>,
@@ -218,15 +220,16 @@ fn process_file_moves(
             continue;
         }
 
-        if fs::symlink_metadata(&new_path).is_ok() && !overwrite {
-            observer.on_event(MoveEvent::SkippedExisting(&new_path));
+        if cli_tools_common::paths_refer_to_same_entry(file_path, &new_path) {
+            observer.on_event(MoveEvent::AlreadyInPlace(&new_path));
             observer.on_progress(expected_size);
+            report.already_in_place_files.push(file_path.clone());
             report.skipped_files.push(file_path.clone());
             continue;
         }
 
-        if cli_tools_common::paths_refer_to_same_entry(file_path, &new_path) {
-            observer.on_event(MoveEvent::AlreadyInPlace(&new_path));
+        if fs::symlink_metadata(&new_path).is_ok() && !overwrite {
+            observer.on_event(MoveEvent::SkippedExisting(&new_path));
             observer.on_progress(expected_size);
             report.skipped_files.push(file_path.clone());
             continue;
@@ -1213,5 +1216,36 @@ mod test_moved_event_paths {
 
         assert_eq!(report.moved_count(), 1);
         assert_eq!(observer.moved, Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod test_already_in_place_before_skip {
+    use super::test_observer::EventRecorder;
+    use super::*;
+
+    #[test]
+    fn already_in_place_emits_already_in_place_event_even_without_overwrite() -> anyhow::Result<()> {
+        let temp_directory = tempfile::TempDir::new()?;
+        let output = temp_directory.path().join("Show");
+        fs::create_dir(&output)?;
+        let source = output.join("Show.S01E01.mkv");
+        fs::write(&source, "episode")?;
+
+        let mut recorder = EventRecorder::default();
+        let report = move_files_to_target_dir(&output, std::slice::from_ref(&source), false, &mut recorder)?;
+
+        assert!(
+            recorder.events.contains(&"AlreadyInPlace".to_string()),
+            "expected AlreadyInPlace event, got {:?}",
+            recorder.events
+        );
+        assert!(
+            !recorder.events.contains(&"SkippedExisting".to_string()),
+            "should not emit SkippedExisting for an already-in-place file: {:?}",
+            recorder.events
+        );
+        assert_eq!(report.moved_count(), 0);
+        Ok(())
     }
 }

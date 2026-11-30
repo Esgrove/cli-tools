@@ -167,13 +167,12 @@ impl GroupingOptions {
         self.min_prefix_chars
     }
 
-    /// Return whether any part of a name matches an ignored group part, ignoring ASCII case.
+    /// Return whether any part of a name matches an ignored group part, ignoring Unicode case.
     #[must_use]
     pub fn has_ignored_group_part<'part>(&self, mut parts: impl Iterator<Item = &'part str>) -> bool {
         parts.any(|part| {
-            self.ignored_group_parts
-                .iter()
-                .any(|ignored| part.eq_ignore_ascii_case(ignored))
+            let lower = part.to_lowercase();
+            self.ignored_group_parts.iter().any(|ignored| ignored == &lower)
         })
     }
 }
@@ -291,9 +290,10 @@ impl<'a> PrefixGrouper<'a> {
 
     /// Apply prefix overrides to groups.
     ///
-    /// A group moves under the first override that its prefix starts with, that starts with its prefix,
-    /// or that any of its file names starts with.
-    /// Groups that end up under the same prefix are merged.
+    /// A group whose prefix starts with an override on a part boundary moves under that override.
+    /// Otherwise, only files whose names start with an override on a part boundary move under it,
+    /// leaving non-matching files in their original group.
+    /// Matching is Unicode case-insensitive, and groups that end up under the same prefix are merged.
     #[must_use]
     fn apply_prefix_overrides(&self, groups: HashMap<String, PrefixGroup>) -> HashMap<String, PrefixGroup> {
         if self.options.prefix_overrides.is_empty() {
@@ -303,27 +303,55 @@ impl<'a> PrefixGrouper<'a> {
         let mut result: HashMap<String, PrefixGroup> = HashMap::new();
 
         for (prefix, group) in groups {
-            let target_prefix = self
+            if let Some(override_prefix) = self
                 .options
                 .prefix_overrides
                 .iter()
-                .find(|&override_prefix| {
-                    prefix.starts_with(override_prefix)
-                        || override_prefix.starts_with(&prefix)
-                        || group.files.iter().any(|file| {
-                            file.file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(|name| name.starts_with(override_prefix))
-                        })
-                })
-                .map_or(prefix, std::clone::Clone::clone);
+                .find(|override_prefix| matches_prefix_on_boundary(&prefix, override_prefix))
+            {
+                insert_prefix_group_files(
+                    &mut result,
+                    override_prefix.clone(),
+                    group.files,
+                    group.part_count,
+                    group.min_start_position,
+                );
+                continue;
+            }
 
-            let entry = result
-                .entry(target_prefix)
-                .or_insert_with(|| PrefixGroup::new(Vec::new(), group.part_count, group.min_start_position));
-            entry.files.extend(group.files);
-            entry.part_count = entry.part_count.max(group.part_count);
-            entry.min_start_position = entry.min_start_position.min(group.min_start_position);
+            let mut remaining_files = Vec::new();
+            for file in group.files {
+                let matching_override = file.file_name().and_then(|name| name.to_str()).and_then(|name| {
+                    let stripped = self.name_filter.strip_ignored_dot_prefixes(name);
+                    self.options.prefix_overrides.iter().find(|override_prefix| {
+                        matches_prefix_on_boundary(name, override_prefix)
+                            || matches_prefix_on_boundary(&stripped, override_prefix)
+                    })
+                });
+
+                if let Some(override_prefix) = matching_override {
+                    let part_count = prefix_part_count(override_prefix).max(group.part_count);
+                    insert_prefix_group_files(
+                        &mut result,
+                        override_prefix.clone(),
+                        vec![file],
+                        part_count,
+                        group.min_start_position,
+                    );
+                } else {
+                    remaining_files.push(file);
+                }
+            }
+
+            if !remaining_files.is_empty() {
+                insert_prefix_group_files(
+                    &mut result,
+                    prefix,
+                    remaining_files,
+                    group.part_count,
+                    group.min_start_position,
+                );
+            }
         }
 
         for group in result.values_mut() {
@@ -611,6 +639,51 @@ impl PrefixGroupBuilder {
 }
 
 impl GroupingProgress for () {}
+
+/// Return whether `name` starts with `prefix` on a dot or space part boundary, ignoring Unicode case.
+fn matches_prefix_on_boundary(name: &str, prefix: &str) -> bool {
+    let mut prefix_parts = prefix.split(['.', ' ']).filter(|part| !part.is_empty());
+    let Some(first_prefix_part) = prefix_parts.next() else {
+        return false;
+    };
+    let mut name_parts = name.split(['.', ' ']).filter(|part| !part.is_empty());
+    let Some(first_name_part) = name_parts.next() else {
+        return false;
+    };
+    if first_name_part.to_lowercase() != first_prefix_part.to_lowercase() {
+        return false;
+    }
+    for prefix_part in prefix_parts {
+        let Some(name_part) = name_parts.next() else {
+            return false;
+        };
+        if name_part.to_lowercase() != prefix_part.to_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Count the non-empty dot or space separated parts in `prefix`.
+fn prefix_part_count(prefix: &str) -> usize {
+    prefix.split(['.', ' ']).filter(|part| !part.is_empty()).count()
+}
+
+/// Insert or merge `files` into `result` under `target_prefix`, keeping the most specific metadata.
+fn insert_prefix_group_files(
+    result: &mut HashMap<String, PrefixGroup>,
+    target_prefix: String,
+    files: Vec<PathBuf>,
+    part_count: usize,
+    min_start_position: usize,
+) {
+    let entry = result
+        .entry(target_prefix)
+        .or_insert_with(|| PrefixGroup::new(Vec::new(), part_count, min_start_position));
+    entry.files.extend(files);
+    entry.part_count = entry.part_count.max(part_count);
+    entry.min_start_position = entry.min_start_position.min(min_start_position);
+}
 
 #[cfg(test)]
 mod test_prefix_groups {
@@ -2195,7 +2268,8 @@ mod test_prefix_overrides {
 
         let result = fixture.grouper().apply_prefix_overrides(groups);
         assert!(result.contains_key("Some"));
-        assert_eq!(result.len(), 1);
+        assert!(result.contains_key("Something.Else"));
+        assert_eq!(result.len(), 2);
     }
 
     #[test]
@@ -2256,7 +2330,7 @@ mod test_prefix_overrides {
     }
 
     #[test]
-    fn override_with_case_sensitivity() {
+    fn override_matches_case_insensitively() {
         let fixture = make_test_fixture(vec!["show.name"]);
         let mut groups: HashMap<String, PrefixGroup> = HashMap::new();
         groups.insert(
@@ -2265,7 +2339,7 @@ mod test_prefix_overrides {
         );
 
         let result = fixture.grouper().apply_prefix_overrides(groups);
-        assert!(result.contains_key("Show.Name.Season1"));
+        assert!(result.contains_key("show.name"));
         assert_eq!(result.len(), 1);
     }
 }
@@ -5919,5 +5993,76 @@ mod test_grouping_progress {
         assert_eq!(stages[1].0, GroupingStage::MatchingFilesToGroups);
         assert_eq!(stages[1].1, stages[1].2);
         assert_eq!(*progress.finished.lock().unwrap(), 2);
+    }
+}
+
+#[cfg(test)]
+mod test_override_boundaries_and_unicode {
+    use super::*;
+    use crate::test_helpers::*;
+
+    #[test]
+    fn prefix_overrides_match_unicode_case_insensitively_on_part_boundaries_without_hijacking() {
+        let fixture = make_test_fixture(vec!["Some", "äiti.show", "Example.Name"]);
+        let mut groups: HashMap<String, PrefixGroup> = HashMap::new();
+        groups.insert(
+            "Something.Else".to_string(),
+            PrefixGroup::new(vec![PathBuf::from("Something.Else.Ep1.mp4")], 2, 0),
+        );
+        groups.insert(
+            "Some.Name".to_string(),
+            PrefixGroup::new(vec![PathBuf::from("Some.Name.Ep1.mp4")], 2, 0),
+        );
+        groups.insert(
+            "ÄITI.SHOW.Season1".to_string(),
+            PrefixGroup::new(vec![PathBuf::from("ÄITI.SHOW.Season1.Ep1.mp4")], 3, 0),
+        );
+        groups.insert(
+            "Example".to_string(),
+            PrefixGroup::new(
+                vec![
+                    PathBuf::from("Example.Name.Ep1.mp4"),
+                    PathBuf::from("Example.Other.Ep2.mp4"),
+                    PathBuf::from("Example.Other.Ep3.mp4"),
+                ],
+                1,
+                0,
+            ),
+        );
+
+        let result = fixture.grouper().apply_prefix_overrides(groups);
+
+        assert!(
+            result.contains_key("Something.Else"),
+            "mid-word prefix must not match 'Some': {result:?}"
+        );
+        assert!(result.contains_key("Some"), "part-boundary prefix should match 'Some'");
+        assert!(
+            result.contains_key("äiti.show"),
+            "Unicode case-insensitive override should match 'ÄITI.SHOW.Season1': {result:?}"
+        );
+        let override_files = &result.get("Example.Name").expect("Example.Name override").files;
+        assert_eq!(
+            override_files,
+            &vec![PathBuf::from("Example.Name.Ep1.mp4")],
+            "only files matching the override should move into Example.Name"
+        );
+        let remaining_files = &result.get("Example").expect("remaining Example files").files;
+        assert_eq!(
+            remaining_files,
+            &vec![
+                PathBuf::from("Example.Other.Ep2.mp4"),
+                PathBuf::from("Example.Other.Ep3.mp4"),
+            ],
+            "non-matching files must remain in their original group"
+        );
+    }
+
+    #[test]
+    fn has_ignored_group_part_matches_unicode_case_insensitively() {
+        let options = GroupingOptions::new(3, 5, ["äiti"], Vec::<String>::new());
+        assert!(options.has_ignored_group_part(std::iter::once("äiti")));
+        assert!(options.has_ignored_group_part(std::iter::once("ÄITI")));
+        assert!(options.has_ignored_group_part(std::iter::once("Äiti")));
     }
 }

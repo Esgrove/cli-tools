@@ -6,7 +6,7 @@
 //! so callers can highlight the matched part.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -313,7 +313,7 @@ impl<'a> DirectoryMatcher<'a> {
                     .ok_or_else(|| anyhow::anyhow!("Directory match index {directory_index} is out of bounds"))?;
                 if source_name == target_directory.name
                     && !merge_sources.contains(&target_directory.path)
-                    && !cli_tools_common::paths_refer_to_same_file(&source_directory, &target_directory.path)
+                    && !is_ancestor_or_same_directory(&source_directory, &target_directory.path)
                 {
                     merge_targets.insert(target_directory.path.clone());
                     merge_sources.insert(source_directory.clone());
@@ -445,6 +445,21 @@ pub fn group_files_by_custom_mapping(
     }
 
     mapping_groups
+}
+
+/// Return whether `target` is `source` itself or lies inside `source`.
+///
+/// Checks both lexical paths and canonicalized paths when available
+/// so relative spellings or symlinks cannot hide an ancestor relationship.
+fn is_ancestor_or_same_directory(source: &Path, target: &Path) -> bool {
+    if target.starts_with(source) || cli_tools_common::paths_refer_to_same_file(source, target) {
+        return true;
+    }
+    if let (Ok(canonical_source), Ok(canonical_target)) = (std::fs::canonicalize(source), std::fs::canonicalize(target))
+    {
+        return canonical_target.starts_with(&canonical_source);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1212,5 +1227,30 @@ mod test_sorted_directory_indices {
         let fixture = Fixture::new(root, TestConfig::default());
 
         assert_eq!(fixture.matcher().sorted_directory_indices(&directories), [1, 0]);
+    }
+}
+
+#[cfg(test)]
+mod test_ancestor_merge_rejection {
+    use super::*;
+    use crate::test_helpers::*;
+
+    #[test]
+    fn rejects_merging_directory_into_its_own_descendant() {
+        let temp_directory = tempfile::TempDir::new().unwrap();
+        let source = temp_directory.path().join("Show");
+        let descendant = source.join("nested").join("Show");
+        std::fs::create_dir_all(&descendant).unwrap();
+        let directories = vec![DirectoryInfo::new(descendant)];
+
+        let groups = Fixture::default()
+            .matcher()
+            .match_input_directories(vec![source], &directories)
+            .unwrap();
+
+        assert!(
+            groups.is_empty(),
+            "a directory must never be matched to merge into its own descendant: {groups:?}"
+        );
     }
 }

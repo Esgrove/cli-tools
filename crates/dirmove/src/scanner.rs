@@ -309,6 +309,9 @@ impl<'a> Scanner<'a> {
                 visit(input_root.clone());
                 continue;
             }
+            if !input_root.is_dir() {
+                continue;
+            }
 
             for entry in std::fs::read_dir(input_root)? {
                 let entry = entry?;
@@ -701,5 +704,34 @@ mod test_scan_name_filters {
             .collect();
 
         assert_eq!(names, ["Show.Main"]);
+    }
+}
+
+#[cfg(test)]
+mod test_missing_input_root {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn collect_files_skips_missing_input_root() {
+        let tree = TempTree::with_entries(&["existing/Show.E01.mp4"]);
+        let roots = Roots::new(
+            vec![tree.join("existing"), tree.join("removed_earlier")],
+            vec![tree.join("existing")],
+        );
+        let options = ScanOptions::default();
+        let name_filter = NameFilter::default();
+        let scanner = Scanner::new(&roots, &options, &name_filter);
+
+        let files = scanner
+            .collect_files()
+            .expect("missing input root should be skipped without error");
+        assert_eq!(files, vec![tree.join("existing/Show.E01.mp4")]);
+
+        let named = scanner
+            .collect_files_with_names()
+            .expect("collect_files_with_names should skip missing input root");
+        assert_eq!(named.len(), 1);
     }
 }

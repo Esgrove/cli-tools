@@ -149,12 +149,11 @@ impl NameFilter {
             .any(|ignored_name| ignored_name == normalized_name)
     }
 
-    /// Check if a name exactly matches one of the ignored prefixes.
+    /// Check if a name exactly matches one of the ignored prefixes, ignoring Unicode case.
     #[must_use]
     pub fn is_ignored_prefix(&self, name: &str) -> bool {
-        self.prefix_ignores
-            .iter()
-            .any(|ignore| ignore.eq_ignore_ascii_case(name))
+        let lower = name.to_lowercase();
+        self.prefix_ignores.iter().any(|ignore| ignore == &lower)
     }
 
     /// Return whether a normalized name is too short, only digits, or an ignored group name.
@@ -327,5 +326,18 @@ mod test_should_skip_destination_directory {
         assert!(skips(&name_filter, "Studio Abc"));
         assert!(skips(&name_filter, "Studio Ignored Name"));
         assert!(!skips(&name_filter, "Studio Show Name"));
+    }
+}
+
+#[cfg(test)]
+mod test_unicode_prefix_ignores {
+    use super::*;
+
+    #[test]
+    fn is_ignored_prefix_matches_unicode_case_insensitively() {
+        let filter = NameFilter::new(["äiti"], Vec::<String>::new());
+        assert!(filter.is_ignored_prefix("äiti"));
+        assert!(filter.is_ignored_prefix("ÄITI"));
+        assert!(filter.is_ignored_prefix("Äiti"));
     }
 }
