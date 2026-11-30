@@ -25,6 +25,15 @@ const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json";
 
+/// Resolves `rust` image tags to their manifest digests.
+pub trait ImageResolver: Sync {
+    /// Digest for the given `rust` image tag, or `None` if the tag does not exist.
+    ///
+    /// # Errors
+    /// Returns an error if the registry cannot be reached or answers with an unexpected status.
+    fn resolve(&self, tag: &str) -> Result<Option<String>>;
+}
+
 /// Resolves and caches `rust` image digests.
 pub struct DigestResolver {
     /// HTTP client shared by all requests.
@@ -40,6 +49,12 @@ pub struct DigestResolver {
 struct TokenResponse {
     /// Bearer token for the registry.
     token: String,
+}
+
+impl ImageResolver for DigestResolver {
+    fn resolve(&self, tag: &str) -> Result<Option<String>> {
+        Self::resolve(self, tag)
+    }
 }
 
 impl DigestResolver {
@@ -142,5 +157,14 @@ impl DigestResolver {
                 .ok_or_else(|| anyhow!("Registry response for rust:{tag} has no digest")),
             status => Err(anyhow!("Registry answered {status} for rust:{tag}")),
         }
+    }
+}
+
+impl<F> ImageResolver for F
+where
+    F: Fn(&str) -> Result<Option<String>> + Sync,
+{
+    fn resolve(&self, tag: &str) -> Result<Option<String>> {
+        self(tag)
     }
 }
