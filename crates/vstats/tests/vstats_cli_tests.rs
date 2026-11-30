@@ -42,13 +42,14 @@ fn fake_sized_probe(tree: &TempTree, width: u32, height: u32) {
         &tree.dir("bin"),
         "ffprobe",
         &format!(
-            r"#!/bin/sh
+            r#"#!/bin/sh
 for argument; do input=$argument; done
 case $input in
     *[/\\]bad.mp4) echo 'test probe failure' >&2; exit 1;;
 esac
-printf 'codec_name=h264\nwidth={width}\nheight={height}\nduration=%s\n' $(/usr/bin/cat $input)
-"
+read -r duration < "$input"
+printf 'codec_name=h264\nwidth={width}\nheight={height}\nduration=%s\n' "$duration"
+"#
         ),
     );
 }
