@@ -29,7 +29,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use windows::Win32::System::Console::FreeConsole;
 
 use cli_tools_common::{format_number, print_cyan, print_green};
-use filefind_common::{Config, LogLevel, get_log_directory};
+use filefind_common::{Config, IpcClient, LogLevel, get_log_directory};
 
 /// Background file indexing daemon for filefind
 #[derive(Parser)]
@@ -250,9 +250,20 @@ const fn apply_cli_args(
     }
 }
 
-/// Delete the database file and start fresh.
+/// Delete the database file and its SQLite sidecars to start fresh, refusing while the daemon is running.
 fn reset_database(database_path: &Path, force: bool) -> Result<()> {
-    if !database_path.exists() {
+    let daemon_running = IpcClient::new().is_daemon_running();
+    reset_database_with_running_check(database_path, force, daemon_running)
+}
+
+/// Delete the database and its sidecars when `daemon_running` is false, otherwise return an error.
+fn reset_database_with_running_check(database_path: &Path, force: bool, daemon_running: bool) -> Result<()> {
+    if daemon_running {
+        anyhow::bail!("Cannot reset the database while filefindd is running. Stop it first with 'filefindd stop'.");
+    }
+
+    let sidecars = sqlite_sidecar_paths(database_path);
+    if !database_path.exists() && !sidecars.iter().any(|path| path.exists()) {
         tracing::debug!("Database does not exist at: {}", database_path.display());
         return Ok(());
     }
@@ -271,10 +282,36 @@ fn reset_database(database_path: &Path, force: bool) -> Result<()> {
         }
     }
 
-    std::fs::remove_file(database_path).context("Failed to delete database")?;
+    reset_database_files(database_path)?;
     println!("Database deleted: {}", database_path.display());
 
     Ok(())
+}
+
+/// Remove the database file and its SQLite `-wal` and `-shm` sidecar files if present.
+fn reset_database_files(database_path: &Path) -> Result<()> {
+    if let Err(error) = std::fs::remove_file(database_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).context("Failed to delete database");
+    }
+    for sidecar in sqlite_sidecar_paths(database_path) {
+        if let Err(error) = std::fs::remove_file(&sidecar)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("Failed to delete database sidecar: {}", sidecar.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Return the SQLite `-wal` and `-shm` sidecar paths associated with `database_path`.
+fn sqlite_sidecar_paths(database_path: &Path) -> [PathBuf; 2] {
+    let mut wal_path = database_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let mut shm_path = database_path.as_os_str().to_os_string();
+    shm_path.push("-shm");
+    [PathBuf::from(wal_path), PathBuf::from(shm_path)]
 }
 
 /// Prune database entries for files/directories that no longer exist.
@@ -923,5 +960,69 @@ mod tests {
             "keep me",
             "Other file content should be untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod test_reset_database_safety {
+    use super::*;
+
+    #[test]
+    fn reset_database_removes_wal_and_shm_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("filefind.db");
+        let wal_path = temp.path().join("filefind.db-wal");
+        let shm_path = temp.path().join("filefind.db-shm");
+        let unrelated_path = temp.path().join("keep.txt");
+
+        std::fs::write(&db_path, b"db").unwrap();
+        std::fs::write(&wal_path, b"wal").unwrap();
+        std::fs::write(&shm_path, b"shm").unwrap();
+        std::fs::write(&unrelated_path, b"keep").unwrap();
+
+        reset_database_with_running_check(&db_path, true, false).unwrap();
+
+        assert!(!db_path.exists(), "database file should be deleted");
+        assert!(!wal_path.exists(), "WAL sidecar should be deleted");
+        assert!(!shm_path.exists(), "SHM sidecar should be deleted");
+        assert!(unrelated_path.exists(), "unrelated files should stay intact");
+    }
+
+    #[test]
+    fn reset_database_refuses_while_daemon_is_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("filefind.db");
+        let wal_path = temp.path().join("filefind.db-wal");
+        let shm_path = temp.path().join("filefind.db-shm");
+
+        std::fs::write(&db_path, b"db").unwrap();
+        std::fs::write(&wal_path, b"wal").unwrap();
+        std::fs::write(&shm_path, b"shm").unwrap();
+
+        let error = reset_database_with_running_check(&db_path, true, true)
+            .expect_err("reset must refuse while daemon is running");
+        assert!(
+            error.to_string().contains("filefindd stop"),
+            "error should tell user how to stop the daemon: {error}"
+        );
+        assert!(db_path.exists(), "database file must remain untouched");
+        assert!(wal_path.exists(), "WAL sidecar must remain untouched");
+        assert!(shm_path.exists(), "SHM sidecar must remain untouched");
+    }
+
+    #[test]
+    fn reset_database_files_removes_orphaned_sidecars_when_main_file_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("filefind.db");
+        let wal_path = temp.path().join("filefind.db-wal");
+        let shm_path = temp.path().join("filefind.db-shm");
+
+        std::fs::write(&wal_path, b"wal").unwrap();
+        std::fs::write(&shm_path, b"shm").unwrap();
+
+        reset_database_files(&db_path).unwrap();
+
+        assert!(!wal_path.exists(), "orphaned WAL sidecar should be deleted");
+        assert!(!shm_path.exists(), "orphaned SHM sidecar should be deleted");
     }
 }

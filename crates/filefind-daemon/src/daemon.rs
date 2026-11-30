@@ -497,12 +497,11 @@ impl Daemon {
 
     /// Start all monitors (USN Journal and file watcher).
     fn start_monitors(&mut self) {
-        // Get drives that are referenced in configured paths
-        let configured_drives = self.get_configured_drives();
-
-        // Detect NTFS volumes and start USN monitors only for configured drives
         let ntfs_drives = detect_ntfs_volumes();
-        for drive_letter in ntfs_drives {
+        let configured_drives = configured_drives_for_paths(&self.config.daemon.paths, &ntfs_drives);
+
+        // Start USN monitors for all configured or auto-detected local NTFS drives.
+        for &drive_letter in &ntfs_drives {
             if !configured_drives.contains(&drive_letter) {
                 debug!("Skipping USN monitor for {drive_letter}:\\ (not in configured paths)");
                 continue;
@@ -514,7 +513,7 @@ impl Daemon {
 
         // Start the file watcher for the paths without a USN monitor if it was not armed before the initial scan,
         // and widen it when a planned USN monitor failed to start, so that drive is still followed.
-        let non_ntfs_paths = self.get_non_ntfs_paths();
+        let non_ntfs_paths = self.non_ntfs_paths_for(&ntfs_drives);
         let watcher_covers_paths = self
             .file_watcher
             .as_ref()
@@ -585,65 +584,34 @@ impl Daemon {
         self.ipc_state.monitored_volumes.store(total as u64, Ordering::Relaxed);
     }
 
-    /// Extract drive letters from configured paths.
-    ///
-    /// Returns a list of uppercase drive letters that are referenced in the daemon's configured paths.
-    /// This is used to filter which NTFS volumes should have USN monitors started.
+    /// Extract drive letters from configured paths, falling back to detected local NTFS drives when empty.
+    #[cfg(test)]
     fn get_configured_drives(&self) -> Vec<char> {
-        let mut drives: Vec<char> = self
-            .config
-            .daemon
-            .paths
-            .iter()
-            .filter_map(|path_str| extract_drive_letter_from_str(path_str))
-            .collect();
-
-        drives.sort_unstable();
-        drives.dedup();
-        drives
+        configured_drives_for_paths(&self.config.daemon.paths, &detect_ntfs_volumes())
     }
 
-    /// Get paths that are not on NTFS volumes.
     /// The configured paths to watch when the daemon starts, before any USN monitor runs.
     ///
-    /// Configured drives among the `detected_ntfs` local NTFS volumes get a USN monitor,
+    /// Configured or auto-detected drives among the `detected_ntfs` local NTFS volumes get a USN monitor,
     /// so only the other paths need the file watcher.
     fn startup_watched_paths(&self, detected_ntfs: &[char]) -> Vec<PathBuf> {
-        let journal_drives: Vec<char> = self
-            .get_configured_drives()
+        let journal_drives: Vec<char> = configured_drives_for_paths(&self.config.daemon.paths, detected_ntfs)
             .into_iter()
             .filter(|drive| detected_ntfs.contains(drive))
             .collect();
-        self.paths_without_journal(&journal_drives)
+        paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &journal_drives)
     }
 
-    /// The configured paths that no running USN monitor covers.
+    /// The configured or auto-detected paths that no running USN monitor covers.
     fn get_non_ntfs_paths(&self) -> Vec<PathBuf> {
-        let monitored_drives: Vec<char> = self.volume_monitors.keys().copied().collect();
-        self.paths_without_journal(&monitored_drives)
+        self.non_ntfs_paths_for(&detect_ntfs_volumes())
     }
 
-    /// The configured paths outside `journal_drives`, which the file watcher follows instead of a USN journal.
-    fn paths_without_journal(&self, journal_drives: &[char]) -> Vec<PathBuf> {
-        let ntfs_drives = journal_drives;
-
-        self.config
-            .daemon
-            .paths
-            .iter()
-            .filter_map(|path_str| {
-                let path = PathBuf::from(path_str);
-                let first_char = path_str.chars().next()?;
-
-                // Skip if this is on an NTFS drive we're monitoring
-                if ntfs_drives.contains(&first_char.to_ascii_uppercase()) {
-                    return None;
-                }
-
-                // Include UNC paths and non-NTFS drives
-                Some(path)
-            })
-            .collect()
+    /// The configured or auto-detected paths that no running USN monitor covers,
+    /// using `detected_ntfs` as the fallback drive list when no paths are configured.
+    fn non_ntfs_paths_for(&self, detected_ntfs: &[char]) -> Vec<PathBuf> {
+        let monitored_drives: Vec<char> = self.volume_monitors.keys().copied().collect();
+        paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &monitored_drives)
     }
 
     /// Process any pending file changes.
@@ -1094,11 +1062,20 @@ impl Daemon {
             return true;
         }
 
-        if previous.is_some_and(|entry| entry.is_directory) {
-            return Self::rename_indexed_directory(db, from, to);
-        }
+        let to_metadata = std::fs::metadata(to).ok();
 
-        if let Err(error) = db.delete_file_by_path(&from_str) {
+        if previous.is_some_and(|entry| entry.is_directory) {
+            // Do not rebase an indexed directory subtree under a destination that exists on disk as a regular file.
+            if to_metadata.as_ref().is_none_or(std::fs::Metadata::is_dir) {
+                return Self::rename_indexed_directory(db, from, to);
+            }
+            if !from.exists()
+                && let Err(error) = db.delete_files_under_path(&from_str)
+            {
+                error!("Failed to delete old directory path {}: {}", from.display(), error);
+                return false;
+            }
+        } else if let Err(error) = db.delete_file_by_path(&from_str) {
             error!("Failed to delete old path {}: {}", from.display(), error);
             return false;
         }
@@ -1108,7 +1085,7 @@ impl Daemon {
             return false;
         };
 
-        if let Ok(metadata) = std::fs::metadata(to) {
+        if let Some(metadata) = to_metadata {
             let mut entry = FileEntry::from_metadata(volume_id, to, &metadata);
             entry.mft_reference = file_reference;
 
@@ -1355,6 +1332,48 @@ impl std::fmt::Display for DaemonState {
             Self::Stopping => write!(f, "stopping"),
         }
     }
+}
+
+/// Resolve uppercase drive letters to monitor from `paths`, falling back to `detected_ntfs` when `paths` is empty.
+fn configured_drives_for_paths(paths: &[String], detected_ntfs: &[char]) -> Vec<char> {
+    let mut drives: Vec<char> = if paths.is_empty() {
+        detected_ntfs.iter().map(char::to_ascii_uppercase).collect()
+    } else {
+        paths
+            .iter()
+            .filter_map(|path_str| extract_drive_letter_from_str(path_str))
+            .collect()
+    };
+
+    drives.sort_unstable();
+    drives.dedup();
+    drives
+}
+
+/// Return paths outside `journal_drives` that need the file watcher instead of a USN journal.
+///
+/// When `paths` is empty, any drive in `detected_ntfs` without an active journal monitor falls back to the watcher.
+fn paths_without_journal_for(paths: &[String], detected_ntfs: &[char], journal_drives: &[char]) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return configured_drives_for_paths(paths, detected_ntfs)
+            .into_iter()
+            .filter(|drive| !journal_drives.contains(drive))
+            .map(|drive| PathBuf::from(format!("{drive}:")))
+            .collect();
+    }
+
+    paths
+        .iter()
+        .filter_map(|path_str| {
+            if path_str.is_empty() {
+                return None;
+            }
+            if extract_drive_letter_from_str(path_str).is_some_and(|drive| journal_drives.contains(&drive)) {
+                return None;
+            }
+            Some(PathBuf::from(path_str))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1707,7 +1726,7 @@ mod tests {
         let daemon = Daemon::new(config, options);
 
         let drives = daemon.get_configured_drives();
-        assert_eq!(drives, [] as [char; 0]);
+        assert_eq!(drives, detect_ntfs_volumes());
     }
 
     #[test]
@@ -2007,7 +2026,11 @@ mod tests {
         let daemon = Daemon::new(config, options);
 
         let paths = daemon.get_non_ntfs_paths();
-        assert_eq!(paths, [] as [std::path::PathBuf; 0]);
+        let expected: Vec<PathBuf> = detect_ntfs_volumes()
+            .into_iter()
+            .map(|drive| PathBuf::from(format!("{drive}:")))
+            .collect();
+        assert_eq!(paths, expected);
     }
 
     #[test]
@@ -3942,5 +3965,122 @@ mod test_usn_journal_replay {
             indexed_paths(&daemon),
             ["C:\\Work\\Photos", "C:\\Work\\Photos\\beach.jpg"]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_directory_rename_file_collision {
+    use filefind_common::types::{IndexedVolume, VolumeType};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn directory_rename_onto_existing_regular_file_does_not_rebase_subtree() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let root_str = root.to_string_lossy().into_owned();
+        let old_dir = root.join("old_dir");
+        let old_child = old_dir.join("child.txt");
+        let regular_file = root.join("target.txt");
+        std::fs::write(&regular_file, b"plain file").unwrap();
+
+        let mut config = Config::default();
+        config.daemon.paths = vec![root_str.clone()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                format!("path:{root_str}"),
+                root_str,
+                VolumeType::Local,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "old_dir".into(),
+                old_dir.to_string_lossy().into_owned(),
+                true,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "child.txt".into(),
+                old_child.to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+        daemon.database = Some(database);
+        daemon.build_path_cache().unwrap();
+
+        assert!(daemon.handle_change_event_with_reference(
+            FileChangeEvent::Renamed {
+                from: old_dir,
+                to: regular_file.clone(),
+            },
+            None,
+        ));
+
+        let database = daemon.database.as_ref().unwrap();
+        let target_str = regular_file.to_string_lossy().into_owned();
+        let target_entry = database.get_file_by_path(&target_str).unwrap().unwrap();
+        assert!(
+            !target_entry.is_directory,
+            "regular file target must not be indexed as a directory"
+        );
+        let child_under_file = regular_file.join("child.txt").to_string_lossy().into_owned();
+        assert!(
+            database.get_file_by_path(&child_under_file).unwrap().is_none(),
+            "directory descendants must not be rebased under a regular file"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_auto_detected_drive_monitoring {
+    use super::*;
+
+    #[test]
+    fn empty_paths_selects_all_detected_ntfs_drives() {
+        assert_eq!(configured_drives_for_paths(&[], &['D', 'c', 'C']), vec!['C', 'D']);
+        assert_eq!(configured_drives_for_paths(&[], &[]), Vec::<char>::new());
+    }
+
+    #[test]
+    fn explicit_paths_override_detected_ntfs_drives() {
+        let paths = vec!["E:\\Media".to_string(), "\\\\nas\\share".to_string()];
+        assert_eq!(configured_drives_for_paths(&paths, &['C', 'D']), vec!['E']);
+    }
+
+    #[test]
+    fn empty_paths_falls_back_to_watcher_when_usn_monitor_fails() {
+        let mut daemon = Daemon::new(Config::default(), DaemonOptions::default());
+        let detected = ['C', 'D'];
+
+        assert_eq!(daemon.startup_watched_paths(&detected), [] as [PathBuf; 0]);
+        assert_eq!(
+            daemon.non_ntfs_paths_for(&detected),
+            vec![PathBuf::from("C:"), PathBuf::from("D:")]
+        );
+
+        daemon.volume_monitors.insert(
+            'C',
+            VolumeMonitor {
+                usn_monitor: None,
+                last_usn: 0,
+            },
+        );
+        assert_eq!(daemon.non_ntfs_paths_for(&detected), vec![PathBuf::from("D:")]);
+
+        daemon.volume_monitors.insert(
+            'D',
+            VolumeMonitor {
+                usn_monitor: None,
+                last_usn: 0,
+            },
+        );
+        assert_eq!(daemon.non_ntfs_paths_for(&detected), [] as [PathBuf; 0]);
     }
 }
