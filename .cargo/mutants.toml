@@ -1,0 +1,17 @@
+# Workspace configuration for cargo-mutants.
+# See https://mutants.rs/ for the schema and option reference.
+
+test_tool = "nextest"
+cap_lints = true
+
+exclude_globs = [
+    "**/src/bin/**",
+    "**/src/main.rs",
+    "**/src/print.rs",
+    "**/src/completion.rs",
+    "**/src/test_support.rs",
+    "**/src/test_support/**",
+    "crates/filefind-daemon/src/daemon/test_*_replay.rs",
+    "crates/filefind-tray/**",
+    "crates/version/**",
+]

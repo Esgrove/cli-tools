@@ -48,6 +48,18 @@ tasks = [
 ]
 fail_fast = true
 
+[groups.mutants]
+help = "Run cargo-mutants against uncommitted changes relative to HEAD"
+tasks = ["cargo-mutants-diff"]
+
+[groups.mutants-core]
+help = "Run cargo-mutants on all high-value pure-logic targets except slb"
+tasks = ["cargo-mutants-core"]
+
+[groups.mutants-all]
+help = "Run cargo-mutants on all high-value pure-logic targets including slb"
+tasks = ["cargo-mutants-all"]
+
 [tasks.cargo-fmt]
 label = "Rust formatting"
 priority = 1
@@ -181,3 +193,33 @@ when = "commit"
 deps = ["cargo-update"]
 after = ["cargo-fmt", "cargo-clippy", "cargo-nextest", "doc-tests"]
 command = ["bash", "commit-cargo-files.sh", "cargo update"]
+
+[tasks.cargo-mutants-diff]
+label = "Mutation testing on git diff"
+locks = ["cargo-target"]
+require_commands = [
+    "cargo",
+    { name = "cargo-mutants", hint = "Install it with: cargo install --locked cargo-mutants" },
+    { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" },
+]
+command = ["bash", "mutants.sh", "--diff"]
+
+[tasks.cargo-mutants-core]
+label = "Mutation testing on core targets"
+locks = ["cargo-target"]
+require_commands = [
+    "cargo",
+    { name = "cargo-mutants", hint = "Install it with: cargo install --locked cargo-mutants" },
+    { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" },
+]
+command = ["bash", "mutants.sh", "--target", "core"]
+
+[tasks.cargo-mutants-all]
+label = "Mutation testing on all high-value targets"
+locks = ["cargo-target"]
+require_commands = [
+    "cargo",
+    { name = "cargo-mutants", hint = "Install it with: cargo install --locked cargo-mutants" },
+    { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" },
+]
+command = ["bash", "mutants.sh", "--target", "all"]
