@@ -95,7 +95,7 @@ fn summary_message(summary: &Summary, config: &Config) -> ColoredString {
             cli_tools_common::count_label(summary.files_fixed, "file", "files"),
             cli_tools_common::count_label(summary.remaining, "violation", "violations")
         );
-        if summary.remaining > 0 {
+        if summary.files_fixed > 0 || summary.remaining > 0 {
             message.yellow()
         } else {
             message.green()

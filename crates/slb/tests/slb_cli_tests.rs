@@ -792,6 +792,47 @@ fn stdin_mode_refuses_a_line_selection_with_a_path() {
 }
 
 #[test]
+fn fix_mode_colors_only_the_summary_line() {
+    let directory = temporary_directory();
+    let file = write_file(&directory, "long.rs", TWO_SENTENCES);
+    let fixed_output = Command::new(env!("CARGO_BIN_EXE_slb"))
+        .env("CLI_TOOLS_CONFIG", "")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .args(["-f", "-w", "40", &argument(&file)])
+        .output()
+        .expect("the slb binary should run");
+
+    assert_eq!(exit_code(&fixed_output), 0);
+    let text = stdout(&fixed_output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    assert!(lines[0].starts_with("Fixed 1 violation in "), "{lines:?}");
+    assert!(!lines[0].contains("\x1b["), "{lines:?}");
+    assert!(
+        lines[1].starts_with("\x1b[33mChecked 1 file, fixed 1 file"),
+        "{lines:?}"
+    );
+
+    let clean_output = Command::new(env!("CARGO_BIN_EXE_slb"))
+        .env("CLI_TOOLS_CONFIG", "")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .args(["-f", "-w", "40", &argument(&file)])
+        .output()
+        .expect("the slb binary should run");
+
+    assert_eq!(exit_code(&clean_output), 0);
+    let clean_text = stdout(&clean_output);
+    assert!(
+        clean_text.starts_with("\x1b[32mChecked 1 file, fixed 0 files"),
+        "{clean_text:?}"
+    );
+}
+
+#[test]
 fn the_completion_subcommand_prints_a_script() {
     let output = run(&["completion", "bash"]);
 
