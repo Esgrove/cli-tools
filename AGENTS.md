@@ -120,6 +120,11 @@ PROPTEST_CASES=20000 cargo test --workspace property
 # Fuzz one target with the nightly toolchain
 cd fuzz && cargo +nightly fuzz run slb_format -- -max_total_time=300
 
+# Run mutation testing on uncommitted changes relative to HEAD, or on a named target preset
+./mutants.sh --diff
+./mutants.sh --target common
+cargo run --bin xtask -- mutants
+
 # Build with debug symbols for a profiler, since the release profile carries none
 cargo build --profile profiling --bin <name>
 
@@ -490,6 +495,10 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   or in a root-level `test_*_properties` module when they need private items.
   Turn every shrunk failure into an example unit test in the owning module.
 - Fuzz targets live in `fuzz/fuzz_targets/`, a separate nightly workspace. See `fuzz/README.md`.
+- Mutation testing uses `cargo-mutants` configured in `.cargo/mutants.toml`,
+  with `./mutants.sh` and the opt-in `xtask` groups (`mutants`, `mutants-core`, `mutants-all`)
+  running diff checks or the high-value pure-logic target presets (`common`, `media`, `dupefind`, `dots`, `rsorder`,
+  `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `slb`).
 - Tests of tools that update the filefind index set `FILEFIND_DB` and `FILEFIND_CONFIG` for every binary run,
   since Windows ignores `HOME` for the config and data directories.
   Use `filefind_common::test_support::IndexFixture` to seed an index and check it afterwards,
