@@ -7,13 +7,15 @@
 //! Two entries with the same target are rejected before anything moves,
 //! and restoring a staged file never replaces another file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::file_handling::{OverwritePolicy, RenameOutcome, safe_rename, unique_sibling_path};
+use crate::file_handling::{
+    OverwritePolicy, RenameOutcome, paths_refer_to_same_entry, safe_rename, unique_sibling_path,
+};
 use crate::into_nfc;
 
 /// One planned rename operation in a batch.
@@ -57,6 +59,14 @@ struct StagedEntry {
     original_source: PathBuf,
     temporary_path: PathBuf,
     target: PathBuf,
+}
+
+/// Candidate index of active batch sources so existing targets can be matched without quadratic stat calls.
+struct SourceLookup {
+    #[cfg(unix)]
+    by_inode: HashMap<(u64, u64), Vec<usize>>,
+    #[cfg(not(unix))]
+    by_name: HashMap<String, Vec<usize>>,
 }
 
 /// Outcome status of one entry processed by [`BatchRenamer`].
@@ -127,12 +137,13 @@ impl BatchRenamer {
     pub fn execute(&self, entries: &[BatchRenameEntry]) -> Result<Vec<BatchRenameOutcome>, BatchRenameError> {
         let mut outcomes: Vec<Option<BatchRenameOutcome>> = vec![None; entries.len()];
         let mut active_indices: Vec<usize> = Vec::with_capacity(entries.len());
+        let mut source_metadata: Vec<fs::Metadata> = Vec::with_capacity(entries.len());
 
-        // Classify identical paths and collect normalized source keys for active entries.
-        let mut source_keys: HashSet<String> = HashSet::with_capacity(entries.len());
+        // Stat every source up front so missing inputs fail immediately, and mark identical paths unchanged.
         for (index, entry) in entries.iter().enumerate() {
+            let metadata = fs::symlink_metadata(&entry.source)?;
+            source_metadata.push(metadata);
             if entry.source == entry.target {
-                let _ = fs::symlink_metadata(&entry.source)?;
                 if let Some(slot) = outcomes.get_mut(index) {
                     *slot = Some(BatchRenameOutcome {
                         source: entry.source.clone(),
@@ -142,7 +153,6 @@ impl BatchRenamer {
                 }
                 continue;
             }
-            source_keys.insert(path_key(&entry.source));
             active_indices.push(index);
         }
 
@@ -158,38 +168,7 @@ impl BatchRenamer {
             }
         }
 
-        // Filter out entries whose external targets already exist when policy is Skip or Error.
-        let mut planned_indices: Vec<usize> = Vec::with_capacity(active_indices.len());
-        for index in active_indices {
-            let Some(entry) = entries.get(index) else {
-                continue;
-            };
-            let target_is_batch_source = source_keys.contains(&path_key(&entry.target));
-            if !target_is_batch_source && fs::symlink_metadata(&entry.target).is_ok() {
-                match self.policy {
-                    OverwritePolicy::Skip => {
-                        source_keys.remove(&path_key(&entry.source));
-                        if let Some(slot) = outcomes.get_mut(index) {
-                            *slot = Some(BatchRenameOutcome {
-                                source: entry.source.clone(),
-                                target: entry.target.clone(),
-                                status: BatchRenameStatus::SkippedExisting,
-                            });
-                        }
-                        continue;
-                    }
-                    OverwritePolicy::Error => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!("Target already exists: {}", entry.target.display()),
-                        )
-                        .into());
-                    }
-                    OverwritePolicy::Overwrite => {}
-                }
-            }
-            planned_indices.push(index);
-        }
+        let planned_indices = self.plan_entries(entries, &source_metadata, &active_indices, &mut outcomes)?;
 
         let staged = Self::stage_entries(entries, &planned_indices)?;
         if let Err(error) = self.commit_staged_entries(&staged, &mut outcomes) {
@@ -202,6 +181,67 @@ impl BatchRenamer {
         }
 
         Ok(outcomes.into_iter().flatten().collect())
+    }
+
+    /// Filter active entries against existing external targets and propagate skips across blocked chains.
+    fn plan_entries(
+        self,
+        entries: &[BatchRenameEntry],
+        source_metadata: &[fs::Metadata],
+        active_indices: &[usize],
+        outcomes: &mut [Option<BatchRenameOutcome>],
+    ) -> Result<Vec<usize>, BatchRenameError> {
+        if self.policy == OverwritePolicy::Overwrite {
+            return Ok(active_indices.to_vec());
+        }
+
+        let source_lookup = SourceLookup::from_active_entries(entries, source_metadata, active_indices);
+        let mut planned_set: HashSet<usize> = active_indices.iter().copied().collect();
+        let mut vacating_sources: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        for &index in active_indices {
+            let Some(entry) = entries.get(index) else {
+                continue;
+            };
+            let Ok(target_metadata) = fs::symlink_metadata(&entry.target) else {
+                continue;
+            };
+            let vacators = source_lookup.vacating_indices(entries, &entry.target, &target_metadata);
+            if vacators.is_empty() {
+                match self.policy {
+                    OverwritePolicy::Skip => {
+                        planned_set.remove(&index);
+                        if let Some(slot) = outcomes.get_mut(index) {
+                            *slot = Some(BatchRenameOutcome {
+                                source: entry.source.clone(),
+                                target: entry.target.clone(),
+                                status: BatchRenameStatus::SkippedExisting,
+                            });
+                        }
+                    }
+                    OverwritePolicy::Error => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("Target already exists: {}", entry.target.display()),
+                        )
+                        .into());
+                    }
+                    OverwritePolicy::Overwrite => {}
+                }
+            } else {
+                vacating_sources.insert(index, vacators);
+            }
+        }
+
+        if self.policy == OverwritePolicy::Skip {
+            propagate_blocked_targets(entries, active_indices, &vacating_sources, &mut planned_set, outcomes);
+        }
+
+        Ok(active_indices
+            .iter()
+            .copied()
+            .filter(|index| planned_set.contains(index))
+            .collect())
     }
 
     /// Move each staged temporary file to its final destination, rolling back remaining entries on error.
@@ -273,6 +313,130 @@ impl BatchRenamer {
         }
         Ok(staged)
     }
+}
+
+impl SourceLookup {
+    /// Index the active batch sources by inode on Unix or normalized file name elsewhere.
+    fn from_active_entries(
+        entries: &[BatchRenameEntry],
+        source_metadata: &[fs::Metadata],
+        active_indices: &[usize],
+    ) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let _ = entries;
+            let mut by_inode: HashMap<(u64, u64), Vec<usize>> = HashMap::with_capacity(active_indices.len());
+            for &index in active_indices {
+                if let Some(metadata) = source_metadata.get(index) {
+                    by_inode
+                        .entry((metadata.dev(), metadata.ino()))
+                        .or_default()
+                        .push(index);
+                }
+            }
+            Self { by_inode }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = source_metadata;
+            let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(active_indices.len());
+            for &index in active_indices {
+                if let Some(entry) = entries.get(index)
+                    && let Some(key) = file_name_key(&entry.source)
+                {
+                    by_name.entry(key).or_default().push(index);
+                }
+            }
+            Self { by_name }
+        }
+    }
+
+    /// Return the active batch entry indices whose source occupies the same directory entry as `target`.
+    fn vacating_indices(
+        &self,
+        entries: &[BatchRenameEntry],
+        target: &Path,
+        target_metadata: &fs::Metadata,
+    ) -> Vec<usize> {
+        self.vacating_indices_with(entries, target, target_metadata, paths_refer_to_same_entry)
+    }
+
+    /// Return the active batch entry indices matching `target` according to `same_entry`.
+    fn vacating_indices_with(
+        &self,
+        entries: &[BatchRenameEntry],
+        target: &Path,
+        target_metadata: &fs::Metadata,
+        same_entry: impl Fn(&Path, &Path) -> bool,
+    ) -> Vec<usize> {
+        #[cfg(unix)]
+        let candidates = {
+            use std::os::unix::fs::MetadataExt;
+
+            self.by_inode.get(&(target_metadata.dev(), target_metadata.ino()))
+        };
+        #[cfg(not(unix))]
+        let candidates = {
+            let _ = target_metadata;
+            file_name_key(target).and_then(|key| self.by_name.get(&key))
+        };
+
+        candidates
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&candidate_index| {
+                entries
+                    .get(candidate_index)
+                    .is_some_and(|candidate| same_entry(&candidate.source, target))
+            })
+            .collect()
+    }
+}
+
+/// Propagate skipped targets backward until every entry targeting an unvacated source is also skipped.
+fn propagate_blocked_targets(
+    entries: &[BatchRenameEntry],
+    active_indices: &[usize],
+    vacating_sources: &HashMap<usize, Vec<usize>>,
+    planned_set: &mut HashSet<usize>,
+    outcomes: &mut [Option<BatchRenameOutcome>],
+) {
+    loop {
+        let mut progressed = false;
+        for &index in active_indices {
+            if !planned_set.contains(&index) {
+                continue;
+            }
+            if let Some(vacators) = vacating_sources.get(&index)
+                && !vacators.iter().any(|vacator| planned_set.contains(vacator))
+            {
+                planned_set.remove(&index);
+                if let Some(entry) = entries.get(index)
+                    && let Some(slot) = outcomes.get_mut(index)
+                {
+                    *slot = Some(BatchRenameOutcome {
+                        source: entry.source.clone(),
+                        target: entry.target.clone(),
+                        status: BatchRenameStatus::SkippedExisting,
+                    });
+                }
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
+/// Normalized lowercase file name key used to bucket candidate sources on non-Unix platforms.
+#[cfg(not(unix))]
+fn file_name_key(path: &Path) -> Option<String> {
+    let name = path.file_name()?;
+    Some(into_nfc(name.to_string_lossy().into_owned()).to_lowercase())
 }
 
 /// Restore staged temporary files back to their original source paths in reverse order.
@@ -401,5 +565,129 @@ mod test_batch_renamer {
             .expect_err("missing source should fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(fs::read_to_string(&existing).unwrap(), "intact");
+    }
+
+    #[test]
+    fn missing_source_returns_not_found_even_when_skip_target_exists() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.txt");
+        let existing_target = dir.path().join("existing.txt");
+        fs::write(&existing_target, "keep").unwrap();
+
+        let entries = vec![BatchRenameEntry::new(missing, existing_target.clone())];
+        let error = BatchRenamer::new(OverwritePolicy::Skip)
+            .execute(&entries)
+            .expect_err("missing source must return NotFound even when target exists under Skip");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_to_string(&existing_target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn propagates_skip_backward_across_blocked_chain_without_stranding_files() {
+        for reverse in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let x = dir.path().join("x.txt");
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            let c = dir.path().join("c.txt");
+            let free_source = dir.path().join("free.txt");
+            let free_target = dir.path().join("moved.txt");
+            fs::write(&x, "X").unwrap();
+            fs::write(&a, "A").unwrap();
+            fs::write(&b, "B").unwrap();
+            fs::write(&c, "C").unwrap();
+            fs::write(&free_source, "FREE").unwrap();
+
+            let mut entries = vec![
+                BatchRenameEntry::new(x.clone(), a.clone()),
+                BatchRenameEntry::new(a.clone(), b.clone()),
+                BatchRenameEntry::new(b.clone(), c.clone()),
+                BatchRenameEntry::new(free_source.clone(), free_target.clone()),
+            ];
+            if reverse {
+                entries.reverse();
+            }
+
+            let outcomes = BatchRenamer::new(OverwritePolicy::Skip)
+                .execute(&entries)
+                .expect("blocked chain under Skip must not fail or strand staged files");
+
+            assert_eq!(outcomes.len(), 4);
+            let skipped_count = outcomes
+                .iter()
+                .filter(|outcome| outcome.status == BatchRenameStatus::SkippedExisting)
+                .count();
+            let renamed_count = outcomes
+                .iter()
+                .filter(|outcome| outcome.status == BatchRenameStatus::Renamed)
+                .count();
+            assert_eq!(skipped_count, 3);
+            assert_eq!(renamed_count, 1);
+            assert_eq!(fs::read_to_string(&x).unwrap(), "X");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+            assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+            assert!(!free_source.exists());
+            assert_eq!(fs::read_to_string(&free_target).unwrap(), "FREE");
+
+            let mut names: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, vec!["a.txt", "b.txt", "c.txt", "moved.txt", "x.txt"]);
+        }
+    }
+
+    #[test]
+    fn detects_distinct_existing_target_sharing_folded_key_before_staging() {
+        let dir = TempDir::new().unwrap();
+        let probe_file = dir.path().join("Photo.JPG");
+        let lower_target = dir.path().join("Photo.jpg");
+        fs::write(&probe_file, "source").unwrap();
+        let probe_metadata = fs::symlink_metadata(&probe_file).unwrap();
+
+        // Even when two paths share a folded key and candidate bucket,
+        // `vacating_indices_with` only treats the target as vacated
+        // when `same_entry` confirms it is the same directory entry.
+        let synthetic_entries = vec![BatchRenameEntry::new(probe_file.clone(), lower_target.clone())];
+        let lookup = SourceLookup::from_active_entries(&synthetic_entries, std::slice::from_ref(&probe_metadata), &[0]);
+        assert_eq!(
+            lookup.vacating_indices_with(&synthetic_entries, &lower_target, &probe_metadata, |_, _| false),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            lookup.vacating_indices_with(&synthetic_entries, &lower_target, &probe_metadata, |_, _| true),
+            vec![0]
+        );
+
+        if !crate::file_handling::directory_is_case_sensitive(dir.path()).unwrap() {
+            return;
+        }
+
+        fs::write(&lower_target, "existing-target").unwrap();
+        let other_source = dir.path().join("other.txt");
+        let other_target = dir.path().join("other2.txt");
+        fs::write(&other_source, "other").unwrap();
+
+        let entries = vec![
+            BatchRenameEntry::new(other_source.clone(), other_target.clone()),
+            BatchRenameEntry::new(probe_file.clone(), lower_target.clone()),
+        ];
+        let error = BatchRenamer::new(OverwritePolicy::Error)
+            .execute(&entries)
+            .expect_err("distinct existing file must fail under Error");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            error.completed.is_empty(),
+            "collision must be caught before staging or committing other entries: {:?}",
+            error.completed
+        );
+        assert_eq!(fs::read_to_string(&other_source).unwrap(), "other");
+        assert!(!other_target.exists());
+        assert_eq!(fs::read_to_string(&probe_file).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&lower_target).unwrap(), "existing-target");
     }
 }
