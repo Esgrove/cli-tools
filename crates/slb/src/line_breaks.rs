@@ -8,7 +8,9 @@
 
 use std::ops::Range;
 
-use super::boundaries::{MIN_COLON_INTRODUCTION_WORDS, PHRASE_CONJUNCTIONS, find_boundaries};
+#[cfg(test)]
+use super::boundaries::find_boundaries;
+use super::boundaries::{MIN_COLON_INTRODUCTION_WORDS, PHRASE_CONJUNCTIONS, find_boundaries_in_budget};
 use super::list_runs::suppress_list_runs;
 use super::options::FormatOptions;
 use super::paragraph::Paragraph;
@@ -280,7 +282,7 @@ fn plan_line_breaks(tokens: &[Token<'_>], budgets: Budgets, options: &FormatOpti
     let widths = cumulative_widths(tokens);
     let mut ranks = vec![None; count + 1];
     let mut word_fallbacks = vec![false; count + 1];
-    for boundary in find_boundaries(tokens, options) {
+    for boundary in find_boundaries_in_budget(tokens, options, &widths, budgets.first, budgets.rest) {
         if let Some(slot) = ranks.get_mut(boundary.before) {
             *slot = Some(boundary.rank);
         }
