@@ -263,3 +263,30 @@ fn renames_without_a_filefind_index_create_no_index() {
     assert!(tree.exists("library/Some.File.Name.txt"));
     assert!(!home.exists("filefind.db"));
 }
+
+#[test]
+fn remove_and_case_flags_match_normalized_separators_and_case() {
+    let tree = TempTree::new();
+    tree.file_with("spaced/alpha some words.txt", "a");
+    tree.file_with("spaced/beta.some.words.txt", "b");
+    tree.file_with("spaced/keep me.txt", "k");
+    tree.file_with("dotted/alpha some words.txt", "a");
+    tree.file_with("dotted/keep me.txt", "k");
+    tree.file_with("cased/alpha_FOO_clip.txt", "a");
+    tree.file_with("cased/beta_foo_clip.txt", "b");
+    tree.file_with("cased/keep me.txt", "k");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-z", "some words"], &tree.join("spaced")));
+    assert_success(&run_dots(home.path(), &["-z", "some.words"], &tree.join("dotted")));
+    assert_success(&run_dots(home.path(), &["-c", "-z", "FOO"], &tree.join("cased")));
+
+    assert!(tree.exists("spaced/Alpha.txt"));
+    assert!(tree.exists("spaced/Beta.txt"));
+    assert!(tree.exists("spaced/keep me.txt"));
+    assert!(tree.exists("dotted/Alpha.txt"));
+    assert!(tree.exists("dotted/keep me.txt"));
+    assert!(tree.exists("cased/Alpha.Clip.txt"));
+    assert!(tree.exists("cased/Beta.Clip.txt"));
+    assert!(tree.exists("cased/keep me.txt"));
+}

@@ -272,6 +272,22 @@ impl DotFormat<'_> {
         Some(path.with_file_name(formatted_filename))
     }
 
+    /// Normalize text using the pre-replacement, separator, special character,
+    /// and optional case steps that [`Self::format_name`] runs before literal replacements.
+    #[must_use]
+    pub fn normalize_for_replacement(&self, text: &str) -> String {
+        let mut normalized = String::from(text);
+        for (pattern, replacement) in &self.config.pre_replace {
+            replace_literal(&mut normalized, pattern, replacement);
+        }
+        Self::apply_replacements(&mut normalized);
+        Self::remove_special_characters(&mut normalized);
+        if self.config.convert_case {
+            normalized = normalized.to_lowercase();
+        }
+        normalized
+    }
+
     /// Check if the name starts with 5 or more digits followed by a boundary.
     /// Used to skip `prefix_dir` reordering for filenames with leading numeric identifiers.
     pub fn starts_with_five_or_more_digits(name: &str) -> bool {
@@ -288,6 +304,27 @@ impl DotFormat<'_> {
     /// ```
     pub fn convert_written_date_format(name: &mut String) {
         *name = Date::convert_written_dates(name);
+    }
+
+    /// Normalize a literal replacement or filter pattern using the separator, special character,
+    /// and optional case rules applied before literal replacements.
+    ///
+    /// Returns `None` when normalization empties the pattern
+    /// or collapses a dotless separator-only pattern into dots,
+    /// avoiding accidental matches against every dot separator.
+    #[must_use]
+    pub fn normalize_literal_pattern(pattern: &str, convert_case: bool) -> Option<String> {
+        let mut normalized = String::from(pattern);
+        Self::apply_replacements(&mut normalized);
+        Self::remove_special_characters(&mut normalized);
+        if convert_case {
+            normalized = normalized.to_lowercase();
+        }
+        if normalized.is_empty() || (!pattern.contains('.') && normalized.trim_matches('.').is_empty()) {
+            None
+        } else {
+            Some(normalized)
+        }
     }
 
     /// Apply suffix to the filename, handling various matching scenarios.
@@ -320,7 +357,9 @@ impl DotFormat<'_> {
     /// Apply user-configured replacements from args and config file.
     fn apply_config_replacements(&self, name: &mut String) {
         for (pattern, replacement) in &self.config.replace {
-            replace_literal(name, pattern, replacement);
+            if let Some(normalized) = Self::normalize_literal_pattern(pattern, self.config.convert_case) {
+                replace_literal(name, &normalized, replacement);
+            }
         }
 
         for (regex, replacement) in &self.config.regex_replace {
@@ -480,7 +519,7 @@ impl DotFormat<'_> {
     /// For example, "Some.Name.Some.Name.File" with pattern "Some.Name." becomes "Some.Name.File"
     fn remove_consecutive_duplicates(name: &mut String, patterns: &[(Regex, String)]) {
         for (regex, replacement) in patterns {
-            replace_regex(name, regex, replacement.as_str());
+            replace_regex(name, regex, regex::NoExpand(replacement.as_str()));
         }
     }
 
@@ -1646,5 +1685,47 @@ mod test_names_without_replacements {
 
         assert_eq!(formatter.format_name(".Show.X265."), "Show.x265");
         assert_eq!(formatter.format_name("show x264 X265"), "Show.x264.x265");
+    }
+}
+
+#[cfg(test)]
+mod test_replacement_normalization_and_no_expand {
+    use regex::Regex;
+
+    use super::*;
+
+    #[test]
+    fn deduplicate_patterns_treats_dollar_signs_literally() {
+        let config = DotRenameConfig {
+            deduplicate_patterns: vec![(
+                Regex::new(r"(Foo\$1\.){2,}").expect("valid regex"),
+                "Foo$1.".to_string(),
+            )],
+            ..Default::default()
+        };
+        let mut name = String::from("Foo$1.Foo$1.Bar");
+        DotFormat::remove_consecutive_duplicates(&mut name, &config.deduplicate_patterns);
+        assert_eq!(name, "Foo$1.Bar");
+    }
+
+    #[test]
+    fn replace_matches_spaced_and_case_folded_patterns() {
+        let spaced_config = DotRenameConfig {
+            replace: vec![("some words".to_string(), String::new())],
+            ..Default::default()
+        };
+        let spaced = DotFormat::new(&spaced_config);
+        assert_eq!(spaced.format_name("my some words file"), "My.File");
+        assert_eq!(spaced.format_name("my.some.words.file"), "My.File");
+        assert_eq!(spaced.format_name("my_some_words_file"), "My.File");
+
+        let case_config = DotRenameConfig {
+            convert_case: true,
+            replace: vec![("FOO".to_string(), String::new())],
+            ..Default::default()
+        };
+        let cased = DotFormat::new(&case_config);
+        assert_eq!(cased.format_name("my_FOO_file"), "My.File");
+        assert_eq!(cased.format_name("my_foo_file"), "My.File");
     }
 }
