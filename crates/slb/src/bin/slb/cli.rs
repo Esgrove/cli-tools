@@ -380,11 +380,10 @@ fn fix_file(
     let remaining = check(fixed, kind, &recheck_options(options, result));
     let fixed_count = result.violations.len().saturating_sub(remaining.violations.len());
     if !config.quiet {
-        let message = format!(
+        outcome.lines.push(format!(
             "Fixed {} in {path}",
             cli_tools_common::count_label(fixed_count, "violation", "violations")
-        );
-        outcome.lines.push(message.green().to_string());
+        ));
         for violation in &remaining.violations {
             outcome.lines.push(format_violation(path, violation, true));
         }
