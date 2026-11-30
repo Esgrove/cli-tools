@@ -7,12 +7,21 @@ use colored::Colorize;
 
 use cli_tools_qtorrent::{AddEvent, AddObserver, TorrentStats};
 
+/// Setup milestones observed during one torrent add or resume request.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AddProgress {
+    /// Whether qBittorrent acknowledged adding the torrent.
+    pub(super) add_acknowledged: bool,
+    /// Whether excluded file priorities were confirmed as skipped.
+    pub(super) priorities_verified: bool,
+}
+
 /// Prints the events of adding torrents.
 pub struct EventPrinter {
     /// Print the per file renames and failures.
     verbose: bool,
-    /// Whether the current request was acknowledged before the remaining setup steps.
-    add_acknowledged: bool,
+    /// Setup milestones observed for the current request.
+    progress: AddProgress,
 }
 
 impl EventPrinter {
@@ -20,13 +29,16 @@ impl EventPrinter {
     pub const fn new(verbose: bool) -> Self {
         Self {
             verbose,
-            add_acknowledged: false,
+            progress: AddProgress {
+                add_acknowledged: false,
+                priorities_verified: false,
+            },
         }
     }
 
-    /// Return whether the last add was acknowledged and reset for the next request.
-    pub(super) fn take_add_acknowledged(&mut self) -> bool {
-        std::mem::take(&mut self.add_acknowledged)
+    /// Return the milestones observed for the last request and reset for the next one.
+    pub(super) fn take_progress(&mut self) -> AddProgress {
+        std::mem::take(&mut self.progress)
     }
 }
 
@@ -34,7 +46,7 @@ impl AddObserver for EventPrinter {
     fn on_event(&mut self, event: AddEvent<'_>) {
         match event {
             AddEvent::Added { name, is_multi_file } => {
-                self.add_acknowledged = true;
+                self.progress.add_acknowledged = true;
                 if is_multi_file {
                     println!("  {} Added with folder name: {}", "✓".green(), name.green());
                 } else {
@@ -103,6 +115,7 @@ impl AddObserver for EventPrinter {
                 }
             }
             AddEvent::ExcludedFilesSkipped(count) => {
+                self.progress.priorities_verified = true;
                 println!(
                     "  {} Set {} to skip",
                     "✓".green(),

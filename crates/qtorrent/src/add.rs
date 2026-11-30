@@ -237,6 +237,33 @@ impl<'a> TorrentAdder<'a> {
         Ok(info.included_size)
     }
 
+    /// Complete the remaining filtered setup steps for a torrent already accepted by qBittorrent.
+    ///
+    /// Applies and verifies excluded file priorities when `verify_priorities` is true,
+    /// then starts the torrent when `start_torrent` is true.
+    ///
+    /// # Errors
+    /// Returns an error if excluded file priorities cannot be verified or starting the torrent fails.
+    pub async fn resume_filtered_setup(
+        &self,
+        info_hash: &str,
+        excluded_indices: &[usize],
+        verify_priorities: bool,
+        start_torrent: bool,
+        observer: &mut impl AddObserver,
+    ) -> Result<()> {
+        if verify_priorities && !excluded_indices.is_empty() {
+            file_updates::apply_excluded_file_priorities(self.client, info_hash, excluded_indices, false, observer)
+                .await?;
+        }
+        if start_torrent {
+            self.client.start_torrent(info_hash).await.with_context(|| {
+                format!("Could not start torrent {info_hash} after verifying excluded file priorities")
+            })?;
+        }
+        Ok(())
+    }
+
     /// Rename a torrent that already exists in qBittorrent, and its content on disk.
     ///
     /// The content on disk keeps its name when it already matches the new name.
