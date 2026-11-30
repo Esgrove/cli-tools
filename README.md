@@ -1035,7 +1035,8 @@ Options:
 ### Required Tools
 
 `./setup-dev.sh` updates the Rust toolchains with `rustup update` and installs the development tools.
-It installs or upgrades cargo-edit, cargo-fuzz, cargo-llvm-cov, cargo-nextest, and slb with `cargo install --locked`,
+It installs or upgrades cargo-edit, cargo-fuzz, cargo-llvm-cov, cargo-mutants, cargo-nextest,
+and slb with `cargo install --locked`,
 adds the nightly toolchain and the LLVM tools, installs the git hooks with prek,
 and on macOS installs bun, ffmpeg, jq, prek, shellcheck, shfmt, and uv with Homebrew when they are missing.
 
@@ -1081,6 +1082,21 @@ See [fuzz/README.md](fuzz/README.md).
 ```shell
 rustup toolchain install nightly
 cargo install --locked cargo-fuzz
+```
+
+Mutation testing uses [cargo-mutants](https://github.com/sourcefrog/cargo-mutants), configured in `.cargo/mutants.toml`.
+`./mutants.sh` runs diff-scoped checks or named high-value pure-logic target presets
+(`common`, `media`, `dupefind`, `dots`, `rsorder`, `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `slb`,
+`core`, or `all`), and `xtask` exposes opt-in `mutants`, `mutants-core`, and `mutants-all` groups.
+
+```shell
+# Mutate only lines touched relative to HEAD
+./mutants.sh --diff
+cargo run --bin xtask -- mutants
+
+# Run a named target preset, or list its mutants without running tests
+./mutants.sh --target rsorder
+./mutants.sh --list --target all
 ```
 
 Filesystem tests build nested temporary trees with `cli_tools_common::test_support::TempTree`,

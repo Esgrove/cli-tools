@@ -98,6 +98,8 @@ Report it as unavailable on this host, never as passed.
   (report at `target/llvm-cov/html/index.html`).
 - `cargo bench --bench <suite> -- --quick` for the suites affected by the change.
   `./simd-bench.sh` covers the SIMD kernels.
+- `./mutants.sh --diff` (or `./mutants.sh --target <name>`) runs opt-in mutation testing with `cargo-mutants`
+  and `.cargo/mutants.toml` on changed lines or named high-value library targets.
 
 ## Completion and reporting
 
