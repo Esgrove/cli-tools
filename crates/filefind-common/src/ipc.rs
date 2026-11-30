@@ -11,6 +11,8 @@ use std::io::{Read, Write};
 #[cfg(not(windows))]
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -18,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 #[cfg(windows)]
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,30 @@ pub const IPC_PIPE_NAME: &str = "filefind-daemon";
 
 /// Maximum message size in bytes.
 const MAX_MESSAGE_SIZE: usize = 1024;
+
+/// Windows `ERROR_PIPE_BUSY` status code returned when all named pipe instances are temporarily busy.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "used by Windows named pipe retries and cross-platform unit tests"
+    )
+)]
+const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+
+/// Maximum wait interval for a single `WaitNamedPipeW` call during pipe busy retries.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "used by Windows named pipe retries and cross-platform unit tests"
+    )
+)]
+const PIPE_BUSY_MAX_WAIT: Duration = Duration::from_millis(250);
+
+/// Fallback delay between retries when `WaitNamedPipeW` returns without a ready pipe instance.
+#[cfg(windows)]
+const PIPE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Path to the IPC socket/pipe.
 static IPC_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -274,14 +300,21 @@ impl IpcClient {
         const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
         let pipe_path = self.pipe_path();
+        let max_connect_wait = self.timeout.min(IPC_TIMEOUT);
 
-        // Try to connect to the named pipe
-        let pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(pipe_path)
-            .context("Failed to connect to daemon - is it running?")?;
+        // Retry transiently busy pipe instances during single-instance server turnover.
+        let pipe = open_with_pipe_busy_retry(
+            max_connect_wait,
+            || {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(FILE_FLAG_OVERLAPPED)
+                    .open(pipe_path)
+            },
+            |wait_duration| wait_for_named_pipe(pipe_path, wait_duration),
+        )
+        .context("Failed to connect to daemon - is it running?")?;
 
         // Named pipes have no read or write timeouts, so the exchange runs on a worker thread.
         // When the daemon does not answer in time, its pending I/O is cancelled and the worker returns.
@@ -499,6 +532,52 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
+/// Return whether `error` is a Windows `ERROR_PIPE_BUSY` (`231`) error.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "used by Windows named pipe retries and cross-platform unit tests"
+    )
+)]
+fn is_pipe_busy_error(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(WINDOWS_ERROR_PIPE_BUSY)
+}
+
+/// Retry opening a named pipe while the server reports `ERROR_PIPE_BUSY`.
+///
+/// Stops immediately on success or any non-busy error, and stops once `max_wait` elapses.
+/// Between busy failures, invokes `wait_for_pipe` with a bounded wait duration.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "used by Windows named pipe retries and cross-platform unit tests"
+    )
+)]
+fn open_with_pipe_busy_retry<T>(
+    max_wait: Duration,
+    mut try_open: impl FnMut() -> std::io::Result<T>,
+    mut wait_for_pipe: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match try_open() {
+            Ok(pipe) => return Ok(pipe),
+            Err(error) if is_pipe_busy_error(&error) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(error);
+                };
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                wait_for_pipe(remaining.min(PIPE_BUSY_MAX_WAIT));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Resolve a private per-user Unix domain socket path without falling back to a shared fixed `/tmp` socket.
 #[cfg(not(windows))]
 fn default_unix_socket_path() -> PathBuf {
@@ -509,6 +588,25 @@ fn default_unix_socket_path() -> PathBuf {
         std::env::temp_dir().join(format!("filefind-{user}"))
     });
     base_dir.join("filefind").join(format!("{IPC_PIPE_NAME}.sock"))
+}
+
+/// Wait up to `timeout` for a Windows named pipe instance to become available.
+///
+/// Falls back to a brief sleep when `WaitNamedPipeW` returns without a ready instance
+/// so callers do not spin in a tight loop while the server recreates the pipe.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "WaitNamedPipeW is a Win32 call taking a NUL-terminated UTF-16 pipe name"
+)]
+fn wait_for_named_pipe(pipe_path: &Path, timeout: Duration) {
+    let wide_path: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
+    // SAFETY: `wide_path` is a NUL-terminated UTF-16 string that remains valid for the duration of the call.
+    let became_available = unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(wide_path.as_ptr(), timeout_ms) };
+    if became_available == 0 {
+        std::thread::sleep(timeout.min(PIPE_BUSY_RETRY_DELAY));
+    }
 }
 
 /// Cancel every pending read and write on a named pipe, so a thread blocked on it returns an error.
@@ -1776,5 +1874,86 @@ mod test_windows_client_timeout {
 
         assert!(matches!(result, Ok(Err(_))), "the client did not time out: {result:?}");
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[cfg(test)]
+mod test_pipe_busy_retry {
+    use super::*;
+
+    #[test]
+    fn recognizes_windows_error_pipe_busy_code() {
+        let busy = std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY);
+        let other = std::io::Error::from_raw_os_error(2);
+
+        assert!(is_pipe_busy_error(&busy));
+        assert!(!is_pipe_busy_error(&other));
+        assert!(!is_pipe_busy_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
+    }
+
+    #[test]
+    fn retries_transient_pipe_busy_errors_until_open_succeeds() {
+        let mut attempts = 0usize;
+        let mut wait_durations = Vec::new();
+
+        let result = open_with_pipe_busy_retry(
+            Duration::from_secs(1),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY))
+                } else {
+                    Ok("connected")
+                }
+            },
+            |duration| wait_durations.push(duration),
+        )
+        .unwrap();
+
+        assert_eq!(result, "connected");
+        assert_eq!(attempts, 3);
+        assert_eq!(wait_durations.len(), 2);
+        assert!(wait_durations.iter().all(|duration| *duration <= PIPE_BUSY_MAX_WAIT));
+    }
+
+    #[test]
+    fn does_not_retry_non_busy_errors() {
+        let mut attempts = 0usize;
+        let mut waits = 0usize;
+
+        let error = open_with_pipe_busy_retry::<()>(
+            Duration::from_secs(1),
+            || {
+                attempts += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "pipe missing"))
+            },
+            |_| waits += 1,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn returns_pipe_busy_error_when_retry_budget_expires() {
+        let mut attempts = 0usize;
+
+        let error = open_with_pipe_busy_retry::<()>(
+            Duration::from_millis(30),
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY))
+            },
+            |duration| std::thread::sleep(duration.min(Duration::from_millis(10))),
+        )
+        .unwrap_err();
+
+        assert!(is_pipe_busy_error(&error));
+        assert!(attempts >= 2);
     }
 }
