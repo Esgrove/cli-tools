@@ -425,6 +425,8 @@ impl ThumbnailCreator {
             anyhow::bail!("ffmpeg failed: {}", stderr.trim());
         }
 
+        Self::ensure_nonempty_staged_thumbnail(&staged, &output.stderr)?;
+
         if self.config.overwrite {
             staged
                 .persist(output_path)
@@ -577,6 +579,21 @@ impl ThumbnailCreator {
     fn check_dependencies() -> Result<()> {
         cli_tools_media::require_media_tool("ffprobe")?;
         cli_tools_media::require_media_tool("ffmpeg")
+    }
+
+    /// Ensure ffmpeg wrote a non-empty regular image to the staged path before publishing it.
+    fn ensure_nonempty_staged_thumbnail(staged: &Path, stderr: &[u8]) -> Result<()> {
+        let metadata =
+            std::fs::symlink_metadata(staged).context("ffmpeg succeeded without leaving a staged thumbnail file")?;
+        if metadata.is_file() && metadata.len() > 0 {
+            return Ok(());
+        }
+        let details = String::from_utf8_lossy(stderr);
+        let details = details.trim();
+        if details.is_empty() {
+            anyhow::bail!("ffmpeg produced an empty thumbnail image");
+        }
+        anyhow::bail!("ffmpeg produced an empty thumbnail image: {details}");
     }
 
     /// Check if a file is a video file based on the canonical video extensions.
