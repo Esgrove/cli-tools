@@ -19,7 +19,7 @@ use rayon::prelude::*;
 
 use cli_tools_common::{command_exists, count_label, get_relative_path_or_filename};
 
-use crate::discovery::{find_dockerfiles, find_member_manifests, find_nested_projects};
+use crate::discovery::{canonical_or_self, find_dockerfiles, find_member_manifests, find_nested_projects};
 use crate::dockerfile::update_dockerfile;
 use crate::manifest::{
     FieldLocation, ManifestUpdate, RustVersion, VersionChange, has_workspace_table, update_rust_version,
@@ -346,19 +346,20 @@ impl Report {
 impl ProjectScope {
     /// Read the manifest and resolve the membership and nested project boundaries before making edits.
     fn new(root: &Path, roots: &[PathBuf]) -> Result<Self> {
+        let canonical_root = canonical_or_self(root);
         let path = root.join("Cargo.toml");
         let original = fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
         let members = if has_workspace_table(&original) {
-            find_member_manifests(root)?
+            find_member_manifests(&canonical_root)?
         } else {
             Vec::new()
         };
-        let mut nested = find_nested_projects(root, &members);
+        let mut nested = find_nested_projects(&canonical_root, &members);
         nested.extend(
             roots
                 .iter()
-                .filter(|other| other.as_path() != root && other.starts_with(root))
-                .cloned(),
+                .map(|other| canonical_or_self(other))
+                .filter(|other| other.as_path() != canonical_root && other.starts_with(&canonical_root)),
         );
         nested.sort_unstable();
         nested.dedup();
@@ -513,13 +514,16 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
             return report;
         }
     };
-    match bump_dockerfiles(&mut report, context, &scope.nested) {
-        Ok(update) => rust_update = rust_update.max(update),
+    let had_dockerfile_warning = match bump_dockerfiles(&mut report, context, &scope.nested) {
+        Ok((update, had_warning)) => {
+            rust_update = rust_update.max(update);
+            had_warning
+        }
         Err(error) => {
             report.fail(format!("{error:#}"));
             return report;
         }
-    }
+    };
     if rust_update.is_changed() {
         report.outcome = Outcome::Updated;
     }
@@ -539,6 +543,10 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
     }
 
     if options.commit && !options.dry_run {
+        if had_dockerfile_warning {
+            report.fail("Refusing to commit because Dockerfile image pinning failed");
+            return report;
+        }
         commit_changes(&mut report, git, rust_update, context, &scope.nested);
     }
     report
@@ -609,7 +617,13 @@ fn bump_root_manifest(
 /// Bump `rust-version` in one workspace member manifest that sets its own value.
 fn bump_member_manifest(report: &mut Report, context: &RunContext, path: &Path) -> Result<MemberUpdate> {
     let original = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let relative = path.strip_prefix(&report.root).unwrap_or(path).display().to_string();
+    let canonical_root = canonical_or_self(&report.root);
+    let relative = path
+        .strip_prefix(&report.root)
+        .or_else(|_| path.strip_prefix(&canonical_root))
+        .unwrap_or(path)
+        .display()
+        .to_string();
     match update_rust_version(&original, context.target)? {
         ManifestUpdate::Updated {
             changes,
@@ -645,11 +659,12 @@ fn manifest_rust_update(changes: &[VersionChange]) -> RustUpdate {
 
 /// Pin the `rust` images in the project Dockerfiles.
 ///
-/// Returns whether any Dockerfile changed and with what version precision.
-fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[PathBuf]) -> Result<RustUpdate> {
+/// Returns whether any Dockerfile changed, with what version precision, and whether any image lookup warned.
+fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[PathBuf]) -> Result<(RustUpdate, bool)> {
     let root = report.root.clone();
     let resolve = |tag: &str| context.resolver.resolve(tag);
     let mut rust_update = RustUpdate::Unchanged;
+    let mut had_warning = false;
     let dockerfiles = find_dockerfiles(&root, nested_roots);
     if !dockerfiles.is_empty() {
         context.observer.on_step_started(&root, "Pinning rust Docker images");
@@ -659,6 +674,7 @@ fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[P
         let update = update_dockerfile(&original, context.target, &resolve);
         let display = get_relative_path_or_filename(&path, &root);
         for warning in &update.warnings {
+            had_warning = true;
             report.push(ReportEntry::DockerfileWarning {
                 path: display.clone(),
                 warning: warning.clone(),
@@ -682,7 +698,7 @@ fn bump_dockerfiles(report: &mut Report, context: &RunContext, nested_roots: &[P
         }
         write_or_record_diff(report, context.options, &path, &display, &original, update.content)?;
     }
-    Ok(rust_update)
+    Ok((rust_update, had_warning))
 }
 
 /// Write the updated contents, or record them as a diff in a dry run.
@@ -830,13 +846,19 @@ fn has_changes(root: &Path, roots: &[PathBuf], untracked_mode: &str) -> Result<b
 
 /// Git pathspecs covering the project directory without the nested project roots.
 fn pathspecs(root: &Path, roots: &[PathBuf]) -> Vec<String> {
+    let canonical_root = canonical_or_self(root);
     let mut specs = vec![".".to_string()];
     specs.extend(
         roots
             .iter()
-            .filter(|other| other.as_path() != root)
-            .filter_map(|other| other.strip_prefix(root).ok())
-            .map(|relative| format!(":(exclude){}", relative.to_string_lossy().replace('\\', "/"))),
+            .map(|other| canonical_or_self(other))
+            .filter(|other| other.as_path() != canonical_root)
+            .filter_map(|other| {
+                other
+                    .strip_prefix(&canonical_root)
+                    .ok()
+                    .map(|relative| format!(":(exclude){}", relative.to_string_lossy().replace('\\', "/")))
+            }),
     );
     specs
 }
@@ -1267,6 +1289,124 @@ mod test_git_state {
             ReportEntry::DockerfileWarning { path, warning }
                 if path == "Dockerfile" && warning.contains("rust:1.100.1-trixie not found")
         )));
+    }
+
+    #[test]
+    fn commit_is_blocked_and_project_fails_when_dockerfile_digest_resolution_fails() {
+        for resolver_error in [false, true] {
+            let (_temp, root) = init_repo(&[
+                ("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.99\"\n"),
+                (
+                    "Dockerfile",
+                    "FROM rust:1.99-slim@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe\n",
+                ),
+            ]);
+            let initial_head = run_command(&root, "git", &["rev-parse", "HEAD"])
+                .expect("git rev-parse")
+                .stdout;
+            let resolver = |_: &str| {
+                if resolver_error {
+                    anyhow::bail!("registry unavailable");
+                }
+                Ok(None)
+            };
+            let roots = vec![root.clone()];
+            let commit_lock = Mutex::new(());
+            let context = RunContext {
+                target: RustVersion::new(1, 100, 0),
+                options: Options {
+                    commit: true,
+                    ..Options::default()
+                },
+                resolver: &resolver,
+                roots: &roots,
+                commit_lock: &commit_lock,
+                observer: &(),
+            };
+
+            let report = process_project(
+                &root,
+                GitState {
+                    is_repository: true,
+                    is_dirty: false,
+                },
+                &context,
+            );
+
+            assert!(
+                report.is_failed(),
+                "expected failure (error={resolver_error}): {:?}",
+                report.entries
+            );
+            assert!(!report.committed, "must not commit mismatched Cargo.toml");
+            let current_head = run_command(&root, "git", &["rev-parse", "HEAD"])
+                .expect("git rev-parse")
+                .stdout;
+            assert_eq!(current_head, initial_head);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_excludes_nested_project_from_dockerfile_edits_and_commit() {
+        let (_temp, real_root) = init_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"root-app\"\nrust-version = \"1.99\"\n",
+            ),
+            ("Dockerfile", "FROM rust:1.99-slim\n"),
+            (
+                "nested/Cargo.toml",
+                "[package]\nname = \"nested-app\"\nrust-version = \"1.80\"\n",
+            ),
+            ("nested/src/lib.rs", ""),
+            ("nested/Dockerfile", "FROM rust:1.80-slim\n"),
+        ]);
+        // Dirty tracked file inside the independent nested project must neither block nor join the root commit.
+        fs::write(
+            real_root.join("nested/Cargo.toml"),
+            "[package]\nname = \"nested-app\"\nrust-version = \"1.85\"\n",
+        )
+        .expect("modify nested Cargo.toml");
+
+        let link_dir = tempfile::tempdir().expect("link parent");
+        let link_root = link_dir.path().join("project-link");
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink root");
+
+        let nested = crate::discovery::find_nested_projects(&link_root, &[]);
+        assert_eq!(pathspecs(&link_root, &nested), vec![".", ":(exclude)nested"]);
+
+        let git = GitState::read(&link_root, &nested).expect("read git state");
+        assert!(git.is_repository && !git.is_dirty, "{git:?}");
+
+        let resolver = |tag: &str| {
+            Ok((tag == "1.100-slim")
+                .then(|| "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string()))
+        };
+        let roots = vec![link_root.clone()];
+        let commit_lock = Mutex::new(());
+        let context = RunContext {
+            target: RustVersion::new(1, 100, 0),
+            options: Options {
+                commit: true,
+                ..Options::default()
+            },
+            resolver: &resolver,
+            roots: &roots,
+            commit_lock: &commit_lock,
+            observer: &(),
+        };
+
+        let report = process_project(&link_root, git, &context);
+        assert!(report.committed, "{:?}", report.entries);
+        assert_eq!(
+            fs::read_to_string(real_root.join("nested/Dockerfile")).expect("read nested Dockerfile"),
+            "FROM rust:1.80-slim\n"
+        );
+        let committed_files = run_command(&real_root, "git", &["show", "--name-only", "--pretty=format:", "HEAD"])
+            .expect("git show")
+            .stdout;
+        assert!(!committed_files.contains("nested/"), "{committed_files}");
     }
 }
 

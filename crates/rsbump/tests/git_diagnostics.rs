@@ -12,6 +12,7 @@ fn run(root: &Path, flags: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_rsbump"))
         .arg(root.join("Cargo.toml"))
         .args(flags)
+        .env("CLI_TOOLS_CONFIG", "")
         .env("GIT_TRACE", "1")
         .output()
         .expect("execute the rsbump test binary")

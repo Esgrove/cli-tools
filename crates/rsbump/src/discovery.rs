@@ -111,16 +111,22 @@ pub fn find_projects(paths: &[PathBuf], max_depth: usize) -> Result<Vec<PathBuf>
 /// Find the Dockerfiles inside a project, skipping nested projects in `other_roots`.
 #[must_use]
 pub fn find_dockerfiles(root: &Path, other_roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dockerfiles: Vec<PathBuf> = WalkDir::new(root)
+    let canonical_root = canonical_or_self(root);
+    let excluded: BTreeSet<PathBuf> = other_roots.iter().map(|other| canonical_or_self(other)).collect();
+    let mut dockerfiles: Vec<PathBuf> = WalkDir::new(&canonical_root)
         .max_depth(DOCKERFILE_MAX_DEPTH)
         .into_iter()
         .filter_entry(|entry| {
             !should_skip(entry, &EXCLUDED_DOCKERFILE_DIRECTORIES)
-                && (entry.depth() == 0 || !other_roots.iter().any(|other| other.as_path() == entry.path()))
+                && (entry.depth() == 0 || !excluded.contains(entry.path()))
         })
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file() && is_dockerfile(entry.path()))
-        .map(DirEntry::into_path)
+        .map(|entry| {
+            let path = entry.into_path();
+            path.strip_prefix(&canonical_root)
+                .map_or_else(|_| path.clone(), |relative| root.join(relative))
+        })
         .collect();
     dockerfiles.sort();
     dockerfiles
@@ -134,10 +140,16 @@ pub fn find_member_manifests(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(CargoWorkspace::read(root)?.member_manifests().into_iter().collect())
 }
 
+/// Canonicalize `path` without Windows UNC prefixes when it exists, or return `path` unchanged.
+pub(super) fn canonical_or_self(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Find the nearest independent project roots beneath this project.
 /// A scope boundary has a manifest of its own but is not a Cargo member.
 pub(super) fn find_nested_projects(root: &Path, members: &[PathBuf]) -> Vec<PathBuf> {
-    let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = canonical_or_self(root);
+    let canonical_members: BTreeSet<PathBuf> = members.iter().map(|member| canonical_or_self(member)).collect();
     let mut nested = Vec::new();
     let mut entries = WalkDir::new(&canonical_root).into_iter();
     while let Some(entry) = entries.next() {
@@ -150,7 +162,7 @@ pub(super) fn find_nested_projects(root: &Path, members: &[PathBuf]) -> Vec<Path
         }
         if entry.depth() > 0 && entry.file_type().is_dir() {
             let manifest = entry.path().join("Cargo.toml");
-            if manifest.is_file() && members.binary_search(&manifest).is_err() {
+            if manifest.is_file() && !canonical_members.contains(&manifest) {
                 nested.push(entry.into_path());
                 entries.skip_current_dir();
             }
@@ -428,5 +440,28 @@ mod test_find_dockerfiles {
             dockerfiles,
             vec![root.join("Dockerfile"), root.join("infra/backend.Dockerfile")]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_skips_canonical_nested_project_dockerfiles() {
+        let temp = TempDir::new().expect("temp dir");
+        let real_root = temp.path().join("real");
+        write(&real_root, "Dockerfile");
+        write(&real_root, "nested/Dockerfile");
+        fs::write(
+            real_root.join("nested/Cargo.toml"),
+            "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write nested Cargo.toml");
+
+        let link_root = temp.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("create symlink");
+
+        let nested = find_nested_projects(&link_root, &[]);
+        assert_eq!(nested.len(), 1);
+
+        let dockerfiles = find_dockerfiles(&link_root, &nested);
+        assert_eq!(dockerfiles, vec![link_root.join("Dockerfile")]);
     }
 }
