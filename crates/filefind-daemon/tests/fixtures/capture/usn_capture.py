@@ -47,8 +47,8 @@ NTFS_VOLUME_DATA_SIZE = 128
 USN_JOURNAL_DATA_SIZE = 80
 LOWEST_RECORD_VERSION = 2
 
-# MFT_ENUM_DATA_V1: start reference, low USN, high USN, minimum and maximum record version.
-MFT_ENUM_DATA = struct.Struct("<QqqHH")
+# MFT_ENUM_DATA_V1: start reference, low USN, high USN, minimum and maximum record version, padded to 32 bytes.
+MFT_ENUM_DATA = struct.Struct("<QqqHH4x")
 # READ_USN_JOURNAL_DATA_V0: start USN, reason mask, return only on close, timeout, bytes to wait for, journal ID.
 READ_JOURNAL_DATA_V0 = struct.Struct("<qIIQQQ")
 # READ_USN_JOURNAL_DATA_V1 adds the record versions and pads the structure to 48 bytes.

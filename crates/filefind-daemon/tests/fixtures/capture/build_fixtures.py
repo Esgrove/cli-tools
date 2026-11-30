@@ -33,6 +33,8 @@ from ntfs_records import (
     USN_REASON_FILE_DELETE,
     USN_REASON_RENAME_NEW_NAME,
     USN_REASON_RENAME_OLD_NAME,
+    VERSION_2_MINIMUM_LENGTH,
+    VERSION_3_MINIMUM_LENGTH,
     UsnRecord,
     ancestors,
     capture_buffers,
@@ -70,6 +72,9 @@ HIGH_SURROGATES = range(0xD800, 0xDC00)
 LOW_SURROGATES = range(0xDC00, 0xE000)
 ASCII_END = 0x80
 SHORT_NAME_LENGTH = 12
+VERSION_3_MAJOR_VERSION = 3
+# Journal USNs advance by the on-disk V2 record size, which is 16 bytes shorter than an expanded V3 record.
+VERSION_3_HEADER_DELTA = VERSION_3_MINIMUM_LENGTH - VERSION_2_MINIMUM_LENGTH
 
 
 def has_unpaired_surrogate(units: tuple[int, ...]) -> bool:
@@ -147,7 +152,10 @@ def pack_records(
 
 def next_usn_header(record: UsnRecord) -> bytes:
     """The journal read header after `record`: the USN of the record that would follow it."""
-    return struct.pack("<q", record.usn + record.length)
+    stored_length = (
+        record.length - VERSION_3_HEADER_DELTA if record.major_version == VERSION_3_MAJOR_VERSION else record.length
+    )
+    return struct.pack("<q", record.usn + stored_length)
 
 
 def next_reference_header(record: UsnRecord) -> bytes:
