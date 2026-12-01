@@ -2354,3 +2354,39 @@ mod test_space_grouped_thousand_sums {
         assert_f64_eq(items[1].sum, -1_234_567.89);
     }
 }
+
+#[cfg(test)]
+mod test_visa_item_equality {
+    use super::*;
+
+    #[test]
+    fn partial_eq_compares_date_name_and_sum() {
+        let base = VisaItem {
+            date: Date::constant(2025, 3, 10),
+            name: "STORE".to_string(),
+            sum: 12.50,
+        };
+        assert_eq!(base, base.clone());
+        assert_ne!(
+            base,
+            VisaItem {
+                date: Date::constant(2025, 3, 11),
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base,
+            VisaItem {
+                name: "OTHER".to_string(),
+                ..base.clone()
+            }
+        );
+        assert_ne!(
+            base,
+            VisaItem {
+                sum: 99.0,
+                ..base.clone()
+            }
+        );
+    }
+}
