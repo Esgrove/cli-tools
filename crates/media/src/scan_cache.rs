@@ -1305,3 +1305,142 @@ mod test_scan_cache_bugfixes {
         );
     }
 }
+
+#[cfg(test)]
+mod test_scan_cache_mutation_gaps {
+    use super::*;
+
+    fn sample_cached_video() -> CachedVideoInfo {
+        CachedVideoInfo {
+            size_bytes: 1000,
+            modified_time_ns: 500,
+            width: 1920,
+            height: 1080,
+            coded_width: 1920,
+            coded_height: 1080,
+            rotation: 0,
+            duration: 120.0,
+            codec: "hevc".to_string(),
+            bitrate_kbps: 8000,
+            frames_per_second: 24.0,
+            bit_depth: 10,
+        }
+    }
+
+    #[test]
+    fn cached_hash_and_video_freshness_completeness_and_conversion_check_all_fields() {
+        let hash = CachedFileHash {
+            size_bytes: 100,
+            modified_time_ns: 200,
+            blake3_hash: "abc".to_string(),
+        };
+        assert!(hash.is_current(100, 200));
+        assert!(!hash.is_current(101, 200));
+        assert!(!hash.is_current(100, 201));
+
+        let valid = sample_cached_video();
+        let fp = FileFingerprint {
+            size_bytes: 1000,
+            modified_time_ns: 500,
+        };
+        assert!(valid.is_current(&fp));
+        assert!(!valid.is_current(&FileFingerprint {
+            size_bytes: 999,
+            modified_time_ns: 500,
+        }));
+        assert!(!valid.is_current(&FileFingerprint {
+            size_bytes: 1000,
+            modified_time_ns: 501,
+        }));
+        let zero_mtime = CachedVideoInfo {
+            modified_time_ns: 0,
+            ..valid.clone()
+        };
+        assert!(!zero_mtime.is_current(&FileFingerprint {
+            size_bytes: 1000,
+            modified_time_ns: 0,
+        }));
+
+        assert!(valid.has_complete_video_metadata());
+        for incomplete in [
+            CachedVideoInfo {
+                codec: String::new(),
+                ..valid.clone()
+            },
+            CachedVideoInfo {
+                bitrate_kbps: 0,
+                ..valid.clone()
+            },
+            CachedVideoInfo {
+                duration: 0.0,
+                ..valid.clone()
+            },
+            CachedVideoInfo {
+                width: 0,
+                ..valid.clone()
+            },
+            CachedVideoInfo {
+                height: 0,
+                ..valid.clone()
+            },
+            CachedVideoInfo {
+                bit_depth: 7,
+                ..valid.clone()
+            },
+            CachedVideoInfo {
+                frames_per_second: 0.0,
+                ..valid.clone()
+            },
+        ] {
+            assert!(!incomplete.has_complete_video_metadata(), "{incomplete:?}");
+        }
+
+        let converted = valid.to_video_info();
+        assert_eq!(converted.resolution, Some(Resolution::new(1920, 1080)));
+        assert_eq!(converted.coded_resolution, Some(Resolution::new(1920, 1080)));
+        assert_eq!(converted.duration, Some(120.0));
+        assert_eq!(converted.codec.as_deref(), Some("hevc"));
+        assert_eq!(converted.bitrate_kbps, Some(8000));
+        assert_eq!(converted.frames_per_second, Some(24.0));
+        assert_eq!(converted.bit_depth, Some(10));
+
+        let empty_fields = CachedVideoInfo {
+            size_bytes: 10,
+            modified_time_ns: 1,
+            width: 0,
+            height: 1080,
+            coded_width: 1920,
+            coded_height: 0,
+            rotation: 0,
+            duration: 0.0,
+            codec: String::new(),
+            bitrate_kbps: 0,
+            frames_per_second: 0.0,
+            bit_depth: 0,
+        };
+        let converted_empty = empty_fields.to_video_info();
+        assert_eq!(converted_empty.resolution, None);
+        assert_eq!(converted_empty.coded_resolution, None);
+        assert_eq!(converted_empty.duration, None);
+        assert_eq!(converted_empty.codec, None);
+        assert_eq!(converted_empty.bitrate_kbps, None);
+        assert_eq!(converted_empty.frames_per_second, None);
+        assert_eq!(converted_empty.bit_depth, None);
+    }
+
+    #[test]
+    fn open_read_only_at_and_cache_stats_and_time_helpers_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("scan.db");
+        let mut cache = ScanCache::open_at(&db_path).unwrap();
+        let entry = sample_cached_video().to_video_info();
+        cache.batch_upsert(&[(Path::new("/videos/a.mp4"), &entry)]).unwrap();
+
+        let stats = cache.cache_stats().unwrap();
+        assert_eq!(stats.scanned_files_count, 1);
+
+        let ro = ScanCache::open_read_only_at(&db_path).unwrap().unwrap();
+        assert_eq!(ro.cache_stats().unwrap().scanned_files_count, 1);
+        assert!(unix_now_secs() > 1_700_000_000);
+    }
+}

@@ -202,6 +202,7 @@ mod test_require_media_tool {
         let directory = tempfile::tempdir().unwrap();
 
         assert_eq!(find_media_tool_in("ffprobe", directory.path().as_os_str()), None);
+        assert!(require_media_tool("cli_tools_nonexistent_media_binary_xyz").is_err());
     }
 
     #[cfg(windows)]
