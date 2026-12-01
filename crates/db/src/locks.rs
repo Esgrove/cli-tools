@@ -1080,3 +1080,93 @@ mod test_lock_path_normalization {
         );
     }
 }
+
+#[cfg(test)]
+mod test_locks_mutation_gaps {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn guard_paths_explicit_release_ttl_clamping_live_listing_and_release_all() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("locks.db");
+        let file_a = dir.path().join("a.mp4");
+        let file_b = dir.path().join("b.mp4");
+
+        let clamped_zero = ActiveLockStore::open_at(db_path.clone(), "tool")
+            .unwrap()
+            .with_ttl_secs(0);
+        assert_eq!(clamped_zero.ttl_secs, 1);
+        let clamped_one = ActiveLockStore::open_at(db_path.clone(), "tool")
+            .unwrap()
+            .with_ttl_secs(1);
+        assert_eq!(clamped_one.ttl_secs, 1);
+        let store = ActiveLockStore::open_at(db_path, "tool").unwrap().with_ttl_secs(60);
+        assert_eq!(store.ttl_secs, 60);
+
+        let AcquireOutcome::Acquired(guard) = store.try_acquire(&[file_a.clone(), file_b.clone()], "convert").unwrap()
+        else {
+            panic!("expected lock acquisition");
+        };
+        assert_eq!(guard.locked_paths().len(), 2);
+        assert_eq!(store.list_live_locks().unwrap().len(), 2);
+
+        // Explicit release drops rows immediately before Drop runs.
+        guard.release();
+        assert_eq!(store.list_live_locks().unwrap().len(), 0);
+
+        // Reacquire two locks and release them via `release_all_owned`.
+        let AcquireOutcome::Acquired(guard_two) = store.try_acquire(&[file_a, file_b], "convert").unwrap() else {
+            panic!("expected second lock acquisition");
+        };
+        assert_eq!(store.release_all_owned().unwrap(), 2);
+        assert_eq!(store.list_live_locks().unwrap().len(), 0);
+        drop(guard_two);
+    }
+
+    #[test]
+    fn heartbeat_refresh_remote_host_liveness_and_time_helpers_work() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("hb.db");
+        let target = dir.path().join("clip.mp4");
+
+        assert!(unix_now_secs() > 1_700_000_000);
+        let host = current_hostname();
+        assert_ne!(host, "");
+
+        let store = ActiveLockStore::open_at(db_path.clone(), "tool")
+            .unwrap()
+            .with_ttl_secs(10);
+        let AcquireOutcome::Acquired(guard) = store.try_acquire(std::slice::from_ref(&target), "convert").unwrap()
+        else {
+            panic!("expected lock");
+        };
+        let key = normalize_lock_path(&target);
+        let old_now = unix_now_secs() - 500;
+        let conn = sqlite::open_at(&db_path).unwrap();
+        conn.execute(
+            "UPDATE active_locks SET heartbeat_at = ?1, expires_at = ?2 WHERE canonical_path = ?3",
+            rusqlite::params![old_now, old_now + 10, key],
+        )
+        .unwrap();
+
+        refresh_heartbeat(&db_path, store.owner_id(), guard.locked_paths(), 120).unwrap();
+        let refreshed = query_lock(&conn, &key).unwrap().unwrap();
+        assert!(refreshed.expires_at > unix_now_secs());
+        drop(guard);
+
+        // A lock owned by another host stays live while unexpired even if its PID is dead locally.
+        let remote = LockInfo {
+            canonical_path: key,
+            owner_id: "remote-owner".to_string(),
+            tool: "vconvert".to_string(),
+            operation: "convert".to_string(),
+            pid: u32::MAX,
+            hostname: format!("{host}-other"),
+            started_at: unix_now_secs(),
+            heartbeat_at: unix_now_secs(),
+            expires_at: unix_now_secs() + 60,
+        };
+        assert!(is_lock_live(&remote, unix_now_secs(), &host));
+    }
+}

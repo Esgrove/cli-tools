@@ -559,3 +559,34 @@ mod test_database_path_isolation {
         ));
     }
 }
+
+#[cfg(test)]
+mod test_sqlite_mutation_gaps {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn column_helpers_detect_add_and_propagate_non_duplicate_errors() {
+        let dir = TempDir::new().unwrap();
+        let nested_db = dir.path().join("deep/nested/dir/test.db");
+        let mut connection = open_at(&nested_db).unwrap();
+        assert!(nested_db.parent().unwrap().is_dir());
+
+        connection
+            .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", [])
+            .unwrap();
+        assert!(column_exists(&connection, "main", "items", "name").unwrap());
+        assert!(!column_exists(&connection, "main", "items", "extra").unwrap());
+
+        let transaction = connection.transaction().unwrap();
+        add_column_if_missing(&transaction, "items", "extra", "INTEGER DEFAULT 0").unwrap();
+        // Calling a second time is an idempotent no-op.
+        add_column_if_missing(&transaction, "items", "extra", "INTEGER DEFAULT 0").unwrap();
+        // Non-duplicate ALTER TABLE errors (such as missing table) must propagate.
+        assert!(add_column_if_missing(&transaction, "no_such_table", "col", "TEXT").is_err());
+        transaction.commit().unwrap();
+
+        assert!(column_exists(&connection, "main", "items", "extra").unwrap());
+        assert!(current_process_is_workspace_test());
+    }
+}
