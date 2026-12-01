@@ -1586,3 +1586,243 @@ mod test_triple_quote_closers {
         );
     }
 }
+
+#[cfg(test)]
+mod test_scanner_mutation_gaps {
+    use super::super::file_kind::FileKind;
+    use super::super::string_syntax::string_syntax;
+    use super::*;
+
+    #[test]
+    fn csharp_verbatim_strings_handle_doubled_quotes_and_interpolation() {
+        let syntax = string_syntax(FileKind::CSharp).unwrap();
+        // Multiline verbatim string with doubled quote and comment-like text inside.
+        let line1 = scan_line(
+            "var text = @\"hello \"\"world\"\" // not comment",
+            ScanState::Normal,
+            &syntax,
+        );
+        assert_eq!(line1.state, ScanState::InVerbatimString { interpolated: false });
+        assert_eq!(line1.comment_start, None);
+        let line2 = scan_line("still \"\"quoted\"\" here\"; // real comment", line1.state, &syntax);
+        assert_eq!(line2.state, ScanState::Normal);
+        assert!(line2.comment_start.is_some());
+
+        // Interpolated verbatim string handles escaped `{{` and marks single `{` as uncertain.
+        let interp_open = scan_line(
+            "var s = $@\"literal {{braces}} // still text",
+            ScanState::Normal,
+            &syntax,
+        );
+        assert_eq!(interp_open.state, ScanState::InVerbatimString { interpolated: true });
+        let interp_cont = scan_line("more {{escaped}} text\"; // comment", interp_open.state, &syntax);
+        assert_eq!(interp_cont.state, ScanState::Normal);
+        assert!(interp_cont.comment_start.is_some());
+
+        let interp_uncertain = scan_line("var u = @$\"value {name}\"; // comment", ScanState::Normal, &syntax);
+        assert_eq!(interp_uncertain.state, ScanState::Uncertain);
+
+        // Non-quote after `$@` does not open a verbatim string.
+        let mut buffer = Vec::new();
+        let chars = LineChars::new("var x = $@foo; // comment", &mut buffer);
+        assert_eq!(match_csharp_verbatim_start(chars, 8), None);
+    }
+
+    #[test]
+    fn ruby_percent_literals_distinguish_delimiters_and_modulo() {
+        let syntax = string_syntax(FileKind::Ruby).unwrap();
+        for (source, expected_comment) in [
+            ("text = %q(hello \\) # not comment) # real", true),
+            ("items = %w[one [two] # not] # real", true),
+            ("html = %Q<tag <inner> # not> # real", true),
+            ("bare = %(hello # not) # real", true),
+            ("value = total %(count) # real", true),
+        ] {
+            let result = scan_line(source, ScanState::Normal, &syntax);
+            assert_eq!(result.state, ScanState::Normal, "{source}");
+            assert_eq!(result.comment_start.is_some(), expected_comment, "{source}");
+        }
+
+        // Bare `%(...)` after an identifier is modulo, not a percent literal.
+        let modulo = scan_line("total %(count) # comment", ScanState::Normal, &syntax);
+        assert_eq!(modulo.state, ScanState::Normal);
+        assert!(modulo.comment_start.is_some());
+        let modulo_unclosed = scan_line("total %(count # comment", ScanState::Normal, &syntax);
+        assert_eq!(modulo_unclosed.state, ScanState::Normal);
+        assert!(modulo_unclosed.comment_start.is_some());
+    }
+
+    #[test]
+    fn line_continuation_backslash_and_escaped_single_quote_strings() {
+        let mut buffer = Vec::new();
+        assert!(!ends_with_unescaped_backslash(LineChars::new("plain", &mut buffer)));
+        assert!(ends_with_unescaped_backslash(LineChars::new("line\\", &mut buffer)));
+        assert!(!ends_with_unescaped_backslash(LineChars::new("line\\\\", &mut buffer)));
+        assert!(ends_with_unescaped_backslash(LineChars::new("line\\\\\\", &mut buffer)));
+
+        // C line-continuation string continues into InString('"') when ending with unescaped backslash.
+        let c_syntax = string_syntax(FileKind::CLike).unwrap();
+        let continued = scan_line("const char *s = \"hello \\", ScanState::Normal, &c_syntax);
+        assert_eq!(continued.state, ScanState::InString('"'));
+        let closed = scan_line("world\"; // comment", continued.state, &c_syntax);
+        assert_eq!(closed.state, ScanState::Normal);
+        assert!(closed.comment_start.is_some());
+
+        // Without trailing backslash, an unclosed C string is uncertain instead of InString.
+        let unclosed = scan_line("const char *s = \"hello", ScanState::Normal, &c_syntax);
+        assert!(unclosed.uncertain);
+
+        // Shell `$'...'` multiline escaped single-quote string.
+        let sh_syntax = string_syntax(FileKind::Shell).unwrap();
+        let sh_open = scan_line("msg=$'hello \\'world # not comment", ScanState::Normal, &sh_syntax);
+        assert_eq!(sh_open.state, ScanState::InEscapedString);
+        let sh_close = scan_line("still \\'inside\\' end' # real", sh_open.state, &sh_syntax);
+        assert_eq!(sh_close.state, ScanState::Normal);
+        assert!(sh_close.comment_start.is_some());
+
+        // Shell `<<<` herestring does not open a heredoc.
+        let herestring = scan_line("cat <<< \"word\" # real comment", ScanState::Normal, &sh_syntax);
+        assert_eq!(herestring.state, ScanState::Normal);
+        assert!(herestring.comment_start.is_some());
+    }
+
+    #[test]
+    fn python_format_strings_handle_escapes_braces_brackets_and_nested_quotes() {
+        let py_syntax = string_syntax(FileKind::Python).unwrap();
+        for source in [
+            r#"x = f"escaped \" quote {{literal}} # not" # real"#,
+            r#"x = f"nested {data['#key']} and {(1 + 2)} and {[3]}" # real"#,
+            r#"x = rf"inner {f'deep # {value}'} tail" # real"#,
+            r#"x = f"dict {{'a': 1}} {items[0]} # not" # real"#,
+        ] {
+            let result = scan_line(source, ScanState::Normal, &py_syntax);
+            assert_eq!(result.state, ScanState::Normal, "{source}");
+            assert!(result.comment_start.is_some(), "{source}");
+            assert!(
+                source
+                    .get(result.comment_start.unwrap()..)
+                    .is_some_and(|rest| rest.starts_with("# real")),
+                "{source} -> {:?}",
+                result.comment_start
+            );
+        }
+
+        // Prefix checks reject identifiers ending in `f` and accept `rf` / `Fr`.
+        let mut buffer = Vec::new();
+        assert!(!has_format_string_prefix(LineChars::new("elf\"x\"", &mut buffer), 3));
+        assert!(!has_format_string_prefix(LineChars::new("b\"x\"", &mut buffer), 1));
+        assert!(has_format_string_prefix(LineChars::new("rf\"x\"", &mut buffer), 2));
+        assert!(has_format_string_prefix(LineChars::new("x = Fr\"x\"", &mut buffer), 6));
+    }
+
+    #[test]
+    fn javascript_template_frames_handle_nested_braces_comments_quotes_and_regex() {
+        let js_syntax = string_syntax(FileKind::JavaScript).unwrap();
+        // Multiline template with escaped backtick, nested expression braces, quotes, and block comment.
+        let open = scan_line(
+            "const s = `escaped \\` ${foo({ a: \"}\", b: '\\'' /* } */",
+            ScanState::Normal,
+            &js_syntax,
+        );
+        assert!(matches!(open.state, ScanState::InTemplateFrames(_)));
+        let mid = scan_line(
+            "still in block */ + /}/g.source // } line comment",
+            open.state,
+            &js_syntax,
+        );
+        assert!(matches!(mid.state, ScanState::InTemplateFrames(_)));
+        let close = scan_line("})} end`; // real comment", mid.state, &js_syntax);
+        assert_eq!(close.state, ScanState::Normal);
+        assert!(close.comment_start.is_some());
+
+        // Single-line template with nested template inside interpolation.
+        let nested = scan_line(
+            "const t = `a ${`inner \\` ${1}`} b`; // real",
+            ScanState::Normal,
+            &js_syntax,
+        );
+        assert_eq!(nested.state, ScanState::Normal);
+        assert!(nested.comment_start.is_some());
+    }
+
+    #[test]
+    fn cpp_raw_sql_dollar_lua_bracket_and_rust_raw_literal_openers() {
+        let mut buffer = Vec::new();
+
+        // C++ raw string openers with encoding prefixes and delimiter validation.
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("u8R\"tag(body)tag\"", &mut buffer), 2),
+            Some((8, ")tag\"".to_string()))
+        );
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("LR\"(body)\"", &mut buffer), 1),
+            Some((4, ")\"".to_string()))
+        );
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("fooR\"(body)\"", &mut buffer), 3),
+            None
+        );
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("R\"bad space(x)\"", &mut buffer), 0),
+            None
+        );
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("R\"bad)paren(x)\"", &mut buffer), 0),
+            None
+        );
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("R\"bad\\slash(x)\"", &mut buffer), 0),
+            None
+        );
+        assert_eq!(
+            match_cpp_raw_string_start(LineChars::new("R\"seventeen_chars_x(x)\"", &mut buffer), 0),
+            None
+        );
+
+        // SQL dollar-quoted strings.
+        assert_eq!(
+            match_dollar_quote_start(LineChars::new("SELECT $$body$$", &mut buffer), 7),
+            Some((9, "$$".to_string()))
+        );
+        assert_eq!(
+            match_dollar_quote_start(LineChars::new("SELECT $tag_1$body$tag_1$", &mut buffer), 7),
+            Some((14, "$tag_1$".to_string()))
+        );
+        assert_eq!(
+            match_dollar_quote_start(LineChars::new("SELECT $1bad$", &mut buffer), 7),
+            None
+        );
+        assert_eq!(
+            match_dollar_quote_start(LineChars::new("SELECT $bad-tag$", &mut buffer), 7),
+            None
+        );
+
+        // Lua long bracket strings.
+        assert_eq!(
+            match_bracket_string_start(LineChars::new("x = [[hello]]", &mut buffer), 4),
+            Some((6, "]]".to_string()))
+        );
+        assert_eq!(
+            match_bracket_string_start(LineChars::new("x = [==[hello]==]", &mut buffer), 4),
+            Some((8, "]==]".to_string()))
+        );
+        assert_eq!(
+            match_bracket_string_start(LineChars::new("x = [==x", &mut buffer), 4),
+            None
+        );
+
+        // Rust char literals and raw string openers.
+        assert_eq!(skip_char_literal(LineChars::new("'a'", &mut buffer), 0), 3);
+        assert_eq!(skip_char_literal(LineChars::new(r"'\''", &mut buffer), 0), 4);
+        assert_eq!(skip_char_literal(LineChars::new(r"'\u{1F600}'", &mut buffer), 0), 11);
+        assert_eq!(skip_char_literal(LineChars::new("'lifetime", &mut buffer), 0), 1);
+
+        assert!(is_raw_string_start(LineChars::new("r\"a\"", &mut buffer), 0));
+        assert!(is_raw_string_start(LineChars::new("r##\"a\"##", &mut buffer), 0));
+        assert!(is_raw_string_start(LineChars::new("br#\"a\"#", &mut buffer), 1));
+        assert!(is_raw_string_start(LineChars::new("cr#\"a\"#", &mut buffer), 1));
+        assert!(!is_raw_string_start(LineChars::new("foo_r#\"a\"#", &mut buffer), 4));
+        assert!(!is_raw_string_start(LineChars::new("bar#\"a\"#", &mut buffer), 2));
+        assert!(!is_raw_string_start(LineChars::new("r#x", &mut buffer), 0));
+    }
+}

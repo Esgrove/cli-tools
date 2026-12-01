@@ -258,3 +258,17 @@ mod test_fixture_coverage {
         assert_fixture_lines_start_with(CODE_KEYWORDS, "CODE_KEYWORDS");
     }
 }
+
+#[cfg(test)]
+mod test_looks_like_code_operators {
+    use super::*;
+
+    #[test]
+    fn standalone_assignment_and_logical_operators_mark_code() {
+        assert!(looks_like_code("alpha = beta"));
+        assert!(looks_like_code("alpha && beta"));
+        assert!(looks_like_code("alpha || beta"));
+        assert!(!chains_keyword_statements("return value"));
+        assert!(!chains_keyword_statements("Return value; return other"));
+    }
+}

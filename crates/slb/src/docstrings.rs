@@ -712,3 +712,35 @@ mod test_docstring_openers {
         }
     }
 }
+
+#[cfg(test)]
+mod test_docstring_mutation_gaps {
+    use super::*;
+    use crate::comments::scan_lines;
+
+    #[test]
+    fn strip_python_comment_treats_shebang_only_on_line_zero() {
+        let lines = ["#!/usr/bin/env python3", "x = 1 # comment"];
+        let scan = scan_lines(&lines, FileKind::Python);
+        assert_eq!(strip_python_comment(lines[0], 0, &scan), "");
+        assert_eq!(strip_python_comment(lines[1], 1, &scan), "x = 1");
+        assert!(!may_open_docstring("value = 42"));
+    }
+
+    #[test]
+    fn collapses_to_one_line_enforces_exact_max_width_including_quotes() {
+        // 4 indent + 3 opening + 12 text + 3 closing = 22 columns.
+        let lines = ["def f():", "    \"\"\"", "    Short prose.", "    \"\"\""];
+        let docstring = Docstring::at(&lines, 1).unwrap();
+        assert!(collapses_to_one_line(
+            &lines,
+            &docstring,
+            &FormatOptions::with_width(22)
+        ));
+        assert!(!collapses_to_one_line(
+            &lines,
+            &docstring,
+            &FormatOptions::with_width(21)
+        ));
+    }
+}
