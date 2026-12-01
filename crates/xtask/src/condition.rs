@@ -395,4 +395,9 @@ mod test_condition_properties {
         let parentheses = format!("{}ci{}", "(".repeat(half), ")".repeat(half));
         assert!(Condition::parse(&parentheses).is_ok());
     }
+
+    #[test]
+    fn rejects_unexpected_punctuation_in_condition() {
+        assert!(Condition::parse("ci && @flag").is_err());
+    }
 }

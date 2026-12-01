@@ -956,3 +956,104 @@ path = "../app"
         );
     }
 }
+
+#[cfg(test)]
+mod test_semver_comparator_matching {
+    use super::*;
+
+    fn version(text: &str) -> Version {
+        Version::parse(text).unwrap()
+    }
+
+    #[test]
+    fn requirement_matching_covers_all_comparator_operators_and_boundaries() {
+        // Exact (`=`)
+        assert!(requirement_matches_version("=1.2.3", &version("1.2.3")));
+        assert!(!requirement_matches_version("=1.2.3", &version("1.2.4")));
+        assert!(!requirement_matches_version("=1.2", &version("1.3.0")));
+        assert!(!requirement_matches_version("=1", &version("2.0.0")));
+
+        // Greater (`>`)
+        assert!(requirement_matches_version(">1.2.3", &version("2.0.0")));
+        assert!(!requirement_matches_version(">1.2.3", &version("0.9.9")));
+        assert!(requirement_matches_version(">1.2.3", &version("1.3.0")));
+        assert!(!requirement_matches_version(">1.2.3", &version("1.1.9")));
+        assert!(requirement_matches_version(">1.2.3", &version("1.2.4")));
+        assert!(!requirement_matches_version(">1.2.3", &version("1.2.3")));
+        assert!(!requirement_matches_version(">1.2.3", &version("1.2.2")));
+
+        // GreaterEq (`>=`)
+        assert!(requirement_matches_version(">=1.2.3", &version("1.2.3")));
+        assert!(!requirement_matches_version(">=1.2.3", &version("1.2.2")));
+
+        // Less (`<`)
+        assert!(requirement_matches_version("<2.0.0", &version("1.9.9")));
+        assert!(!requirement_matches_version("<2.0.0", &version("3.0.0")));
+        assert!(requirement_matches_version("<1.2.3", &version("1.1.9")));
+        assert!(!requirement_matches_version("<1.2.3", &version("1.3.0")));
+        assert!(requirement_matches_version("<1.2.3", &version("1.2.2")));
+        assert!(!requirement_matches_version("<1.2.3", &version("1.2.3")));
+        assert!(!requirement_matches_version("<1.2.3", &version("1.2.4")));
+
+        // LessEq (`<=`)
+        assert!(requirement_matches_version("<=1.2.3", &version("0.9.0")));
+        assert!(!requirement_matches_version("<=1.2.3", &version("2.0.0")));
+        assert!(requirement_matches_version("<=1.2.3", &version("1.1.9")));
+        assert!(!requirement_matches_version("<=1.2.3", &version("1.3.0")));
+        assert!(requirement_matches_version("<=1.2.3", &version("1.2.3")));
+        assert!(requirement_matches_version("<=1.2.3", &version("1.2.2")));
+        assert!(!requirement_matches_version("<=1.2.3", &version("1.2.4")));
+        assert!(requirement_matches_version("<=1", &version("1.9.9")));
+        assert!(requirement_matches_version("<=1.2", &version("1.2.9")));
+
+        // Tilde (`~`)
+        assert!(requirement_matches_version("~1.2.3", &version("1.2.9")));
+        assert!(!requirement_matches_version("~1.2.3", &version("1.3.0")));
+        assert!(!requirement_matches_version("~1.2.3", &version("2.2.3")));
+        assert!(!requirement_matches_version("~1.2.3", &version("1.2.2")));
+        assert!(requirement_matches_version("~1", &version("1.5.0")));
+        assert!(!requirement_matches_version("~1", &version("2.0.0")));
+
+        // Caret (`^`) across major > 0, 0.minor > 0, and 0.0.patch
+        assert!(requirement_matches_version("^1.2.3", &version("1.9.0")));
+        assert!(!requirement_matches_version("^1.2.3", &version("2.0.0")));
+        assert!(!requirement_matches_version("^1.2.3", &version("1.2.2")));
+        assert!(requirement_matches_version("^0.2.3", &version("0.2.9")));
+        assert!(!requirement_matches_version("^0.2.3", &version("0.3.0")));
+        assert!(!requirement_matches_version("^0.2.3", &version("1.2.3")));
+        assert!(requirement_matches_version("^0.0.3", &version("0.0.3")));
+        assert!(!requirement_matches_version("^0.0.3", &version("0.0.4")));
+        assert!(!requirement_matches_version("^0.0.3", &version("0.1.3")));
+        assert!(!requirement_matches_version("^0.0.3", &version("1.0.3")));
+        assert!(requirement_matches_version("^0", &version("0.9.9")));
+        assert!(!requirement_matches_version("^0", &version("1.0.0")));
+
+        // Pre-release matching requires same major.minor.patch with a pre-release comparator.
+        assert!(requirement_matches_version("^1.2.3-alpha.1", &version("1.2.3-alpha.2")));
+        assert!(!requirement_matches_version("^1.2.3", &version("1.2.3-alpha.1")));
+        assert!(!requirement_matches_version(
+            "^1.2.3-alpha.1",
+            &version("1.2.4-alpha.1")
+        ));
+        assert!(!requirement_matches_version(
+            "^1.2.3-alpha.1",
+            &version("1.3.3-alpha.1")
+        ));
+        assert!(!requirement_matches_version(
+            "^1.2.3-alpha.1",
+            &version("2.2.3-alpha.1")
+        ));
+
+        // Malformed four-component requirement is rejected.
+        assert!(!requirement_matches_version("1.2.3.4", &version("1.2.3")));
+    }
+
+    #[test]
+    fn inherits_workspace_version_is_false_for_explicit_package_version() {
+        let explicit: DocumentMut = "[package]\nname = \"a\"\nversion = \"1.0.0\"\n".parse().unwrap();
+        assert!(!inherits_workspace_version(&explicit["package"]["version"]));
+
+        let inherited: DocumentMut = "[package]\nname = \"a\"\nversion.workspace = true\n".parse().unwrap();
+        assert!(inherits_workspace_version(&inherited["package"]["version"]));
+    }
+}
