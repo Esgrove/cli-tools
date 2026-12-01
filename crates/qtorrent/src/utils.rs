@@ -1425,3 +1425,15 @@ mod test_suggested_name_raw_single_file {
         assert_eq!(info.suggested_name_raw(&[]), "Show.Name.MP4");
     }
 }
+
+#[cfg(test)]
+mod test_utils_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn skip_string_sequence_stops_only_on_st_or_bel_not_lone_escape_or_backslash() {
+        let mut chars = "payload\\still\x1bxstill\x1b\\after".chars();
+        skip_string_sequence(&mut chars);
+        assert_eq!(chars.as_str(), "after");
+    }
+}
