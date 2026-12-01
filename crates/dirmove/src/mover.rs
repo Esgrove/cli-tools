@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use cli_tools_common::{TargetReservations, path_to_filename_string, unique_sibling_path};
@@ -408,7 +410,6 @@ fn move_single_file(
 /// Check if `path` is a symbolic link that Windows created as a directory link.
 #[cfg(windows)]
 fn is_directory_symlink(path: &Path) -> bool {
-    use std::os::windows::fs::FileTypeExt;
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink_dir())
 }
 
@@ -838,6 +839,11 @@ mod test_move_helpers {
 
 #[cfg(test)]
 mod test_move_files {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use super::test_observer::EventRecorder;
     use super::*;
 
@@ -1034,9 +1040,6 @@ mod test_move_files {
     #[cfg(unix)]
     #[test]
     fn a_file_name_that_is_not_utf8_is_sanitized() -> anyhow::Result<()> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let temp_directory = tempfile::TempDir::new()?;
         let input = temp_directory.path().join("input");
         let output = temp_directory.path().join("output");
@@ -1057,9 +1060,6 @@ mod test_move_files {
     #[cfg(unix)]
     #[test]
     fn names_that_sanitize_alike_never_overwrite_each_other() -> anyhow::Result<()> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let temp_directory = tempfile::TempDir::new()?;
         let input = temp_directory.path().join("input");
         let output = temp_directory.path().join("output");

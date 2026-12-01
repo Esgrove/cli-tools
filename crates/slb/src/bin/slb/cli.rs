@@ -780,6 +780,9 @@ mod test_width_resolution {
 
 #[cfg(test)]
 mod test_run {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use super::test_helpers::*;
     use super::*;
 
@@ -850,8 +853,6 @@ mod test_run {
     #[cfg(unix)]
     #[test]
     fn unreadable_file_returns_failure_exit_code() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::TempDir::new().expect("temp dir");
         let path = directory.path().join("unreadable.md");
         fs::write(&path, "Some prose. Another sentence.\n").expect("write");

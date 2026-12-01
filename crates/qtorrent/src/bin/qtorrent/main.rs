@@ -196,11 +196,13 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod cli_args_tests {
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
     use super::*;
 
     #[test]
     fn the_command_definition_is_valid() {
-        use clap::CommandFactory;
         QtorrentArgs::command().debug_assert();
     }
 
@@ -517,8 +519,6 @@ mod cli_args_tests {
 
     #[test]
     fn parses_completion_with_install() {
-        use clap_complete::Shell;
-
         let args = QtorrentArgs::try_parse_from(["test", "completion", "bash", "-I"]).expect("should parse");
         match args.command {
             Some(Command::Completion(CompletionArgs { shell, install })) => {

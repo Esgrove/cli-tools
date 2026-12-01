@@ -304,6 +304,10 @@ mod test_merge_indices_into_groups {
 
 #[cfg(test)]
 mod test_find_duplicates {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 
     use super::*;
@@ -378,9 +382,6 @@ mod test_find_duplicates {
     #[cfg(unix)]
     #[test]
     fn distinct_non_utf8_names_do_not_collapse_into_duplicates() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let first = DupeFileInfo::new(
             std::path::PathBuf::from(OsStr::from_bytes(b"/dir/clip_\xff.mp4")),
             "mp4".to_string(),

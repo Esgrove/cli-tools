@@ -893,6 +893,15 @@ mod test_scan_cache_open {
 
 #[cfg(test)]
 mod test_scan_cache_upsert {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(windows)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+
     use super::*;
 
     fn full_video_info() -> VideoInfo {
@@ -1114,9 +1123,6 @@ mod test_scan_cache_upsert {
     #[cfg(windows)]
     #[test]
     fn skips_paths_with_unpaired_surrogates_to_avoid_cache_key_collisions() {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-
         let wide = |surrogate: u16| {
             let mut units: Vec<u16> = r"C:\videos\clip_".encode_utf16().collect();
             units.push(surrogate);
@@ -1141,9 +1147,6 @@ mod test_scan_cache_upsert {
     #[cfg(unix)]
     #[test]
     fn skips_non_utf8_paths_to_avoid_cache_key_collisions() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let mut cache = ScanCache::open_in_memory().unwrap();
         let first = Path::new(OsStr::from_bytes(b"/videos/clip_\xff.mp4"));
         let second = Path::new(OsStr::from_bytes(b"/videos/clip_\xfe.mp4"));

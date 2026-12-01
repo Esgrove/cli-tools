@@ -617,11 +617,6 @@ mod test_add_workflow {
 
     #[tokio::test]
     async fn identical_hashes_are_only_submitted_once_per_run() -> Result<()> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
         let directory = TorrentDirectory::new();
         let second_path = directory.root.join("Other.Name.torrent");
         std::fs::copy(&directory.torrent_path, &second_path)?;

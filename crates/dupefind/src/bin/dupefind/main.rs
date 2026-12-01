@@ -97,11 +97,12 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod cli_args_tests {
+    use clap::CommandFactory;
+
     use super::*;
 
     #[test]
     fn the_command_definition_is_valid() {
-        use clap::CommandFactory;
         Args::command().debug_assert();
     }
 

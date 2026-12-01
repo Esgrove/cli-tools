@@ -3,10 +3,19 @@
 //! The fake tools are put first on the child process `PATH` and `HOME` points at a temporary directory,
 //! so the tests never touch real media, the user config, or the user database.
 use std::fs;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::process::{Command, Output};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::time::Duration;
 
 use cli_tools_common::test_support::{fake_tool, unstartable_tool};
+use filefind_common::test_support::IndexFixture;
 use tempfile::TempDir;
 
 /// Fake `ffprobe` that reports HEVC for files containing "hevc" and fails for empty files.
@@ -448,11 +457,6 @@ fn opt_in_duplicate_deletion_accepts_a_closely_matching_duration_and_refuses_tru
 #[cfg(unix)]
 #[test]
 fn forced_abort_during_retry_leaves_pending_work_retryable() {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
     let sandbox = Sandbox::new(
         r#"#!/bin/sh
 for argument; do last=$argument; done
@@ -514,8 +518,6 @@ exec /bin/sleep 15
 
 #[test]
 fn partial_success_flushes_filefind_index_changes_and_dryrun_leaves_index_unchanged() {
-    use filefind_common::test_support::IndexFixture;
-
     let sandbox = Sandbox::new(
         r#"#!/bin/sh
 for argument; do last=$argument; done

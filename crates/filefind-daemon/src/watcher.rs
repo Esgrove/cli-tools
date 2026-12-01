@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+#[cfg(all(test, windows))]
+use notify::EventKind;
+#[cfg(all(test, windows))]
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -501,9 +505,6 @@ pub fn replay_captured_events(
     debounce: Duration,
     rebase_path: impl Fn(&str) -> PathBuf,
 ) -> Vec<FileChangeEvent> {
-    use notify::EventKind;
-    use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
-
     let start = std::time::Instant::now();
     let mut pending_events = PendingEvents::new();
     let mut changes = Vec::new();

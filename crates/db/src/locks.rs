@@ -927,6 +927,15 @@ mod test_active_locks {
 
 #[cfg(test)]
 mod test_lock_path_normalization {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(windows)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+
     use super::*;
     use tempfile::TempDir;
 
@@ -1014,9 +1023,6 @@ mod test_lock_path_normalization {
     #[cfg(unix)]
     #[test]
     fn non_utf8_paths_encode_distinct_lock_keys() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let dir = TempDir::new().unwrap();
         let first = dir.path().join(OsStr::from_bytes(b"clip_\xff.mp4"));
         let second = dir.path().join(OsStr::from_bytes(b"clip_\xfe.mp4"));
@@ -1045,9 +1051,6 @@ mod test_lock_path_normalization {
     #[cfg(windows)]
     #[test]
     fn non_utf8_wide_paths_encode_distinct_lock_keys() {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-
         let dir = TempDir::new().unwrap();
         let make_wide = |surrogate: u16| {
             let mut units: Vec<u16> = "clip_".encode_utf16().collect();

@@ -4,6 +4,10 @@
 //! runs child processes in isolation, and validates muxed output.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -520,15 +524,9 @@ pub fn validate_mux_output(input: &Path, output: &Path, input_info: &VideoInfo) 
 /// Returns an error if the command cannot be started, is aborted, or cannot be waited on.
 pub fn run_command_isolated(command: &mut Command) -> std::io::Result<ExitStatus> {
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    command.process_group(0);
     let mut child = command.stdout(child_output()).stderr(child_output()).spawn()?;
     ACTIVE_COMMANDS.fetch_add(1, Ordering::SeqCst);
     let result = loop {
@@ -1423,7 +1421,7 @@ mod test_remux_command {
 
 #[cfg(test)]
 mod test_external_subtitle_maps {
-    use super::test_helpers::command_args;
+    use super::test_helpers::{command_args, has_arg_pair};
     use super::*;
 
     #[test]
@@ -1453,8 +1451,6 @@ mod test_external_subtitle_maps {
 
     #[test]
     fn videotoolbox_conversion_builds_hardware_accelerated_command() {
-        use super::test_helpers::has_arg_pair;
-
         let options = ConversionOptions::with_encoder(
             Path::new("-dash:clip.mkv"),
             Path::new("output.mp4"),

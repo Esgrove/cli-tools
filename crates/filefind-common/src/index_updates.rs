@@ -1299,7 +1299,11 @@ mod test_aliased_index_roots {
 
 #[cfg(test)]
 mod test_shared_scope_and_volumes {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
 
     use tempfile::TempDir;
 
@@ -1428,9 +1432,6 @@ mod test_shared_scope_and_volumes {
     #[cfg(unix)]
     #[test]
     fn skips_and_reports_non_utf8_paths_without_lossy_keys() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("root");
         fs::create_dir_all(&root).unwrap();

@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use cli_tools_db::sqlite;
 use cli_tools_media::scan_cache::is_definitively_missing;
 use rayon::prelude::*;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 use rusqlite::params;
 
 use super::{Database, file_modified_time_ns, unix_now_secs};
@@ -185,8 +187,6 @@ impl Database {
     /// Returns an error if the database operation fails.
     #[cfg(test)]
     pub fn find_scanned_file(&self, path: &Path, size_bytes: u64) -> Result<Option<VideoInfo>> {
-        use rusqlite::OptionalExtension;
-
         let path_str = path.to_string_lossy();
 
         let mut statement = self.connection.prepare(
