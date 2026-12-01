@@ -728,3 +728,47 @@ mod test_is_dockerfile {
         assert!(!is_dockerfile(Path::new("Cargo.toml")));
     }
 }
+
+#[cfg(test)]
+mod test_dockerfile_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn image_tag_equality_is_not_newer_and_escape_directives_respect_syntax_and_check() {
+        let tag = ImageTag::parse("1.94.0-slim");
+        assert!(!tag.is_newer_than(RustVersion::new(1, 94, 0)));
+        assert!(tag.is_newer_than(RustVersion::new(1, 93, 0)));
+
+        assert_eq!(
+            escape_character("# syntax=docker/dockerfile:1\n# escape=`\nFROM rust\n"),
+            '`'
+        );
+        assert_eq!(escape_character("# check=skip=all\n# escape=`\nFROM rust\n"), '`');
+        assert_eq!(escape_character("# unknown=value\n# escape=`\nFROM rust\n"), '\\');
+    }
+
+    #[test]
+    fn heredoc_parsing_handles_single_quote_backslashes_and_delimiter_escapes() {
+        // Backslash inside single quotes is literal, so `'\'` closes the single-quoted arg before `<<EOF`.
+        let heredocs = instruction_heredocs("RUN echo '\\' <<EOF");
+        assert_eq!(heredocs.len(), 1);
+        assert_eq!(heredocs[0].delimiter, "EOF");
+
+        assert_eq!(
+            heredoc_operand(r"<<\EOF").map(|doc| doc.delimiter),
+            Some("EOF".to_string())
+        );
+        assert_eq!(
+            heredoc_operand(r#"<<\"EOF\""#).map(|doc| doc.delimiter),
+            Some("\"EOF\"".to_string())
+        );
+        assert_eq!(
+            heredoc_operand(r#"<<"a\"b""#).map(|doc| doc.delimiter),
+            Some("a\"b".to_string())
+        );
+        assert_eq!(
+            heredoc_operand(r#"<<"a\nb""#).map(|doc| doc.delimiter),
+            Some(r"a\nb".to_string())
+        );
+    }
+}

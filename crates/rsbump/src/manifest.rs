@@ -437,3 +437,21 @@ mod test_has_workspace_table {
         assert!(!has_workspace_table("not toml ["));
     }
 }
+
+#[cfg(test)]
+mod test_manifest_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn resolve_toolchain_rejects_empty_prerelease_suffix_and_command_stdout_runs_rustc() {
+        let err = RustVersion::resolve_toolchain("rustc 1.94.0- (abcdef 2026-01-01)", || {
+            Ok("rustc 1.94.0 (abcdef 2026-01-01)".to_string())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Unexpected rustc"), "{err}");
+
+        let output = command_stdout("rustc", &["--version"]).unwrap();
+        assert!(output.starts_with("rustc "), "{output:?}");
+        assert!(command_stdout("rustc", &["--definitely-not-a-valid-flag"]).is_err());
+    }
+}
