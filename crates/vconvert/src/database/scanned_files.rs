@@ -524,3 +524,69 @@ mod test_group_paths_by_drive {
         assert_eq!(groups_map.get(r"\\server\share").expect("Expected UNC group").len(), 1);
     }
 }
+
+#[cfg(test)]
+mod test_scanned_files_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn cache_move_remove_and_file_hash_cleanup_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let mut db = Database::open_at(&db_path).unwrap();
+
+        let existing = dir.path().join("keep.mp4");
+        let moved_dest = dir.path().join("moved.mp4");
+        std::fs::write(&existing, "data").unwrap();
+
+        let info = VideoInfo {
+            codec: "hevc".to_string(),
+            bitrate_kbps: 5_000,
+            duration: 60.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            size_bytes: 4,
+            warning: None,
+        };
+        db.upsert_scanned_file(&existing, &info).unwrap();
+        db.move_cached_path(&existing, &moved_dest).unwrap();
+        let after_move = db.get_all_scanned_files().unwrap();
+        assert!(!after_move.contains_key(&existing.to_string_lossy().into_owned()));
+        assert!(after_move.contains_key(&moved_dest.to_string_lossy().into_owned()));
+
+        db.remove_cached_path(&moved_dest).unwrap();
+        let after_remove = db.get_all_scanned_files().unwrap();
+        assert!(!after_remove.contains_key(&moved_dest.to_string_lossy().into_owned()));
+
+        // Seed file_hashes directly and verify file_hash_count and remove_missing_file_hashes.
+        assert_eq!(db.file_hash_count().unwrap(), 0);
+        db.connection
+            .execute(
+                "CREATE TABLE IF NOT EXISTS file_hashes (
+                    full_path TEXT PRIMARY KEY,
+                    size_bytes INTEGER NOT NULL,
+                    modified_time_ns INTEGER NOT NULL,
+                    blake3_hash TEXT NOT NULL,
+                    hashed_time INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+        let missing_one = dir.path().join("gone1.mp4");
+        let missing_two = dir.path().join("gone2.mp4");
+        for path in [&existing, &missing_one, &missing_two] {
+            db.connection
+                .execute(
+                    "INSERT INTO file_hashes (full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time)
+                     VALUES (?1, 4, 1, 'deadbeef', 1)",
+                    [path.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+        }
+        assert_eq!(db.file_hash_count().unwrap(), 3);
+        assert_eq!(db.remove_missing_file_hashes().unwrap(), 2);
+        assert_eq!(db.file_hash_count().unwrap(), 1);
+    }
+}
