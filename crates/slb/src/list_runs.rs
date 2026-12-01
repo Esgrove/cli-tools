@@ -176,3 +176,15 @@ mod test_fixture_coverage {
         assert_fixtures_contain(&closings, "LIST_CONJUNCTIONS");
     }
 }
+
+#[cfg(test)]
+mod test_span_width_boundaries {
+    use super::*;
+
+    #[test]
+    fn span_width_subtracts_leading_space_only_after_index_zero() {
+        let widths = [0, 5, 11, 17];
+        assert_eq!(span_width(&widths, 0, 2), 11);
+        assert_eq!(span_width(&widths, 1, 3), 11);
+    }
+}

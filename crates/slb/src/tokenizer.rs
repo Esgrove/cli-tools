@@ -794,3 +794,58 @@ mod test_fixture_coverage {
         assert_fixtures_contain_characters(&punctuation, "trailing punctuation");
     }
 }
+
+#[cfg(test)]
+mod test_tokenizer_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn multiline_code_span_detects_matching_and_unclosed_backtick_runs() {
+        assert!(has_multiline_code_span(&["Start ``code", "end`` here."]));
+        assert!(!has_multiline_code_span(&["Closed ``code`` on one line."]));
+        assert!(!has_multiline_code_span(&["Only `one` and ``two`` spans."]));
+    }
+
+    #[test]
+    fn embedded_atoms_and_atom_at_cover_html_code_images_tags_and_links() {
+        // Embedded `<code>...</code>` and HTML entity `&amp;` inside a word.
+        let embedded = tokenize_line("prefix<code>a b</code>suffix and word&amp;tail", 0, false);
+        assert_eq!(embedded[0].kind, TokenKind::Code);
+        assert_eq!(embedded[0].core, "prefix<code>a b</code>suffix");
+        assert_eq!(embedded[2].kind, TokenKind::Html);
+
+        // Standalone atoms: backtick code, image link `![alt](url)`, reference link `[a][b]`, HTML code, HTML tag.
+        assert_eq!(atom_at("`code`", 0), Some((6, TokenKind::Code)));
+        assert_eq!(atom_at("![alt](img.png)", 0), Some((15, TokenKind::Link)));
+        assert_eq!(atom_at("!plain", 0), None);
+        assert_eq!(atom_at("[ref][id]", 0), Some((9, TokenKind::Link)));
+        assert_eq!(atom_at("<code>x y</code>", 0), Some((16, TokenKind::Code)));
+        assert_eq!(atom_at("<span>", 0), Some((6, TokenKind::Html)));
+        assert_eq!(atom_at("</span>", 0), Some((7, TokenKind::Html)));
+        assert_eq!(atom_at("<!--x-->", 0), Some((8, TokenKind::Html)));
+        assert_eq!(atom_at("<123>", 0), None);
+
+        // `html_code_end` with multi-character open tag attributes.
+        assert_eq!(html_code_end("<code class=\"rs\">a</code> rest"), Some(25));
+    }
+
+    #[test]
+    fn has_unclosed_bracket_tracks_balanced_and_unbalanced_pairs() {
+        assert!(!has_unclosed_bracket("plain"));
+        assert!(!has_unclosed_bracket("(closed)"));
+        assert!(!has_unclosed_bracket("[closed]"));
+        assert!(has_unclosed_bracket("(open"));
+        assert!(has_unclosed_bracket("(a) (b"));
+    }
+
+    #[test]
+    fn classify_core_covers_signed_numbers_urls_versions_and_paths() {
+        assert_eq!(classify_core("+42", true), TokenKind::Number);
+        assert_eq!(classify_core("-3.14", true), TokenKind::Number);
+        assert_eq!(classify_core("https://example.com", true), TokenKind::Url);
+        assert_eq!(classify_core("v1.2.3", true), TokenKind::Version);
+        assert_eq!(classify_core("1.2.3", true), TokenKind::Version);
+        assert_eq!(classify_core("src/main.rs", true), TokenKind::Path);
+        assert_eq!(classify_core("Cargo.toml", true), TokenKind::Path);
+    }
+}

@@ -1452,3 +1452,104 @@ mod test_fixture_coverage {
         assert_fixtures_contain(&["...", "…"], "ellipsis");
     }
 }
+
+#[cfg(test)]
+mod test_boundaries_mutation_gaps {
+    use super::super::tokenizer::tokenize_line;
+    use super::*;
+
+    #[test]
+    fn emphasis_events_cover_tildes_matching_markers_delimited_and_mixed_markers() {
+        // Single tilde does not open/close emphasis, whereas double tilde does.
+        let tokens = tokenize_line(
+            "~/.config and ~~strike through~~ and *single* and *_mixed_* and `*code*`",
+            0,
+            false,
+        );
+        let mut events = Vec::new();
+        for (position, token) in tokens.iter().enumerate() {
+            collect_emphasis_events(token, position, &mut events);
+        }
+        assert_eq!(events.len(), 2);
+        assert!(events[0].opens);
+        assert!(!events[1].opens);
+
+        // Different opening and closing markers on one token emit both events.
+        let mixed = tokenize_line("*word_", 0, false);
+        let mut mixed_events = Vec::new();
+        collect_emphasis_events(&mixed[0], 0, &mut mixed_events);
+        assert_eq!(mixed_events.len(), 2);
+
+        // Single trailing tilde does not emit a close event.
+        let trailing_tilde = tokenize_line("approx~", 0, false);
+        let mut tilde_events = Vec::new();
+        collect_emphasis_events(&trailing_tilde[0], 0, &mut tilde_events);
+        assert_eq!(tilde_events.len(), 0);
+
+        // Delimited code span holding `*` does not emit emphasis events.
+        let code_token = tokenize_line("`*bold`", 0, false);
+        assert!(is_delimited(code_token[0].kind));
+        assert!(holds_emphasis_marker(&code_token[0]));
+        let mut code_events = Vec::new();
+        collect_emphasis_events(&code_token[0], 0, &mut code_events);
+        assert_eq!(code_events.len(), 0);
+    }
+
+    #[test]
+    fn oversized_parenthesis_and_mismatched_brackets_respect_budgets_and_kind() {
+        let tokens = tokenize_line("(alpha beta) [gamma delta]", 0, false);
+        let mut pairs = Vec::new();
+        let mut stack = Vec::new();
+        for (position, token) in tokens.iter().enumerate() {
+            collect_bracket_pairs_for_token(token, position, &mut stack, &mut pairs);
+        }
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].kind, BracketKind::Parenthesis);
+        assert_eq!(pairs[1].kind, BracketKind::Other);
+
+        // Mismatched `[...)` produces `BracketKind::Other`, not `Parenthesis`.
+        let mismatched = tokenize_line("[alpha beta)", 0, false);
+        let mut mismatch_pairs = Vec::new();
+        let mut mismatch_stack = Vec::new();
+        for (position, token) in mismatched.iter().enumerate() {
+            collect_bracket_pairs_for_token(token, position, &mut mismatch_stack, &mut mismatch_pairs);
+        }
+        assert_eq!(mismatch_pairs[0].kind, BracketKind::Other);
+
+        // Check exact `first_budget` vs `rest_budget` and exact width boundary (`>` vs `>=`).
+        let widths = [0, 6, 13, 20];
+        let at_start = BracketPair {
+            open: 0,
+            close: 1,
+            kind: BracketKind::Parenthesis,
+        };
+        assert!(!is_oversized_parenthesis(at_start, &widths, 13, 5));
+        assert!(is_oversized_parenthesis(at_start, &widths, 12, 50));
+
+        let mid_line = BracketPair {
+            open: 1,
+            close: 2,
+            kind: BracketKind::Parenthesis,
+        };
+        // Width of tokens 1..=2 is (20 - 6) - 1 = 13.
+        assert!(!is_oversized_parenthesis(mid_line, &widths, 5, 13));
+        assert!(is_oversized_parenthesis(mid_line, &widths, 50, 12));
+    }
+
+    #[test]
+    fn touches_dash_and_clause_word_rank_handle_trailing_em_dash_and_length_bounds() {
+        let tokens = tokenize_line("word— next", 0, false);
+        assert!(touches_dash(&tokens[0], &tokens[1]));
+
+        assert_eq!(clause_word_rank(""), None);
+        assert_eq!(clause_word_rank(&"a".repeat(MAX_CLAUSE_WORD + 1)), None);
+        assert!(clause_word_rank("because").is_some());
+        assert_eq!(clause_word_rank("notaclause"), None);
+    }
+
+    #[test]
+    fn emphasis_run_skips_openers_and_closers_only() {
+        assert_eq!(emphasis_run("(*word".chars()), (1, '*'));
+        assert_eq!(emphasis_run("word*".chars()), (0, '\0'));
+    }
+}
