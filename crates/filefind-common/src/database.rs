@@ -5262,3 +5262,161 @@ mod test_delete_stale_mft_paths {
         assert!(database.get_file_by_path(r"C:\noref.txt").unwrap().is_some());
     }
 }
+
+#[cfg(test)]
+mod test_database_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn ntfs_volume_check_case_insensitive_lookup_and_mft_helpers_work() {
+        let database = Database::open_in_memory().unwrap();
+        let ntfs_vol = database
+            .upsert_volume(&IndexedVolume::new(
+                "ntfs".to_string(),
+                r"C:".to_string(),
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        let local_vol = database
+            .upsert_volume(&IndexedVolume::new(
+                "local".to_string(),
+                "/data".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        assert!(database.is_on_ntfs_volume(r"C:\Media\clip.mp4").unwrap());
+        assert!(!database.is_on_ntfs_volume("/data/clip.mp4").unwrap());
+        assert!(!database.is_on_ntfs_volume("/unindexed/clip.mp4").unwrap());
+
+        let mut file_one = FileEntry::new(ntfs_vol, "Alpha.txt".into(), r"C:\Dir\Alpha.txt".into(), false);
+        file_one.mft_reference = Some(42);
+        let mut file_two = FileEntry::new(ntfs_vol, "Beta.txt".into(), r"C:\Dir\Beta.txt".into(), false);
+        file_two.mft_reference = Some(43);
+        database.insert_file(&file_one).unwrap();
+        database.insert_file(&file_two).unwrap();
+
+        assert_eq!(
+            database.get_path_by_mft_reference(ntfs_vol, 42).unwrap().as_deref(),
+            Some(r"C:\Dir\Alpha.txt")
+        );
+        assert_eq!(database.get_path_by_mft_reference(ntfs_vol, 999).unwrap(), None);
+
+        database
+            .insert_file(&FileEntry::new(
+                local_vol,
+                "Single.txt".into(),
+                "/data/Single.txt".into(),
+                false,
+            ))
+            .unwrap();
+        let matched = database
+            .get_file_by_path_ignoring_case("/data/single.txt")
+            .unwrap()
+            .expect("unique case-insensitive match");
+        assert_eq!(matched.full_path, "/data/Single.txt");
+
+        // Two rows differing only by case make case-insensitive lookup ambiguous -> None.
+        database
+            .insert_file(&FileEntry::new(
+                local_vol,
+                "dup.txt".into(),
+                "/data/dup.txt".into(),
+                false,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                local_vol,
+                "DUP.txt".into(),
+                "/data/DUP.txt".into(),
+                false,
+            ))
+            .unwrap();
+        assert!(
+            database
+                .get_file_by_path_ignoring_case("/data/Dup.txt")
+                .unwrap()
+                .is_none()
+        );
+
+        // Refresh MFT references for both rows under C:\Dir.
+        let refreshed = database
+            .refresh_mft_references_under_path(r"C:\Dir", |path| {
+                if path.ends_with("Alpha.txt") {
+                    Some(101)
+                } else {
+                    Some(102)
+                }
+            })
+            .unwrap();
+        assert_eq!(refreshed, 2);
+        assert_eq!(
+            database
+                .get_file_by_path(r"C:\Dir\Alpha.txt")
+                .unwrap()
+                .unwrap()
+                .mft_reference,
+            Some(101)
+        );
+        assert_eq!(
+            database
+                .get_file_by_path(r"C:\Dir\Beta.txt")
+                .unwrap()
+                .unwrap()
+                .mft_reference,
+            Some(102)
+        );
+
+        assert!(is_unix_path_key("/data/file.txt"));
+        assert!(!is_unix_path_key("relative/file.txt"));
+        assert!(!is_unix_path_key(r"C:\data\file.txt"));
+    }
+
+    #[test]
+    fn reconcile_simultaneous_file_moves_counts_multiple_moves_and_removals() {
+        let database = Database::open_in_memory().unwrap();
+        let vol = database
+            .upsert_volume(&IndexedVolume::new(
+                "local".to_string(),
+                "/data".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            database
+                .insert_file(&FileEntry::new(vol, name.to_string(), format!("/data/{name}"), false))
+                .unwrap();
+        }
+
+        let moves = [
+            SimultaneousFileMove {
+                old_path: "/data/a.txt".to_string(),
+                new_path: Some("/data/b.txt".to_string()),
+                new_name: "b.txt".to_string(),
+                mft_reference: None,
+            },
+            SimultaneousFileMove {
+                old_path: "/data/b.txt".to_string(),
+                new_path: Some("/data/a.txt".to_string()),
+                new_name: "a.txt".to_string(),
+                mft_reference: None,
+            },
+            SimultaneousFileMove {
+                old_path: "/data/c.txt".to_string(),
+                new_path: None,
+                new_name: String::new(),
+                mft_reference: None,
+            },
+            SimultaneousFileMove {
+                old_path: "/data/d.txt".to_string(),
+                new_path: None,
+                new_name: String::new(),
+                mft_reference: None,
+            },
+        ];
+        let outcome = database.reconcile_simultaneous_file_moves(&moves).unwrap();
+        assert_eq!(outcome.moved, 2);
+        assert_eq!(outcome.removed, 2);
+    }
+}
