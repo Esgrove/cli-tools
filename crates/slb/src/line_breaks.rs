@@ -1484,3 +1484,97 @@ mod test_line_candidates {
         );
     }
 }
+
+#[cfg(test)]
+mod test_line_breaks_mutation_gaps {
+    use super::super::paragraph::{HardBreak, Paragraph};
+    use super::super::tokenizer::tokenize_line;
+    use super::*;
+
+    #[test]
+    fn width_cost_and_imbalance_cost_scale_quadratically_with_overflow_and_excess() {
+        // Overflow past budget uses OVERFLOW_WEIGHT * over * over.
+        assert_eq!(width_cost(100, 100), 0);
+        let over_10 = width_cost(100, 110);
+        let over_20 = width_cost(100, 120);
+        assert!(over_10 > 0);
+        assert_eq!(over_20, over_10 * 4);
+
+        // Imbalance cost penalizes a wider next line quadratically.
+        assert_eq!(imbalance_cost(100, 50, 50), 0);
+        let excess_10 = imbalance_cost(100, 40, 50);
+        let excess_20 = imbalance_cost(100, 40, 60);
+        assert!(excess_10 > 0);
+        assert_eq!(excess_20, excess_10 * 4);
+    }
+
+    #[test]
+    fn split_tokens_reports_reason_for_single_and_multi_token_overlong_lines() {
+        let mut violations = Vec::new();
+        let mut first_line = true;
+        let single_long = tokenize_line("superlongunbreakabletokenwithoutspaces", 0, false);
+        let options = FormatOptions::with_width(20);
+        let budgets = Budgets {
+            first: 20,
+            rest: 20,
+            hard_cap: false,
+        };
+        let _ = split_tokens(
+            single_long,
+            budgets,
+            false,
+            &mut first_line,
+            &options,
+            1,
+            &mut violations,
+        );
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("no break point available"));
+        assert!(!violations[0].fixable);
+
+        // Second run with `first_line == false` uses `rest` budget (different from `first`).
+        let mut multi_violations = Vec::new();
+        let multi = tokenize_line("alpha beta gamma delta epsilon", 0, false);
+        let strict = FormatOptions {
+            strict: true,
+            ..FormatOptions::with_width(12)
+        };
+        let mut not_first = false;
+        let tight_rest = Budgets {
+            first: 50,
+            rest: 12,
+            hard_cap: true,
+        };
+        let pieces = split_tokens(
+            multi,
+            tight_rest,
+            false,
+            &mut not_first,
+            &strict,
+            1,
+            &mut multi_violations,
+        );
+        assert!(pieces.len() > 1);
+    }
+
+    #[test]
+    fn over_long_line_violations_includes_prefix_hard_break_and_suffix_widths() {
+        let paragraph = Paragraph {
+            start_line: 0,
+            end_line: 2,
+            first_prefix: "// ".to_string(),
+            rest_prefix: "//     ".to_string(),
+            last_suffix: "\"\"\"".to_string(),
+            lines: vec!["short".to_string(), "second line text".to_string()],
+            hard_breaks: vec![HardBreak::Spaces, HardBreak::None],
+            list_item: false,
+        };
+        let options = FormatOptions::with_width(20);
+        // Line 1 width = 7 (rest_prefix) + 16 (text) + 3 (suffix) = 26 > 20.
+        let violations = over_long_line_violations(&paragraph, &options, 22, &[false, true]);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 2);
+        assert!(violations[0].fixable);
+        assert!(violations[0].message.contains("26 characters"));
+    }
+}

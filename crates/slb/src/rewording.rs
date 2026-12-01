@@ -1318,3 +1318,65 @@ mod test_fixture_coverage {
         assert_fixtures_contain(&[" — ", " – ", " -- "], "dash");
     }
 }
+
+#[cfg(test)]
+mod test_rewording_mutation_gaps {
+    use super::super::tokenizer::tokenize_line;
+    use super::*;
+
+    #[test]
+    fn helper_predicates_cover_paren_sentences_quotes_code_words_and_capitalization() {
+        let open_cap = tokenize_line("(Hello", 0, false);
+        let open_lower = tokenize_line("(hello", 0, false);
+        let plain_cap = tokenize_line("Hello", 0, false);
+        assert!(starts_sentence_inside_paren(&open_cap[0]));
+        assert!(!starts_sentence_inside_paren(&open_lower[0]));
+        assert!(!starts_sentence_inside_paren(&plain_cap[0]));
+
+        let close_period = tokenize_line("done.)", 0, false);
+        let close_plain = tokenize_line("done)", 0, false);
+        assert!(ends_sentence_inside_paren(&close_period[0]));
+        assert!(!ends_sentence_inside_paren(&close_plain[0]));
+
+        let quoted = tokenize_line("\"word\"", 0, false);
+        let left_only = tokenize_line("\"word", 0, false);
+        let right_only = tokenize_line("word\"", 0, false);
+        assert!(is_quoted(&quoted[0]));
+        assert!(!is_quoted(&left_only[0]));
+        assert!(!is_quoted(&right_only[0]));
+
+        let arrow = Token::word("a->b", 0);
+        let path_word = Token::word("foo::bar", 0);
+        let plain_word = Token::word("plain", 0);
+        assert!(looks_like_code(&arrow));
+        assert!(looks_like_code(&path_word));
+        assert!(!looks_like_code(&plain_word));
+
+        let options = FormatOptions::with_width(80);
+        let word = tokenize_line("hello", 0, false);
+        let number = tokenize_line("123", 0, false);
+        assert_eq!(capitalize_token(&word[0], &options), Some("Hello".to_string()));
+        assert_eq!(capitalize_token(&number[0], &options), None);
+    }
+
+    #[test]
+    fn parenthetical_semicolon_handles_sentence_pair_and_short_bracket_refusal() {
+        let options = FormatOptions::with_width(80);
+        // Capitalized sentence inside parentheses ending with period turns `;` into a sentence split.
+        let sentence_paren = format_prose("(First sentence; second sentence.)", &options);
+        assert_eq!(sentence_paren.as_deref(), Some("(First sentence. Second sentence.)"));
+
+        // Square brackets (not parentheses) keep the semicolon refused.
+        assert_eq!(format_prose("[alpha; beta; gamma]", &options), None);
+
+        // Short parenthetical with fewer than MIN_PARENTHETICAL_TOKENS tokens refuses comma rewrite.
+        assert_eq!(format_prose("(alpha; beta)", &options), None);
+    }
+
+    fn format_prose(line: &str, options: &FormatOptions) -> Option<String> {
+        let paragraph = crate::test_helpers::paragraph(&[line], "");
+        crate::reflow::reflow_paragraph(&paragraph, options, true)
+            .lines
+            .map(|lines| lines.join("\n"))
+    }
+}

@@ -1299,3 +1299,31 @@ mod test_repeated_dashes {
         assert_eq!(outcome.lines, None);
     }
 }
+
+#[cfg(test)]
+mod test_reflow_mutation_gaps {
+    use super::super::paragraph::{HardBreak, Paragraph};
+    use super::*;
+
+    #[test]
+    fn rendered_width_includes_prefix_hard_break_marker_and_last_suffix() {
+        let paragraph = Paragraph {
+            start_line: 0,
+            end_line: 2,
+            first_prefix: "// ".to_string(),
+            rest_prefix: "//   ".to_string(),
+            last_suffix: "\"\"\"".to_string(),
+            lines: vec!["one".to_string(), "two".to_string()],
+            hard_breaks: vec![HardBreak::Spaces, HardBreak::None],
+            list_item: false,
+        };
+        let options = FormatOptions::with_width(80);
+        // Line 0: 3 (prefix) + 3 (text) + 2 (HardBreak::Spaces) + 0 = 8.
+        assert_eq!(rendered_width(&paragraph, &options, 0, 3, HardBreak::Spaces, false), 8);
+        // Line 1 (last): 5 (rest_prefix) + 3 (text) + 0 + 3 (suffix) = 11.
+        assert_eq!(rendered_width(&paragraph, &options, 1, 3, HardBreak::None, true), 11);
+
+        let widths: Vec<usize> = original_line_widths(&paragraph, &options).collect();
+        assert_eq!(widths, vec![8, 11]);
+    }
+}
