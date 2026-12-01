@@ -760,3 +760,29 @@ mod test_regex_literals {
         }
     }
 }
+
+#[cfg(test)]
+mod test_regex_literals_mutation_gaps {
+    use super::*;
+    use crate::FileKind;
+    use crate::scanner::scan_line;
+    use crate::string_syntax::string_syntax;
+
+    #[test]
+    fn find_regex_end_handles_escaped_slash_and_unclosed_quote_handles_doubled_quotes() {
+        let mut buffer = Vec::new();
+        let chars = LineChars::new("/a\\/b/g", &mut buffer);
+        assert_eq!(find_regex_end(chars, 1), Some(7));
+
+        assert!(!has_unclosed_quote("'it''s ok'", '\'', false, true));
+        assert!(has_unclosed_quote("'it''s open", '\'', false, true));
+        assert!(!has_unclosed_quote("'plain'", '\'', false, false));
+    }
+
+    #[test]
+    fn uncertain_regex_marks_heredoc_candidates_uncertain() {
+        let ruby = string_syntax(FileKind::Ruby).unwrap();
+        let result = scan_line("return /a <<EOF/", ScanState::Normal, &ruby);
+        assert!(result.uncertain);
+    }
+}

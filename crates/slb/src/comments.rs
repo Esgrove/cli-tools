@@ -1625,3 +1625,55 @@ mod test_strings_are_not_comments {
         assert_eq!(paragraph_starts, vec![1, 6]);
     }
 }
+
+#[cfg(test)]
+mod test_comments_mutation_gaps {
+    use super::*;
+    use crate::RuleSet;
+
+    #[test]
+    fn scanned_helpers_cover_comment_start_markdown_and_nested_block_comments() {
+        let rust_lines = ["let value = 1; // note", "let clean = 2;"];
+        let scan = scan_lines(&rust_lines, FileKind::Rust);
+        assert_eq!(scan.comment_start_at(0), Some(15));
+        assert_eq!(scan.comment_start_at(1), None);
+
+        let markdown_scan = scan_lines(&["# Heading", "Body text."], FileKind::Markdown);
+        assert_eq!(markdown_scan.comment_start_at(0), None);
+        assert_eq!(markdown_scan.inside_string, vec![false, false]);
+
+        // Direct check of split_source_regions_scanned and nested block comment depth.
+        let nested_lines = [
+            "/*",
+            " * Still inside the outer block comment.",
+            " * Second line of the same paragraph.",
+            " */",
+        ];
+        let nested_scan = scan_lines(&nested_lines, FileKind::Rust);
+        let regions = split_source_regions_scanned(&nested_lines, FileKind::Rust, &nested_scan);
+        assert!(regions.iter().any(|region| matches!(region, Region::Paragraph(_))));
+        assert_eq!(advance_block_comment_depth("/* inner */", 1, "/*", "*/", true), 1);
+        assert_eq!(advance_block_comment_depth("*/", 1, "/*", "*/", true), 0);
+    }
+
+    #[test]
+    fn trailing_comment_reports_exact_line_for_continuation_and_block_comment_closer() {
+        let options = FormatOptions {
+            rules: RuleSet::ALL,
+            ..FormatOptions::with_width(80)
+        };
+        let continuation = ["let first = 1;", "let a = 1 + \\", "    2; // trailing on line 3"];
+        let cont_scan = scan_lines(&continuation, FileKind::CLike);
+        let (_, cont_violations) = fix_trailing_comments_scanned(&continuation, FileKind::CLike, &options, &cont_scan);
+        assert_eq!(cont_violations.len(), 1);
+        assert_eq!(cont_violations[0].line, 3);
+        assert!(!cont_violations[0].fixable);
+
+        let block_closer = ["let before = 1;", "/* start", "end */ let x = 1; // contains */ marker"];
+        let block_scan = scan_lines(&block_closer, FileKind::Rust);
+        let (_, block_violations) = fix_trailing_comments_scanned(&block_closer, FileKind::Rust, &options, &block_scan);
+        assert_eq!(block_violations.len(), 1);
+        assert_eq!(block_violations[0].line, 3);
+        assert!(!block_violations[0].fixable);
+    }
+}

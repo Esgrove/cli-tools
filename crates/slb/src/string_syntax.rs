@@ -307,3 +307,40 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
     };
     Some(syntax.with_byte_sets())
 }
+
+#[cfg(test)]
+mod test_string_syntax_table {
+    use super::*;
+
+    #[test]
+    fn language_syntax_flags_match_language_rules() {
+        let rust = string_syntax(FileKind::Rust).unwrap();
+        assert!(rust.rust_raw_strings);
+        assert!(rust.nested_block_comments);
+        assert!(rust.block_comment_set.unwrap().contains(b'/'));
+
+        let csharp = string_syntax(FileKind::CSharp).unwrap();
+        assert!(csharp.triple_quotes);
+        assert!(csharp.csharp_verbatim_strings);
+
+        let yaml = string_syntax(FileKind::Yaml).unwrap();
+        assert!(!yaml.single_quote_escapes);
+        assert!(yaml.doubled_quote_escape);
+
+        let sql = string_syntax(FileKind::Sql).unwrap();
+        assert_eq!(sql.line_marker, "--");
+        assert!(!sql.backslash_escapes);
+        assert!(sql.doubled_quote_escape);
+        assert!(!sql.supports_trailing_comments);
+
+        let lua = string_syntax(FileKind::Lua).unwrap();
+        assert_eq!(lua.line_marker, "--");
+        assert_eq!(lua.single_quote, SingleQuote::String);
+        assert!(lua.bracket_strings);
+        assert!(!lua.supports_trailing_comments);
+
+        let cmake = string_syntax(FileKind::CMake).unwrap();
+        assert_eq!(cmake.single_quote, SingleQuote::CharLiteral);
+        assert!(cmake.bracket_strings);
+    }
+}
