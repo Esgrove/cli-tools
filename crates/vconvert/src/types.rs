@@ -2064,3 +2064,92 @@ mod test_movie_subtitle_token_scores {
         assert_eq!(movie_subtitle_match_score_for_tokens(&[], &tokens("Alien")), None);
     }
 }
+
+#[cfg(test)]
+mod test_types_mutation_gaps {
+    use super::*;
+
+    fn info_with(width: u32, height: u32, bitrate_kbps: u64) -> VideoInfo {
+        VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps,
+            duration: 120.0,
+            width,
+            height,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            size_bytes: 1_000_000,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn quality_level_uses_strict_greater_than_at_every_bitrate_boundary() {
+        // 4K tier boundaries: 34, 26, 18, 12 Mbps.
+        assert_eq!(info_with(3840, 2160, 34_001).quality_level(), 28);
+        assert_eq!(info_with(3840, 2160, 34_000).quality_level(), 29);
+        assert_eq!(info_with(3840, 2160, 26_000).quality_level(), 30);
+        assert_eq!(info_with(3840, 2160, 18_000).quality_level(), 31);
+        assert_eq!(info_with(3840, 2160, 12_000).quality_level(), 32);
+
+        // 1080p tier boundaries: 20, 16, 12, 6 Mbps.
+        assert_eq!(info_with(1920, 1080, 20_001).quality_level(), 26);
+        assert_eq!(info_with(1920, 1080, 20_000).quality_level(), 27);
+        assert_eq!(info_with(1920, 1080, 16_000).quality_level(), 28);
+        assert_eq!(info_with(1920, 1080, 12_000).quality_level(), 29);
+        assert_eq!(info_with(1920, 1080, 6_000).quality_level(), 30);
+
+        // 720p and below boundaries: 8, 6, 3 Mbps.
+        assert_eq!(info_with(1280, 720, 8_001).quality_level(), 29);
+        assert_eq!(info_with(1280, 720, 8_000).quality_level(), 30);
+        assert_eq!(info_with(1280, 720, 6_000).quality_level(), 31);
+        assert_eq!(info_with(1280, 720, 3_000).quality_level(), 32);
+    }
+
+    #[test]
+    fn stale_labels_swedish_subtitle_resolution_sort_and_outcome_display() {
+        let plain = VideoFile::new(Path::new("/media/movie.mp4"), 100);
+        assert!(!plain.has_target_codec_label());
+        assert_eq!(plain.name_without_stale_labels(true, false), None);
+        assert_eq!(plain.name_without_stale_labels(false, true), None);
+
+        let labeled = VideoFile::new(Path::new("/media/movie.10bit.x265.mp4"), 100);
+        assert!(labeled.has_target_codec_label());
+        assert_eq!(
+            labeled.name_without_stale_labels(true, false).as_deref(),
+            Some("movie.10bit")
+        );
+        assert_eq!(
+            labeled.name_without_stale_labels(false, true).as_deref(),
+            Some("movie.x265")
+        );
+
+        let swedish = SubtitleFile::new(Path::new("/media/movie.swe.srt"), None);
+        assert_eq!(swedish.language(), Some("swe"));
+        assert_eq!(
+            SubtitleFile::new(Path::new("/media/movie.svenska.srt"), None).language(),
+            Some("swe")
+        );
+
+        // Resolution sort compares width * height (not width + height or width / height).
+        let tall = ProcessableFile::new(
+            VideoFile::new(Path::new("/media/tall.mp4"), 100),
+            info_with(1000, 1000, 5000),
+            PathBuf::from("/media/tall.x265.mp4"),
+            Vec::new(),
+        );
+        let wide_low_area = ProcessableFile::new(
+            VideoFile::new(Path::new("/media/wide.mp4"), 100),
+            info_with(2000, 100, 5000),
+            PathBuf::from("/media/wide.x265.mp4"),
+            Vec::new(),
+        );
+        let mut files = [wide_low_area, tall];
+        files.sort_by_order(SortOrder::Resolution);
+        assert_eq!(files[0].file.name, "tall");
+
+        assert_eq!(ProcessingOutcome::Completed.to_string(), "");
+        assert_ne!(ProcessingOutcome::Aborted.to_string(), "");
+        assert_ne!(ProcessingOutcome::OutOfDiskSpace.to_string(), "");
+    }
+}

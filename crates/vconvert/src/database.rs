@@ -3537,3 +3537,92 @@ mod test_pending_filter_literal_fallback {
         assert_eq!(paths, vec![matching]);
     }
 }
+
+#[cfg(test)]
+mod test_database_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn open_read_only_path_claims_and_timestamp_helpers_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vconvert.db");
+        let mut db = Database::open_at(&db_path).unwrap();
+        assert_ne!(Database::path(), PathBuf::new());
+
+        let info = VideoInfo {
+            codec: "h264".to_string(),
+            bitrate_kbps: 10_000,
+            duration: 120.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            size_bytes: 1_000,
+            warning: None,
+        };
+        let first = dir.path().join("a.mp4");
+        let second = dir.path().join("b.mp4");
+        std::fs::write(&first, "aaa").unwrap();
+        std::fs::write(&second, "bbb").unwrap();
+        db.upsert_pending_file(&first, "mp4", &info, PendingAction::Convert)
+            .unwrap();
+        db.upsert_pending_file(&second, "mp4", &info, PendingAction::Convert)
+            .unwrap();
+
+        let ro = Database::open_read_only_at(&db_path).unwrap().unwrap();
+        assert_eq!(ro.get_stats().unwrap().total_files, 2);
+
+        let owner_one = "owner-one";
+        let _ = db.claim_pending_file(&first, owner_one, 60).unwrap();
+        let _ = db.claim_pending_file(&second, owner_one, 60).unwrap();
+        assert_eq!(db.release_all_pending_claims(owner_one).unwrap(), 2);
+
+        let _ = db.claim_pending_file(&first, owner_one, 60).unwrap();
+        let _ = db.claim_pending_file(&second, owner_one, 60).unwrap();
+        assert_eq!(
+            Database::release_all_pending_claims_in_db(&db_path, owner_one).unwrap(),
+            2
+        );
+        assert_eq!(
+            Database::release_all_pending_claims_in_db(&dir.path().join("missing.db"), owner_one).unwrap(),
+            0
+        );
+        assert!(unix_now_secs() > 1_700_000_000);
+
+        // `PendingFile::is_changed_from` falls back to whole-second `modified_time` when `modified_time_ns == 0`.
+        let metadata = std::fs::metadata(&first).unwrap();
+        let secs = metadata
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let same_secs = PendingFile {
+            id: 1,
+            full_path: first,
+            extension: "mp4".to_string(),
+            codec: "h264".to_string(),
+            bitrate_kbps: 10_000,
+            duration: 120.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            size_bytes: metadata.len(),
+            disk_size_bytes: Some(metadata.len()),
+            modified_time: Some(secs),
+            modified_time_ns: 0,
+            action: PendingAction::Convert,
+            movie_mode: false,
+            claimed_by: None,
+            claimed_at: None,
+            created_time: secs,
+        };
+        assert!(!same_secs.is_changed_from(&metadata));
+        let stale_secs = PendingFile {
+            modified_time: Some(secs - 10),
+            ..same_secs
+        };
+        assert!(stale_secs.is_changed_from(&metadata));
+    }
+}
