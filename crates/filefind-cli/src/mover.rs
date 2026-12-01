@@ -3820,3 +3820,54 @@ mod test_live_size_and_scope {
         );
     }
 }
+
+#[cfg(test)]
+mod test_mover_mutation_gaps {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn move_candidate_path_style_live_size_and_destination_guards_work() {
+        let dir = TempDir::new().unwrap();
+        let real_file = dir.path().join("mapped.bin");
+        fs::write(&real_file, b"hello world").unwrap();
+        let entry = FileEntry::new(
+            1,
+            "mapped.bin".to_string(),
+            r"\\server\share\mapped.bin".to_string(),
+            false,
+        );
+
+        let mapped = MoveCandidate::from_mapped(entry.clone(), real_file.to_string_lossy().into_owned());
+        assert_eq!(mapped.source_path, real_file);
+        assert_eq!(candidate_live_size(&mapped), 11);
+
+        let missing_mapped =
+            MoveCandidate::from_mapped(entry, dir.path().join("nope.bin").to_string_lossy().into_owned());
+        assert_eq!(missing_mapped.source_path, PathBuf::from(r"\\server\share\mapped.bin"));
+
+        assert!(is_windows_style_path(r"\\server\share\a.txt"));
+        assert!(is_windows_style_path(r"C:\folder\a.txt"));
+        assert!(!is_windows_style_path("/unix/folder/a.txt"));
+
+        assert!(reject_unexpected_destination(&real_file, false).is_err());
+        assert!(reject_unexpected_destination(&real_file, true).is_ok());
+        assert!(reject_unexpected_destination(&dir.path().join("absent.bin"), false).is_ok());
+
+        let mut mappings = HashMap::new();
+        mappings.insert(r"\\nas\media".to_string(), "M:".to_string());
+        assert_eq!(
+            resolve_stored_destination_key(Path::new("M:"), Some(&mappings)),
+            r"\\nas\media"
+        );
+        assert_eq!(
+            resolve_stored_destination_key(Path::new(r"M:\"), Some(&mappings)),
+            r"\\nas\media"
+        );
+        assert_eq!(
+            resolve_stored_destination_key(Path::new(r"M:\clip.mp4"), Some(&mappings)),
+            r"\\nas\media\clip.mp4"
+        );
+    }
+}
