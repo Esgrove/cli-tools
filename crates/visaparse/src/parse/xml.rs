@@ -124,3 +124,48 @@ fn default_statement_month() -> StatementMonth {
         month: 12,
     }
 }
+
+#[cfg(test)]
+mod test_read_xml_statement_dates {
+    use super::*;
+
+    #[test]
+    fn accepts_dtd_and_prefers_period_end_then_invoice_date_over_start_date() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let with_dtd_and_invoice = dir.path().join("invoice.xml");
+        std::fs::write(
+            &with_dtd_and_invoice,
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE Finvoice>\n",
+                "<Finvoice>\n",
+                "  <InvoiceDetails>\n",
+                "    <StartDate Format=\"CCYYMMDD\">20240101</StartDate>\n",
+                "    <InvoiceDate Format=\"CCYYMMDD\">20240215</InvoiceDate>\n",
+                "  </InvoiceDetails>\n",
+                "</Finvoice>\n",
+            ),
+        )
+        .unwrap();
+        let (_, invoice_month) = read_xml_file(&with_dtd_and_invoice).unwrap();
+        assert_eq!(invoice_month, StatementMonth { year: 2024, month: 2 });
+
+        let with_period_end = dir.path().join("period_end.xml");
+        std::fs::write(
+            &with_period_end,
+            concat!(
+                "<Finvoice>\n",
+                "  <InvoiceDetails>\n",
+                "    <StartDate Format=\"CCYYMMDD\">20240101</StartDate>\n",
+                "    <InvoiceDate Format=\"CCYYMMDD\">20240215</InvoiceDate>\n",
+                "    <InvoicingPeriodEndDate Format=\"CCYYMMDD\">20240331</InvoicingPeriodEndDate>\n",
+                "  </InvoiceDetails>\n",
+                "</Finvoice>\n",
+            ),
+        )
+        .unwrap();
+        let (_, period_month) = read_xml_file(&with_period_end).unwrap();
+        assert_eq!(period_month, StatementMonth { year: 2024, month: 3 });
+    }
+}
