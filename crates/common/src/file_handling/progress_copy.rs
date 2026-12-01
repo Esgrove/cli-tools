@@ -104,4 +104,51 @@ mod test_copy_with_progress {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(output.len(), COPY_CHUNK_SIZE);
     }
+
+    #[test]
+    fn retries_interrupted_reads_and_propagates_other_errors() {
+        struct FlakyReader {
+            interrupted_once: bool,
+            payload: Vec<u8>,
+            fail_with: Option<io::ErrorKind>,
+        }
+
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "try again"));
+                }
+                if let Some(kind) = self.fail_with.take() {
+                    return Err(io::Error::new(kind, "read failure"));
+                }
+                if self.payload.is_empty() {
+                    return Ok(0);
+                }
+                let take = self.payload.len().min(buf.len());
+                buf[..take].copy_from_slice(&self.payload[..take]);
+                self.payload.drain(..take);
+                Ok(take)
+            }
+        }
+
+        let mut reader = FlakyReader {
+            interrupted_once: false,
+            payload: b"recovered".to_vec(),
+            fail_with: None,
+        };
+        let mut output = Vec::new();
+        let copied = copy_with_progress(&mut reader, &mut output, &|_| true).unwrap();
+        assert_eq!(copied, 9);
+        assert_eq!(output, b"recovered");
+
+        let mut failing = FlakyReader {
+            interrupted_once: true,
+            payload: Vec::new(),
+            fail_with: Some(io::ErrorKind::BrokenPipe),
+        };
+        let mut sink = Vec::new();
+        let error = copy_with_progress(&mut failing, &mut sink, &|_| true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
 }

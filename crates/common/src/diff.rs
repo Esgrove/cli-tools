@@ -251,4 +251,18 @@ mod test_diff_lines {
             "old={old:?}, new={new:?}"
         );
     }
+
+    #[test]
+    fn stacked_alignment_skips_short_and_whitespace_matches_until_real_anchor() {
+        let _color_guard = ColorOverrideGuard::disable();
+        // Short common "a" and whitespace "   " come before the real anchor "MATCH".
+        let (old, new) = color_diff("xxxa   MATCH", "ya   MATCH", true);
+        let old_pos = old.find("MATCH").unwrap();
+        let new_pos = new.find("MATCH").unwrap();
+        assert_eq!(
+            old.get(..old_pos).unwrap().chars().count(),
+            new.get(..new_pos).unwrap().chars().count(),
+            "old={old:?}, new={new:?}"
+        );
+    }
 }
