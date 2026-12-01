@@ -1694,6 +1694,7 @@ mod test_scanner_mutation_gaps {
             r#"x = f"nested {data['#key']} and {(1 + 2)} and {[3]}" # real"#,
             r#"x = rf"inner {f'deep # {value}'} tail" # real"#,
             r#"x = f"dict {{'a': 1}} {items[0]} # not" # real"#,
+            r#"x = f"brace in quote {'}\" # not'} and dict {{1: 2}} and { {'k': 1} } \" # not" # real"#,
         ] {
             let result = scan_line(source, ScanState::Normal, &py_syntax);
             assert_eq!(result.state, ScanState::Normal, "{source}");

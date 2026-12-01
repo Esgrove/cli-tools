@@ -802,8 +802,10 @@ mod test_tokenizer_mutation_gaps {
     #[test]
     fn multiline_code_span_detects_matching_and_unclosed_backtick_runs() {
         assert!(has_multiline_code_span(&["Start ``code", "end`` here."]));
+        assert!(has_multiline_code_span(&["Closed `a` then ``open", "close``."]));
         assert!(!has_multiline_code_span(&["Closed ``code`` on one line."]));
         assert!(!has_multiline_code_span(&["Only `one` and ``two`` spans."]));
+        assert!(!has_multiline_code_span(&["A ```span with `` inside``` done."]));
     }
 
     #[test]

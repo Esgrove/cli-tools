@@ -1355,8 +1355,16 @@ mod test_rewording_mutation_gaps {
         let options = FormatOptions::with_width(80);
         let word = tokenize_line("hello", 0, false);
         let number = tokenize_line("123", 0, false);
+        let ident = Token::new(
+            std::borrow::Cow::Borrowed(""),
+            std::borrow::Cow::Borrowed("snake_case"),
+            std::borrow::Cow::Borrowed(""),
+            TokenKind::Identifier,
+            0,
+        );
         assert_eq!(capitalize_token(&word[0], &options), Some("Hello".to_string()));
         assert_eq!(capitalize_token(&number[0], &options), None);
+        assert_eq!(capitalize_token(&ident, &options), None);
     }
 
     #[test]
@@ -1365,6 +1373,12 @@ mod test_rewording_mutation_gaps {
         // Capitalized sentence inside parentheses ending with period turns `;` into a sentence split.
         let sentence_paren = format_prose("(First sentence; second sentence.)", &options);
         assert_eq!(sentence_paren.as_deref(), Some("(First sentence. Second sentence.)"));
+
+        // Lowercase start inside parentheses with period becomes a comma instead of a sentence split.
+        assert_eq!(
+            format_prose("(first item; second item.)", &options).as_deref(),
+            Some("(first item, second item.)")
+        );
 
         // Square brackets (not parentheses) keep the semicolon refused.
         assert_eq!(format_prose("[alpha; beta; gamma]", &options), None);
