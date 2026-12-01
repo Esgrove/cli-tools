@@ -2436,3 +2436,72 @@ mod test_file_reference {
         assert_eq!(file_reference(&tree.file("movie.mkv")), None);
     }
 }
+
+#[cfg(test)]
+mod test_file_handling_mutation_gaps {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::test_support::TempTree;
+
+    #[test]
+    fn check_destination_parents_validates_descendants_files_symlinks_and_missing_dirs() {
+        let tree = TempTree::new();
+        tree.dir("real_parent");
+        tree.file_with("blocking_file", "x");
+
+        assert!(check_destination_parents(tree.path(), &tree.join("real_parent/child.txt")).is_ok());
+        assert!(check_destination_parents(tree.path(), &tree.join("not_created_yet/child.txt")).is_ok());
+        assert!(check_destination_parents(tree.path(), tree.path()).is_err());
+
+        let file_parent_err = check_destination_parents(tree.path(), &tree.join("blocking_file/child.txt"))
+            .expect_err("regular file parent must fail");
+        assert_eq!(file_parent_err.kind(), io::ErrorKind::NotADirectory);
+
+        #[cfg(unix)]
+        {
+            let link_dir = tree.join("link_parent");
+            symlink(tree.join("real_parent"), &link_dir).unwrap();
+            let link_err = check_destination_parents(tree.path(), &link_dir.join("child.txt"))
+                .expect_err("symlink parent must fail");
+            assert_eq!(link_err.kind(), io::ErrorKind::NotADirectory);
+        }
+    }
+
+    #[test]
+    fn copy_file_with_times_rejects_existing_directory_target_and_same_canonical_path() {
+        let tree = TempTree::new();
+        tree.file_with("source.txt", "hello");
+        tree.dir("existing_dir");
+
+        let err = copy_file_with_times(&tree.join("source.txt"), &tree.join("existing_dir")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+
+        assert!(paths_refer_to_same_file_by_canonical_path(
+            &tree.join("source.txt"),
+            &tree.join("source.txt")
+        ));
+        assert!(!paths_refer_to_same_file_by_canonical_path(
+            &tree.join("source.txt"),
+            &tree.join("missing.txt")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_resolution_and_copy_symlink_preserve_target() {
+        let tree = TempTree::new();
+        tree.file_with("target.txt", "data");
+        let link_a = tree.join("link_a");
+        let link_b = tree.join("link_b");
+        symlink("target.txt", &link_a).unwrap();
+
+        let resolved = resolve_symlink_target(&link_a).unwrap();
+        assert_eq!(resolved, tree.join("target.txt"));
+
+        let mut visited = HashSet::new();
+        copy_symlink(&link_a, &link_b, &mut visited).unwrap();
+        assert_eq!(fs::read_link(&link_b).unwrap(), PathBuf::from("target.txt"));
+    }
+}

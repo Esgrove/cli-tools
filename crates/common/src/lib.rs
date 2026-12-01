@@ -2240,3 +2240,41 @@ mod test_core_bugfixes {
         ));
     }
 }
+
+#[cfg(test)]
+mod test_common_lib_mutation_gaps {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn is_hidden_path_and_should_skip_path_check_hidden_and_system_entries() {
+        assert!(is_hidden_path(Path::new("/data/.git")));
+        assert!(is_hidden_path(Path::new(".hidden")));
+        assert!(!is_hidden_path(Path::new("/data/visible.txt")));
+        assert!(!is_hidden_path(Path::new(".")));
+        assert!(!is_hidden_path(Path::new("..")));
+
+        assert!(should_skip_path(Path::new("/data/.hidden")));
+        assert!(should_skip_path(Path::new("/data/#recycle")));
+        assert!(!should_skip_path(Path::new("/data/normal")));
+    }
+
+    #[test]
+    fn resolve_input_path_str_helpers_resolve_existing_paths() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, "x").unwrap();
+        let path_str = file.to_string_lossy().into_owned();
+
+        let resolved = resolve_input_path_str(Some(&path_str)).unwrap();
+        let required = resolve_required_input_path_str(&path_str).unwrap();
+        let canonical = dunce::canonicalize(&file).unwrap();
+        assert_eq!(resolved, canonical);
+        assert_eq!(required, canonical);
+    }
+
+    #[test]
+    fn assert_f64_eq_scales_epsilon_for_large_magnitudes() {
+        assert_f64_eq(1_000_000.0, 1_000_000.0 + 1e-11);
+    }
+}
