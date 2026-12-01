@@ -157,8 +157,11 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod test_args {
-    use super::*;
+    use clap::CommandFactory;
+    use clap_complete::Shell;
     use cli_tools_slb::ViolationKind;
+
+    use super::*;
 
     #[test]
     fn parses_defaults() {
@@ -233,9 +236,6 @@ mod test_args {
 
     #[test]
     fn parses_completion_and_has_valid_command_definition() {
-        use clap::CommandFactory;
-        use clap_complete::Shell;
-
         let args = Args::try_parse_from(["slb", "completion", "zsh", "--install"]).expect("completion should parse");
         assert!(matches!(
             args.command,

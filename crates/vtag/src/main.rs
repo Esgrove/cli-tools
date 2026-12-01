@@ -981,6 +981,9 @@ fn get_project_name(path: &Path, project_type: ProjectType) -> Option<String> {
 
 #[cfg(test)]
 mod test_args {
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
     use super::*;
 
     #[test]
@@ -1014,9 +1017,6 @@ mod test_args {
 
     #[test]
     fn parses_completion_and_has_valid_command_definition() {
-        use clap::CommandFactory;
-        use clap_complete::Shell;
-
         let args =
             Args::try_parse_from(["vtag", "completion", "bash", "--install"]).expect("completion command should parse");
         assert!(matches!(

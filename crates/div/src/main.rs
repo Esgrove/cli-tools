@@ -143,11 +143,12 @@ fn format_div_with_text(num_left: usize, text: &str, num_right: usize, divider: 
 
 #[cfg(test)]
 mod div_tests {
+    use clap::CommandFactory;
+
     use super::*;
 
     #[test]
     fn the_command_definition_is_valid() {
-        use clap::CommandFactory;
         Args::command().debug_assert();
     }
 

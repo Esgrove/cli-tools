@@ -6,10 +6,13 @@
 //! The auto flag answers every prompt, so no test waits for input.
 //! The filefind index variables point into the home directory, so no run touches the user's index.
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use cli_tools_common::test_support::TempTree;
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use filefind_common::test_support::IndexFixture;
 
 /// Arguments for an automatic recursive run that also unpacks "subs" directories.
@@ -418,8 +421,6 @@ fn moves_and_unpacks_move_the_entries_of_an_existing_filefind_index() {
 #[cfg(unix)]
 #[test]
 fn moves_and_unpacks_update_an_index_seeded_through_a_symlink_root() {
-    use std::os::unix::fs::symlink;
-
     let tree = library_tree();
     let home = TempTree::new();
     let alias_parent = TempTree::new();
@@ -568,8 +569,6 @@ fn create_mode_dryrun_does_not_offer_files_a_custom_mapping_already_took() {
 
 #[test]
 fn unpack_and_merge_skip_directories_with_actively_locked_files() {
-    use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
-
     let tree = TempTree::new();
     let locked_unpack_file = tree.file_with("Library/Show/subs/locked.srt", "locked sub");
     let locked_merge_file = tree.file_with("Inbox/Show Alpha/locked.mkv", "locked vid");

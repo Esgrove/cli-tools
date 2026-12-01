@@ -135,11 +135,12 @@ fn run(config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod test_args {
+    use clap::CommandFactory;
+
     use super::*;
 
     #[test]
     fn verify_cli() {
-        use clap::CommandFactory;
         Args::command().debug_assert();
     }
 

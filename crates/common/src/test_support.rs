@@ -16,7 +16,11 @@
 
 mod fake_tool;
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -130,9 +134,6 @@ impl TempTree {
     /// Returns `None` when the filesystem rejects non-UTF-8 names, as APFS does.
     #[cfg(unix)]
     pub fn non_utf8_file(&self, directory: &str, stem: &str, extension: &str) -> Option<PathBuf> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let mut name = stem.as_bytes().to_vec();
         name.push(0xFF);
         name.push(b'.');

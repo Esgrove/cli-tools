@@ -3,11 +3,19 @@
 //! `is_network_path` recognizes UNC paths and mapped network drives,
 //! and `try_available_disk_space` asks the platform for the space left on the volume of a path.
 
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
 
 /// Windows API constant for remote/network drive type.
 #[cfg(windows)]
@@ -31,8 +39,6 @@ enum WindowsPathPrefix {
 #[cfg(windows)]
 #[must_use]
 pub fn is_network_path(path: &Path) -> bool {
-    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-
     // A relative path lies on the drive of the current directory, which may itself be a network drive.
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let path_str = absolute.to_string_lossy();
@@ -68,9 +74,6 @@ pub const fn is_network_path(_path: &Path) -> bool {
 /// Returns an error if `path` cannot be encoded for the OS or the system call fails.
 #[cfg(windows)]
 pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
 
     let mut free_bytes_available: u64 = 0;
@@ -108,9 +111,6 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
 /// Returns an error if `path` contains an interior NUL byte or `statfs` fails.
 #[cfg(target_vendor = "apple")]
 pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
     let path_cstr = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
     // SAFETY: creating a zeroed `statfs` struct is valid because every field is plain data.
@@ -139,9 +139,6 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
 /// Returns an error if `path` contains an interior NUL byte or `statvfs` fails.
 #[cfg(all(unix, not(target_vendor = "apple")))]
 pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
     let path_cstr = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
     // SAFETY: creating a zeroed `statvfs` struct is valid because every field is plain data.

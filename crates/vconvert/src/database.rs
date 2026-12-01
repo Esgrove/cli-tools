@@ -1224,6 +1224,11 @@ fn system_time_to_unix_nanos(time: SystemTime) -> i64 {
 
 #[cfg(test)]
 mod test_database {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
 
     fn create_test_video_info() -> VideoInfo {
@@ -1294,9 +1299,6 @@ mod test_database {
     #[cfg(unix)]
     #[test]
     fn non_utf8_paths_are_skipped_by_upserts() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let mut database = Database::open_in_memory().expect("open db");
         let bad_path = Path::new(OsStr::from_bytes(b"/videos/clip_\xff.mkv"));
         let info = create_test_video_info();
@@ -2794,6 +2796,11 @@ mod test_schema_updates {
 
 #[cfg(test)]
 mod test_pending_file_lookup_and_removal {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
 
     fn video_info() -> VideoInfo {
@@ -2838,9 +2845,6 @@ mod test_pending_file_lookup_and_removal {
     #[cfg(unix)]
     #[test]
     fn non_utf8_paths_do_not_match_a_literal_replacement_character_queue_key() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let directory = tempfile::tempdir().unwrap();
         let raw = directory.path().join(OsStr::from_bytes(b"clip_\xff.mkv"));
         let unicode = directory.path().join("clip_�.mkv");

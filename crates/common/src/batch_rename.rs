@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::file_handling::{
@@ -324,8 +326,6 @@ impl SourceLookup {
     ) -> Self {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-
             let _ = entries;
             let mut by_inode: HashMap<(u64, u64), Vec<usize>> = HashMap::with_capacity(active_indices.len());
             for &index in active_indices {
@@ -372,11 +372,7 @@ impl SourceLookup {
         same_entry: impl Fn(&Path, &Path) -> bool,
     ) -> Vec<usize> {
         #[cfg(unix)]
-        let candidates = {
-            use std::os::unix::fs::MetadataExt;
-
-            self.by_inode.get(&(target_metadata.dev(), target_metadata.ino()))
-        };
+        let candidates = self.by_inode.get(&(target_metadata.dev(), target_metadata.ino()));
         #[cfg(not(unix))]
         let candidates = {
             let _ = target_metadata;

@@ -853,6 +853,11 @@ mod test_scope_roots {
 
 #[cfg(test)]
 mod test_scope_exclusions {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
 
     #[test]
@@ -903,9 +908,6 @@ mod test_scope_exclusions {
     #[cfg(unix)]
     #[test]
     fn rejects_non_utf8_unix_paths() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let bad_path = Path::new(OsStr::from_bytes(b"/data/bad-\xff-name.txt"));
         assert!(path_to_utf8(bad_path).is_err());
         assert_eq!(path_to_utf8(Path::new("/data/valid.txt")).unwrap(), "/data/valid.txt");

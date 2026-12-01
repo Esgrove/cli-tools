@@ -492,6 +492,9 @@ fn replace_and_trash_backup(
 
 #[cfg(test)]
 mod test_args {
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
     use super::*;
 
     #[test]
@@ -516,9 +519,6 @@ mod test_args {
 
     #[test]
     fn parses_completion_and_has_valid_command_definition() {
-        use clap::CommandFactory;
-        use clap_complete::Shell;
-
         let args = Args::try_parse_from(["rxrename", "completion", "bash", "--install"])
             .expect("completion command should parse");
         assert!(matches!(
@@ -635,14 +635,22 @@ mod test_rename_files {
 
 #[cfg(test)]
 mod test_process_file {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(windows)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+
+    use cli_tools_common::test_support::TempTree;
+
     use super::*;
 
     #[cfg(unix)]
     #[test]
     fn a_name_that_is_not_utf8_is_sanitized() -> anyhow::Result<()> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let temp_directory = tempfile::TempDir::new()?;
         let suffixed = temp_directory.path().join(OsStr::from_bytes(b"cl\xfeip_1.m\xffv"));
         let expected = temp_directory.path().join("clip.mv");
@@ -664,9 +672,6 @@ mod test_process_file {
     #[cfg(unix)]
     #[test]
     fn a_sanitized_name_never_removes_an_existing_file() -> anyhow::Result<()> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let temp_directory = tempfile::TempDir::new()?;
         let first = temp_directory.path().join(OsStr::from_bytes(b"cl\xfeip_1.mkv"));
         let second = temp_directory.path().join(OsStr::from_bytes(b"cl\xffip_1.mkv"));
@@ -689,9 +694,6 @@ mod test_process_file {
     #[cfg(unix)]
     #[test]
     fn an_extension_with_no_valid_characters_is_an_error() -> anyhow::Result<()> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let temp_directory = tempfile::TempDir::new()?;
         let suffixed = temp_directory.path().join(OsStr::from_bytes(b"clip_1.\xff"));
         let unrelated = temp_directory.path().join("clip");
@@ -755,9 +757,6 @@ mod test_process_file {
     #[cfg(unix)]
     #[test]
     fn stem_with_non_utf8_bytes_after_suffix_does_not_match() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         assert!(!stem_ends_with_rx_suffix(OsStr::from_bytes(b"clip_1\xff")));
         assert!(stem_ends_with_rx_suffix(OsStr::from_bytes(b"clip_1")));
     }
@@ -765,9 +764,6 @@ mod test_process_file {
     #[cfg(windows)]
     #[test]
     fn stem_with_unpaired_surrogate_after_suffix_does_not_match() {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-
         let clip: Vec<u16> = "clip_1".encode_utf16().collect();
         let after = OsString::from_wide(&[clip.as_slice(), &[0xD800]].concat());
         let before = OsString::from_wide(&[&[0xD800], clip.as_slice()].concat());
@@ -836,8 +832,6 @@ mod test_process_file {
 
     #[test]
     fn network_trash_refuses_conflicts_without_modifying_either_file() {
-        use cli_tools_common::test_support::TempTree;
-
         let tree = TempTree::new();
         tree.file_with("clip.txt", "old destination");
         tree.file_with("clip_1.txt", "replacement");
@@ -859,8 +853,6 @@ mod test_process_file {
 
     #[test]
     fn network_trash_allows_a_rename_without_a_conflict() {
-        use cli_tools_common::test_support::TempTree;
-
         let tree = TempTree::new();
         tree.file_with("clip_1.txt", "replacement");
         let action = ConflictAction::Trash {
@@ -878,8 +870,6 @@ mod test_process_file {
 
     #[test]
     fn delete_mode_keeps_destination_when_source_rename_fails() {
-        use cli_tools_common::test_support::TempTree;
-
         let tree = TempTree::new();
         tree.file_with("clip.txt", "old destination");
         let before = tree.snapshot();
@@ -901,8 +891,6 @@ mod test_process_file {
 
     #[test]
     fn trash_mode_keeps_destination_when_source_rename_fails() {
-        use cli_tools_common::test_support::TempTree;
-
         let tree = TempTree::new();
         tree.file_with("clip.txt", "old destination");
         let before = tree.snapshot();
@@ -917,8 +905,6 @@ mod test_process_file {
 
     #[test]
     fn trash_mode_disposes_of_old_destination_only_after_installing_replacement() -> anyhow::Result<()> {
-        use cli_tools_common::test_support::TempTree;
-
         let tree = TempTree::new();
         tree.file_with("clip.txt", "old destination");
         tree.file_with("clip_1.txt", "replacement");
@@ -936,8 +922,6 @@ mod test_process_file {
 
     #[test]
     fn trash_failure_leaves_old_destination_in_recovery_directory() {
-        use cli_tools_common::test_support::TempTree;
-
         let tree = TempTree::new();
         tree.file_with("clip.txt", "old destination");
         tree.file_with("clip_1.txt", "replacement");

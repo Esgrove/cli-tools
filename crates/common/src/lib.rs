@@ -65,6 +65,8 @@ use jiff::{Timestamp, tz::TimeZone};
 use regex::Regex;
 #[cfg(feature = "async")]
 use tokio::sync::Semaphore;
+#[cfg(target_os = "macos")]
+use trash::macos::{DeleteMethod, TrashContextExtMacos};
 use unicode_normalization::UnicodeNormalization;
 
 /// Shared regex to match video resolutions like 1080p, 2160p, or 1920x1080.
@@ -738,8 +740,6 @@ pub fn format_timestamp(timestamp: i64) -> String {
 pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let context = {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-
         let mut context = trash::TrashContext::new();
         context.set_delete_method(DeleteMethod::NsFileManager);
         context
@@ -1748,6 +1748,8 @@ mod path_utility_tests {
 mod directory_utility_tests {
     use super::*;
     use std::fs::File;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     #[test]
@@ -1784,8 +1786,6 @@ mod directory_utility_tests {
     #[cfg(unix)]
     #[test]
     fn is_directory_empty_false_for_unreadable_non_empty_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempdir().unwrap();
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
@@ -1947,6 +1947,9 @@ mod trash_or_delete_tests {
 
 #[cfg(test)]
 mod additional_path_utility_tests {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
     use tempfile::tempdir;
 
@@ -1992,8 +1995,6 @@ mod additional_path_utility_tests {
     #[cfg(unix)]
     #[test]
     fn insert_suffix_before_extension_preserves_non_utf8_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
         let path = Path::new(OsStr::from_bytes(b"dir/movie\xff.mp4"));
         let result = insert_suffix_before_extension(path, ".x265");
         assert_eq!(result.as_os_str().as_bytes(), b"dir/movie\xff.x265.mp4");

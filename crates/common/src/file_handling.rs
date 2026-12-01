@@ -12,9 +12,23 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+};
 
 use crate::{append_extension_to_path, into_nfc};
 
@@ -770,12 +784,8 @@ fn create_unique_sibling_directory(target: &Path, extension: &str) -> io::Result
 /// rather than `remove_file`.
 fn remove_file_or_symlink(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-
-        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
-            return fs::remove_dir(path);
-        }
+    if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+        return fs::remove_dir(path);
     }
     fs::remove_file(path)
 }
@@ -827,7 +837,6 @@ fn create_unique_sibling_file(
         options.write(true).create_new(true);
         #[cfg(unix)]
         if let Some(permissions) = target_permissions {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             // Ensure the file starts at least as restrictive as the target while remaining writable during staging.
             options.mode(permissions.mode() | 0o200);
         }
@@ -911,8 +920,6 @@ fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option
                 let same_file = same_unix_file_identity(&metadata, &target_file.metadata()?);
                 #[cfg(windows)]
                 let same_file = {
-                    use std::os::windows::io::AsRawHandle;
-
                     let (source_id, _) = windows_file_information(source_file.as_raw_handle())?;
                     let (target_id, _) = windows_file_information(target_file.as_raw_handle())?;
                     same_windows_file_id(source_id, target_id)
@@ -1087,8 +1094,6 @@ fn directory_has_both_entries(directory: &Path, left_name: &std::ffi::OsStr, rig
 /// Returns `Some((is_directory, link_count))` when both paths name the same underlying object.
 #[cfg(unix)]
 fn same_entry_metadata_without_following(left: &Path, right: &Path) -> Option<(bool, u64)> {
-    use std::os::unix::fs::MetadataExt;
-
     let left_meta = fs::symlink_metadata(left).ok()?;
     let right_meta = fs::symlink_metadata(right).ok()?;
     if same_unix_file_identity(&left_meta, &right_meta) {
@@ -1122,8 +1127,6 @@ const fn same_entry_metadata_without_following(_left: &Path, _right: &Path) -> O
 /// Compare device and inode numbers for two sets of Unix file metadata.
 #[cfg(unix)]
 fn same_unix_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
@@ -1152,14 +1155,6 @@ fn paths_refer_to_same_file_by_metadata(left: &Path, right: &Path) -> bool {
 /// Read the Windows volume serial, file index, and link count for `path`.
 #[cfg(windows)]
 fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u32, u32), u32)> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let flags = if follow_symlinks {
         FILE_FLAG_BACKUP_SEMANTICS
@@ -1193,8 +1188,6 @@ fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u3
 /// Read the Windows file identity and link count from an open handle.
 #[cfg(windows)]
 fn windows_file_information(handle: std::os::windows::io::RawHandle) -> io::Result<((u32, u32, u32), u32)> {
-    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-
     // SAFETY: Callers keep the handle open for the call, and the output points to a writable structure.
     #[expect(unsafe_code, reason = "reading file information through the Win32 API")]
     let information = unsafe {
@@ -2323,6 +2316,9 @@ mod test_copy_dir_recursive {
 
 #[cfg(test)]
 mod test_write_atomically {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     use tempfile::TempDir;
@@ -2359,8 +2355,6 @@ mod test_write_atomically {
     #[cfg(unix)]
     #[test]
     fn keeps_permissions_and_symbolic_links() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = TempDir::new().expect("temp directory");
         let path = directory.path().join("script.sh");
         let link = directory.path().join("link.sh");

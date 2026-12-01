@@ -535,6 +535,8 @@ mod test_parse_torrents {
 
 #[cfg(test)]
 mod test_torrent_adder {
+    use std::sync::{Arc, Mutex};
+
     use crate::test_server::{Route, route, serve};
     use crate::utils::test_torrent_info_helpers::create_torrent_info;
 
@@ -594,8 +596,6 @@ mod test_torrent_adder {
 
     #[tokio::test]
     async fn filtered_torrent_starts_only_after_its_exclusions_are_verified() -> Result<()> {
-        use std::sync::{Arc, Mutex};
-
         for (paused, can_verify) in [(false, true), (true, true), (false, false)] {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let request_log = Arc::clone(&requests);
@@ -679,8 +679,6 @@ mod test_torrent_adder {
 
     #[tokio::test]
     async fn existing_torrent_renames_use_current_server_paths() -> Result<()> {
-        use std::sync::{Arc, Mutex};
-
         for (multi_file, server_files, old_path, endpoint) in [
             (
                 false,

@@ -123,6 +123,8 @@ mod test_video_extensions {
 #[cfg(test)]
 mod test_discover_video_files {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     use tempfile::tempdir;
 
@@ -161,8 +163,6 @@ mod test_discover_video_files {
     #[cfg(unix)]
     #[test]
     fn skips_symlinked_video_files_during_directory_walk() {
-        use std::os::unix::fs::symlink;
-
         let temp = tempdir().unwrap();
         let root = temp.path().join("videos");
         let outside = temp.path().join("outside.mp4");

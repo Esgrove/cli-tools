@@ -742,6 +742,7 @@ mod thumbnail_progress_prefix_tests {
 
 #[cfg(test)]
 mod test_thumbnail_helpers {
+    use clap::Parser;
     use cli_tools_media::Resolution;
 
     use super::*;
@@ -786,8 +787,6 @@ mod test_thumbnail_helpers {
 
     #[test]
     fn cli_font_size_overrides_portrait_and_square_defaults() {
-        use clap::Parser;
-
         let args = ThumbnailArgs::try_parse_from(["thumbs", "--fontsize", "12"]).unwrap();
         let creator = creator(PathBuf::new(), Config::from_args(&args).unwrap());
         let sizes = [(720, 1280), (1080, 1080), (1920, 1080)].map(|(width, height)| {

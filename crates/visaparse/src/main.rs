@@ -68,6 +68,9 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod test_args {
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
     use super::*;
 
     #[test]
@@ -99,9 +102,6 @@ mod test_args {
 
     #[test]
     fn parses_completion_and_has_valid_command_definition() {
-        use clap::CommandFactory;
-        use clap_complete::Shell;
-
         let args = VisaParseArgs::try_parse_from(["visaparse", "completion", "bash", "--install"])
             .expect("completion should parse");
         assert!(matches!(
