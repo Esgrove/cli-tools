@@ -1018,3 +1018,58 @@ mod test_width_resolver_relative_paths {
         );
     }
 }
+
+#[cfg(test)]
+mod test_project_config_mutation_gaps {
+    use super::test_helpers::*;
+    use super::*;
+
+    #[test]
+    fn zero_widths_are_ignored_across_config_formats_and_flake8_max_doc_length_wins() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // EditorConfig: root = false does not set is_root; comments and max_line_length = 0 are ignored.
+        write_file(
+            dir.path(),
+            ".editorconfig",
+            "# comment\n; semicolon comment\nroot = false\n\n[*.rs]\nmax_line_length = 0\n",
+        );
+        let target_rs = dir.path().join("lib.rs");
+        let (ec_result, is_root) = editorconfig_width(dir.path(), &target_rs);
+        assert!(matches!(ec_result, EditorConfigWidth::Unset));
+        assert!(!is_root);
+
+        // Flake8: max-doc-length = 0 is ignored, positive max-doc-length takes priority over max-line-length.
+        write_file(
+            dir.path(),
+            ".flake8",
+            "[flake8]\nmax-doc-length = 0\nmax-line-length = 0\n",
+        );
+        assert!(flake8_width(dir.path()).is_none());
+        write_file(
+            dir.path(),
+            ".flake8",
+            "[flake8]\nmax-doc-length = 72\nmax-line-length = 100\n",
+        );
+        assert_eq!(flake8_width(dir.path()).map(|source| source.width), Some(72));
+
+        // Prettier & markdownlint ignore zero values and comment lines starting with `//` or `#`.
+        write_file(
+            dir.path(),
+            ".prettierrc",
+            "// printWidth: 80\n# printWidth: 90\n{\"printWidth\": 0}\n",
+        );
+        assert!(prettier_width(dir.path()).is_none());
+
+        write_file(
+            dir.path(),
+            ".markdownlint.jsonc",
+            "// \"line_length\": 80\n# line_length: 90\n{\"line_length\": 0}\n",
+        );
+        assert!(markdownlint_width(dir.path()).is_none());
+
+        // TOML integer rejects 0.
+        let toml_zero: toml::Value = toml::from_str("max_width = 0\n").unwrap();
+        assert_eq!(toml_integer(&toml_zero, &["max_width"]), None);
+    }
+}

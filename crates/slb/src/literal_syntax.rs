@@ -84,3 +84,21 @@ pub fn inside_make_definition(line: &str, depth: &mut usize) -> bool {
     }
     already_inside || *depth > 0
 }
+
+#[cfg(test)]
+mod test_inside_make_definition {
+    use super::*;
+
+    #[test]
+    fn tracks_define_body_and_endef_lines() {
+        let mut depth = 0;
+        assert!(!inside_make_definition("# normal comment", &mut depth));
+        assert!(inside_make_definition("define FOO", &mut depth));
+        assert_eq!(depth, 1);
+        assert!(inside_make_definition("\tendef", &mut depth));
+        assert_eq!(depth, 1);
+        assert!(inside_make_definition("endef # closes FOO", &mut depth));
+        assert_eq!(depth, 0);
+        assert!(!inside_make_definition("# outside again", &mut depth));
+    }
+}

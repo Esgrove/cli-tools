@@ -1577,3 +1577,33 @@ mod test_string_literals_stay_verbatim {
         );
     }
 }
+
+#[cfg(test)]
+mod test_formatter_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn mixed_line_endings_choose_dominant_ending_when_splitting_final_line() {
+        // Two CRLF lines and one LF line -> dominant ending is CRLF; splitting final line without newline uses CRLF.
+        let source = "First line.\r\nSecond line.\r\nThird line.\nAlpha sentence. Beta sentence.";
+        let options = FormatOptions::with_width(25);
+        let result = format(source, FileKind::Markdown, &options);
+        let fixed = result.fixed_text.expect("final line should split");
+        assert!(fixed.contains("Alpha sentence.\r\nBeta sentence."), "{fixed:?}");
+
+        // Equal CRLF and LF lines default to LF (`>` not `>=`).
+        let tied = "First line.\r\nSecond line.\nAlpha sentence. Beta sentence.";
+        let tied_fixed = format(tied, FileKind::Markdown, &options)
+            .fixed_text
+            .expect("tied endings should split");
+        assert!(tied_fixed.contains("Alpha sentence.\nBeta sentence."), "{tied_fixed:?}");
+    }
+
+    #[test]
+    fn shift_ranges_leaves_empty_selection_empty_when_replacements_exist() {
+        let empty = LineRanges::default();
+        let replacements = vec![Some(("// a".to_string(), "let x = 1;".to_string()))];
+        let shifted = shift_ranges(&empty, &replacements);
+        assert!(shifted.is_empty());
+    }
+}

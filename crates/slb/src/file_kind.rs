@@ -429,4 +429,16 @@ mod test_file_kind_extensions {
         assert!(FileKind::CLike.comment_style().block.is_some());
         assert!(FileKind::Yaml.comment_style().block.is_none());
     }
+
+    #[test]
+    fn detects_dockerfile_and_containerfile_with_suffix_extensions() {
+        assert_eq!(
+            FileKind::from_path(Path::new("Dockerfile.prod")),
+            Some(FileKind::Dockerfile)
+        );
+        assert_eq!(
+            FileKind::from_path(Path::new("Containerfile.dev")),
+            Some(FileKind::Dockerfile)
+        );
+    }
 }
