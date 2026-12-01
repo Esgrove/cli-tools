@@ -1362,4 +1362,30 @@ mod test_task_groups {
         assert!(validate("[groups.test]\njobs = 0").is_err());
         assert!(TaskFile::from_toml_str("[groups.test]\nparallel = true").is_err());
     }
+
+    #[test]
+    fn validates_flag_names_task_ids_and_dependency_cycles() {
+        assert!(validate("[flags.\"-bad\"]").is_err());
+        assert!(validate("[flags.\"bad_name\"]").is_err());
+        assert!(validate("[tasks.\"-bad\"]\nlabel = \"Bad\"\ncommand = [\"true\"]").is_err());
+        assert!(validate("[tasks.\"\"]\nlabel = \"Empty\"\ncommand = [\"true\"]").is_err());
+
+        let cycle = concat!(
+            "[tasks.first]\n",
+            "label = \"First\"\n",
+            "deps = [\"second\"]\n",
+            "command = [\"true\"]\n",
+            "[tasks.second]\n",
+            "label = \"Second\"\n",
+            "deps = [\"first\"]\n",
+            "command = [\"true\"]\n",
+        );
+        let error = validate(cycle).unwrap_err();
+        assert!(error.to_string().contains("cycle"), "{error}");
+
+        assert!(validate("[conditions]\nci = \"macos\"\n").is_err());
+        assert!(validate("[flags.all]\n[conditions]\nall = \"ci\"\n").is_err());
+        let task_file = TaskFile::from_toml_str("[conditions]\nfoo = \"ci\"\n").unwrap();
+        assert!(task_file.parsed_conditions().is_ok());
+    }
 }
