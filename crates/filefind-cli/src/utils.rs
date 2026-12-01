@@ -843,4 +843,12 @@ mod test_highlight_patterns {
         let prepared = HighlightPatterns::new(&["", ""]);
         assert!(matches!(prepared.highlight("abc"), Cow::Borrowed("abc")));
     }
+
+    #[test]
+    fn highlights_multibyte_pattern_past_byte_offset_two() {
+        let prepared = HighlightPatterns::new(&["ä"]);
+        let rendered = prepared.highlight("xxxäyyy");
+        assert!(matches!(rendered, Cow::Owned(_)));
+        assert_eq!(cli_tools_common::strip_ansi_codes(&rendered), "xxxäyyy");
+    }
 }
