@@ -742,5 +742,20 @@ mod test_docstring_mutation_gaps {
             &docstring,
             &FormatOptions::with_width(21)
         ));
+
+        // Multi-line content whose reflow fits only when opening prefix and closing quote widths are counted.
+        let two_line = ["    \"\"\"Return the label", "    of the given value.\"\"\""];
+        let two_doc = Docstring::at(&two_line, 0).unwrap();
+        // 4 indent + 3 opening + 36 text ("Return the label of the given value.") + 3 closing = 46 columns.
+        assert!(collapses_to_one_line(
+            &two_line,
+            &two_doc,
+            &FormatOptions::with_width(46)
+        ));
+        assert!(!collapses_to_one_line(
+            &two_line,
+            &two_doc,
+            &FormatOptions::with_width(45)
+        ));
     }
 }
