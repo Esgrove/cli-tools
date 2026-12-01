@@ -465,3 +465,44 @@ mod test_find_dockerfiles {
         assert_eq!(dockerfiles, vec![link_root.join("Dockerfile")]);
     }
 }
+
+#[cfg(test)]
+mod test_discovery_mutation_gaps {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn member_manifests_excludes_root_and_non_members() {
+        let workspace = CargoWorkspace {
+            workspace_root: PathBuf::from("/ws"),
+            workspace_members: BTreeSet::from(["root".to_string(), "member".to_string()]),
+            packages: vec![
+                CargoPackage {
+                    id: "root".to_string(),
+                    manifest_path: PathBuf::from("/ws/Cargo.toml"),
+                },
+                CargoPackage {
+                    id: "member".to_string(),
+                    manifest_path: PathBuf::from("/ws/crates/member/Cargo.toml"),
+                },
+                CargoPackage {
+                    id: "external".to_string(),
+                    manifest_path: PathBuf::from("/registry/ext/Cargo.toml"),
+                },
+            ],
+        };
+        let manifests: Vec<PathBuf> = workspace.member_manifests().into_iter().collect();
+        assert_eq!(manifests, vec![PathBuf::from("/ws/crates/member/Cargo.toml")]);
+    }
+
+    #[test]
+    fn find_dockerfiles_skips_directories_named_dockerfile_and_walks_root_named_target() {
+        let temp = TempDir::new().unwrap();
+        let target_root = temp.path().join("target");
+        fs::create_dir_all(target_root.join("Dockerfile")).unwrap();
+        fs::write(target_root.join("app.Dockerfile"), "FROM rust:1.90\n").unwrap();
+
+        let found = find_dockerfiles(&target_root, &[]);
+        assert_eq!(found, vec![target_root.join("app.Dockerfile")]);
+    }
+}
