@@ -340,4 +340,20 @@ mod test_name_suggester {
             "New Name.mp4"
         );
     }
+
+    #[test]
+    fn rename_options_normalizes_date_and_extension_across_both_choices() {
+        let info = create_torrent_info(
+            "Show.2024.05.01.torrent",
+            Some("Internal.Name.mkv"),
+            None,
+            false,
+            false,
+            None,
+        );
+        let names = NameSuggester::default();
+        let (suggested, internal) = names.rename_options(&info);
+        assert_eq!(suggested, "Show.2024.05.01.mkv");
+        assert_eq!(internal.as_deref(), Some("Internal.Name.2024.05.01.mkv"));
+    }
 }

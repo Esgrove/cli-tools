@@ -1994,3 +1994,78 @@ mod test_bencode_properties {
         }
     }
 }
+
+#[cfg(test)]
+mod test_torrent_mutation_gaps {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn image_count_and_size_exclusion_reasons_cover_exact_boundaries_and_units() {
+        let files = [
+            FileInfo {
+                index: 0,
+                path: Cow::Borrowed("cover.jpg"),
+                size: 100,
+                exclusion_reason: None,
+            },
+            FileInfo {
+                index: 1,
+                path: Cow::Borrowed("poster.png"),
+                size: 200,
+                exclusion_reason: None,
+            },
+            FileInfo {
+                index: 2,
+                path: Cow::Borrowed("clip.mp4"),
+                size: 500,
+                exclusion_reason: None,
+            },
+        ];
+        assert!(files[0].has_extension(is_image_extension));
+        assert!(!files[2].has_extension(is_image_extension));
+        assert_eq!(count_image_files(&[]), 0);
+        assert_eq!(count_image_files(&files[..1]), 1);
+        assert_eq!(count_image_files(&files), 2);
+
+        // Exact boundary passes, and values below it report MB or byte-formatted fallback.
+        let five_mb = 5 * BYTES_PER_MB;
+        assert_eq!(size_exclusion_reason(five_mb, Some(five_mb), Some(5), false), None);
+        assert_eq!(
+            size_exclusion_reason(five_mb - 1, Some(five_mb), Some(5), false).as_deref(),
+            Some("size < 5 MB")
+        );
+        assert_eq!(
+            size_exclusion_reason(100, Some(500), Some(0), true).as_deref(),
+            Some("image size < 500 B")
+        );
+
+        // Image count threshold requires > 1.
+        assert_eq!(image_count_exclusion_reason(0, Some(1)), None);
+        assert!(image_count_exclusion_reason(1, Some(2)).is_some());
+        assert_eq!(image_count_exclusion_reason(2, Some(2)), None);
+
+        // Image KB exclusion checks exact boundary and KB formatting vs fallback.
+        let fifty_kb = 50 * BYTES_PER_KB;
+        assert_eq!(image_size_exclusion_reason(fifty_kb, Some(fifty_kb), Some(50)), None);
+        assert_eq!(
+            image_size_exclusion_reason(fifty_kb - 1, Some(fifty_kb), Some(50)).as_deref(),
+            Some("image size < 50 KB")
+        );
+        assert_eq!(
+            image_size_exclusion_reason(10, Some(500), Some(0)).as_deref(),
+            Some("image size < 500 B")
+        );
+    }
+
+    #[test]
+    fn torrent_deserializes_info_path_via_lossy_string_vec_option() {
+        let bencode = b"d4:infod6:lengthi1024e4:name4:Root4:pathl3:sub9:movie.mkve12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+        let torrent = Torrent::from_buffer(bencode).unwrap();
+        assert_eq!(
+            torrent.info.path.as_deref(),
+            Some(&["sub".to_string(), "movie.mkv".to_string()][..])
+        );
+    }
+}

@@ -490,4 +490,15 @@ mod test_resolve_tags {
         let result = rules.resolve(Path::new("/torrents/Any.Show.torrent"));
         assert_eq!(result, Some("default-tag".to_string()));
     }
+
+    #[test]
+    fn equal_path_match_scores_keep_the_first_configured_rule() {
+        let rules = make_rules_with_paths(
+            Some("default-tag"),
+            vec![],
+            vec![("Media/Movies", "first-tag"), ("Media/Movies", "second-tag")],
+        );
+        let result = rules.resolve(Path::new("/Archive/Media/Movies/Film.torrent"));
+        assert_eq!(result, Some("first-tag".to_string()));
+    }
 }
