@@ -1800,3 +1800,57 @@ mod test_markdown_edge_cases {
         assert_eq!(paragraph.first_prefix, "  > ");
     }
 }
+
+#[cfg(test)]
+mod test_markdown_mutation_gaps {
+    use super::*;
+
+    #[test]
+    fn ignore_file_marker_handles_multi_line_files_and_table_separator_boundaries() {
+        assert!(has_ignore_file_marker(&[
+            "line 1",
+            "line 2",
+            "<!-- slb-ignore-file -->"
+        ]));
+        assert!(!has_ignore_file_marker(&["plain prose line"]));
+
+        // Standalone pipe-table separator without leading `|` classifies as Verbatim.
+        assert_eq!(classify("--- | ---", None), LineClass::Verbatim);
+        assert_eq!(classify(":--- | ---:", None), LineClass::Verbatim);
+
+        // Field starting with `@` vs plain text.
+        assert_eq!(classify("@param name Description", None), LineClass::Field);
+        assert_eq!(classify("normal prose", None), LineClass::Text);
+    }
+
+    #[test]
+    fn fence_math_html_comment_and_doctest_boundaries_cover_indents_and_offsets() {
+        // Fence indented by exactly MAX_FENCE_INDENT (3) is valid. Four spaces is indented code.
+        assert_eq!(opening_fence("   ```rs"), Some(('`', 3)));
+        assert_eq!(opening_fence("    ```rs"), None);
+
+        // Blank lines inside an indented list fence do not close the fence. Dedented non-blank text does.
+        let fenced_lines = ["- ```rs", "  let a = 1;", "", "  ```", "after"];
+        assert_eq!(find_fence_close(&fenced_lines, 0, '`', 3, 2), 4);
+        let dedented = ["- ```rs", "  let a = 1;", "outside"];
+        assert_eq!(find_fence_close(&dedented, 0, '`', 3, 2), 2);
+
+        // Single-line and multi-line math blocks and HTML comments at non-zero start indices.
+        let math = ["intro", "prev", "$$a + b$$", "next"];
+        assert_eq!(find_math_fence_end(&math, 2, math[2]), 3);
+        let html_comment = ["intro", "prev", "<!-- start", "end -->", "next"];
+        assert_eq!(find_html_comment_end(&html_comment, 2, html_comment[2]), 4);
+
+        // List item continuation indented less than `content_start + CODE_INDENT` joins, and deeper lines stop.
+        let list_lines = ["- first line", "  continues", "      code block"];
+        assert_eq!(collect_list_item(&list_lines, 0, 2), 2);
+
+        // Colon-introduced indented block stops text collection at `leading_width(above) + code_indent`.
+        let colon_lines = ["  Introduces:", "      indented block"];
+        assert_eq!(collect_text(&colon_lines, 0, 4), (1, false));
+
+        // Doctest at index 2 ends at blank line.
+        let doctest = ["intro", "prev", ">>> 1 + 1", "2", "", "after"];
+        assert_eq!(doctest_end(&doctest, 2), 4);
+    }
+}
