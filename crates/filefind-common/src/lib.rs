@@ -1235,6 +1235,8 @@ mod tests {
         assert_eq!(normalize_drive_root(Path::new("é:")), PathBuf::from("é:"));
         assert_eq!(normalize_drive_root(Path::new("é")), PathBuf::from("é"));
         assert_eq!(normalize_drive_root(Path::new("C:é")), PathBuf::from("C:é"));
+        assert_eq!(extract_drive_letter(Path::new(r"d:\folder")), Some('D'));
+        assert_eq!(extract_drive_letter(Path::new("/unix/path")), None);
     }
 
     #[test]

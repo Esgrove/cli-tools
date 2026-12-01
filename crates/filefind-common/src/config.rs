@@ -1172,4 +1172,13 @@ color = false
         assert_eq!(config.cli.max_results, 0);
         assert!(!config.cli.color);
     }
+
+    #[test]
+    fn output_format_from_str_parses_all_variants() {
+        assert_eq!("list".parse::<OutputFormat>(), Ok(OutputFormat::List));
+        assert_eq!("name".parse::<OutputFormat>(), Ok(OutputFormat::Name));
+        assert_eq!("grouped".parse::<OutputFormat>(), Ok(OutputFormat::Grouped));
+        assert_eq!("info".parse::<OutputFormat>(), Ok(OutputFormat::Info));
+        assert!("unknown".parse::<OutputFormat>().is_err());
+    }
 }
