@@ -293,4 +293,21 @@ mod test_file_hash_interrupted {
         assert_eq!(reported_bytes, payload.len() as u64);
         assert_eq!(hash, blake3::hash(payload));
     }
+
+    #[test]
+    fn hash_reader_propagates_non_interrupted_errors_and_converts_epoch_times() {
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken"))
+            }
+        }
+
+        assert!(hash_reader_with_progress(BrokenReader, Path::new("broken.bin"), |_| {}).is_err());
+
+        let after_epoch = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
+        assert_eq!(system_time_to_unix_nanos(after_epoch), 10_000_000_000);
+        assert_eq!(system_time_to_unix_nanos(before_epoch), -5_000_000_000);
+    }
 }

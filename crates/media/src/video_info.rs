@@ -1460,3 +1460,72 @@ mod test_sub_kbps_bitrate_fallback {
         assert_eq!(info.bitrate_kbps, Some(1));
     }
 }
+
+#[cfg(test)]
+mod test_video_info_mutation_gaps {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn bit_depth_from_pixel_format_distinguishes_all_bit_depths() {
+        assert_eq!(bit_depth_from_pixel_format("nv12"), Some(8));
+        assert_eq!(bit_depth_from_pixel_format("yuv420p"), Some(8));
+        assert_eq!(bit_depth_from_pixel_format("rgb24"), Some(8));
+        assert_eq!(bit_depth_from_pixel_format("yuv420p10le"), Some(10));
+        assert_eq!(bit_depth_from_pixel_format("yuv420p12le"), Some(12));
+        assert_eq!(bit_depth_from_pixel_format("gray16le"), Some(16));
+        assert_eq!(bit_depth_from_pixel_format("rgb48le"), Some(16));
+        assert_eq!(bit_depth_from_pixel_format("bgr48le"), Some(16));
+        assert_eq!(bit_depth_from_pixel_format("rgba64le"), Some(16));
+        assert_eq!(bit_depth_from_pixel_format("bgra64le"), Some(16));
+        assert_eq!(bit_depth_from_pixel_format("unknown_fmt"), None);
+    }
+
+    #[test]
+    fn parse_ffprobe_output_reads_size_pix_fmt_and_rejects_zero_values() {
+        let parsed = VideoInfo::parse_ffprobe_output(
+            "codec_name=hevc\nwidth=1920\nheight=1080\nsize=4096\npix_fmt=yuv420p10le\nduration=0\nbit_rate=0\n",
+        );
+        assert_eq!(parsed.size_bytes, Some(4096));
+        assert_eq!(parsed.bit_depth, Some(10));
+        assert_eq!(parsed.duration, None);
+        assert_eq!(parsed.bitrate_kbps, None);
+    }
+
+    #[test]
+    fn ffmpeg_input_path_and_is_quarter_turn_handle_boundaries() {
+        assert_eq!(ffmpeg_input_path(Path::new("-clip.mp4")), PathBuf::from("./-clip.mp4"));
+        assert_eq!(ffmpeg_input_path(Path::new("./clip.mp4")), PathBuf::from("./clip.mp4"));
+        assert_eq!(
+            ffmpeg_input_path(Path::new("/abs/clip.mp4")),
+            PathBuf::from("/abs/clip.mp4")
+        );
+
+        assert!(is_quarter_turn(90.0));
+        assert!(is_quarter_turn(-90.0));
+        assert!(!is_quarter_turn(91.0));
+        assert!(!is_quarter_turn(89.0));
+    }
+
+    #[test]
+    fn summary_lines_report_exact_averages_and_remaining_resolution_count() {
+        let mut stats = VideoStats::new();
+        for (index, width) in [400_u32, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500]
+            .into_iter()
+            .enumerate()
+        {
+            stats.add(&VideoInfo {
+                resolution: Some(Resolution::new(width, 300)),
+                duration: Some(60.0 * (index as f64 + 1.0)),
+                size_bytes: Some(1_048_576 * (index as u64 + 1)),
+                ..VideoInfo::default()
+            });
+        }
+        let lines = stats.summary_lines(false);
+        let joined = lines.join("\n");
+        assert!(joined.contains("... 2 more resolutions with 2 files"), "{joined}");
+        assert!(joined.contains("avg: 6m 30s"), "{joined}");
+        assert!(joined.contains("avg: 6.50 MB"), "{joined}");
+    }
+}
