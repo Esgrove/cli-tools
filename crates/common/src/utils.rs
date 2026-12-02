@@ -1395,7 +1395,7 @@ mod test_utils_edge_cases {
         assert_eq!(find_command_in("", OsStr::new("")), None);
 
         let dir = TempDir::new().unwrap();
-        let tool = dir.path().join("mytool");
+        let tool = dir.path().join(format!("mytool{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
@@ -1411,7 +1411,7 @@ mod test_utils_edge_cases {
         // A relative path with a separator must not be searched inside PATH directories.
         let nested_dir = dir.path().join("nested");
         std::fs::create_dir(&nested_dir).unwrap();
-        let nested_tool = nested_dir.join("subtool");
+        let nested_tool = nested_dir.join(format!("subtool{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&nested_tool, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
