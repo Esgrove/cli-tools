@@ -924,7 +924,8 @@ mod tests {
     fn test_reset_database_nonexistent_path_is_noop() {
         let nonexistent = Path::new("Z:\\nonexistent\\db.sqlite");
         assert!(!nonexistent.exists(), "Path should not exist before test");
-        reset_database(nonexistent, true).expect("reset_database should succeed for nonexistent path");
+        reset_database_with_running_check(nonexistent, true, false)
+            .expect("reset_database should succeed for nonexistent path");
         assert!(
             !nonexistent.exists(),
             "Nonexistent path should still not exist after reset"
@@ -938,7 +939,7 @@ mod tests {
         std::fs::write(&db_path, "dummy database content").expect("Failed to write file");
         assert!(db_path.exists(), "Database file should exist before reset");
 
-        reset_database(&db_path, true).expect("reset_database with force should succeed");
+        reset_database_with_running_check(&db_path, true, false).expect("reset_database with force should succeed");
         assert!(!db_path.exists(), "Database file should be deleted after forced reset");
         // Parent directory should still exist
         assert!(temp.path().exists(), "Parent directory should not be deleted");
@@ -952,7 +953,7 @@ mod tests {
         std::fs::write(&db_path, "database").expect("Failed to write db file");
         std::fs::write(&other_file, "keep me").expect("Failed to write other file");
 
-        reset_database(&db_path, true).expect("reset_database should succeed");
+        reset_database_with_running_check(&db_path, true, false).expect("reset_database should succeed");
         assert!(!db_path.exists(), "Database should be deleted");
         assert!(other_file.exists(), "Other files should not be affected");
         assert_eq!(
