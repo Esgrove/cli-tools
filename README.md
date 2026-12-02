@@ -155,7 +155,7 @@ Options:
   -a, --auto                      Auto-confirm all prompts without asking
   -c, --create                    Create directories for files with matching prefixes
   -D, --debug                     Print debug information
-  -f, --force                     Overwrite existing files
+  -f, --force                     Overwrite existing files and unpack without asking
   -F, --files-only                Only match input files, do not offer directory merges
   -n, --include <INCLUDE>         Include files that match the given pattern
   -e, --exclude <EXCLUDE>         Exclude files that match the given pattern

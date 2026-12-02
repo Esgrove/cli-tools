@@ -15,11 +15,11 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use cli_tools_common::{
     PathChange, count_label, get_relative_path_or_filename, path_to_filename_string, path_to_string_relative,
-    print_error, print_magenta, print_yellow,
+    print_bold, print_error, print_magenta, print_yellow,
 };
 use cli_tools_dirmove::{
     DirectoryInfo, DirectoryScan, FileInfo, FileMatch, GroupingProgress, GroupingStage, MergeEvent, MergeObserver,
-    MoveEvent, MoveObserver, PlannedMove, Roots, UnpackEvent, UnpackObserver, UnpackPlan,
+    MoveEvent, MoveObserver, PlannedMove, Roots, UnpackCandidates, UnpackEvent, UnpackObserver, UnpackPlan,
 };
 
 /// Prints unpacking, file moves, and directory merges with a byte progress bar.
@@ -399,6 +399,24 @@ pub fn print_ignored_group_name_saved(name: &str, result: &anyhow::Result<bool>)
             name.cyan()
         ),
         Err(error) => print_error!("Failed to update config: {error}"),
+    }
+}
+
+/// Print the unwanted directories to trash and the directories to unpack before asking to confirm them.
+///
+/// Paths are shown relative to the input root that holds them.
+pub fn print_unpack_candidates(roots: &Roots, candidates: &UnpackCandidates) {
+    if !candidates.unwanted.is_empty() {
+        print_bold!("Unwanted directories to trash:");
+        for directory in &candidates.unwanted {
+            println!("  {}", roots.merge_display_path(directory));
+        }
+    }
+    if !candidates.unpack.is_empty() {
+        print_bold!("Directories to unpack:");
+        for directory in &candidates.unpack {
+            println!("  {}", roots.merge_display_path(directory));
+        }
     }
 }
 

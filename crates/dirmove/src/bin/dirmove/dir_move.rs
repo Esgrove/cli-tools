@@ -186,7 +186,7 @@ impl DirMove {
 
     /// Delete unwanted directories and unpack configured directory names across every input root.
     ///
-    /// Prompts for confirmation unless `--auto` or `--print` (dry-run) is enabled.
+    /// Lists the directories and prompts for confirmation unless `--auto`, `--force`, or `--print` (dry-run) is enabled.
     /// Skips directories containing files actively locked by another process.
     fn unpack_directories(&self) -> anyhow::Result<()> {
         let unpacker = Unpacker::new(
@@ -200,7 +200,8 @@ impl DirMove {
         if unwanted_count == 0 && unpack_count == 0 {
             return Ok(());
         }
-        if !self.config.auto && !self.config.dryrun {
+        if !self.config.auto && !self.config.overwrite && !self.config.dryrun {
+            report::print_unpack_candidates(&self.roots, &candidates);
             let summary = match (unwanted_count, unpack_count) {
                 (unwanted, 0) => format!(
                     "Trash {}",
