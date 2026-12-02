@@ -24,18 +24,21 @@ struct CliHarness {
     config_path: PathBuf,
     /// Isolated shared cli-tools SQLite lock database path.
     tools_db_path: PathBuf,
+    /// Isolated daemon IPC path that nothing listens on, so a running daemon is never reached.
+    ipc_path: PathBuf,
 }
 
 impl CliHarness {
     /// Create a fresh isolated test harness with a default empty config file.
     fn new() -> Self {
         let tree = TempTree::new();
-        let root = tree.path().canonicalize().expect("temp tree root should canonicalize");
+        let root = canonical_root(tree.path());
         let state_dir = root.join("state");
         fs::create_dir_all(&state_dir).expect("create state dir");
         let db_path = state_dir.join("filefind.db");
         let config_path = state_dir.join("filefind.toml");
         let tools_db_path = state_dir.join("cli-tools.db");
+        let ipc_path = state_dir.join("filefindd.sock");
         fs::write(&config_path, "").expect("write empty config");
         Self {
             tree,
@@ -43,6 +46,7 @@ impl CliHarness {
             db_path,
             config_path,
             tools_db_path,
+            ipc_path,
         }
     }
 
@@ -67,6 +71,7 @@ impl CliHarness {
             .env("FILEFIND_CONFIG", &self.config_path)
             .env("CLI_TOOLS_CONFIG", "")
             .env("CLI_TOOLS_DB", &self.tools_db_path)
+            .env("FILEFIND_IPC_PATH", &self.ipc_path)
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE");
@@ -119,6 +124,19 @@ fn stdout_lines(output: &Output) -> Vec<String> {
 /// Format a path as a TOML basic string with escaped backslashes.
 fn toml_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "\\\\")
+}
+
+/// Canonicalize the temporary root the way a user writes a configured path.
+///
+/// Windows adds the `\\?\` extended-length prefix, which configured volume paths never carry,
+/// so it is stripped there to keep moved paths inside the indexed volume.
+fn canonical_root(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().expect("temp tree root should canonicalize");
+    #[cfg(windows)]
+    if let Some(stripped) = canonical.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        return PathBuf::from(stripped);
+    }
+    canonical
 }
 
 /// Build an indexed file entry for a path on the given volume.
