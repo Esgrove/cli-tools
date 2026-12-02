@@ -29,9 +29,11 @@ use crate::scanner::run_configured_scan;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::FileWatcher;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod test_media_move_replay;
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod test_teracopy_replay;
 
 /// Default USN Journal poll interval in milliseconds.
