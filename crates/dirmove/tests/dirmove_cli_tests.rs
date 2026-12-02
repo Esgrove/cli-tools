@@ -3,9 +3,10 @@
 //! Each test runs the compiled binary against a temporary tree and asserts the whole tree afterwards.
 //! The binary runs with an empty `CLI_TOOLS_CONFIG`, so it reads no user config,
 //! and keeps its name database inside an empty home directory.
-//! The auto flag answers every prompt, so no test waits for input.
+//! The auto flag answers every prompt, or the test writes the answers to standard input, so no test waits for input.
 //! The filefind index variables point into the home directory, so no run touches the user's index.
 
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -25,6 +26,25 @@ fn run_dirmove(home: &Path, arguments: &[&str], root: &Path) -> Output {
         .arg(root)
         .output()
         .expect("the dirmove binary should run")
+}
+
+/// Run the binary with the given arguments, writing `input` to its standard input to answer prompts.
+fn run_dirmove_with_input(home: &Path, arguments: &[&str], root: &Path, input: &str) -> Output {
+    let mut child = dirmove_command(home)
+        .args(arguments)
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the dirmove binary should start");
+    child
+        .stdin
+        .take()
+        .expect("standard input should be piped")
+        .write_all(input.as_bytes())
+        .expect("writing the prompt answers should succeed");
+    child.wait_with_output().expect("the dirmove binary should run")
 }
 
 /// Build a binary invocation that reads its config and keeps its database under `home`.
@@ -681,6 +701,55 @@ fn custom_and_normal_matches_under_force_do_not_overwrite_same_run_destination()
             "InboxB/Show.Alpha.S01E01.mkv",
             "Library/Show Alpha",
             "Library/Show Alpha/Show.Alpha.S01E01.mkv",
+        ]
+    );
+}
+
+#[test]
+fn unpack_prompt_lists_the_directories_and_declining_changes_nothing() {
+    let tree = TempTree::new();
+    tree.file_with("Library/Movie Night/subs/english.srt", "english");
+    let home = TempTree::new();
+    let before = tree.snapshot();
+
+    let output = run_dirmove_with_input(
+        home.path(),
+        &["--recurse", "--unpack", "subs"],
+        &tree.join("Library"),
+        "n\n",
+    );
+
+    assert_success(&output);
+    assert_eq!(tree.snapshot(), before);
+    let printed = stdout(&output).replace('\\', "/");
+    assert!(printed.contains("Directories to unpack:"), "{printed}");
+    assert!(printed.contains("  Movie Night/subs"), "{printed}");
+    assert!(printed.contains("Unpack 1 directory?"), "{printed}");
+}
+
+#[test]
+fn force_unpacks_without_asking() {
+    let tree = TempTree::new();
+    tree.file_with("Library/Movie Night/subs/english.srt", "english");
+    let home = TempTree::new();
+
+    let output = run_dirmove_with_input(
+        home.path(),
+        &["--force", "--recurse", "--unpack", "subs"],
+        &tree.join("Library"),
+        "n\n",
+    );
+
+    assert_success(&output);
+    let printed = stdout(&output);
+    assert!(!printed.contains("Unpack 1 directory?"), "{printed}");
+    assert!(!printed.contains("Directories to unpack:"), "{printed}");
+    assert_eq!(
+        tree.snapshot(),
+        vec![
+            "Library/",
+            "Library/Movie Night/",
+            "Library/Movie Night/english.srt: english",
         ]
     );
 }

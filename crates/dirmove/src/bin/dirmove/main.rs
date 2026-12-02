@@ -43,7 +43,7 @@ struct DirMoveArgs {
     #[arg(short = 'D', long)]
     debug: bool,
 
-    /// Overwrite existing files
+    /// Overwrite existing files and unpack without asking
     #[arg(short = 'f', long)]
     force: bool,
 
