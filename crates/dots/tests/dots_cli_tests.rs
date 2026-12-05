@@ -105,6 +105,30 @@ fn recursive_run_renames_files_at_every_depth_and_is_idempotent() {
 }
 
 #[test]
+fn prefix_dir_recursive_leaves_input_directory_files_and_uses_subdirectory_names() {
+    let tree = TempTree::new();
+    tree.file_with("input/top level file.txt", "top");
+    tree.file_with("input/show name/some episode.txt", "episode");
+    let home = TempTree::new();
+    let root = tree.join("input");
+
+    let output = run_dots(home.path(), &["-R"], &root);
+    assert_success(&output);
+
+    let snapshot = tree.snapshot();
+    assert!(
+        snapshot.contains(&"input/top level file.txt: top".to_string()),
+        "files directly in the input directory should be unchanged: {snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|entry| entry.starts_with("input/show name/Show.Name.")),
+        "subdirectory files should use the subdirectory name as prefix: {snapshot:?}"
+    );
+}
+
+#[test]
 fn recursive_directory_run_renames_nested_directories_deepest_first() {
     let tree = library_tree();
     let home = TempTree::new();

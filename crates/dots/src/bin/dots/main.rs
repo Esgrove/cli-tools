@@ -73,7 +73,7 @@ struct DotsCli {
     #[arg(short = 'B', long, conflicts_with = "prefix")]
     prefix_dir_start: bool,
 
-    /// Prefix files with their parent directory name
+    /// Prefix subdirectory files with their directory name
     #[arg(short = 'R', long, conflicts_with = "prefix")]
     prefix_dir_recursive: bool,
 
@@ -81,7 +81,7 @@ struct DotsCli {
     #[arg(short = 'j', long, conflicts_with = "suffix")]
     suffix_dir: bool,
 
-    /// Suffix files with their parent directory name
+    /// Suffix subdirectory files with their directory name
     #[arg(short = 'J', long, conflicts_with = "suffix")]
     suffix_dir_recursive: bool,
 
@@ -131,7 +131,7 @@ enum Command {
         #[arg(short = 'S', long)]
         start: bool,
 
-        /// Use each file's parent directory name as prefix
+        /// Use each file's subdirectory name as prefix
         #[arg(short = 'R', long)]
         recursive: bool,
     },
@@ -147,7 +147,7 @@ enum Command {
         #[arg(short = 'x', long)]
         name: Option<String>,
 
-        /// Use each file's parent directory name as suffix
+        /// Use each file's subdirectory name as suffix
         #[arg(short = 'R', long)]
         recursive: bool,
     },

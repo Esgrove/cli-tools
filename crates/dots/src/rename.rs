@@ -329,7 +329,8 @@ impl DotRename {
     }
 
     /// Get all files to rename using recursive prefix/suffix mode.
-    /// Each file uses its parent directory name as the prefix/suffix.
+    /// Each file in a subdirectory uses its immediate parent directory name as the prefix/suffix.
+    /// Files directly in the input directory are skipped.
     fn gather_files_with_recursive_prefix_suffix(&self) -> Vec<(PathBuf, PathBuf)> {
         if self.config.verbose {
             println!(
@@ -344,8 +345,10 @@ impl DotRename {
 
         let max_depth = if self.config.recurse { 100 } else { 1 };
 
-        // Collect all file paths first
+        // Start at depth 2 so files directly in the input directory are skipped,
+        // since their immediate parent is the input directory itself rather than a subdirectory.
         let paths: Vec<PathBuf> = WalkDir::new(&self.root)
+            .min_depth(2)
             .max_depth(max_depth)
             .into_iter()
             .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
@@ -1293,12 +1296,12 @@ mod test_prefix_suffix_options {
     }
 
     #[test]
-    fn test_recursive_mode_includes_root_and_subdir_files() {
+    fn test_recursive_mode_skips_root_files_and_uses_subdir_names() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let root = create_subdir(temp_dir.path(), "Root");
         let sub = create_subdir(&root, "Subdir");
 
-        // File in root should use "Root" as parent
+        // File directly in the input directory is left unchanged
         create_test_file(&root, "root_file.txt");
         // File in subdir should use "Subdir" as parent
         create_test_file(&sub, "sub_file.txt");
@@ -1317,27 +1320,17 @@ mod test_prefix_suffix_options {
         };
 
         let files = dots.gather_files_with_recursive_prefix_suffix();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 1, "Only the subdir file should be renamed");
 
-        // Find the root file and subdir file
-        let root_file = files.iter().find(|(old, _)| old.parent().unwrap() == root);
-        let sub_file = files.iter().find(|(old, _)| old.parent().unwrap() == sub);
-
-        assert!(root_file.is_some(), "Root file should be included");
-        assert!(sub_file.is_some(), "Subdir file should be included");
-
-        // Root file should have "Root" prefix
-        let (_, new_root) = root_file.unwrap();
-        assert!(
-            new_root.file_name().unwrap().to_string_lossy().starts_with("Root."),
-            "Root file should have 'Root.' prefix"
-        );
-
-        // Subdir file should have "Subdir" prefix
-        let (_, new_sub) = sub_file.unwrap();
+        let (old_sub, new_sub) = &files[0];
+        assert_eq!(old_sub.parent().unwrap(), sub);
         assert!(
             new_sub.file_name().unwrap().to_string_lossy().starts_with("Subdir."),
             "Subdir file should have 'Subdir.' prefix"
+        );
+        assert!(
+            files.iter().all(|(old, _)| old.parent().unwrap() != root),
+            "Files directly in the input directory must not be renamed"
         );
     }
 
@@ -1565,8 +1558,8 @@ mod test_prefix_suffix_options {
         let root = create_subdir(temp_dir.path(), "Root");
         let sub = create_subdir(&root, "Subdir");
 
-        create_test_file(&root, "include_this.txt");
-        create_test_file(&root, "exclude_this.txt");
+        create_test_file(&sub, "include_this.txt");
+        create_test_file(&sub, "exclude_this.txt");
         create_test_file(&sub, "include_sub.txt");
 
         let dots = DotRename {
@@ -1599,10 +1592,11 @@ mod test_prefix_suffix_options {
     fn test_prefix_recursive_with_exclude_filter() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let root = create_subdir(temp_dir.path(), "Root");
+        let sub = create_subdir(&root, "Subdir");
 
-        create_test_file(&root, "keep_this.txt");
-        create_test_file(&root, "exclude_this.txt");
-        create_test_file(&root, "also_keep.txt");
+        create_test_file(&sub, "keep_this.txt");
+        create_test_file(&sub, "exclude_this.txt");
+        create_test_file(&sub, "also_keep.txt");
 
         let dots = DotRename {
             root,
