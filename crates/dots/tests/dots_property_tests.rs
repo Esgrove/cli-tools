@@ -204,3 +204,33 @@ proptest! {
         prop_assert_eq!(&twice, &once, "{:?}", name);
     }
 }
+
+proptest! {
+    #![proptest_config(config_without_persistence())]
+
+    #[test]
+    fn directory_label_is_never_duplicated_in_any_spelling(
+        first_word in "[A-Z][a-z]{2,7}",
+        second_word in "[A-Z][a-z]{2,7}",
+        number in 1u32..1000,
+        spelling in 0usize..4,
+    ) {
+        prop_assume!(!first_word.eq_ignore_ascii_case(&second_word));
+        let label = format!("{first_word}.{second_word}");
+        let stem = match spelling {
+            0 => format!("{first_word}.{number}"),
+            1 => format!("{first_word}{second_word}.{number}"),
+            2 => format!("{first_word}.{second_word}.{first_word}.{number}"),
+            _ => format!("{}.{}.{number}", first_word.to_lowercase(), second_word.to_uppercase()),
+        };
+        let config = DotRenameConfig {
+            prefix: Some(label.clone()),
+            ..DotRenameConfig::default()
+        };
+        let formatted = DotFormat::new(&config).format_name(&stem);
+        let expected = format!("{label}.{number}");
+
+        prop_assert_eq!(formatted.to_lowercase(), expected.to_lowercase(), "stem {:?}", stem);
+        prop_assert_eq!(formatted.matches(&first_word).count(), 1, "stem {:?}", stem);
+    }
+}

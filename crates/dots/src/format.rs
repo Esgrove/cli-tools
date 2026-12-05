@@ -16,6 +16,8 @@ use crate::DotRenameConfig;
 use cli_tools_common::date::Date;
 use cli_tools_common::date::{CURRENT_YEAR, RE_CORRECT_DATE_FORMAT, RE_YEAR};
 
+mod label;
+
 static RE_BRACKETS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\[({\]})]+").expect("Failed to create regex pattern for brackets"));
 
@@ -340,18 +342,8 @@ impl DotFormat<'_> {
             return new_name;
         }
 
-        let lower_name = new_name.to_lowercase();
-        let lower_suffix = suffix.to_lowercase();
-
-        if lower_name.ends_with(&lower_suffix)
-            && let Some(lowercase_stem_length) = lower_name.len().checked_sub(lower_suffix.len())
-            && let Some(stem_end) = original_end_for_lowercase_prefix(&new_name, lowercase_stem_length)
-            && let Some(stem) = new_name.get(..stem_end)
-        {
-            format!("{stem}{suffix}")
-        } else {
-            format!("{new_name}.{suffix}")
-        }
+        // A trailing part of the label, in any spelling, is replaced with the full label so it is not duplicated.
+        label::replace_trailing_label(&new_name, suffix).unwrap_or_else(|| format!("{new_name}.{suffix}"))
     }
 
     /// Apply user-configured replacements from args and config file.
@@ -437,30 +429,9 @@ impl DotFormat<'_> {
             new_name = new_name.replacen(prefix, "", 1);
         }
 
-        let lower_name = new_name.to_lowercase();
-        let lower_prefix = prefix.to_lowercase();
-
-        if lower_name.starts_with(&lower_prefix)
-            && let Some(prefix_end) = original_end_for_lowercase_prefix(&new_name, lower_prefix.len())
-            && let Some(remainder) = new_name.get(prefix_end..)
-        {
-            // Full prefix match, update capitalization
-            return format!("{prefix}{remainder}");
-        }
-
-        // Check if new_name starts with any suffix of the prefix
-        let mut suffix = prefix;
-        while let Some((_, remaining)) = suffix.split_once('.') {
-            suffix = remaining;
-            let lower_suffix = suffix.to_lowercase();
-
-            if lower_name.starts_with(&lower_suffix)
-                && let Some(suffix_end) = original_end_for_lowercase_prefix(&new_name, lower_suffix.len())
-                && let Some(remainder) = new_name.get(suffix_end..)
-            {
-                // Found a matching suffix, replace with full prefix
-                return format!("{prefix}{remainder}");
-            }
+        // A leading part of the label, in any spelling, is replaced with the full label so it is not duplicated.
+        if let Some(replaced) = label::replace_leading_label(&new_name, prefix) {
+            return replaced;
         }
 
         format!("{prefix}.{new_name}")
@@ -607,12 +578,6 @@ pub fn normalize_extension(extension: &str) -> String {
         "jpeg" => "jpg".to_string(),
         _ => lowered,
     }
-}
-
-/// Map a lowercase prefix length to its ending byte boundary in the original string.
-fn original_end_for_lowercase_prefix(text: &str, lowercase_prefix_length: usize) -> Option<usize> {
-    let end = cli_tools_common::original_end_for_lowercase_prefix(text, lowercase_prefix_length);
-    text.is_char_boundary(end).then_some(end)
 }
 
 /// Replace every occurrence of `pattern` in `name`, allocating only when it occurs.
@@ -1785,5 +1750,188 @@ mod test_format_mutation_gaps {
         let mut text = String::from("a_b&c@d");
         DotFormat::remove_special_characters(&mut text);
         assert_eq!(text, "a_b&cd");
+    }
+}
+
+#[cfg(test)]
+mod test_directory_label_prefix {
+    use super::*;
+
+    /// Format a file stem with the given directory label as the prefix.
+    fn format_with_prefix(label: &str, stem: &str) -> String {
+        let config = DotRenameConfig {
+            prefix: Some(label.to_string()),
+            ..Default::default()
+        };
+        DotFormat::new(&config).format_name(stem)
+    }
+
+    /// Format a file stem with the given directory label as the suffix.
+    fn format_with_suffix(label: &str, stem: &str) -> String {
+        let config = DotRenameConfig {
+            suffix: Some(label.to_string()),
+            ..Default::default()
+        };
+        DotFormat::new(&config).format_name(stem)
+    }
+
+    #[test]
+    fn spaced_directory_label_is_not_duplicated_by_partial_file_label() {
+        // Directory "Something Second" with file "Something.1.mp4".
+        assert_eq!(
+            format_with_prefix("Something.Second", "Something.1"),
+            "Something.Second.1"
+        );
+    }
+
+    #[test]
+    fn joined_file_label_matches_spaced_directory_label() {
+        // Directory "Something Second" with file "SomethingSecond.1.mp4".
+        assert_eq!(
+            format_with_prefix("Something.Second", "SomethingSecond.1"),
+            "Something.Second.1"
+        );
+    }
+
+    #[test]
+    fn spaced_file_label_matches_joined_directory_label() {
+        // Directory "SomethingSecond" with file "Something.Second.1.mp4".
+        assert_eq!(
+            format_with_prefix("SomethingSecond", "Something.Second.1"),
+            "SomethingSecond.1"
+        );
+    }
+
+    #[test]
+    fn repeated_label_in_mixed_spellings_collapses() {
+        assert_eq!(
+            format_with_prefix("Something.Second", "Something.Second.Something.1"),
+            "Something.Second.1"
+        );
+        assert_eq!(
+            format_with_prefix("Something.Second", "Something.Second.SomethingSecond.1"),
+            "Something.Second.1"
+        );
+        assert_eq!(
+            format_with_prefix("SomethingSecond", "Something.Second.SomethingSecond.1"),
+            "SomethingSecond.1"
+        );
+    }
+
+    #[test]
+    fn label_matching_ignores_case_and_separators() {
+        for stem in [
+            "something.second.1",
+            "SOMETHING.SECOND.1",
+            "Something Second 1",
+            "something_second.1",
+            "Something-Second.1",
+            "SOMETHINGSECOND.1",
+        ] {
+            assert_eq!(
+                format_with_prefix("Something.Second", stem),
+                "Something.Second.1",
+                "stem {stem:?}"
+            );
+            assert_eq!(
+                format_with_prefix("SomethingSecond", stem),
+                "SomethingSecond.1",
+                "stem {stem:?} with joined label"
+            );
+        }
+    }
+
+    #[test]
+    fn full_label_in_file_name_is_kept_once() {
+        for label in ["Something.Second", "SomethingSecond", "Something"] {
+            assert_eq!(format_with_prefix(label, &format!("{label}.1")), format!("{label}.1"));
+        }
+    }
+
+    #[test]
+    fn leading_partial_label_is_expanded_to_full_label() {
+        assert_eq!(
+            format_with_prefix("Something.Second", "Something.1"),
+            "Something.Second.1"
+        );
+        assert_eq!(format_with_prefix("Something.Second", "Something"), "Something.Second");
+        assert_eq!(
+            format_with_prefix("Something.Second", "Something 1"),
+            "Something.Second.1"
+        );
+    }
+
+    #[test]
+    fn dot_suffix_of_label_still_matches() {
+        assert_eq!(
+            format_with_prefix("Test.One.Two", "two example"),
+            "Test.One.Two.Example"
+        );
+        assert_eq!(format_with_prefix("Test.One.Two", "three"), "Test.One.Two.Three");
+    }
+
+    #[test]
+    fn partial_words_are_not_treated_as_the_label() {
+        assert_eq!(
+            format_with_prefix("Something.Second", "Somethings.1"),
+            "Something.Second.Somethings.1"
+        );
+        assert_eq!(
+            format_with_prefix("Something.Second", "Some.1"),
+            "Something.Second.Some.1"
+        );
+        assert_eq!(
+            format_with_prefix("SomethingSecond", "SomethingSecondary.1"),
+            "SomethingSecond.SomethingSecondary.1"
+        );
+    }
+
+    #[test]
+    fn unrelated_file_name_gets_the_label_prepended() {
+        assert_eq!(
+            format_with_prefix("Something.Second", "Other.1"),
+            "Something.Second.Other.1"
+        );
+        assert_eq!(format_with_prefix("Something.Second", "1"), "Something.Second.1");
+    }
+
+    #[test]
+    fn suffix_matches_joined_and_partial_labels() {
+        assert_eq!(
+            format_with_suffix("Something.Second", "1.SomethingSecond"),
+            "1.Something.Second"
+        );
+        assert_eq!(
+            format_with_suffix("Something.Second", "1.Something.Second"),
+            "1.Something.Second"
+        );
+        assert_eq!(
+            format_with_suffix("Something.Second", "1.Something"),
+            "1.Something.Second"
+        );
+        assert_eq!(format_with_suffix("Something.Second", "1.Second"), "1.Something.Second");
+    }
+
+    #[test]
+    fn suffix_does_not_match_partial_words_or_unrelated_names() {
+        assert_eq!(
+            format_with_suffix("Something.Second", "1.Somethings"),
+            "1.Somethings.Something.Second"
+        );
+        assert_eq!(
+            format_with_suffix("Something.Second", "1.Other"),
+            "1.Other.Something.Second"
+        );
+    }
+
+    #[test]
+    fn suffix_matching_ignores_case_and_separators() {
+        for stem in ["1.something second", "1.SOMETHING_SECOND", "1.SomethingSecond"] {
+            assert_eq!(
+                format_with_suffix("Something.Second", stem),
+                "1.Something.Second",
+                "stem {stem:?}"
+            );
+        }
     }
 }
