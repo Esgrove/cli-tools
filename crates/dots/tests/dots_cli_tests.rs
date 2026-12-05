@@ -314,3 +314,112 @@ fn remove_and_case_flags_match_normalized_separators_and_case() {
     assert!(tree.exists("cased/Beta.Clip.txt"));
     assert!(tree.exists("cased/keep me.txt"));
 }
+
+#[test]
+fn prefix_dir_does_not_duplicate_a_partial_directory_label_in_file_names() {
+    let tree = TempTree::new();
+    tree.file_with("Something Second/Something.1.mp4", "one");
+    tree.file_with("Something Second/Something.2.mp4", "two");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("Something Second")));
+
+    assert!(tree.exists("Something Second/Something.Second.1.mp4"));
+    assert!(tree.exists("Something Second/Something.Second.2.mp4"));
+    assert!(!tree.exists("Something Second/Something.Second.Something.1.mp4"));
+}
+
+#[test]
+fn prefix_dir_matches_joined_file_label_to_spaced_directory_name() {
+    let tree = TempTree::new();
+    tree.file_with("Something Second/SomethingSecond.1.mp4", "one");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("Something Second")));
+
+    assert!(tree.exists("Something Second/Something.Second.1.mp4"));
+    assert!(!tree.exists("Something Second/Something.Second.SomethingSecond.1.mp4"));
+}
+
+#[test]
+fn prefix_dir_matches_spaced_file_label_to_joined_directory_name() {
+    let tree = TempTree::new();
+    tree.file_with("SomethingSecond/Something.Second.1.mp4", "one");
+    tree.file_with("SomethingSecond/Something.Second.2.mp4", "two");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("SomethingSecond")));
+
+    assert!(tree.exists("SomethingSecond/SomethingSecond.1.mp4"));
+    assert!(tree.exists("SomethingSecond/SomethingSecond.2.mp4"));
+    assert!(!tree.exists("SomethingSecond/SomethingSecond.Something.Second.1.mp4"));
+}
+
+#[test]
+fn prefix_dir_collapses_a_repeated_label_in_mixed_spellings() {
+    let tree = TempTree::new();
+    tree.file_with("Something Second/SomethingSecond.Something.Second.1.mp4", "one");
+    tree.file_with("Something Second/Something.Second.SomethingSecond.2.mp4", "two");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("Something Second")));
+
+    assert!(tree.exists("Something Second/Something.Second.1.mp4"));
+    assert!(tree.exists("Something Second/Something.Second.2.mp4"));
+}
+
+#[test]
+fn prefix_dir_ignores_case_and_separators_in_the_file_label() {
+    let tree = TempTree::new();
+    tree.file_with("Something Second/SOMETHING_SECOND.1.mp4", "one");
+    tree.file_with("Something Second/something second 2.mp4", "two");
+    tree.file_with("Something Second/somethingsecond.3.mp4", "three");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("Something Second")));
+
+    assert!(tree.exists("Something Second/Something.Second.1.mp4"));
+    assert!(tree.exists("Something Second/Something.Second.2.mp4"));
+    assert!(tree.exists("Something Second/Something.Second.3.mp4"));
+}
+
+#[test]
+fn prefix_dir_keeps_unrelated_and_partial_words_after_the_label() {
+    let tree = TempTree::new();
+    tree.file_with("Something Second/Somethings.1.mp4", "one");
+    tree.file_with("Something Second/Other.2.mp4", "two");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("Something Second")));
+
+    assert!(tree.exists("Something Second/Something.Second.Somethings.1.mp4"));
+    assert!(tree.exists("Something Second/Something.Second.Other.2.mp4"));
+}
+
+#[test]
+fn prefix_dir_recursive_matches_partial_label_in_subdirectory_files() {
+    let tree = TempTree::new();
+    tree.file_with("input/Something Second/Something.1.mp4", "one");
+    tree.file_with("input/SomethingSecond/Something.Second.2.mp4", "two");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-R"], &tree.join("input")));
+
+    assert!(tree.exists("input/Something Second/Something.Second.1.mp4"));
+    assert!(tree.exists("input/SomethingSecond/SomethingSecond.2.mp4"));
+}
+
+#[test]
+fn suffix_dir_matches_partial_and_joined_labels_in_file_names() {
+    let tree = TempTree::new();
+    tree.file_with("Something Second/1.Something.mp4", "one");
+    tree.file_with("Something Second/2.SomethingSecond.mp4", "two");
+    tree.file_with("Something Second/3.Other.mp4", "three");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &["-j"], &tree.join("Something Second")));
+
+    assert!(tree.exists("Something Second/1.Something.Second.mp4"));
+    assert!(tree.exists("Something Second/2.Something.Second.mp4"));
+    assert!(tree.exists("Something Second/3.Other.Something.Second.mp4"));
+}
