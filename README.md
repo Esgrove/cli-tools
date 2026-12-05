@@ -203,9 +203,9 @@ Options:
   -x, --prefix <PREFIX>                     Append prefix to the start
   -b, --prefix-dir                          Prefix files with directory name
   -B, --prefix-dir-start                    Force prefix name to the start
-  -R, --prefix-dir-recursive                Prefix files with their parent directory name
+  -R, --prefix-dir-recursive                Prefix subdirectory files with their directory name
   -j, --suffix-dir                          Suffix files with directory name
-  -J, --suffix-dir-recursive                Suffix files with their parent directory name
+  -J, --suffix-dir-recursive                Suffix subdirectory files with their directory name
   -u, --suffix <SUFFIX>                     Append suffix to the end
   -s, --substitute <PATTERN> <REPLACEMENT>  Substitute pattern with replacement in filenames
   -m, --random                              Remove random strings
