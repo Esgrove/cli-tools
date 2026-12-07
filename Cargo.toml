@@ -20,14 +20,14 @@ cli-tools-version = { path = "crates/version" }
 filefind-common = { path = "crates/filefind-common" }
 
 anyhow = "1.0.105"
-blake3 = { version = "1.8.8", features = ["mmap", "rayon"] }
-jiff = "1.0.3"
+blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
+jiff = "1.1.0"
 clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 colored = "3.1.1"
-console = "0.16.6"
+console = "0.16.7"
 crossterm = "0.29.0"
-ctrlc = "3.5.3"
+ctrlc = "3.5.4"
 difference = "2.0.0"
 dirs = "7.0.0"
 dunce = "1.0.5"
@@ -63,7 +63,7 @@ serde_bytes = "0.11.19"
 serde_json = "1.0"
 serde_path_to_error = "0.1.20"
 sha1 = "0.11.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 syn = { version = "3.0.10", default-features = false, features = ["clone-impls", "full", "parsing", "printing"] }
 tempfile = "3.27.0"
 titlecase = "3.6.0"
@@ -73,16 +73,16 @@ toml_edit = "0.25.21"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tray-icon = "0.27.0"
+tray-icon = "0.28.0"
 trash = "5.4.0"
 unicode-normalization = "0.1.26"
 unicode-segmentation = "1.13.3"
 walkdir = "2.5.1"
 criterion = { version = "0.8.2", features = ["html_reports"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }
 
 [workspace.dependencies.windows]
-version = "0.62.2"
+version = "0.101.0"
 features = [
     "Win32_Foundation",
     "Win32_Security",
