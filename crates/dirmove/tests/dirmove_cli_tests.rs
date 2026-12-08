@@ -631,6 +631,37 @@ fn unpack_and_merge_skip_directories_with_actively_locked_files() {
 }
 
 #[test]
+fn file_moves_skip_actively_locked_files_and_move_the_rest() {
+    let tree = TempTree::new();
+    let locked_file = tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "locked");
+    tree.file_with("Inbox/Show.Alpha.S01E02.mkv", "two");
+    tree.file_with("Inbox/Show.Alpha.S01E03.mkv", "three");
+    tree.dir("Library/Show Alpha");
+    let home = TempTree::new();
+    let db_path = home.join(".local/share/cli-tools/cli-tools.db");
+    let store = ActiveLockStore::open_at(db_path, "vconvert").expect("open lock store");
+    let AcquireOutcome::Acquired(_guard) = store
+        .try_acquire(std::slice::from_ref(&locked_file), "convert")
+        .expect("acquire lock")
+    else {
+        panic!("the locked file should be free before the run");
+    };
+
+    let output = run_dirmove(
+        home.path(),
+        &["--auto", "--output", &tree.join("Library").to_string_lossy()],
+        &tree.join("Inbox"),
+    );
+
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Skipping locked file (held by vconvert"), "{stderr}");
+    assert_eq!(tree.read("Inbox/Show.Alpha.S01E01.mkv"), "locked");
+    assert_eq!(tree.read("Library/Show Alpha/Show.Alpha.S01E02.mkv"), "two");
+    assert_eq!(tree.read("Library/Show Alpha/Show.Alpha.S01E03.mkv"), "three");
+}
+
+#[test]
 fn custom_and_normal_matches_under_force_do_not_overwrite_same_run_destination() {
     let tree = TempTree::new();
     tree.file_with("InboxA/Show.Alpha.S01E01.mkv", "first copy");
