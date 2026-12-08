@@ -29,13 +29,14 @@ OPTIONS: All options are optional
 "
 
 # Cargo packages for the checks, the tests, coverage, fuzzing, mutation testing,
-# and the cargo upgrade of the xtask update group.
+# the cargo upgrade of the xtask update group, and removing stale build artifacts.
 CARGO_PACKAGES=(
     cargo-edit
     cargo-fuzz
     cargo-llvm-cov
     cargo-mutants
     cargo-nextest
+    cargo-sweep
 )
 
 # Homebrew formulae, each providing a command of the same name.
