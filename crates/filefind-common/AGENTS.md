@@ -20,8 +20,12 @@ The other filefind crates have their own `AGENTS.md`:
 - `scope.rs` - Shared component-aware root ownership, `exclude`, `exclude_patterns`, hidden checks,
   the recycle bin and system folders that are always excluded,
   and UTF-8 path validation
+- `database/write_scope.rs` - Write transaction that nests as a savepoint inside an open transaction
 - `index_updates.rs` - `IndexUpdater`, which applies the moves
   and removals other tools report as `PathChange` with aliased-root resolution
+- `index_updates/root_resolver.rs` - Mapping changed paths to the stored roots,
+  touching only the drives the change is on
+- `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
 - `ipc.rs` - Daemon IPC client and protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
 - `types.rs` - File entries, volumes, and file change events
@@ -87,7 +91,26 @@ Remember to update the example config file when adding new config options.
 ## Index updates from other tools
 
 cli-tools tools that rename, move, or delete files report them as `cli_tools_common::PathChange`
-and apply them with `update_default_index` at the end of a run, printing the warnings it returns.
+and queue them with `enqueue_default` at the end of a run, printing the warnings it returns.
+Queuing never creates the database and does no file system work,
+so a tool finishes without waiting on the index.
+
+- The `pending_path_changes` table of schema version 2 holds the queue.
+  Paths are stored as absolute UTF-8 strings, grouped in batches applied in order.
+  A simultaneous batch, such as the file swaps of flipdate, is applied as one unit with `apply_simultaneous_file_moves`.
+- `drain_pending` applies and deletes each batch in one immediate transaction,
+  so a crash or a second drainer never applies a batch twice or loses one.
+- The daemon checks for queued changes on every loop tick and at startup, and moves its directory path cache along.
+  The CLI drains the queue before every command, so searches see the changes when the daemon is not running.
+- `IndexUpdater::apply` runs a batch in one transaction with a savepoint per change,
+  so a failed change keeps the changes before and after it.
+- `index_updates/root_resolver.rs` maps a changed path to the stored roots.
+  A path that is textually inside a root touches no root on disk.
+  Otherwise only local roots and roots on the same network share as the changed path are resolved,
+  once per batch, so offline mapped drives are never contacted.
+- `update_default_index` still applies changes directly, for library users that need the result at once.
+- The database opens with a 30 second busy timeout, so a tool queuing while the daemon writes waits instead of failing.
+
 The updater only moves and removes entries that are already indexed and never adds new ones,
 since the daemon's exclude rules decide what belongs in the index.
 A move out of the configured `paths` removes the entries, and a change the daemon already applied changes nothing.

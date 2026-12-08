@@ -145,7 +145,9 @@ cargo bench --bench date
 cargo bench --bench dir_move
 cargo bench --bench dupe_find
 cargo bench --bench format
+cargo bench --bench index_updates
 cargo bench --bench lib
+cargo bench --bench locks
 cargo bench --bench resolution
 cargo bench --bench rsorder
 cargo bench --bench semantic_line_breaks
@@ -189,11 +191,14 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/common/benches/lib.rs` - Shared utility functions
 - `crates/common/benches/simd.rs` - SIMD byte scanning kernels against the scalar code they replace,
   from token to file length, precomputed `ByteSet` against per-call sets, bitmap walks, and the newline index
+- `crates/db/benches/locks.rs` - Locking a move batch with one lock store call per file against one batch call
 - `crates/dirmove/benches/dir_move.rs` - Prefix grouping, file matching, contiguity checks,
   and matching and grouping 500 and 5000 generated files
 - `crates/dupefind/benches/dupe_find.rs` - Stem normalization, duplicate grouping, regex matching,
   and the full matcher on 1000 and 10000 generated files
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
+- `crates/filefind-common/benches/index_updates.rs` - Applying 1000 generated renames of unindexed
+  and indexed files inside one of ten configured roots, some of them missing like offline drives
 - `crates/filefind-common/benches/scope.rs` - Index scope root, exclusion, and glob checks on generated paths
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/rsorder/benches/rsorder.rs` - Checking every Rust source of this repository,
@@ -246,7 +251,8 @@ A binary only crate keeps its binary in `src/main.rs`.
       which builds nested temporary trees and snapshots them for tests
 - `crates/db/` → `cli-tools-db` - Shared `SQLite` database and concurrency primitives:
     - `sqlite.rs` - Unified `cli-tools.db` opener, WAL pragmas, per-component migrations, and legacy DB import
-    - `locks.rs` - Cross-tool `active_locks` lease store with background heartbeats and PID liveness checks
+    - `locks.rs` - Cross-tool `active_locks` lease store with background heartbeats and PID liveness checks,
+      and batch acquisition of independent lock groups in one transaction
 - `crates/media/` → `cli-tools-media` - Media helpers:
     - `resolution.rs` - Video resolution parsing and labelling
     - `video_info.rs` - Video metadata from ffprobe
@@ -378,7 +384,10 @@ A binary only crate keeps its binary in `src/main.rs`.
   - `scope.rs` - Shared component-aware root ownership,
     `exclude` and `exclude_patterns` rules, hidden checks, and UTF-8 validation
   - `index_updates.rs` - `IndexUpdater` applying the moves
-    and removals tools report as `PathChange` with aliased-root resolution
+    and removals tools report as `PathChange` in one transaction,
+    resolving aliased roots only on the drives a change touches
+  - `index_queue.rs` - The pending change queue in the index database,
+    which tools fill and the daemon and the CLI drain
   - `ipc.rs` - Daemon IPC client and protocol, behind the `ipc` feature (overridable with `FILEFIND_IPC_PATH`)
   - `types.rs` - File entries, volumes, and file change events
     - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, and move matching files
@@ -398,8 +407,11 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `crates/vtag/` → `vtag` - Create git version tags for a project (Rust, C++, Python)
 
 Tools that rename, move, delete, or trash files record each completed change as a `cli_tools_common::PathChange`
-and apply them once per run with `filefind_common::update_default_index`, printing the warnings it returns.
-The filefind index then follows their changes without waiting for the daemon.
+and queue them once per run with `filefind_common::enqueue_default`, printing the warnings it returns.
+Queuing is one insert into the index database, so a tool never waits on the index.
+The filefind daemon applies the queued changes within about a second,
+and the filefind CLI applies them before it searches, so the index follows the tools without a rescan.
+`update_default_index` still applies changes directly, for library users that need the result at once.
 Libraries only report the changes, for example through their observer events, and the binaries apply them.
 
 Give each crate a short `README.md`.
@@ -509,6 +521,8 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   since Windows ignores `HOME` for the config and data directories.
   Use `filefind_common::test_support::IndexFixture` to seed an index and check it afterwards,
   and skip the index in code that runs in process under `cfg(test)`.
+  `IndexFixture::indexed_paths` applies the queued changes first,
+  and `pending_change_count` shows that a run queued its changes.
 - CLI tests set `CLI_TOOLS_CONFIG` for every binary run, to an empty string or a temporary config file,
   since Windows ignores `HOME` and the binary would otherwise read the user's `cli-tools.toml`.
 - CLI tests fake `ffprobe`, `ffmpeg`, and other external tools with `cli_tools_common::test_support::fake_tool`.

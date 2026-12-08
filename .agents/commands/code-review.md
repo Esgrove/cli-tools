@@ -83,7 +83,7 @@ Do not invoke specialized Bugbot or security-review agents unless the user expli
   and the `SQLite` scan cache stays consistent when files change.
   Config parsing for `~/.config/cli-tools.toml` has defaults for every option.
 - **Index updates and concurrency**: tools that change files record each completed change as a `PathChange`
-  and apply them once per run with `filefind_common::update_default_index`.
+  and queue them once per run with `filefind_common::enqueue_default`, never blocking on the index.
   Libraries only report changes, and the shared `SQLite` database
   and `active_locks` leases stay consistent under concurrent tool runs.
 - **Tests and isolation**: tests use temporary trees, set `FILEFIND_DB` and `FILEFIND_CONFIG` for binary runs,

@@ -10,6 +10,9 @@ This crate provides common functionality used by all filefind crates and by sibl
   `exclude` and `exclude_patterns` rules, hidden-entry checks, and UTF-8 path validation
 - **External index updates** (`index_updates`):
   `IndexUpdater` and `update_default_index` applying `cli_tools_common::PathChange` batches with symlink-alias resolution
+- **Queued index updates** (`index_queue`):
+  `enqueue_default` stores a tool's changes in the index database without waiting,
+  and `drain_pending` applies them, which the daemon and the CLI do
 - **IPC** (`ipc`, behind the `ipc` feature):
   Daemon IPC client and postcard protocol (Windows named pipes and Unix domain sockets)
 - **Types** (`types`): Common data structures (`FileEntry`, `IndexedVolume`, `VolumeType`, `FileChangeEvent`)
