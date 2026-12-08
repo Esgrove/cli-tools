@@ -172,7 +172,7 @@ pub fn parse_ffprobe_output(output: &[u8]) -> anyhow::Result<Resolution> {
 fn add_resolution_labels(
     config: &Config,
     files: Vec<FFProbeResult>,
-    mut cache: Option<&mut ScanCache>,
+    cache: Option<&mut ScanCache>,
     lock_store: Option<&ActiveLockStore>,
 ) -> OperationCounts {
     let mut counts = OperationCounts::default();
@@ -210,6 +210,7 @@ fn add_resolution_labels(
     // Several files can map to the same target, for example "Movie.mp4" and "Movie.1920x1080.mp4".
     // Only the first one is renamed, so overwrite never replaces a file renamed earlier in the same run.
     let mut reservations = TargetReservations::new();
+    let mut cache_moves = Vec::new();
     let mut pending_sources = PendingSources::new(files_to_process.iter().map(|(result, _)| result.file.as_path()));
     for (result, new_path) in files_to_process {
         if pending_sources.contains_other(&new_path, &result.file) {
@@ -255,9 +256,7 @@ fn add_resolution_labels(
                         pending_sources.mark_vacated(&result.file);
                     }
                     counts.changes.push(PathChange::moved_file(&result.file, &new_path));
-                    if let Some(scan_cache) = cache.as_deref_mut() {
-                        let _ = scan_cache.move_cached_path(&result.file, &new_path);
-                    }
+                    cache_moves.push((result.file.clone(), new_path.clone()));
                 }
             }
             Err(error) => {
@@ -265,6 +264,10 @@ fn add_resolution_labels(
                 cli_tools_common::print_error!("{error}");
             }
         }
+    }
+
+    if let Some(scan_cache) = cache {
+        let _ = scan_cache.move_cached_paths(&cache_moves);
     }
 
     let action = if config.dryrun { "Would rename" } else { "Renamed" };
@@ -281,7 +284,7 @@ fn delete_low_resolution_files(
     results: Vec<FFProbeResult>,
     limit: u32,
     config: &Config,
-    mut cache: Option<&mut ScanCache>,
+    cache: Option<&mut ScanCache>,
     lock_store: Option<&ActiveLockStore>,
 ) -> (Vec<FFProbeResult>, OperationCounts) {
     let mut counts = OperationCounts::default();
@@ -304,6 +307,7 @@ fn delete_low_resolution_files(
         }
 
         print_bold!("Resolution            Path");
+        let mut cache_removals = Vec::new();
         for result in to_delete {
             let _lock_guard = if let Some(store) = lock_store {
                 match store.try_acquire(std::slice::from_ref(&result.file), "delete") {
@@ -328,9 +332,7 @@ fn delete_low_resolution_files(
                     counts.succeeded += 1;
                     if !config.dryrun {
                         counts.changes.push(PathChange::removed_file(&result.file));
-                        if let Some(scan_cache) = cache.as_deref_mut() {
-                            let _ = scan_cache.remove_cached_path(&result.file);
-                        }
+                        cache_removals.push(result.file);
                     }
                 }
                 Err(error) => {
@@ -338,6 +340,9 @@ fn delete_low_resolution_files(
                     cli_tools_common::print_error!("{error}");
                 }
             }
+        }
+        if let Some(scan_cache) = cache {
+            let _ = scan_cache.remove_cached_paths(&cache_removals);
         }
 
         if config.verbose {
