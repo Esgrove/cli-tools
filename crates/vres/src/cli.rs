@@ -142,7 +142,7 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     let renames = add_resolution_labels(config, remaining, cache.as_mut(), lock_store.as_ref());
 
     let changes: Vec<PathChange> = deletions.changes.iter().chain(&renames.changes).cloned().collect();
-    for warning in filefind_common::update_default_index(&changes) {
+    for warning in filefind_common::enqueue_default(&changes) {
         print_yellow!("Could not update the filefind index: {warning}");
     }
 
