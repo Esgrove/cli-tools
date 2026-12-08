@@ -933,18 +933,26 @@ impl DirMove {
 
         let mut unlocked_files = Vec::with_capacity(files.len());
         let mut locked_skips = Vec::new();
-        let mut guards = Vec::new();
-        let mut claimed_targets = HashSet::new();
-        for file in files {
-            if let Some(ref store) = lock_store {
-                let target = dir_path.join(path_to_filename_string(file));
-                let mut lock_paths = vec![file.clone()];
-                if claimed_targets.insert(normalize_lock_path(&target)) {
-                    lock_paths.push(target);
-                }
-                match store.try_acquire(&lock_paths, "move") {
-                    Ok(AcquireOutcome::Acquired(guard)) => guards.push(guard),
-                    Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+        let mut guard = None;
+        let batch = lock_store.as_ref().and_then(|store| {
+            let mut claimed_targets = HashSet::new();
+            let lock_groups: Vec<Vec<PathBuf>> = files
+                .iter()
+                .map(|file| {
+                    let target = dir_path.join(path_to_filename_string(file));
+                    let mut lock_paths = vec![file.clone()];
+                    if claimed_targets.insert(normalize_lock_path(&target)) {
+                        lock_paths.push(target);
+                    }
+                    lock_paths
+                })
+                .collect();
+            store.try_acquire_each(&lock_groups, "move").ok()
+        });
+        match batch {
+            Some(batch) => {
+                for (file, holder) in files.iter().zip(batch.holders) {
+                    if let Some(holder) = holder {
                         print_yellow!(
                             "Skipping locked file (held by {} pid {}): {}",
                             holder.tool,
@@ -952,12 +960,13 @@ impl DirMove {
                             file.display()
                         );
                         locked_skips.push(file.clone());
-                        continue;
+                    } else {
+                        unlocked_files.push(file.clone());
                     }
-                    Err(_) => {}
                 }
+                guard = Some(batch.guard);
             }
-            unlocked_files.push(file.clone());
+            None => unlocked_files.extend_from_slice(files),
         }
 
         let mut report = mover::move_files_to_target_dir_with_reservations(
@@ -974,13 +983,14 @@ impl DirMove {
             && !report.moved_files.is_empty()
             && let Ok(mut cache) = ScanCache::open()
         {
-            for old_path in &report.moved_files {
-                let file_name = path_to_filename_string(old_path);
-                let new_path = dir_path.join(&file_name);
-                let _ = cache.move_cached_path(old_path, &new_path);
-            }
+            let moves: Vec<(PathBuf, PathBuf)> = report
+                .moved_files
+                .iter()
+                .map(|old_path| (old_path.clone(), dir_path.join(path_to_filename_string(old_path))))
+                .collect();
+            let _ = cache.move_cached_paths(&moves);
         }
-        drop(guards);
+        drop(guard);
 
         Ok(report)
     }
