@@ -8,16 +8,19 @@
 //! It never adds new entries, since the daemon's exclude rules decide what belongs in the index.
 //! Every change is idempotent, so a change the daemon already applied is reported as not indexed.
 
+mod root_resolver;
+
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, file_reference};
 
 use crate::config::UserConfig;
-use crate::database::Database;
-use crate::scope::{IndexScope, is_path_within_root, path_to_utf8};
+use crate::database::{Database, WriteScope};
+use crate::scope::{IndexScope, path_to_utf8};
+
+use root_resolver::RootResolver;
 
 /// Applies completed file system changes to the filefind index database.
 pub struct IndexUpdater {
@@ -38,17 +41,6 @@ pub struct IndexUpdateReport {
     pub not_indexed: usize,
     /// Changes that failed, each described with its path and error.
     pub errors: Vec<String>,
-}
-
-/// Candidate mapping of an incoming path onto a stored index root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RootMatch {
-    /// Mapped path preserving the stored root spelling.
-    mapped_path: String,
-    /// Number of relative path components after the matched root.
-    relative_depth: usize,
-    /// Whether the incoming path already matched the stored root textually.
-    exact_textual: bool,
 }
 
 /// Matched database row paired with the stored path key that resolved to it.
@@ -100,6 +92,12 @@ impl IndexUpdater {
         }))
     }
 
+    /// The opened index database.
+    #[must_use]
+    pub const fn database(&self) -> &Database {
+        &self.database
+    }
+
     /// Apply `changes` in order, continuing past failed changes.
     ///
     /// Relative paths are resolved against the current directory,
@@ -107,20 +105,36 @@ impl IndexUpdater {
     #[must_use]
     pub fn apply(&self, changes: &[PathChange]) -> IndexUpdateReport {
         let mut report = IndexUpdateReport::default();
-        let stored_roots = match self.collect_stored_roots() {
-            Ok(roots) => roots,
+        let resolver = match self.root_resolver() {
+            Ok(resolver) => resolver,
             Err(error) => {
                 report.errors.push(format!("{error:#}"));
                 return report;
             }
         };
+        // One transaction for the whole batch, with each change in its own savepoint,
+        // so a failed change rolls back alone and the rest commit together.
+        let batch = match WriteScope::begin_immediate(self.database.connection()) {
+            Ok(batch) => batch,
+            Err(error) => {
+                report.errors.push(format!("Failed to begin the index update: {error}"));
+                return report;
+            }
+        };
         for change in changes {
-            match self.apply_change(change, &stored_roots) {
+            match self.apply_change_in_savepoint(change, &resolver) {
                 Ok(ChangeOutcome::Moved) => report.moved += 1,
                 Ok(ChangeOutcome::Removed) => report.removed += 1,
                 Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
                 Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
             }
+        }
+        if let Err(error) = batch.commit() {
+            report
+                .errors
+                .push(format!("Failed to commit the index update: {error}"));
+            report.moved = 0;
+            report.removed = 0;
         }
         report
     }
@@ -135,8 +149,8 @@ impl IndexUpdater {
         if changes.is_empty() {
             return report;
         }
-        let stored_roots = match self.collect_stored_roots() {
-            Ok(roots) => roots,
+        let resolver = match self.root_resolver() {
+            Ok(resolver) => resolver,
             Err(error) => {
                 report.errors.push(format!("{error:#}"));
                 return report;
@@ -173,15 +187,15 @@ impl IndexUpdater {
                 }
             };
 
-            let resolved_from = match self.find_indexed_entry(&from_abs, &stored_roots) {
+            let resolved_from = match self.find_indexed_entry(&from_abs, &resolver) {
                 Ok(Some(matched)) => matched.stored_path,
-                Ok(None) => resolve_destination_path(&from_abs, &stored_roots),
+                Ok(None) => resolver.resolve_destination(&from_abs),
                 Err(error) => {
                     report.errors.push(format!("{}: {error:#}", from.display()));
                     return report;
                 }
             };
-            let resolved_to = resolve_destination_path(&to_abs, &stored_roots);
+            let resolved_to = resolver.resolve_destination(&to_abs);
             let in_scope = match self.is_indexed_location(&resolved_to) {
                 Ok(in_scope) => in_scope,
                 Err(error) => {
@@ -237,17 +251,30 @@ impl IndexUpdater {
         Ok(roots)
     }
 
+    /// Create the resolver for one batch of changes over the stored roots.
+    fn root_resolver(&self) -> Result<RootResolver> {
+        Ok(RootResolver::new(self.collect_stored_roots()?))
+    }
+
+    /// Apply one change inside its own savepoint, rolling back only that change when it fails partway.
+    fn apply_change_in_savepoint(&self, change: &PathChange, resolver: &RootResolver) -> Result<ChangeOutcome> {
+        let savepoint = WriteScope::begin(self.database.connection())?;
+        let outcome = self.apply_change(change, resolver)?;
+        savepoint.commit()?;
+        Ok(outcome)
+    }
+
     /// Apply one change to the index.
-    fn apply_change(&self, change: &PathChange, stored_roots: &[String]) -> Result<ChangeOutcome> {
+    fn apply_change(&self, change: &PathChange, resolver: &RootResolver) -> Result<ChangeOutcome> {
         match change {
             PathChange::Moved { from, to, is_directory } => self.apply_move(
                 &absolute_path_string(from)?,
                 &absolute_path_string(to)?,
                 *is_directory,
-                stored_roots,
+                resolver,
             ),
             PathChange::Removed { path, is_directory } => {
-                self.apply_removal(&absolute_path_string(path)?, *is_directory, stored_roots)
+                self.apply_removal(&absolute_path_string(path)?, *is_directory, resolver)
             }
         }
     }
@@ -258,17 +285,17 @@ impl IndexUpdater {
         from: &str,
         to: &str,
         is_directory_hint: bool,
-        stored_roots: &[String],
+        resolver: &RootResolver,
     ) -> Result<ChangeOutcome> {
-        let (resolved_from, is_directory) = if let Some(matched) = self.find_indexed_entry(from, stored_roots)? {
+        let (resolved_from, is_directory) = if let Some(matched) = self.find_indexed_entry(from, resolver)? {
             (matched.stored_path, is_directory_hint || matched.entry.is_directory)
-        } else if is_directory_hint && let Some(path) = self.find_indexed_subtree(from, stored_roots)? {
+        } else if is_directory_hint && let Some(path) = self.find_indexed_subtree(from, resolver)? {
             (path, true)
         } else {
             return Ok(ChangeOutcome::NotIndexed);
         };
 
-        let resolved_to = resolve_destination_path(to, stored_roots);
+        let resolved_to = resolver.resolve_destination(to);
         if !self.is_indexed_location(&resolved_to)? {
             if is_directory {
                 self.database.delete_files_under_path(&resolved_from)?;
@@ -317,8 +344,8 @@ impl IndexUpdater {
     }
 
     /// Remove the indexed entry at `path`, and everything under it for a directory.
-    fn apply_removal(&self, path: &str, is_directory: bool, stored_roots: &[String]) -> Result<ChangeOutcome> {
-        if let Some(matched) = self.find_indexed_entry(path, stored_roots)? {
+    fn apply_removal(&self, path: &str, is_directory: bool, resolver: &RootResolver) -> Result<ChangeOutcome> {
+        if let Some(matched) = self.find_indexed_entry(path, resolver)? {
             let removed = if is_directory || matched.entry.is_directory {
                 self.database.delete_files_under_path(&matched.stored_path)? > 0
             } else {
@@ -332,7 +359,7 @@ impl IndexUpdater {
         }
 
         if is_directory
-            && let Some(resolved_path) = self.find_indexed_subtree(path, stored_roots)?
+            && let Some(resolved_path) = self.find_indexed_subtree(path, resolver)?
             && self.database.delete_files_under_path(&resolved_path)? > 0
         {
             return Ok(ChangeOutcome::Removed);
@@ -344,7 +371,7 @@ impl IndexUpdater {
     /// Look up `path` directly in the index, falling back to aliased stored roots when absent.
     ///
     /// On Windows a path spelled with different letter case also matches its one indexed spelling.
-    fn find_indexed_entry(&self, path: &str, stored_roots: &[String]) -> Result<Option<IndexedEntryMatch>> {
+    fn find_indexed_entry(&self, path: &str, resolver: &RootResolver) -> Result<Option<IndexedEntryMatch>> {
         if let Some(entry) = self.database.get_file_by_path(path)? {
             return Ok(Some(IndexedEntryMatch {
                 stored_path: path.to_string(),
@@ -360,7 +387,7 @@ impl IndexUpdater {
             }));
         }
 
-        let candidates = alias_candidates(path, stored_roots);
+        let candidates = resolver.alias_candidates(path);
         let mut cursor = 0;
         while let Some(first) = candidates.get(cursor) {
             let depth = first.relative_depth;
@@ -388,12 +415,12 @@ impl IndexUpdater {
     }
 
     /// Find `path` or an unambiguous aliased root spelling that has indexed descendants.
-    fn find_indexed_subtree(&self, path: &str, stored_roots: &[String]) -> Result<Option<String>> {
+    fn find_indexed_subtree(&self, path: &str, resolver: &RootResolver) -> Result<Option<String>> {
         if self.database.has_entries_under_path(path)? {
             return Ok(Some(path.to_string()));
         }
 
-        let candidates = alias_candidates(path, stored_roots);
+        let candidates = resolver.alias_candidates(path);
         let mut cursor = 0;
         while let Some(first) = candidates.get(cursor) {
             let depth = first.relative_depth;
@@ -453,174 +480,19 @@ pub fn update_default_index_simultaneous_file_moves(changes: &[PathChange]) -> V
     }
 }
 
+/// Resolve `path` against the current directory and return it as a valid UTF-8 index key.
+pub(crate) fn absolute_path_string(path: &Path) -> Result<String> {
+    let absolute: PathBuf = std::path::absolute(path)
+        .with_context(|| format!("Failed to resolve the absolute path of {}", path.display()))?;
+    Ok(path_to_utf8(&absolute)?.to_string())
+}
+
 /// Apply `changes` to the index named by `config` and return the warnings to show.
 fn update_index_with_config(config: &UserConfig, changes: &[PathChange]) -> Vec<String> {
     match IndexUpdater::open_with_config(config) {
         Ok(Some(updater)) => updater.apply(changes).errors,
         Ok(None) => Vec::new(),
         Err(error) => vec![format!("{error:#}")],
-    }
-}
-
-/// Resolve `path` against the current directory and return it as a valid UTF-8 index key.
-fn absolute_path_string(path: &Path) -> Result<String> {
-    let absolute: PathBuf = std::path::absolute(path)
-        .with_context(|| format!("Failed to resolve the absolute path of {}", path.display()))?;
-    Ok(path_to_utf8(&absolute)?.to_string())
-}
-
-/// Translate `destination` into the most specific unambiguous stored root spelling.
-fn resolve_destination_path(destination: &str, stored_roots: &[String]) -> String {
-    let mut matches: Vec<RootMatch> = stored_roots
-        .iter()
-        .filter_map(|root| match_path_against_root(destination, root))
-        .collect();
-    if matches.is_empty() {
-        return destination.to_string();
-    }
-
-    matches.sort_by_key(|candidate| (candidate.relative_depth, !candidate.exact_textual));
-    let Some(best_depth) = matches.first().map(|candidate| candidate.relative_depth) else {
-        return destination.to_string();
-    };
-    let best_tier: Vec<&RootMatch> = matches
-        .iter()
-        .take_while(|candidate| candidate.relative_depth == best_depth)
-        .collect();
-
-    if let Some(exact) = best_tier.iter().find(|candidate| candidate.exact_textual) {
-        return exact.mapped_path.clone();
-    }
-    if let [single] = best_tier.as_slice() {
-        return single.mapped_path.clone();
-    }
-    destination.to_string()
-}
-
-/// Return non-identical aliased candidates for `path` ordered from most specific to least specific.
-fn alias_candidates(path: &str, stored_roots: &[String]) -> Vec<RootMatch> {
-    let mut seen = HashSet::new();
-    let mut candidates: Vec<RootMatch> = stored_roots
-        .iter()
-        .filter_map(|root| match_path_against_root(path, root))
-        .filter(|candidate| !candidate.exact_textual && candidate.mapped_path != path)
-        .filter(|candidate| seen.insert(candidate.mapped_path.clone()))
-        .collect();
-    candidates.sort_by_key(|candidate| candidate.relative_depth);
-    candidates
-}
-
-/// Match `path_str` against `stored_root`, preferring a textual match before directory identity.
-///
-/// Only existing directory ancestors are compared by filesystem identity.
-/// A final path component that is a symbolic link is never followed into `stored_root`.
-fn match_path_against_root(path_str: &str, stored_root: &str) -> Option<RootMatch> {
-    let path = Path::new(path_str);
-    let root = Path::new(stored_root);
-
-    if is_within_root(path_str, stored_root) {
-        let relative_depth = textual_relative_depth(path_str, stored_root);
-        return Some(RootMatch {
-            mapped_path: path_str.to_string(),
-            relative_depth,
-            exact_textual: true,
-        });
-    }
-
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-        && cli_tools_common::paths_refer_to_same_file(path, root)
-    {
-        return Some(RootMatch {
-            mapped_path: stored_root.to_string(),
-            relative_depth: 0,
-            exact_textual: false,
-        });
-    }
-
-    let matching_ancestor = path
-        .ancestors()
-        .skip(1)
-        .find(|ancestor| cli_tools_common::paths_refer_to_same_file(ancestor, root))?;
-    let relative = path.strip_prefix(matching_ancestor).ok()?;
-    Some(RootMatch {
-        mapped_path: join_stored_root(stored_root, relative),
-        relative_depth: relative.components().count(),
-        exact_textual: false,
-    })
-}
-
-/// Count the path components in `path` after a textual `root` prefix.
-fn textual_relative_depth(path: &str, root: &str) -> usize {
-    let separator = if cfg!(windows) { '\\' } else { '/' };
-    let normalize = |value: &str| {
-        if cfg!(windows) {
-            value.replace('/', "\\").to_lowercase()
-        } else {
-            value.to_string()
-        }
-    };
-    let normalized_path = normalize(path);
-    let normalized_root = normalize(root);
-    let trimmed_root = normalized_root.trim_end_matches(separator);
-    let remainder = normalized_path
-        .strip_prefix(trimmed_root)
-        .unwrap_or_default()
-        .trim_start_matches(separator);
-    if remainder.is_empty() {
-        0
-    } else {
-        remainder.split(separator).filter(|part| !part.is_empty()).count()
-    }
-}
-
-/// Join `relative` onto `stored_root`, expanding a bare Windows drive root before joining.
-fn join_stored_root(stored_root: &str, relative: &Path) -> String {
-    if relative.as_os_str().is_empty() {
-        return stored_root.to_string();
-    }
-    let base = crate::normalize_drive_root(Path::new(stored_root));
-    base.join(relative).to_string_lossy().into_owned()
-}
-
-/// Check whether `path` is `root` itself or inside it.
-///
-/// Windows paths compare case-insensitively and accept either separator.
-fn is_within_root(path: &str, root: &str) -> bool {
-    is_path_within_root(path, root)
-}
-
-#[cfg(test)]
-mod test_is_within_root {
-    use super::*;
-
-    #[test]
-    #[cfg(windows)]
-    fn matches_drive_roots_and_directories_case_insensitively() {
-        assert!(is_within_root(r"Z:\DATA\video.mkv", "Z:"));
-        assert!(is_within_root(r"Z:\DATA\video.mkv", r"z:\data"));
-        assert!(is_within_root(r"Z:\DATA\video.mkv", r"Z:\DATA\"));
-        assert!(is_within_root(r"Z:\DATA", r"Z:\DATA"));
-        assert!(is_within_root("Z:/DATA/video.mkv", r"Z:\DATA"));
-        assert!(!is_within_root(r"Z:\DATABASE\video.mkv", r"Z:\DATA"));
-        assert!(!is_within_root(r"Y:\DATA\video.mkv", "Z:"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn matches_unc_roots() {
-        assert!(is_within_root(r"\\server\share\dir\file.txt", r"\\server\share"));
-        assert!(!is_within_root(r"\\server\shared\file.txt", r"\\server\share"));
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn matches_unix_directories_case_sensitively() {
-        assert!(is_within_root("/data/videos/a.mkv", "/data"));
-        assert!(is_within_root("/data/videos/a.mkv", "/data/"));
-        assert!(is_within_root("/data", "/data"));
-        assert!(!is_within_root("/database/a.mkv", "/data"));
-        assert!(!is_within_root("/Data/a.mkv", "/data"));
-        assert!(is_within_root("/anything", "/"));
     }
 }
 
@@ -663,7 +535,12 @@ mod test_absolute_path_string {
 
 #[cfg(test)]
 mod test_index_updater {
+    use std::ffi::OsString;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
 
     use tempfile::TempDir;
 
@@ -770,6 +647,46 @@ mod test_index_updater {
         fn updater(&self) -> IndexUpdater {
             IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
         }
+    }
+
+    #[test]
+    fn a_failed_change_in_a_batch_keeps_the_changes_before_and_after_it() {
+        let index = TestIndex::new();
+        index.index(&["indexed/a.txt", "indexed/b.txt"]);
+
+        let report = index.updater().apply(&[
+            PathChange::moved_file(index.path("indexed/a.txt"), index.path("indexed/a2.txt")),
+            PathChange::moved_file(non_utf8_path(&index.path("indexed")), index.path("indexed/c.txt")),
+            PathChange::moved_file(index.path("indexed/b.txt"), index.path("indexed/b2.txt")),
+        ]);
+
+        assert_eq!(report.moved, 2);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(index.indexed(), vec!["indexed/a2.txt", "indexed/b2.txt"]);
+    }
+
+    #[test]
+    fn dependent_moves_in_one_batch_apply_in_order() {
+        let index = TestIndex::new();
+        index.index(&["indexed/a.txt"]);
+
+        let report = index.updater().apply(&[
+            PathChange::moved_file(index.path("indexed/a.txt"), index.path("indexed/b.txt")),
+            PathChange::moved_file(index.path("indexed/b.txt"), index.path("indexed/c.txt")),
+            PathChange::moved_file(index.path("indexed/c.txt"), index.path("indexed/d.txt")),
+        ]);
+
+        assert_eq!(report.moved, 3);
+        assert_eq!(index.indexed(), vec!["indexed/d.txt"]);
+    }
+
+    /// A path under `parent` whose file name is not valid UTF-8, which the index cannot store.
+    fn non_utf8_path(parent: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let name = OsString::from_wide(&[0xD800, u16::from(b'x')]);
+        #[cfg(unix)]
+        let name = OsString::from_vec(vec![0xFF, b'x']);
+        parent.join(name)
     }
 
     #[test]
@@ -1917,9 +1834,9 @@ mod test_index_updates_mutation_gaps {
 
     #[test]
     fn textual_relative_depth_and_destination_resolution_prefer_exact_matches() {
-        assert_eq!(textual_relative_depth("/media", "/media"), 0);
-        assert_eq!(textual_relative_depth("/media/a/b", "/media"), 2);
-        assert_eq!(textual_relative_depth("/media//a", "/media"), 1);
+        assert_eq!(root_resolver::textual_relative_depth("/media", "/media"), 0);
+        assert_eq!(root_resolver::textual_relative_depth("/media/a/b", "/media"), 2);
+        assert_eq!(root_resolver::textual_relative_depth("/media//a", "/media"), 1);
 
         #[cfg(unix)]
         {
@@ -1937,7 +1854,7 @@ mod test_index_updates_mutation_gaps {
 
             // Exact textual match wins over symlink alias at the same relative depth.
             let dest = alias_one.join("clip.mp4").to_string_lossy().into_owned();
-            let resolved = resolve_destination_path(&dest, &[real_str, alias_one_str.clone()]);
+            let resolved = RootResolver::new(vec![real_str, alias_one_str.clone()]).resolve_destination(&dest);
             assert_eq!(resolved, dest);
 
             // Ambiguous aliased entries and subtrees at the same depth return None.
@@ -1974,7 +1891,7 @@ mod test_index_updates_mutation_gaps {
                     Vec::new(),
                 ),
             };
-            let roots = vec![alias_one_str, alias_two_str];
+            let roots = RootResolver::new(vec![alias_one_str, alias_two_str]);
             assert!(
                 updater
                     .find_indexed_entry(&real_dir.join("sub/dup.txt").to_string_lossy(), &roots)

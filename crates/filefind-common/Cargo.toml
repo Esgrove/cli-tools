@@ -56,6 +56,10 @@ name = "database"
 harness = false
 
 [[bench]]
+name = "index_updates"
+harness = false
+
+[[bench]]
 name = "scope"
 harness = false
 
