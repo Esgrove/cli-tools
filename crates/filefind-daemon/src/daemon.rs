@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{file_reference, print_cyan, print_green};
+use cli_tools_common::{PathChange, file_reference, print_cyan, print_green};
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
-    Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, VolumeMount,
-    extract_drive_letter_from_str,
+    Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, VolumeMount,
+    extract_drive_letter_from_str, index_queue,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
@@ -283,6 +283,9 @@ impl Daemon {
             }
         }
 
+        // Apply the changes tools queued while the daemon was not running, so the cache sees their paths.
+        self.apply_queued_path_changes();
+
         // Build path cache for USN and volume path resolution
         self.build_path_cache()?;
 
@@ -358,6 +361,9 @@ impl Daemon {
 
             // Keep healthy watchers and healthy USN monitors live even while another root is unavailable or recovering.
             let live_failure = !self.is_paused && self.process_changes();
+            if !self.is_paused {
+                self.apply_queued_path_changes();
+            }
             let retry_interval = Duration::from_secs(self.config.daemon.scan_interval_seconds.clamp(5, 60));
             let needs_recovery = self.recovery_pending || !self.failed_usn_drives.is_empty();
             let needs_unavailable_retry = self.unavailable_roots_pending
@@ -1296,6 +1302,75 @@ impl Daemon {
         Ok(())
     }
 
+    /// Apply the path changes other tools queued, and move or drop the cached directories they changed.
+    ///
+    /// Checking for queued changes is one cheap query, so this runs on every loop tick.
+    fn apply_queued_path_changes(&mut self) {
+        let Some(ref database) = self.database else {
+            return;
+        };
+        match index_queue::has_pending(database) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!("Failed to check queued index changes: {error:#}");
+                return;
+            }
+        }
+        let updater = match IndexUpdater::open_with_config(&self.config) {
+            Ok(Some(updater)) => updater,
+            Ok(None) => return,
+            Err(error) => {
+                warn!("Failed to open the index for queued changes: {error:#}");
+                return;
+            }
+        };
+
+        let drain = index_queue::drain_pending(&updater);
+        for change in &drain.directory_changes {
+            self.update_path_cache_for_queued_change(change);
+        }
+        info!(
+            "Applied {} queued index change batch(es): {} moved, {} removed, {} not indexed",
+            drain.batches, drain.report.moved, drain.report.removed, drain.report.not_indexed
+        );
+        for error in &drain.report.errors {
+            warn!("Queued index change failed: {error}");
+        }
+        if let Some(ref database) = self.database {
+            self.ipc_state.update_from_database(database);
+        }
+    }
+
+    /// Follow a queued directory move or removal in the directory path cache.
+    ///
+    /// A rename on the same drive keeps the MFT references, so the cached subtree moves with it.
+    /// A move to another drive gives the copies new references, which the journal of that drive reports.
+    fn update_path_cache_for_queued_change(&mut self, change: &PathChange) {
+        match change {
+            PathChange::Moved { from, to, .. } => {
+                let from = from.to_string_lossy();
+                let to = to.to_string_lossy();
+                let Some(from_drive) = extract_drive_letter_from_str(&from).map(|drive| drive.to_ascii_uppercase())
+                else {
+                    return;
+                };
+                let to_drive = extract_drive_letter_from_str(&to).map(|drive| drive.to_ascii_uppercase());
+                if to_drive == Some(from_drive) {
+                    self.path_cache.rebase_subtree(from_drive, &from, &to);
+                } else {
+                    self.path_cache.remove_subtree(from_drive, &from);
+                }
+            }
+            PathChange::Removed { path, .. } => {
+                let path = path.to_string_lossy();
+                if let Some(drive) = extract_drive_letter_from_str(&path) {
+                    self.path_cache.remove_subtree(drive.to_ascii_uppercase(), &path);
+                }
+            }
+        }
+    }
+
     /// Move an indexed directory and every entry under it to the renamed path in one transaction,
     /// pruning any descendants that become excluded at their new paths.
     fn rename_indexed_directory(&self, db: &Database, from: &Path, to: &Path) -> bool {
@@ -1503,6 +1578,99 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_queued_path_changes_update_index_and_path_cache() {
+        let temp_dir = TempDir::new().expect("create temp directory");
+        let root = temp_dir.path().join("root");
+        let old_directory = root.join("Old");
+        let new_directory = root.join("New");
+        let removed_directory = root.join("Gone");
+        std::fs::create_dir_all(&new_directory).expect("create renamed directory");
+        std::fs::write(new_directory.join("child.txt"), "contents").expect("create child file");
+        let path_string = |path: &Path| path.to_string_lossy().into_owned();
+        let drive_letter = path_string(&root)
+            .chars()
+            .next()
+            .expect("temp path has a drive letter")
+            .to_ascii_uppercase();
+
+        let database_path = temp_dir.path().join("filefind.db");
+        let mut config = Config::default();
+        config.daemon.paths = vec![path_string(&root)];
+        config.daemon.database_path = Some(database_path.clone());
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open(&database_path).expect("open database");
+        let volume = IndexedVolume::new("QUEUE".into(), format!("{drive_letter}:"), VolumeType::Ntfs);
+        let volume_id = database.upsert_volume(&volume).expect("insert volume");
+        for (path, is_directory) in [
+            (old_directory.clone(), true),
+            (old_directory.join("child.txt"), false),
+            (removed_directory.clone(), true),
+        ] {
+            let name = path.file_name().expect("entry name").to_string_lossy().into_owned();
+            database
+                .insert_file(&FileEntry::new(volume_id, name, path_string(&path), is_directory))
+                .expect("insert entry");
+        }
+        index_queue::enqueue(
+            &database,
+            &[
+                PathChange::Moved {
+                    from: old_directory.clone(),
+                    to: new_directory.clone(),
+                    is_directory: true,
+                },
+                PathChange::Removed {
+                    path: removed_directory.clone(),
+                    is_directory: true,
+                },
+            ],
+            false,
+        )
+        .expect("queue changes");
+        daemon.database = Some(database);
+        let moved_key = DirectoryCacheKey {
+            drive_letter,
+            mft_reference: 42,
+        };
+        let removed_key = DirectoryCacheKey {
+            drive_letter,
+            mft_reference: 43,
+        };
+        daemon.path_cache.insert(moved_key, path_string(&old_directory));
+        daemon.path_cache.insert(removed_key, path_string(&removed_directory));
+
+        daemon.apply_queued_path_changes();
+
+        let database = daemon.database.as_ref().expect("database");
+        assert!(!index_queue::has_pending(database).expect("check queue"));
+        let indexed = |path: &Path| {
+            !database
+                .search_by_path(&path_string(path), 1)
+                .expect("search")
+                .is_empty()
+        };
+        assert!(indexed(&new_directory.join("child.txt")));
+        assert!(!indexed(&old_directory.join("child.txt")));
+        assert!(!indexed(&removed_directory));
+        assert_eq!(
+            daemon.path_cache.get(&moved_key),
+            Some(path_string(&new_directory).as_str())
+        );
+        assert_eq!(daemon.path_cache.get(&removed_key), None);
+    }
+
+    #[test]
+    fn test_apply_queued_path_changes_without_database_is_a_no_op() {
+        let mut daemon = Daemon::new(Config::default(), DaemonOptions::default());
+
+        daemon.apply_queued_path_changes();
+
+        assert!(daemon.database.is_none());
+        assert!(daemon.path_cache.is_empty());
     }
 
     #[test]
