@@ -322,6 +322,7 @@ impl DupeFind {
         let mut reservations = TargetReservations::new();
         let mut failed_count = 0usize;
         let mut changes = Vec::new();
+        let mut cache_moves = Vec::new();
         for group in duplicates {
             let group_name = sanitize_group_dir_name(&group.display_name());
             let target_dir = duplicates_dir.join(&group_name);
@@ -381,9 +382,7 @@ impl DupeFind {
                     Ok(_) => {
                         reservations.reserve(&target_path);
                         changes.push(PathChange::moved_file(&file.path, &target_path));
-                        if let Some(ref mut cache) = scan_cache {
-                            let _ = cache.move_cached_path(&file.path, &target_path);
-                        }
+                        cache_moves.push((file.path.clone(), target_path.clone()));
                     }
                     Err(e) => {
                         print_error!("Failed to move file: {e}");
@@ -393,6 +392,9 @@ impl DupeFind {
             }
         }
 
+        if let Some(ref mut cache) = scan_cache {
+            let _ = cache.move_cached_paths(&cache_moves);
+        }
         update_filefind_index(&changes);
 
         anyhow::ensure!(
