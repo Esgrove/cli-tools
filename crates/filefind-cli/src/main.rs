@@ -16,9 +16,10 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 use cli_tools_common::generate_shell_completion;
-use cli_tools_common::print_error;
-use filefind_common::config::HyperlinkMode;
+use cli_tools_common::{print_error, print_yellow};
+use filefind_common::config::{HyperlinkMode, UserConfig};
 use filefind_common::database::Database;
+use filefind_common::index_queue;
 
 use crate::config::CliConfig;
 
@@ -192,7 +193,8 @@ fn main() -> Result<()> {
     }
 
     // Build the final config from user config and CLI args
-    let config = CliConfig::from_args(args)?;
+    let user_config = UserConfig::load();
+    let config = CliConfig::from_args_with_config(args, &user_config)?;
 
     if !config.color {
         colored::control::set_override(false);
@@ -202,6 +204,11 @@ fn main() -> Result<()> {
     if !config.database_path.exists() {
         print_error!("Database not found at: {}", config.database_path.display());
         bail!("Run the filefind daemon first to build the index");
+    }
+
+    // Apply the changes other tools queued, so results reflect them even when the daemon is not running.
+    for warning in index_queue::drain_with_config(&user_config) {
+        print_yellow!("Could not apply a queued filefind index change: {warning}");
     }
 
     let database = Database::open(&config.database_path)?;

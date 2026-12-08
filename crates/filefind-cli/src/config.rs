@@ -83,16 +83,6 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// Build a search config by loading the user config and merging it with CLI arguments.
-    ///
-    /// CLI arguments take precedence over user config values.
-    ///
-    /// # Errors
-    /// Returns an error if regex mode is enabled and the pattern is invalid.
-    pub fn from_args(args: FileFindCli) -> Result<Self> {
-        Self::from_args_with_config(args, &UserConfig::load())
-    }
-
     /// Build a search config by merging an explicit `user_config` with CLI arguments.
     ///
     /// CLI arguments take precedence over user config values.

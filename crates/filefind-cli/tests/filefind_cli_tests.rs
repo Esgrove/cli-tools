@@ -9,8 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use cli_tools_common::PathChange;
 use cli_tools_common::test_support::TempTree;
-use filefind_common::{Database, FileEntry, IndexedVolume, VolumeType};
+use filefind_common::{Database, FileEntry, IndexedVolume, VolumeType, index_queue};
 
 /// Test harness holding an isolated temp tree, database path, config path, and lock database path.
 struct CliHarness {
@@ -199,6 +200,36 @@ fn case_sensitive_flag_filters_plain_glob_and_all_searches() {
     let all = harness.run(&["-l", "-a", "-c", "Readme", "*.TXT"]);
     assert!(all.status.success(), "{all:?}");
     assert_eq!(stdout_lines(&all), vec![mixed.to_string_lossy().into_owned()]);
+}
+
+#[test]
+fn search_applies_queued_index_changes_first() {
+    let harness = CliHarness::new();
+    let mut database = harness.open_database();
+    let indexed = harness.root.join("indexed");
+    fs::create_dir_all(&indexed).unwrap();
+    let volume_id = database
+        .upsert_volume(&IndexedVolume::new(
+            "QUEUE-VOL".into(),
+            indexed.to_string_lossy().into_owned(),
+            VolumeType::Local,
+        ))
+        .unwrap();
+    let old_path = indexed.join("old_name.txt");
+    let new_path = indexed.join("new_name.txt");
+    fs::write(&new_path, "contents").unwrap();
+    database
+        .insert_files_batch(&[indexed_file(volume_id, &old_path, 8)])
+        .unwrap();
+    index_queue::enqueue(&database, &[PathChange::moved_file(&old_path, &new_path)], false).unwrap();
+    drop(database);
+
+    let output = harness.run(&["-l", "name"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout_lines(&output), vec![new_path.to_string_lossy().into_owned()]);
+    let database = harness.open_database();
+    assert_eq!(index_queue::pending_count(&database).unwrap(), 0);
 }
 
 #[test]
