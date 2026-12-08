@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Registry::{
 
 pub mod config;
 pub mod database;
+pub mod index_queue;
 pub mod index_updates;
 #[cfg(feature = "ipc")]
 pub mod ipc;
@@ -30,6 +31,7 @@ pub mod types;
 
 pub use config::{CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config};
 pub use database::{Database, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, VolumeStats};
+pub use index_queue::{DrainReport, drain_pending, enqueue_default, enqueue_default_simultaneous_file_moves};
 pub use index_updates::{
     IndexUpdateReport, IndexUpdater, update_default_index, update_default_index_simultaneous_file_moves,
 };

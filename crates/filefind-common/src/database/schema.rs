@@ -4,6 +4,9 @@
 //! so tools outside filefind that update the index can check the schema version they write to.
 //! Version 1 is the schema filefind created before it was versioned,
 //! so migrating an older database only records the version and keeps its entries.
+//! Version 2 adds the `pending_path_changes` queue that tools fill and the daemon and CLI drain.
+
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction};
@@ -12,13 +15,21 @@ use rusqlite::{Connection, Transaction};
 pub const INDEX_SCHEMA_COMPONENT: &str = "filefind_index";
 
 /// Current version of the index schema.
-pub const INDEX_SCHEMA_VERSION: i64 = 1;
+pub const INDEX_SCHEMA_VERSION: i64 = 2;
+
+/// How long a connection waits for another process to release the write lock before failing.
+///
+/// The daemon, the CLI, and tools that queue changes all write to the index, so writers wait their turn.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Apply the connection settings and migrate the index schema to the current version.
 ///
 /// # Errors
 /// Returns an error if a pragma or a schema migration fails.
 pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .context("Failed to set the index database busy timeout")?;
     // Journal mode cannot change inside a transaction, so the pragmas run before the migration.
     connection
         .execute_batch(
@@ -38,6 +49,9 @@ pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
         |transaction, from_version| {
             if from_version < 1 {
                 create_version_1(transaction)?;
+            }
+            if from_version < 2 {
+                create_version_2(transaction)?;
             }
             Ok(())
         },
@@ -89,4 +103,28 @@ fn create_version_1(transaction: &Transaction<'_>) -> Result<()> {
             ",
         )
         .context("Failed to create the index schema")
+}
+
+/// Create the queue of path changes that tools record for the daemon and the CLI to apply.
+///
+/// Rows of one batch share a `batch_id` and apply in `id` order.
+/// A batch of kind "simultaneous" applies as one unit, so swaps and chains of file moves stay correct.
+fn create_version_2(transaction: &Transaction<'_>) -> Result<()> {
+    transaction
+        .execute_batch(
+            r"
+            CREATE TABLE IF NOT EXISTS pending_path_changes (
+                id INTEGER PRIMARY KEY,
+                batch_id INTEGER NOT NULL,
+                batch_kind TEXT NOT NULL,
+                change_kind TEXT NOT NULL,
+                from_path TEXT NOT NULL,
+                to_path TEXT,
+                is_directory INTEGER NOT NULL,
+                created_time INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_path_changes_batch ON pending_path_changes(batch_id);
+            ",
+        )
+        .context("Failed to create the pending path change queue")
 }
