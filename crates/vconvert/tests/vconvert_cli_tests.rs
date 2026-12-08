@@ -543,6 +543,7 @@ printf 'hevc converted video data\n' > "$last"
     // Dry-run must not alter the seeded index.
     let dryrun = sandbox.run(&["--all", "--print", "--delete"]);
     assert!(dryrun.status.success());
+    assert_eq!(index.pending_change_count(), 0, "a dry run queues nothing");
     assert_eq!(
         index.indexed_paths(),
         vec!["videos/Clip.mp4", "videos/alpha.mkv", "videos/broken.mkv"]
@@ -556,6 +557,10 @@ printf 'hevc converted video data\n' > "$last"
     assert!(sandbox.videos().join("alpha.x265.mp4").exists());
     assert!(broken.exists());
     assert!(!sandbox.videos().join("broken.x265.mp4").exists());
+    assert!(
+        index.pending_change_count() > 0,
+        "the run should queue its index changes"
+    );
     assert_eq!(index.indexed_paths(), vec!["videos/Clip.x265.mp4", "videos/broken.mkv"]);
 }
 

@@ -437,9 +437,9 @@ pub fn format_file_position(position: FilePosition) -> String {
     format!("[{:>width$}/{}]", position.index, position.total)
 }
 
-/// Apply the recorded renames and removals to the user's filefind index and print any warnings.
+/// Queue the recorded renames and removals for the filefind daemon and print any warnings.
 pub fn apply_path_changes(path_changes: &Mutex<Vec<PathChange>>) {
-    for warning in filefind_common::update_default_index(&take_shared_path_changes(path_changes)) {
+    for warning in filefind_common::enqueue_default(&take_shared_path_changes(path_changes)) {
         print_yellow!("Could not update the filefind index: {warning}");
     }
 }
