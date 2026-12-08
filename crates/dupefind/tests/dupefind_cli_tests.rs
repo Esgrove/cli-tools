@@ -229,5 +229,9 @@ fn moving_duplicates_moves_their_entries_in_an_existing_filefind_index() {
     assert_eq!(moved.len(), 1, "{:?}", tree.snapshot());
     let mut expected = vec![moved[0].clone(), "shows/Some.Show.1080p.mp4".to_string()];
     expected.sort();
+    assert!(
+        index.pending_change_count() > 0,
+        "the run should queue its index changes"
+    );
     assert_eq!(index.indexed_paths(), expected);
 }

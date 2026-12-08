@@ -626,7 +626,7 @@ fn apply_actions(duplicates: &[DuplicateGroup], actions: &[GroupAction]) -> anyh
     let mut changes = Vec::new();
     let result = apply_actions_with(duplicates, actions, &cli_tools_common::trash_or_delete, &mut changes);
     if !cfg!(test) {
-        for warning in filefind_common::update_default_index(&changes) {
+        for warning in filefind_common::enqueue_default(&changes) {
             print_yellow!("Could not update the filefind index: {warning}");
         }
     }
