@@ -1035,7 +1035,7 @@ Options:
 ### Required Tools
 
 `./setup-dev.sh` updates the Rust toolchains with `rustup update` and installs the development tools.
-It installs or upgrades cargo-edit, cargo-fuzz, cargo-llvm-cov, cargo-mutants, cargo-nextest, cargo-sweep,
+It installs or upgrades cargo-edit, cargo-fuzz, cargo-llvm-cov, cargo-mutants, cargo-nextest,
 and slb with `cargo install --locked`,
 adds the nightly toolchain and the LLVM tools, installs the git hooks with prek,
 and on macOS installs bun, ffmpeg, jq, prek, shellcheck, shfmt, and uv with Homebrew when they are missing.
