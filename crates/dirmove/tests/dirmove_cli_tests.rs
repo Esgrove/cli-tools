@@ -422,6 +422,10 @@ fn moves_and_unpacks_move_the_entries_of_an_existing_filefind_index() {
     let output = run_dirmove(home.path(), &ARGUMENTS, &tree.join("Library"));
 
     assert_success(&output);
+    assert!(
+        index.pending_change_count() > 0,
+        "the run should queue its index changes"
+    );
     assert_eq!(
         index.indexed_paths(),
         vec![
