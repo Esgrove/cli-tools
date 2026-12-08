@@ -131,11 +131,6 @@ cd fuzz && cargo +nightly fuzz run slb_format -- -max_total_time=300
 ./mutants.sh --target common
 cargo run --bin xtask -- mutants
 
-# Remove build artifacts not used in the last 7 days, or preview what would go with --dry-run.
-# cargo-sweep 0.8 looks for the deps and .fingerprint directories that cargo 1.100 no longer writes,
-# so it finds nothing in target/debug/build/<crate>/<hash> yet. Run cargo clean until it supports that layout.
-cargo sweep --time 7
-
 # Build with debug symbols for a profiler, since the release profile carries none
 cargo build --profile profiling --bin <name>
 
