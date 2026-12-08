@@ -537,6 +537,7 @@ version = "14.0.0"
 dependencies = [
  "anyhow",
  "cli-tools-common",
+ "criterion",
  "dunce",
  "libc",
  "rusqlite",

@@ -78,6 +78,16 @@ pub struct ActiveLockStore {
     ttl_secs: i64,
 }
 
+/// Result of acquiring several independent lock groups with [`ActiveLockStore::try_acquire_each`].
+#[derive(Debug)]
+pub struct BatchAcquire {
+    /// Guard holding the rows of every acquired group until dropped or released.
+    pub guard: FileLockGuard,
+    /// One entry per requested group, in order: `None` when acquired,
+    /// or the lock that blocked it, which may belong to an earlier group of the same call.
+    pub holders: Vec<Option<LockInfo>>,
+}
+
 /// Shared state used to stop a guard's background heartbeat thread promptly on drop.
 #[derive(Debug)]
 struct HeartbeatStop {
@@ -187,17 +197,7 @@ impl ActiveLockStore {
     pub fn try_acquire(&self, paths: &[PathBuf], operation: &str) -> Result<AcquireOutcome> {
         let normalized_paths = normalize_unique_lock_paths(paths);
         if normalized_paths.is_empty() {
-            return Ok(AcquireOutcome::Acquired(FileLockGuard {
-                db_path: self.db_path.clone(),
-                owner_id: self.owner_id.clone(),
-                locked_paths: Vec::new(),
-                stop: Arc::new(HeartbeatStop {
-                    mutex: Mutex::new(true),
-                    condvar: Condvar::new(),
-                }),
-                heartbeat_handle: None,
-                released: true,
-            }));
+            return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new())));
         }
 
         let mut connection = sqlite::open_at(&self.db_path)?;
@@ -205,7 +205,7 @@ impl ActiveLockStore {
         let expires_at = now.saturating_add(self.ttl_secs);
 
         let tx = sqlite::immediate_transaction(&mut connection)?;
-        prune_stale_locks(&tx, now, &self.hostname)?;
+        prune_stale_locks(&tx, now, &self.hostname, self.pid, is_process_alive)?;
 
         // A path held by another guard of this same store is locked too.
         // Guards release their rows by owner and path, so granting it twice would let one release unlock the other.
@@ -217,58 +217,66 @@ impl ActiveLockStore {
         }
 
         for key in &normalized_paths {
-            tx.execute(
-                r"
-                INSERT INTO active_locks (
-                    canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(canonical_path) DO UPDATE SET
-                    owner_id = excluded.owner_id,
-                    tool = excluded.tool,
-                    operation = excluded.operation,
-                    pid = excluded.pid,
-                    hostname = excluded.hostname,
-                    heartbeat_at = excluded.heartbeat_at,
-                    expires_at = excluded.expires_at
-                ",
-                params![
-                    key,
-                    &self.owner_id,
-                    &self.tool,
-                    operation,
-                    i64::from(self.pid),
-                    &self.hostname,
-                    now,
-                    now,
-                    expires_at,
-                ],
-            )
-            .with_context(|| format!("Failed to acquire active lock for {key}"))?;
+            self.insert_lock_row(&tx, key, operation, now, expires_at)?;
         }
 
         tx.commit().context("Failed to commit active lock acquisition")?;
 
-        let stop = Arc::new(HeartbeatStop {
-            mutex: Mutex::new(false),
-            condvar: Condvar::new(),
-        });
-        let heartbeat_handle = spawn_heartbeat(
-            self.db_path.clone(),
-            self.owner_id.clone(),
-            normalized_paths.clone(),
-            self.ttl_secs,
-            Arc::clone(&stop),
-        );
+        Ok(AcquireOutcome::Acquired(self.guard_for(normalized_paths)))
+    }
 
-        Ok(AcquireOutcome::Acquired(FileLockGuard {
-            db_path: self.db_path.clone(),
-            owner_id: self.owner_id.clone(),
-            locked_paths: normalized_paths,
-            stop,
-            heartbeat_handle: Some(heartbeat_handle),
-            released: false,
-        }))
+    /// Acquire each group of `paths_per_group` independently for `operation` in one transaction.
+    ///
+    /// A group is acquired only when none of its paths is locked,
+    /// including by an earlier group of the same call, so two groups never share a lock row.
+    /// The one returned guard holds every acquired row, with one heartbeat thread.
+    /// One [`Self::try_acquire`] call per group would open a connection,
+    /// prune stale locks, and start a heartbeat thread for each group.
+    ///
+    /// # Errors
+    /// Returns an error if the database transaction fails. No group is acquired then.
+    pub fn try_acquire_each(&self, paths_per_group: &[Vec<PathBuf>], operation: &str) -> Result<BatchAcquire> {
+        let groups: Vec<Vec<String>> = paths_per_group
+            .iter()
+            .map(|paths| normalize_unique_lock_paths(paths))
+            .collect();
+        if groups.iter().all(Vec::is_empty) {
+            return Ok(BatchAcquire {
+                guard: self.guard_for(Vec::new()),
+                holders: vec![None; groups.len()],
+            });
+        }
+
+        let mut connection = sqlite::open_at(&self.db_path)?;
+        let now = unix_now_secs();
+        let expires_at = now.saturating_add(self.ttl_secs);
+        let tx = sqlite::immediate_transaction(&mut connection)?;
+        prune_stale_locks(&tx, now, &self.hostname, self.pid, is_process_alive)?;
+
+        let mut holders = Vec::with_capacity(groups.len());
+        let mut acquired_keys = Vec::new();
+        for keys in groups {
+            let mut holder = None;
+            for key in &keys {
+                if let Some(existing) = query_lock(&tx, key)? {
+                    holder = Some(existing);
+                    break;
+                }
+            }
+            if holder.is_none() {
+                for key in &keys {
+                    self.insert_lock_row(&tx, key, operation, now, expires_at)?;
+                }
+                acquired_keys.extend(keys);
+            }
+            holders.push(holder);
+        }
+        tx.commit().context("Failed to commit active lock acquisition")?;
+
+        Ok(BatchAcquire {
+            guard: self.guard_for(acquired_keys),
+            holders,
+        })
     }
 
     /// Check whether `path` is currently locked by a live owner other than this store.
@@ -350,6 +358,83 @@ impl ActiveLockStore {
             }
         }
         Ok(locks)
+    }
+
+    /// Insert or take over the lock row of `key` for this owner.
+    fn insert_lock_row(
+        &self,
+        connection: &Connection,
+        key: &str,
+        operation: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        connection
+            .prepare_cached(
+                r"
+                INSERT INTO active_locks (
+                    canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(canonical_path) DO UPDATE SET
+                    owner_id = excluded.owner_id,
+                    tool = excluded.tool,
+                    operation = excluded.operation,
+                    pid = excluded.pid,
+                    hostname = excluded.hostname,
+                    heartbeat_at = excluded.heartbeat_at,
+                    expires_at = excluded.expires_at
+                ",
+            )?
+            .execute(params![
+                key,
+                &self.owner_id,
+                &self.tool,
+                operation,
+                i64::from(self.pid),
+                &self.hostname,
+                now,
+                now,
+                expires_at,
+            ])
+            .with_context(|| format!("Failed to acquire active lock for {key}"))?;
+        Ok(())
+    }
+
+    /// Guard holding the committed rows of `locked_paths`, with a heartbeat thread when there are any.
+    fn guard_for(&self, locked_paths: Vec<String>) -> FileLockGuard {
+        if locked_paths.is_empty() {
+            return FileLockGuard {
+                db_path: self.db_path.clone(),
+                owner_id: self.owner_id.clone(),
+                locked_paths,
+                stop: Arc::new(HeartbeatStop {
+                    mutex: Mutex::new(true),
+                    condvar: Condvar::new(),
+                }),
+                heartbeat_handle: None,
+                released: true,
+            };
+        }
+        let stop = Arc::new(HeartbeatStop {
+            mutex: Mutex::new(false),
+            condvar: Condvar::new(),
+        });
+        let heartbeat_handle = spawn_heartbeat(
+            self.db_path.clone(),
+            self.owner_id.clone(),
+            locked_paths.clone(),
+            self.ttl_secs,
+            Arc::clone(&stop),
+        );
+        FileLockGuard {
+            db_path: self.db_path.clone(),
+            owner_id: self.owner_id.clone(),
+            locked_paths,
+            stop,
+            heartbeat_handle: Some(heartbeat_handle),
+            released: false,
+        }
     }
 }
 
@@ -659,26 +744,33 @@ fn release_paths_at(db_path: &Path, owner_id: &str, locked_paths: &[String]) -> 
 }
 
 /// Prune expired locks and locks whose same-host process ID is no longer alive.
-fn prune_stale_locks(tx: &rusqlite::Transaction<'_>, now: i64, local_hostname: &str) -> Result<()> {
+///
+/// Rows of `own_pid` belong to the running process and are never checked.
+/// Every other process ID on this host is checked once with `is_alive`, however many rows it holds.
+fn prune_stale_locks(
+    tx: &rusqlite::Transaction<'_>,
+    now: i64,
+    local_hostname: &str,
+    own_pid: u32,
+    is_alive: impl Fn(u32) -> bool,
+) -> Result<()> {
     tx.execute("DELETE FROM active_locks WHERE expires_at <= ?1", params![now])
         .context("Failed to delete expired active locks")?;
 
-    let mut statement = tx.prepare("SELECT canonical_path, pid FROM active_locks WHERE hostname = ?1")?;
-    let mut dead_paths = Vec::new();
-    let mut rows = statement.query(params![local_hostname])?;
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        let pid_i64: i64 = row.get(1)?;
-        let pid = u32::try_from(pid_i64).unwrap_or(0);
-        if !is_process_alive(pid) {
-            dead_paths.push(path);
-        }
-    }
-    drop(rows);
+    let mut statement = tx.prepare("SELECT DISTINCT pid FROM active_locks WHERE hostname = ?1 AND pid != ?2")?;
+    let pids = statement
+        .query_map(params![local_hostname, i64::from(own_pid)], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
     drop(statement);
 
-    for path in dead_paths {
-        tx.execute("DELETE FROM active_locks WHERE canonical_path = ?1", params![path])?;
+    for stored_pid in pids {
+        let pid = u32::try_from(stored_pid).unwrap_or(0);
+        if !is_alive(pid) {
+            tx.execute(
+                "DELETE FROM active_locks WHERE hostname = ?1 AND pid = ?2",
+                params![local_hostname, stored_pid],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1171,5 +1263,134 @@ mod test_locks_mutation_gaps {
             expires_at: unix_now_secs() + 60,
         };
         assert!(is_lock_live(&remote, unix_now_secs(), &host));
+    }
+}
+
+#[cfg(test)]
+mod test_batch_locks {
+    use std::cell::RefCell;
+
+    use super::*;
+    use tempfile::TempDir;
+
+    /// Insert an unexpired lock row for `pid` on this host that no store owns.
+    fn insert_foreign_row(connection: &Connection, key: &str, pid: i64) {
+        connection
+            .execute(
+                r"
+                INSERT INTO active_locks (
+                    canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
+                )
+                VALUES (?1, 'other', 'vconvert', 'convert', ?2, ?3, 1, 1, ?4)
+                ",
+                params![key, pid, current_hostname(), unix_now_secs() + 600],
+            )
+            .unwrap();
+    }
+
+    /// Lock keys stored for the local host, sorted.
+    fn stored_keys(connection: &Connection) -> Vec<String> {
+        let mut statement = connection
+            .prepare("SELECT canonical_path FROM active_locks ORDER BY canonical_path")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn batch_acquires_free_groups_and_reports_locked_ones() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cli-tools.db");
+        let [first, busy, last, target] =
+            ["first.mkv", "busy.mkv", "last.mkv", "target.mkv"].map(|name| dir.path().join(name));
+        let other_tool = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let AcquireOutcome::Acquired(other_guard) =
+            other_tool.try_acquire(std::slice::from_ref(&busy), "convert").unwrap()
+        else {
+            panic!("the other tool should lock the busy file");
+        };
+        let store = ActiveLockStore::open_at(db_path, "dirmove").unwrap();
+
+        let batch = store
+            .try_acquire_each(
+                &[
+                    vec![first.clone(), target.clone()],
+                    vec![busy.clone()],
+                    vec![last.clone()],
+                    vec![target.clone()],
+                    Vec::new(),
+                ],
+                "move",
+            )
+            .unwrap();
+
+        let holder_tools: Vec<Option<&str>> = batch
+            .holders
+            .iter()
+            .map(|holder| holder.as_ref().map(|info| info.tool.as_str()))
+            .collect();
+        assert_eq!(holder_tools, [None, Some("vconvert"), None, Some("dirmove"), None]);
+        assert_eq!(batch.guard.locked_paths().len(), 3);
+        for path in [&first, &target, &last] {
+            assert!(other_tool.is_locked_by_other(path).unwrap().is_some());
+        }
+
+        drop(batch);
+        for path in [&first, &target, &last] {
+            assert!(other_tool.is_locked_by_other(path).unwrap().is_none());
+        }
+        assert!(store.is_locked_by_other(&busy).unwrap().is_some());
+        drop(other_guard);
+    }
+
+    #[test]
+    fn batch_of_empty_groups_acquires_nothing() {
+        let dir = TempDir::new().unwrap();
+        let store = ActiveLockStore::open_at(dir.path().join("cli-tools.db"), "dirmove").unwrap();
+
+        let batch = store.try_acquire_each(&[Vec::new(), Vec::new()], "move").unwrap();
+
+        assert_eq!(batch.holders.len(), 2);
+        assert!(batch.holders.iter().all(Option::is_none));
+        assert_eq!(batch.guard.locked_paths(), [] as [String; 0]);
+        assert_eq!(
+            store.try_acquire_each(&[], "move").unwrap().holders,
+            [] as [Option<LockInfo>; 0]
+        );
+    }
+
+    #[test]
+    fn pruning_checks_each_other_process_once_and_never_the_own_process() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cli-tools.db");
+        let _store = ActiveLockStore::open_at(db_path.clone(), "dirmove").unwrap();
+        let own_pid = std::process::id();
+        let mut connection = sqlite::open_at(&db_path).unwrap();
+        for (key, pid) in [
+            ("own-a", i64::from(own_pid)),
+            ("own-b", i64::from(own_pid)),
+            ("dead-a", 777_777),
+            ("dead-b", 777_777),
+            ("alive", 888_888),
+        ] {
+            insert_foreign_row(&connection, key, pid);
+        }
+        let checked = RefCell::new(Vec::new());
+
+        let tx = sqlite::immediate_transaction(&mut connection).unwrap();
+        prune_stale_locks(&tx, unix_now_secs(), &current_hostname(), own_pid, |pid| {
+            checked.borrow_mut().push(pid);
+            pid == 888_888
+        })
+        .unwrap();
+        tx.commit().unwrap();
+
+        let mut checked = checked.into_inner();
+        checked.sort_unstable();
+        assert_eq!(checked, [777_777, 888_888]);
+        assert_eq!(stored_keys(&connection), ["alive", "own-a", "own-b"]);
     }
 }
