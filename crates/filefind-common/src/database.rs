@@ -18,8 +18,10 @@ use crate::types::{FileEntry, IndexedVolume, VolumeType};
 mod duplicates;
 mod schema;
 mod search;
+mod write_scope;
 
 pub use schema::{INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION};
+pub(crate) use write_scope::WriteScope;
 
 /// Batch size for MFT reference delete operations.
 const MFT_DELETE_BATCH_SIZE: usize = 500;
@@ -567,7 +569,7 @@ impl Database {
                 .collect::<rusqlite::Result<_>>()?
         };
 
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
         for full_path in &paths {
             let reference = reference_of(full_path).and_then(|reference| i64::try_from(reference).ok());
             transaction.execute(
@@ -584,7 +586,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the update conflicts with another indexed path.
     pub fn rebase_files_under_path(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
         let updated = if is_unix_path_key(old_path) {
             transaction.execute(
                 "UPDATE files SET full_path = ?2 || substr(full_path, length(?1) + 1), \
@@ -620,7 +622,7 @@ impl Database {
         }
 
         let destination_volume = self.get_volume_id_for_path(new_path)?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
 
         let source_exists: bool = if is_unix_path_key(old_path) {
             transaction.query_row(
@@ -708,7 +710,7 @@ impl Database {
         }
 
         let destination_volume = self.get_volume_for_path(new_path)?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
 
         let source_rows = query_subtree_rows(&transaction, old_path)?;
         if source_rows.is_empty() {
@@ -755,7 +757,7 @@ impl Database {
             return Ok(0);
         }
 
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
         let mut total_deleted = 0usize;
 
         // Process in batches to avoid SQL statement size limits
@@ -802,7 +804,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database transaction fails.
     pub fn delete_stale_mft_paths(&self, volume_id: i64, entries: &[FileEntry]) -> Result<usize> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
         let mut total_deleted = 0usize;
         {
             let mut statement = transaction
@@ -1024,7 +1026,7 @@ impl Database {
         mft_reference: Option<u64>,
     ) -> Result<bool> {
         let indexed_volume = self.get_volume_id_for_path(new_path)?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
         let source_exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1)",
             rusqlite::params![old_path],
@@ -1101,7 +1103,7 @@ impl Database {
             }
         }
 
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
 
         // Phase 1: Snapshot every indexed source row and validate destination volume ownership before mutating.
         let mut snapshots = Vec::new();
@@ -1194,7 +1196,7 @@ impl Database {
     /// Returns an error if the database transaction fails or the destination volume is not indexed.
     pub fn reconcile_identical_file(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<bool> {
         let destination_volume = self.get_volume_id_for_path(new_path)?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = WriteScope::begin(&self.connection)?;
         let destination_exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1)",
             rusqlite::params![new_path],
@@ -1279,7 +1281,7 @@ fn windows_backslash_spelling(path: &str) -> Cow<'_, str> {
 }
 
 /// Query `(id, full_path, is_directory)` for a directory and every descendant under `root_path`.
-fn query_subtree_rows(transaction: &rusqlite::Transaction<'_>, root_path: &str) -> Result<Vec<(i64, String, bool)>> {
+fn query_subtree_rows(transaction: &Connection, root_path: &str) -> Result<Vec<(i64, String, bool)>> {
     let sql = if is_unix_path_key(root_path) {
         "SELECT id, full_path, is_directory FROM files WHERE full_path = ?1 \
          OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'"
@@ -1301,7 +1303,7 @@ fn query_subtree_rows(transaction: &rusqlite::Transaction<'_>, root_path: &str) 
 }
 
 /// Delete any existing entries occupying `target_path` or its descendants inside `transaction`.
-fn delete_subtree_rows(transaction: &rusqlite::Transaction<'_>, target_path: &str) -> Result<usize> {
+fn delete_subtree_rows(transaction: &Connection, target_path: &str) -> Result<usize> {
     let deleted = if is_unix_path_key(target_path) {
         transaction.execute(
             "DELETE FROM files WHERE full_path = ?1 \
@@ -1322,7 +1324,7 @@ fn delete_subtree_rows(transaction: &rusqlite::Transaction<'_>, target_path: &st
 
 /// Rebase `old_path` and every descendant row to `new_path` under `target_volume_id` inside `transaction`.
 fn rebase_subtree_rows(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &Connection,
     old_path: &str,
     new_path: &str,
     new_name: &str,
