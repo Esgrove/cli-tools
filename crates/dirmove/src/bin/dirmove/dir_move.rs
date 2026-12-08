@@ -162,7 +162,7 @@ impl DirMove {
         )
     }
 
-    /// Apply the moves and removals of this run to the user's filefind index.
+    /// Queue the moves and removals of this run for the filefind daemon to apply to the user's index.
     ///
     /// Tests run in process, where the user's real index must not be touched, so they skip it.
     fn update_filefind_index(&self) {
@@ -170,7 +170,7 @@ impl DirMove {
         if cfg!(test) {
             return;
         }
-        for warning in filefind_common::update_default_index(&changes) {
+        for warning in filefind_common::enqueue_default(&changes) {
             print_yellow!("Could not update the filefind index: {warning}");
         }
     }
