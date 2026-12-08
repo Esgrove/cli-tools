@@ -437,30 +437,39 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the update transaction fails.
     pub fn move_cached_path(&mut self, old_path: &Path, new_path: &Path) -> Result<()> {
-        let (Some(old_str), Some(new_str)) = (old_path.to_str(), new_path.to_str()) else {
-            return Ok(());
-        };
-        if old_str == new_str {
+        self.move_cached_paths(&[(old_path.to_path_buf(), new_path.to_path_buf())])
+    }
+
+    /// Update the cached path keys of several renamed or moved files, given as `(old, new)` pairs, in one transaction.
+    ///
+    /// The moves apply in order, so a later move may start from the new path of an earlier one.
+    /// Pairs with a non-UTF-8 path, or with the same old and new path, are skipped.
+    ///
+    /// # Errors
+    /// Returns an error if the update transaction fails. No move is applied then.
+    pub fn move_cached_paths(&mut self, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+        let valid_moves: Vec<(&str, &str)> = moves
+            .iter()
+            .filter_map(|(old_path, new_path)| Some((old_path.to_str()?, new_path.to_str()?)))
+            .filter(|(old_str, new_str)| old_str != new_str)
+            .collect();
+        if valid_moves.is_empty() {
             return Ok(());
         }
         let has_pending = sqlite::table_exists(&self.connection, "main", "pending_files")?;
         let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        tx.execute("DELETE FROM scanned_files WHERE full_path = ?1", params![new_str])?;
-        tx.execute(
-            "UPDATE scanned_files SET full_path = ?1 WHERE full_path = ?2",
-            params![new_str, old_str],
-        )?;
-        tx.execute("DELETE FROM file_hashes WHERE full_path = ?1", params![new_str])?;
-        tx.execute(
-            "UPDATE file_hashes SET full_path = ?1 WHERE full_path = ?2",
-            params![new_str, old_str],
-        )?;
-        if has_pending {
-            tx.execute("DELETE FROM pending_files WHERE full_path = ?1", params![new_str])?;
-            tx.execute(
-                "UPDATE pending_files SET full_path = ?1 WHERE full_path = ?2",
-                params![new_str, old_str],
-            )?;
+        let tables: &[&str] = if has_pending {
+            &["scanned_files", "file_hashes", "pending_files"]
+        } else {
+            &["scanned_files", "file_hashes"]
+        };
+        for (old_str, new_str) in valid_moves {
+            for table in tables {
+                tx.prepare_cached(&format!("DELETE FROM {table} WHERE full_path = ?1"))?
+                    .execute(params![new_str])?;
+                tx.prepare_cached(&format!("UPDATE {table} SET full_path = ?1 WHERE full_path = ?2"))?
+                    .execute(params![new_str, old_str])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -471,14 +480,31 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the delete transaction fails.
     pub fn remove_cached_path(&mut self, path: &Path) -> Result<()> {
-        let Some(path_str) = path.to_str() else {
+        self.remove_cached_paths(&[path.to_path_buf()])
+    }
+
+    /// Remove cached scan, hash, and pending rows for several deleted file paths in one transaction.
+    ///
+    /// Non-UTF-8 paths are skipped, since the cache never stores them.
+    ///
+    /// # Errors
+    /// Returns an error if the delete transaction fails. No row is removed then.
+    pub fn remove_cached_paths(&mut self, paths: &[PathBuf]) -> Result<()> {
+        let path_strings: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+        if path_strings.is_empty() {
             return Ok(());
-        };
+        }
         let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        tx.execute("DELETE FROM scanned_files WHERE full_path = ?1", params![path_str])?;
-        tx.execute("DELETE FROM file_hashes WHERE full_path = ?1", params![path_str])?;
-        if sqlite::table_exists(&tx, "main", "pending_files")? {
-            tx.execute("DELETE FROM pending_files WHERE full_path = ?1", params![path_str])?;
+        let tables: &[&str] = if sqlite::table_exists(&tx, "main", "pending_files")? {
+            &["scanned_files", "file_hashes", "pending_files"]
+        } else {
+            &["scanned_files", "file_hashes"]
+        };
+        for path_str in path_strings {
+            for table in tables {
+                tx.prepare_cached(&format!("DELETE FROM {table} WHERE full_path = ?1"))?
+                    .execute(params![path_str])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -989,6 +1015,72 @@ mod test_scan_cache_upsert {
         cache.remove_cached_path(&new_path).unwrap();
         assert!(cache.get_all().unwrap().is_empty());
         assert!(cache.get_all_hashes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_moves_apply_in_order_and_skip_unchanged_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, third, renamed, kept] =
+            ["first.mkv", "second.mkv", "third.mkv", "renamed.mkv", "kept.mkv"].map(|name| dir.path().join(name));
+        let info = full_video_info();
+        let mut cache = ScanCache::open_in_memory().unwrap();
+        cache
+            .batch_upsert(&[
+                (first.as_path(), &info),
+                (second.as_path(), &info),
+                (kept.as_path(), &info),
+            ])
+            .unwrap();
+
+        cache
+            .move_cached_paths(&[
+                (first.clone(), renamed.clone()),
+                (renamed, third.clone()),
+                (kept.clone(), kept.clone()),
+            ])
+            .unwrap();
+
+        let mut paths: Vec<String> = cache.get_all().unwrap().into_keys().collect();
+        paths.sort();
+        let mut expected = [&kept, &second, &third]
+            .map(|path| path.to_str().unwrap().to_string())
+            .to_vec();
+        expected.sort();
+        assert_eq!(paths, expected);
+        cache.move_cached_paths(&[]).unwrap();
+    }
+
+    #[test]
+    fn batch_removal_deletes_every_listed_path_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, kept] = ["first.mkv", "second.mkv", "kept.mkv"].map(|name| dir.path().join(name));
+        let info = full_video_info();
+        let hash = CachedFileHash {
+            size_bytes: 1_000_000,
+            modified_time_ns: 42,
+            blake3_hash: "abc123".to_string(),
+        };
+        let mut cache = ScanCache::open_in_memory().unwrap();
+        cache
+            .batch_upsert(&[
+                (first.as_path(), &info),
+                (second.as_path(), &info),
+                (kept.as_path(), &info),
+            ])
+            .unwrap();
+        cache
+            .batch_upsert_hashes(&[(first.as_path(), &hash), (kept.as_path(), &hash)])
+            .unwrap();
+
+        cache.remove_cached_paths(&[first, second]).unwrap();
+
+        let kept_key = kept.to_str().unwrap();
+        assert_eq!(cache.get_all().unwrap().into_keys().collect::<Vec<_>>(), [kept_key]);
+        assert_eq!(
+            cache.get_all_hashes().unwrap().into_keys().collect::<Vec<_>>(),
+            [kept_key]
+        );
+        cache.remove_cached_paths(&[]).unwrap();
     }
 
     #[test]
