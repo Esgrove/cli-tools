@@ -26,6 +26,12 @@ and the root `AGENTS.md` for the general workspace rules.
   The first pass counts stems, and the second collects the duplicate groups.
   It supports `--drive` filtering, `--limit` to cap the number of groups shown, and `--verbose` for stats.
 
+## Queued index changes
+
+Every command first applies the changes other tools queued in the index,
+so results reflect them even when the daemon is not running.
+A failed change is printed as a warning and the command still runs.
+
 ## Moving files
 
 - `--move <DIR>` (`-m`) moves the matching files to the directory after displaying the search results.
