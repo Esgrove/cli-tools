@@ -80,6 +80,14 @@ and the root `AGENTS.md` for the general workspace rules.
   so a drive Windows reports as remote never counts as NTFS.
 - **UNC paths** like "\\server\share" are walked, since they have no drive letter.
 
+## Queued changes from other tools
+
+- Tools queue their renames, moves, and removals in the `pending_path_changes` table of the index.
+- The daemon applies the queue at startup before building the path cache, and on every loop tick while not paused.
+  The check is one query, so an empty queue costs nothing.
+- A queued directory rename on the same drive keeps its MFT references, so the cached subtree is rebased.
+  A directory moved to another drive or removed leaves the cache, and the journal reports the new copies.
+
 ## IPC server
 
 The server runs in a dedicated thread and talks to the main daemon loop through tokio channels.
