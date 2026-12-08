@@ -2,13 +2,16 @@
 //!
 //! [`IndexFixture`] creates an index database covering one temporary root, indexes existing paths under it,
 //! and lists what the index holds afterwards, so tool tests can check the index followed their changes.
+//! Tools queue their changes, so listing applies the queue first the way the daemon would,
+//! and [`IndexFixture::pending_change_count`] shows what a run queued before that.
 //! Run the tool with [`IndexFixture::environment`] to point it at the fixture instead of the user's index.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV};
+use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV, UserConfig};
 use crate::database::Database;
+use crate::index_updates::IndexUpdater;
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
 /// A temporary filefind index whose single volume is a test root directory.
@@ -104,12 +107,39 @@ impl IndexFixture {
         ]
     }
 
+    /// The number of path changes tools have queued that are not applied yet.
+    ///
+    /// # Panics
+    /// Panics if the index cannot be read.
+    #[must_use]
+    pub fn pending_change_count(&self) -> usize {
+        let database = Database::open(&self.database_path).expect("the fixture index should open");
+        crate::index_queue::pending_count(&database).expect("the fixture queue should be counted")
+    }
+
+    /// Apply the queued path changes the way the daemon does, with the same config the tools saw.
+    ///
+    /// # Panics
+    /// Panics if the index cannot be opened or a queued change fails.
+    pub fn apply_pending_changes(&self) {
+        let mut config = UserConfig::default();
+        config.daemon.database_path = Some(self.database_path.clone());
+        let updater = IndexUpdater::open_with_config(&config)
+            .expect("the fixture index should open")
+            .expect("the fixture index should exist");
+        let drain = crate::index_queue::drain_pending(&updater);
+        assert_eq!(drain.report.errors, Vec::<String>::new(), "queued changes should apply");
+    }
+
     /// The indexed paths relative to the root, with forward slashes, sorted.
+    ///
+    /// Queued path changes are applied first, so the list shows what the daemon will show.
     ///
     /// # Panics
     /// Panics if the index cannot be read.
     #[must_use]
     pub fn indexed_paths(&self) -> Vec<String> {
+        self.apply_pending_changes();
         let root = self.root.to_string_lossy().to_string();
         let mut paths: Vec<String> = Database::open(&self.database_path)
             .expect("the fixture index should open")
@@ -155,5 +185,28 @@ mod test_index_fixture {
         assert_eq!(environment[0].0, "FILEFIND_DB");
         assert_eq!(environment[0].1, temp.path().join("filefind.db").into_os_string());
         assert_eq!(environment[1].0, "FILEFIND_CONFIG");
+    }
+
+    #[test]
+    fn indexed_paths_apply_the_queued_changes_first() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("old.txt"), "contents").unwrap();
+        let fixture = IndexFixture::create(&temp.path().join("filefind.db"), &root, &[root.join("old.txt")]);
+        let database = Database::open(&temp.path().join("filefind.db")).unwrap();
+        crate::index_queue::enqueue(
+            &database,
+            &[cli_tools_common::PathChange::moved_file(
+                root.join("old.txt"),
+                root.join("new.txt"),
+            )],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(fixture.pending_change_count(), 1);
+        assert_eq!(fixture.indexed_paths(), vec!["new.txt"]);
+        assert_eq!(fixture.pending_change_count(), 0);
     }
 }

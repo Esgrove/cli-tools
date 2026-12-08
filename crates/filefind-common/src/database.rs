@@ -4704,6 +4704,37 @@ mod test_schema_version {
     }
 
     #[test]
+    fn version_1_database_gains_the_pending_change_queue_and_keeps_its_entries() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("filefind.db");
+        let database = Database::open(&path).unwrap();
+        database
+            .upsert_volume(&IndexedVolume::new("V1".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database
+            .connection()
+            .execute_batch(
+                "DROP TABLE pending_path_changes; \
+                 UPDATE schema_migrations SET version = 1 WHERE component = 'filefind_index';",
+            )
+            .unwrap();
+        drop(database);
+
+        let reopened = Database::open(&path).unwrap();
+
+        assert_eq!(
+            current_component_version(reopened.connection(), INDEX_SCHEMA_COMPONENT).unwrap(),
+            INDEX_SCHEMA_VERSION
+        );
+        let queued: i64 = reopened
+            .connection()
+            .query_row("SELECT COUNT(*) FROM pending_path_changes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(queued, 0);
+        assert_eq!(reopened.get_stats().unwrap().volume_count, 1);
+    }
+
+    #[test]
     fn reopening_a_current_database_keeps_the_version_and_entries() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("filefind.db");
