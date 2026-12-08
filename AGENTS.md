@@ -85,6 +85,12 @@ cargo test --workspace
 # Run tests for a single crate
 cargo test -p cli-tools-<name>
 
+# Run the tests of a single crate with the workspace feature set.
+# A -p build enables only the features that crate selects in the shared crates,
+# so cargo compiles another copy of them and of everything above them, and keeps every copy in target/.
+# The workspace commands share one set of builds, so prefer this form for repeated runs.
+cargo nextest run --workspace -E 'package(cli-tools-<name>)'
+
 # Run tests with nextest (slower, better output)
 cargo nextest run --workspace
 

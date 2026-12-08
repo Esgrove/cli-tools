@@ -96,6 +96,13 @@ features = [
 
 [profile.dev]
 incremental = true
+# File and line tables keep panic locations and backtraces readable without the full variable and type info,
+# which made up most of the debug build size on Windows, where every test binary gets its own PDB.
+debug = "line-tables-only"
+
+# Dependencies are never stepped through, so they build without debug info.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = true
