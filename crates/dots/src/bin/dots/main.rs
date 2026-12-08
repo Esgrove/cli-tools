@@ -205,7 +205,7 @@ impl DotsCli {
 
         let mut dots = DotRename::new(root, config, path_given);
         let result = dots.run();
-        for warning in filefind_common::update_default_index(&dots.take_path_changes()) {
+        for warning in filefind_common::enqueue_default(&dots.take_path_changes()) {
             cli_tools_common::print_yellow!("Could not update the filefind index: {warning}");
         }
         result

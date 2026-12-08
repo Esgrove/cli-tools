@@ -263,6 +263,10 @@ fn renames_move_the_entries_of_an_existing_filefind_index() {
         "{:?}",
         tree.files()
     );
+    assert!(
+        index.pending_change_count() > 0,
+        "the run should queue its index changes"
+    );
     assert_eq!(
         index.indexed_paths(),
         vec![
