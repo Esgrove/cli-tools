@@ -265,7 +265,8 @@ Configuration is read from `~/.config/filefind.toml`, see [`filefind.toml`](./fi
 See [`docs/filefind.md`](./docs/filefind.md) for the full documentation and platform setup.
 
 The tools that rename, move, or delete files, dirmove, dots, dupefind, flipdate, qtorrent, rxrename, vconvert, and vres,
-update an existing filefind index after each run.
+queue their changes for an existing filefind index after each run, and exit without waiting for it.
+The daemon applies the queued changes within about a second, and the `filefind` CLI applies them before it searches.
 Moves on network drives and other drives without the USN journal show up in searches right away,
 instead of after the next rescan.
 
