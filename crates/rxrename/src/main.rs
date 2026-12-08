@@ -160,7 +160,7 @@ fn main() -> Result<()> {
     };
     let mut changes = Vec::new();
     let summary = rename_files(&root, args.recurse, args.dryrun, action, &mut changes);
-    for warning in filefind_common::update_default_index(&changes) {
+    for warning in filefind_common::enqueue_default(&changes) {
         cli_tools_common::print_yellow!("Could not update the filefind index: {warning}");
     }
     if summary.failed > 0 {

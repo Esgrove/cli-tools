@@ -192,5 +192,9 @@ fn renames_move_the_entries_of_an_existing_filefind_index() {
 
     assert!(output.status.success(), "{}", stdout(&output));
     assert_eq!(tree.read("downloads/top.mp4"), "new top");
+    assert!(
+        index.pending_change_count() > 0,
+        "the run should queue its index changes"
+    );
     assert_eq!(index.indexed_paths(), vec!["song.mp3", "top.mp4"]);
 }
