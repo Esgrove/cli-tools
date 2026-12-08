@@ -461,12 +461,12 @@ fn trash_duplicate_torrent_file(torrent_path: &Path) -> bool {
     }
 }
 
-/// Apply completed local `.torrent` moves and removals to the user's filefind index, if one exists.
+/// Queue completed local `.torrent` moves and removals for the filefind daemon, if an index exists.
 fn update_filefind_index(changes: &[cli_tools_common::PathChange]) {
     if cfg!(test) || changes.is_empty() {
         return;
     }
-    for warning in filefind_common::update_default_index(changes) {
+    for warning in filefind_common::enqueue_default(changes) {
         cli_tools_common::print_yellow!("Could not update filefind index: {warning}");
     }
 }
