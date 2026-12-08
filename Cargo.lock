@@ -269,9 +269,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
 dependencies = [
  "hybrid-array",
 ]
@@ -287,9 +287,9 @@ dependencies = [
 
 [[package]]
 name = "borsh"
-version = "1.8.1"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
+checksum = "8a1f4a482976d8fcdf7c3077aace5d52caadd1a736cd79dbceeb339a934c6706"
 dependencies = [
  "borsh-derive",
  "bytes",
@@ -298,9 +298,9 @@ dependencies = [
 
 [[package]]
 name = "borsh-derive"
-version = "1.8.1"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+checksum = "b1a69e8200f49ed7aa75b19107fae0a78aaf87356cb2383f959e4933a22f44c5"
 dependencies = [
  "once_cell",
  "proc-macro-crate",
@@ -527,7 +527,7 @@ dependencies = [
  "toml",
  "trash",
  "unicode-normalization",
- "walkdir",
+ "walkdir 3.0.0",
  "windows-sys 0.101.0",
 ]
 
@@ -568,7 +568,7 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -605,7 +605,7 @@ dependencies = [
  "toml",
  "unicode-normalization",
  "unicode-segmentation",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -634,7 +634,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -651,7 +651,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -668,7 +668,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "tempfile",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -695,7 +695,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -718,7 +718,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -740,7 +740,7 @@ dependencies = [
  "serde",
  "syn 3.0.10",
  "toml",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -754,7 +754,7 @@ dependencies = [
  "cli-tools-version",
  "filefind-common",
  "tempfile",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -775,7 +775,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -822,7 +822,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -850,7 +850,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -875,7 +875,7 @@ dependencies = [
  "tempfile",
  "toml",
  "unicode-normalization",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -969,9 +969,9 @@ dependencies = [
 
 [[package]]
 name = "combine"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
+checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
 dependencies = [
  "bytes",
  "memchr",
@@ -993,14 +993,14 @@ dependencies = [
 
 [[package]]
 name = "console"
-version = "0.16.7"
+version = "0.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6d7d7104419e9f286686dbf55e39bcd6671b36c3e3d65eab354be7941b0d03e"
+checksum = "dd750a4de70c5061be919fd94fc5a79d6edb134ca5c1b18e0826c8de9e4f72f3"
 dependencies = [
  "encode_unicode",
  "libc",
  "unicode-width",
- "windows-link 0.2.1",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -1137,7 +1137,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -1353,7 +1353,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer 0.12.2",
  "const-oid",
  "crypto-common 0.2.2",
 ]
@@ -2203,9 +2203,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2385,7 +2385,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir",
+ "walkdir 2.5.1",
  "winapi-util",
 ]
 
@@ -2564,7 +2564,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
 
@@ -3015,7 +3015,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.61.2",
  "xxhash-rust",
 ]
@@ -4147,12 +4147,9 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
-dependencies = [
- "windows-sys 0.61.2",
-]
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scopeguard"
@@ -4371,11 +4368,10 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
-version = "1.2.0"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
+checksum = "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873"
 dependencies = [
- "rustc_version",
  "simdutf8",
 ]
 
@@ -5242,6 +5238,18 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05d7cdb816457d06cd03c1acc71e66b07779ebd36f79365ba39d11f67e2f4886"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
