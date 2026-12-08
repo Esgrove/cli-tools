@@ -149,6 +149,10 @@ async fn archiving_added_torrents_updates_an_existing_filefind_index_with_collis
     assert!(!tree.exists("torrents/Movie.torrent"));
     assert!(tree.exists("torrents/downloaded/Movie.torrent"));
     assert!(tree.exists("torrents/downloaded/Movie.1.torrent"));
+    assert!(
+        index.pending_change_count() > 0,
+        "the run should queue its index changes"
+    );
     assert_eq!(
         index.indexed_paths(),
         vec![
@@ -189,5 +193,6 @@ async fn dryrun_and_missing_index_do_not_modify_or_create_the_filefind_index() {
     );
     let output = run(&tree_dry, &["--offline", "--dryrun", "--yes"]).await;
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(index.pending_change_count(), 0, "a dry run queues nothing");
     assert_eq!(index.indexed_paths(), vec!["torrents/Preview.torrent"]);
 }
