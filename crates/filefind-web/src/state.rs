@@ -5,17 +5,20 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode, header};
 use filefind_common::{PathMapping, build_path_mappings, resolve_unc_to_mapped_path};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::source::WebDataSource;
 
 /// HTTP header name carrying the per-process CSRF token on `POST` requests.
 pub const CSRF_HEADER_NAME: &str = "x-filefind-token";
+/// Default polling interval for Server-Sent Events status updates.
+pub const DEFAULT_SSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Fallback counter mixed in only if the OS CSPRNG ever returns an error.
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -44,6 +47,10 @@ pub struct AppState {
     pub path_mappings: Arc<HashMap<String, String>>,
     /// Trusted bound authority enforced on every incoming HTTP request.
     pub trusted_authority: Arc<TrustedAuthority>,
+    /// Polling interval used by the SSE daemon status stream.
+    pub sse_poll_interval: Duration,
+    /// Optional shutdown signal closing active SSE streams cleanly during server shutdown.
+    pub shutdown_rx: watch::Receiver<bool>,
 }
 
 /// Standard JSON error payload returned by API routes.
@@ -165,6 +172,7 @@ impl AppState {
         trusted_authority: TrustedAuthority,
     ) -> Self {
         let mappings = build_path_mappings(&[], manual_mappings);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             source,
             csrf_token: Arc::from(generate_csrf_token()),
@@ -172,7 +180,23 @@ impl AppState {
             default_page_size: default_page_size.clamp(1, 500),
             path_mappings: Arc::new(mappings),
             trusted_authority: Arc::new(trusted_authority),
+            sse_poll_interval: DEFAULT_SSE_POLL_INTERVAL,
+            shutdown_rx,
         }
+    }
+
+    /// Override the SSE polling interval (used primarily in tests).
+    #[must_use]
+    pub const fn with_sse_poll_interval(mut self, interval: Duration) -> Self {
+        self.sse_poll_interval = interval;
+        self
+    }
+
+    /// Attach a shutdown watch receiver so open SSE streams exit promptly when the server shuts down.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = shutdown_rx;
+        self
     }
 
     /// Map a stored UNC path to its configured mapped drive letter for display,

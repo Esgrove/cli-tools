@@ -1,7 +1,7 @@
 //! Axum HTTP router, HTML/asset handlers, JSON API endpoints, and SSE live-status stream.
 
 use std::convert::Infallible;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use askama::Template;
 use axum::extract::{Query, Request, State};
@@ -36,8 +36,6 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 /// `LocalStorage` key used by the shared theme toggle in the filefind web UI.
 const THEME_STORAGE_KEY: &str = "filefind-web-theme";
-/// Polling interval for the SSE live daemon status stream.
-const SSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Structured health and capability payload returned by `GET /api/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +52,20 @@ pub struct WebHealthResponse {
     pub allow_mutations: bool,
     /// Canonical database identity string, when known.
     pub database_id: Option<String>,
+}
+
+/// Comparison signature determining whether a new SSE `status` event should be emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusEventSignature {
+    daemon_connected: bool,
+    source: DataSourceKind,
+    state: String,
+    is_paused: bool,
+    index_generation: u64,
+    pending_changes: usize,
+    indexed_files: u64,
+    indexed_directories: u64,
+    monitored_volumes: u32,
 }
 
 /// Askama template for the main web UI shell (`GET /`).
@@ -265,6 +277,23 @@ struct MoveRequest {
     overwrite: bool,
 }
 
+impl StatusEventSignature {
+    /// Extract the change-detection signature from a [`DaemonStatusSnapshot`].
+    fn from_snapshot(snapshot: &DaemonStatusSnapshot) -> Self {
+        Self {
+            daemon_connected: snapshot.daemon_connected,
+            source: snapshot.source,
+            state: snapshot.state.clone(),
+            is_paused: snapshot.is_paused,
+            index_generation: snapshot.index_generation,
+            pending_changes: snapshot.pending_changes,
+            indexed_files: snapshot.indexed_files,
+            indexed_directories: snapshot.indexed_directories,
+            monitored_volumes: snapshot.monitored_volumes,
+        }
+    }
+}
+
 /// Build the complete Axum router for the filefind web interface.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -365,31 +394,68 @@ async fn daemon_status_handler(
 async fn daemon_events_handler(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(16);
     let source = state.source;
+    let poll_interval = state.sse_poll_interval;
+    let mut shutdown_rx = state.shutdown_rx;
 
     tokio::spawn(async move {
-        let mut last_signature: Option<(String, u64, usize, u64)> = None;
-        let mut interval = tokio::time::interval(SSE_POLL_INTERVAL);
+        let mut last_signature: Option<StatusEventSignature> = None;
+        let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            interval.tick().await;
-            let poll_source = source.clone();
-            let Ok(snapshot) = tokio::task::spawn_blocking(move || poll_source.daemon_status()).await else {
+            if *shutdown_rx.borrow() || sender.is_closed() {
                 break;
+            }
+            tokio::select! {
+                biased;
+                () = sender.closed() => break,
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = interval.tick() => {}
+            }
+            if *shutdown_rx.borrow() || sender.is_closed() {
+                break;
+            }
+
+            let poll_source = source.clone();
+            let poll_task = tokio::task::spawn_blocking(move || poll_source.daemon_status());
+            let snapshot = tokio::select! {
+                biased;
+                () = sender.closed() => break,
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                result = poll_task => match result {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => break,
+                }
             };
-            let signature = (
-                snapshot.state.clone(),
-                snapshot.index_generation,
-                snapshot.pending_changes,
-                snapshot.indexed_files,
-            );
-            let changed = last_signature.as_ref() != Some(&signature);
-            if changed {
+
+            let signature = StatusEventSignature::from_snapshot(&snapshot);
+            if last_signature.as_ref() != Some(&signature) {
                 last_signature = Some(signature);
                 if let Ok(payload) = serde_json::to_string(&snapshot) {
                     let event = Event::default().event("status").data(payload);
-                    if sender.send(Ok(event)).await.is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        () = sender.closed() => break,
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        sent = sender.send(Ok(event)) => {
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
