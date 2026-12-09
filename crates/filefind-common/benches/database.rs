@@ -290,6 +290,18 @@ fn bench_memory_duplicates(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_memory_reload(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_index/reload");
+    for count in sizes() {
+        let database = fixture(count, 20);
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_function(BenchmarkId::new("load_from_database", count), |bench| {
+            bench.iter(|| black_box(MemoryIndex::load_from_database(&database).expect("load memory index")));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_insert,
@@ -297,6 +309,7 @@ criterion_group!(
     bench_duplicates,
     bench_scan_write,
     bench_memory_search,
-    bench_memory_duplicates
+    bench_memory_duplicates,
+    bench_memory_reload
 );
 criterion_main!(benches);

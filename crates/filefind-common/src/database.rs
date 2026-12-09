@@ -28,7 +28,7 @@ use schema::unix_to_system_time;
 use schema::{
     FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_BATCH_ID, META_NEXT_FILE_ID, META_NEXT_VOLUME_ID, META_TABLE,
     PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE,
-    secondary_indexes_active_in_write, system_time_to_unix,
+    bump_index_revision_in_write, read_index_revision_in_read, secondary_indexes_active_in_write, system_time_to_unix,
 };
 #[cfg(test)]
 use write_scope::is_unix_path_key;
@@ -241,8 +241,51 @@ impl Database {
                 next_id
             }
         };
+        bump_index_revision_in_write(&write_transaction)?;
         write_transaction.commit().context("Failed to commit volume upsert")?;
         Ok(volume_id)
+    }
+
+    /// Return the monotonic durable revision counter incremented on every query-visible write.
+    ///
+    /// Enqueue-only and rolled-back transactions do not advance this counter.
+    ///
+    /// # Errors
+    /// Returns an error if the metadata table cannot be read.
+    pub fn index_revision(&self) -> Result<u64> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin index revision read")?;
+        read_index_revision_in_read(&read_transaction)
+    }
+
+    /// Load the durable revision, all volumes, and all file entries in a single consistent read transaction.
+    ///
+    /// # Errors
+    /// Returns an error if reading metadata, volumes, or files fails.
+    pub fn load_snapshot_with_revision(&self) -> Result<(u64, Vec<IndexedVolume>, Vec<FileEntry>)> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin snapshot read transaction")?;
+        let revision = read_index_revision_in_read(&read_transaction)?;
+
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        let mut volumes = Vec::new();
+        for row in volumes_table.iter()? {
+            let (id_guard, volume_guard) = row?;
+            volumes.push(volume_guard.value().into_volume(id_guard.value()));
+        }
+
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut files = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            files.push(file_guard.value().into_entry(path_guard.value().to_string()));
+        }
+
+        Ok((revision, volumes, files))
     }
 
     /// Get a volume by its serial number.
@@ -364,6 +407,7 @@ impl Database {
             meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
             entry_id
         };
+        bump_index_revision_in_write(&write_transaction)?;
         write_transaction.commit().context("Failed to commit file insert")?;
         Ok(assigned_id)
     }
@@ -393,15 +437,25 @@ impl Database {
             insert_files_until_error_in_tx(&write_transaction, files, &valid_volumes, secondary_active)?;
 
         if let Some(err) = failure {
-            if let Err(commit_error) = write_transaction.commit() {
-                debug!(
-                    "Failed to commit the entries inserted before {:?}: {commit_error}",
-                    err.failed_path
-                );
+            if inserted > 0 {
+                if let Err(revision_error) = bump_index_revision_in_write(&write_transaction) {
+                    debug!(
+                        "Failed to advance index revision before partial commit for {:?}: {revision_error}",
+                        err.failed_path
+                    );
+                } else if let Err(commit_error) = write_transaction.commit() {
+                    debug!(
+                        "Failed to commit the entries inserted before {:?}: {commit_error}",
+                        err.failed_path
+                    );
+                }
             }
             return Err(err);
         }
 
+        if inserted > 0 {
+            bump_index_revision_in_write(&write_transaction).map_err(batch_tx_error)?;
+        }
         write_transaction.commit().map_err(|error| {
             batch_tx_error(anyhow::Error::new(error).context("Failed to commit the inserted files"))
         })?;
@@ -493,6 +547,7 @@ impl Database {
             }
         }
 
+        bump_index_revision_in_write(&write_transaction)?;
         write_transaction
             .commit()
             .context("Failed to commit batch file insert")?;
@@ -689,6 +744,9 @@ impl Database {
                 }
             }
         }
+        if count > 0 {
+            bump_index_revision_in_write(&write_transaction)?;
+        }
         write_transaction
             .commit()
             .context("Failed to commit volume file deletion")?;
@@ -879,6 +937,9 @@ impl Database {
             }
         }
 
+        if total_deleted > 0 {
+            bump_index_revision_in_write(&write_transaction)?;
+        }
         write_transaction
             .commit()
             .context("Failed to commit MFT delete transaction")?;
@@ -966,6 +1027,9 @@ impl Database {
             }
         }
 
+        if total_deleted > 0 {
+            bump_index_revision_in_write(&write_transaction)?;
+        }
         write_transaction
             .commit()
             .context("Failed to commit stale MFT cleanup")?;
@@ -1072,14 +1136,20 @@ impl Database {
             .database
             .begin_write()
             .context("Failed to begin volume USN update")?;
-        {
+        let updated = {
             let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
             let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
             if let Some(mut stored) = existing {
                 stored.last_usn = Some(usn);
                 stored.last_scan_time = Some(system_time_to_unix(SystemTime::now()));
                 volumes_table.insert(volume_id, stored)?;
+                true
+            } else {
+                false
             }
+        };
+        if updated {
+            bump_index_revision_in_write(&write_transaction)?;
         }
         write_transaction
             .commit()
@@ -1100,7 +1170,7 @@ impl Database {
             .database
             .begin_write()
             .context("Failed to begin drive USN update")?;
-        {
+        let updated = {
             let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
             let mut matching: Vec<(i64, StoredVolume)> = Vec::new();
             for row in volumes_table.iter()? {
@@ -1110,11 +1180,16 @@ impl Database {
                     matching.push((id_guard.value(), stored));
                 }
             }
+            let any_matched = !matching.is_empty();
             for (id, mut stored) in matching {
                 stored.last_usn = Some(usn);
                 stored.last_scan_time = Some(now_unix);
                 volumes_table.insert(id, stored)?;
             }
+            any_matched
+        };
+        if updated {
+            bump_index_revision_in_write(&write_transaction)?;
         }
         write_transaction
             .commit()
@@ -1151,13 +1226,19 @@ impl Database {
             .database
             .begin_write()
             .context("Failed to begin volume online status update")?;
-        {
+        let updated = {
             let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
             let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
             if let Some(mut stored) = existing {
                 stored.is_online = is_online;
                 volumes_table.insert(volume_id, stored)?;
+                true
+            } else {
+                false
             }
+        };
+        if updated {
+            bump_index_revision_in_write(&write_transaction)?;
         }
         write_transaction
             .commit()
@@ -5442,5 +5523,93 @@ mod test_batch_mft_consistency {
             mft_paths(&database, volume_one, 99),
             vec!["C:\\data\\link_a.txt", "C:\\data\\link_b.txt"]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_durable_index_revision {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::memory_index::MemoryIndex;
+
+    #[test]
+    fn revision_tracks_query_visible_writes_across_handles_rollbacks_partial_commits_and_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("filefind.redb");
+
+        let writer = Database::open(&db_path).unwrap();
+        let reader = Database::open(&db_path).unwrap();
+        assert_eq!(writer.index_revision().unwrap(), 0);
+        assert_eq!(reader.index_revision().unwrap(), 0);
+
+        let volume_id = writer
+            .upsert_volume(&IndexedVolume::new("REV-VOL".into(), "/root".into(), VolumeType::Local))
+            .unwrap();
+        let after_volume = writer.index_revision().unwrap();
+        assert_eq!(after_volume, 1);
+        assert_eq!(reader.index_revision().unwrap(), after_volume);
+
+        writer
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "one.txt".into(),
+                "/root/one.txt".into(),
+                false,
+            ))
+            .unwrap();
+        let after_insert = writer.index_revision().unwrap();
+        assert!(after_insert > after_volume);
+        assert_eq!(reader.index_revision().unwrap(), after_insert);
+
+        // Same-count rename advances revision even though total file count stays unchanged.
+        assert!(
+            writer
+                .update_file_path("/root/one.txt", "/root/two.txt", "two.txt")
+                .unwrap()
+        );
+        let after_rename = writer.index_revision().unwrap();
+        assert!(after_rename > after_insert);
+        assert_eq!(reader.index_revision().unwrap(), after_rename);
+
+        // Rolled-back write session must NOT advance revision.
+        {
+            let session = writer.begin_write_session().unwrap();
+            assert!(session.delete_file_by_path("/root/two.txt").unwrap());
+            drop(session);
+        }
+        assert_eq!(writer.index_revision().unwrap(), after_rename);
+        assert!(reader.get_file_by_path("/root/two.txt").unwrap().is_some());
+
+        // Enqueue-only transaction must NOT advance revision.
+        let batch = StoredPendingBatch {
+            changes: vec![],
+            simultaneous: false,
+            created_time: 0,
+        };
+        writer.enqueue_pending_batch(batch).unwrap();
+        assert_eq!(writer.index_revision().unwrap(), after_rename);
+
+        // Partial commit via insert_files_until_error advances revision for the committed prefix.
+        let partial_entries = vec![
+            FileEntry::new(volume_id, "ok.txt".into(), "/root/ok.txt".into(), false),
+            FileEntry::new(999_999, "bad.txt".into(), "/root/bad.txt".into(), false),
+        ];
+        let partial_err = writer.insert_files_until_error(&partial_entries).unwrap_err();
+        assert_eq!(partial_err.failed_path.as_deref(), Some("/root/bad.txt"));
+        let after_partial = writer.index_revision().unwrap();
+        assert!(after_partial > after_rename);
+        assert!(reader.get_file_by_path("/root/ok.txt").unwrap().is_some());
+
+        // MemoryIndex loads the exact committed revision alongside volumes and rows in one read transaction.
+        let memory = MemoryIndex::load_from_database(&reader).unwrap();
+        assert_eq!(memory.durable_revision(), after_partial);
+        assert_eq!(memory.len(), 2);
+
+        // Reopen preserves durable revision.
+        drop(writer);
+        drop(reader);
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(reopened.index_revision().unwrap(), after_partial);
     }
 }

@@ -5,6 +5,7 @@
 //! so multi-change batches commit with one transaction instead of one per file.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
@@ -12,7 +13,7 @@ use redb::{Database as RedbDatabase, ReadableTable, Table, WriteTransaction};
 
 use super::schema::{
     FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE, PENDING_PATH_CHANGES_TABLE, StoredFile,
-    StoredPendingBatch, VOLUMES_TABLE, secondary_indexes_active_in_write,
+    StoredPendingBatch, VOLUMES_TABLE, bump_index_revision_in_write, secondary_indexes_active_in_write,
 };
 use super::{DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts};
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
@@ -26,6 +27,8 @@ pub struct DatabaseWriteSession {
     volumes: Vec<IndexedVolume>,
     /// Whether `FILES_BY_MFT_TABLE` should be kept updated by mutations in this session.
     secondary_indexes_active: bool,
+    /// Whether any query-visible file or volume row changed in this transaction.
+    mutated: Cell<bool>,
 }
 
 impl DatabaseWriteSession {
@@ -43,14 +46,20 @@ impl DatabaseWriteSession {
             transaction,
             volumes,
             secondary_indexes_active,
+            mutated: Cell::new(false),
         })
     }
 
     /// Commit every mutation performed in this session atomically.
     ///
+    /// Advances the durable index revision in the same transaction when any query-visible row changed.
+    ///
     /// # Errors
     /// Returns an error if committing the `redb` transaction fails.
     pub(crate) fn commit(self) -> Result<()> {
+        if self.mutated.get() {
+            bump_index_revision_in_write(&self.transaction)?;
+        }
         self.transaction
             .commit()
             .context("Failed to commit index write transaction")
@@ -158,6 +167,7 @@ impl DatabaseWriteSession {
             let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
             mft_table.remove((removed.volume_id, mft_reference), path)?;
         }
+        self.mutated.set(true);
         Ok(true)
     }
 
@@ -217,13 +227,16 @@ impl DatabaseWriteSession {
         }
         drop(files_table);
 
-        if self.secondary_indexes_active && (!mft_removals.is_empty() || !mft_insertions.is_empty()) {
-            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-            for (key, full_path) in &mft_removals {
-                mft_table.remove(*key, full_path.as_str())?;
-            }
-            for (key, full_path) in &mft_insertions {
-                mft_table.insert(*key, full_path.as_str())?;
+        if !mft_removals.is_empty() || !mft_insertions.is_empty() {
+            self.mutated.set(true);
+            if self.secondary_indexes_active {
+                let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+                for (key, full_path) in &mft_removals {
+                    mft_table.remove(*key, full_path.as_str())?;
+                }
+                for (key, full_path) in &mft_insertions {
+                    mft_table.insert(*key, full_path.as_str())?;
+                }
             }
         }
 
@@ -611,6 +624,7 @@ impl DatabaseWriteSession {
                 }
             }
         }
+        self.mutated.set(true);
         Ok(())
     }
 
@@ -633,6 +647,7 @@ impl DatabaseWriteSession {
                 }
             }
         }
+        self.mutated.set(true);
         Ok(())
     }
 
