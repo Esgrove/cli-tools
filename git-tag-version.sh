@@ -78,7 +78,7 @@ for commit_hash in $(git log --format="%H" --reverse -- Cargo.toml); do
             if [ "$FORCE" = true ]; then
                 run_command git tag -af "$tag" "$commit_hash" -m "Rust version $version_number"
             else
-                if git tag -l | grep -Fxq "$tag"; then
+                if grep -Fxq "$tag" < <(git tag -l); then
                     print_red "Tag $tag already exists, skipping..."
                     continue
                 else
