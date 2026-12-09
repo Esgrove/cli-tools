@@ -8,10 +8,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::normalize_drive_root;
@@ -89,6 +90,18 @@ struct DirectoryListing {
     entries: Vec<ScanEntry>,
     /// Subdirectories to read next.
     subdirectories: Vec<PathBuf>,
+}
+
+/// State shared by every directory read of one walk.
+struct WalkContext<'walk, R> {
+    /// Reader of the directories.
+    reader: &'walk R,
+    /// Filter that keeps UTF-8 paths the index scope does not exclude.
+    include: &'walk (dyn Fn(&Path) -> bool + Sync),
+    /// Receives the entries of each directory as soon as it has been read.
+    sender: mpsc::Sender<Vec<ScanEntry>>,
+    /// Number of directories that could not be read.
+    failed_directories: AtomicUsize,
 }
 
 impl ScanEntry {
@@ -205,44 +218,25 @@ pub fn walk_directory_with(
         .build()
         .context("Failed to start the directory walk thread pool")?;
 
-    let mut failed_directories = 0usize;
-    let mut directories_to_process = match collect_directory(&root, root_items) {
-        Ok(listing) => {
-            entries.extend(listing.entries);
-            listing.subdirectories
-        }
-        Err(error) => {
-            warn!("Directory scan failed: {error:#}");
-            failed_directories += 1;
-            Vec::new()
-        }
-    };
+    let root_listing = collect_directory(&root, root_items);
+    entries.extend(root_listing.entries);
 
-    while !directories_to_process.is_empty() {
-        let batch = std::mem::take(&mut directories_to_process);
-        let listings: Vec<Result<DirectoryListing>> = pool.install(|| {
-            batch
-                .par_iter()
-                .map(|directory| {
-                    let items = reader
-                        .read_directory(directory, &include)
-                        .with_context(|| format!("Error reading directory {}", directory.display()))?;
-                    collect_directory(directory, items)
-                })
-                .collect()
-        });
-        for listing in listings {
-            match listing {
-                Ok(listing) => {
-                    entries.extend(listing.entries);
-                    directories_to_process.extend(listing.subdirectories);
-                }
-                Err(error) => {
-                    warn!("Directory scan failed: {error:#}");
-                    failed_directories += 1;
-                }
-            }
+    let (sender, receiver) = mpsc::channel();
+    let context = WalkContext {
+        reader,
+        include: &include,
+        sender,
+        failed_directories: AtomicUsize::new(0),
+    };
+    pool.scope(|walk_scope| {
+        for subdirectory in root_listing.subdirectories {
+            spawn_directory_read(walk_scope, &context, subdirectory);
         }
+    });
+    let failed_directories = context.failed_directories.load(Ordering::Relaxed);
+    drop(context);
+    for directory_entries in receiver {
+        entries.extend(directory_entries);
     }
 
     if failed_directories > 0 {
@@ -257,12 +251,45 @@ pub fn walk_directory_with(
     Ok(entries)
 }
 
-/// Turn the items read from `directory` into scan entries, failing the directory when one entry cannot be read.
-fn collect_directory(directory: &Path, items: Vec<io::Result<DirectoryItem>>) -> Result<DirectoryListing> {
+/// Read `directory` on the walk pool, then queue each of its subdirectories as its own read.
+///
+/// A subdirectory starts as soon as its parent has been listed,
+/// so a slow directory never holds back the reads of other directories.
+fn spawn_directory_read<'walk, R: DirectoryReader>(
+    walk_scope: &rayon::Scope<'walk>,
+    context: &'walk WalkContext<'walk, R>,
+    directory: PathBuf,
+) {
+    walk_scope.spawn(
+        move |inner_scope| match context.reader.read_directory(&directory, context.include) {
+            Ok(items) => {
+                let listing = collect_directory(&directory, items);
+                for subdirectory in listing.subdirectories {
+                    spawn_directory_read(inner_scope, context, subdirectory);
+                }
+                // The receiver outlives the walk scope, so sending cannot fail.
+                let _ = context.sender.send(listing.entries);
+            }
+            Err(error) => {
+                warn!("Error reading directory {}: {error}", directory.display());
+                context.failed_directories.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    );
+}
+
+/// Turn the items read from `directory` into scan entries, skipping each entry that could not be read.
+fn collect_directory(directory: &Path, items: Vec<io::Result<DirectoryItem>>) -> DirectoryListing {
     let mut entries = Vec::with_capacity(items.len());
     let mut subdirectories = Vec::new();
     for item in items {
-        let item = item.with_context(|| format!("Error listing {}", directory.display()))?;
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                warn!("Skipping unreadable entry in {}: {error}", directory.display());
+                continue;
+            }
+        };
         let Some(name) = item
             .path
             .file_name()
@@ -284,10 +311,10 @@ fn collect_directory(directory: &Path, items: Vec<io::Result<DirectoryItem>>) ->
             created: item.created,
         });
     }
-    Ok(DirectoryListing {
+    DirectoryListing {
         entries,
         subdirectories,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -605,5 +632,110 @@ mod test_unreadable_child_directory {
         let entries = result.expect("unreadable child directory should not fail entire root scan");
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert!(names.contains(&"visible.txt"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod test_walk_scheduling {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// How long the read of the slow directory waits for the deep fast directory before giving up.
+    const WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+    /// Reader that holds the read of "slow" until "fast/a/b/c" has been read.
+    struct GatedReader {
+        deep_directory: PathBuf,
+        deep_read: Mutex<bool>,
+        signal: Condvar,
+        slow_timed_out: Mutex<bool>,
+    }
+
+    impl DirectoryReader for GatedReader {
+        fn read_directory(
+            &self,
+            directory: &Path,
+            include: &(dyn Fn(&Path) -> bool + Sync),
+        ) -> io::Result<Vec<io::Result<DirectoryItem>>> {
+            if directory == self.deep_directory {
+                *self.deep_read.lock().unwrap() = true;
+                self.signal.notify_all();
+            } else if directory.file_name().is_some_and(|name| name == "slow") {
+                let timed_out = self
+                    .signal
+                    .wait_timeout_while(self.deep_read.lock().unwrap(), WAIT_LIMIT, |deep_read| !*deep_read)
+                    .unwrap()
+                    .1
+                    .timed_out();
+                *self.slow_timed_out.lock().unwrap() = timed_out;
+            }
+            FileSystemReader.read_directory(directory, include)
+        }
+    }
+
+    #[test]
+    fn slow_directory_does_not_hold_back_deeper_directories() {
+        let tree = TempTree::new();
+        tree.file("slow/file.txt");
+        tree.file("fast/a/b/c/deep.txt");
+        let reader = GatedReader {
+            deep_directory: normalize_drive_root(&tree.join("fast/a/b/c")),
+            deep_read: Mutex::new(false),
+            signal: Condvar::new(),
+            slow_timed_out: Mutex::new(false),
+        };
+        let scope = IndexScope::new(vec![tree.path().to_string_lossy().into_owned()], Vec::new(), Vec::new());
+
+        let entries = walk_directory_with(tree.path(), &scope, &reader, DEFAULT_WALK_THREADS).unwrap();
+
+        assert!(
+            !*reader.slow_timed_out.lock().unwrap(),
+            "fast/a/b/c was not read while slow was still being read"
+        );
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"deep.txt"), "{names:?}");
+        assert!(names.contains(&"file.txt"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod test_walk_entry_errors {
+    use super::*;
+
+    /// Reader serving one virtual directory that holds a readable file and an entry whose metadata fails.
+    struct PartlyUnreadableReader;
+
+    impl DirectoryReader for PartlyUnreadableReader {
+        fn read_directory(
+            &self,
+            directory: &Path,
+            _include: &(dyn Fn(&Path) -> bool + Sync),
+        ) -> io::Result<Vec<io::Result<DirectoryItem>>> {
+            Ok(vec![
+                Ok(DirectoryItem {
+                    path: directory.join("readable.txt"),
+                    is_directory: false,
+                    size: 3,
+                    modified: None,
+                    created: None,
+                }),
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "metadata denied")),
+            ])
+        }
+    }
+
+    #[test]
+    fn unreadable_entry_keeps_its_readable_siblings() {
+        let root = Path::new("virtual-root");
+        let scope = IndexScope::new(vec!["virtual-root".to_string()], Vec::new(), Vec::new());
+
+        let entries = walk_directory_with(root, &scope, &PartlyUnreadableReader, 2).unwrap();
+
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["readable.txt"]);
     }
 }
