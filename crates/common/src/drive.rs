@@ -15,11 +15,17 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use anyhow::Result;
 #[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+};
 
 /// Windows API constant for remote/network drive type.
 #[cfg(windows)]
 const DRIVE_REMOTE: u32 = 4;
+
+/// Windows API volume flag indicating a read-only filesystem.
+#[cfg(windows)]
+const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
 
 /// Classification of a Windows path prefix for network drive detection.
 #[cfg(any(windows, test))]
@@ -186,6 +192,128 @@ pub fn try_available_disk_space(path: &Path) -> Result<u64> {
 pub fn available_disk_space(path: &Path) -> Option<u64> {
     let directory = nearest_existing_directory(path);
     try_available_disk_space(&directory).ok()
+}
+
+/// Return whether `path` resides on a read-only filesystem.
+///
+/// On Windows, queries `GetVolumeInformationW` for `FILE_READ_ONLY_VOLUME`.
+///
+/// # Errors
+///
+/// Returns an error if the volume for `path` cannot be queried.
+#[cfg(windows)]
+pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut volume_root = vec![0_u16; wide.len().max(260)];
+
+    // SAFETY: GetVolumePathNameW reads the null-terminated path and writes up to `volume_root.len()` UTF-16 code units.
+    #[expect(unsafe_code, reason = "resolving the volume root through the Win32 API")]
+    let path_ok = unsafe {
+        GetVolumePathNameW(
+            wide.as_ptr(),
+            volume_root.as_mut_ptr(),
+            u32::try_from(volume_root.len()).unwrap_or(u32::MAX),
+        )
+    };
+    if path_ok == 0 {
+        anyhow::bail!(
+            "Failed to determine volume root for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let mut flags: u32 = 0;
+    // SAFETY: `volume_root` is null-terminated by GetVolumePathNameW and unused out-parameters are explicitly null.
+    #[expect(unsafe_code, reason = "querying volume flags through the Win32 API")]
+    let info_ok = unsafe {
+        GetVolumeInformationW(
+            volume_root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if info_ok == 0 {
+        anyhow::bail!(
+            "Failed to read volume flags for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok((flags & FILE_READ_ONLY_VOLUME) != 0)
+}
+
+/// Return whether `path` resides on a read-only filesystem using Apple's `statfs`.
+///
+/// # Errors
+///
+/// Returns an error if `path` contains an interior NUL byte or `statfs` fails.
+#[cfg(target_vendor = "apple")]
+pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
+    let path_cstr = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
+    // SAFETY: creating a zeroed `statfs` struct is valid because every field is plain data.
+    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statfs")]
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+
+    // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
+    #[expect(unsafe_code, reason = "calling statfs through libc")]
+    let call_result = unsafe { libc::statfs(path_cstr.as_ptr(), &raw mut stats) };
+    if call_result != 0 {
+        anyhow::bail!(
+            "Failed to query filesystem flags for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok((stats.f_flags & (libc::MNT_RDONLY as u32)) != 0)
+}
+
+/// Return whether `path` resides on a read-only filesystem using `statvfs`.
+///
+/// # Errors
+///
+/// Returns an error if `path` contains an interior NUL byte or `statvfs` fails.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
+    let path_cstr = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("Path contains an interior NUL byte: {}", path.display()))?;
+    // SAFETY: creating a zeroed `statvfs` struct is valid because every field is plain data.
+    #[expect(unsafe_code, reason = "zero initializing a plain C struct for statvfs")]
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+
+    // SAFETY: `path_cstr` is a valid NUL-terminated path and `stats` points to writable storage.
+    #[expect(unsafe_code, reason = "calling statvfs through libc")]
+    let call_result = unsafe { libc::statvfs(path_cstr.as_ptr(), &raw mut stats) };
+    if call_result != 0 {
+        anyhow::bail!(
+            "Failed to query filesystem flags for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok((stats.f_flag & libc::ST_RDONLY) != 0)
+}
+
+/// Return whether `path` resides on a read-only filesystem on unsupported platforms.
+///
+/// # Errors
+///
+/// Always returns an error on platforms that are neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
+pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
+    anyhow::bail!(
+        "Filesystem flag queries are not supported on this platform: {}",
+        path.display()
+    )
 }
 
 /// Classify a Windows path string as a UNC share, a drive letter, or another local path.
@@ -360,5 +488,21 @@ mod test_try_available_disk_space {
         let missing = temp.path().join("does-not-exist").join("nested");
         assert!(try_available_disk_space(&missing).is_err());
         assert!(available_disk_space(&missing).is_some_and(|space| space > 0));
+    }
+}
+
+#[cfg(test)]
+mod test_is_read_only_filesystem {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn temp_directory_is_writable_and_missing_path_fails() {
+        let temp = tempdir().unwrap();
+        assert!(!is_read_only_filesystem(temp.path()).unwrap());
+
+        let missing = temp.path().join("does-not-exist");
+        assert!(is_read_only_filesystem(&missing).is_err());
     }
 }

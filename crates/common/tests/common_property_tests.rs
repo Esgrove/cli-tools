@@ -4,8 +4,8 @@
 //! and the date reordering helpers for panics and for output that is already in the target format.
 //! Set `PROPTEST_CASES` to run more cases than the default.
 
-use cli_tools_common::collapse_repeated_separators;
 use cli_tools_common::date::Date;
+use cli_tools_common::{collapse_repeated_separators, format_size, parse_size};
 use proptest::prelude::*;
 
 /// Whether the character is a separator for `collapse_repeated_separators`.
@@ -132,5 +132,37 @@ proptest! {
     #[test]
     fn reorder_directory_date_never_panics(text in "\\PC{0,60}", year_first: bool, swap_year: bool) {
         let _ = Date::reorder_directory_date_with_options(&text, year_first, swap_year);
+    }
+
+    #[test]
+    fn parse_size_never_panics_on_arbitrary_input(text in "\\PC{0,80}") {
+        let _ = parse_size(&text);
+    }
+
+    #[test]
+    fn parse_size_parses_every_format_size_output(bytes: u64) {
+        let formatted = format_size(bytes);
+        let parsed = parse_size(&formatted);
+        prop_assert!(parsed.is_ok(), "failed to parse format_size({bytes}) = {formatted:?}: {parsed:?}");
+        if bytes < 1024 {
+            prop_assert_eq!(parsed.unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn parse_size_round_trips_exact_unit_multiples(count in 0_u64..=100_000, unit_index in 0_usize..8) {
+        const UNITS: [(&str, u64); 8] = [
+            ("B", 1),
+            ("KB", 1_000),
+            ("MB", 1_000_000),
+            ("GB", 1_000_000_000),
+            ("KiB", 1024),
+            ("MiB", 1024 * 1024),
+            ("GiB", 1024 * 1024 * 1024),
+            ("TiB", 1024 * 1024 * 1024 * 1024),
+        ];
+        let (unit, factor) = UNITS[unit_index];
+        let formatted = format!("{count}{unit}");
+        prop_assert_eq!(parse_size(&formatted).unwrap(), count * factor);
     }
 }
