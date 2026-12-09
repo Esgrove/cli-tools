@@ -395,6 +395,9 @@ impl MemoryIndex {
         new_name: &str,
         scope: &IndexScope,
     ) -> DirectoryMoveOutcome {
+        if old_prefix == new_prefix {
+            return DirectoryMoveOutcome::default();
+        }
         let source_paths = self.collect_subtree_paths(old_prefix);
         if source_paths.is_empty() {
             return DirectoryMoveOutcome::default();
@@ -412,7 +415,7 @@ impl MemoryIndex {
             let suffix = path.strip_prefix(old_prefix).unwrap_or("");
             let new_path = format!("{new_prefix}{suffix}");
             let volume_root = target_mount.as_ref().map(|mount| mount.mount_point.as_str());
-            if !scope.is_included(&new_path, volume_root) {
+            if !scope.is_subtree_entry_included(&new_path, new_prefix, volume_root) {
                 pruned += 1;
                 if entry.is_directory {
                     pruned_directories.push(new_path);
@@ -423,10 +426,12 @@ impl MemoryIndex {
                 entry.name = new_name.to_string();
             }
             entry.full_path = new_path;
-            if let Some(ref mount) = target_mount {
+            if let Some(ref mount) = target_mount
+                && entry.volume_id != mount.volume_id
+            {
                 entry.volume_id = mount.volume_id;
+                entry.mft_reference = None;
             }
-            entry.mft_reference = None;
             rebased.push(entry);
         }
 
@@ -992,6 +997,25 @@ impl MemoryIndex {
     /// Collect all live `full_path` keys equal to or strictly nested under `path_prefix`.
     fn collect_subtree_paths(&self, path_prefix: &str) -> Vec<String> {
         let mut results = Vec::new();
+        if crate::scope::is_unix_path_key(path_prefix) {
+            let trimmed = path_prefix.trim_end_matches('/');
+            if trimmed.is_empty() {
+                for path in self.by_path.keys() {
+                    if path.starts_with('/') {
+                        results.push(path.clone());
+                    }
+                }
+                return results;
+            }
+            let slash_prefix = format!("{trimmed}/");
+            for path in self.by_path.keys() {
+                if path == path_prefix || path == trimmed || path.starts_with(&slash_prefix) {
+                    results.push(path.clone());
+                }
+            }
+            return results;
+        }
+
         let trimmed = path_prefix.trim_end_matches(['\\', '/']);
         let slash_prefix = format!("{trimmed}/");
         let backslash_prefix = format!("{trimmed}\\");
@@ -1303,11 +1327,7 @@ fn push_arena_lowercase(arena: &mut String, text: &str) -> ArenaRange {
             arena.push(char::from(byte.to_ascii_lowercase()));
         }
     } else {
-        for character in text.chars() {
-            for lowered in character.to_lowercase() {
-                arena.push(lowered);
-            }
-        }
+        arena.push_str(&text.to_lowercase());
     }
     ArenaRange {
         offset,
@@ -1526,5 +1546,195 @@ mod test_memory_index_parity {
         assert_eq!(memory.len(), 4);
         assert_eq!(memory.get_stats().total_files, 3);
         assert_eq!(memory.get_stats().total_directories, 1);
+    }
+
+    #[test]
+    fn moved_directory_prunes_descendants_under_excluded_ancestor() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "/".into(), VolumeType::Local))
+            .unwrap();
+        let entries = vec![
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: "src".into(),
+                full_path: "/root/src".into(),
+                is_directory: true,
+                size: 0,
+                created_time: None,
+                modified_time: None,
+                mft_reference: Some(10),
+            },
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: "secret".into(),
+                full_path: "/root/src/secret".into(),
+                is_directory: true,
+                size: 0,
+                created_time: None,
+                modified_time: None,
+                mft_reference: Some(11),
+            },
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: "nested.txt".into(),
+                full_path: "/root/src/secret/sub/nested.txt".into(),
+                is_directory: false,
+                size: 42,
+                created_time: None,
+                modified_time: None,
+                mft_reference: Some(12),
+            },
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: "keep.txt".into(),
+                full_path: "/root/src/keep.txt".into(),
+                is_directory: false,
+                size: 7,
+                created_time: None,
+                modified_time: None,
+                mft_reference: Some(13),
+            },
+        ];
+        database.insert_files_batch(&entries).unwrap();
+        let mut memory = MemoryIndex::load_from_database(&database).unwrap();
+
+        let scope = IndexScope::new(vec!["/root".into()], Vec::new(), vec!["secret".into()]);
+        let db_outcome = database
+            .reconcile_moved_directory_in_scope("/root/src", "/root/dst", "dst", &scope)
+            .unwrap();
+        let mem_outcome = memory.reconcile_moved_directory_in_scope("/root/src", "/root/dst", "dst", &scope);
+
+        assert_eq!(mem_outcome.moved, db_outcome.moved);
+        assert_eq!(mem_outcome.pruned, db_outcome.pruned);
+        assert_eq!(mem_outcome.moved, 2);
+        assert_eq!(mem_outcome.pruned, 2);
+        assert!(
+            database
+                .get_file_by_path("/root/dst/secret/sub/nested.txt")
+                .unwrap()
+                .is_none()
+        );
+        assert!(memory.get_file_by_path("/root/dst/secret/sub/nested.txt").is_none());
+        assert_eq!(
+            memory.get_file_by_path("/root/dst/keep.txt").unwrap().mft_reference,
+            Some(13),
+            "same-volume move must preserve MFT reference in MemoryIndex just like Database"
+        );
+    }
+
+    #[test]
+    fn unix_paths_with_literal_backslashes_are_not_split() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "/".into(), VolumeType::Local))
+            .unwrap();
+        let entries = vec![
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: "dir".into(),
+                full_path: "/data/dir".into(),
+                is_directory: true,
+                size: 0,
+                created_time: None,
+                modified_time: None,
+                mft_reference: None,
+            },
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: "inside.txt".into(),
+                full_path: "/data/dir/inside.txt".into(),
+                is_directory: false,
+                size: 10,
+                created_time: None,
+                modified_time: None,
+                mft_reference: None,
+            },
+            FileEntry {
+                id: None,
+                volume_id,
+                parent_id: None,
+                name: r"dir\sibling.txt".into(),
+                full_path: r"/data/dir\sibling.txt".into(),
+                is_directory: false,
+                size: 20,
+                created_time: None,
+                modified_time: None,
+                mft_reference: None,
+            },
+        ];
+        database.insert_files_batch(&entries).unwrap();
+        let mut memory = MemoryIndex::load_from_database(&database).unwrap();
+
+        let db_deleted = database.delete_files_under_path("/data/dir").unwrap();
+        let mem_deleted = memory.delete_files_under_path("/data/dir");
+        assert_eq!(db_deleted, 2);
+        assert_eq!(mem_deleted, 2);
+        assert!(database.get_file_by_path(r"/data/dir\sibling.txt").unwrap().is_some());
+        assert!(memory.get_file_by_path(r"/data/dir\sibling.txt").is_some());
+
+        assert_eq!(
+            crate::web_query::parent_directory_of(r"/data/dir\sibling.txt"),
+            Some("/data".to_string())
+        );
+        let crumbs = crate::web_query::build_breadcrumbs(r"/data/dir\sibling.txt");
+        assert_eq!(
+            crumbs.last().map(|crumb| crumb.label.as_str()),
+            Some(r"dir\sibling.txt")
+        );
+        assert_ne!(
+            crate::web_query::normalize_directory_key(r"/data/dir\"),
+            crate::web_query::normalize_directory_key("/data/dir")
+        );
+    }
+
+    #[test]
+    fn unicode_context_sensitive_lowercasing_matches_database() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "/".into(), VolumeType::Local))
+            .unwrap();
+        let entry = FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name: "ΚΟΣΜΟΣ 1.txt".into(),
+            full_path: "/data/ΚΟΣΜΟΣ 1.txt".into(),
+            is_directory: false,
+            size: 128,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        };
+        database.insert_files_batch(&[entry]).unwrap();
+        let memory = MemoryIndex::load_from_database(&database).unwrap();
+
+        assert_eq!(
+            memory.search_by_name("κοσμος", 10),
+            database.search_by_name("κοσμος", 10).unwrap()
+        );
+        assert_eq!(memory.search_by_name("κοσμος", 10).len(), 1);
+        assert_eq!(
+            memory.search_by_exact_name("κοσμος 1.txt", 10),
+            database.search_by_exact_name("κοσμος 1.txt", 10).unwrap()
+        );
+        assert_eq!(memory.search_by_exact_name("κοσμος 1.txt", 10).len(), 1);
+        assert_eq!(
+            memory.search_by_glob("*μος 1.txt", 10),
+            database.search_by_glob("*μος 1.txt", 10).unwrap()
+        );
+        assert_eq!(memory.search_by_glob("*μος 1.txt", 10).len(), 1);
     }
 }

@@ -640,6 +640,13 @@ pub fn normalize_directory_key(path: &str) -> String {
     if trimmed == "/" {
         return "/".to_string();
     }
+    if crate::scope::is_unix_path_key(trimmed) {
+        let without_trailing = trimmed.trim_end_matches('/');
+        if without_trailing.is_empty() {
+            return "/".to_string();
+        }
+        return without_trailing.to_lowercase();
+    }
     let without_trailing = trimmed.trim_end_matches(['\\', '/']);
     if without_trailing.is_empty() {
         return "/".to_string();
@@ -657,6 +664,18 @@ pub fn parent_directory_of(path: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed == "/" {
         return None;
     }
+    if crate::scope::is_unix_path_key(trimmed) {
+        let without_trailing = trimmed.trim_end_matches('/');
+        if without_trailing.is_empty() {
+            return None;
+        }
+        let split_index = without_trailing.rfind('/')?;
+        if split_index == 0 {
+            return Some("/".to_string());
+        }
+        return without_trailing.get(..split_index).map(str::to_string);
+    }
+
     let without_trailing = trimmed.trim_end_matches(['\\', '/']);
     if without_trailing.is_empty() || is_bare_drive_prefix(without_trailing) {
         return None;
@@ -714,6 +733,15 @@ const fn is_bare_drive_prefix(text: &str) -> bool {
 fn breadcrumb_label(path: &str) -> String {
     if path == "/" {
         return "/".to_string();
+    }
+    if crate::scope::is_unix_path_key(path) {
+        let without_trailing = path.trim_end_matches('/');
+        return without_trailing
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or(path)
+            .to_string();
     }
     let without_trailing = path.trim_end_matches(['\\', '/']);
     if is_bare_drive_prefix(without_trailing) {
