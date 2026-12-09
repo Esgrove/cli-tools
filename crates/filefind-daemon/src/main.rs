@@ -270,20 +270,22 @@ fn reset_database(database_path: &Path, force: bool) -> Result<()> {
     reset_database_with_running_check(database_path, force, daemon_running)
 }
 
-/// Delete the database and its sidecars when `daemon_running` is false, otherwise return an error.
+/// Reset the database to start fresh, refusing while the daemon is running
+/// or when `database_path` points directly to a legacy `SQLite` backup.
 fn reset_database_with_running_check(database_path: &Path, force: bool, daemon_running: bool) -> Result<()> {
     if daemon_running {
         anyhow::bail!("Cannot reset the database while filefindd is running. Stop it first with 'filefindd stop'.");
     }
 
-    let sidecars = sqlite_sidecar_paths(database_path);
-    if !database_path.exists() && !sidecars.iter().any(|path| path.exists()) {
-        tracing::debug!("Database does not exist at: {}", database_path.display());
-        return Ok(());
-    }
-
     if !force {
-        println!("This will delete the database at: {}", database_path.display());
+        let sidecars = sqlite_sidecar_paths(database_path);
+        let pending_legacy = filefind_common::Database::pending_migration(database_path).unwrap_or(None);
+        if !database_path.exists() && !sidecars.iter().any(|path| path.exists()) && pending_legacy.is_none() {
+            tracing::debug!("Database does not exist at: {}", database_path.display());
+            return Ok(());
+        }
+
+        println!("This will reset the database at: {}", database_path.display());
         print!("Are you sure? [y/N] ");
         std::io::Write::flush(&mut std::io::stdout())?;
 
@@ -296,26 +298,26 @@ fn reset_database_with_running_check(database_path: &Path, force: bool, daemon_r
         }
     }
 
-    reset_database_files(database_path)?;
-    println!("Database deleted: {}", database_path.display());
-
-    Ok(())
-}
-
-/// Remove the database file and its SQLite `-wal` and `-shm` sidecar files if present.
-fn reset_database_files(database_path: &Path) -> Result<()> {
-    if let Err(error) = std::fs::remove_file(database_path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error).context("Failed to delete database");
-    }
-    for sidecar in sqlite_sidecar_paths(database_path) {
-        if let Err(error) = std::fs::remove_file(&sidecar)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error).with_context(|| format!("Failed to delete database sidecar: {}", sidecar.display()));
+    match filefind_common::Database::reset_at(database_path)? {
+        filefind_common::ResetOutcome::NotFound => {
+            tracing::debug!("Database does not exist at: {}", database_path.display());
+        }
+        filefind_common::ResetOutcome::Deleted { path } => {
+            println!("Database deleted: {}", path.display());
+        }
+        filefind_common::ResetOutcome::ResetEmpty { path, legacy_preserved } => {
+            let preserved = legacy_preserved
+                .iter()
+                .map(|legacy| legacy.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "Database reset to empty at {} (legacy SQLite backup preserved at {preserved})",
+                path.display()
+            );
         }
     }
+
     Ok(())
 }
 
@@ -1045,17 +1047,95 @@ mod test_reset_database_safety {
     #[test]
     fn reset_database_files_removes_orphaned_sidecars_when_main_file_missing() {
         let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("filefind.db");
-        let wal_path = temp.path().join("filefind.db-wal");
-        let shm_path = temp.path().join("filefind.db-shm");
+        let db_path = temp.path().join("filefind.redb");
+        let wal_path = temp.path().join("filefind.redb-wal");
+        let shm_path = temp.path().join("filefind.redb-shm");
 
         std::fs::write(&wal_path, b"wal").unwrap();
         std::fs::write(&shm_path, b"shm").unwrap();
 
-        reset_database_files(&db_path).unwrap();
+        reset_database_with_running_check(&db_path, true, false).unwrap();
 
         assert!(!wal_path.exists(), "orphaned WAL sidecar should be deleted");
         assert!(!shm_path.exists(), "orphaned SHM sidecar should be deleted");
+    }
+
+    #[test]
+    fn reset_persists_empty_redb_without_deleting_sibling_sqlite_backup_or_resurrecting_it() {
+        use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("filefind.db");
+        let redb_path = temp.path().join("filefind.redb");
+
+        let connection = Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE volumes (
+                     id INTEGER PRIMARY KEY,
+                     serial_number TEXT NOT NULL UNIQUE,
+                     label TEXT,
+                     mount_point TEXT NOT NULL,
+                     volume_type TEXT NOT NULL,
+                     is_online INTEGER NOT NULL DEFAULT 1,
+                     last_scan_time INTEGER,
+                     last_usn INTEGER
+                 );
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     volume_id INTEGER NOT NULL,
+                     parent_id INTEGER,
+                     name TEXT NOT NULL,
+                     full_path TEXT NOT NULL UNIQUE,
+                     is_directory INTEGER NOT NULL DEFAULT 0,
+                     size INTEGER NOT NULL DEFAULT 0,
+                     created_time INTEGER,
+                     modified_time INTEGER,
+                     mft_reference INTEGER
+                 );
+                 INSERT INTO volumes VALUES (1, 'SER-1', 'Data', '/data', 'local', 1, NULL, NULL);
+                 INSERT INTO files VALUES (1, 1, NULL, 'old.txt', '/data/old.txt', 0, 10, NULL, NULL, NULL);",
+            )
+            .unwrap();
+        drop(connection);
+        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+
+        // First migrate so filefind.redb has the legacy row.
+        let migrated = filefind_common::Database::open(&redb_path).unwrap();
+        assert_eq!(migrated.get_stats().unwrap().total_files, 1);
+        drop(migrated);
+
+        // Resetting filefind.redb keeps filefind.db intact and persists an empty initialized index.
+        reset_database_with_running_check(&redb_path, true, false).unwrap();
+        assert_eq!(
+            std::fs::read(&legacy_path).unwrap(),
+            legacy_bytes,
+            "legacy SQLite backup must remain untouched"
+        );
+        assert!(
+            filefind_common::Database::pending_migration(&redb_path)
+                .unwrap()
+                .is_none(),
+            "reset index must not report pending migration"
+        );
+
+        let reopened = filefind_common::Database::open(&redb_path).unwrap();
+        assert_eq!(
+            reopened.get_stats().unwrap().total_files,
+            0,
+            "reset must not resurrect legacy SQLite data on subsequent opens"
+        );
+        drop(reopened);
+
+        // Refuses resetting when the override path itself points directly to the SQLite backup.
+        let error = reset_database_with_running_check(&legacy_path, true, false)
+            .expect_err("reset must refuse deleting a direct SQLite override");
+        assert!(error.to_string().contains("SQLite backup"), "{error}");
+        assert_eq!(
+            std::fs::read(&legacy_path).unwrap(),
+            legacy_bytes,
+            "SQLite override must stay untouched after refused reset"
+        );
     }
 }
 

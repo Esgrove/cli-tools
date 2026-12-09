@@ -168,23 +168,89 @@ fn path_change_from_stored(stored: StoredPendingChange) -> PathChange {
     }
 }
 
+/// Build a [`StoredPendingBatch`] from `changes`, returning the batch (when non-empty) and per-path warnings.
+fn build_pending_batch(changes: &[PathChange], simultaneous: bool) -> (Option<StoredPendingBatch>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut stored_changes = Vec::with_capacity(changes.len());
+    for change in changes {
+        match stored_change_from_path_change(change) {
+            Ok(stored) => stored_changes.push(stored),
+            Err(error) => warnings.push(format!("{}: {error:#}", change.source().display())),
+        }
+    }
+    if stored_changes.is_empty() {
+        return (None, warnings);
+    }
+
+    let created_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX));
+    (
+        Some(StoredPendingBatch {
+            simultaneous,
+            created_time,
+            changes: stored_changes,
+        }),
+        warnings,
+    )
+}
+
 /// Queue `changes` for the index named by `config` and return the warnings to show.
+///
+/// When only a legacy `SQLite` index exists and `filefind.redb` has not migrated yet,
+/// stages the batch into `filefind.redb` without marking `filefind_index` as migrated
+/// so changes replay in order after legacy import.
+/// When neither index exists, creates nothing and returns no warnings.
 fn enqueue_with_config(config: &UserConfig, changes: &[PathChange], simultaneous: bool) -> Vec<String> {
     if changes.is_empty() {
         return Vec::new();
     }
     let database_path = config.database_path();
-    if !database_path.is_file() {
+    let resolved = match Database::resolve_paths(&database_path) {
+        Ok(resolved) => resolved,
+        Err(error) => return vec![format!("Failed to resolve the filefind index path: {error:#}")],
+    };
+
+    if !resolved.destination.is_file() && resolved.legacy_sources.is_empty() {
         return Vec::new();
     }
-    let database = match Database::open(&database_path) {
-        Ok(database) => database,
-        Err(error) => return vec![format!("Failed to open the filefind index: {error:#}")],
+
+    let already_migrated = if resolved.destination.is_file() {
+        match cli_tools_db::store::open_read_only_at(&resolved.destination) {
+            Ok(Some(redb)) => match cli_tools_db::store::current_component_version(
+                &redb,
+                crate::database::schema::INDEX_SCHEMA_COMPONENT,
+            ) {
+                Ok(version) => version >= 1,
+                Err(error) => return vec![format!("Failed to inspect the filefind index schema: {error:#}")],
+            },
+            Ok(None) => false,
+            Err(error) => return vec![format!("Failed to open the filefind index: {error:#}")],
+        }
+    } else {
+        false
     };
-    match enqueue(&database, changes, simultaneous) {
-        Ok(warnings) => warnings,
-        Err(error) => vec![format!("{error:#}")],
+
+    if already_migrated {
+        let database = match Database::open(&resolved.destination) {
+            Ok(database) => database,
+            Err(error) => return vec![format!("Failed to open the filefind index: {error:#}")],
+        };
+        return match enqueue(&database, changes, simultaneous) {
+            Ok(warnings) => warnings,
+            Err(error) => vec![format!("{error:#}")],
+        };
     }
+
+    let (maybe_batch, mut warnings) = build_pending_batch(changes, simultaneous);
+    if let Some(batch) = maybe_batch
+        && let Err(error) = Database::stage_pre_migration_batch(&resolved.destination, batch)
+    {
+        warnings.push(format!(
+            "Failed to stage pre-migration filefind index changes: {error:#}"
+        ));
+    }
+    warnings
 }
 
 /// Apply and remove the oldest queued batch in one transaction, returning false when the queue is empty.
@@ -542,5 +608,154 @@ mod test_index_queue {
         #[cfg(unix)]
         let name = OsString::from_vec(vec![0xFF, b'x']);
         parent.join(name)
+    }
+}
+
+#[cfg(all(test, feature = "legacy-sqlite-import"))]
+mod test_pre_migration_queue {
+    use std::path::Path;
+
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn enqueue_creates_nothing_when_neither_redb_nor_legacy_sqlite_exists() {
+        let directory = TempDir::new().unwrap();
+        let redb_path = directory.path().join("filefind.redb");
+        let mut config = UserConfig::default();
+        config.daemon.database_path = Some(redb_path.clone());
+
+        let warnings = enqueue_with_config(
+            &config,
+            &[PathChange::removed_file(directory.path().join("gone.txt"))],
+            false,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            !redb_path.exists(),
+            "enqueue must not create filefind.redb when no index exists"
+        );
+    }
+
+    fn seed_legacy_sqlite_with_move(legacy_path: &Path, root: &Path, original_path: &Path, legacy_moved_path: &Path) {
+        let connection = Connection::open(legacy_path).expect("create legacy filefind sqlite");
+        connection
+            .execute_batch(
+                "CREATE TABLE volumes (
+                     id INTEGER PRIMARY KEY,
+                     serial_number TEXT NOT NULL UNIQUE,
+                     label TEXT,
+                     mount_point TEXT NOT NULL,
+                     volume_type TEXT NOT NULL,
+                     is_online INTEGER NOT NULL DEFAULT 1,
+                     last_scan_time INTEGER,
+                     last_usn INTEGER
+                 );
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     volume_id INTEGER NOT NULL,
+                     parent_id INTEGER,
+                     name TEXT NOT NULL,
+                     full_path TEXT NOT NULL UNIQUE,
+                     is_directory INTEGER NOT NULL DEFAULT 0,
+                     size INTEGER NOT NULL DEFAULT 0,
+                     created_time INTEGER,
+                     modified_time INTEGER,
+                     mft_reference INTEGER
+                 );
+                 CREATE TABLE pending_path_changes (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     batch_id INTEGER NOT NULL,
+                     batch_kind TEXT NOT NULL,
+                     change_kind TEXT NOT NULL,
+                     from_path TEXT NOT NULL,
+                     to_path TEXT,
+                     is_directory INTEGER NOT NULL DEFAULT 0,
+                     created_time INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .expect("create legacy tables");
+        connection
+            .execute(
+                "INSERT INTO volumes VALUES (1, 'SER-1', 'Root', ?1, 'local', 1, NULL, NULL)",
+                [root.to_string_lossy().as_ref()],
+            )
+            .expect("insert legacy volume");
+        connection
+            .execute(
+                "INSERT INTO files VALUES (1, 1, NULL, 'alpha.mkv', ?1, 0, 5, NULL, NULL, NULL)",
+                [original_path.to_string_lossy().as_ref()],
+            )
+            .expect("insert legacy file");
+        connection
+            .execute(
+                "INSERT INTO pending_path_changes (batch_id, batch_kind, change_kind, from_path, to_path, is_directory, created_time)
+                 VALUES (1, 'ordered', 'moved', ?1, ?2, 0, 100)",
+                [
+                    original_path.to_string_lossy().as_ref(),
+                    legacy_moved_path.to_string_lossy().as_ref(),
+                ],
+            )
+            .expect("insert legacy pending change");
+    }
+
+    #[test]
+    fn pre_migration_batches_stage_without_marking_migrated_and_replay_after_legacy_import() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy_path = directory.path().join("filefind.db");
+        let redb_path = directory.path().join("filefind.redb");
+
+        let original_path = root.join("alpha.mkv");
+        let legacy_moved_path = root.join("beta.mkv");
+        let final_moved_path = root.join("gamma.mkv");
+        std::fs::write(&final_moved_path, b"video").unwrap();
+        seed_legacy_sqlite_with_move(&legacy_path, &root, &original_path, &legacy_moved_path);
+
+        let mut config = UserConfig::default();
+        config.daemon.database_path = Some(redb_path.clone());
+        config.daemon.paths = vec![root.to_string_lossy().into_owned()];
+
+        // Later v15 tool move before migration: beta.mkv -> gamma.mkv.
+        let warnings = enqueue_with_config(
+            &config,
+            &[PathChange::moved_file(&legacy_moved_path, &final_moved_path)],
+            false,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Staging must NOT mark filefind_index as migrated yet!
+        assert!(
+            Database::pending_migration(&redb_path).unwrap().is_some(),
+            "staging pre-migration changes must leave filefind_index pending migration"
+        );
+
+        // Now migrate and drain: legacy alpha->beta runs FIRST, then staged beta->gamma runs SECOND!
+        let drain_warnings = drain_with_config(&config);
+        assert!(drain_warnings.is_empty(), "{drain_warnings:?}");
+
+        let database = Database::open(&redb_path).unwrap();
+        assert!(
+            database
+                .get_file_by_path(&original_path.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            database
+                .get_file_by_path(&legacy_moved_path.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            database
+                .get_file_by_path(&final_moved_path.to_string_lossy())
+                .unwrap()
+                .is_some(),
+            "expected legacy move followed by pre-migration staged move to reach final destination"
+        );
     }
 }
