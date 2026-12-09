@@ -18,6 +18,8 @@ clap = "4.6.10"
 cli-tools-common = { path = "../crates/common" }
 cli-tools-dots = { path = "../crates/dots" }
 cli-tools-slb = { path = "../crates/slb" }
+cli-tools-visaparse = { path = "../crates/visaparse", default-features = false }
+filefind-common = { path = "../crates/filefind-common", default-features = false }
 libfuzzer-sys = "0.4.13"
 
 [[bin]]
@@ -44,6 +46,20 @@ bench = false
 [[bin]]
 name = "common_simd"
 path = "fuzz_targets/common_simd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "visaparse_amounts"
+path = "fuzz_targets/visaparse_amounts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filefind_index_parity"
+path = "fuzz_targets/filefind_index_parity.rs"
 test = false
 doc = false
 bench = false
