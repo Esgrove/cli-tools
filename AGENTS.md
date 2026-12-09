@@ -378,6 +378,22 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `types.rs` - Video metadata, processable files, skip reasons, and processing results
     - `stats.rs` - Analysis and run statistics
     - `helpers.rs` - Output path, duration, and disk space helpers
+- `crates/visaparse/` → `visaparse` - Parse Finvoice XML credit card statements,
+  store them incrementally in `cli-tools.db`, compute multi-year spending statistics,
+  and export CSV, Excel workbooks with embedded charts, and offline interactive HTML reports.
+  The binary holds the CLI arguments, user config loading, subcommands (`import`, `report`, `stats`, `status`),
+  and `terminal.rs` for hairline Unicode tables, sparklines, and horizontal bar charts.
+  The binary's own dependencies are behind the default `cli` feature.
+  The library modules:
+    - `types.rs` - Domain types, signed integer-cent parsing and formatting, date filters, and reconciliation warnings
+    - `rules.rs` - Built-in and configurable merchant normalization, DJ prefixes, and spending category rules
+    - `xml.rs` - Finvoice XML decoding and extraction of transaction lines and statement metadata
+    - `parse.rs` - XML file discovery, transaction parsing, year-transition resolution, and reconciliation checks
+    - `database.rs` - Incremental `SQLite` statement and item persistence in `cli-tools.db` with BLAKE3 deduplication
+    - `stats.rs` - Multi-year statistics engine
+      (purchases vs refunds, percentiles, monthly/yearly/weekday, merchants, categories, recurring)
+    - `export.rs` - CSV and five-sheet Excel workbook writers with native charts
+    - `html_report.rs` - Self-contained offline interactive HTML report generator with embedded CSS and JavaScript
 - filefind, a Windows first file indexer with fast search, in four crates.
   Each crate has its own `AGENTS.md` with its architecture notes.
 - `crates/filefind-common/` → `filefind-common` - Library shared by the filefind crates
@@ -409,7 +425,6 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `crates/thumbs/` → `thumbs` - Create video thumbnail sheets
     - `crates/vres/` → `vres` - Add video resolution to file names
     - `crates/vstats/` → `vstats` - Collect and print video file statistics
-    - `crates/visaparse/` → `visaparse` - Parse Finvoice XML credit card statements and collect data
     - `crates/vtag/` → `vtag` - Create git version tags for a project (Rust, C++, Python)
 
 Tools that rename, move, delete, or trash files record each completed change as a `cli_tools_common::PathChange`

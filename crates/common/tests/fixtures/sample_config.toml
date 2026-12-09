@@ -151,7 +151,16 @@ verbose = false
 number = 20
 print = false
 verbose = false
+html = false
+no_db = false
+no_charts = false
 filter_prefixes = ["ALKO", "WOLT"]
+replace_pairs = [["HELSINKI", ""]]
+replace_contains = [["LOCAL CAFE", "CAFE"]]
+replace_start = ["CUSTOM CHAIN"]
+
+[visaparse.categories]
+Studio = ["BANDCAMP", "THOMANN"]
 
 [xtask]
 output = "auto"

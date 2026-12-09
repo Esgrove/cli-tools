@@ -1,8 +1,11 @@
 # cli-tools-visaparse
 
-Parse Finvoice XML credit card statements and collect the data.
+Parse Finvoice XML credit card statements, store them incrementally in `cli-tools.db`,
+compute multi-year spending analytics, render Unicode terminal charts,
+and generate CSV, Excel, and self-contained offline HTML reports.
 
-Provides the `visaparse` binary.
+Provides the `visaparse` binary and the `cli_tools_visaparse` library.
+Library users can disable CLI dependencies with `default-features = false`.
 See the [`visaparse` section](../../README.md#visaparse) of the main README for usage.
 
 ```shell

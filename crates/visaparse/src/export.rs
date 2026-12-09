@@ -68,6 +68,7 @@ pub fn report_paths(output: &Path) -> (PathBuf, PathBuf) {
 /// # Errors
 /// Returns an error if formatting or writing the CSV file fails.
 pub fn write_to_csv(items: &[VisaItem], output_file: &Path) -> Result<()> {
+    ensure_parent_directory(output_file)?;
     let mut content = String::from("Date,Name,Sum\n");
     for item in items {
         let name = escape_csv_field(&item.name);
@@ -92,6 +93,7 @@ pub fn write_to_excel(
     if items.is_empty() {
         anyhow::bail!("Cannot write Excel workbook without items");
     }
+    ensure_parent_directory(output_file)?;
 
     let mut workbook = Workbook::new();
     let header_format = Format::new()
@@ -131,6 +133,17 @@ pub fn write_to_excel(
     let buffer = workbook.save_to_buffer()?;
     cli_tools_common::write_atomically(output_file, &buffer)
         .with_context(|| format!("Failed to write workbook: {}", output_file.display()))?;
+    Ok(())
+}
+
+/// Create missing parent directories for `output_file` before writing.
+pub(crate) fn ensure_parent_directory(output_file: &Path) -> Result<()> {
+    if let Some(parent) = output_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create output directory: {}", parent.display()))?;
+    }
     Ok(())
 }
 

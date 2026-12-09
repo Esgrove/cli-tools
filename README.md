@@ -595,9 +595,14 @@ Options:
 
 ## Visaparse
 
-Parse Finvoice credit card statements and output items as CSV and Excel sheet.
-Pass a directory to `-o` for `VISA.csv` and `VISA.xlsx`,
-or pass `report.csv` or `report.xlsx` to write those two files side by side.
+Parse Finvoice credit card statements, store them incrementally in `cli-tools.db`,
+print terminal statistics with Unicode charts,
+and export CSV, multi-sheet Excel workbooks with embedded charts,
+and self-contained offline interactive HTML reports across one or more years.
+Pass a directory to `-o` for `VISA.csv`, `VISA.xlsx`, and `VISA.html`,
+or pass `report.csv`, `report.xlsx`, or `report.html` to write matching files side by side.
+Use `visaparse import`, `visaparse report`, `visaparse stats`, and `visaparse status` for stored multi-year statements.
+Stored statements let you generate reports without re-parsing unchanged XML files.
 
 ```console
 Parse Finvoice XML credit card statement files
@@ -605,6 +610,10 @@ Parse Finvoice XML credit card statement files
 Usage: visaparse [OPTIONS] [PATH] [COMMAND]
 
 Commands:
+  import      Incrementally import XML statements into `cli-tools.db`
+  report      Generate HTML, Excel, or CSV reports from stored `cli-tools.db` data
+  stats       Print terminal statistics and charts from `cli-tools.db` or an XML path
+  status      Inspect or maintain stored statement data in `cli-tools.db`
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 
@@ -614,7 +623,10 @@ Arguments:
 Options:
   -o, --output <OUTPUT_PATH>  Optional output path (default is the input directory)
   -p, --print                 Only print information without writing to file
-  -n, --number <NUMBER>       How many total sums to print with verbose output
+  -n, --number <NUMBER>       How many top merchant totals to print in terminal output
+  -H, --html                  Also generate an interactive offline HTML report
+  -D, --no-db                 Skip syncing parsed statements into `cli-tools.db`
+  -G, --no-charts             Disable Unicode bar charts and sparklines in terminal output
   -v, --verbose               Print verbose output
   -h, --help                  Print help
   -V, --version               Print version

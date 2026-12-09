@@ -484,12 +484,35 @@ replace = [
 # Only print information without writing to file
 # print = false
 
-# How many merchant total sums to print with verbose output
+# How many merchant total sums to print in terminal output
 # number = 20
+
+# Also generate an interactive offline HTML report in default mode
+# html = false
+
+# Skip syncing parsed statements into cli-tools.db
+# no_db = false
+
+# Disable Unicode bar charts and sparklines in terminal output
+# no_charts = false
 
 # Merchant name prefixes left out of the DJ sheet, case-insensitive.
 # Replaces the built-in list when set, an empty list keeps every item.
 # filter_prefixes = ["ALKO", "HESBURGER", "WOLT"]
+
+# Extra [pattern, replacement] substring replacements applied during merchant normalization
+# replace_pairs = [["HELSINKI", ""]]
+
+# Extra [pattern, replacement] whole-name replacements when a merchant name contains pattern
+# replace_contains = [["LOCAL COFFEE", "COFFEE SHOP"]]
+
+# Extra prefixes that collapse a matching merchant name to the prefix
+# replace_start = ["MY CHAIN"]
+
+# Custom spending categories mapping category names to merchant patterns (checked before built-in defaults)
+# [visaparse.categories]
+# Groceries = ["K-MARKET", "ALEPA", "S-MARKET", "LIDL"]
+# Studio = ["BANDCAMP", "BEATPORT", "THOMANN"]
 
 [video_stats]
 # Recurse into subdirectories

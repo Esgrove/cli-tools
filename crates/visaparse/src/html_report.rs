@@ -106,6 +106,7 @@ pub fn write_html_report(
     title: &str,
     output_file: &Path,
 ) -> Result<()> {
+    crate::export::ensure_parent_directory(output_file)?;
     let html = render_html_report(items, stats, rules, title)?;
     cli_tools_common::write_atomically(output_file, html)
         .with_context(|| format!("Failed to write HTML report: {}", output_file.display()))?;
