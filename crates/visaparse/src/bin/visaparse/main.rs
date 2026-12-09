@@ -13,8 +13,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 use cli_tools_visaparse::{
-    VisaItem, calculate_totals_for_each_name, compute_statistics, discover_xml_files, parse_statement_file,
-    report_paths, write_to_csv, write_to_excel,
+    VisaItem, compute_statistics, discover_xml_files, parse_statement_file, report_paths, write_to_csv, write_to_excel,
 };
 use colored::Colorize;
 
@@ -150,7 +149,6 @@ fn run_default_parse(config: &Config) -> Result<()> {
     };
     render_statistics(&mut io::stdout().lock(), &stats, render_options)?;
 
-    let totals = calculate_totals_for_each_name(&items);
     if !config.print {
         let (csv_path, workbook_path) = report_paths(&config.output_path);
         println!("{}", format!("Writing data to CSV:   {}", csv_path.display()).green());
@@ -169,7 +167,7 @@ fn run_default_parse(config: &Config) -> Result<()> {
                 "{}",
                 format!("Writing data to Excel: {}", workbook_path.display()).green()
             );
-            write_to_excel(&items, &totals, &config.rules.filter_prefixes, &workbook_path)?;
+            write_to_excel(&items, &stats, &config.rules.filter_prefixes, &workbook_path)?;
         }
     }
 
