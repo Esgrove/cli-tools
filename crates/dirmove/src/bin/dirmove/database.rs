@@ -494,9 +494,13 @@ fn import_legacy_sqlite_file(legacy_path: &Path, table: &mut redb::Table<'_, &st
     Ok(())
 }
 
-/// Resolve the unified database path for display.
+/// Resolve the unified `redb` database destination path for display.
 fn database_path() -> PathBuf {
-    store::database_path().unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
+    store::database_path()
+        .and_then(|path| {
+            store::resolve_unified_database_paths(&path, &[LEGACY_DIRMOVE_DB]).map(|resolved| resolved.destination)
+        })
+        .unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
 }
 
 #[cfg(test)]
