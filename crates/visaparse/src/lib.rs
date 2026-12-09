@@ -6,6 +6,7 @@ pub mod database;
 pub mod export;
 pub mod parse;
 pub mod rules;
+pub mod stats;
 pub mod types;
 pub mod xml;
 
@@ -18,6 +19,10 @@ pub use parse::{
 pub use rules::{
     CategoryRules, DEFAULT_CATEGORY_RULES, DEFAULT_FILTER_PREFIXES, NormalizationRules, ProcessingRules,
     REPLACE_CONTAINS, REPLACE_PAIRS, REPLACE_START, REPLACE_START_PAIRS, format_name,
+};
+pub use stats::{
+    CategoryStats, DjSplitStats, LargestPurchase, MerchantStats, MerchantYoYChange, MonthlyStats, ReconciliationReport,
+    RecurringMerchant, SpendingSummary, VisaStatistics, WeekdaySplit, WeekdayStats, YearlyStats, compute_statistics,
 };
 pub use types::{
     DateFilter, MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth,
