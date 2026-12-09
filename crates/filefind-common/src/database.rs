@@ -439,6 +439,19 @@ impl Database {
             ordered.sort_by(|left, right| left.full_path.cmp(&right.full_path));
         }
 
+        // Collapse repeated `full_path` entries to their final occurrence
+        // so primary rows and `FILES_BY_MFT_TABLE` never retain superseded in-batch MFT references.
+        let mut deduplicated: Vec<&FileEntry> = Vec::with_capacity(ordered.len());
+        for file in ordered {
+            if let Some(last) = deduplicated.last_mut()
+                && last.full_path == file.full_path
+            {
+                *last = file;
+            } else {
+                deduplicated.push(file);
+            }
+        }
+
         let mut mft_removals: Vec<((i64, u64), &str)> = Vec::new();
         let mut mft_insertions: Vec<((i64, u64), &str)> = Vec::new();
 
@@ -447,7 +460,7 @@ impl Database {
             let mut next_file_id = meta_table.get(META_NEXT_FILE_ID)?.map_or(1, |guard| guard.value());
             let mut files_table = write_transaction.open_table(FILES_TABLE)?;
 
-            for file in ordered {
+            for file in deduplicated {
                 let previous = files_table.get(file.full_path.as_str())?.map(|guard| guard.value());
                 let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
 
@@ -5321,5 +5334,113 @@ mod test_database_mutation_gaps {
         let outcome = database.reconcile_simultaneous_file_moves(&moves).unwrap();
         assert_eq!(outcome.moved, 2);
         assert_eq!(outcome.removed, 2);
+    }
+}
+
+#[cfg(test)]
+mod test_batch_mft_consistency {
+    use super::*;
+
+    fn make_entry(volume_id: i64, full_path: &str, mft_reference: Option<u64>, size: u64) -> FileEntry {
+        let name = full_path.rsplit(['/', '\\']).next().unwrap_or(full_path).to_string();
+        FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name,
+            full_path: full_path.to_string(),
+            is_directory: false,
+            size,
+            created_time: None,
+            modified_time: None,
+            mft_reference,
+        }
+    }
+
+    fn mft_paths(database: &Database, volume_id: i64, mft_reference: u64) -> Vec<String> {
+        let read_txn = database.database.begin_read().expect("begin read");
+        let table = read_txn
+            .open_multimap_table(FILES_BY_MFT_TABLE)
+            .expect("open FILES_BY_MFT_TABLE");
+        let mut paths = Vec::new();
+        for value in table.get((volume_id, mft_reference)).expect("lookup mft") {
+            paths.push(value.expect("read mft path").value().to_owned());
+        }
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn repeated_paths_in_batch_keep_last_write_wins_and_preserve_hard_links() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_one = database
+            .upsert_volume(&IndexedVolume::new(
+                "SER-1".to_string(),
+                "C:\\".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let volume_two = database
+            .upsert_volume(&IndexedVolume::new(
+                "SER-2".to_string(),
+                "D:\\".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+
+        let batch = vec![
+            // Same path updated from mft 10 -> mft 20 inside one batch.
+            make_entry(volume_one, "C:\\data\\changed.txt", Some(10), 100),
+            make_entry(volume_one, "C:\\data\\changed.txt", Some(20), 200),
+            // Same path cleared from mft 30 -> None inside one batch.
+            make_entry(volume_one, "C:\\data\\cleared.txt", Some(30), 300),
+            make_entry(volume_one, "C:\\data\\cleared.txt", None, 400),
+            // Same path moved across volumes with same mft 40.
+            make_entry(volume_one, "C:\\data\\moved.txt", Some(40), 500),
+            make_entry(volume_two, "C:\\data\\moved.txt", Some(40), 600),
+            // Hard-linked pair sharing mft 99 on volume_one (plus one repeated entry).
+            make_entry(volume_one, "C:\\data\\link_a.txt", Some(88), 10),
+            make_entry(volume_one, "C:\\data\\link_a.txt", Some(99), 20),
+            make_entry(volume_one, "C:\\data\\link_b.txt", Some(99), 20),
+        ];
+
+        database.insert_files_batch(&batch).unwrap();
+
+        // Superseded MFT references must not remain in FILES_BY_MFT_TABLE.
+        assert_eq!(mft_paths(&database, volume_one, 10), Vec::<String>::new());
+        assert_eq!(mft_paths(&database, volume_one, 30), Vec::<String>::new());
+        assert_eq!(mft_paths(&database, volume_one, 40), Vec::<String>::new());
+        assert_eq!(mft_paths(&database, volume_one, 88), Vec::<String>::new());
+
+        // Final MFT references match the primary rows.
+        assert_eq!(mft_paths(&database, volume_one, 20), vec!["C:\\data\\changed.txt"]);
+        assert_eq!(
+            database
+                .get_file_by_path("C:\\data\\changed.txt")
+                .unwrap()
+                .unwrap()
+                .size,
+            200
+        );
+
+        let cleared = database.get_file_by_path("C:\\data\\cleared.txt").unwrap().unwrap();
+        assert_eq!(cleared.mft_reference, None);
+        assert_eq!(cleared.size, 400);
+
+        assert_eq!(mft_paths(&database, volume_two, 40), vec!["C:\\data\\moved.txt"]);
+        assert_eq!(
+            database.get_file_by_path("C:\\data\\moved.txt").unwrap().unwrap().size,
+            600
+        );
+
+        // Deleting a superseded MFT reference must NOT delete the updated primary row.
+        assert_eq!(database.delete_files_by_mft_references(volume_one, &[10]).unwrap(), 0);
+        assert!(database.get_file_by_path("C:\\data\\changed.txt").unwrap().is_some());
+
+        // Both hard links stay mapped to (volume_one, 99).
+        assert_eq!(
+            mft_paths(&database, volume_one, 99),
+            vec!["C:\\data\\link_a.txt", "C:\\data\\link_b.txt"]
+        );
     }
 }
