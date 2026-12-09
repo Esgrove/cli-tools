@@ -1591,6 +1591,7 @@ dependencies = [
  "criterion",
  "dirs",
  "postcard",
+ "rayon",
  "regex",
  "rusqlite",
  "serde",

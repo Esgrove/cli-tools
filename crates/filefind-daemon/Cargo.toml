@@ -21,7 +21,7 @@ clap = { workspace = true }
 clap_complete = { workspace = true }
 colored = { workspace = true }
 dirs = { workspace = true }
-filefind-common = { workspace = true, features = ["clap", "ipc", "logging"] }
+filefind-common = { workspace = true, features = ["clap", "ipc", "logging", "walk"] }
 futures = { workspace = true }
 notify = { workspace = true }
 rayon = { workspace = true }
