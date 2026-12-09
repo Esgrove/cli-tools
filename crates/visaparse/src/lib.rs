@@ -1,0 +1,24 @@
+//! Core library for parsing Finvoice XML credit card statements,
+//! normalizing and categorizing purchases, reconciling statement totals,
+//! and exporting reports.
+
+pub mod export;
+pub mod parse;
+pub mod rules;
+pub mod types;
+pub mod xml;
+
+pub use export::{report_paths, write_to_csv, write_to_excel};
+pub use parse::{
+    calculate_totals_for_each_name, check_reconciliation, discover_xml_files, dj_items, get_xml_files,
+    parse_statement_file, parse_statement_files,
+};
+pub use rules::{
+    CategoryRules, DEFAULT_CATEGORY_RULES, DEFAULT_FILTER_PREFIXES, NormalizationRules, ProcessingRules,
+    REPLACE_CONTAINS, REPLACE_PAIRS, REPLACE_START, REPLACE_START_PAIRS, format_name,
+};
+pub use types::{
+    DateFilter, MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth,
+    UNCATEGORIZED, VisaItem, cents_to_euros, format_cents_dot, format_cents_finnish, format_cents_grouped_euro,
+    parse_sum_cents,
+};
