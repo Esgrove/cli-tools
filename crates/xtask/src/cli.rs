@@ -109,7 +109,7 @@ pub struct CleanArgs {
     pub project: bool,
 
     /// Only inspect global caches and user custom paths
-    #[arg(short = 'g', long, conflicts_with = "project")]
+    #[arg(short = 'g', long, conflicts_with_all = ["project", "paths"])]
     pub global: bool,
 
     /// Limit to targets matching this ID, alias, or category (repeatable)
@@ -1029,6 +1029,7 @@ mod test_argument_parsing {
         ));
 
         assert!(parse_args(["xtask", "clean", "-p", "-g"], Some(&task_file), None).is_err());
+        assert!(parse_args(["xtask", "clean", "-g", "subdir"], Some(&task_file), None).is_err());
     }
 }
 
