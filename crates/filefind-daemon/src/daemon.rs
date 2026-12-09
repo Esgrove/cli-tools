@@ -57,7 +57,7 @@ pub struct Daemon {
     options: DaemonOptions,
 
     /// Database connection.
-    database: Option<Database>,
+    database: Option<Arc<Database>>,
 
     /// Shutdown signal.
     shutdown: Arc<AtomicBool>,
@@ -235,7 +235,9 @@ impl Daemon {
         }
 
         debug!("Opening database: {}", database_path.display());
-        let database = Database::open_as_daemon_owner(&database_path).context("Failed to open database")?;
+        let database = Arc::new(Database::open_as_daemon_owner(&database_path).context("Failed to open database")?);
+        self.ipc_state
+            .attach_database(Arc::clone(&database), self.config.clone());
 
         self.database = Some(database);
 
@@ -385,6 +387,8 @@ impl Daemon {
             if !self.is_paused {
                 self.apply_queued_path_changes();
             }
+            // Observe any external database commits (for example CLI queue drains or direct writes) even while paused.
+            self.sync_memory_index_if_stale();
             let retry_interval = Duration::from_secs(self.config.daemon.scan_interval_seconds.clamp(5, 60));
             let needs_recovery = self.recovery_pending || !self.failed_usn_drives.is_empty();
             let needs_unavailable_retry = self.unavailable_roots_pending
@@ -475,7 +479,7 @@ impl Daemon {
                                     stats.files_removed, stats.directories_removed
                                 );
                                 if !stats.removed_paths.is_empty() {
-                                    self.ipc_state.with_memory_index_mut(|index| {
+                                    self.publish_delta(database, |index| {
                                         index.delete_files_by_paths(&stats.removed_paths);
                                     });
                                 }
@@ -484,13 +488,14 @@ impl Daemon {
                                 error!("Prune failed: {}", error);
                             }
                         }
-                        self.ipc_state.update_from_memory_index();
+                        self.sync_memory_index_if_stale();
                     }
                     self.ipc_state.state.store(DaemonStateInfo::Running);
                 }
                 IpcToDaemon::DrainPendingQueue => {
                     info!("Received drain-pending-queue command via IPC");
                     self.apply_queued_path_changes();
+                    self.sync_memory_index_if_stale();
                 }
             }
         }
@@ -851,7 +856,7 @@ impl Daemon {
                     warn!("Could not remove directory moved out of the index: {error:#}");
                     return false;
                 }
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(database, |index| {
                     index.delete_files_under_path(&old_path);
                 });
                 debug!("Directory moved out of the index: {old_path}");
@@ -862,7 +867,7 @@ impl Daemon {
                 warn!("Could not remove file moved out of the index: {error:#}");
                 return false;
             }
-            self.ipc_state.with_memory_index_mut(|index| {
+            self.publish_delta(database, |index| {
                 index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
             });
         }
@@ -883,7 +888,7 @@ impl Daemon {
                         warn!("Could not remove directory moved out of scope: {error:#}");
                         return false;
                     }
-                    self.ipc_state.with_memory_index_mut(|index| {
+                    self.publish_delta(database, |index| {
                         index.delete_files_under_path(&old_path);
                     });
                 }
@@ -898,7 +903,7 @@ impl Daemon {
                 warn!("Could not remove file moved out of scope: {error:#}");
                 return false;
             }
-            self.ipc_state.with_memory_index_mut(|index| {
+            self.publish_delta(database, |index| {
                 index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
             });
         }
@@ -921,7 +926,7 @@ impl Daemon {
                     error!("Failed to move indexed path {}: {}", old_path, error);
                     return false;
                 }
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(database, |index| {
                     index.reconcile_moved_file(&old_path, path, &change.name, true, reference);
                 });
             }
@@ -969,7 +974,7 @@ impl Daemon {
         };
         match database.delete_files_by_mft_references(volume_id, &[reference]) {
             Ok(deleted) => {
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(database, |index| {
                     index.delete_files_by_mft_references(volume_id, &[reference]);
                 });
                 if deleted > 0 {
@@ -1025,7 +1030,7 @@ impl Daemon {
                     error!("Failed to remove deleted directory subtree {}: {}", path, error);
                     return false;
                 }
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(database, |index| {
                     index.delete_files_under_path(path);
                 });
             }
@@ -1046,7 +1051,7 @@ impl Daemon {
                     match database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope) {
                         Ok(outcome) => {
                             pruned_directories = outcome.pruned_directories;
-                            self.ipc_state.with_memory_index_mut(|index| {
+                            self.publish_delta(database, |index| {
                                 index.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope);
                             });
                         }
@@ -1117,11 +1122,16 @@ impl Daemon {
         let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
         entry.mft_reference = file_reference;
 
-        if let Err(error) = db.insert_file(&entry) {
-            error!("Failed to insert file {}: {}", path.display(), error);
-            return false;
+        match db.insert_file(&entry) {
+            Ok(assigned_id) => {
+                entry.id = Some(assigned_id);
+            }
+            Err(error) => {
+                error!("Failed to insert file {}: {}", path.display(), error);
+                return false;
+            }
         }
-        self.ipc_state.with_memory_index_mut(|index| {
+        self.publish_delta(db, |index| {
             index.upsert_file(&entry);
         });
 
@@ -1146,11 +1156,16 @@ impl Daemon {
                 };
                 let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
                 entry.mft_reference = file_reference;
-                if let Err(error) = db.insert_file(&entry) {
-                    error!("Failed to update modified file {}: {}", path.display(), error);
-                    return false;
+                match db.insert_file(&entry) {
+                    Ok(assigned_id) => {
+                        entry.id = Some(assigned_id);
+                    }
+                    Err(error) => {
+                        error!("Failed to update modified file {}: {}", path.display(), error);
+                        return false;
+                    }
                 }
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(db, |index| {
                     index.upsert_file(&entry);
                 });
                 true
@@ -1188,7 +1203,7 @@ impl Daemon {
                 );
                 return false;
             }
-            self.ipc_state.with_memory_index_mut(|index| {
+            self.publish_delta(db, |index| {
                 if is_directory {
                     index.delete_files_under_path(&from_str);
                 } else {
@@ -1210,7 +1225,7 @@ impl Daemon {
                     error!("Failed to delete old directory path {}: {}", from.display(), error);
                     return false;
                 }
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(db, |index| {
                     index.delete_files_under_path(&from_str);
                 });
             }
@@ -1219,7 +1234,7 @@ impl Daemon {
                 error!("Failed to delete old path {}: {}", from.display(), error);
                 return false;
             }
-            self.ipc_state.with_memory_index_mut(|index| {
+            self.publish_delta(db, |index| {
                 index.delete_file_by_path(&from_str);
             });
         }
@@ -1233,11 +1248,16 @@ impl Daemon {
             let mut entry = FileEntry::from_metadata(volume_id, to, &metadata);
             entry.mft_reference = file_reference;
 
-            if let Err(error) = db.insert_file(&entry) {
-                error!("Failed to insert renamed file {}: {}", to.display(), error);
-                return false;
+            match db.insert_file(&entry) {
+                Ok(assigned_id) => {
+                    entry.id = Some(assigned_id);
+                }
+                Err(error) => {
+                    error!("Failed to insert renamed file {}: {}", to.display(), error);
+                    return false;
+                }
             }
-            self.ipc_state.with_memory_index_mut(|index| {
+            self.publish_delta(db, |index| {
                 index.upsert_file(&entry);
             });
             if metadata.is_dir() && !self.index_directory_descendants(db, volume_id, to) {
@@ -1317,7 +1337,7 @@ impl Daemon {
             }
             return false;
         }
-        self.ipc_state.with_memory_index_mut(|index| {
+        self.publish_delta(db, |index| {
             index.upsert_files(&batch);
         });
         ok
@@ -1337,9 +1357,25 @@ impl Daemon {
     /// Reload the in-memory index from the database, if open.
     fn reload_memory_index(&self) -> Result<()> {
         if let Some(ref database) = self.database {
-            self.ipc_state.reload_memory_index(database)?;
+            let _ = self.ipc_state.reload_memory_index(database)?;
         }
         Ok(())
+    }
+
+    /// Publish a fresh snapshot whenever `database` holds a newer durable revision than the live memory index.
+    fn sync_memory_index_if_stale(&self) {
+        if let Some(ref database) = self.database
+            && let Err(error) = self.ipc_state.sync_if_stale(database)
+        {
+            warn!("Failed to synchronize in-memory index with database revision: {error:#}");
+        }
+    }
+
+    /// Publish an in-place delta after a durable write, falling back to a full snapshot reload on any revision gap.
+    fn publish_delta(&self, db: &Database, apply_delta: impl FnOnce(&mut filefind_common::MemoryIndex)) {
+        if let Err(error) = self.ipc_state.publish_delta_or_reload(db, apply_delta) {
+            warn!("Failed to publish in-memory index delta: {error:#}");
+        }
     }
 
     /// Build the path cache from the database for faster path resolution.
@@ -1476,7 +1512,7 @@ impl Daemon {
 
         match db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope) {
             Ok(outcome) => {
-                self.ipc_state.with_memory_index_mut(|index| {
+                self.publish_delta(db, |index| {
                     index.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope);
                 });
                 debug!(
@@ -1520,7 +1556,7 @@ impl Daemon {
             error!("Failed to delete {}: {}", path.display(), error);
             return false;
         }
-        self.ipc_state.with_memory_index_mut(|index| {
+        self.publish_delta(db, |index| {
             if is_directory {
                 index.delete_files_under_path(&path_str);
             } else {
@@ -1656,7 +1692,7 @@ mod tests {
             entry.mft_reference = Some(reference);
             database.insert_file(&entry).expect("insert entry");
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         let change = UsnChange {
             usn: 1,
             file_reference: 100,
@@ -1736,7 +1772,7 @@ mod tests {
             false,
         )
         .expect("queue changes");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         let moved_key = DirectoryCacheKey {
             drive_letter,
             mft_reference: 42,
@@ -1791,7 +1827,7 @@ mod tests {
                 .insert_file(&FileEntry::new(volume_id, name.into(), path.into(), name == "Old"))
                 .expect("insert entry");
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.path_cache.insert(
             DirectoryCacheKey {
                 drive_letter: 'C',
@@ -2235,7 +2271,7 @@ mod tests {
         let mut daemon = Daemon::new(config, options);
 
         let database = Database::open_in_memory().expect("Failed to create in-memory database");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Empty database => should scan
         let result = daemon.should_perform_initial_scan().expect("should not error");
@@ -2277,7 +2313,7 @@ mod tests {
         };
         database.insert_file(&entry).expect("Failed to insert file");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Database has data => should NOT scan
         let result = daemon.should_perform_initial_scan().expect("should not error");
@@ -2318,7 +2354,7 @@ mod tests {
         };
         database.insert_file(&dir_entry).expect("Failed to insert directory");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Has directories but no files => should NOT scan (total_files=0 but total_directories=1)
         let result = daemon.should_perform_initial_scan().expect("should not error");
@@ -2633,7 +2669,7 @@ mod tests {
         let mut directory = FileEntry::new(volume_id, "parent".into(), "C:\\parent".into(), true);
         directory.mft_reference = Some(123);
         database.insert_file(&directory).expect("insert parent");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         assert_eq!(
             daemon.resolve_usn_path_inner('C', 123, "new.txt").as_deref(),
@@ -2672,7 +2708,7 @@ mod tests {
                 ))
                 .expect("insert entry");
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         let mut directory = make_usn_change(0x0000_0100);
         directory.is_directory = true;
@@ -2826,7 +2862,7 @@ mod tests {
         let mut daemon = Daemon::new(config, options);
 
         let database = Database::open_in_memory().expect("Failed to create in-memory database");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Modified events are just logged, no database update
         daemon.handle_change_event(FileChangeEvent::Modified(PathBuf::from("C:\\test.txt")));
@@ -2867,7 +2903,7 @@ mod tests {
         };
         database.insert_file(&entry).expect("Failed to insert file");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Delete the file
         daemon.handle_change_event(FileChangeEvent::Deleted(PathBuf::from("C:\\deleteme.txt")));
@@ -2885,7 +2921,7 @@ mod tests {
         let mut daemon = Daemon::new(config, options);
 
         let database = Database::open_in_memory().expect("Failed to create in-memory database");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Deleting a file that doesn't exist should not panic
         daemon.handle_change_event(FileChangeEvent::Deleted(PathBuf::from("C:\\nonexistent.txt")));
@@ -2909,7 +2945,7 @@ mod tests {
             last_usn: None,
         };
         database.upsert_volume(&volume).expect("Failed to upsert volume");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Creating a file requires the file to exist on disk for metadata.
         // Use a temp file to test the Created event path.
@@ -2942,7 +2978,7 @@ mod tests {
             last_usn: None,
         };
         let volume_id = database.upsert_volume(&volume).expect("insert volume");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         daemon.handle_change_event_with_reference(FileChangeEvent::Created(file_path.clone()), Some(9876));
 
@@ -2991,7 +3027,7 @@ mod tests {
             last_usn: None,
         };
         let volume_id = database.upsert_volume(&volume).expect("Failed to upsert volume");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         let result = daemon.get_volume_id_for_path(Path::new("C:\\Users\\file.txt"));
         assert_eq!(result, Some(volume_id));
@@ -3015,7 +3051,7 @@ mod tests {
             last_usn: None,
         };
         database.upsert_volume(&volume).expect("Failed to upsert volume");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // D: drive is not indexed
         let result = daemon.get_volume_id_for_path(Path::new("D:\\test.txt"));
@@ -3040,7 +3076,7 @@ mod tests {
             last_usn: None,
         };
         let volume_id = database.upsert_volume(&volume).expect("Failed to upsert volume");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Lowercase c should match C:
         let result = daemon.get_volume_id_for_path(Path::new("c:\\test.txt"));
@@ -3079,7 +3115,7 @@ mod tests {
         };
         let d_id = database.upsert_volume(&vol_d).expect("Failed to upsert D:");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         assert_eq!(daemon.get_volume_id_for_path(Path::new("C:\\file.txt")), Some(c_id));
         assert_eq!(daemon.get_volume_id_for_path(Path::new("D:\\file.txt")), Some(d_id));
@@ -3108,7 +3144,7 @@ mod tests {
         let mut daemon = Daemon::new(config, options);
 
         let database = Database::open_in_memory().expect("Failed to create in-memory database");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         daemon.build_path_cache().expect("build_path_cache should succeed");
         assert!(daemon.path_cache.is_empty());
@@ -3178,7 +3214,7 @@ mod tests {
         };
         database.insert_file(&file).expect("Failed to insert file");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         daemon.build_path_cache().expect("build_path_cache should succeed");
 
@@ -3243,7 +3279,7 @@ mod tests {
         };
         database.insert_file(&dir).expect("Failed to insert directory");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         daemon.build_path_cache().expect("build_path_cache should succeed");
         assert!(daemon.path_cache.is_empty());
@@ -3519,7 +3555,7 @@ mod tests {
         };
         database.insert_file(&entry).expect("Failed to insert file");
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
 
         // Rename event - the old path should be deleted from the DB.
         // The new path won't be inserted because the file doesn't exist on disk,
@@ -3572,7 +3608,7 @@ mod tests {
                 })
                 .expect("insert entry");
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon
     }
 
@@ -3672,7 +3708,7 @@ mod tests {
                 mft_reference: None,
             })
             .expect("insert entry");
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().expect("build path cache");
 
         assert!(daemon.handle_change_event_with_reference(
@@ -3751,7 +3787,7 @@ mod tests {
             database.insert_file(entry).expect("Failed to insert directory");
         }
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().expect("build_path_cache should succeed");
 
         // Now resolve paths using the cache
@@ -3812,7 +3848,7 @@ mod test_multi_root_ownership {
             ))
             .unwrap();
 
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         assert_eq!(
@@ -3893,7 +3929,7 @@ mod test_watcher_event_reconciliation {
                 mft_reference: None,
             })
             .unwrap();
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         fs::write(&file_path, "much longer updated contents").unwrap();
@@ -3944,7 +3980,7 @@ mod test_watcher_event_reconciliation {
                 VolumeType::Local,
             ))
             .unwrap();
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         assert!(daemon.handle_change_event_with_reference(FileChangeEvent::Created(incoming.clone()), None));
@@ -3997,7 +4033,7 @@ mod test_watcher_event_reconciliation {
                 VolumeType::Local,
             ))
             .unwrap();
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         let (sender, receiver) = mpsc::channel(8);
@@ -4009,7 +4045,7 @@ mod test_watcher_event_reconciliation {
 
         // Sending a created event for an unindexed volume fails application and requests reconciliation.
         let mut orphan_daemon = Daemon::new(Config::default(), DaemonOptions::default());
-        orphan_daemon.database = Some(Database::open_in_memory().unwrap());
+        orphan_daemon.database = Some(Arc::new(Database::open_in_memory().unwrap()));
         let (orphan_tx, orphan_rx) = mpsc::channel(8);
         orphan_tx
             .try_send(FileChangeEvent::Created(PathBuf::from("/unindexed/file.txt")))
@@ -4076,7 +4112,7 @@ mod test_usn_journal_replay {
             entry.mft_reference = Some(seed.reference);
             database.insert_file(&entry).unwrap();
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         for seed in indexed.iter().filter(|seed| seed.is_directory).chain(cached) {
             daemon.path_cache.insert(
                 DirectoryCacheKey {
@@ -4346,7 +4382,7 @@ mod test_directory_rename_file_collision {
                 false,
             ))
             .unwrap();
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         assert!(daemon.handle_change_event_with_reference(
@@ -4441,7 +4477,7 @@ mod test_usn_drive_isolation {
         let mut entry = FileEntry::new(volume_c, "old.txt".to_string(), "C:\\old.txt".to_string(), false);
         entry.mft_reference = Some(42);
         database.insert_file(&entry).unwrap();
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         let failing_batch = DriveUsnBatch {
@@ -4522,7 +4558,7 @@ mod test_moved_directory_exclusions {
                 .insert_file(&FileEntry::new(volume_id, name, path.to_string(), is_dir))
                 .unwrap();
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         let applied = daemon.handle_change_event_with_reference(
@@ -4580,7 +4616,7 @@ mod test_moved_directory_exclusions {
             entry.mft_reference = Some(reference);
             database.insert_file(&entry).unwrap();
         }
-        daemon.database = Some(database);
+        daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
         let change = UsnChange {

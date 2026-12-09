@@ -177,6 +177,11 @@ impl MemoryIndex {
         self.generation
     }
 
+    /// Set the generation counter to a strictly monotonic published value.
+    pub const fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
     /// Remove all entries and volumes from this index.
     pub fn clear(&mut self) {
         self.volumes.clear();
