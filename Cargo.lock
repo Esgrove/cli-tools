@@ -844,6 +844,7 @@ dependencies = [
  "cli-tools-db",
  "cli-tools-version",
  "colored",
+ "console",
  "encoding_rs",
  "jiff",
  "regex",

@@ -4,20 +4,22 @@
 //! CSV and Excel reports with purchase data and statistics.
 
 mod config;
+mod terminal;
 
+use std::io;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 use cli_tools_visaparse::{
-    MerchantTotal, ReconciliationWarning, VisaItem, calculate_totals_for_each_name, cents_to_euros,
-    check_reconciliation, discover_xml_files, format_cents_finnish, parse_statement_file, report_paths, write_to_csv,
-    write_to_excel,
+    VisaItem, calculate_totals_for_each_name, compute_statistics, discover_xml_files, parse_statement_file,
+    report_paths, write_to_csv, write_to_excel,
 };
 use colored::Colorize;
 
 pub use crate::config::Config;
+use crate::terminal::{TerminalRenderOptions, detect_terminal_width, render_statistics};
 
 /// Command line arguments for visaparse.
 #[derive(Parser, Debug)]
@@ -47,6 +49,10 @@ pub struct VisaParseArgs {
     /// How many total sums to print with verbose output.
     #[arg(short, long)]
     pub number: Option<usize>,
+
+    /// Disable Unicode bar charts and sparklines in terminal output.
+    #[arg(short = 'G', long)]
+    pub no_charts: bool,
 
     /// Print verbose output.
     #[arg(short, long, global = true)]
@@ -135,14 +141,16 @@ fn run_default_parse(config: &Config) -> Result<()> {
         }
     );
 
-    let warnings = check_reconciliation(&statements_meta);
-    for warning in &warnings {
-        print_reconciliation_warning(warning);
-    }
+    let stats = compute_statistics(&items, &statements_meta, &config.rules, &[]);
+    let render_options = TerminalRenderOptions {
+        width: detect_terminal_width(),
+        show_charts: !config.no_charts,
+        top_merchants: config.number,
+        verbose: config.verbose,
+    };
+    render_statistics(&mut io::stdout().lock(), &stats, render_options)?;
 
     let totals = calculate_totals_for_each_name(&items);
-    print_statistics(&items, &totals, num_files, config.verbose, config.number);
-
     if !config.print {
         let (csv_path, workbook_path) = report_paths(&config.output_path);
         println!("{}", format!("Writing data to CSV:   {}", csv_path.display()).green());
@@ -166,70 +174,6 @@ fn run_default_parse(config: &Config) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Print one reconciliation warning in yellow.
-fn print_reconciliation_warning(warning: &ReconciliationWarning) {
-    match warning {
-        ReconciliationWarning::TotalMismatch {
-            source_path,
-            declared_cents,
-            parsed_cents,
-            difference_cents,
-            ..
-        } => {
-            cli_tools_common::print_yellow!(
-                "Warning: {source_path} declared {}€ vs parsed {}€ (diff {}€)",
-                format_cents_finnish(*declared_cents),
-                format_cents_finnish(*parsed_cents),
-                format_cents_finnish(*difference_cents),
-            );
-        }
-        ReconciliationWarning::DuplicateStatement {
-            source_path,
-            existing_path,
-            ..
-        } => {
-            cli_tools_common::print_yellow!("Warning: duplicate statement {source_path} matches {existing_path}");
-        }
-        ReconciliationWarning::MissingMonths { missing, .. } => {
-            let formatted: Vec<String> = missing.iter().map(ToString::to_string).collect();
-            cli_tools_common::print_yellow!("Warning: missing statement months: {}", formatted.join(", "));
-        }
-    }
-}
-
-/// Print basic summary statistics for the parsed items.
-fn print_statistics(items: &[VisaItem], totals: &[MerchantTotal], num_files: usize, verbose: bool, num_totals: usize) {
-    let total_cents: i64 = items.iter().map(|item| item.sum_cents).sum();
-    let count = items.len();
-    let total_euros = cents_to_euros(total_cents);
-    let average = if count > 0 { total_euros / count as f64 } else { 0.0 };
-
-    println!("Average items per file: {:.1}", count as f64 / num_files as f64);
-    println!("Total sum: {total_euros:.2}€");
-    println!("Average sum: {average:.2}€");
-    println!("Unique names: {}", totals.len());
-
-    if verbose {
-        let top_totals = totals.get(..num_totals).unwrap_or(totals);
-        let max_name_length = top_totals
-            .iter()
-            .map(|entry| entry.name.chars().count())
-            .max()
-            .unwrap_or(20)
-            + 1;
-
-        println!("\n{}", format!("Top {num_totals} totals:").bold());
-        for entry in top_totals {
-            println!(
-                "{:max_name_length$}    {:>7.2}€",
-                entry.name,
-                cents_to_euros(entry.sum_cents)
-            );
-        }
-    }
-    println!();
 }
 
 #[cfg(test)]

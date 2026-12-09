@@ -27,6 +27,9 @@ pub struct VisaParseConfig {
     /// Print verbose output.
     #[serde(default)]
     pub verbose: bool,
+    /// Disable Unicode bar charts and sparklines in terminal output.
+    #[serde(default)]
+    pub no_charts: bool,
     /// Name prefixes left out of the DJ sheet, replacing the built-in list when set.
     #[serde(default)]
     pub filter_prefixes: Option<Vec<String>>,
@@ -57,6 +60,8 @@ pub struct Config {
     pub number: usize,
     /// Print verbose output.
     pub verbose: bool,
+    /// Disable Unicode bar charts and sparklines in terminal output.
+    pub no_charts: bool,
     /// Normalization, categorization, and DJ filtering rules.
     pub rules: ProcessingRules,
 }
@@ -123,6 +128,7 @@ impl Config {
 
         let print = args.print || user_config.print;
         let verbose = args.verbose || user_config.verbose;
+        let no_charts = args.no_charts || user_config.no_charts;
         let number = args.number.or(user_config.number).unwrap_or(DEFAULT_NUM_TOTALS);
         let rules = user_config.processing_rules();
 
@@ -132,6 +138,7 @@ impl Config {
             print,
             number,
             verbose,
+            no_charts,
             rules,
         })
     }
@@ -180,6 +187,7 @@ Studio = ["BANDCAMP", "THOMANN"]
             output: None,
             print: true,
             number: Some(10),
+            no_charts: false,
             verbose: false,
         };
         let config = Config::from_args_and_config(&args, &user_config).expect("should resolve config");
