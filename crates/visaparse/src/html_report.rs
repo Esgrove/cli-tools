@@ -18,7 +18,7 @@ use crate::types::VisaItem;
 /// Base HTML document template embedded at compile time.
 const REPORT_TEMPLATE: &str = include_str!("html_report/template.html");
 
-/// Offline stylesheet adapting the Onyx Laser / Titanium-Quartz palette.
+/// Offline stylesheet with light and dark theme tokens.
 const REPORT_CSS: &str = include_str!("html_report/style.css");
 
 /// Interactive vanilla JS dashboard controller embedded at compile time.
