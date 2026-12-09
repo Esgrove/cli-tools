@@ -373,33 +373,55 @@ fn preserve_rust_executables(
             })
         }
         KeepExecutables::SameDir => {
-            let staging_dir = create_unique_staging_dir(project_root)?;
-            let mut relative_paths = Vec::with_capacity(executables.len());
-            for executable in &executables {
-                let staged = staging_dir.join(&executable.relative);
-                if let Some(parent) = staged.parent() {
-                    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
-                }
-                if fs::rename(&executable.source, &staged).is_err() {
-                    fs::copy(&executable.source, &staged).with_context(|| {
-                        format!(
-                            "Failed to stage {} to {}",
-                            executable.source.display(),
-                            staged.display()
-                        )
-                    })?;
-                }
-                relative_paths.push(executable.relative.clone());
-            }
+            let staged = stage_executables_for_same_dir(&executables, project_root, &target.path)?;
             Ok(PreservedExecutables {
                 count: executables.len(),
-                staged: Some(StagedExecutables {
-                    staging_dir,
-                    relative_paths,
-                }),
+                staged: Some(staged),
             })
         }
     }
+}
+
+/// Move `executables` into a temporary sibling directory and roll back any already-moved files on error.
+fn stage_executables_for_same_dir(
+    executables: &[DiscoveredExecutable],
+    project_root: &Path,
+    target_dir: &Path,
+) -> Result<StagedExecutables> {
+    let staging_dir = create_unique_staging_dir(project_root)?;
+    let mut staged = StagedExecutables {
+        staging_dir,
+        relative_paths: Vec::with_capacity(executables.len()),
+    };
+
+    let stage_result: Result<()> = (|| {
+        for executable in executables {
+            let destination = staged.staging_dir.join(&executable.relative);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            if fs::rename(&executable.source, &destination).is_err() {
+                fs::copy(&executable.source, &destination).with_context(|| {
+                    format!(
+                        "Failed to stage {} to {}",
+                        executable.source.display(),
+                        destination.display()
+                    )
+                })?;
+            }
+            staged.relative_paths.push(executable.relative.clone());
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = stage_result {
+        if let Err(rollback_error) = restore_staged_executables(&staged, target_dir) {
+            return Err(error.context(format!("Rollback also failed: {rollback_error}")));
+        }
+        return Err(error);
+    }
+
+    Ok(staged)
 }
 
 /// Move staged binaries back into `target_dir` at their original relative paths and remove the staging directory.
@@ -819,5 +841,70 @@ mod test_executor {
         assert_eq!(summary.cleaned_targets, 1);
         assert!(!tree.join("cache/link_dir").exists());
         assert!(external.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_dir_staging_failure_rolls_back_moved_executables_and_removes_staging_dir() {
+        let tree = TempTree::new();
+        let alpha = tree.file_with("proj/target/debug/alpha", b"#!/bin/sh\necho alpha\n");
+        let beta = tree.file_with("proj/target/release/beta", b"#!/bin/sh\necho beta\n");
+        let release_dir = tree.join("proj/target/release");
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&beta, fs::Permissions::from_mode(0o111)).unwrap();
+        fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let target = CleanTarget {
+            id: "samedir-rollback".to_owned(),
+            alias: Some("rust".to_owned()),
+            label: "samedir-rollback".to_owned(),
+            category: CleanTargetCategory::Rust,
+            scope: CleanTargetScope::Project,
+            path: tree.join("proj/target"),
+            project_root: Some(tree.join("proj")),
+            granularity: CleanGranularity::Whole,
+            days: 0,
+            keep_empty_dir: false,
+        };
+
+        let result = preserve_rust_executables(&target, KeepExecutables::SameDir);
+
+        fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&beta, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(result.is_err());
+        assert!(alpha.is_file(), "earlier moved executable should be restored");
+        assert!(beta.is_file(), "failing executable should still be in place");
+        let leftover_staging = fs::read_dir(tree.join("proj"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".xtask-clean-keep-"));
+        assert!(!leftover_staging, "temporary staging directory should be removed");
+    }
+
+    #[test]
+    fn stage_executables_for_same_dir_rolls_back_when_later_entry_fails() {
+        let tree = TempTree::new();
+        let first = tree.file_with("proj/target/debug/alpha", b"alpha");
+        let missing = tree.join("proj/target/release/missing");
+        let executables = vec![
+            DiscoveredExecutable {
+                source: first.clone(),
+                relative: PathBuf::from("debug/alpha"),
+            },
+            DiscoveredExecutable {
+                source: missing,
+                relative: PathBuf::from("release/missing"),
+            },
+        ];
+
+        let result = stage_executables_for_same_dir(&executables, &tree.join("proj"), &tree.join("proj/target"));
+        assert!(result.is_err());
+        assert!(first.is_file(), "earlier staged executable should be restored");
+        let leftover_staging = fs::read_dir(tree.join("proj"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".xtask-clean-keep-"));
+        assert!(!leftover_staging, "temporary staging directory should be removed");
     }
 }
