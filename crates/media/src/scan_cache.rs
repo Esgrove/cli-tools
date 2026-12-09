@@ -29,7 +29,6 @@ const COMPONENT_NAME: &str = "media_cache";
 /// Current schema version for `scanned_files` and `file_hashes` in `redb`.
 const SCHEMA_VERSION: u64 = 1;
 /// Legacy `vconvert` database filename checked during one-time migration.
-#[cfg(feature = "legacy-sqlite-import")]
 const LEGACY_VCONVERT_DB: &str = "vconvert.db";
 
 /// Shared `redb` table mapping file path strings to cached video probe metadata.
@@ -264,12 +263,16 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let database = store::open_at(path)?;
-        let legacy_paths = legacy_import_paths(path);
+        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
+        let database = store::open_at(&resolved.destination)?;
+        #[cfg(feature = "legacy-sqlite-import")]
+        let legacy_paths = resolved.legacy_sources;
+        #[cfg(not(feature = "legacy-sqlite-import"))]
+        let legacy_paths: Vec<PathBuf> = Vec::new();
         ensure_schema(&database, &legacy_paths)?;
         Ok(Self {
             backend: CacheBackend::ReadWrite(database),
-            db_path: Some(path.to_path_buf()),
+            db_path: Some(resolved.destination),
         })
     }
 
@@ -300,12 +303,13 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(database) = store::open_read_only_at(path)? else {
+        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
+        let Some(database) = store::open_read_only_at(&resolved.destination)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             backend: CacheBackend::ReadOnly(database),
-            db_path: Some(path.to_path_buf()),
+            db_path: Some(resolved.destination),
         }))
     }
 
@@ -893,22 +897,6 @@ pub fn mount_root_is_available(path: &Path) -> bool {
         return true;
     };
     matches!(mount_root.try_exists(), Ok(true))
-}
-
-/// Return legacy `SQLite` database paths to import from when opening `path`.
-#[cfg(feature = "legacy-sqlite-import")]
-fn legacy_import_paths(path: &Path) -> Vec<PathBuf> {
-    if path.file_name().and_then(|name| name.to_str()) == Some(store::DATABASE_FILENAME) {
-        legacy_sqlite::legacy_candidates(path, &[LEGACY_VCONVERT_DB])
-    } else {
-        Vec::new()
-    }
-}
-
-/// Return no legacy paths when `legacy-sqlite-import` is disabled.
-#[cfg(not(feature = "legacy-sqlite-import"))]
-const fn legacy_import_paths(_path: &Path) -> Vec<PathBuf> {
-    Vec::new()
 }
 
 /// Import `scanned_files` and `file_hashes` rows from a legacy `SQLite` file read-only.

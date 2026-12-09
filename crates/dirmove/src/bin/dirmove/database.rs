@@ -62,10 +62,9 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let database = store::open_at(path)?;
-        let legacy_paths =
-            legacy_sqlite::legacy_candidates(path, &[store::LEGACY_DATABASE_FILENAME, LEGACY_DIRMOVE_DB]);
-        ensure_schema(&database, &legacy_paths)?;
+        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_DIRMOVE_DB])?;
+        let database = store::open_at(&resolved.destination)?;
+        ensure_schema(&database, &resolved.legacy_sources)?;
         Ok(Self {
             backend: DatabaseBackend::ReadWrite(database),
         })
@@ -92,7 +91,8 @@ impl Database {
 
     /// Open an existing database in read-only mode without creating files or running migrations.
     fn open_read_only(path: &Path) -> Result<Option<Self>> {
-        let Some(database) = store::open_read_only_at(path)? else {
+        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_DIRMOVE_DB])?;
+        let Some(database) = store::open_read_only_at(&resolved.destination)? else {
             return Ok(None);
         };
         Ok(Some(Self {
