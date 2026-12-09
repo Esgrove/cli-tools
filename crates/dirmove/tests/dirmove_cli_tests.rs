@@ -866,3 +866,71 @@ fn refuses_moves_when_legacy_sqlite_lock_holder_is_active() {
         "no files should be moved when cutover guard rejects the run"
     );
 }
+
+#[test]
+fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names() {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+
+    let home = TempTree::new();
+    let db_dir = home.join(".local/share/cli-tools");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let legacy_path = db_dir.join("cli-tools.db");
+    let redb_path = db_dir.join("cli-tools.redb");
+
+    let connection = Connection::open(&legacy_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES ('dirmove_names', 1);
+             CREATE TABLE directory_names (normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL);
+             INSERT INTO directory_names VALUES ('showalpha', 'Show.Alpha');",
+        )
+        .unwrap();
+    drop(connection);
+
+    // Another component already created cli-tools.redb.
+    // Dirmove db list must still report pending migration.
+    let database = cli_tools_db::store::open_at(&redb_path).unwrap();
+    cli_tools_db::store::migrate_component(&database, "visaparse", 1, |_txn, _ver| Ok(())).unwrap();
+    drop(database);
+    let redb_bytes_before = std::fs::read(&redb_path).unwrap();
+
+    let list_before = dirmove_command(home.path())
+        .args(["db", "list"])
+        .output()
+        .expect("dirmove db list should run");
+    assert!(
+        !list_before.status.success(),
+        "dirmove db list should report pending migration instead of empty database"
+    );
+    let list_stderr = String::from_utf8_lossy(&list_before.stderr);
+    assert!(
+        list_stderr.contains("dirmove database migrate"),
+        "expected actionable migration command, got: {list_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&redb_path).unwrap(),
+        redb_bytes_before,
+        "dirmove db list must not mutate cli-tools.redb"
+    );
+
+    let migrate_output = dirmove_command(home.path())
+        .args(["db", "migrate"])
+        .output()
+        .expect("dirmove db migrate should run");
+    assert!(
+        migrate_output.status.success(),
+        "dirmove db migrate failed: {}",
+        String::from_utf8_lossy(&migrate_output.stderr)
+    );
+    let migrate_stdout = String::from_utf8_lossy(&migrate_output.stdout);
+    assert!(migrate_stdout.contains("1 directory name(s)"), "{migrate_stdout}");
+
+    let list_after = dirmove_command(home.path())
+        .args(["db", "list"])
+        .output()
+        .expect("dirmove db list should run after migration");
+    assert!(list_after.status.success(), "{list_after:?}");
+    let after_stdout = String::from_utf8_lossy(&list_after.stdout);
+    assert!(after_stdout.contains("Show.Alpha"), "{after_stdout}");
+}

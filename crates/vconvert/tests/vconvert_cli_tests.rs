@@ -677,3 +677,97 @@ fn log_dir_env_var_redirects_run_log_files() {
         "expected log file in custom log dir, got: {log_files:?}"
     );
 }
+
+#[test]
+fn show_db_and_list_extensions_report_pending_migration_and_migrate_db_runs_without_media_tools() {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+
+    let temp = TempDir::new().unwrap();
+    let legacy_db = temp.path().join("cli-tools.db");
+    let redb_path = temp.path().join("cli-tools.redb");
+    let empty_bin = temp.path().join("empty_bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+
+    let connection = Connection::open(&legacy_db).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES ('vconvert_pending', 1);
+             CREATE TABLE pending_files (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 full_path TEXT NOT NULL UNIQUE,
+                 extension TEXT NOT NULL,
+                 codec TEXT NOT NULL,
+                 bitrate_kbps INTEGER NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 duration REAL NOT NULL,
+                 width INTEGER NOT NULL,
+                 height INTEGER NOT NULL,
+                 frames_per_second REAL NOT NULL,
+                 action TEXT NOT NULL,
+                 created_time INTEGER NOT NULL DEFAULT 0,
+                 modified_time INTEGER NOT NULL DEFAULT 0,
+                 claimed_by TEXT,
+                 claimed_at INTEGER
+             );
+             INSERT INTO pending_files (
+                 full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, action, created_time, modified_time
+             ) VALUES (
+                 '/videos/pending.mkv', 'mkv', 'h264', 9000, 5000, 120.0, 1920, 1080, 24.0, 'convert', 0, 1700000000
+             );",
+        )
+        .unwrap();
+    drop(connection);
+
+    for flag in ["-S", "-E"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+            .arg(flag)
+            .env("CLI_TOOLS_CONFIG", "")
+            .env("CLI_TOOLS_DB", &redb_path)
+            .env("PATH", &empty_bin)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("vconvert should run");
+        assert!(
+            !output.status.success(),
+            "vconvert {flag} should report pending migration instead of empty database"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("vconvert --migrate-db"),
+            "expected actionable migration message for {flag}, got: {stderr}"
+        );
+        assert!(!redb_path.exists(), "vconvert {flag} must not create cli-tools.redb");
+    }
+
+    // Explicit migration succeeds even with an empty PATH (no ffmpeg/ffprobe needed).
+    let migrate = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        .arg("--migrate-db")
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CLI_TOOLS_DB", &redb_path)
+        .env("PATH", &empty_bin)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("vconvert --migrate-db should run");
+    assert!(
+        migrate.status.success(),
+        "vconvert --migrate-db failed: {}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    let migrate_stdout = String::from_utf8_lossy(&migrate.stdout);
+    assert!(migrate_stdout.contains("1 pending file(s)"), "{migrate_stdout}");
+    assert!(redb_path.is_file());
+
+    // After migration, -S displays the migrated entry cleanly.
+    let show_after = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        .arg("-S")
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CLI_TOOLS_DB", &redb_path)
+        .env("PATH", &empty_bin)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("vconvert -S should run after migration");
+    assert!(show_after.status.success(), "{show_after:?}");
+    let show_stdout = String::from_utf8_lossy(&show_after.stdout);
+    assert!(show_stdout.contains("pending.mkv"), "{show_stdout}");
+}

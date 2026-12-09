@@ -109,6 +109,9 @@ enum Command {
     /// Remove database entries for files/directories that no longer exist
     Prune,
 
+    /// Migrate a legacy SQLite index into filefind.redb without scanning or starting the daemon
+    Migrate,
+
     /// Generate shell completion scripts
     Completion {
         /// Shell to generate completion for
@@ -189,6 +192,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Reset { force }) => reset_database(&config.database_path(), force),
         Some(Command::Prune) => run_prune(&config),
+        Some(Command::Migrate) => commands::migrate_database(&config),
         Some(Command::Completion { .. }) => unreachable!("Handled above"),
         None => {
             // Default: show status.
@@ -1052,5 +1056,74 @@ mod test_reset_database_safety {
 
         assert!(!wal_path.exists(), "orphaned WAL sidecar should be deleted");
         assert!(!shm_path.exists(), "orphaned SHM sidecar should be deleted");
+    }
+}
+
+#[cfg(test)]
+mod test_migrate_and_pending_reporting {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+
+    use super::*;
+
+    fn create_legacy_filefind_sqlite(path: &Path) {
+        let connection = Connection::open(path).expect("create legacy filefind sqlite");
+        connection
+            .execute_batch(
+                "CREATE TABLE volumes (
+                     id INTEGER PRIMARY KEY,
+                     serial_number TEXT NOT NULL UNIQUE,
+                     label TEXT,
+                     mount_point TEXT NOT NULL,
+                     volume_type TEXT NOT NULL,
+                     is_online INTEGER NOT NULL DEFAULT 1,
+                     last_scan_time INTEGER,
+                     last_usn INTEGER
+                 );
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     volume_id INTEGER NOT NULL,
+                     parent_id INTEGER,
+                     name TEXT NOT NULL,
+                     full_path TEXT NOT NULL UNIQUE,
+                     is_directory INTEGER NOT NULL DEFAULT 0,
+                     size INTEGER NOT NULL DEFAULT 0,
+                     created_time INTEGER,
+                     modified_time INTEGER,
+                     mft_reference INTEGER
+                 );
+                 INSERT INTO volumes VALUES (1, 'SER-1', 'Data', '/data', 'local', 1, NULL, NULL);
+                 INSERT INTO files VALUES (1, 1, NULL, 'note.txt', '/data/note.txt', 0, 42, NULL, NULL, NULL);",
+            )
+            .expect("seed legacy filefind sqlite");
+    }
+
+    #[test]
+    fn stats_and_volumes_report_pending_migration_and_migrate_imports_without_scanning() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("filefind.db");
+        let redb_path = temp.path().join("filefind.redb");
+        create_legacy_filefind_sqlite(&legacy_path);
+
+        let mut config = Config::default();
+        config.daemon.database_path = Some(redb_path.clone());
+
+        let stats_error =
+            commands::show_stats(&config).expect_err("show_stats must report pending migration instead of missing DB");
+        assert!(stats_error.to_string().contains("filefindd migrate"), "{stats_error}");
+        assert!(!redb_path.exists(), "show_stats must not create filefind.redb");
+
+        let volumes_error = commands::list_volumes(&redb_path, false)
+            .expect_err("list_volumes must report pending migration instead of missing DB");
+        assert!(
+            volumes_error.to_string().contains("filefindd migrate"),
+            "{volumes_error}"
+        );
+        assert!(!redb_path.exists(), "list_volumes must not create filefind.redb");
+
+        commands::migrate_database(&config).expect("migrate_database should succeed");
+        assert!(redb_path.is_file(), "migrate_database should create filefind.redb");
+
+        commands::show_stats(&config).expect("show_stats should succeed after migration");
+        commands::list_volumes(&redb_path, false).expect("list_volumes should succeed after migration");
     }
 }

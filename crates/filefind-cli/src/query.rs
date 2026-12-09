@@ -242,8 +242,13 @@ impl QueryBackend<'_> {
             return Ok(database);
         }
 
-        if !self.database_path.exists() {
-            print_error!("Database not found at: {}", self.database_path.display());
+        if let Some(pending) = Database::pending_migration(&self.database_path)? {
+            bail!("{}", pending.format_message("filefind", "filefindd migrate"));
+        }
+
+        let resolved = Database::resolve_paths(&self.database_path)?;
+        if !resolved.destination.exists() {
+            print_error!("Database not found at: {}", resolved.destination.display());
             bail!("Run the filefind daemon first to build the index");
         }
 
@@ -251,7 +256,7 @@ impl QueryBackend<'_> {
             print_yellow!("Could not apply a queued filefind index change: {warning}");
         }
 
-        let database = Database::open(&self.database_path)?;
+        let database = Database::open(&resolved.destination)?;
         Ok(self.database.get_or_init(|| database))
     }
 }

@@ -61,6 +61,18 @@ pub struct ResolvedDatabasePaths {
     pub redirected_from_legacy: bool,
 }
 
+/// Description of unmigrated legacy `SQLite` state for a single database component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMigrationInfo {
+    /// Target `redb` database path that will receive the migrated component.
+    pub destination: PathBuf,
+    /// Authoritative legacy `SQLite` database files holding unmigrated state for the component.
+    pub legacy_sources: Vec<PathBuf>,
+    /// True when `destination` already exists (for example created by another migrated component),
+    /// false when `destination` has not been created yet.
+    pub destination_exists: bool,
+}
+
 /// Detected on-disk storage format of a database path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseFileFormat {
@@ -83,6 +95,24 @@ pub enum OptionalDatabasePath {
     Path(PathBuf),
     /// Default unified database is disabled by an empty `CLI_TOOLS_DB` override or unisolated test context.
     Disabled,
+}
+
+impl PendingMigrationInfo {
+    /// Format an actionable error message explaining that legacy `SQLite` state has not been migrated yet.
+    #[must_use]
+    pub fn format_message(&self, component_label: &str, migrate_command: &str) -> String {
+        let sources = self
+            .legacy_sources
+            .iter()
+            .map(|path| format!("'{}'", path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Legacy SQLite data for {component_label} in {sources} has not been migrated to '{}' yet. \
+             Stop any running v14 tools and run '{migrate_command}' to migrate.",
+            self.destination.display()
+        )
+    }
 }
 
 /// Inspect the on-disk format of `path` without modifying it.
@@ -177,6 +207,77 @@ pub fn resolve_unified_database_paths(
         }
     }
     resolve_database_paths(requested, DATABASE_FILENAME, &default_legacy)
+}
+
+/// Inspect whether `component` still has unmigrated legacy `SQLite` state without creating or mutating any files.
+///
+/// Returns `Ok(Some(PendingMigrationInfo))` when `component` has not been migrated into `redb`
+/// yet (either because the `redb` file does not exist
+/// or because `component` is still at schema version 0 in an existing `redb` file created by another component)
+/// and an authoritative legacy `SQLite` source holds state for `component`.
+///
+/// # Errors
+/// Returns an error if database paths cannot be resolved or inspected.
+pub fn pending_component_migration(
+    requested: &Path,
+    default_redb_filename: &str,
+    default_legacy_filenames: &[&str],
+    component: &str,
+    legacy_tables: &[&str],
+) -> Result<Option<PendingMigrationInfo>> {
+    let resolved = resolve_database_paths(requested, default_redb_filename, default_legacy_filenames)?;
+    if resolved.legacy_sources.is_empty() {
+        return Ok(None);
+    }
+
+    let destination_exists = if let Some(database) = open_read_only_at(&resolved.destination)? {
+        if current_component_version(&database, component)? >= 1 {
+            return Ok(None);
+        }
+        true
+    } else {
+        false
+    };
+
+    #[cfg(feature = "legacy-sqlite-import")]
+    let legacy_sources =
+        crate::legacy_sqlite::select_authoritative_legacy_sources(&resolved.legacy_sources, component, legacy_tables)?;
+    #[cfg(not(feature = "legacy-sqlite-import"))]
+    let legacy_sources = {
+        let _ = legacy_tables;
+        resolved.legacy_sources
+    };
+
+    if legacy_sources.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(PendingMigrationInfo {
+        destination: resolved.destination,
+        legacy_sources,
+        destination_exists,
+    }))
+}
+
+/// Inspect whether a unified `cli-tools.redb` component still has unmigrated legacy `SQLite` state
+/// without creating or mutating any files.
+///
+/// # Errors
+/// Returns an error if database paths cannot be resolved or inspected.
+pub fn pending_unified_component_migration(
+    requested: &Path,
+    extra_legacy_filenames: &[&str],
+    component: &str,
+    legacy_tables: &[&str],
+) -> Result<Option<PendingMigrationInfo>> {
+    let mut default_legacy = Vec::with_capacity(1 + extra_legacy_filenames.len());
+    default_legacy.push(LEGACY_DATABASE_FILENAME);
+    for &filename in extra_legacy_filenames {
+        if filename != LEGACY_DATABASE_FILENAME && !default_legacy.contains(&filename) {
+            default_legacy.push(filename);
+        }
+    }
+    pending_component_migration(requested, DATABASE_FILENAME, &default_legacy, component, legacy_tables)
 }
 
 /// Resolve the path to the unified `cli-tools.redb` file.
@@ -1110,5 +1211,76 @@ mod test_store_path_resolution {
         assert!(second.redirected_from_legacy);
         assert!(open_read_only_at(&second.destination).unwrap().is_some());
         assert_eq!(fs::read(&sqlite_source).unwrap(), source_bytes);
+    }
+}
+
+#[cfg(all(test, feature = "legacy-sqlite-import"))]
+mod test_pending_component_migration {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::legacy_sqlite::rusqlite::Connection;
+
+    #[test]
+    fn distinguishes_pending_migration_when_redb_missing_or_partial() {
+        let directory = TempDir::new().unwrap();
+        let redb_path = directory.path().join(DATABASE_FILENAME);
+        let legacy_path = directory.path().join(LEGACY_DATABASE_FILENAME);
+
+        // No legacy SQLite file -> nothing pending.
+        assert!(
+            pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
+                .unwrap()
+                .is_none()
+        );
+
+        // Legacy SQLite has dirmove_names -> pending when redb does not exist, and redb is NOT created.
+        let connection = Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES ('dirmove_names', 1);
+                 CREATE TABLE directory_names (normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL);
+                 INSERT INTO directory_names VALUES ('alpha', 'Alpha');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let pending = pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
+            .unwrap()
+            .expect("dirmove_names should be pending before migration");
+        assert!(!pending.destination_exists);
+        assert_eq!(pending.destination, redb_path);
+        assert_eq!(pending.legacy_sources, vec![legacy_path.clone()]);
+        assert!(!redb_path.exists(), "read-only check must not create redb file");
+
+        // Another component has no legacy state in cli-tools.db -> not pending.
+        assert!(
+            pending_unified_component_migration(&redb_path, &[], "visaparse", &["visa_statements", "visa_items"])
+                .unwrap()
+                .is_none()
+        );
+
+        // Another component creates cli-tools.redb -> dirmove_names is STILL pending (destination_exists == true).
+        let database = open_at(&redb_path).unwrap();
+        migrate_component(&database, "visaparse", 1, |_txn, _ver| Ok(())).unwrap();
+        drop(database);
+
+        let partial = pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
+            .unwrap()
+            .expect("dirmove_names must remain pending when another component created cli-tools.redb");
+        assert!(partial.destination_exists);
+        assert_eq!(partial.legacy_sources, vec![legacy_path]);
+
+        // Once dirmove_names migrates, it is no longer pending.
+        let database = open_at(&redb_path).unwrap();
+        migrate_component(&database, "dirmove_names", 1, |_txn, _ver| Ok(())).unwrap();
+        drop(database);
+
+        assert!(
+            pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
+                .unwrap()
+                .is_none()
+        );
     }
 }

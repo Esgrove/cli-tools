@@ -3,6 +3,8 @@
 //! Defines the sort order argument and the database modes,
 //! and implements the database commands that print the database contents.
 
+use std::path::Path;
+
 use anyhow::Result;
 use clap::ValueEnum;
 use cli_tools_vconvert::{Database, HardwareEncoder, PendingAction, SortOrder};
@@ -58,6 +60,8 @@ pub enum DatabaseMode {
     ListExtensions,
     /// Remove stale entries from the scan cache.
     CleanScanCache,
+    /// Migrate legacy `SQLite` tables into `cli-tools.redb` without scanning or converting.
+    Migrate,
 }
 
 impl From<EncoderArgument> for HardwareEncoder {
@@ -122,6 +126,26 @@ pub fn clean_scan_cache(database: &mut Database, verbose: bool) -> Result<()> {
 pub fn clear_database(database: &Database) -> Result<()> {
     let cleared = database.clear()?;
     println!("{}", format!("Cleared {cleared} entries from database").green());
+    Ok(())
+}
+
+/// Report the `vconvert` database contents after ensuring legacy `SQLite` tables have migrated.
+pub fn migrate_database(database: &Database) -> Result<()> {
+    let stats = database.get_stats()?;
+    let scanned_files = database.scanned_file_count()?;
+    let file_hashes = database.file_hash_count()?;
+    let path = database.db_path().map_or_else(Database::path, Path::to_path_buf);
+    println!(
+        "{}",
+        format!(
+            "Database ready at {}: {} pending file(s), {} cached scan(s), {} file hash(es)",
+            path.display(),
+            stats.total_files,
+            scanned_files,
+            file_hashes
+        )
+        .green()
+    );
     Ok(())
 }
 
