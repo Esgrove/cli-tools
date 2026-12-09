@@ -29,6 +29,7 @@ The other filefind crates have their own `AGENTS.md`:
 - `ipc.rs` - Daemon IPC client and protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
 - `types.rs` - File entries, volumes, and file change events
+- `walk.rs` - Parallel directory walker behind the `walk` feature, with a replaceable `DirectoryReader`
 
 ## Database
 
@@ -47,6 +48,18 @@ The other filefind crates have their own `AGENTS.md`:
   rebases a directory subtree (even without an indexed parent row), updates volume ownership,
   and preserves valid same-volume MFT references in one transaction.
 - The CLI and the daemon open the database directly. WAL mode lets the CLI write while the daemon runs.
+- Every connection gets a 512 MB page cache, which fills only as pages are used.
+  Scan writes into the seven file indexes run about four times faster than with a cache that keeps evicting them.
+- A clean scan drops the secondary file indexes with `drop_secondary_file_indexes()` while it rewrites the volumes,
+  and recreates them once with `create_secondary_file_indexes()`.
+  Every database open creates missing secondary indexes, so an interrupted scan never leaves them dropped.
+
+## Directory walking
+
+- `walk_directory` reads each subdirectory on a dedicated 32 thread pool as soon as its parent has been listed,
+  so a slow directory on a network share holds back nothing but its own subtree.
+- Entry metadata comes from the directory listing, which on Windows needs no extra file system call per entry.
+- An unreadable subdirectory or entry is skipped with a warning, while an unreadable root fails the walk.
 
 ## IPC
 
