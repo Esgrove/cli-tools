@@ -1192,6 +1192,13 @@ fn normalize_prefix_for_match(prefix: &str) -> String {
     if lower == "/" {
         return lower;
     }
+    if crate::scope::is_unix_path_key(&lower) {
+        let trimmed = lower.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return "/".to_string();
+        }
+        return trimmed.to_string();
+    }
     let trimmed = lower.trim_end_matches(['\\', '/']);
     if matches!(trimmed.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
         return format!("{trimmed}\\");
@@ -1203,6 +1210,14 @@ fn normalize_prefix_for_match(prefix: &str) -> String {
 fn path_has_prefix_boundary(lower_path: &str, lower_prefix: &str) -> bool {
     if lower_prefix == "/" {
         return lower_path.starts_with('/');
+    }
+    if crate::scope::is_unix_path_key(lower_prefix) {
+        if lower_path == lower_prefix {
+            return true;
+        }
+        return lower_path
+            .strip_prefix(lower_prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
     }
     if let Some(stem) = lower_prefix.strip_suffix('\\') {
         let alternate = format!("{stem}/");
@@ -1313,6 +1328,18 @@ const fn age_bucket_index(modified_unix: Option<i64>, now_unix: i64) -> usize {
 
 /// Extract a concise display name from a directory path.
 fn display_name_for_path(path: &str) -> String {
+    if crate::scope::is_unix_path_key(path) {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return "/".to_string();
+        }
+        return trimmed
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or(path)
+            .to_string();
+    }
     let trimmed = path.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return "/".to_string();

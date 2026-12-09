@@ -445,6 +445,12 @@ pub fn is_windows_style_path(path: &str) -> bool {
     path.starts_with(r"\\") || extract_drive_letter_from_str(path).is_some()
 }
 
+/// Return whether `path` is a Unix-style absolute path where `\` is a literal filename character.
+#[must_use]
+pub fn is_unix_path_key(path: &str) -> bool {
+    path.starts_with('/') && !is_windows_style_path(path)
+}
+
 /// Return whether `path` equals `root` or lies strictly inside it on a component boundary.
 ///
 /// Windows-style roots compare case-insensitively and treat `/` and `\` equivalently.

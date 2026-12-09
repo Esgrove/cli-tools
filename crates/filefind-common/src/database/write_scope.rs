@@ -652,7 +652,7 @@ impl DatabaseWriteSession {
 
 /// Return whether `path` is a Unix path key whose only directory separator is `/`.
 pub(super) fn is_unix_path_key(path: &str) -> bool {
-    path.starts_with('/') && !crate::scope::is_windows_style_path(path)
+    crate::scope::is_unix_path_key(path)
 }
 
 /// Return the backslash spelling of a Windows path, avoiding allocation when already using backslashes.
