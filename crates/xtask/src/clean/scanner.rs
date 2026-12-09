@@ -90,6 +90,28 @@ struct SubtreeStats {
     newest_modified: Option<SystemTime>,
 }
 
+/// Resolved age filter threshold for one scan target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgeCutoff {
+    /// Age filtering is disabled (`days == 0`).
+    Disabled,
+    /// Entries modified at or before this timestamp are eligible for cleanup.
+    At(SystemTime),
+    /// The requested age window underflowed representable timestamps, so all entries are kept.
+    BeforeEpoch,
+}
+
+impl AgeCutoff {
+    /// Return whether an entry with modification time `modified` is eligible for cleanup.
+    fn is_stale(self, modified: Option<SystemTime>) -> bool {
+        match self {
+            Self::Disabled => true,
+            Self::At(cutoff) => modified.is_none_or(|timestamp| timestamp <= cutoff),
+            Self::BeforeEpoch => false,
+        }
+    }
+}
+
 /// Scan `targets` in parallel using `rayon`, applying `days`, `min_size`, and warning thresholds.
 #[must_use]
 pub fn scan_targets(
@@ -174,14 +196,12 @@ fn scan_single_target(target: CleanTarget, min_size: u64, now: SystemTime) -> Sc
 }
 
 /// Measure a whole directory target and apply age and size filters to the entire directory.
-fn scan_whole_target(target: CleanTarget, min_size: u64, cutoff: Option<SystemTime>) -> ScannedTarget {
+fn scan_whole_target(target: CleanTarget, min_size: u64, cutoff: AgeCutoff) -> ScannedTarget {
     let stats = measure_subtree(&target.path);
     if stats.files == 0 && stats.bytes == 0 {
         return skipped_scan(target, 0, 0, stats.newest_modified, SkipReason::Empty);
     }
-    if let Some(cutoff) = cutoff
-        && stats.newest_modified.is_some_and(|modified| modified > cutoff)
-    {
+    if !cutoff.is_stale(stats.newest_modified) {
         let days = target.days;
         return skipped_scan(
             target,
@@ -218,7 +238,7 @@ fn scan_whole_target(target: CleanTarget, min_size: u64, cutoff: Option<SystemTi
 }
 
 /// Measure each immediate child of `target` independently so recent children stay intact.
-fn scan_children_target(target: CleanTarget, min_size: u64, cutoff: Option<SystemTime>) -> ScannedTarget {
+fn scan_children_target(target: CleanTarget, min_size: u64, cutoff: AgeCutoff) -> ScannedTarget {
     let read_dir = match fs::read_dir(&target.path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -262,8 +282,7 @@ fn scan_children_target(target: CleanTarget, min_size: u64, cutoff: Option<Syste
         total_files = total_files.saturating_add(child_stats.files);
         newest_modified = max_time(newest_modified, child_stats.newest_modified);
 
-        let is_stale = cutoff.is_none_or(|cutoff| child_stats.newest_modified.is_none_or(|mtime| mtime <= cutoff));
-        if is_stale {
+        if cutoff.is_stale(child_stats.newest_modified) {
             reclaimable_bytes = reclaimable_bytes.saturating_add(child_stats.bytes);
             reclaimable_files = reclaimable_files.saturating_add(child_stats.files);
             reclaimable_entries.push(ReclaimableEntry {
@@ -316,7 +335,7 @@ fn scan_children_target(target: CleanTarget, min_size: u64, cutoff: Option<Syste
 }
 
 /// Walk files inside sharded caches such as `go-build` or `ccache`, selecting files older than `cutoff`.
-fn scan_files_target(target: CleanTarget, min_size: u64, cutoff: Option<SystemTime>) -> ScannedTarget {
+fn scan_files_target(target: CleanTarget, min_size: u64, cutoff: AgeCutoff) -> ScannedTarget {
     let mut total_bytes = 0_u64;
     let mut total_files = 0_u64;
     let mut reclaimable_bytes = 0_u64;
@@ -343,8 +362,7 @@ fn scan_files_target(target: CleanTarget, min_size: u64, cutoff: Option<SystemTi
         total_files = total_files.saturating_add(1);
         newest_modified = max_time(newest_modified, modified);
 
-        let is_stale = cutoff.is_none_or(|cutoff| modified.is_none_or(|mtime| mtime <= cutoff));
-        if is_stale {
+        if cutoff.is_stale(modified) {
             reclaimable_bytes = reclaimable_bytes.saturating_add(bytes);
             reclaimable_files = reclaimable_files.saturating_add(1);
             reclaimable_entries.push(ReclaimableEntry {
@@ -456,12 +474,16 @@ fn evaluate_warnings(entries: &[ScannedTarget], reclaimable_bytes: u64, options:
     warnings
 }
 
-/// Compute the cutoff timestamp for `days`, or `None` when `days == 0`.
-fn age_cutoff(days: u64, now: SystemTime) -> Option<SystemTime> {
+/// Compute the age cutoff for `days`, failing closed when subtracting the window underflows `SystemTime`.
+fn age_cutoff(days: u64, now: SystemTime) -> AgeCutoff {
     if days == 0 {
-        return None;
+        return AgeCutoff::Disabled;
     }
-    now.checked_sub(Duration::from_secs(days.saturating_mul(SECONDS_PER_DAY)))
+    let Some(seconds) = days.checked_mul(SECONDS_PER_DAY) else {
+        return AgeCutoff::BeforeEpoch;
+    };
+    now.checked_sub(Duration::from_secs(seconds))
+        .map_or(AgeCutoff::BeforeEpoch, AgeCutoff::At)
 }
 
 /// Return the later of two optional [`SystemTime`] values.
@@ -640,5 +662,31 @@ mod test_scanner {
 
         assert_eq!(report.entries.len(), 1);
         assert!(report.entries[0].total_bytes < 1000);
+    }
+
+    #[test]
+    fn huge_days_value_fails_closed_for_all_granularities() {
+        let now = SystemTime::now();
+        let tree = TempTree::new();
+        tree.file_with("whole/debug/fresh.bin", vec![b'a'; 1024]);
+        tree.file_with("children/entry/fresh.bin", vec![b'b'; 1024]);
+        tree.file_with("files/aa/fresh.bin", vec![b'c'; 1024]);
+
+        let targets = vec![
+            make_target(tree.join("whole"), CleanGranularity::Whole, u64::MAX),
+            make_target(tree.join("children"), CleanGranularity::Children, u64::MAX),
+            make_target(tree.join("files"), CleanGranularity::Files, u64::MAX),
+        ];
+        let report = scan_targets(targets, Vec::new(), &default_options(0, None, None), now);
+
+        assert_eq!(report.entries, [] as [ScannedTarget; 0]);
+        assert_eq!(report.reclaimable_bytes, 0);
+        assert_eq!(report.skipped.len(), 3);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .all(|item| matches!(item.reason, SkipReason::NewerThanDays { days: u64::MAX }))
+        );
     }
 }
