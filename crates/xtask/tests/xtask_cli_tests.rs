@@ -574,6 +574,8 @@ fn list_without_names_shows_every_group_and_the_ungrouped_tasks() {
         headers,
         [
             "test (2 tasks, default):",
+            "cache-check (1 task):",
+            "cache-clean (1 task):",
             "install (2 tasks):",
             "Ungrouped tasks (1 task):"
         ],
@@ -644,8 +646,10 @@ fn help_lists_the_task_groups() {
     let text = stdout(&output);
     assert!(output.status.success());
     assert!(text.contains("Task groups:"), "{text}");
-    assert!(text.contains("install  Build and install the binaries"), "{text}");
-    assert!(text.contains("test     (default)"), "{text}");
+    assert!(text.contains("cache-check  Check project and cache sizes"), "{text}");
+    assert!(text.contains("cache-clean  Clean stale build artifacts"), "{text}");
+    assert!(text.contains("install      Build and install the binaries"), "{text}");
+    assert!(text.contains("test         (default)"), "{text}");
 }
 
 #[test]
@@ -655,7 +659,10 @@ fn unknown_name_lists_groups_and_tasks() {
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
-    assert!(error.contains("Groups: install, test"), "{error}");
+    assert!(
+        error.contains("Groups: cache-check, cache-clean, install, test"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -948,4 +955,166 @@ fn failed_bump_commit_rerun_hint_commits_once_without_rebumping_or_taking_unrela
         .trim()
         .to_owned();
     assert_eq!(staged, "notes.txt", "unrelated staged work must remain staged");
+}
+
+fn run_xtask_clean(directory: &Path, config_path: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["--color", "never", "clean"])
+        .args(args)
+        .current_dir(directory)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CLI_TOOLS_CONFIG", config_path)
+        .env("HOME", directory)
+        .output()
+        .expect("xtask clean should start")
+}
+
+#[test]
+fn clean_dryrun_reports_sizes_and_quiet_only_prints_warnings() {
+    let tree = TempTree::with_entries(&[".git/"]);
+    tree.file_with("Cargo.toml", "[package]\nname = 'demo'\nversion = '0.1.0'\n");
+    tree.file_with("target/debug/artifact.bin", vec![b'x'; 4096]);
+
+    let dryrun = run_xtask_clean(tree.path(), "", &["-d", "-p", "-w", "2KB"]);
+    let text = stdout(&dryrun);
+    assert!(
+        dryrun.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&dryrun.stderr)
+    );
+    assert!(text.contains("Project build directories:"), "{text}");
+    assert!(text.contains("Dry run: no files were deleted."), "{text}");
+    assert!(text.contains("Warning: Reclaimable cache size"), "{text}");
+    assert!(tree.join("target/debug/artifact.bin").exists());
+
+    let quiet_warn = run_xtask_clean(tree.path(), "", &["-d", "-p", "-q", "-w", "2KB"]);
+    let quiet_warn_text = stdout(&quiet_warn);
+    assert!(quiet_warn.status.success());
+    assert!(quiet_warn_text.starts_with("Warning:"), "{quiet_warn_text}");
+    assert!(!quiet_warn_text.contains("Project build directories:"));
+
+    let quiet_ok = run_xtask_clean(tree.path(), "", &["-d", "-p", "-q", "-w", "10MB"]);
+    assert!(quiet_ok.status.success());
+    assert_eq!(stdout(&quiet_ok), "");
+}
+
+#[test]
+fn clean_refuses_non_tty_without_force_and_deletes_with_force() {
+    let tree = TempTree::with_entries(&[".git/"]);
+    tree.file_with("Cargo.toml", "[package]\nname = 'demo'\nversion = '0.1.0'\n");
+    tree.file_with("target/debug/artifact.bin", vec![b'x'; 2048]);
+
+    let refused = run_xtask_clean(tree.path(), "", &["-p"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(tree.join("target/debug/artifact.bin").exists());
+
+    let cleaned = run_xtask_clean(tree.path(), "", &["-p", "-f"]);
+    let text = stdout(&cleaned);
+    assert!(
+        cleaned.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(text.contains("Freed"), "{text}");
+    assert!(!tree.join("target").exists());
+}
+
+#[test]
+fn clean_works_outside_any_repository_or_cargo_project() {
+    let tree = TempTree::new();
+    tree.file_with("rust-proj/Cargo.toml", "[package]\nname = 'r'\n");
+    tree.file_with("rust-proj/target/release/bin", vec![b'r'; 2000]);
+    tree.file_with("cpp-proj/CMakeLists.txt", "project(cpp)\n");
+    tree.file_with("cpp-proj/build/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Release\n");
+    tree.file_with("cpp-proj/build/app.o", vec![b'c'; 1500]);
+
+    let output = run_xtask_clean(tree.path(), "", &["-d", "-p"]);
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("rust-proj/target"), "{text}");
+    assert!(text.contains("cpp-proj/build"), "{text}");
+
+    let delete = run_xtask_clean(tree.path(), "", &["-p", "-f"]);
+    assert!(delete.status.success());
+    assert!(!tree.join("rust-proj/target").exists());
+    assert!(!tree.join("cpp-proj/build").exists());
+    assert!(tree.join("cpp-proj/CMakeLists.txt").exists());
+}
+
+#[test]
+fn clean_reads_user_config_custom_paths_and_thresholds() {
+    let tree = TempTree::new();
+    let custom_dir = tree.join("custom-cache");
+    tree.file_with("custom-cache/blob.dat", vec![b'z'; 3000]);
+    let config_file = tree.file_with(
+        "user-config.toml",
+        format!(
+            "[xtask.clean]\nwarn_size = \"1KB\"\n[[xtask.clean.paths]]\nname = \"Extra Cache\"\npath = \"{}\"\n",
+            cli_tools_common::path_to_slash_string(&custom_dir)
+        ),
+    );
+
+    let output = run_xtask_clean(
+        tree.path(),
+        &config_file.to_string_lossy(),
+        &["-d", "-g", "-t", "extra-cache"],
+    );
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("Extra Cache"), "{text}");
+    assert!(text.contains("Warning: Reclaimable cache size"), "{text}");
+}
+
+#[test]
+fn cache_check_and_cache_clean_builtins_work_as_xtask_groups() {
+    let tree = repository_with_tasks(
+        r#"
+[clean]
+warn_size = "1KB"
+include_global = false
+
+[[clean.paths]]
+name = "Local Scratch"
+path = "scratch-cache"
+"#,
+    );
+    tree.file_with("scratch-cache/temp.bin", vec![b'a'; 4096]);
+
+    let check = run_xtask(tree.path(), &["cache-check"]);
+    let check_text = stdout(&check);
+    assert!(
+        check.status.success(),
+        "{check_text}\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(check_text.contains("PASS  clean-cache-check"), "{check_text}");
+    assert!(check_text.contains("Warning: Reclaimable cache size"), "{check_text}");
+    assert!(tree.join("scratch-cache/temp.bin").exists());
+
+    let dry_clean = run_xtask(tree.path(), &["--dryrun", "cache-clean"]);
+    assert!(dry_clean.status.success());
+    assert!(tree.join("scratch-cache/temp.bin").exists());
+
+    let clean = run_xtask(tree.path(), &["cache-clean"]);
+    let clean_text = stdout(&clean);
+    assert!(
+        clean.status.success(),
+        "{clean_text}\n{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert!(clean_text.contains("PASS  clean-cache-clean"), "{clean_text}");
+    assert!(clean_text.contains("Note:   Freed"), "{clean_text}");
+    assert!(!tree.join("scratch-cache").exists());
 }

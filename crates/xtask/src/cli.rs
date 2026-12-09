@@ -12,18 +12,21 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::builder::styling::Style;
 use clap::{Arg, ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use cli_tools_common::{CompletionArgs, path_to_slash_string};
+use cli_tools_common::{CompletionArgs, parse_size, path_to_slash_string};
 use serde::Deserialize;
 
-use crate::clean::UserCleanConfig;
+use crate::clean::{CliCleanOverrides, UserCleanConfig};
 use crate::config::{GroupConfig, TaskFile, TaskFileLocation};
 use crate::help::heading;
 use crate::process::shell_quote;
 use crate::selection::SelectedNames;
 
-/// Generic command line arguments shared by every project.
-/// Built-in short options that take a value, so the rest of a group of short flags after one of them is that value.
+/// Built-in short options on the root command that take a value,
+/// so the rest of a group of short flags after one of them is that value.
 const SHORT_OPTIONS_WITH_VALUES: &[char] = &['j', 'S', 'C', 'O', 'K', 'T'];
+
+/// Short options on the `clean` subcommand that take a value.
+const CLEAN_SHORT_OPTIONS_WITH_VALUES: &[char] = &['a', 's', 'w', 't', 'x'];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -66,20 +69,64 @@ pub struct Args {
     pub output: Option<OutputMode>,
 
     /// When to use ANSI colors
-    #[arg(short = 'K', long, value_enum)]
+    #[arg(short = 'K', long, value_enum, global = true)]
     pub color: Option<ColorMode>,
 
     /// Live output lines shown per running task in rich mode, 0 for a spinner only
     #[arg(short = 'T', long, value_name = "N")]
     pub tail_lines: Option<usize>,
 
-    /// Print the resolved commands without running them
-    #[arg(short = 'd', long)]
+    /// Print the resolved commands or cache sizes without modifying anything
+    #[arg(short = 'd', long, global = true)]
     pub dryrun: bool,
 
     /// Print commands as they run
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
+}
+
+/// Arguments for the `xtask clean` subcommand.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct CleanArgs {
+    /// Delete without asking for confirmation
+    #[arg(short = 'f', long)]
+    pub force: bool,
+
+    /// Keep caches modified within the last DAYS days
+    #[arg(short = 'a', long, value_name = "DAYS")]
+    pub days: Option<u64>,
+
+    /// Ignore targets smaller than SIZE (for example "100MB" or "1GiB")
+    #[arg(short = 's', long, value_name = "SIZE", value_parser = parse_size_arg)]
+    pub min_size: Option<u64>,
+
+    /// Warn when total reclaimable size reaches or exceeds SIZE
+    #[arg(short = 'w', long, value_name = "SIZE", value_parser = parse_size_arg)]
+    pub warn_size: Option<u64>,
+
+    /// Only inspect project build directories and repository custom paths
+    #[arg(short = 'p', long, conflicts_with = "global")]
+    pub project: bool,
+
+    /// Only inspect global caches and user custom paths
+    #[arg(short = 'g', long, conflicts_with = "project")]
+    pub global: bool,
+
+    /// Limit to targets matching this ID, alias, or category (repeatable)
+    #[arg(short = 't', long = "target", value_name = "ID")]
+    pub targets: Vec<String>,
+
+    /// Skip directories during recursive scanning (repeatable)
+    #[arg(short = 'x', long, value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
+    pub skip: Vec<PathBuf>,
+
+    /// Only print output when a warning threshold is exceeded
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+
+    /// Directories to scan for Rust and `CMake` build artifacts
+    #[arg(value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
+    pub paths: Vec<PathBuf>,
 }
 
 /// Parsed command line: the generic arguments plus the raw state of every project flag.
@@ -177,6 +224,10 @@ pub struct ResolvedUiEnvironment {
 /// Subcommands for `xtask`.
 #[derive(Debug, Subcommand)]
 pub enum XtaskCommand {
+    /// Inspect and clean build artifacts and toolchain or package manager caches
+    #[command(name = "clean")]
+    Clean(CleanArgs),
+
     /// List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
     #[command(name = "list")]
     List {
@@ -227,6 +278,27 @@ pub enum ColorMode {
     Always,
     /// Never emit ANSI color sequences.
     Never,
+}
+
+impl CleanArgs {
+    /// Convert parsed `xtask clean` arguments and shared global flags into [`CliCleanOverrides`].
+    #[must_use]
+    pub fn into_overrides(self, dry_run: bool, verbose: bool) -> CliCleanOverrides {
+        CliCleanOverrides {
+            dry_run,
+            force: self.force,
+            days: self.days,
+            min_size: self.min_size,
+            warn_size: self.warn_size,
+            project_only: self.project,
+            global_only: self.global,
+            targets: self.targets,
+            skip: self.skip,
+            quiet: self.quiet,
+            verbose,
+            paths: self.paths,
+        }
+    }
 }
 
 impl ParsedCli {
@@ -473,10 +545,15 @@ impl ColorMode {
 pub fn build_command(task_file: Option<&TaskFile>, location: Option<&TaskFileLocation>) -> clap::Command {
     let mut command = Args::command();
     if let Some(task_file) = task_file {
-        let flags = project_flag_args(task_file)
+        let root_flags = project_flag_args(task_file)
             .into_iter()
             .map(|arg| arg.hide_short_help(true).hide_long_help(true));
-        command = command.args(flags);
+        let list_flags = project_flag_args(task_file)
+            .into_iter()
+            .map(|arg| arg.hide_short_help(true).hide_long_help(true));
+        command = command
+            .args(root_flags)
+            .mut_subcommand("list", |subcommand| subcommand.args(list_flags));
     }
     let header = *command.get_styles().get_header();
     let mut after_help = task_file.map_or_default(|task_file| group_help(task_file, header));
@@ -528,16 +605,30 @@ where
 #[must_use]
 pub fn find_config_argument(argv: &[OsString]) -> Option<PathBuf> {
     let mut arguments = argv.iter().skip(1);
+    let mut in_clean_subcommand = false;
     while let Some(argument) = arguments.next() {
         let text = argument.to_string_lossy();
         if text == "--" {
             break;
+        }
+        if !in_clean_subcommand && text == "clean" {
+            in_clean_subcommand = true;
+            continue;
         }
         if text == "--config" {
             return arguments.next().map(PathBuf::from);
         }
         if let Some(value) = text.strip_prefix("--config=") {
             return Some(PathBuf::from(value));
+        }
+        if in_clean_subcommand
+            && matches!(
+                text.as_ref(),
+                "--days" | "--min-size" | "--warn-size" | "--target" | "--skip"
+            )
+        {
+            arguments.next();
+            continue;
         }
         let Some(group) = text
             .strip_prefix('-')
@@ -546,7 +637,9 @@ pub fn find_config_argument(argv: &[OsString]) -> Option<PathBuf> {
             continue;
         };
         for (index, character) in group.char_indices() {
-            if !SHORT_OPTIONS_WITH_VALUES.contains(&character) {
+            let takes_value = SHORT_OPTIONS_WITH_VALUES.contains(&character)
+                || (in_clean_subcommand && CLEAN_SHORT_OPTIONS_WITH_VALUES.contains(&character));
+            if !takes_value {
                 continue;
             }
             let rest = group.get(index + character.len_utf8()..).unwrap_or_default();
@@ -576,8 +669,7 @@ pub fn project_flag_args(task_file: &TaskFile) -> Vec<Arg> {
                 .long(name.clone())
                 .action(ArgAction::SetTrue)
                 .help(flag.help.clone())
-                .help_heading("Project flags")
-                .global(true);
+                .help_heading("Project flags");
             match flag.short {
                 Some(short) => arg.short(short),
                 None => arg,
@@ -676,12 +768,16 @@ fn group_help(task_file: &TaskFile, header: Style) -> String {
     text
 }
 
-/// Read every project flag's value from parsed matches.
+/// Read every project flag's value from parsed matches (from either the root command or `list`).
 fn project_flag_values(task_file: &TaskFile, matches: &ArgMatches) -> BTreeMap<String, bool> {
+    let list_matches = matches.subcommand_matches("list");
     task_file
         .flags
         .keys()
-        .map(|name| (name.clone(), matches.get_flag(name)))
+        .map(|name| {
+            let enabled = matches.get_flag(name) || list_matches.is_some_and(|subcommand| subcommand.get_flag(name));
+            (name.clone(), enabled)
+        })
         .collect()
 }
 
@@ -694,6 +790,11 @@ fn parse_positive_jobs(value: &str) -> Result<usize, String> {
         return Err("--jobs must be at least 1.".to_owned());
     }
     Ok(parsed)
+}
+
+/// Parse a human-readable size argument (such as `"100MB"` or `"1GiB"`) for `xtask clean`.
+fn parse_size_arg(value: &str) -> Result<u64, String> {
+    parse_size(value).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -882,6 +983,48 @@ mod test_argument_parsing {
         // The value of another option is not a config path, even when it contains a C.
         assert_eq!(find_config_argument(&argv(&["xtask", "-SC", "fmt"])), None);
         assert_eq!(find_config_argument(&argv(&["xtask", "-j", "4", "fmt"])), None);
+        assert_eq!(
+            find_config_argument(&argv(&["xtask", "clean", "-xC/ignored", "-C", "alt.toml"])),
+            Some(PathBuf::from("alt.toml"))
+        );
+    }
+
+    #[test]
+    fn parses_clean_subcommand_flags_without_clashing_with_project_flags() {
+        let task_file = task_file();
+        let trailing_dryrun = parse_args(
+            [
+                "xtask", "clean", "-d", "-f", "-a", "14", "-s", "50MB", "-w", "2GiB", "-p", "-t", "rust", "-x",
+                "ignored", "-q", "subdir",
+            ],
+            Some(&task_file),
+            None,
+        )
+        .expect("should parse clean subcommand");
+        assert!(trailing_dryrun.args.dryrun);
+        let Some(XtaskCommand::Clean(clean)) = trailing_dryrun.args.command else {
+            panic!("expected Clean subcommand");
+        };
+        assert!(clean.force);
+        assert_eq!(clean.days, Some(14));
+        assert_eq!(clean.min_size, Some(50_000_000));
+        assert_eq!(clean.warn_size, Some(2 * 1024 * 1024 * 1024));
+        assert!(clean.project);
+        assert!(!clean.global);
+        assert_eq!(clean.targets, ["rust"]);
+        assert_eq!(clean.skip, [PathBuf::from("ignored")]);
+        assert!(clean.quiet);
+        assert_eq!(clean.paths, [PathBuf::from("subdir")]);
+
+        let leading_dryrun = parse_args(["xtask", "-d", "clean", "-g"], Some(&task_file), None)
+            .expect("leading -d should work with clean");
+        assert!(leading_dryrun.args.dryrun);
+        assert!(matches!(
+            leading_dryrun.args.command,
+            Some(XtaskCommand::Clean(CleanArgs { global: true, .. }))
+        ));
+
+        assert!(parse_args(["xtask", "clean", "-p", "-g"], Some(&task_file), None).is_err());
     }
 }
 
