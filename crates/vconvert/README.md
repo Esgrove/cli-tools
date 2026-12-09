@@ -18,3 +18,6 @@ cargo run --bin vconvert -- -h
 cargo test -p cli-tools-vconvert
 cargo install --locked --path crates/vconvert
 ```
+
+When upgrading from v14 `SQLite`, stop running v14 workers, run `vconvert --migrate-db`,
+and verify stored rows with `vconvert --show-db`.

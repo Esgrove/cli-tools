@@ -83,6 +83,60 @@ and has separate sections for each binary.
 
 An example config [cli-tools.toml](./cli-tools.toml) is provided in the repo root.
 
+## Upgrading from v14 (SQLite) to v15 (redb)
+
+Version 15 stores tool state in `cli-tools.redb` and the filefind index in `filefind.redb`.
+Legacy v14 `SQLite` files (`cli-tools.db`, `filefind.db`, and standalone tool `.db` files)
+are read only once during migration and kept untouched as read-only backups.
+
+1. **Stop all v14 processes before cutover.**
+   Finish or stop running v14 workers (`vconvert`, `dirmove`, `dupefind`, `vres`, `thumbs`, `visaparse`)
+   and stop the v14 daemon with `filefindd stop`.
+   Concurrent v14 and v15 writers are not supported.
+   When v15 detects live legacy leases or an active legacy daemon, it refuses unsafe writes and migrations
+   until the legacy process exits.
+
+2. **Run explicit migration commands (offline-safe).**
+   Each command migrates its own component without requiring XML files, mounted media drives,
+   ffmpeg, scanning, pruning, or starting a server.
+   Read-only commands (`--show-db`, `database list`, `status`, `stats`, `report`, `volumes`)
+   report pending migrations without creating or modifying files.
+
+```shell
+# Migrate and verify vconvert pending jobs and scan cache
+vconvert --migrate-db
+vconvert --show-db
+
+# Migrate and verify dirmove directory names
+dirmove database migrate
+dirmove database list
+
+# Migrate and verify visaparse statements
+visaparse migrate
+visaparse status
+
+# Migrate and verify the filefind index
+filefindd migrate
+filefindd stats
+```
+
+Never run `reset`, `--clear-db`, `clear`, or `prune` as a migration step.
+
+3. **Custom paths and backups.**
+   You can override database locations with `CLI_TOOLS_DB`, `FILEFIND_DB`, or `[daemon].database_path`.
+   Pointing an override at an existing legacy `SQLite` `.db` file reads it as the migration source
+   and writes the new `redb` database to a sibling `.redb` file, leaving the `.db` file intact as a backup.
+   Pointing an override at an existing `redb` file opens it directly.
+
+4. **Previously used v15 stores and rollback limits.**
+   Do not roll back by running v14 binaries against v15 `redb` data.
+   If a v15 `redb` store was already initialized before importing a legacy backup,
+   v15 preserves the initialized `redb` tables instead of guessing how to merge them.
+   To inspect or recover data from a legacy `SQLite` backup alongside an existing v15 store,
+   copy the `.db` backup into a separate directory,
+   run the relevant migration command with `CLI_TOOLS_DB` or `FILEFIND_DB` pointing at that isolated copy,
+   and compare the results before transferring what you need.
+
 ## Shell Completions
 
 All binaries support shell completion generation via the `completion` subcommand.
@@ -326,6 +380,7 @@ Commands:
   detect      Detect available drives and their types
   reset       Delete the database and start fresh
   prune       Remove database entries for files/directories that no longer exist
+  migrate     Migrate a legacy SQLite index into filefind.redb without scanning or starting the daemon
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)
 
@@ -427,6 +482,7 @@ Options:
   -S, --show-db                      Show database statistics and contents
   -E, --list-extensions              List file extension counts in the database
   -X, --clean-cache                  Remove stale entries from the scan cache
+  -G, --migrate-db                   Migrate legacy SQLite tables into cli-tools.redb without scanning or converting
   -B, --max-bitrate <MAX_BITRATE>    Maximum bitrate in kbps
   -u, --min-duration <MIN_DURATION>  Minimum duration in seconds
   -U, --max-duration <MAX_DURATION>  Maximum duration in seconds
@@ -487,6 +543,9 @@ vconvert --clear-db
 
 # Remove stale entries from the scan cache (files that no longer exist on disk)
 vconvert --clean-cache
+
+# Migrate legacy SQLite tables into cli-tools.redb without scanning or converting
+vconvert --migrate-db
 ```
 
 ### Configuration
@@ -605,7 +664,8 @@ and export CSV, multi-sheet Excel workbooks with embedded charts,
 and self-contained offline interactive HTML reports across one or more years.
 Pass a directory to `-o` for `VISA.csv`, `VISA.xlsx`, and `VISA.html`,
 or pass `report.csv`, `report.xlsx`, or `report.html` to write matching files side by side.
-Use `visaparse import`, `visaparse report`, `visaparse stats`, and `visaparse status` for stored multi-year statements.
+Use `visaparse import`, `visaparse report`, `visaparse stats`, `visaparse status`, and `visaparse migrate`
+for stored multi-year statements.
 Stored statements let you generate reports without re-parsing unchanged XML files.
 
 ```console
@@ -618,6 +678,7 @@ Commands:
   report      Generate HTML, Excel, or CSV reports from stored `cli-tools.redb` data
   stats       Print terminal statistics and charts from `cli-tools.redb` or an XML path
   status      Inspect or maintain stored statement data in `cli-tools.redb`
+  migrate     Migrate legacy `SQLite` statement data into `cli-tools.redb` without importing new XML files
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 

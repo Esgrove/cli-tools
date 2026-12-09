@@ -31,3 +31,6 @@ cargo run --bin dirmove -- -h
 cargo test -p cli-tools-dirmove
 cargo install --locked --path crates/dirmove
 ```
+
+When upgrading from v14 `SQLite`, stop running v14 workers, run `dirmove database migrate`,
+and verify stored directory names with `dirmove database list`.

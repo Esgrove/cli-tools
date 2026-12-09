@@ -42,7 +42,13 @@ The other filefind crates have their own `AGENTS.md`:
 - `redb` (`ConcurrencyMode::MultiWriter`) stores the persistent index,
   by default in `filefind/filefind.redb` under the local data directory.
   On first creation with the default `legacy-sqlite-import` feature enabled,
-  an existing sibling `filefind.db` is imported once in read-only mode and left untouched as a backup.
+  an existing sibling `filefind.db` (or a `FILEFIND_DB` / `database_path` override pointing at valid `SQLite`)
+  is imported once in read-only mode into `filefind.redb` and left untouched as a backup.
+  Run `filefindd migrate` after stopping v14 `filefindd` to migrate without scanning or starting the daemon.
+  Pre-migration external tool changes stage durably in `pending_path_changes` without marking the index migrated,
+  and `filefindd reset` preserves an initialized empty state without deleting legacy `SQLite` backups.
+- Every query-visible file or volume transaction advances a durable `index_revision` in metadata,
+  so `MemoryIndex` snapshots and generation-keyed analytics stay aligned with persisted `redb` commits.
 - Files are keyed by their full path in a B+tree (`files`),
   enabling fast lexicographic prefix range scans for subtree deletes, rebases, and `reconcile_moved_directory`.
   A secondary multimap (`files_by_mft`) maps `(volume_id, mft_reference)` to `full_path` for USN lookups.
@@ -86,7 +92,7 @@ The other filefind crates have their own `AGENTS.md`:
   (64 KiB max request, 64 MiB max response).
 - Commands: stop, status, rescan, pause, resume, ping, prune, search, find duplicates,
   index stats, volumes, volume stats, index generation, web search, analytics, list directory,
-  and drain pending queue.
+  exact path lookup (`GetFileByPath`), and drain pending queue.
 - The client in `ipc.rs` is used by `filefind`, the tray app, and daemon CLI subcommands.
   The server lives in `crates/filefind-daemon/src/ipc_server.rs`
   and holds an exclusive lock file for the daemon lifetime on Unix.

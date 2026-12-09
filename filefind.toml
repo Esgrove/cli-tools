@@ -65,6 +65,8 @@ exclude_patterns = ["*.tmp", "~$*", "Thumbs.db", "*.parts"]
 #   macOS:   ~/Library/Application Support/filefind/filefind.redb
 #   Linux:   ${XDG_DATA_HOME:-~/.local/share}/filefind/filefind.redb
 # Can also be overridden with the FILEFIND_DB environment variable.
+# Pointing at an existing legacy v14 SQLite file (.db) imports it read-only into a sibling .redb file
+# and leaves the .db backup untouched. Run `filefindd migrate` after stopping v14 filefindd.
 # database_path = ""
 
 # Force clean scan (delete existing entries before inserting new ones).
