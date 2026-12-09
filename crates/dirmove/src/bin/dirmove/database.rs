@@ -312,6 +312,25 @@ impl Database {
         Ok(table.iter().context("Failed to iterate directory_names")?.count() as u64)
     }
 
+    /// Inspect whether legacy `dirmove` `SQLite` directory names are waiting to migrate into
+    /// the default unified `cli-tools.redb` database without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if database paths cannot be resolved or inspected.
+    pub fn pending_migration() -> Result<Option<store::PendingMigrationInfo>> {
+        let path = store::database_path()?;
+        Self::pending_migration_at(&path)
+    }
+
+    /// Inspect whether legacy `dirmove` `SQLite` directory names are waiting to migrate at `path`
+    /// without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if database paths cannot be resolved or inspected.
+    pub fn pending_migration_at(path: &Path) -> Result<Option<store::PendingMigrationInfo>> {
+        store::pending_unified_component_migration(path, &[LEGACY_DIRMOVE_DB], COMPONENT_NAME, &["directory_names"])
+    }
+
     /// Begin a read transaction against the underlying database.
     fn begin_read(&self) -> Result<ReadTransaction> {
         match &self.backend {
@@ -339,10 +358,15 @@ impl std::fmt::Display for DirectoryEntry {
 /// Print the number of directory names in the default database and every stored name.
 ///
 /// A missing database is reported and not created.
+/// Unmigrated legacy `SQLite` state is reported without mutating any files.
 ///
 /// # Errors
-/// Returns an error if the database cannot be opened or its entries cannot be read.
+/// Returns an error if legacy migration is pending, the database cannot be opened,
+/// or its entries cannot be read.
 pub fn print_entries() -> Result<()> {
+    if let Some(pending) = Database::pending_migration()? {
+        anyhow::bail!("{}", pending.format_message("dirmove", "dirmove database migrate"));
+    }
     let Some(database) = Database::open_existing()? else {
         println!("No database at {}", database_path().display());
         return Ok(());
@@ -352,6 +376,21 @@ pub fn print_entries() -> Result<()> {
     for entry in entries {
         println!("  {}", entry.display_name);
     }
+    Ok(())
+}
+
+/// Explicitly migrate legacy `dirmove` `SQLite` directory names into `cli-tools.redb`.
+///
+/// # Errors
+/// Returns an error if legacy workers are active or if the database cannot be migrated.
+pub fn migrate_entries() -> Result<()> {
+    let database = Database::open_default()?;
+    let entries = database.get_all_entries()?;
+    println!(
+        "Database ready at {}: {} directory name(s)",
+        database_path().display(),
+        entries.len()
+    );
     Ok(())
 }
 

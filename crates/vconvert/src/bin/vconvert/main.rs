@@ -121,6 +121,10 @@ pub(crate) struct VideoConvertArgs {
     #[arg(short = 'X', long = "clean-cache", group = "db_mode")]
     clean_cache: bool,
 
+    /// Migrate legacy SQLite tables into cli-tools.redb without scanning or converting
+    #[arg(short = 'G', long = "migrate-db", group = "db_mode")]
+    migrate_db: bool,
+
     /// Maximum bitrate in kbps
     #[arg(short = 'B', long = "max-bitrate", name = "MAX_BITRATE")]
     max_bitrate: Option<u64>,
@@ -167,6 +171,8 @@ impl VideoConvertArgs {
             Some(DatabaseMode::ListExtensions)
         } else if self.clean_cache {
             Some(DatabaseMode::CleanScanCache)
+        } else if self.migrate_db {
+            Some(DatabaseMode::Migrate)
         } else {
             None
         }

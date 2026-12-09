@@ -865,6 +865,39 @@ impl Database {
         store::database_path().unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
     }
 
+    /// Inspect whether legacy `vconvert`
+    /// or shared media cache `SQLite` state is waiting to migrate into the default unified `cli-tools.redb` database
+    /// without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if the database path cannot be resolved or inspected.
+    pub fn pending_migration() -> Result<Option<store::PendingMigrationInfo>> {
+        let path = store::database_path()?;
+        Self::pending_migration_at(&path)
+    }
+
+    /// Inspect whether legacy `vconvert` or shared media cache `SQLite` state is waiting to migrate at `path`
+    /// without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if database paths cannot be resolved or inspected.
+    pub fn pending_migration_at(path: &Path) -> Result<Option<store::PendingMigrationInfo>> {
+        if let Some(info) = store::pending_unified_component_migration(
+            path,
+            &[LEGACY_VCONVERT_DB],
+            PENDING_COMPONENT,
+            &["pending_files"],
+        )? {
+            return Ok(Some(info));
+        }
+        store::pending_unified_component_migration(
+            path,
+            &[LEGACY_VCONVERT_DB],
+            "media_cache",
+            &["scanned_files", "file_hashes"],
+        )
+    }
+
     /// Release every pending-file claim owned by `owner_id` in the database at `db_path`.
     ///
     /// Intended for forced-exit cleanup paths that only hold the database path and owner ID.

@@ -9,7 +9,9 @@ use anyhow::{Result, bail, ensure};
 use cli_tools_vconvert::{Database, ProcessingOutcome, RunSummary, VideoConvert};
 use colored::Colorize;
 
-use crate::cli::{DatabaseMode, clean_scan_cache, clear_database, list_extensions, show_database_contents};
+use crate::cli::{
+    DatabaseMode, clean_scan_cache, clear_database, list_extensions, migrate_database, show_database_contents,
+};
 use crate::config::Config;
 use crate::logger::FileLogger;
 use crate::reporter::{Reporter, SharedPathChanges};
@@ -22,17 +24,29 @@ pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathCh
     match config.database_mode {
         Some(DatabaseMode::Clear) => Database::open_default().and_then(|database| clear_database(&database)),
         Some(DatabaseMode::Show) => {
+            if let Some(pending) = Database::pending_migration()? {
+                bail!("{}", pending.format_message("vconvert", "vconvert --migrate-db"));
+            }
             let database = Database::open_read_only()?;
             show_database_contents(database.as_ref(), config)
         }
         Some(DatabaseMode::ListExtensions) => {
+            if let Some(pending) = Database::pending_migration()? {
+                bail!("{}", pending.format_message("vconvert", "vconvert --migrate-db"));
+            }
             let database = Database::open_read_only()?;
             list_extensions(database.as_ref(), config.verbose)
         }
         Some(DatabaseMode::CleanScanCache) => {
             Database::open_default().and_then(|mut database| clean_scan_cache(&mut database, config.verbose))
         }
+        Some(DatabaseMode::Migrate) => Database::open_default().and_then(|database| migrate_database(&database)),
         Some(DatabaseMode::Process) => {
+            if config.options.dry_run
+                && let Some(pending) = Database::pending_migration()?
+            {
+                bail!("{}", pending.format_message("vconvert", "vconvert --migrate-db"));
+            }
             require_media_tools(config)?;
             let logger = create_logger(config)?;
             run_from_database(config, logger, abort_flag, path_changes)

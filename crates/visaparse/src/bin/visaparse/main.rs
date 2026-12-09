@@ -204,6 +204,10 @@ enum VisaParseCommand {
     #[command(name = "status")]
     Status(StatusArgs),
 
+    /// Migrate legacy `SQLite` statement data into `cli-tools.redb` without importing new XML files.
+    #[command(name = "migrate")]
+    Migrate,
+
     /// Generate shell completion script.
     #[command(name = "completion")]
     Completion(CompletionArgs),
@@ -219,6 +223,7 @@ fn main() -> Result<()> {
         Some(VisaParseCommand::Report(report_args)) => run_report(report_args, args.verbose),
         Some(VisaParseCommand::Stats(stats_args)) => run_stats(stats_args, args.verbose),
         Some(VisaParseCommand::Status(status_args)) => run_status(status_args),
+        Some(VisaParseCommand::Migrate) => run_migrate(),
         None => {
             let config = Config::from_args(&args)?;
             run_default_parse(&config)
@@ -391,6 +396,9 @@ fn run_report(args: &ReportArgs, verbose: bool) -> Result<()> {
         args.filter.merchant.as_deref(),
     )?;
 
+    if let Some(pending) = VisaDatabase::pending_migration_default()? {
+        bail!("{}", pending.format_message("visaparse", "visaparse migrate"));
+    }
     let Some(database) = VisaDatabase::open_read_only_default()? else {
         bail!("No stored visaparse data found in cli-tools.redb. Run `visaparse import <path>` first.");
     };
@@ -472,6 +480,9 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         parsed_items.sort_unstable();
         (parsed_items, parsed_statements)
     } else {
+        if let Some(pending) = VisaDatabase::pending_migration_default()? {
+            bail!("{}", pending.format_message("visaparse", "visaparse migrate"));
+        }
         let Some(database) = VisaDatabase::open_read_only_default()? else {
             bail!("No stored visaparse data found in cli-tools.redb. Pass a path or run `visaparse import <path>`.");
         };
@@ -496,6 +507,26 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
     render_statistics(&mut io::stdout().lock(), &stats, render_options)
 }
 
+/// Explicitly migrate legacy `visaparse` `SQLite` statements into `cli-tools.redb`
+/// without importing new XML files or pruning stored paths.
+fn run_migrate() -> Result<()> {
+    let database = VisaDatabase::open_default()?;
+    let status = database.status()?;
+    let requested = cli_tools_db::store::database_path()?;
+    let resolved = cli_tools_db::store::resolve_unified_database_paths(&requested, &[])?;
+    println!(
+        "{}",
+        format!(
+            "Database ready at {}: {} statement(s), {} item(s)",
+            resolved.destination.display(),
+            status.statement_count,
+            status.item_count
+        )
+        .green()
+    );
+    Ok(())
+}
+
 /// Inspect, prune, or clear stored statement data in `cli-tools.redb`.
 fn run_status(args: &StatusArgs) -> Result<()> {
     if args.clear {
@@ -515,6 +546,10 @@ fn run_status(args: &StatusArgs) -> Result<()> {
             "{}",
             format!("Pruned {pruned} missing statement(s) from cli-tools.redb").green()
         );
+    }
+
+    if let Some(pending) = VisaDatabase::pending_migration_default()? {
+        bail!("{}", pending.format_message("visaparse", "visaparse migrate"));
     }
 
     let status = match VisaDatabase::open_read_only_default()? {

@@ -1284,6 +1284,21 @@ impl Database {
     pub fn resolve_paths(path: &Path) -> Result<store::ResolvedDatabasePaths> {
         store::resolve_database_paths(path, DEFAULT_DATABASE_FILENAME, &[LEGACY_FILEFIND_DB_FILENAME])
     }
+
+    /// Inspect whether a legacy `SQLite` filefind index is waiting to migrate at `path`
+    /// without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if database paths cannot be resolved or inspected.
+    pub fn pending_migration(path: &Path) -> Result<Option<store::PendingMigrationInfo>> {
+        store::pending_component_migration(
+            path,
+            DEFAULT_DATABASE_FILENAME,
+            &[LEGACY_FILEFIND_DB_FILENAME],
+            INDEX_SCHEMA_COMPONENT,
+            &["volumes", "files", "pending_path_changes"],
+        )
+    }
 }
 
 /// Reuse the existing file identifier when replacing a path, or allocate a fresh one.

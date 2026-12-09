@@ -115,28 +115,38 @@ pub fn show_status(config: &Config) -> Result<()> {
         println!("  State:        {}", "not running".red());
 
         let database_path = config.database_path();
-        if database_path.exists() {
-            let database = Database::open(&database_path)?;
-            let stats = database.get_stats()?;
-
+        if let Some(pending) = Database::pending_migration(&database_path)? {
             println!();
-            println!("  {} (from database)", "Index Statistics".bold());
-            println!("  Files:        {}", format_number(stats.total_files));
-            println!("  Directories:  {}", format_number(stats.total_directories));
-            println!("  Volumes:      {}", stats.volume_count);
+            println!(
+                "  Migration:    {}",
+                pending.format_message("filefind", "filefindd migrate").yellow()
+            );
         } else {
-            println!();
-            println!("  Database not found at: {}", database_path.display());
-            println!("  Run 'filefindd scan' to create the index.");
+            let resolved = Database::resolve_paths(&database_path)?;
+            if resolved.destination.exists() {
+                let database = Database::open(&resolved.destination)?;
+                let stats = database.get_stats()?;
+
+                println!();
+                println!("  {} (from database)", "Index Statistics".bold());
+                println!("  Files:        {}", format_number(stats.total_files));
+                println!("  Directories:  {}", format_number(stats.total_directories));
+                println!("  Volumes:      {}", stats.volume_count);
+            } else {
+                println!();
+                println!("  Database not found at: {}", resolved.destination.display());
+                println!("  Run 'filefindd scan' to create the index.");
+            }
         }
     }
 
     println!();
 
     let database_path = config.database_path();
-    if database_path.exists() {
-        println!("  Database:     {}", database_path.display());
-        if let Ok(metadata) = std::fs::metadata(&database_path) {
+    let display_path = Database::resolve_paths(&database_path).map_or(database_path, |resolved| resolved.destination);
+    if display_path.exists() {
+        println!("  Database:     {}", display_path.display());
+        if let Ok(metadata) = std::fs::metadata(&display_path) {
             println!("  DB size:      {}", cli_tools_common::format_size(metadata.len()));
         }
     }
@@ -213,14 +223,18 @@ pub fn detect_drives(config: &Config) {
 /// Show index statistics.
 pub fn show_stats(config: &Config) -> Result<()> {
     let database_path = config.database_path();
+    if let Some(pending) = Database::pending_migration(&database_path)? {
+        anyhow::bail!("{}", pending.format_message("filefind", "filefindd migrate"));
+    }
 
-    if !database_path.exists() {
-        print_error!("Database not found at: {}", database_path.display());
+    let resolved = Database::resolve_paths(&database_path)?;
+    if !resolved.destination.exists() {
+        print_error!("Database not found at: {}", resolved.destination.display());
         println!("Run 'filefindd scan' to create the index.");
         return Ok(());
     }
 
-    let database = Database::open(&database_path)?;
+    let database = Database::open(&resolved.destination)?;
     let stats = database.get_stats()?;
 
     println!("{}", "Filefind index".bold());
@@ -229,10 +243,10 @@ pub fn show_stats(config: &Config) -> Result<()> {
     println!("  Volumes:        {}", stats.volume_count);
     println!("  Total size:     {}", cli_tools_common::format_size(stats.total_size));
     println!();
-    println!("  Database:       {}", database_path.display());
+    println!("  Database:       {}", resolved.destination.display());
 
     // Show database file size
-    if let Ok(metadata) = std::fs::metadata(&database_path) {
+    if let Ok(metadata) = std::fs::metadata(&resolved.destination) {
         println!("  DB file size:   {}", cli_tools_common::format_size(metadata.len()));
     }
 
@@ -241,13 +255,18 @@ pub fn show_stats(config: &Config) -> Result<()> {
 
 /// List indexed volumes.
 pub fn list_volumes(database_path: &Path, detailed: bool) -> Result<()> {
-    if !database_path.exists() {
-        print_error!("Database not found at: {}", database_path.display());
+    if let Some(pending) = Database::pending_migration(database_path)? {
+        anyhow::bail!("{}", pending.format_message("filefind", "filefindd migrate"));
+    }
+
+    let resolved = Database::resolve_paths(database_path)?;
+    if !resolved.destination.exists() {
+        print_error!("Database not found at: {}", resolved.destination.display());
         println!("Run 'filefindd scan' to create the index.");
         return Ok(());
     }
 
-    let database = Database::open(database_path)?;
+    let database = Database::open(&resolved.destination)?;
     let volumes = database.get_all_volumes()?;
 
     if volumes.is_empty() {
@@ -282,6 +301,26 @@ pub fn list_volumes(database_path: &Path, detailed: bool) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Explicitly migrate a legacy `SQLite` filefind index into `filefind.redb`
+/// without scanning or starting the daemon.
+///
+/// # Errors
+/// Returns an error if a legacy daemon is running or if migrating the index fails.
+pub fn migrate_database(config: &Config) -> Result<()> {
+    let database_path = config.database_path();
+    let resolved = Database::resolve_paths(&database_path)?;
+    let database = Database::open(&database_path)?;
+    let stats = database.get_stats()?;
+    print_green!(
+        "Index ready at {}: {} file(s), {} directory(s), {} volume(s)",
+        resolved.destination.display(),
+        format_number(stats.total_files),
+        format_number(stats.total_directories),
+        stats.volume_count
+    );
     Ok(())
 }
 

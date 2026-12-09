@@ -491,6 +491,25 @@ impl VisaDatabase {
         Ok(removed_count)
     }
 
+    /// Inspect whether legacy `visaparse` `SQLite` state is waiting to migrate into the
+    /// default unified `cli-tools.redb` database without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if database paths cannot be resolved or inspected.
+    pub fn pending_migration_default() -> Result<Option<store::PendingMigrationInfo>> {
+        let path = store::database_path()?;
+        Self::pending_migration_at(&path)
+    }
+
+    /// Inspect whether legacy `visaparse` `SQLite` state is waiting to migrate at `path`
+    /// without creating or mutating any files.
+    ///
+    /// # Errors
+    /// Returns an error if database paths cannot be resolved or inspected.
+    pub fn pending_migration_at(path: &Path) -> Result<Option<store::PendingMigrationInfo>> {
+        store::pending_unified_component_migration(path, &[], COMPONENT_NAME, &["visa_statements", "visa_items"])
+    }
+
     /// Begin a read transaction against the underlying database.
     fn begin_read(&self) -> Result<ReadTransaction> {
         match &self.backend {
