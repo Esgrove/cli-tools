@@ -1,13 +1,15 @@
 //! Incremental `redb` statement store inside the unified `cli-tools.redb` database.
 //!
-//! Stores parsed Finvoice XML statements and transactions in `visa_statements` and `visa_hash_index`,
-//! skips unchanged files on subsequent runs, deduplicates identical statements by BLAKE3 hash,
-//! imports existing rows from a legacy `cli-tools.db` once on first open,
+//! Stores parsed Finvoice XML statement payloads keyed by BLAKE3 `content_hash` in `visa_statement_content`
+//! and tracks canonical source file paths independently in `visa_source_paths`.
+//! Skips unchanged files on subsequent runs, preserves statements across renames and copies,
+//! imports existing rows from a legacy `SQLite` `cli-tools.db` or v1 `redb` tables once on first open,
 //! and re-applies current normalization and category rules dynamically when querying stored items.
 
 use std::collections::BTreeSet;
 #[cfg(feature = "legacy-sqlite-import")]
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,15 +29,23 @@ use crate::types::{DateFilter, ReconciliationWarning, StatementMetadata, Stateme
 /// Schema migration component name in `cli-tools.redb`.
 const COMPONENT_NAME: &str = "visaparse";
 
-/// Current schema version for `visa_statements` and `visa_hash_index`.
-const SCHEMA_VERSION: u64 = 1;
+/// Current schema version for the `visaparse` tables.
+const SCHEMA_VERSION: u64 = 2;
 
-/// Statements table keyed by canonical `source_path`, storing metadata and embedded transaction items.
-const VISA_STATEMENTS_TABLE: TableDefinition<&str, PostcardValue<StoredStatement>> =
+/// Legacy v1 statements table keyed by canonical `source_path`.
+const LEGACY_V1_STATEMENTS_TABLE: TableDefinition<&str, PostcardValue<LegacyStoredStatement>> =
     TableDefinition::new("visa_statements");
 
-/// Secondary index mapping `content_hash -> source_path` for O(1) duplicate detection.
-const VISA_HASH_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("visa_hash_index");
+/// Legacy v1 secondary index mapping `content_hash -> source_path`.
+const LEGACY_V1_HASH_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("visa_hash_index");
+
+/// Statement payloads keyed by BLAKE3 `content_hash`.
+const VISA_STATEMENT_CONTENT_TABLE: TableDefinition<&str, PostcardValue<StoredStatementContent>> =
+    TableDefinition::new("visa_statement_content");
+
+/// Known canonical source file associations keyed by `source_path`.
+const VISA_SOURCE_PATHS_TABLE: TableDefinition<&str, PostcardValue<StoredSourcePath>> =
+    TableDefinition::new("visa_source_paths");
 
 /// `redb` handle for `visaparse` tables stored inside `cli-tools.redb`.
 pub struct VisaDatabase {
@@ -51,7 +61,7 @@ pub struct SyncSummary {
     pub updated: usize,
     /// Unchanged statements skipped without re-parsing XML.
     pub skipped: usize,
-    /// Duplicate statements skipped because another path already holds the same content hash.
+    /// Duplicate source paths associated with an already stored content hash.
     pub duplicates: usize,
     /// Reconciliation warnings recorded during sync.
     pub warnings: Vec<ReconciliationWarning>,
@@ -60,7 +70,7 @@ pub struct SyncSummary {
 /// High-level summary of stored statements and transactions in `cli-tools.redb`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DatabaseStatus {
-    /// Number of stored statement files.
+    /// Number of distinct stored statements.
     pub statement_count: usize,
     /// Total number of stored transaction rows.
     pub item_count: usize,
@@ -76,9 +86,34 @@ pub struct DatabaseStatus {
     pub warnings: Vec<ReconciliationWarning>,
 }
 
-/// Persisted representation of one imported credit card statement and its transactions.
+/// Persisted statement payload keyed by `content_hash`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredStatement {
+struct StoredStatementContent {
+    primary_source_path: String,
+    invoice_number: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    statement_year: i32,
+    statement_month: i32,
+    declared_total_cents: Option<i64>,
+    parsed_total_cents: i64,
+    card_name: Option<String>,
+    imported_at: i64,
+    items: Vec<StoredVisaItem>,
+}
+
+/// Persisted canonical source file association pointing at a [`StoredStatementContent`] hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSourcePath {
+    content_hash: String,
+    file_size: u64,
+    modified_time: Option<i64>,
+    modified_time_ns: i64,
+}
+
+/// Legacy v1 persisted statement record kept for in-place v1-to-v2 migration and read-only fallback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyStoredStatement {
     content_hash: String,
     file_size: u64,
     modified_time: Option<i64>,
@@ -95,7 +130,7 @@ struct StoredStatement {
     items: Vec<StoredVisaItem>,
 }
 
-/// Persisted representation of one transaction row embedded inside a [`StoredStatement`].
+/// Persisted representation of one transaction row embedded inside a [`StoredStatementContent`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredVisaItem {
     item_date: String,
@@ -110,6 +145,14 @@ struct StoredVisaItem {
 enum DatabaseBackend {
     ReadWrite(Database),
     ReadOnly(ReadOnlyDatabase),
+}
+
+/// Result of checking whether a tracked source file still exists on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourcePresence {
+    Present,
+    ConfirmedMissing,
+    Inaccessible,
 }
 
 impl VisaDatabase {
@@ -174,12 +217,12 @@ impl VisaDatabase {
         }))
     }
 
-    /// Incrementally synchronize XML statement files into `visa_statements` and `visa_hash_index`.
+    /// Incrementally synchronize XML statement files into `visa_statement_content` and `visa_source_paths`.
     ///
     /// Unchanged files matching `(file_size, modified_time, modified_time_ns)` are skipped
     /// without reading XML unless `force_reparse` is true.
-    /// Files whose content matches an already stored BLAKE3 hash at another path are reported
-    /// as duplicates and skipped.
+    /// Files whose content matches an already stored BLAKE3 hash at another path are recorded
+    /// as additional source associations for that payload and reported as duplicates.
     ///
     /// # Errors
     /// Returns an error if reading, parsing, or writing to `redb` fails.
@@ -198,12 +241,12 @@ impl VisaDatabase {
             .context("Failed to begin visaparse sync write transaction")?;
 
         {
-            let mut statements = write_txn
-                .open_table(VISA_STATEMENTS_TABLE)
-                .context("Failed to open visa_statements table")?;
-            let mut hash_index = write_txn
-                .open_table(VISA_HASH_INDEX_TABLE)
-                .context("Failed to open visa_hash_index table")?;
+            let mut contents = write_txn
+                .open_table(VISA_STATEMENT_CONTENT_TABLE)
+                .context("Failed to open visa_statement_content table")?;
+            let mut sources = write_txn
+                .open_table(VISA_SOURCE_PATHS_TABLE)
+                .context("Failed to open visa_source_paths table")?;
 
             for file in files {
                 sync_single_file(
@@ -211,8 +254,8 @@ impl VisaDatabase {
                     rules,
                     force_reparse,
                     now,
-                    &mut statements,
-                    &mut hash_index,
+                    &mut contents,
+                    &mut sources,
                     &mut summary,
                 )?;
             }
@@ -230,30 +273,23 @@ impl VisaDatabase {
     /// Returns an error if querying `redb` or parsing a stored date fails.
     pub fn query_items(&self, filter: &DateFilter, rules: &ProcessingRules) -> Result<Vec<VisaItem>> {
         let read_txn = self.begin_read()?;
-        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
+        if let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
+            let mut items = Vec::new();
+            for entry in table.iter().context("Failed to iterate visa_statement_content")? {
+                let (_, value) = entry.context("Failed to read visa_statement_content entry")?;
+                collect_matching_items(&value.value().items, filter, rules, &mut items)?;
+            }
+            items.sort_unstable();
+            return Ok(items);
+        }
+
+        let Some(legacy_table) = store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)? else {
             return Ok(Vec::new());
         };
-
         let mut items = Vec::new();
-        for entry in table.iter().context("Failed to iterate visa_statements")? {
+        for entry in legacy_table.iter().context("Failed to iterate visa_statements")? {
             let (_, value) = entry.context("Failed to read visa_statements entry")?;
-            let statement = value.value();
-            for stored_item in &statement.items {
-                let date = Date::strptime("%Y-%m-%d", &stored_item.item_date)
-                    .with_context(|| format!("Invalid stored item date: {}", stored_item.item_date))?;
-                let name = rules.normalization.normalize(&stored_item.raw_name);
-                let category = rules.categories.classify(&name);
-                let item = VisaItem::new(
-                    date,
-                    stored_item.raw_name.clone(),
-                    name,
-                    stored_item.sum_cents,
-                    category,
-                );
-                if filter.matches_item(&item) {
-                    items.push(item);
-                }
-            }
+            collect_matching_items(&value.value().items, filter, rules, &mut items)?;
         }
         items.sort_unstable();
         Ok(items)
@@ -265,56 +301,118 @@ impl VisaDatabase {
     /// Returns an error if querying `redb` fails.
     pub fn query_statements(&self, filter: &DateFilter) -> Result<Vec<StatementMetadata>> {
         let read_txn = self.begin_read()?;
-        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
+        if let Some(contents) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
+            let sources = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)?;
+            let mut result = Vec::new();
+            for entry in contents.iter().context("Failed to iterate visa_statement_content")? {
+                let (key, value) = entry.context("Failed to read visa_statement_content entry")?;
+                let content_hash = key.value().to_owned();
+                let stored = value.value();
+                if !filter.matches_year_month(stored.statement_year, stored.statement_month) {
+                    continue;
+                }
+                let source_meta = sources
+                    .as_ref()
+                    .and_then(|table| table.get(stored.primary_source_path.as_str()).ok().flatten())
+                    .map(|guard| guard.value());
+                result.push(statement_metadata_from_content(
+                    content_hash,
+                    stored,
+                    source_meta.as_ref(),
+                ));
+            }
+            sort_statement_metadata(&mut result);
+            return Ok(result);
+        }
+
+        let Some(legacy_table) = store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)? else {
             return Ok(Vec::new());
         };
-
         let mut result = Vec::new();
-        for entry in table.iter().context("Failed to iterate visa_statements")? {
+        for entry in legacy_table.iter().context("Failed to iterate visa_statements")? {
             let (key, value) = entry.context("Failed to read visa_statements entry")?;
             let source_path = key.value();
             let stored = value.value();
-
             if !filter.matches_year_month(stored.statement_year, stored.statement_month) {
                 continue;
             }
+            result.push(statement_metadata_from_legacy(source_path, stored));
+        }
+        sort_statement_metadata(&mut result);
+        Ok(result)
+    }
 
-            let parsed_start = stored
-                .period_start
-                .as_deref()
-                .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
-            let parsed_end = stored
-                .period_end
-                .as_deref()
-                .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
-
-            result.push(StatementMetadata {
-                source_path: PathBuf::from(source_path),
-                content_hash: stored.content_hash,
-                file_size: stored.file_size,
-                modified_time: stored.modified_time,
-                modified_time_ns: stored.modified_time_ns,
-                invoice_number: stored.invoice_number,
-                period_start: parsed_start,
-                period_end: parsed_end,
-                statement_month: StatementMonth {
-                    year: stored.statement_year,
-                    month: stored.statement_month,
-                },
-                declared_total_cents: stored.declared_total_cents,
-                parsed_total_cents: stored.parsed_total_cents,
-                card_name: stored.card_name,
-            });
+    /// Return all known canonical source paths associated with `content_hash`, sorted ascending.
+    ///
+    /// # Errors
+    /// Returns an error if querying `redb` fails.
+    pub fn source_paths_for_hash(&self, content_hash: &str) -> Result<Vec<PathBuf>> {
+        let read_txn = self.begin_read()?;
+        if let Some(sources) = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)? {
+            let mut paths = Vec::new();
+            for entry in sources.iter().context("Failed to iterate visa_source_paths")? {
+                let (key, value) = entry.context("Failed to read visa_source_paths entry")?;
+                if value.value().content_hash == content_hash {
+                    paths.push(PathBuf::from(key.value()));
+                }
+            }
+            paths.sort();
+            return Ok(paths);
         }
 
-        result.sort_by(|left, right| {
-            (left.statement_month.year, left.statement_month.month, &left.source_path).cmp(&(
-                right.statement_month.year,
-                right.statement_month.month,
-                &right.source_path,
-            ))
-        });
-        Ok(result)
+        let Some(hash_index) = store::open_table_if_exists(&read_txn, LEGACY_V1_HASH_INDEX_TABLE)? else {
+            return Ok(Vec::new());
+        };
+        Ok(hash_index
+            .get(content_hash)
+            .context("Failed to read legacy visa_hash_index")?
+            .map_or_default(|guard| vec![PathBuf::from(guard.value())]))
+    }
+
+    /// Look up the `content_hash` currently associated with `path`, if any.
+    ///
+    /// # Errors
+    /// Returns an error if querying `redb` fails.
+    pub fn hash_for_source_path(&self, path: &Path) -> Result<Option<String>> {
+        let canonical = normalize_source_path(path);
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let literal_str = path.to_string_lossy().into_owned();
+
+        let read_txn = self.begin_read()?;
+        if let Some(sources) = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)? {
+            if let Some(guard) = sources
+                .get(canonical_str.as_str())
+                .context("Failed to look up source path in visa_source_paths")?
+            {
+                return Ok(Some(guard.value().content_hash));
+            }
+            if literal_str != canonical_str
+                && let Some(guard) = sources
+                    .get(literal_str.as_str())
+                    .context("Failed to look up literal source path in visa_source_paths")?
+            {
+                return Ok(Some(guard.value().content_hash));
+            }
+            return Ok(None);
+        }
+
+        let Some(legacy_table) = store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)? else {
+            return Ok(None);
+        };
+        if let Some(guard) = legacy_table
+            .get(canonical_str.as_str())
+            .context("Failed to look up source path in legacy visa_statements")?
+        {
+            return Ok(Some(guard.value().content_hash));
+        }
+        if literal_str != canonical_str
+            && let Some(guard) = legacy_table
+                .get(literal_str.as_str())
+                .context("Failed to look up literal source path in legacy visa_statements")?
+        {
+            return Ok(Some(guard.value().content_hash));
+        }
+        Ok(None)
     }
 
     /// Return all distinct transaction years stored in the database, sorted ascending.
@@ -323,12 +421,22 @@ impl VisaDatabase {
     /// Returns an error if querying `redb` fails.
     pub fn available_years(&self) -> Result<Vec<i32>> {
         let read_txn = self.begin_read()?;
-        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
+        if let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
+            let mut years = BTreeSet::new();
+            for entry in table.iter().context("Failed to iterate visa_statement_content")? {
+                let (_, value) = entry.context("Failed to read visa_statement_content entry")?;
+                for item in &value.value().items {
+                    years.insert(item.year);
+                }
+            }
+            return Ok(years.into_iter().collect());
+        }
+
+        let Some(legacy_table) = store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)? else {
             return Ok(Vec::new());
         };
-
         let mut years = BTreeSet::new();
-        for entry in table.iter().context("Failed to iterate visa_statements")? {
+        for entry in legacy_table.iter().context("Failed to iterate visa_statements")? {
             let (_, value) = entry.context("Failed to read visa_statements entry")?;
             for item in &value.value().items {
                 years.insert(item.year);
@@ -346,43 +454,35 @@ impl VisaDatabase {
         let warnings = check_reconciliation(&statements);
 
         let read_txn = self.begin_read()?;
-        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
-            return Ok(DatabaseStatus {
-                statement_count: statements.len(),
-                item_count: 0,
-                years: Vec::new(),
-                earliest_date: None,
-                latest_date: None,
-                net_total_cents: 0,
-                warnings,
-            });
-        };
-
         let mut item_count: usize = 0;
         let mut years = BTreeSet::new();
         let mut earliest_date: Option<String> = None;
         let mut latest_date: Option<String> = None;
         let mut net_total_cents: i64 = 0;
 
-        for entry in table.iter().context("Failed to iterate visa_statements")? {
-            let (_, value) = entry.context("Failed to read visa_statements entry")?;
-            for item in &value.value().items {
-                item_count += 1;
-                years.insert(item.year);
-                net_total_cents += item.sum_cents;
-
-                if earliest_date
-                    .as_deref()
-                    .is_none_or(|current| item.item_date.as_str() < current)
-                {
-                    earliest_date = Some(item.item_date.clone());
-                }
-                if latest_date
-                    .as_deref()
-                    .is_none_or(|current| item.item_date.as_str() > current)
-                {
-                    latest_date = Some(item.item_date.clone());
-                }
+        if let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
+            for entry in table.iter().context("Failed to iterate visa_statement_content")? {
+                let (_, value) = entry.context("Failed to read visa_statement_content entry")?;
+                accumulate_status_items(
+                    &value.value().items,
+                    &mut item_count,
+                    &mut years,
+                    &mut earliest_date,
+                    &mut latest_date,
+                    &mut net_total_cents,
+                );
+            }
+        } else if let Some(legacy_table) = store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)? {
+            for entry in legacy_table.iter().context("Failed to iterate visa_statements")? {
+                let (_, value) = entry.context("Failed to read visa_statements entry")?;
+                accumulate_status_items(
+                    &value.value().items,
+                    &mut item_count,
+                    &mut years,
+                    &mut earliest_date,
+                    &mut latest_date,
+                    &mut net_total_cents,
+                );
             }
         }
 
@@ -397,50 +497,16 @@ impl VisaDatabase {
         })
     }
 
-    /// Delete stored statement rows whose source file no longer exists on disk, removing their embedded items.
+    /// Delete stored statements whose known source files are all confirmed missing on disk.
+    ///
+    /// When a statement has multiple known source paths, missing paths are detached
+    /// and a surviving copy is promoted to primary without losing statement data.
+    /// Permission denied or other I/O errors are not treated as proof of absence.
     ///
     /// # Errors
     /// Returns an error if querying or deleting rows fails.
     pub fn prune_missing_statements(&mut self) -> Result<usize> {
-        let write_txn = self
-            .require_writable()?
-            .begin_write()
-            .context("Failed to begin prune_missing_statements transaction")?;
-        let removed_count = {
-            let mut statements = write_txn
-                .open_table(VISA_STATEMENTS_TABLE)
-                .context("Failed to open visa_statements table")?;
-            let mut hash_index = write_txn
-                .open_table(VISA_HASH_INDEX_TABLE)
-                .context("Failed to open visa_hash_index table")?;
-
-            let missing: Vec<(String, String)> = {
-                let mut entries = Vec::new();
-                for entry in statements.iter().context("Failed to iterate visa_statements")? {
-                    let (key, value) = entry.context("Failed to read visa_statements entry")?;
-                    let path = key.value();
-                    if !Path::new(path).is_file() {
-                        entries.push((path.to_owned(), value.value().content_hash));
-                    }
-                }
-                entries
-            };
-
-            for (path, content_hash) in &missing {
-                let _ = statements
-                    .remove(path.as_str())
-                    .context("Failed to remove missing statement")?;
-                let _ = hash_index
-                    .remove(content_hash.as_str())
-                    .context("Failed to remove missing statement hash")?;
-            }
-            missing.len()
-        };
-
-        write_txn
-            .commit()
-            .context("Failed to commit prune_missing_statements transaction")?;
-        Ok(removed_count)
+        self.prune_missing_statements_with(probe_source_presence)
     }
 
     /// Delete every stored statement and transaction from the database, returning removed statement count.
@@ -453,36 +519,36 @@ impl VisaDatabase {
             .begin_write()
             .context("Failed to begin clear_all transaction")?;
         let removed_count = {
-            let mut statements = write_txn
-                .open_table(VISA_STATEMENTS_TABLE)
-                .context("Failed to open visa_statements table")?;
-            let mut hash_index = write_txn
-                .open_table(VISA_HASH_INDEX_TABLE)
-                .context("Failed to open visa_hash_index table")?;
+            let mut contents = write_txn
+                .open_table(VISA_STATEMENT_CONTENT_TABLE)
+                .context("Failed to open visa_statement_content table")?;
+            let mut sources = write_txn
+                .open_table(VISA_SOURCE_PATHS_TABLE)
+                .context("Failed to open visa_source_paths table")?;
 
-            let statement_keys: Vec<String> = statements
+            let content_keys: Vec<String> = contents
                 .iter()
-                .context("Failed to iterate visa_statements")?
+                .context("Failed to iterate visa_statement_content")?
                 .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .context("Failed to collect visa_statements keys")?;
-            let hash_keys: Vec<String> = hash_index
+                .context("Failed to collect visa_statement_content keys")?;
+            let source_keys: Vec<String> = sources
                 .iter()
-                .context("Failed to iterate visa_hash_index")?
+                .context("Failed to iterate visa_source_paths")?
                 .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .context("Failed to collect visa_hash_index keys")?;
+                .context("Failed to collect visa_source_paths keys")?;
 
-            let count = statement_keys.len();
-            for key in statement_keys {
-                let _ = statements
+            let count = content_keys.len();
+            for key in content_keys {
+                let _ = contents
                     .remove(key.as_str())
-                    .context("Failed to remove statement during clear_all")?;
+                    .context("Failed to remove statement content during clear_all")?;
             }
-            for key in hash_keys {
-                let _ = hash_index
+            for key in source_keys {
+                let _ = sources
                     .remove(key.as_str())
-                    .context("Failed to remove hash index entry during clear_all")?;
+                    .context("Failed to remove source path during clear_all")?;
             }
             count
         };
@@ -510,6 +576,99 @@ impl VisaDatabase {
         store::pending_unified_component_migration(path, &[], COMPONENT_NAME, &["visa_statements", "visa_items"])
     }
 
+    /// Prune missing statements using a caller-supplied path presence probe.
+    fn prune_missing_statements_with<F>(&self, mut probe: F) -> Result<usize>
+    where
+        F: FnMut(&Path) -> SourcePresence,
+    {
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin prune_missing_statements transaction")?;
+        let removed_statements = {
+            let mut contents = write_txn
+                .open_table(VISA_STATEMENT_CONTENT_TABLE)
+                .context("Failed to open visa_statement_content table")?;
+            let mut sources = write_txn
+                .open_table(VISA_SOURCE_PATHS_TABLE)
+                .context("Failed to open visa_source_paths table")?;
+
+            let mut missing_sources: Vec<(String, String)> = Vec::new();
+            let mut affected_hashes: BTreeSet<String> = BTreeSet::new();
+            let mut surviving_present_by_hash: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut surviving_inaccessible_by_hash: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+
+            for entry in sources.iter().context("Failed to iterate visa_source_paths")? {
+                let (key, value) = entry.context("Failed to read visa_source_paths entry")?;
+                let path_str = key.value().to_owned();
+                let hash = value.value().content_hash;
+                match probe(Path::new(&path_str)) {
+                    SourcePresence::Present => {
+                        surviving_present_by_hash.entry(hash).or_default().push(path_str);
+                    }
+                    SourcePresence::Inaccessible => {
+                        surviving_inaccessible_by_hash.entry(hash).or_default().push(path_str);
+                    }
+                    SourcePresence::ConfirmedMissing => {
+                        affected_hashes.insert(hash.clone());
+                        missing_sources.push((path_str, hash));
+                    }
+                }
+            }
+
+            for (path_str, _) in &missing_sources {
+                let _ = sources
+                    .remove(path_str.as_str())
+                    .context("Failed to remove missing source path")?;
+            }
+
+            let mut removed_content_count = 0usize;
+            for hash in affected_hashes {
+                let next_primary = surviving_present_by_hash
+                    .get_mut(&hash)
+                    .and_then(|paths| {
+                        paths.sort();
+                        paths.first().cloned()
+                    })
+                    .or_else(|| {
+                        surviving_inaccessible_by_hash.get_mut(&hash).and_then(|paths| {
+                            paths.sort();
+                            paths.first().cloned()
+                        })
+                    });
+
+                if let Some(promoted_path) = next_primary {
+                    let current = contents
+                        .get(hash.as_str())
+                        .context("Failed to read statement content during prune promotion")?
+                        .map(|guard| guard.value());
+                    if let Some(mut record) = current
+                        && record.primary_source_path != promoted_path
+                    {
+                        record.primary_source_path = promoted_path;
+                        contents
+                            .insert(hash.as_str(), &record)
+                            .context("Failed to promote surviving source path during prune")?;
+                    }
+                } else if contents
+                    .remove(hash.as_str())
+                    .context("Failed to remove orphaned statement content during prune")?
+                    .is_some()
+                {
+                    removed_content_count += 1;
+                }
+            }
+            removed_content_count
+        };
+
+        write_txn
+            .commit()
+            .context("Failed to commit prune_missing_statements transaction")?;
+        Ok(removed_statements)
+    }
+
     /// Begin a read transaction against the underlying database.
     fn begin_read(&self) -> Result<ReadTransaction> {
         match &self.backend {
@@ -528,27 +687,35 @@ impl VisaDatabase {
     }
 }
 
-impl StoredValue for StoredStatement {
+impl StoredValue for StoredStatementContent {
+    const TYPE_NAME: &'static str = "cli_tools_visaparse::StoredStatementContent";
+}
+
+impl StoredValue for StoredSourcePath {
+    const TYPE_NAME: &'static str = "cli_tools_visaparse::StoredSourcePath";
+}
+
+impl StoredValue for LegacyStoredStatement {
     const TYPE_NAME: &'static str = "cli_tools_visaparse::StoredStatement";
 }
 
-/// Ensure the `visa_statements` and `visa_hash_index` tables exist and import legacy `SQLite` rows once.
+/// Ensure v2 `visaparse` tables exist, importing legacy `SQLite` or migrating v1 `redb` rows once.
 fn ensure_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
     store::migrate_component(
         database,
         COMPONENT_NAME,
         SCHEMA_VERSION,
         |write_txn, current_version| {
-            if current_version < 1 {
+            if current_version == 0 {
                 #[cfg(feature = "legacy-sqlite-import")]
                 {
                     cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_paths)?;
-                    let mut statements = write_txn
-                        .open_table(VISA_STATEMENTS_TABLE)
-                        .context("Failed to create visa_statements table")?;
-                    let mut hash_index = write_txn
-                        .open_table(VISA_HASH_INDEX_TABLE)
-                        .context("Failed to create visa_hash_index table")?;
+                    let mut contents = write_txn
+                        .open_table(VISA_STATEMENT_CONTENT_TABLE)
+                        .context("Failed to create visa_statement_content table")?;
+                    let mut sources = write_txn
+                        .open_table(VISA_SOURCE_PATHS_TABLE)
+                        .context("Failed to create visa_source_paths table")?;
 
                     let authoritative = cli_tools_db::legacy_sqlite::select_authoritative_legacy_sources(
                         legacy_paths,
@@ -556,23 +723,94 @@ fn ensure_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
                         &["visa_statements", "visa_items"],
                     )?;
                     for legacy_path in &authoritative {
-                        import_legacy_sqlite_file(legacy_path, &mut statements, &mut hash_index)?;
+                        import_legacy_sqlite_file(legacy_path, &mut contents, &mut sources)?;
                     }
                 }
                 #[cfg(not(feature = "legacy-sqlite-import"))]
                 {
                     let _ = legacy_paths;
                     let _ = write_txn
-                        .open_table(VISA_STATEMENTS_TABLE)
-                        .context("Failed to create visa_statements table")?;
+                        .open_table(VISA_STATEMENT_CONTENT_TABLE)
+                        .context("Failed to create visa_statement_content table")?;
                     let _ = write_txn
-                        .open_table(VISA_HASH_INDEX_TABLE)
-                        .context("Failed to create visa_hash_index table")?;
+                        .open_table(VISA_SOURCE_PATHS_TABLE)
+                        .context("Failed to create visa_source_paths table")?;
                 }
+            } else if current_version < 2 {
+                migrate_v1_redb_tables(write_txn)?;
             }
             Ok(())
         },
     )
+}
+
+/// Migrate existing v1 `visa_statements` / `visa_hash_index` records into v2 tables in place.
+fn migrate_v1_redb_tables(write_txn: &redb::WriteTransaction) -> Result<()> {
+    let legacy_rows: Vec<(String, LegacyStoredStatement)> = {
+        let mut rows = Vec::new();
+        if let Ok(legacy_table) = write_txn.open_table(LEGACY_V1_STATEMENTS_TABLE) {
+            for entry in legacy_table
+                .iter()
+                .context("Failed to iterate v1 visa_statements during v2 migration")?
+            {
+                let (key, value) = entry.context("Failed to read v1 visa_statements entry")?;
+                rows.push((key.value().to_owned(), value.value()));
+            }
+        }
+        rows
+    };
+
+    {
+        let mut contents = write_txn
+            .open_table(VISA_STATEMENT_CONTENT_TABLE)
+            .context("Failed to create visa_statement_content table during v2 migration")?;
+        let mut sources = write_txn
+            .open_table(VISA_SOURCE_PATHS_TABLE)
+            .context("Failed to create visa_source_paths table during v2 migration")?;
+
+        for (source_path, legacy) in legacy_rows {
+            if contents
+                .get(legacy.content_hash.as_str())
+                .context("Failed to check visa_statement_content during v2 migration")?
+                .is_none()
+            {
+                let content = StoredStatementContent {
+                    primary_source_path: source_path.clone(),
+                    invoice_number: legacy.invoice_number,
+                    period_start: legacy.period_start,
+                    period_end: legacy.period_end,
+                    statement_year: legacy.statement_year,
+                    statement_month: legacy.statement_month,
+                    declared_total_cents: legacy.declared_total_cents,
+                    parsed_total_cents: legacy.parsed_total_cents,
+                    card_name: legacy.card_name,
+                    imported_at: legacy.imported_at,
+                    items: legacy.items,
+                };
+                contents
+                    .insert(legacy.content_hash.as_str(), &content)
+                    .context("Failed to insert migrated statement content")?;
+            }
+
+            let source_record = StoredSourcePath {
+                content_hash: legacy.content_hash,
+                file_size: legacy.file_size,
+                modified_time: legacy.modified_time,
+                modified_time_ns: legacy.modified_time_ns,
+            };
+            sources
+                .insert(source_path.as_str(), &source_record)
+                .context("Failed to insert migrated source path")?;
+        }
+    }
+
+    let _ = write_txn
+        .delete_table(LEGACY_V1_STATEMENTS_TABLE)
+        .context("Failed to remove migrated v1 visa_statements table")?;
+    let _ = write_txn
+        .delete_table(LEGACY_V1_HASH_INDEX_TABLE)
+        .context("Failed to remove migrated v1 visa_hash_index table")?;
+    Ok(())
 }
 
 /// Synchronize a single XML statement file inside an open write transaction.
@@ -581,21 +819,25 @@ fn sync_single_file(
     rules: &ProcessingRules,
     force_reparse: bool,
     now: i64,
-    statements: &mut redb::Table<'_, &str, PostcardValue<StoredStatement>>,
-    hash_index: &mut redb::Table<'_, &str, &str>,
+    contents: &mut redb::Table<'_, &str, PostcardValue<StoredStatementContent>>,
+    sources: &mut redb::Table<'_, &str, PostcardValue<StoredSourcePath>>,
     summary: &mut SyncSummary,
 ) -> Result<()> {
     let canonical_path = normalize_source_path(file);
     let source_path_str = canonical_path.to_string_lossy().into_owned();
 
-    let existing_by_path = statements
+    let existing_source = sources
         .get(source_path_str.as_str())
-        .context("Failed to look up statement by source_path")?
+        .context("Failed to look up source path in visa_source_paths")?
         .map(|guard| guard.value());
 
     if !force_reparse
-        && let Some(ref existing) = existing_by_path
-        && file_matches_statement(file, existing)
+        && let Some(ref source_record) = existing_source
+        && file_matches_source(file, source_record)
+        && contents
+            .get(source_record.content_hash.as_str())
+            .context("Failed to verify statement content for unchanged source")?
+            .is_some()
     {
         summary.skipped += 1;
         return Ok(());
@@ -615,75 +857,130 @@ fn sync_single_file(
         });
     }
 
-    let existing_path_for_hash = hash_index
-        .get(meta.content_hash.as_str())
-        .context("Failed to look up statement by content_hash")?
-        .map(|guard| guard.value().to_owned());
+    let new_source_record = StoredSourcePath {
+        content_hash: meta.content_hash.clone(),
+        file_size: meta.file_size,
+        modified_time: meta.modified_time,
+        modified_time_ns: meta.modified_time_ns,
+    };
 
-    if let Some(existing_path) = existing_path_for_hash {
-        if existing_path != source_path_str {
+    let existing_content = contents
+        .get(meta.content_hash.as_str())
+        .context("Failed to look up statement content by content_hash")?
+        .map(|guard| guard.value());
+
+    if let Some(existing_payload) = existing_content {
+        sources
+            .insert(source_path_str.as_str(), &new_source_record)
+            .context("Failed to associate source path with existing statement content")?;
+
+        if let Some(previous_source) = existing_source.as_ref()
+            && previous_source.content_hash != meta.content_hash
+        {
+            detach_source_from_hash(&previous_source.content_hash, &source_path_str, contents, sources)?;
+        }
+
+        let was_already_same_hash = existing_source
+            .as_ref()
+            .is_some_and(|previous| previous.content_hash == meta.content_hash);
+
+        if force_reparse {
+            let refreshed = build_stored_content(
+                existing_payload.primary_source_path.clone(),
+                meta,
+                now,
+                to_stored_items(&parsed.items),
+            );
+            contents
+                .insert(meta.content_hash.as_str(), &refreshed)
+                .context("Failed to refresh statement content on reparse")?;
+        }
+
+        if was_already_same_hash {
+            if force_reparse {
+                summary.updated += 1;
+            } else {
+                summary.skipped += 1;
+            }
+        } else {
             summary.duplicates += 1;
             summary.warnings.push(ReconciliationWarning::DuplicateStatement {
                 source_path: source_path_str,
-                existing_path,
+                existing_path: existing_payload.primary_source_path,
                 content_hash: meta.content_hash.clone(),
             });
-            return Ok(());
-        }
-
-        let items = if force_reparse {
-            to_stored_items(&parsed.items)
-        } else if let Some(existing) = existing_by_path {
-            existing.items
-        } else {
-            to_stored_items(&parsed.items)
-        };
-        let updated_record = build_stored_statement(meta, now, items);
-        statements
-            .insert(source_path_str.as_str(), &updated_record)
-            .context("Failed to update statement record")?;
-
-        if force_reparse {
-            summary.updated += 1;
-        } else {
-            summary.skipped += 1;
         }
         return Ok(());
     }
 
-    let new_record = build_stored_statement(meta, now, to_stored_items(&parsed.items));
-    if let Some(previous) = existing_by_path {
-        if previous.content_hash != meta.content_hash {
-            let _ = hash_index
-                .remove(previous.content_hash.as_str())
-                .context("Failed to remove old content_hash index entry")?;
+    let new_content = build_stored_content(source_path_str.clone(), meta, now, to_stored_items(&parsed.items));
+    contents
+        .insert(meta.content_hash.as_str(), &new_content)
+        .context("Failed to insert statement content record")?;
+    sources
+        .insert(source_path_str.as_str(), &new_source_record)
+        .context("Failed to insert source path record")?;
+
+    if let Some(previous_source) = existing_source {
+        if previous_source.content_hash != meta.content_hash {
+            detach_source_from_hash(&previous_source.content_hash, &source_path_str, contents, sources)?;
         }
-        statements
-            .insert(source_path_str.as_str(), &new_record)
-            .context("Failed to update statement record")?;
-        hash_index
-            .insert(meta.content_hash.as_str(), source_path_str.as_str())
-            .context("Failed to update content_hash index")?;
         summary.updated += 1;
     } else {
-        statements
-            .insert(source_path_str.as_str(), &new_record)
-            .context("Failed to insert statement record")?;
-        hash_index
-            .insert(meta.content_hash.as_str(), source_path_str.as_str())
-            .context("Failed to insert content_hash index")?;
         summary.added += 1;
     }
 
     Ok(())
 }
 
-/// Import `visa_statements` and `visa_items` rows from a legacy `SQLite` database file into `redb`.
+/// Reconcile `old_hash` after `detached_path` no longer points to it, promoting a survivor or removing content.
+fn detach_source_from_hash(
+    old_hash: &str,
+    detached_path: &str,
+    contents: &mut redb::Table<'_, &str, PostcardValue<StoredStatementContent>>,
+    sources: &redb::Table<'_, &str, PostcardValue<StoredSourcePath>>,
+) -> Result<()> {
+    let mut remaining_paths: Vec<String> = Vec::new();
+    for entry in sources
+        .iter()
+        .context("Failed to scan visa_source_paths during detach")?
+    {
+        let (key, value) = entry.context("Failed to read visa_source_paths entry during detach")?;
+        if value.value().content_hash == old_hash {
+            remaining_paths.push(key.value().to_owned());
+        }
+    }
+
+    if remaining_paths.is_empty() {
+        let _ = contents
+            .remove(old_hash)
+            .context("Failed to remove orphaned statement content after detach")?;
+        return Ok(());
+    }
+
+    remaining_paths.sort();
+    let current = contents
+        .get(old_hash)
+        .context("Failed to read statement content during detach promotion")?
+        .map(|guard| guard.value());
+    if let Some(mut record) = current
+        && record.primary_source_path == detached_path
+        && let Some(promoted) = remaining_paths.first()
+    {
+        record.primary_source_path.clone_from(promoted);
+        contents
+            .insert(old_hash, &record)
+            .context("Failed to promote surviving source path after detach")?;
+    }
+    Ok(())
+}
+
+/// Import `visa_statements` and `visa_items` rows from a legacy `SQLite` database file into v2 `redb` tables.
 #[cfg(feature = "legacy-sqlite-import")]
 fn import_legacy_sqlite_file(
     legacy_path: &Path,
-    statements_table: &mut redb::Table<'_, &str, PostcardValue<StoredStatement>>,
-    hash_index_table: &mut redb::Table<'_, &str, &str>,
+    contents_table: &mut redb::Table<'_, &str, PostcardValue<StoredStatementContent>>,
+    sources_table: &mut redb::Table<'_, &str, PostcardValue<StoredSourcePath>>,
 ) -> Result<()> {
     let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
         return Ok(());
@@ -712,7 +1009,7 @@ fn import_legacy_sqlite_file(
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                StoredStatement {
+                LegacyStoredStatement {
                     content_hash: row.get(2)?,
                     file_size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                     modified_time: row.get(4)?,
@@ -733,27 +1030,48 @@ fn import_legacy_sqlite_file(
         .with_context(|| format!("Failed to read legacy visa_statements from {}", legacy_path.display()))?;
 
     for row in stmt_rows {
-        let (id, source_path, mut record) = row.context("Failed to decode legacy visa_statements row")?;
+        let (id, source_path, record) = row.context("Failed to decode legacy visa_statements row")?;
 
-        if statements_table
+        if sources_table
             .get(source_path.as_str())
-            .context("Failed to check existing statement during legacy import")?
+            .context("Failed to check existing source path during legacy import")?
             .is_some()
-            || hash_index_table
-                .get(record.content_hash.as_str())
-                .context("Failed to check existing hash during legacy import")?
-                .is_some()
         {
             continue;
         }
 
-        record.items = items_by_statement.remove(&id).unwrap_or_default();
-        statements_table
-            .insert(source_path.as_str(), &record)
-            .context("Failed to insert legacy visa_statement")?;
-        hash_index_table
-            .insert(record.content_hash.as_str(), source_path.as_str())
-            .context("Failed to insert legacy visa_hash_index")?;
+        if contents_table
+            .get(record.content_hash.as_str())
+            .context("Failed to check existing content hash during legacy import")?
+            .is_none()
+        {
+            let content = StoredStatementContent {
+                primary_source_path: source_path.clone(),
+                invoice_number: record.invoice_number,
+                period_start: record.period_start,
+                period_end: record.period_end,
+                statement_year: record.statement_year,
+                statement_month: record.statement_month,
+                declared_total_cents: record.declared_total_cents,
+                parsed_total_cents: record.parsed_total_cents,
+                card_name: record.card_name,
+                imported_at: record.imported_at,
+                items: items_by_statement.remove(&id).unwrap_or_default(),
+            };
+            contents_table
+                .insert(record.content_hash.as_str(), &content)
+                .context("Failed to insert legacy statement content")?;
+        }
+
+        let source_record = StoredSourcePath {
+            content_hash: record.content_hash,
+            file_size: record.file_size,
+            modified_time: record.modified_time,
+            modified_time_ns: record.modified_time_ns,
+        };
+        sources_table
+            .insert(source_path.as_str(), &source_record)
+            .context("Failed to insert legacy source path")?;
     }
 
     Ok(())
@@ -800,6 +1118,146 @@ fn load_legacy_visa_items(
     Ok(items_by_statement)
 }
 
+/// Convert stored items into filtered domain [`VisaItem`] entries applying current `rules`.
+fn collect_matching_items(
+    stored_items: &[StoredVisaItem],
+    filter: &DateFilter,
+    rules: &ProcessingRules,
+    out: &mut Vec<VisaItem>,
+) -> Result<()> {
+    for stored_item in stored_items {
+        let date = Date::strptime("%Y-%m-%d", &stored_item.item_date)
+            .with_context(|| format!("Invalid stored item date: {}", stored_item.item_date))?;
+        let name = rules.normalization.normalize(&stored_item.raw_name);
+        let category = rules.categories.classify(&name);
+        let item = VisaItem::new(
+            date,
+            stored_item.raw_name.clone(),
+            name,
+            stored_item.sum_cents,
+            category,
+        );
+        if filter.matches_item(&item) {
+            out.push(item);
+        }
+    }
+    Ok(())
+}
+
+/// Accumulate status totals and date bounds across stored items.
+fn accumulate_status_items(
+    stored_items: &[StoredVisaItem],
+    item_count: &mut usize,
+    years: &mut BTreeSet<i32>,
+    earliest_date: &mut Option<String>,
+    latest_date: &mut Option<String>,
+    net_total_cents: &mut i64,
+) {
+    for item in stored_items {
+        *item_count += 1;
+        years.insert(item.year);
+        *net_total_cents += item.sum_cents;
+
+        if earliest_date
+            .as_deref()
+            .is_none_or(|current| item.item_date.as_str() < current)
+        {
+            *earliest_date = Some(item.item_date.clone());
+        }
+        if latest_date
+            .as_deref()
+            .is_none_or(|current| item.item_date.as_str() > current)
+        {
+            *latest_date = Some(item.item_date.clone());
+        }
+    }
+}
+
+/// Build [`StatementMetadata`] from a v2 content record and its primary source metadata.
+fn statement_metadata_from_content(
+    content_hash: String,
+    stored: StoredStatementContent,
+    source_meta: Option<&StoredSourcePath>,
+) -> StatementMetadata {
+    let parsed_start = stored
+        .period_start
+        .as_deref()
+        .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
+    let parsed_end = stored
+        .period_end
+        .as_deref()
+        .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
+
+    StatementMetadata {
+        source_path: PathBuf::from(stored.primary_source_path),
+        content_hash,
+        file_size: source_meta.map_or(0, |meta| meta.file_size),
+        modified_time: source_meta.and_then(|meta| meta.modified_time),
+        modified_time_ns: source_meta.map_or(0, |meta| meta.modified_time_ns),
+        invoice_number: stored.invoice_number,
+        period_start: parsed_start,
+        period_end: parsed_end,
+        statement_month: StatementMonth {
+            year: stored.statement_year,
+            month: stored.statement_month,
+        },
+        declared_total_cents: stored.declared_total_cents,
+        parsed_total_cents: stored.parsed_total_cents,
+        card_name: stored.card_name,
+    }
+}
+
+/// Build [`StatementMetadata`] from a legacy v1 statement row (read-only fallback).
+fn statement_metadata_from_legacy(source_path: &str, stored: LegacyStoredStatement) -> StatementMetadata {
+    let parsed_start = stored
+        .period_start
+        .as_deref()
+        .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
+    let parsed_end = stored
+        .period_end
+        .as_deref()
+        .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
+
+    StatementMetadata {
+        source_path: PathBuf::from(source_path),
+        content_hash: stored.content_hash,
+        file_size: stored.file_size,
+        modified_time: stored.modified_time,
+        modified_time_ns: stored.modified_time_ns,
+        invoice_number: stored.invoice_number,
+        period_start: parsed_start,
+        period_end: parsed_end,
+        statement_month: StatementMonth {
+            year: stored.statement_year,
+            month: stored.statement_month,
+        },
+        declared_total_cents: stored.declared_total_cents,
+        parsed_total_cents: stored.parsed_total_cents,
+        card_name: stored.card_name,
+    }
+}
+
+/// Sort statement metadata deterministically by statement year, month, and primary source path.
+fn sort_statement_metadata(statements: &mut [StatementMetadata]) {
+    statements.sort_by(|left, right| {
+        (left.statement_month.year, left.statement_month.month, &left.source_path).cmp(&(
+            right.statement_month.year,
+            right.statement_month.month,
+            &right.source_path,
+        ))
+    });
+}
+
+/// Check whether a tracked source file is present, confirmed missing, or inaccessible due to an I/O error.
+fn probe_source_presence(path: &Path) -> SourcePresence {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => SourcePresence::Present,
+        Ok(_) => SourcePresence::ConfirmedMissing,
+        Err(error) if error.kind() == ErrorKind::NotFound => SourcePresence::ConfirmedMissing,
+        Err(_) => SourcePresence::Inaccessible,
+    }
+}
+
 /// Convert domain [`VisaItem`] slices into persisted [`StoredVisaItem`] records.
 fn to_stored_items(items: &[VisaItem]) -> Vec<StoredVisaItem> {
     items
@@ -815,13 +1273,15 @@ fn to_stored_items(items: &[VisaItem]) -> Vec<StoredVisaItem> {
         .collect()
 }
 
-/// Build a [`StoredStatement`] record from parsed metadata and transaction items.
-fn build_stored_statement(meta: &StatementMetadata, imported_at: i64, items: Vec<StoredVisaItem>) -> StoredStatement {
-    StoredStatement {
-        content_hash: meta.content_hash.clone(),
-        file_size: meta.file_size,
-        modified_time: meta.modified_time,
-        modified_time_ns: meta.modified_time_ns,
+/// Build a [`StoredStatementContent`] record from parsed metadata and transaction items.
+fn build_stored_content(
+    primary_source_path: String,
+    meta: &StatementMetadata,
+    imported_at: i64,
+    items: Vec<StoredVisaItem>,
+) -> StoredStatementContent {
+    StoredStatementContent {
+        primary_source_path,
         invoice_number: meta.invoice_number.clone(),
         period_start: meta.period_start.map(|date| date.strftime("%Y-%m-%d").to_string()),
         period_end: meta.period_end.map(|date| date.strftime("%Y-%m-%d").to_string()),
@@ -847,8 +1307,8 @@ fn current_unix_timestamp() -> i64 {
         .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Check whether `file`'s current size and modification timestamp match a stored statement record.
-fn file_matches_statement(file: &Path, stored: &StoredStatement) -> bool {
+/// Check whether `file`'s current size and modification timestamp match a stored source path entry.
+fn file_matches_source(file: &Path, stored: &StoredSourcePath) -> bool {
     let Ok(metadata) = std::fs::metadata(file) else {
         return false;
     };
@@ -914,7 +1374,7 @@ mod test_visa_database {
         let mut database = VisaDatabase::open_in_memory().unwrap();
 
         let first = database
-            .sync_files(&[feb_path.clone(), duplicate_path], &rules, false)
+            .sync_files(&[feb_path.clone(), duplicate_path.clone()], &rules, false)
             .unwrap();
         assert_eq!(first.added, 1);
         assert_eq!(first.duplicates, 1);
@@ -925,6 +1385,15 @@ mod test_visa_database {
             [ReconciliationWarning::DuplicateStatement { .. }]
         ));
 
+        let hash = database.hash_for_source_path(&feb_path).unwrap().unwrap();
+        assert_eq!(
+            database.hash_for_source_path(&duplicate_path).unwrap().as_deref(),
+            Some(hash.as_str())
+        );
+        let mut expected_paths = vec![normalize_source_path(&feb_path), normalize_source_path(&duplicate_path)];
+        expected_paths.sort();
+        assert_eq!(database.source_paths_for_hash(&hash).unwrap(), expected_paths);
+
         // Second sync with unchanged file skips without reparsing.
         let second = database
             .sync_files(std::slice::from_ref(&feb_path), &rules, false)
@@ -933,7 +1402,7 @@ mod test_visa_database {
         assert_eq!(second.added, 0);
         assert_eq!(second.updated, 0);
 
-        // Updating content on disk triggers an update and replaces items cleanly.
+        // Updating content on disk triggers an update and leaves duplicate_path owning the original statement.
         std::fs::write(
             &feb_path,
             sample_xml("20240229", "05.02. Osto WOLT OY FINLAND  42,00", "42,00"),
@@ -946,9 +1415,234 @@ mod test_visa_database {
         assert_eq!(third.added, 0);
 
         let items = database.query_items(&DateFilter::default(), &rules).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, "WOLT");
-        assert_eq!(items[0].sum_cents, 4_200);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items.iter().map(|item| item.sum_cents).sum::<i64>(), 6_750);
+    }
+
+    #[test]
+    fn rename_import_and_prune_preserves_statement_and_promotes_new_path() {
+        let tree = TempTree::new();
+        let db_path = tree.join("cli-tools.redb");
+        let original = tree.file_with(
+            "2024/original.xml",
+            sample_xml("20240331", "10.03. Osto K-MARKET KAMPPI  33,40", "33,40"),
+        );
+        let renamed = tree.join("2024/renamed.xml");
+        let rules = ProcessingRules::default();
+
+        let hash = {
+            let mut db = VisaDatabase::open_at(&db_path).unwrap();
+            let first = db.sync_files(std::slice::from_ref(&original), &rules, false).unwrap();
+            assert_eq!(first.added, 1);
+            let hash = db.hash_for_source_path(&original).unwrap().unwrap();
+
+            std::fs::rename(&original, &renamed).unwrap();
+            let second = db.sync_files(std::slice::from_ref(&renamed), &rules, false).unwrap();
+            assert_eq!(second.duplicates, 1);
+            assert_eq!(
+                db.hash_for_source_path(&renamed).unwrap().as_deref(),
+                Some(hash.as_str())
+            );
+
+            // Prune detaches the missing original and promotes renamed without deleting the statement.
+            assert_eq!(db.prune_missing_statements().unwrap(), 0);
+            hash
+        };
+
+        // Reopen from disk to confirm durability and both index directions.
+        let reopened = VisaDatabase::open_at(&db_path).unwrap();
+        let status = reopened.status().unwrap();
+        assert_eq!(status.statement_count, 1);
+        assert_eq!(status.item_count, 1);
+        assert_eq!(status.net_total_cents, 3_340);
+
+        let statements = reopened.query_statements(&DateFilter::default()).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].source_path, normalize_source_path(&renamed));
+        assert_eq!(reopened.hash_for_source_path(&original).unwrap(), None);
+        assert_eq!(
+            reopened.hash_for_source_path(&renamed).unwrap().as_deref(),
+            Some(hash.as_str())
+        );
+        assert_eq!(
+            reopened.source_paths_for_hash(&hash).unwrap(),
+            vec![normalize_source_path(&renamed)]
+        );
+    }
+
+    #[test]
+    fn two_copies_promote_survivor_on_original_delete_and_remove_only_when_last_copy_missing() {
+        let tree = TempTree::new();
+        let xml = sample_xml("20240430", "12.04. Osto ALEPA  19,90", "19,90");
+        let copy_one = tree.file_with("a/apr.xml", &xml);
+        let copy_two = tree.file_with("b/apr_backup.xml", &xml);
+        let rules = ProcessingRules::default();
+
+        let mut db = VisaDatabase::open_in_memory().unwrap();
+        let sync = db
+            .sync_files(&[copy_one.clone(), copy_two.clone()], &rules, false)
+            .unwrap();
+        assert_eq!(sync.added, 1);
+        assert_eq!(sync.duplicates, 1);
+        let hash = db.hash_for_source_path(&copy_one).unwrap().unwrap();
+
+        // Delete original copy -> survivor is promoted and statement remains.
+        std::fs::remove_file(&copy_one).unwrap();
+        assert_eq!(db.prune_missing_statements().unwrap(), 0);
+        assert_eq!(db.status().unwrap().statement_count, 1);
+        assert_eq!(db.status().unwrap().net_total_cents, 1_990);
+        assert_eq!(db.hash_for_source_path(&copy_one).unwrap(), None);
+        assert_eq!(
+            db.source_paths_for_hash(&hash).unwrap(),
+            vec![normalize_source_path(&copy_two)]
+        );
+        assert_eq!(
+            db.query_statements(&DateFilter::default()).unwrap()[0].source_path,
+            normalize_source_path(&copy_two)
+        );
+
+        // Delete final copy -> content is now removed.
+        std::fs::remove_file(&copy_two).unwrap();
+        assert_eq!(db.prune_missing_statements().unwrap(), 1);
+        assert_eq!(db.status().unwrap().statement_count, 0);
+        assert_eq!(db.status().unwrap().item_count, 0);
+        assert_eq!(db.source_paths_for_hash(&hash).unwrap(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn overwriting_statement_b_with_statement_a_detaches_and_removes_b_atomically() {
+        let tree = TempTree::new();
+        let xml_a = sample_xml("20240531", "02.05. Osto K-MARKET  15,00", "15,00");
+        let xml_b = sample_xml("20240630", "03.06. Osto WOLT  45,00", "45,00");
+        let path_a = tree.file_with("a.xml", &xml_a);
+        let path_b = tree.file_with("b.xml", &xml_b);
+        let rules = ProcessingRules::default();
+
+        let mut db = VisaDatabase::open_in_memory().unwrap();
+        let initial = db.sync_files(&[path_a.clone(), path_b.clone()], &rules, false).unwrap();
+        assert_eq!(initial.added, 2);
+        let hash_a = db.hash_for_source_path(&path_a).unwrap().unwrap();
+        let hash_b = db.hash_for_source_path(&path_b).unwrap().unwrap();
+        assert_ne!(hash_a, hash_b);
+        assert_eq!(db.status().unwrap().net_total_cents, 6_000);
+
+        // Overwrite B with A's bytes and sync B.
+        std::fs::write(&path_b, &xml_a).unwrap();
+        let overwrite = db.sync_files(std::slice::from_ref(&path_b), &rules, false).unwrap();
+        assert_eq!(overwrite.duplicates, 1);
+
+        // B's old content is gone, only A's payload remains, and both paths point to hash_a.
+        let status = db.status().unwrap();
+        assert_eq!(status.statement_count, 1);
+        assert_eq!(status.item_count, 1);
+        assert_eq!(status.net_total_cents, 1_500);
+        assert_eq!(
+            db.hash_for_source_path(&path_b).unwrap().as_deref(),
+            Some(hash_a.as_str())
+        );
+        assert_eq!(db.source_paths_for_hash(&hash_b).unwrap(), Vec::<PathBuf>::new());
+        let mut expected_a_paths = vec![normalize_source_path(&path_a), normalize_source_path(&path_b)];
+        expected_a_paths.sort();
+        assert_eq!(db.source_paths_for_hash(&hash_a).unwrap(), expected_a_paths);
+
+        // Reparsing path_a refreshes content without duplicating rows or breaking aliases.
+        let reparse = db.sync_files(std::slice::from_ref(&path_a), &rules, true).unwrap();
+        assert_eq!(reparse.updated, 1);
+        assert_eq!(db.status().unwrap().statement_count, 1);
+        assert_eq!(db.source_paths_for_hash(&hash_a).unwrap(), expected_a_paths);
+    }
+
+    #[test]
+    fn prune_does_not_remove_inaccessible_sources_and_sync_rolls_back_on_error() {
+        let tree = TempTree::new();
+        let xml_ok = tree.file_with("ok.xml", sample_xml("20240731", "01.07. Osto ALEPA  11,00", "11,00"));
+        let xml_new = tree.file_with("new.xml", sample_xml("20240831", "01.08. Osto PRISMA  22,00", "22,00"));
+        let xml_bad = tree.file_with("bad.xml", "<Finvoice><broken");
+        let rules = ProcessingRules::default();
+
+        let mut db = VisaDatabase::open_in_memory().unwrap();
+        db.sync_files(std::slice::from_ref(&xml_ok), &rules, false).unwrap();
+        let ok_hash = db.hash_for_source_path(&xml_ok).unwrap().unwrap();
+
+        // Inaccessible (e.g. permission denied / unmounted drive I/O error) must NOT be pruned.
+        assert_eq!(
+            db.prune_missing_statements_with(|_| SourcePresence::Inaccessible)
+                .unwrap(),
+            0
+        );
+        assert_eq!(db.status().unwrap().statement_count, 1);
+        assert_eq!(db.status().unwrap().net_total_cents, 1_100);
+        assert_eq!(
+            db.source_paths_for_hash(&ok_hash).unwrap(),
+            vec![normalize_source_path(&xml_ok)]
+        );
+
+        // A failing file in a sync batch must roll back earlier files in the same transaction.
+        let err = db.sync_files(&[xml_new.clone(), xml_bad], &rules, false);
+        assert!(err.is_err());
+        assert_eq!(db.status().unwrap().statement_count, 1);
+        assert_eq!(db.status().unwrap().net_total_cents, 1_100);
+        assert_eq!(db.hash_for_source_path(&xml_new).unwrap(), None);
+    }
+
+    #[test]
+    fn migrates_v1_redb_records_in_place_without_original_xml_or_extra_aliases() {
+        let tree = TempTree::new();
+        let db_path = tree.join("cli-tools.redb");
+
+        // Seed a genuine v1 redb schema with a non-existent original source path.
+        {
+            let raw = store::open_at(&db_path).unwrap();
+            store::migrate_component(&raw, COMPONENT_NAME, 1, |write_txn, _| {
+                let mut statements = write_txn.open_table(LEGACY_V1_STATEMENTS_TABLE)?;
+                let mut hash_index = write_txn.open_table(LEGACY_V1_HASH_INDEX_TABLE)?;
+                let legacy = LegacyStoredStatement {
+                    content_hash: "v1hash123".to_string(),
+                    file_size: 456,
+                    modified_time: Some(1_700_000_000),
+                    modified_time_ns: 0,
+                    invoice_number: Some("INV-V1".to_string()),
+                    period_start: Some("2024-01-01".to_string()),
+                    period_end: Some("2024-01-31".to_string()),
+                    statement_year: 2024,
+                    statement_month: 1,
+                    declared_total_cents: Some(3_450),
+                    parsed_total_cents: 3_450,
+                    card_name: Some("Visa".to_string()),
+                    imported_at: 1_700_000_000,
+                    items: vec![StoredVisaItem {
+                        item_date: "2024-01-15".to_string(),
+                        year: 2024,
+                        month: 1,
+                        raw_name: "K-MARKET KAMPPI".to_string(),
+                        normalized_name: "K-MARKET".to_string(),
+                        sum_cents: 3_450,
+                    }],
+                };
+                statements.insert("/offline/v1_jan.xml", &legacy)?;
+                hash_index.insert("v1hash123", "/offline/v1_jan.xml")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Open with v2: migrates in place without requiring /offline/v1_jan.xml to exist.
+        let migrated = VisaDatabase::open_at(&db_path).unwrap();
+        let status = migrated.status().unwrap();
+        assert_eq!(status.statement_count, 1);
+        assert_eq!(status.item_count, 1);
+        assert_eq!(status.net_total_cents, 3_450);
+        assert_eq!(
+            migrated.source_paths_for_hash("v1hash123").unwrap(),
+            vec![PathBuf::from("/offline/v1_jan.xml")]
+        );
+        assert_eq!(
+            migrated
+                .hash_for_source_path(Path::new("/offline/v1_jan.xml"))
+                .unwrap()
+                .as_deref(),
+            Some("v1hash123")
+        );
     }
 
     #[test]
