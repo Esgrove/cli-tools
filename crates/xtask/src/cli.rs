@@ -15,6 +15,7 @@ use clap::{Arg, ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, S
 use cli_tools_common::{CompletionArgs, path_to_slash_string};
 use serde::Deserialize;
 
+use crate::clean::UserCleanConfig;
 use crate::config::{GroupConfig, TaskFile, TaskFileLocation};
 use crate::help::heading;
 use crate::process::shell_quote;
@@ -138,6 +139,9 @@ pub struct UserConfig {
     /// Stop after the first failure by default.
     #[serde(default)]
     pub fail_fast: bool,
+    /// Defaults for `xtask clean` and the built-in cache tasks (`[xtask.clean]`).
+    #[serde(default)]
+    pub clean: UserCleanConfig,
 }
 
 /// Snapshot of environment variables and stream TTY states used for UI auto-detection.
@@ -348,6 +352,7 @@ impl UserConfig {
         if config.jobs == Some(0) {
             bail!("[xtask].jobs must be at least 1");
         }
+        config.clean.validate()?;
         Ok(config)
     }
 
@@ -362,6 +367,7 @@ impl UserConfig {
         if config.jobs == Some(0) {
             bail!("[xtask].jobs must be at least 1");
         }
+        config.clean.validate()?;
         Ok(config)
     }
 }
