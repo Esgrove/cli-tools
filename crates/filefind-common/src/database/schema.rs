@@ -31,13 +31,17 @@ pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
         .busy_timeout(BUSY_TIMEOUT)
         .context("Failed to set the index database busy timeout")?;
     // Journal mode cannot change inside a transaction, so the pragmas run before the migration.
+    // The 512 MB page cache fills only as pages are read, so a large limit costs nothing on small reads.
+    // A scan writes hundreds of thousands of rows into seven indexes,
+    // and a cache that holds those indexes writes them several times faster than one that keeps evicting them.
     connection
         .execute_batch(
             r"
             PRAGMA foreign_keys = ON;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA cache_size = -64000;
+            PRAGMA cache_size = -524288;
+            PRAGMA temp_store = MEMORY;
             ",
         )
         .context("Failed to configure the index database connection")?;
@@ -127,4 +131,21 @@ fn create_version_2(transaction: &Transaction<'_>) -> Result<()> {
             ",
         )
         .context("Failed to create the pending path change queue")
+}
+
+#[cfg(test)]
+mod test_connection_settings {
+    use crate::Database;
+
+    #[test]
+    fn index_connection_uses_a_large_page_cache_and_memory_temp_store() {
+        let database = Database::open_in_memory().unwrap();
+        let connection = database.connection();
+
+        let cache_size: i64 = connection.query_row("PRAGMA cache_size", [], |row| row.get(0)).unwrap();
+        let temp_store: i64 = connection.query_row("PRAGMA temp_store", [], |row| row.get(0)).unwrap();
+
+        assert_eq!(cache_size, -524_288);
+        assert_eq!(temp_store, 2, "2 means MEMORY");
+    }
 }
