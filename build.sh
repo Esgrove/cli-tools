@@ -65,3 +65,9 @@ for index in "${!executables[@]}"; do
     ./"$executable" -h || :
     echo ""
 done
+
+if [ -x "./xtask.exe" ]; then
+    ./xtask.exe clean --dryrun --quiet || :
+elif [ -x "./xtask" ]; then
+    ./xtask clean --dryrun --quiet || :
+fi
