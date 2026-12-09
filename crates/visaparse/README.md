@@ -5,8 +5,14 @@ compute multi-year spending analytics, render Unicode terminal charts,
 and generate CSV, Excel, and self-contained offline HTML reports.
 
 Provides the `visaparse` binary and the `cli_tools_visaparse` library.
+Statement payloads are keyed by BLAKE3 content hash with independent canonical source-path tracking,
+`--print` runs without creating or mutating `cli-tools.redb`,
+and filtered reports count every unique contributing statement while reconciling full statement totals.
 Library users can disable CLI dependencies with `default-features = false`.
 See the [`visaparse` section](../../README.md#visaparse) of the main README for usage.
+
+When upgrading from v14 `SQLite`, stop running v14 workers, run `visaparse migrate`,
+and verify imported statements with `visaparse status`.
 
 ```shell
 cargo run --bin visaparse -- -h
