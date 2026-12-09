@@ -58,6 +58,8 @@ pub struct MemoryIndex {
     total_size: u64,
     /// Monotonic counter incremented on every logical index mutation.
     generation: u64,
+    /// Durable database revision that this in-memory snapshot reflects.
+    durable_revision: u64,
 }
 
 /// Contiguous byte range stored inside one of the UTF-8 arenas.
@@ -128,11 +130,12 @@ impl MemoryIndex {
 
     /// Replace all in-memory contents with a fresh snapshot from `database`.
     ///
+    /// Reads the durable revision, volumes, and file rows inside one consistent read transaction.
+    ///
     /// # Errors
     /// Returns an error if reading volumes or files from `database` fails.
     pub fn reload_from_database(&mut self, database: &Database) -> Result<()> {
-        let volumes = database.get_all_volumes()?;
-        let files = database.get_all_files()?;
+        let (revision, volumes, files) = database.load_snapshot_with_revision()?;
 
         self.clear();
         self.entries.reserve(files.len());
@@ -150,8 +153,20 @@ impl MemoryIndex {
         for entry in &files {
             self.append_entry(entry);
         }
+        self.durable_revision = revision;
         self.bump_generation();
         Ok(())
+    }
+
+    /// Return the durable database revision reflected by this snapshot.
+    #[must_use]
+    pub const fn durable_revision(&self) -> u64 {
+        self.durable_revision
+    }
+
+    /// Record the durable database revision that this snapshot now reflects.
+    pub const fn set_durable_revision(&mut self, revision: u64) {
+        self.durable_revision = revision;
     }
 
     /// Return the monotonic mutation counter incremented on every logical index change.

@@ -40,6 +40,9 @@ pub(super) const META_NEXT_FILE_ID: &str = "next_file_id";
 /// Meta key storing the next monotonic pending batch identifier.
 pub(super) const META_NEXT_BATCH_ID: &str = "next_batch_id";
 
+/// Meta key storing the monotonic durable revision counter incremented on query-visible writes.
+pub(super) const META_INDEX_REVISION: &str = "index_revision";
+
 /// Meta key storing whether secondary file indexes are currently dropped (`1`) or active (`0`).
 pub(super) const META_SECONDARY_INDEXES_DROPPED: &str = "secondary_indexes_dropped";
 
@@ -286,6 +289,7 @@ pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathB
                 #[cfg(feature = "legacy-sqlite-import")]
                 if let Some(legacy_path) = legacy_sources.first() {
                     import_legacy_sqlite_file(write_transaction, legacy_path)?;
+                    bump_index_revision_in_write(write_transaction)?;
                 }
                 #[cfg(not(feature = "legacy-sqlite-import"))]
                 let _ = legacy_sources;
@@ -438,6 +442,37 @@ pub(super) fn secondary_indexes_active_in_write(write_transaction: &WriteTransac
         .get(META_SECONDARY_INDEXES_DROPPED)?
         .is_some_and(|guard| guard.value() != 0);
     Ok(!dropped)
+}
+
+/// Read the durable index revision inside an open read transaction.
+///
+/// # Errors
+/// Returns an error if the metadata table cannot be opened or read.
+pub(super) fn read_index_revision_in_read(read_transaction: &redb::ReadTransaction) -> Result<u64> {
+    let meta_table = read_transaction
+        .open_table(META_TABLE)
+        .context("Failed to open metadata table")?;
+    let raw = meta_table
+        .get(META_INDEX_REVISION)?
+        .map_or(0_i64, |guard| guard.value());
+    Ok(u64::try_from(raw.max(0)).unwrap_or(0))
+}
+
+/// Increment and persist the durable index revision inside an open write transaction.
+///
+/// # Errors
+/// Returns an error if the metadata table cannot be updated.
+pub(super) fn bump_index_revision_in_write(write_transaction: &WriteTransaction) -> Result<u64> {
+    let mut meta_table = write_transaction
+        .open_table(META_TABLE)
+        .context("Failed to open metadata table")?;
+    let current = meta_table
+        .get(META_INDEX_REVISION)?
+        .map_or(0_i64, |guard| guard.value())
+        .max(0);
+    let next = current.saturating_add(1);
+    meta_table.insert(META_INDEX_REVISION, next)?;
+    Ok(u64::try_from(next).unwrap_or(0))
 }
 
 /// Convert a [`SystemTime`] to seconds since the Unix epoch.
