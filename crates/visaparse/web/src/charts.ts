@@ -134,19 +134,13 @@ function bindChartHover(
 /** Appends a legend swatch item to a chart legend container. */
 function appendLegendItem(container: HTMLElement, color: string, label: string): void {
   const item = createHtmlElement("span", { class: "legend-item" });
-  item.appendChild(
-    createHtmlElement("span", { class: "legend-swatch", style: `background:${color}` }),
-  );
+  item.appendChild(createHtmlElement("span", { class: "legend-swatch", style: `background:${color}` }));
   item.appendChild(createHtmlElement("span", {}, label));
   container.appendChild(item);
 }
 
 /** Renders the monthly spending chart in timeline mode or grouped YoY overlay mode. */
-export function renderMonthlyChart(
-  metrics: ComputedMetrics,
-  state: ReportState,
-  context: ChartContext,
-): void {
+export function renderMonthlyChart(metrics: ComputedMetrics, state: ReportState, context: ChartContext): void {
   const container = document.getElementById("monthly-chart");
   const legend = document.getElementById("monthly-legend");
   const readout = document.getElementById("monthly-readout");
@@ -170,11 +164,7 @@ export function renderMonthlyChart(
 
   if (metrics.monthly.length === 0) {
     container.appendChild(
-      createHtmlElement(
-        "div",
-        { class: "empty-state" },
-        "No monthly data for the current filters.",
-      ),
+      createHtmlElement("div", { class: "empty-state" }, "No monthly data for the current filters."),
     );
     return;
   }
@@ -288,10 +278,7 @@ export function renderMonthlyChart(
     return;
   }
 
-  const maxNet = metrics.monthly.reduce(
-    (highest, month) => Math.max(highest, month.net, month.rolling3m),
-    100,
-  );
+  const maxNet = metrics.monthly.reduce((highest, month) => Math.max(highest, month.net, month.rolling3m), 100);
   for (let step = 0; step <= 4; step += 1) {
     const tickValue = (maxNet / 4) * step;
     const tickY = padTop + plotHeight - (tickValue / maxNet) * plotHeight;
@@ -397,9 +384,7 @@ export function renderCumulativeChart(metrics: ComputedMetrics, context: ChartCo
   legend.innerHTML = "";
 
   if (metrics.monthly.length === 0) {
-    container.appendChild(
-      createHtmlElement("div", { class: "empty-state" }, "No data for cumulative curve."),
-    );
+    container.appendChild(createHtmlElement("div", { class: "empty-state" }, "No data for cumulative curve."));
     return;
   }
 
@@ -421,9 +406,7 @@ export function renderCumulativeChart(metrics: ComputedMetrics, context: ChartCo
       let running = 0;
       const series: number[] = [];
       for (let monthNum = 1; monthNum <= 12; monthNum += 1) {
-        const match = metrics.monthly.find(
-          (entry) => entry.year === year && entry.month === monthNum,
-        );
+        const match = metrics.monthly.find((entry) => entry.year === year && entry.month === monthNum);
         if (match) {
           running += match.net;
         }
@@ -477,10 +460,7 @@ export function renderCumulativeChart(metrics: ComputedMetrics, context: ChartCo
     for (let monthIdx = 0; monthIdx < 12; monthIdx += 1) {
       const centerX = padLeft + (monthIdx / 11) * plotWidth;
       const monthName = MONTH_SHORT_NAMES[monthIdx] ?? String(monthIdx + 1);
-      const summary = [
-        monthName,
-        ...years.map((year) => `${year}: ${formatEuro(perYear.get(year)?.[monthIdx] ?? 0)}`),
-      ];
+      const summary = [monthName, ...years.map((year) => `${year}: ${formatEuro(perYear.get(year)?.[monthIdx] ?? 0)}`)];
       const column = createSvgElement("g", {
         "data-chart-col": "1",
         "data-chart-readout": summary.join(" · "),
@@ -539,10 +519,7 @@ export function renderCumulativeChart(metrics: ComputedMetrics, context: ChartCo
   }
 
   const coords = points.map((point, idx) => {
-    const xPos =
-      points.length === 1
-        ? padLeft + plotWidth / 2
-        : padLeft + (idx / (points.length - 1)) * plotWidth;
+    const xPos = points.length === 1 ? padLeft + plotWidth / 2 : padLeft + (idx / (points.length - 1)) * plotWidth;
     const yPos = padTop + plotHeight - (Math.max(0, point.cumulative) / maxVal) * plotHeight;
     return { x: xPos, y: yPos, point };
   });
@@ -586,9 +563,7 @@ export function renderCumulativeChart(metrics: ComputedMetrics, context: ChartCo
         class: "chart-bar",
       }),
     );
-    column.appendChild(
-      createSvgElement("circle", { cx: coord.x, cy: coord.y, r: 12, class: "chart-hit" }),
-    );
+    column.appendChild(createSvgElement("circle", { cx: coord.x, cy: coord.y, r: 12, class: "chart-hit" }));
     svg.appendChild(column);
 
     if (i % labelStep === 0 || i === coords.length - 1) {
@@ -603,20 +578,11 @@ export function renderCumulativeChart(metrics: ComputedMetrics, context: ChartCo
   }
 
   container.appendChild(svg);
-  bindChartHover(
-    svg,
-    readout,
-    `Cumulative net spend: ${formatEuro(runningTotal)}`,
-    context.tooltipElement,
-  );
+  bindChartHover(svg, readout, `Cumulative net spend: ${formatEuro(runningTotal)}`, context.tooltipElement);
 }
 
 /** Renders the clickable category donut chart and interactive legend list. */
-export function renderCategorySection(
-  metrics: ComputedMetrics,
-  state: ReportState,
-  context: ChartContext,
-): void {
+export function renderCategorySection(metrics: ComputedMetrics, state: ReportState, context: ChartContext): void {
   const donutWrap = document.getElementById("category-donut");
   const listWrap = document.getElementById("category-list");
   const readout = document.getElementById("category-readout");
@@ -674,11 +640,7 @@ export function renderCategorySection(
   }
 
   svg.appendChild(
-    createSvgElement(
-      "text",
-      { x: center, y: center - 3, "text-anchor": "middle", class: "chart-axis-label" },
-      "TOTAL",
-    ),
+    createSvgElement("text", { x: center, y: center - 3, "text-anchor": "middle", class: "chart-axis-label" }, "TOTAL"),
   );
   svg.appendChild(
     createSvgElement(
@@ -713,9 +675,7 @@ export function renderCategorySection(
       }),
     );
     row.appendChild(createHtmlElement("span", { class: "cat-name" }, category.name));
-    row.appendChild(
-      createHtmlElement("span", { class: "tone-muted" }, `${category.share.toFixed(1)}%`),
-    );
+    row.appendChild(createHtmlElement("span", { class: "tone-muted" }, `${category.share.toFixed(1)}%`));
     row.appendChild(createHtmlElement("span", {}, formatEuro(category.net)));
     row.addEventListener("click", () => {
       context.onSelectCategory(state.category === category.name ? "" : category.name);
@@ -824,11 +784,7 @@ export function renderWeekdayChart(metrics: ComputedMetrics, context: ChartConte
 }
 
 /** Renders the clickable top-merchants horizontal bar chart by spend or frequency. */
-export function renderTopMerchantsChart(
-  metrics: ComputedMetrics,
-  state: ReportState,
-  context: ChartContext,
-): void {
+export function renderTopMerchantsChart(metrics: ComputedMetrics, state: ReportState, context: ChartContext): void {
   const container = document.getElementById("merchant-chart");
   const readout = document.getElementById("merchant-readout");
   const btnSpend = document.getElementById("btn-merchants-spend");
@@ -841,13 +797,9 @@ export function renderTopMerchantsChart(
   btnFreq.classList.toggle("is-active", state.merchantMode === "freq");
   container.innerHTML = "";
 
-  const list = (
-    state.merchantMode === "freq" ? metrics.merchantsByFreq : metrics.merchantsBySpend
-  ).slice(0, 15);
+  const list = (state.merchantMode === "freq" ? metrics.merchantsByFreq : metrics.merchantsBySpend).slice(0, 15);
   if (list.length === 0) {
-    container.appendChild(
-      createHtmlElement("div", { class: "empty-state" }, "No merchants match the current filter."),
-    );
+    container.appendChild(createHtmlElement("div", { class: "empty-state" }, "No merchants match the current filter."));
     return;
   }
 
@@ -858,8 +810,7 @@ export function renderTopMerchantsChart(
   const valueWidth = 135;
   const barArea = width - labelWidth - valueWidth - 16;
   const maxMetric = list.reduce(
-    (highest, merchant) =>
-      Math.max(highest, state.merchantMode === "freq" ? merchant.count : merchant.net),
+    (highest, merchant) => Math.max(highest, state.merchantMode === "freq" ? merchant.count : merchant.net),
     1,
   );
 
@@ -882,9 +833,7 @@ export function renderTopMerchantsChart(
     row.addEventListener("click", () => {
       context.onSelectMerchant(state.search === merchant.name ? "" : merchant.name);
     });
-    row.appendChild(
-      createSvgElement("rect", { x: 0, y: rowY - 2, width, height: rowHeight, class: "chart-hit" }),
-    );
+    row.appendChild(createSvgElement("rect", { x: 0, y: rowY - 2, width, height: rowHeight, class: "chart-hit" }));
     row.appendChild(
       createSvgElement(
         "text",
@@ -918,10 +867,5 @@ export function renderTopMerchantsChart(
   }
 
   container.appendChild(svg);
-  bindChartHover(
-    svg,
-    readout,
-    "Click any merchant bar to filter transactions",
-    context.tooltipElement,
-  );
+  bindChartHover(svg, readout, "Click any merchant bar to filter transactions", context.tooltipElement);
 }

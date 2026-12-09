@@ -68,13 +68,7 @@ export function formatDelta(previousCents: number, currentCents: number): Format
   const percent = ((currentCents - previousCents) / Math.abs(previousCents)) * 100;
   const text = `${percent >= 0 ? "+" : ""}${percent.toFixed(1)}%`;
   const className =
-    percent < -1
-      ? "tone-positive"
-      : percent > 15
-        ? "tone-danger"
-        : percent > 1
-          ? "tone-warning"
-          : "tone-muted";
+    percent < -1 ? "tone-positive" : percent > 15 ? "tone-danger" : percent > 1 ? "tone-warning" : "tone-muted";
   return { text, className };
 }
 
@@ -96,10 +90,7 @@ export function percentile(sorted: readonly number[], targetPercentile: number):
 }
 
 /** Filters transactions by selected years, category, DJ toggle, and merchant substring query. */
-export function filterItems(
-  allItems: readonly ReportItem[],
-  filter: ReportFilterState,
-): ReportItem[] {
+export function filterItems(allItems: readonly ReportItem[], filter: ReportFilterState): ReportItem[] {
   const query = filter.search.trim().toUpperCase();
   return allItems.filter((item) => {
     if (filter.selectedYears.size > 0 && !filter.selectedYears.has(item.year)) {
@@ -167,14 +158,8 @@ export function computeMetrics(items: readonly ReportItem[]): ComputedMetrics {
       months: Set<number>;
     }
   >();
-  const categoryMap = new Map<
-    string,
-    { name: string; net: number; count: number; merchants: Set<string> }
-  >();
-  const merchantMap = new Map<
-    string,
-    { name: string; category: string; net: number; count: number }
-  >();
+  const categoryMap = new Map<string, { name: string; net: number; count: number; merchants: Set<string> }>();
+  const merchantMap = new Map<string, { name: string; category: string; net: number; count: number }>();
   const weekdays: WeekdayBucket[] = WEEKDAY_NAMES.map((name, idx) => ({
     idx,
     name,
@@ -376,9 +361,7 @@ export function buildFilteredCsv(items: readonly ReportItem[]): string {
   const lines = ["Date,Name,Category,Sum"];
   for (const item of items) {
     const euros = (item.sum_cents / 100).toFixed(2);
-    lines.push(
-      [item.date, escapeCsvField(item.name), escapeCsvField(item.category), euros].join(","),
-    );
+    lines.push([item.date, escapeCsvField(item.name), escapeCsvField(item.category), euros].join(","));
   }
   return `${lines.join("\n")}\n`;
 }
