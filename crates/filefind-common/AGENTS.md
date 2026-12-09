@@ -7,18 +7,22 @@ and follows the USN journal for incremental change detection.
 
 The general workspace rules in the root `AGENTS.md` apply here.
 The other filefind crates have their own `AGENTS.md`:
-`crates/filefind-cli`, `crates/filefind-daemon`, and `crates/filefind-tray`.
+`crates/filefind-cli`, `crates/filefind-daemon`, `crates/filefind-tray`, and `crates/filefind-web`.
 
 ## Modules
 
 - `lib.rs` - Library root, re-exports, path classification, and drive mapping helpers
-- `config.rs` - User configuration file handling (`clap` and `logging` adapters are optional Cargo features)
+- `config.rs` - User configuration file handling
+  (`daemon`, `cli`, and `web` sections, with `clap` and `logging` adapters as optional Cargo features)
 - `database.rs` - `redb` index database operations
 - `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem
 - `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`,
   with optional one-time read-only legacy `filefind.db` import
 - `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning
-- `memory_index.rs` - Compact arena-backed in-memory index with Rayon and SIMD parallel queries
+- `memory_index.rs` - Compact arena-backed in-memory index with monotonic generation tracking
+  and Rayon and SIMD parallel queries
+- `memory_index/web.rs` - Filtered paginated search, directory rollups, and single-pass analytics over `MemoryIndex`
+- `web_query.rs` - Shared web filter, sorting, histogram, category, and directory explorer types
 - `scope.rs` - Shared component-aware root ownership, `exclude`, `exclude_patterns`, hidden checks,
   the recycle bin and system folders that are always excluded,
   and UTF-8 path validation
@@ -81,7 +85,8 @@ The other filefind crates have their own `AGENTS.md`:
 - Postcard serialized commands and responses, framed with a four byte big-endian length prefix
   (64 KiB max request, 64 MiB max response).
 - Commands: stop, status, rescan, pause, resume, ping, prune, search, find duplicates,
-  index stats, volumes, and volume stats.
+  index stats, volumes, volume stats, index generation, web search, analytics, list directory,
+  and drain pending queue.
 - The client in `ipc.rs` is used by `filefind`, the tray app, and daemon CLI subcommands.
   The server lives in `crates/filefind-daemon/src/ipc_server.rs`
   and holds an exclusive lock file for the daemon lifetime on Unix.
@@ -115,6 +120,13 @@ Remember to update the example config file when adding new config options.
 - `case_sensitive` - Case-sensitive search by default
 - `hyperlinks` - Emit OSC 8 terminal hyperlinks: "auto", "always", or "never"
 - `hyperlink_scheme` - URI scheme used for hyperlinks, "file" by default
+
+### Web options
+
+- `enabled` - Start the embedded web dashboard automatically inside `filefindd` (false by default)
+- `host` - Bind address for the HTTP server ("127.0.0.1" by default)
+- `port` - TCP port for the web dashboard (7878 by default)
+- `allow_mutations` - Allow file move and trash actions from the web UI (true by default)
 
 ## Index updates from other tools
 

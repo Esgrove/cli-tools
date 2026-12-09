@@ -100,3 +100,17 @@ exclude_patterns = ["*.tmp", "~$*", "Thumbs.db", "*.parts"]
 # Any other value is emitted as "<scheme>://<path>" and requires a matching
 # protocol handler to be registered with the operating system.
 # hyperlink_scheme = "file"
+
+[web]
+# Start the local web dashboard automatically inside filefindd when the daemon runs.
+# Can also be enabled per run with `filefindd start --web` or launched on demand with `filefind web`.
+# enabled = false
+
+# Bind address for the local HTTP server. Keep this on loopback unless you intentionally expose it.
+# host = "127.0.0.1"
+
+# TCP port for the local web dashboard.
+# port = 7878
+
+# Allow file move and trash actions from the web UI (set to false or pass `--read-only` to disable).
+# allow_mutations = true

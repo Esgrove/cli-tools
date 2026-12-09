@@ -260,7 +260,10 @@ and follows changes through the USN journal, with directory walking and a file w
 On macOS and Linux,
 `filefindd` indexes explicit absolute directories configured in `~/.config/filefind.toml` using directory walking
 and native file system watchers (FSEvents on macOS, inotify on Linux).
-The `filefind` CLI searches the index, and `filefind-tray` controls the daemon from the system tray or macOS menu bar.
+The `filefind` CLI searches the index,
+`filefind web` (or `filefindd start --web`) serves an interactive local web dashboard with live stats,
+directory exploration, filetype analytics, and filtered search,
+and `filefind-tray` controls the daemon and opens the web UI from the system tray or macOS menu bar.
 Configuration is read from `~/.config/filefind.toml`, see [`filefind.toml`](./filefind.toml) for an example.
 See [`docs/filefind.md`](./docs/filefind.md) for the full documentation and platform setup.
 
@@ -279,6 +282,7 @@ Commands:
   stats       Show index statistics
   volumes     List all indexed volumes
   duplicates  Find duplicate files (same name ignoring extension, case-insensitive)
+  web         Launch the local web dashboard
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)
 

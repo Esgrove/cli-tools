@@ -14,6 +14,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - `mover/transfer.rs` - File system rename, copy, and verification
 - `query.rs` - `QueryBackend` dispatching read queries to `filefindd` over IPC with direct `filefind.redb` fallback
 - `utils.rs` - Match highlighting, path accessibility checks, and directory sizes
+- `web.rs` - `filefind web` subcommand launcher reusing an existing server
+  or starting `filefind-web` over IPC or offline `filefind.redb`
 
 ## Search
 
