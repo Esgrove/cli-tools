@@ -12,6 +12,7 @@ use cli_tools_common::{MoveResult, OverwritePolicy, PathChange, safe_move_file};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
 use serde::Serialize;
 
+use crate::source::ReconcileOutcome;
 use crate::state::AppState;
 
 /// Per-path outcome returned by batch file actions (`trash` or `move`).
@@ -21,7 +22,7 @@ pub struct FileActionItemResult {
     pub source_path: String,
     /// Destination path when moved, or `None` for trash operations.
     pub destination_path: Option<String>,
-    /// Whether this path succeeded.
+    /// Whether this path succeeded on disk.
     pub ok: bool,
     /// Diagnostic message on failure or skip.
     pub message: Option<String>,
@@ -34,10 +35,24 @@ pub struct FileActionReport {
     pub succeeded: usize,
     /// Count of paths that failed or were skipped.
     pub failed: usize,
+    /// Synchronization status of the index after applying completed filesystem changes.
+    pub index_status: IndexSyncStatus,
     /// Per-path results in request order.
     pub results: Vec<FileActionItemResult>,
     /// Index reconciliation warnings, if any.
     pub warnings: Vec<String>,
+}
+
+/// Index synchronization status after a batch of filesystem mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexSyncStatus {
+    /// Database and live index reflect every completed filesystem change.
+    UpToDate,
+    /// Filesystem mutations succeeded and changes were queued, but live daemon refresh is pending.
+    Pending,
+    /// Filesystem mutations succeeded, but persisting or applying index updates failed.
+    Failed,
 }
 
 /// Reveal an indexed file or directory in the operating system's native file manager.
@@ -64,8 +79,25 @@ pub fn reveal_indexed_path(state: &AppState, raw_path: &str) -> Result<()> {
 /// Move one or more indexed files to the operating system trash and reconcile the index.
 ///
 /// # Errors
-/// Returns an error if the request is empty or index lookup fails.
+/// Returns an error if the request is empty, locking cannot be initialized, or index lookup fails
+/// before any filesystem mutation occurs.
 pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileActionReport> {
+    trash_indexed_paths_with(state, paths, |path| {
+        trash::delete(path).map_err(|error| anyhow::anyhow!("{error}"))
+    })
+}
+
+/// Move one or more indexed files using a caller-supplied trash adapter and reconcile the index.
+///
+/// Preserves and reconciles earlier successes when later items in the batch encounter errors.
+///
+/// # Errors
+/// Returns an error if the request is empty, locking cannot be initialized,
+/// or index verification fails before any path is mutated.
+pub fn trash_indexed_paths_with<F>(state: &AppState, paths: &[String], mut trash_fn: F) -> Result<FileActionReport>
+where
+    F: FnMut(&Path) -> Result<()>,
+{
     if paths.is_empty() {
         bail!("No paths supplied for trash action");
     }
@@ -75,29 +107,34 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
     let mut changes = Vec::new();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut first_lookup_error: Option<anyhow::Error> = None;
 
     for raw_path in paths {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             failed += 1;
-            results.push(FileActionItemResult {
-                source_path: raw_path.clone(),
-                destination_path: None,
-                ok: false,
-                message: Some("Empty path".to_string()),
-            });
+            results.push(failed_item(raw_path.clone(), "Empty path"));
             continue;
         }
 
-        if !state.source.contains_path(trimmed)? {
-            failed += 1;
-            results.push(FileActionItemResult {
-                source_path: trimmed.to_string(),
-                destination_path: None,
-                ok: false,
-                message: Some("Path is not in the filefind index".to_string()),
-            });
-            continue;
+        match state.source.contains_path(trimmed) {
+            Ok(true) => {}
+            Ok(false) => {
+                failed += 1;
+                results.push(failed_item(trimmed.to_string(), "Path is not in the filefind index"));
+                continue;
+            }
+            Err(error) => {
+                failed += 1;
+                results.push(failed_item(
+                    trimmed.to_string(),
+                    format!("Failed to verify path in index: {error}"),
+                ));
+                if first_lookup_error.is_none() {
+                    first_lookup_error = Some(error);
+                }
+                continue;
+            }
         }
 
         let path_buf = PathBuf::from(trimmed);
@@ -106,17 +143,12 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
             Ok(guard) => guard,
             Err(message) => {
                 failed += 1;
-                results.push(FileActionItemResult {
-                    source_path: trimmed.to_string(),
-                    destination_path: None,
-                    ok: false,
-                    message: Some(message),
-                });
+                results.push(failed_item(trimmed.to_string(), message));
                 continue;
             }
         };
 
-        match trash::delete(&path_buf) {
+        match trash_fn(&path_buf) {
             Ok(()) => {
                 succeeded += 1;
                 changes.push(PathChange::Removed {
@@ -132,26 +164,26 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
             }
             Err(error) => {
                 failed += 1;
-                results.push(FileActionItemResult {
-                    source_path: trimmed.to_string(),
-                    destination_path: None,
-                    ok: false,
-                    message: Some(format!("Failed to move to trash: {error}")),
-                });
+                results.push(failed_item(
+                    trimmed.to_string(),
+                    format!("Failed to move to trash: {error}"),
+                ));
             }
         }
     }
 
-    let mut warnings = Vec::new();
-    if !changes.is_empty()
-        && let Err(error) = state.source.reconcile_path_changes(&changes)
+    if succeeded == 0
+        && changes.is_empty()
+        && let Some(lookup_error) = first_lookup_error
     {
-        warnings.push(format!("Index reconciliation warning: {error}"));
+        return Err(lookup_error);
     }
 
+    let (index_status, warnings) = reconcile_completed_changes(state, &changes);
     Ok(FileActionReport {
         succeeded,
         failed,
+        index_status,
         results,
         warnings,
     })
@@ -159,8 +191,11 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
 
 /// Move one or more indexed files into `destination_dir` using `safe_move_file` and reconcile the index.
 ///
+/// Preserves and reconciles earlier successes when later items in the batch encounter errors.
+///
 /// # Errors
-/// Returns an error if no paths are supplied, the destination directory is invalid, or index lookup fails.
+/// Returns an error if no paths are supplied, the destination directory is invalid, locking fails,
+/// or index verification fails before any path is mutated.
 pub fn move_indexed_paths(
     state: &AppState,
     paths: &[String],
@@ -190,16 +225,31 @@ pub fn move_indexed_paths(
     let mut changes = Vec::new();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut first_lookup_error: Option<anyhow::Error> = None;
 
     for raw_path in paths {
-        let outcome = move_single_indexed_path(
+        let outcome = match move_single_indexed_path(
             state,
             raw_path,
             destination_root,
             policy,
             lock_store.as_ref(),
             &mut changes,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let message = format!("Failed to verify path in index: {error}");
+                if first_lookup_error.is_none() {
+                    first_lookup_error = Some(error);
+                }
+                FileActionItemResult {
+                    source_path: raw_path.trim().to_string(),
+                    destination_path: None,
+                    ok: false,
+                    message: Some(message),
+                }
+            }
+        };
         if outcome.ok {
             succeeded += 1;
         } else {
@@ -208,19 +258,40 @@ pub fn move_indexed_paths(
         results.push(outcome);
     }
 
-    let mut warnings = Vec::new();
-    if !changes.is_empty()
-        && let Err(error) = state.source.reconcile_path_changes(&changes)
+    if succeeded == 0
+        && changes.is_empty()
+        && let Some(lookup_error) = first_lookup_error
     {
-        warnings.push(format!("Index reconciliation warning: {error}"));
+        return Err(lookup_error);
     }
 
+    let (index_status, warnings) = reconcile_completed_changes(state, &changes);
     Ok(FileActionReport {
         succeeded,
         failed,
+        index_status,
         results,
         warnings,
     })
+}
+
+/// Build a failed [`FileActionItemResult`] with no destination path.
+fn failed_item(source_path: String, message: impl Into<String>) -> FileActionItemResult {
+    FileActionItemResult {
+        source_path,
+        destination_path: None,
+        ok: false,
+        message: Some(message.into()),
+    }
+}
+
+/// Apply completed filesystem changes to the selected index and map the result into status and warnings.
+fn reconcile_completed_changes(state: &AppState, changes: &[PathChange]) -> (IndexSyncStatus, Vec<String>) {
+    match state.source.reconcile_path_changes(changes) {
+        ReconcileOutcome::UpToDate => (IndexSyncStatus::UpToDate, Vec::new()),
+        ReconcileOutcome::Pending(message) => (IndexSyncStatus::Pending, vec![message]),
+        ReconcileOutcome::Failed(message) => (IndexSyncStatus::Failed, vec![message]),
+    }
 }
 
 /// Move one validated indexed path into `destination_root` and record any [`PathChange`].

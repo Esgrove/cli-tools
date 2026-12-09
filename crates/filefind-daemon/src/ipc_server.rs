@@ -45,7 +45,8 @@ use windows::Win32::System::Pipes::{
 
 use filefind_common::{
     AnalyticsQuery, Config, DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery,
-    DirectoryRollup, IndexAnalytics, IndexUpdater, MemoryIndex, VolumeStatsEntry, get_ipc_path, index_queue,
+    DirectoryRollup, IndexAnalytics, IndexScope, IndexUpdater, MemoryIndex, VolumeStatsEntry, get_ipc_path,
+    index_queue,
 };
 
 /// Atomic wrapper for daemon state.
@@ -394,9 +395,11 @@ impl IpcServerState {
             }
             Ok(count) => {
                 self.pending_changes.store(count, Ordering::Relaxed);
-                if let Ok(Some(updater)) = IndexUpdater::open_with_config(&context.config) {
-                    let _ = index_queue::drain_pending(&updater);
-                }
+                let updater = IndexUpdater::from_shared_database(
+                    Arc::clone(&context.database),
+                    IndexScope::from_daemon_config(&context.config.daemon),
+                );
+                let _ = index_queue::drain_pending(&updater);
                 if let Ok(remaining) = index_queue::pending_count(&context.database) {
                     self.pending_changes.store(remaining, Ordering::Relaxed);
                 }
@@ -864,7 +867,21 @@ impl IpcServer {
                 self.state.ensure_published_for_read();
                 self.handle_list_directory_request(&query)
             }
+            DaemonCommand::GetFileByPath(full_path) => {
+                self.state.ensure_published_for_read();
+                self.handle_get_file_by_path_request(&full_path)
+            }
         }
+    }
+
+    /// Look up one entry by exact stored full path in the published memory index.
+    fn handle_get_file_by_path_request(&self, full_path: &str) -> DaemonResponse {
+        let index = self
+            .state
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        DaemonResponse::FileEntry(index.get_file_by_path(full_path))
     }
 
     /// Forward an IPC control command to the daemon main loop.
@@ -3107,5 +3124,55 @@ mod test_published_revisions {
                 .len(),
             4
         );
+    }
+}
+
+#[cfg(test)]
+mod test_exact_path_ipc_lookup {
+    use super::*;
+    use filefind_common::{FileEntry, IndexedVolume, VolumeType};
+
+    #[test]
+    fn get_file_by_path_finds_directory_despite_many_earlier_sorting_children() {
+        let state = Arc::new(IpcServerState::new());
+        let mut index = MemoryIndex::new();
+        index.upsert_volume(IndexedVolume {
+            id: Some(1),
+            serial_number: "S1".to_string(),
+            label: None,
+            mount_point: "/root".to_string(),
+            volume_type: VolumeType::Local,
+            is_online: true,
+            last_scan_time: None,
+            last_usn: None,
+        });
+        let mut entries = vec![FileEntry::new(
+            1,
+            "Reports".to_string(),
+            "/root/Reports".to_string(),
+            true,
+        )];
+        for idx in 1..=25u32 {
+            entries.push(FileEntry::new(
+                1,
+                format!("a_{idx:02}.txt"),
+                format!("/root/Reports/a_{idx:02}.txt"),
+                false,
+            ));
+        }
+        index.upsert_files(&entries);
+        state.publish_snapshot(index);
+
+        let (sender, _receiver) = mpsc::channel(8);
+        let server = IpcServer::new(state, sender, Arc::new(AtomicBool::new(false)));
+
+        match server.handle_command_sync(DaemonCommand::GetFileByPath("/root/Reports".to_string())) {
+            DaemonResponse::FileEntry(Some(entry)) => assert_eq!(entry.full_path, "/root/Reports"),
+            other => panic!("expected exact FileEntry match, got {other:?}"),
+        }
+        match server.handle_command_sync(DaemonCommand::GetFileByPath("/root/Reports/missing.txt".to_string())) {
+            DaemonResponse::FileEntry(None) => {}
+            other => panic!("expected FileEntry(None), got {other:?}"),
+        }
     }
 }

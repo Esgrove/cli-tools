@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use cli_tools_common::PathChange;
 use filefind_common::{
     AnalyticsQuery, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery, DirectoryListing, DirectoryRollup,
-    IPC_QUERY_TIMEOUT, IndexAnalytics, IndexUpdater, IpcClient, MemoryIndex, VolumeStats, WebSearchFilter,
+    IPC_QUERY_TIMEOUT, IndexAnalytics, IndexScope, IndexUpdater, IpcClient, MemoryIndex, VolumeStats, WebSearchFilter,
     WebSearchPage, drain_pending, enqueue, pending_count,
 };
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,8 @@ pub struct InProcessSource {
     database_path: Option<PathBuf>,
     /// Optional open `Database` handle shared with the caller.
     database: Option<Arc<Database>>,
+    /// Configured root and exclusion scope used when reconciling file actions.
+    scope: IndexScope,
     /// Optional in-process daemon control handle (set when hosted inside `filefindd`).
     daemon_control: Option<Arc<dyn DaemonControl>>,
     /// Lazy generation-keyed analytics and rollup cache.
@@ -183,6 +185,17 @@ pub enum WebDataSource {
     InProcess(InProcessSource),
     /// Remote `filefindd` queried over postcard IPC.
     Ipc(IpcSource),
+}
+
+/// Outcome of reconciling completed filesystem mutations back into the selected filefind index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// Index database and live view were updated synchronously.
+    UpToDate,
+    /// Changes were durably queued in the database, but immediate live daemon refresh failed.
+    Pending(String),
+    /// Persisting or applying index updates failed after filesystem mutations completed.
+    Failed(String),
 }
 
 impl AnalyticsCache {
@@ -273,6 +286,7 @@ impl InProcessSource {
             memory_index,
             database_path,
             database,
+            scope: IndexScope::default(),
             daemon_control: Some(daemon_control),
             cache: AnalyticsCache::new(),
             source_kind: DataSourceKind::EmbeddedDaemon,
@@ -281,25 +295,33 @@ impl InProcessSource {
 
     /// Create a standalone in-process data source loaded from a `filefind.redb` database file.
     ///
-    /// Drains any pending external path changes before loading the [`MemoryIndex`] snapshot.
+    /// Drains any pending external path changes on `database_path` before loading the [`MemoryIndex`] snapshot.
     ///
     /// # Errors
     /// Returns an error if opening the database or loading the index fails.
     pub fn open_offline(database_path: PathBuf) -> Result<Self> {
-        if !cfg!(test)
-            && let Ok(Some(updater)) = IndexUpdater::open_default()
-        {
-            let _ = drain_pending(&updater);
-        }
+        Self::open_offline_with_scope(database_path, IndexScope::default())
+    }
+
+    /// Create a standalone in-process data source loaded from `database_path` using an explicit [`IndexScope`].
+    ///
+    /// Drains any pending external path changes on the selected database before loading the [`MemoryIndex`] snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if opening the database, draining pending changes, or loading the index fails.
+    pub fn open_offline_with_scope(database_path: PathBuf, scope: IndexScope) -> Result<Self> {
         let database = Arc::new(
             Database::open(&database_path)
                 .with_context(|| format!("Failed to open filefind database at {}", database_path.display()))?,
         );
+        let updater = IndexUpdater::from_shared_database(Arc::clone(&database), scope.clone());
+        let _ = drain_pending(&updater);
         let memory_index = MemoryIndex::load_from_database(&database)?;
         Ok(Self {
             memory_index: Arc::new(RwLock::new(memory_index)),
             database_path: Some(database_path),
             database: Some(database),
+            scope,
             daemon_control: None,
             cache: AnalyticsCache::new(),
             source_kind: DataSourceKind::OfflineDatabase,
@@ -317,10 +339,18 @@ impl InProcessSource {
             memory_index,
             database_path,
             database,
+            scope: IndexScope::default(),
             daemon_control: None,
             cache: AnalyticsCache::new(),
             source_kind: DataSourceKind::OfflineDatabase,
         }
+    }
+
+    /// Attach an explicit [`IndexScope`] used when reconciling completed file actions.
+    #[must_use]
+    pub fn with_scope(mut self, scope: IndexScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Synchronize the in-process index with any newly committed durable revision before a read.
@@ -373,41 +403,42 @@ impl InProcessSource {
         Ok(index.list_directory_with_rollup(query, &rollup))
     }
 
-    /// Apply completed filesystem path changes to the local database and in-memory index.
-    fn reconcile_changes(&self, changes: &[PathChange]) -> Result<()> {
+    /// Apply completed filesystem path changes to the selected database and in-memory index.
+    fn reconcile_changes(&self, changes: &[PathChange]) -> ReconcileOutcome {
         if changes.is_empty() {
-            return Ok(());
+            return ReconcileOutcome::UpToDate;
         }
         if let Some(ref database) = self.database {
-            for change in changes {
-                match change {
-                    PathChange::Removed { path, is_directory } => {
-                        let path_str = path.to_string_lossy();
-                        if *is_directory {
-                            let _ = database.delete_files_under_path(&path_str);
-                        } else {
-                            let _ = database.delete_file_by_path(&path_str);
-                        }
-                    }
-                    PathChange::Moved { from, to, is_directory } => {
-                        let old_path = from.to_string_lossy();
-                        let new_path = to.to_string_lossy();
-                        let new_name = to
-                            .file_name()
-                            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                        if *is_directory {
-                            let _ = database.reconcile_moved_directory(&old_path, &new_path, &new_name);
-                        } else {
-                            let _ = database.update_file_path(&old_path, &new_path, &new_name);
-                        }
-                    }
-                }
+            let updater = IndexUpdater::from_shared_database(Arc::clone(database), self.scope.clone());
+            let report = updater.apply(changes);
+            if !report.errors.is_empty() {
+                return ReconcileOutcome::Failed(format!(
+                    "File action completed on disk, but updating the index database failed: {}",
+                    report.errors.join("; ")
+                ));
             }
+            if let Some(ref control) = self.daemon_control {
+                control.sync_before_read();
+                return ReconcileOutcome::UpToDate;
+            }
+            return self.memory_index.write().map_or_else(
+                |_| {
+                    ReconcileOutcome::Failed(
+                        "Index database updated, but the in-memory index lock is poisoned".to_string(),
+                    )
+                },
+                |mut index| match index.reload_from_database(database) {
+                    Ok(()) => ReconcileOutcome::UpToDate,
+                    Err(error) => ReconcileOutcome::Pending(format!(
+                        "Index database updated, but refreshing the in-memory view failed: {error}"
+                    )),
+                },
+            );
         }
-        let mut index = self
-            .memory_index
-            .write()
-            .map_err(|_| anyhow::anyhow!("Memory index lock poisoned"))?;
+
+        let Ok(mut index) = self.memory_index.write() else {
+            return ReconcileOutcome::Failed("Memory index lock poisoned".to_string());
+        };
         for change in changes {
             match change {
                 PathChange::Removed { path, is_directory } => {
@@ -427,13 +458,16 @@ impl InProcessSource {
                     if *is_directory {
                         let _ = index.rebase_files_under_path(&old_path, &new_path, &new_name);
                     } else {
+                        if old_path != new_path {
+                            let _ = index.delete_file_by_path(&new_path);
+                        }
                         let _ = index.update_file_path(&old_path, &new_path, &new_name);
                     }
                 }
             }
         }
         drop(index);
-        Ok(())
+        ReconcileOutcome::UpToDate
     }
 }
 
@@ -675,39 +709,27 @@ impl WebDataSource {
         }
     }
 
-    /// Return whether `full_path` is currently present in the index.
+    /// Return whether `full_path` is currently present in the index using exact stored-path lookup.
+    ///
+    /// Fails closed if the daemon IPC endpoint does not support exact path lookup or fails.
     ///
     /// # Errors
     /// Returns an error if checking the index or daemon fails.
     pub fn contains_path(&self, full_path: &str) -> Result<bool> {
         match self {
             Self::InProcess(source) => {
+                source.sync_before_read();
                 let index = source
                     .memory_index
                     .read()
                     .map_err(|_| anyhow::anyhow!("Memory index lock poisoned"))?;
                 Ok(index.contains_path(full_path))
             }
-            Self::Ipc(source) => {
-                let page = source.client.web_search(WebSearchFilter {
-                    query: full_path.to_string(),
-                    mode: filefind_common::SearchMode::Path,
-                    case_sensitive: false,
-                    match_all: true,
-                    expand_dots: false,
-                    page: 0,
-                    page_size: 20,
-                    ..WebSearchFilter::default()
-                })?;
-                Ok(page
-                    .entries
-                    .iter()
-                    .any(|entry| entry.full_path.eq_ignore_ascii_case(full_path)))
-            }
+            Self::Ipc(source) => Ok(source.client.get_file_by_path(full_path)?.is_some()),
         }
     }
 
-    /// Refresh the active index (drains pending changes or reloads offline `filefind.redb`).
+    /// Refresh the active index (drains pending changes or reloads the selected `filefind.redb`).
     ///
     /// Returns the resulting index generation.
     ///
@@ -725,10 +747,13 @@ impl WebDataSource {
                     return Ok(index.generation());
                 }
                 if let Some(ref database) = source.database {
-                    if !cfg!(test)
-                        && let Ok(Some(updater)) = IndexUpdater::open_default()
-                    {
-                        let _ = drain_pending(&updater);
+                    let updater = IndexUpdater::from_shared_database(Arc::clone(database), source.scope.clone());
+                    let drain_report = drain_pending(&updater);
+                    if !drain_report.report.errors.is_empty() {
+                        anyhow::bail!(
+                            "Failed to drain pending index updates: {}",
+                            drain_report.report.errors.join("; ")
+                        );
                     }
                     let mut index = source
                         .memory_index
@@ -776,22 +801,36 @@ impl WebDataSource {
         }
     }
 
-    /// Reconcile completed filesystem moves and removals into `filefind.redb` and [`MemoryIndex`].
-    ///
-    /// # Errors
-    /// Returns an error if persisting or queueing the path changes fails.
-    pub fn reconcile_path_changes(&self, changes: &[PathChange]) -> Result<()> {
+    /// Reconcile completed filesystem moves and removals into the selected `filefind.redb` and [`MemoryIndex`].
+    #[must_use]
+    pub fn reconcile_path_changes(&self, changes: &[PathChange]) -> ReconcileOutcome {
         if changes.is_empty() {
-            return Ok(());
+            return ReconcileOutcome::UpToDate;
         }
         match self {
             Self::InProcess(source) => source.reconcile_changes(changes),
             Self::Ipc(source) => {
-                let database = Database::open(&source.database_path)?;
-                let _ = enqueue(&database, changes, false)?;
-                // Trigger an immediate drain on the running daemon so the UI reflects changes immediately.
-                let _ = source.client.drain_pending_queue();
-                Ok(())
+                let database = match Database::open(&source.database_path) {
+                    Ok(database) => database,
+                    Err(error) => {
+                        return ReconcileOutcome::Failed(format!(
+                            "File action completed on disk, but opening index database {} failed: {error}",
+                            source.database_path.display()
+                        ));
+                    }
+                };
+                if let Err(error) = enqueue(&database, changes, false) {
+                    return ReconcileOutcome::Failed(format!(
+                        "File action completed on disk, but queueing index updates failed: {error}"
+                    ));
+                }
+                match source.client.drain_pending_queue() {
+                    Ok(()) => ReconcileOutcome::UpToDate,
+                    Err(error) => ReconcileOutcome::Pending(format!(
+                        "File action completed on disk and changes were queued in the index database, \
+                         but immediate daemon refresh failed: {error}"
+                    )),
+                }
             }
         }
     }

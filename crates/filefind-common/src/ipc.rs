@@ -201,6 +201,8 @@ pub enum DaemonCommand {
     ListDirectory(DirectoryListQuery),
     /// Drain any queued external path changes immediately into the database and memory index.
     DrainPendingQueue,
+    /// Look up one entry by exact stored full path in the daemon's in-memory index.
+    GetFileByPath(String),
 }
 
 /// Response from the daemon.
@@ -232,6 +234,8 @@ pub enum DaemonResponse {
     Analytics(Box<IndexAnalytics>),
     /// Directory drill-down listing from [`DaemonCommand::ListDirectory`].
     DirectoryListing(DirectoryListing),
+    /// Exact stored-path entry lookup result from [`DaemonCommand::GetFileByPath`].
+    FileEntry(Option<FileEntry>),
 }
 
 /// Simplified daemon state for IPC.
@@ -525,6 +529,20 @@ impl IpcClient {
             DaemonResponse::Ok => Ok(()),
             DaemonResponse::Error(error) => anyhow::bail!("Failed to drain pending queue: {error}"),
             other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Look up an exact stored full path in the daemon's in-memory index.
+    ///
+    /// Fails closed if the daemon does not support exact path lookup or reports an error.
+    ///
+    /// # Errors
+    /// Returns an error if the IPC request fails or the daemon rejects the command.
+    pub fn get_file_by_path(&self, full_path: &str) -> Result<Option<FileEntry>> {
+        match self.send_command(DaemonCommand::GetFileByPath(full_path.to_string()))? {
+            DaemonResponse::FileEntry(entry) => Ok(entry),
+            DaemonResponse::Error(error) => anyhow::bail!("Exact path lookup failed: {error}"),
+            other => anyhow::bail!("Unexpected response to GetFileByPath: {other:?}"),
         }
     }
 
