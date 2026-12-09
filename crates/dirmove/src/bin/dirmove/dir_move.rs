@@ -122,6 +122,9 @@ impl DirMove {
 
     /// Run every pass, stopping at the first failing one.
     fn run_passes(&self) -> anyhow::Result<()> {
+        // Verify the lock store and quiescent cutover state before mutating any files.
+        let _ = self.open_lock_store()?;
+
         // Unwanted directories are deleted and unpack directories unpacked in a single directory walk.
         self.unpack_directories()?;
         self.merge_prefixed_directories()?;
@@ -176,11 +179,11 @@ impl DirMove {
     }
 
     /// Open the cross-tool active lock store unless running a dry run or in-process unit tests.
-    fn open_lock_store(&self) -> Option<ActiveLockStore> {
+    fn open_lock_store(&self) -> anyhow::Result<Option<ActiveLockStore>> {
         if self.config.dryrun || cfg!(test) {
-            None
+            Ok(None)
         } else {
-            ActiveLockStore::open_default("dirmove").ok()
+            ActiveLockStore::open_default_optional("dirmove")
         }
     }
 
@@ -219,7 +222,7 @@ impl DirMove {
             }
         }
 
-        let lock_store = self.open_lock_store();
+        let lock_store = self.open_lock_store()?;
         let mut guards = Vec::new();
         if let Some(ref store) = lock_store {
             candidates.unwanted.retain(|directory| {
@@ -269,7 +272,7 @@ impl DirMove {
             return Ok(());
         }
 
-        let lock_store = self.open_lock_store();
+        let lock_store = self.open_lock_store()?;
         let mut reservations = TargetReservations::new();
         let merger = DirectoryMerger::new(self.config.overwrite, self.config.dryrun);
         for pair in pairs {
@@ -650,7 +653,7 @@ impl DirMove {
                 )?;
 
             if confirmed {
-                let lock_store = self.open_lock_store();
+                let lock_store = self.open_lock_store()?;
                 let merger = DirectoryMerger::new(self.config.overwrite, false);
                 let mut reservations = TargetReservations::new();
                 let mut reporter = self.reporter();
@@ -929,7 +932,7 @@ impl DirMove {
         files: &[PathBuf],
         claimed_destinations: &mut TargetReservations,
     ) -> anyhow::Result<mover::MoveReport> {
-        let lock_store = self.open_lock_store();
+        let lock_store = self.open_lock_store()?;
 
         let mut unlocked_files = Vec::with_capacity(files.len());
         let mut locked_skips = Vec::new();

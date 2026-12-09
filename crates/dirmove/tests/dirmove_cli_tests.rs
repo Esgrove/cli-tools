@@ -788,3 +788,81 @@ fn force_unpacks_without_asking() {
         ]
     );
 }
+
+#[test]
+fn refuses_moves_when_legacy_sqlite_lock_holder_is_active() {
+    use cli_tools_db::legacy_sqlite::rusqlite::{Connection, params};
+
+    let tree = TempTree::new();
+    tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "episode");
+    tree.dir("Library/Show Alpha");
+    let home = TempTree::new();
+    let legacy_path = home.join(".local/share/cli-tools/cli-tools.db");
+    std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed();
+    let pid = std::process::id();
+    let connection = Connection::open(&legacy_path).unwrap();
+    connection
+        .execute_batch(
+            r"
+            CREATE TABLE active_locks (
+                canonical_path TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                hostname TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                heartbeat_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO active_locks VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                "/videos/active.mkv",
+                format!("remote-host:{pid}:1"),
+                "vconvert",
+                "convert",
+                i64::from(pid),
+                "remote-host",
+                now,
+                now,
+                now + 120
+            ],
+        )
+        .unwrap();
+    drop(connection);
+
+    let output = run_dirmove(
+        home.path(),
+        &["--auto", "--output", &tree.join("Library").to_string_lossy()],
+        &tree.join("Inbox"),
+    );
+
+    assert!(
+        !output.status.success(),
+        "dirmove must fail closed when a legacy v14 worker holds a live lock"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("legacy v14 worker"),
+        "expected actionable legacy worker error, got: {combined}"
+    );
+    assert!(
+        tree.exists("Inbox/Show.Alpha.S01E01.mkv"),
+        "no files should be moved when cutover guard rejects the run"
+    );
+}

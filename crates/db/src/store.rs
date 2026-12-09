@@ -76,6 +76,15 @@ pub enum DatabaseFileFormat {
     Unknown,
 }
 
+/// Resolution result for callers that allow the unified database to be explicitly disabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionalDatabasePath {
+    /// Default unified database is enabled at the returned path.
+    Path(PathBuf),
+    /// Default unified database is disabled by an empty `CLI_TOOLS_DB` override or unisolated test context.
+    Disabled,
+}
+
 /// Inspect the on-disk format of `path` without modifying it.
 ///
 /// # Errors
@@ -185,6 +194,19 @@ pub fn database_path() -> Result<PathBuf> {
     let override_path = env::var_os(DATABASE_PATH_ENV);
     let in_workspace_test = cfg!(test) || current_process_is_workspace_test();
     resolve_database_path(override_path.as_deref(), in_workspace_test)
+}
+
+/// Resolve the default unified database path while distinguishing explicit disablement from errors.
+///
+/// Returns [`OptionalDatabasePath::Disabled`] when `CLI_TOOLS_DB` is empty
+/// or when called from an unisolated workspace test without `CLI_TOOLS_DB`.
+///
+/// # Errors
+/// Returns an error if the platform local data directory cannot be determined.
+pub fn optional_database_path() -> Result<OptionalDatabasePath> {
+    let override_path = env::var_os(DATABASE_PATH_ENV);
+    let in_workspace_test = cfg!(test) || current_process_is_workspace_test();
+    resolve_optional_database_path(override_path.as_deref(), in_workspace_test)
 }
 
 /// Return a sibling legacy database path (such as `cli-tools.db`, `vconvert.db`, or `dirmove.db`)
@@ -650,6 +672,23 @@ fn resolve_database_path(override_path: Option<&OsStr>, in_workspace_test: bool)
     cli_tools_common::data_file_path(DATABASE_FILENAME)
 }
 
+/// Resolve an optional unified database path, distinguishing disabled overrides from path resolution errors.
+fn resolve_optional_database_path(
+    override_path: Option<&OsStr>,
+    in_workspace_test: bool,
+) -> Result<OptionalDatabasePath> {
+    if let Some(path) = override_path {
+        if path.is_empty() {
+            return Ok(OptionalDatabasePath::Disabled);
+        }
+        return Ok(OptionalDatabasePath::Path(PathBuf::from(path)));
+    }
+    if in_workspace_test {
+        return Ok(OptionalDatabasePath::Disabled);
+    }
+    cli_tools_common::data_file_path(DATABASE_FILENAME).map(OptionalDatabasePath::Path)
+}
+
 /// Return whether the current process is running inside a Cargo or nextest test in this workspace.
 fn current_process_is_workspace_test() -> bool {
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
@@ -827,6 +866,19 @@ mod test_store_path_isolation {
         if let Ok(expected) = cli_tools_common::data_file_path(DATABASE_FILENAME) {
             assert_eq!(resolve_database_path(None, false).unwrap(), expected);
         }
+
+        assert_eq!(
+            resolve_optional_database_path(Some(OsStr::new("")), false).unwrap(),
+            OptionalDatabasePath::Disabled
+        );
+        assert_eq!(
+            resolve_optional_database_path(None, true).unwrap(),
+            OptionalDatabasePath::Disabled
+        );
+        assert_eq!(
+            resolve_optional_database_path(Some(custom.as_os_str()), true).unwrap(),
+            OptionalDatabasePath::Path(custom.to_path_buf())
+        );
     }
 
     #[test]

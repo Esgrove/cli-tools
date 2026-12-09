@@ -70,7 +70,7 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
         bail!("No paths supplied for trash action");
     }
 
-    let lock_store = open_lock_store_best_effort();
+    let lock_store = open_lock_store()?;
     let mut results = Vec::with_capacity(paths.len());
     let mut changes = Vec::new();
     let mut succeeded = 0usize;
@@ -185,7 +185,7 @@ pub fn move_indexed_paths(
     } else {
         OverwritePolicy::Skip
     };
-    let lock_store = open_lock_store_best_effort();
+    let lock_store = open_lock_store()?;
     let mut results = Vec::with_capacity(paths.len());
     let mut changes = Vec::new();
     let mut succeeded = 0usize;
@@ -312,12 +312,9 @@ fn move_single_indexed_path(
     Ok(item)
 }
 
-/// Open the shared `cli-tools.redb` active lock store, skipping under unit tests.
-fn open_lock_store_best_effort() -> Option<ActiveLockStore> {
-    if cfg!(test) {
-        return None;
-    }
-    ActiveLockStore::open_default("filefind-web").ok()
+/// Open the shared `cli-tools.redb` active lock store when enabled, failing closed on errors or active legacy workers.
+fn open_lock_store() -> Result<Option<ActiveLockStore>> {
+    ActiveLockStore::open_default_optional("filefind-web")
 }
 
 /// Acquire a cross-tool lock guard when the lock store is available.

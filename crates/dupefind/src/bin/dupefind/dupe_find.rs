@@ -311,7 +311,7 @@ impl DupeFind {
         let lock_store = if self.config.dryrun || cfg!(test) {
             None
         } else {
-            ActiveLockStore::open_default("dupefind").ok()
+            ActiveLockStore::open_default_optional("dupefind")?
         };
         let mut scan_cache = if self.config.dryrun || self.config.no_cache || cfg!(test) {
             None

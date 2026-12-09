@@ -116,7 +116,7 @@ impl<'a> VideoConvert<'a> {
         };
         self.observer.analysis_started(candidate_files.len());
 
-        let lock_scope = RunLockScope::open(database, self.options.dry_run);
+        let lock_scope = RunLockScope::open(database, self.options.dry_run)?;
         let lock_store = lock_scope.as_ref().map(|scope| &scope.store);
 
         let (analysis_output, mut stats) =
@@ -173,7 +173,7 @@ impl<'a> VideoConvert<'a> {
                 outcome: ProcessingOutcome::Aborted,
             }));
         }
-        let lock_scope = RunLockScope::open(database, self.options.dry_run);
+        let lock_scope = RunLockScope::open(database, self.options.dry_run)?;
         let lock_store = lock_scope.as_ref().map(|scope| &scope.store);
 
         if !self.options.dry_run {
@@ -438,14 +438,16 @@ impl<'a> VideoConvert<'a> {
 
 impl RunLockScope {
     /// Open an [`ActiveLockStore`] for `database` when it is backed by a file on disk and not a dry run.
-    fn open(database: &Database, dry_run: bool) -> Option<Self> {
+    fn open(database: &Database, dry_run: bool) -> Result<Option<Self>> {
         if dry_run {
-            return None;
+            return Ok(None);
         }
-        let db_path = database.db_path()?.to_path_buf();
-        let store = ActiveLockStore::open_at(db_path.clone(), "vconvert").ok()?;
+        let Some(db_path) = database.db_path().map(std::path::Path::to_path_buf) else {
+            return Ok(None);
+        };
+        let store = ActiveLockStore::open_at(db_path.clone(), "vconvert")?;
         register_lock_owner(db_path, store.owner_id().to_string());
-        Some(Self { store })
+        Ok(Some(Self { store }))
     }
 }
 

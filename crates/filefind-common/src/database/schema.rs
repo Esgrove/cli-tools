@@ -223,6 +223,46 @@ impl StoredValue for StoredPendingBatch {
     const TYPE_NAME: &'static str = "filefind_common::StoredPendingBatch";
 }
 
+/// Refuse to migrate a legacy `SQLite` filefind index while a daemon is running on the active IPC endpoint.
+///
+/// Checks IPC only when `FILEFIND_IPC_PATH` is explicitly set or when migrating the default unisolated index path.
+///
+/// # Errors
+/// Returns an actionable error if a running daemon is detected on the applicable IPC endpoint.
+#[cfg(all(feature = "legacy-sqlite-import", feature = "ipc"))]
+pub(super) fn ensure_no_running_legacy_daemon(destination: &std::path::Path, legacy_sources: &[PathBuf]) -> Result<()> {
+    let Some(legacy_path) = legacy_sources.first() else {
+        return Ok(());
+    };
+    let explicit_ipc = std::env::var_os(crate::ipc::IPC_SOCKET_ENV).is_some_and(|value| !value.is_empty());
+    let unisolated_default = std::env::var_os(crate::config::DATABASE_PATH_ENV).is_none()
+        && std::env::var_os(crate::config::CONFIG_PATH_ENV).is_none()
+        && destination == crate::config::DATABASE_PATH.as_path();
+
+    if !explicit_ipc && !unisolated_default {
+        return Ok(());
+    }
+
+    let client = crate::ipc::IpcClient::with_timeout(Duration::from_millis(500));
+    if client.is_daemon_running() {
+        anyhow::bail!(
+            "Refusing to migrate legacy filefind SQLite index '{}' while a filefindd daemon is running. \
+             Stop the running daemon (for example with 'filefindd stop') before running v15.",
+            legacy_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// No-op when `legacy-sqlite-import` or `ipc` is disabled.
+#[cfg(not(all(feature = "legacy-sqlite-import", feature = "ipc")))]
+pub(super) const fn ensure_no_running_legacy_daemon(
+    _destination: &std::path::Path,
+    _legacy_sources: &[PathBuf],
+) -> Result<()> {
+    Ok(())
+}
+
 /// Initialize the index schema, run any one-time legacy import, and restore missing secondary indexes.
 ///
 /// # Errors

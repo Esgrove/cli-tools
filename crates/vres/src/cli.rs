@@ -127,12 +127,12 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         println!("Processing {} files...", files.len());
     }
 
-    let mut cache = if config.no_cache { None } else { ScanCache::open().ok() };
     let lock_store = if config.dryrun {
         None
     } else {
-        ActiveLockStore::open_default("vres").ok()
+        ActiveLockStore::open_default_optional("vres")?
     };
+    let mut cache = if config.no_cache { None } else { ScanCache::open().ok() };
 
     let (results, probe_failures) = get_resolutions(files, cache.as_mut())?;
     let (remaining, deletions) = match config.delete_limit {
