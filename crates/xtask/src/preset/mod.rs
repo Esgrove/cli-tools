@@ -7,6 +7,7 @@
 //! and preset tasks that no group or task refers to any more are left out.
 
 mod cargo_metadata;
+mod clean;
 mod rust;
 mod rust_actions;
 mod version_bump;
@@ -47,22 +48,32 @@ pub fn apply_presets(
     if let (Some(location), Some(task_file)) = (location, task_file) {
         let root = location.root.clone();
         let uses_rust_preset = task_file.rust_preset.enabled && root.join(CARGO_MANIFEST).is_file();
-        let (task_file, builtins) = if uses_rust_preset {
-            let builtins = rust::builtins(&task_file.rust_preset);
-            (merge(task_file, rust::task_file()), builtins)
-        } else {
-            (task_file, BTreeMap::new())
-        };
+        let uses_clean_preset = task_file.clean.enabled;
+        let rust_config = task_file.rust_preset.clone();
+        let clean_config = task_file.clean.clone();
+
+        let mut merged = task_file;
+        let mut builtins = BTreeMap::new();
+        if uses_rust_preset {
+            builtins.extend(rust::builtins(&rust_config));
+            merged = merge(merged, rust::task_file());
+        }
+        if uses_clean_preset {
+            builtins.extend(clean::builtins(&clean_config));
+            merged = merge(merged, clean::task_file());
+        }
         return Some(ProjectTasks {
             location: Some(location),
             root,
-            task_file,
+            task_file: merged,
             builtins,
         });
     }
     let root = find_cargo_workspace_root(current_dir)?;
-    let task_file = rust::task_file();
-    let builtins = rust::builtins(&task_file.rust_preset);
+    let mut task_file = rust::task_file();
+    let mut builtins = rust::builtins(&task_file.rust_preset);
+    builtins.extend(clean::builtins(&task_file.clean));
+    task_file = merge(task_file, clean::task_file());
     Some(ProjectTasks {
         location: None,
         root,
@@ -74,7 +85,7 @@ pub fn apply_presets(
 /// Whether `name` is a builtin that a preset provides, as opposed to one a project runner registers.
 #[must_use]
 pub fn is_preset_builtin(name: &str) -> bool {
-    rust::BUILTIN_NAMES.contains(&name)
+    rust::BUILTIN_NAMES.contains(&name) || clean::BUILTIN_NAMES.contains(&name)
 }
 
 /// Root directory of the Cargo workspace that contains `directory`, from `cargo locate-project`.
@@ -408,20 +419,26 @@ mod test_apply_presets {
     }
 
     #[test]
-    fn leaves_the_task_file_alone_without_a_cargo_manifest() {
+    fn merges_only_the_clean_preset_without_a_cargo_manifest() {
         let temp = tempfile::tempdir().unwrap();
         let project = apply_presets(Some(location(temp.path())), Some(TaskFile::default()), temp.path()).unwrap();
-        assert!(project.task_file.groups.is_empty());
-        assert!(project.builtins.is_empty());
+        assert_eq!(
+            project.task_file.known_groups().into_iter().collect::<Vec<_>>(),
+            ["cache-check", "cache-clean"]
+        );
+        assert!(project.builtins.contains_key("cache-check"));
+        assert!(project.builtins.contains_key("cache-clean"));
+        assert!(!project.builtins.contains_key("rust-test"));
     }
 
     #[test]
-    fn task_file_can_turn_the_rust_preset_off() {
+    fn task_file_can_turn_the_rust_and_clean_presets_off() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join(CARGO_MANIFEST), "").unwrap();
-        let task_file = TaskFile::from_toml_str("[rust_preset]\nenabled = false\n").unwrap();
+        let task_file = TaskFile::from_toml_str("[rust_preset]\nenabled = false\n[clean]\nenabled = false\n").unwrap();
         let project = apply_presets(Some(location(temp.path())), Some(task_file), temp.path()).unwrap();
         assert!(project.task_file.groups.is_empty());
+        assert!(project.builtins.is_empty());
     }
 
     #[test]

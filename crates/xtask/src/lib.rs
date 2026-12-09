@@ -44,9 +44,11 @@ mod ui;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use clap_complete::Shell;
@@ -58,8 +60,9 @@ pub use crate::config::{TASK_FILE_NAME, TaskFile, TaskFileLocation, find_task_fi
 pub use crate::process::{CommandOutput, CommandSpec, command_exists, find_command, require_command, run_capture};
 pub use crate::scheduler::{TaskActionResult, TaskContext};
 
-use crate::cli::{UserConfig, XtaskCommand, find_config_argument, parse_args};
+use crate::cli::{CleanArgs, ColorMode, EnvSnapshot, UserConfig, XtaskCommand, find_config_argument, parse_args};
 use crate::preset::ProjectTasks;
+use crate::ui::StylePalette;
 
 /// Environment variable set when the generic binary hands a run over to a project runner.
 pub(crate) const DELEGATED_ENV: &str = "XTASK_DELEGATED";
@@ -182,6 +185,17 @@ impl Runner {
             return Ok(ExitCode::SUCCESS);
         }
 
+        if let Some(XtaskCommand::Clean(clean_args)) = parsed.args.command {
+            return run_clean_subcommand(
+                clean_args,
+                parsed.args.dryrun,
+                parsed.args.verbose,
+                parsed.args.color,
+                project.as_ref(),
+                &current_dir,
+            );
+        }
+
         let Some(project) = project else {
             anyhow::bail!(
                 "No {TASK_FILE_NAME} or Cargo project found in {} or its parents up to the git repository root",
@@ -253,6 +267,59 @@ impl Runner {
     }
 }
 
+/// Execute the `xtask clean` subcommand inside or outside a project.
+fn run_clean_subcommand(
+    clean_args: CleanArgs,
+    dry_run: bool,
+    verbose: bool,
+    color_override: Option<ColorMode>,
+    project: Option<&ProjectTasks>,
+    current_dir: &Path,
+) -> Result<ExitCode> {
+    let user_config = UserConfig::load()?;
+    let env = EnvSnapshot::from_process();
+    let color_mode = color_override.or(user_config.color).unwrap_or_default();
+    let output_mode = user_config.output.unwrap_or_default().resolve(&env);
+    let palette = StylePalette::new(color_mode.resolve(output_mode, &env));
+
+    let overrides = clean_args.into_overrides(dry_run, verbose);
+    let repo_config = project.map(|project| &project.task_file.clean);
+    let project_root = project.map(|project| project.root.as_path());
+    let options = clean::CleanOptions::resolve(
+        &overrides,
+        repo_config,
+        &user_config.clean,
+        project_root,
+        runner::current_os(),
+        false,
+    )?;
+
+    let discovery = clean::discover_targets(&options, current_dir)?;
+    let report = clean::scan_targets(discovery.targets, discovery.skipped, &options, SystemTime::now());
+    let display_root = project_root.or(Some(current_dir));
+
+    {
+        let mut stdout = io::stdout().lock();
+        clean::write_scan_report(&mut stdout, &report, &options, &palette, display_root)?;
+    }
+
+    if options.dry_run || report.entries.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let summary = clean::execute_clean(&report, &options)?;
+    {
+        let mut stdout = io::stdout().lock();
+        clean::write_execution_summary(&mut stdout, &summary, &palette)?;
+    }
+
+    Ok(if summary.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 /// Print or install the shell completion script, including the project flags when a task file was found.
 fn generate_completion(
     shell: Shell,
@@ -308,7 +375,7 @@ fn skips_delegation(argv: &[OsString]) -> bool {
             skip_next = true;
             continue;
         }
-        if matches!(text, "-h" | "--help" | "-V" | "--version" | "completion") {
+        if matches!(text, "-h" | "--help" | "-V" | "--version" | "clean" | "completion") {
             return true;
         }
         if let Some(short_group) = text.strip_prefix('-').filter(|rest| !rest.starts_with('-')) {
