@@ -1118,3 +1118,30 @@ path = "scratch-cache"
     assert!(clean_text.contains("Note:   Freed"), "{clean_text}");
     assert!(!tree.join("scratch-cache").exists());
 }
+
+#[test]
+fn clean_explicit_path_leaves_cwd_repo_custom_paths_and_redirected_target_intact() {
+    let tree = TempTree::with_entries(&["repo-a/.git/"]);
+    tree.file_with("repo-a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\n");
+    tree.file_with("repo-a/.cargo/config.toml", "[build]\ntarget-dir = 'repo-a-target'\n");
+    tree.file_with("repo-a/repo-a-target/debug/bin", vec![b'a'; 1024]);
+    tree.file_with("repo-a/repo-a-cache/data.bin", vec![b'a'; 1024]);
+    tree.file_with(
+        "repo-a/xtask.toml",
+        "[clean]\n[[clean.paths]]\nname = 'Repo A Cache'\npath = 'repo-a-cache'\n",
+    );
+    tree.file_with("repo-b/Cargo.toml", "[package]\nname = 'b'\nversion = '0.1.0'\n");
+    tree.file_with("repo-b/target/debug/bin", vec![b'b'; 1024]);
+
+    let repo_b = tree.join("repo-b").to_string_lossy().into_owned();
+    let cleaned = run_xtask_clean(&tree.join("repo-a"), "", &["-f", &repo_b]);
+    let text = stdout(&cleaned);
+    assert!(
+        cleaned.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(!tree.join("repo-b/target").exists());
+    assert!(tree.join("repo-a/repo-a-cache/data.bin").exists());
+    assert!(tree.join("repo-a/repo-a-target/debug/bin").exists());
+}

@@ -114,12 +114,15 @@ pub fn discover_targets_with_env(
         for root in &search_roots {
             walk_project_root(root, options, &normalized_skips, &mut raw_targets, &mut skipped);
         }
-        if let Some(project_root) = &options.project_root
-            && let Some(redirected) = detect_redirected_cargo_target(project_root, options, platform_env)
-        {
-            raw_targets.push(redirected);
+        if options.explicit_paths.is_empty() {
+            if let Some(project_root) = &options.project_root
+                && let Some(redirected) = detect_redirected_cargo_target(project_root, options, platform_env)
+                && !is_skipped_path(&redirected.path, &normalized_skips)
+            {
+                raw_targets.push(redirected);
+            }
+            raw_targets.extend(options.custom_repo_targets.iter().cloned());
         }
-        raw_targets.extend(options.custom_repo_targets.iter().cloned());
     }
 
     if options.includes_global() {
@@ -620,5 +623,85 @@ mod test_detectors {
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
         let discovery = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
         assert_eq!(discovery.targets, [] as [CleanTarget; 0]);
+    }
+
+    #[test]
+    fn explicit_paths_do_not_include_cwd_repo_custom_paths_or_redirected_targets() {
+        let tree = TempTree::new();
+        tree.file_with("repo-a/Cargo.toml", "[package]\nname = 'a'\n");
+        tree.file_with("repo-a/.cargo/config.toml", "[build]\ntarget-dir = 'custom-target'\n");
+        tree.file_with("repo-a/custom-target/debug/bin", "bin");
+        tree.file_with("repo-a/env-target/debug/bin", "bin");
+        tree.file_with("repo-a/repo-a-cache/data.bin", "cache");
+        tree.file_with("repo-b/Cargo.toml", "[package]\nname = 'b'\n");
+        tree.file_with("repo-b/target/debug/bin", "bin");
+
+        let repo: RepoCleanConfig = toml::from_str(
+            r#"
+            [[paths]]
+            name = "Repo A Cache"
+            path = "repo-a-cache"
+            "#,
+        )
+        .unwrap();
+        let env = PlatformEnv {
+            vars: BTreeMap::from([(
+                "CARGO_TARGET_DIR".to_owned(),
+                tree.join("repo-a/env-target").to_string_lossy().into_owned(),
+            )]),
+            ..PlatformEnv::default()
+        };
+        let cli = CliCleanOverrides {
+            paths: vec![tree.join("repo-b")],
+            ..CliCleanOverrides::default()
+        };
+        let options = CleanOptions::resolve(
+            &cli,
+            Some(&repo),
+            &UserCleanConfig::default(),
+            Some(&tree.join("repo-a")),
+            "macos",
+            false,
+        )
+        .unwrap();
+        let discovery = discover_targets_with_env(&options, &tree.join("repo-a"), "macos", &env).unwrap();
+        let canonical_paths: Vec<PathBuf> = discovery
+            .targets
+            .iter()
+            .map(|target| dunce::canonicalize(&target.path).unwrap())
+            .collect();
+
+        assert_eq!(
+            canonical_paths,
+            vec![dunce::canonicalize(tree.join("repo-b/target")).unwrap()]
+        );
+    }
+
+    #[test]
+    fn skip_excludes_redirected_cargo_target_from_config_and_env() {
+        let tree = TempTree::new();
+        tree.file_with("Cargo.toml", "[package]\nname = 'demo'\n");
+        tree.file_with(".cargo/config.toml", "[build]\ntarget-dir = 'custom-target'\n");
+        tree.file_with("custom-target/debug/demo", "bin");
+        tree.file_with("env-target/debug/demo", "bin");
+
+        let cli = CliCleanOverrides {
+            skip: vec![tree.join("custom-target"), tree.join("env-target")],
+            ..CliCleanOverrides::default()
+        };
+        let options = project_only_options(Some(tree.path()), cli);
+
+        let without_env = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
+        assert_eq!(without_env.targets, [] as [CleanTarget; 0]);
+
+        let with_env = PlatformEnv {
+            vars: BTreeMap::from([(
+                "CARGO_TARGET_DIR".to_owned(),
+                tree.join("env-target").to_string_lossy().into_owned(),
+            )]),
+            ..PlatformEnv::default()
+        };
+        let with_env_discovery = discover_targets_with_env(&options, tree.path(), "macos", &with_env).unwrap();
+        assert_eq!(with_env_discovery.targets, [] as [CleanTarget; 0]);
     }
 }
