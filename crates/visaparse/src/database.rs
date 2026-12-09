@@ -22,7 +22,7 @@ use jiff::civil::Date;
 use redb::{Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::parse::{check_reconciliation, parse_statement_file};
+use crate::parse::{FilteredStatementData, check_reconciliation, parse_statement_file};
 use crate::rules::ProcessingRules;
 use crate::types::{DateFilter, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem};
 
@@ -293,6 +293,58 @@ impl VisaDatabase {
         }
         items.sort_unstable();
         Ok(items)
+    }
+
+    /// Query stored transactions matching `filter` together with the unique statements that contributed to them.
+    ///
+    /// When `filter` is empty, every stored statement is returned (including statements with zero items).
+    /// When `filter` is active, only statements with at least one matching transaction are returned,
+    /// retaining each statement's full unfiltered `parsed_total_cents` and `declared_total_cents`.
+    ///
+    /// # Errors
+    /// Returns an error if querying `redb` or parsing a stored date fails.
+    pub fn query_filtered(&self, filter: &DateFilter, rules: &ProcessingRules) -> Result<FilteredStatementData> {
+        let read_txn = self.begin_read()?;
+        let unfiltered = filter.is_empty();
+        let mut items = Vec::new();
+        let mut statements = Vec::new();
+
+        if let Some(contents) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
+            let sources = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)?;
+            for entry in contents.iter().context("Failed to iterate visa_statement_content")? {
+                let (key, value) = entry.context("Failed to read visa_statement_content entry")?;
+                let content_hash = key.value().to_owned();
+                let stored = value.value();
+                let before_len = items.len();
+                collect_matching_items(&stored.items, filter, rules, &mut items)?;
+                if unfiltered || items.len() > before_len {
+                    let source_meta = sources
+                        .as_ref()
+                        .and_then(|table| table.get(stored.primary_source_path.as_str()).ok().flatten())
+                        .map(|guard| guard.value());
+                    statements.push(statement_metadata_from_content(
+                        content_hash,
+                        stored,
+                        source_meta.as_ref(),
+                    ));
+                }
+            }
+        } else if let Some(legacy_table) = store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)? {
+            for entry in legacy_table.iter().context("Failed to iterate visa_statements")? {
+                let (key, value) = entry.context("Failed to read visa_statements entry")?;
+                let source_path = key.value();
+                let stored = value.value();
+                let before_len = items.len();
+                collect_matching_items(&stored.items, filter, rules, &mut items)?;
+                if unfiltered || items.len() > before_len {
+                    statements.push(statement_metadata_from_legacy(source_path, stored));
+                }
+            }
+        }
+
+        items.sort_unstable();
+        sort_statement_metadata(&mut statements);
+        Ok(FilteredStatementData { items, statements })
     }
 
     /// Query stored statement metadata matching `filter`'s year and month bounds.
@@ -1684,6 +1736,25 @@ mod test_visa_database {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "ROASTERY");
         assert_eq!(items[0].category, "Coffee");
+
+        // query_filtered returns only the statement contributing to the matched item,
+        // while an empty filter returns all stored statements.
+        let filtered_coffee = database
+            .query_filtered(
+                &DateFilter {
+                    categories: vec!["Coffee".to_string()],
+                    ..DateFilter::default()
+                },
+                &updated_rules,
+            )
+            .unwrap();
+        assert_eq!(filtered_coffee.items.len(), 1);
+        assert_eq!(filtered_coffee.statements.len(), 1);
+        assert_eq!(filtered_coffee.statements[0].parsed_total_cents, 1_250);
+
+        let unfiltered = database.query_filtered(&DateFilter::default(), &updated_rules).unwrap();
+        assert_eq!(unfiltered.items.len(), 2);
+        assert_eq!(unfiltered.statements.len(), 2);
     }
 
     #[test]

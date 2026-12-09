@@ -319,3 +319,97 @@ fn duplicate_sample_copies_produce_8_rows_and_261_83_eur_in_both_direct_and_db_m
     assert_eq!(db_json["summary"]["net_total_cents"], 26_183);
     assert_eq!(db_json["reconciliation"]["statement_count"], 1);
 }
+
+#[test]
+fn filtered_statement_counts_match_contributing_statements_and_reconcile_full_totals_with_direct_db_parity() {
+    let tree = TempTree::with_entries(&["statements/", "single/"]);
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let sample_bytes = std::fs::read(fixtures_dir.join("visa_sample.xml")).unwrap();
+    let transition_bytes = std::fs::read(fixtures_dir.join("visa_year_transition.xml")).unwrap();
+
+    tree.file_with("single/2025_jan.xml", &transition_bytes);
+    tree.file_with("statements/2024_feb.xml", &sample_bytes);
+    tree.file_with("statements/2025_jan.xml", &transition_bytes);
+    tree.file_with("statements/2025_jan_dup.xml", &transition_bytes);
+
+    // 1. January fixture filtered to December 2024: 3 purchases, 5,735 cents, 1 source statement,
+    //    reconciled once against its full unfiltered total (matched=1, mismatched=0).
+    let import_single = run_visaparse(&tree, &["import", "single"]);
+    assert!(import_single.status.success());
+
+    let direct_dec = run_visaparse(&tree, &["stats", "single", "-f", "2024-12", "-t", "2024-12", "-j"]);
+    assert!(
+        direct_dec.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct_dec.stderr)
+    );
+    let db_dec = run_visaparse(&tree, &["stats", "-f", "2024-12", "-t", "2024-12", "-j"]);
+    assert!(db_dec.status.success(), "{}", String::from_utf8_lossy(&db_dec.stderr));
+
+    let direct_dec_json: serde_json::Value = serde_json::from_slice(&direct_dec.stdout).expect("valid direct json");
+    let db_dec_json: serde_json::Value = serde_json::from_slice(&db_dec.stdout).expect("valid db json");
+    assert_eq!(direct_dec_json, db_dec_json, "direct and DB JSON must match exactly");
+    assert_eq!(direct_dec_json["summary"]["purchase_count"], 3);
+    assert_eq!(direct_dec_json["summary"]["gross_purchases_cents"], 5_735);
+    assert_eq!(direct_dec_json["summary"]["net_total_cents"], 5_735);
+    assert_eq!(direct_dec_json["summary"]["statement_count"], 1);
+    assert_eq!(direct_dec_json["reconciliation"]["statement_count"], 1);
+    assert_eq!(direct_dec_json["reconciliation"]["matched_statements"], 1);
+    assert_eq!(direct_dec_json["reconciliation"]["mismatched_statements"], 0);
+    assert_eq!(direct_dec_json["reconciliation"]["warnings"], serde_json::json!([]));
+
+    // 2. Now import the multi-statement + duplicate directory into a fresh DB.
+    let clear = run_visaparse(&tree, &["status", "-c"]);
+    assert!(clear.status.success());
+    let import_all = run_visaparse(&tree, &["import", "statements"]);
+    assert!(import_all.status.success());
+
+    // No matches -> 0 items and 0 contributing statements in both modes.
+    let direct_none = run_visaparse(&tree, &["stats", "statements", "-m", "NONEXISTENT_MERCHANT", "-j"]);
+    let db_none = run_visaparse(&tree, &["stats", "-m", "NONEXISTENT_MERCHANT", "-j"]);
+    let direct_none_json: serde_json::Value = serde_json::from_slice(&direct_none.stdout).expect("valid json");
+    let db_none_json: serde_json::Value = serde_json::from_slice(&db_none.stdout).expect("valid json");
+    assert_eq!(direct_none_json["summary"]["total_count"], 0);
+    assert_eq!(direct_none_json["reconciliation"]["statement_count"], 0);
+    assert_eq!(db_none_json["summary"]["total_count"], 0);
+    assert_eq!(db_none_json["reconciliation"]["statement_count"], 0);
+
+    // Year 2024 spans BOTH statements (Feb 2024 sample + Dec 2024 rows inside Jan 2025 statement)
+    // and deduplicates the duplicate copy of Jan 2025 -> exactly 2 contributing statements.
+    let direct_2024 = run_visaparse(&tree, &["stats", "statements", "-y", "2024", "-j"]);
+    let db_2024 = run_visaparse(&tree, &["stats", "-y", "2024", "-j"]);
+    let direct_2024_json: serde_json::Value = serde_json::from_slice(&direct_2024.stdout).expect("valid json");
+    let db_2024_json: serde_json::Value = serde_json::from_slice(&db_2024.stdout).expect("valid json");
+    assert_eq!(direct_2024_json["reconciliation"]["statement_count"], 2);
+    assert_eq!(direct_2024_json["reconciliation"]["matched_statements"], 2);
+    assert_eq!(direct_2024_json["reconciliation"]["mismatched_statements"], 0);
+    assert_eq!(db_2024_json["reconciliation"]["statement_count"], 2);
+    assert_eq!(db_2024_json["reconciliation"]["matched_statements"], 2);
+    assert_eq!(db_2024_json["reconciliation"]["mismatched_statements"], 0);
+    assert_eq!(direct_2024_json["summary"], db_2024_json["summary"]);
+
+    // Merchant filter matching only one statement selects only 1 contributing statement,
+    // while a merchant in both statements selects 2.
+    let db_single_merchant = run_visaparse(&tree, &["stats", "-m", "EXAMPLE", "-j"]);
+    assert!(db_single_merchant.status.success());
+    let db_single_merchant_json: serde_json::Value =
+        serde_json::from_slice(&db_single_merchant.stdout).expect("valid json");
+    assert_eq!(db_single_merchant_json["reconciliation"]["statement_count"], 1);
+    assert_eq!(db_single_merchant_json["reconciliation"]["matched_statements"], 1);
+    assert_eq!(db_single_merchant_json["reconciliation"]["mismatched_statements"], 0);
+
+    let db_both_merchant = run_visaparse(&tree, &["stats", "-m", "SPOTIFY", "-j"]);
+    assert!(db_both_merchant.status.success());
+    let db_both_merchant_json: serde_json::Value =
+        serde_json::from_slice(&db_both_merchant.stdout).expect("valid json");
+    assert_eq!(db_both_merchant_json["reconciliation"]["statement_count"], 2);
+    assert_eq!(db_both_merchant_json["reconciliation"]["matched_statements"], 2);
+    assert_eq!(db_both_merchant_json["reconciliation"]["mismatched_statements"], 0);
+
+    // Category filter matching only one statement ("Other" only in visa_sample.xml) selects 1 statement.
+    let db_category = run_visaparse(&tree, &["stats", "-C", "Other", "-j"]);
+    assert!(db_category.status.success());
+    let db_category_json: serde_json::Value = serde_json::from_slice(&db_category.stdout).expect("valid json");
+    assert_eq!(db_category_json["reconciliation"]["statement_count"], 1);
+    assert_eq!(db_category_json["reconciliation"]["mismatched_statements"], 0);
+}
