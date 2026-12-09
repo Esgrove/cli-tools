@@ -1499,6 +1499,47 @@ impl Database {
 }
 
 /// Return the `-wal` and `-shm` sidecar paths associated with `database_path`.
+/// Return a canonical string identifying a `filefind` database destination across processes.
+///
+/// Resolves legacy `.db` overrides to their `redb` destination path
+/// before canonicalizing symlinks on the file or its longest existing ancestor,
+/// so callers targeting the same index via different path forms agree on its identity.
+#[must_use]
+pub fn database_identity(path: &Path) -> String {
+    let target = Database::resolve_paths(path).map_or_else(|_| path.to_path_buf(), |resolved| resolved.destination);
+    let canonical = std::fs::canonicalize(&target).unwrap_or_else(|_| {
+        let mut current = target;
+        let mut tail = Vec::new();
+        while !current.exists() {
+            let Some(name) = current.file_name().map(std::ffi::OsStr::to_os_string) else {
+                break;
+            };
+            tail.push(name);
+            if !current.pop() {
+                break;
+            }
+        }
+        let mut base = std::fs::canonicalize(&current).unwrap_or(current);
+        for component in tail.into_iter().rev() {
+            base.push(component);
+        }
+        base
+    });
+
+    let normalized = canonical.to_string_lossy();
+    #[cfg(windows)]
+    {
+        normalized
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&normalized)
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized.into_owned()
+    }
+}
+
 fn sqlite_sidecar_paths(database_path: &Path) -> [PathBuf; 2] {
     let mut wal_path = database_path.as_os_str().to_os_string();
     wal_path.push("-wal");

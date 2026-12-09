@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{PathChange, file_reference, print_cyan, print_green};
+use cli_tools_common::{PathChange, file_reference, print_cyan, print_green, print_yellow};
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
     Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, VolumeMount,
-    extract_drive_letter_from_str, index_queue,
+    database_identity, extract_drive_letter_from_str, index_queue,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
@@ -86,6 +86,9 @@ pub struct Daemon {
     /// Optional embedded `filefind-web` HTTP/SSE server sharing `ipc_state.memory_index`.
     web_server: Option<filefind_web::RunningWebServer>,
 
+    /// Reported status of the optional embedded web dashboard.
+    web_dashboard_state: WebDashboardState,
+
     /// Whether indexing is currently paused.
     is_paused: bool,
 
@@ -154,6 +157,35 @@ pub enum DaemonState {
     Stopping,
 }
 
+/// Reported status of the optional embedded web dashboard hosted by `filefindd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebDashboardState {
+    /// Embedded web dashboard was not requested.
+    Disabled,
+    /// Embedded web dashboard bound and is serving live requests at `url`.
+    Running {
+        /// Bound HTTP URL of the embedded dashboard.
+        url: String,
+    },
+    /// Port was occupied by a compatible live standalone `filefind-web` dashboard.
+    ExternalCompatible {
+        /// URL of the existing compatible standalone dashboard.
+        url: String,
+    },
+    /// Port was occupied by an incompatible `filefind-web` dashboard (offline, wrong DB, or mismatched policy).
+    ExternalIncompatible {
+        /// URL where the incompatible dashboard responded.
+        url: String,
+        /// Human-readable reason explaining the incompatibility.
+        reason: String,
+    },
+    /// Port was occupied by an unrelated listener.
+    PortOccupied {
+        /// URL where the unrelated listener is bound.
+        url: String,
+    },
+}
+
 impl Daemon {
     /// Create a new daemon instance.
     #[must_use]
@@ -174,6 +206,7 @@ impl Daemon {
             ipc_state: Arc::new(IpcServerState::new()),
             ipc_receiver: None,
             web_server: None,
+            web_dashboard_state: WebDashboardState::Disabled,
             is_paused: false,
             recovery_pending: false,
             unavailable_roots_pending: false,
@@ -187,6 +220,13 @@ impl Daemon {
     #[allow(dead_code, reason = "only the tests read the daemon state")]
     pub const fn state(&self) -> DaemonState {
         self.state
+    }
+
+    /// Return the reported state of the embedded web dashboard.
+    #[must_use]
+    #[allow(dead_code, reason = "inspected by daemon startup tests")]
+    pub const fn web_dashboard_state(&self) -> &WebDashboardState {
+        &self.web_dashboard_state
     }
 
     /// Check if verbose output is enabled.
@@ -245,25 +285,9 @@ impl Daemon {
         self.reload_memory_index()?;
 
         // Optionally start the embedded local web dashboard sharing the live MemoryIndex.
+        // Port contention is non-fatal so indexing, monitoring, and IPC stay healthy.
         if self.options.web || self.config.web.enabled {
-            let control = Arc::new(EmbeddedDaemonControl::new(Arc::clone(&self.ipc_state), ipc_sender));
-            let source = filefind_web::InProcessSource::embedded_daemon(
-                Arc::clone(&self.ipc_state.memory_index),
-                None,
-                Some(database_path.clone()),
-                control,
-            );
-            let web_options =
-                filefind_web::WebServerOptions::from_config(&self.config.web, self.config.daemon.path_mappings.clone());
-            let server =
-                filefind_web::start_web_server(Arc::new(filefind_web::WebDataSource::InProcess(source)), web_options)
-                    .await
-                    .context("Failed to start embedded filefind-web dashboard")?;
-            info!("Embedded filefind-web dashboard listening at {}", server.url());
-            if self.verbose() {
-                print_green!("Web dashboard listening at {}", server.url());
-            }
-            self.web_server = Some(server);
+            self.start_embedded_web_server(&database_path, ipc_sender).await?;
         }
 
         // Arm the file watcher before walking so changes during startup scans are buffered and replayed.
@@ -1354,6 +1378,88 @@ impl Daemon {
         db.get_volume_id_for_path(&path_str).ok().flatten()
     }
 
+    /// Start the embedded `filefind-web` server, handling bind contention without stopping the daemon.
+    async fn start_embedded_web_server(
+        &mut self,
+        database_path: &Path,
+        ipc_sender: mpsc::Sender<IpcToDaemon>,
+    ) -> Result<()> {
+        let control = Arc::new(EmbeddedDaemonControl::new(Arc::clone(&self.ipc_state), ipc_sender));
+        let source = filefind_web::InProcessSource::embedded_daemon(
+            Arc::clone(&self.ipc_state.memory_index),
+            self.database.clone(),
+            Some(database_path.to_path_buf()),
+            control,
+        );
+        let web_options =
+            filefind_web::WebServerOptions::from_config(&self.config.web, self.config.daemon.path_mappings.clone());
+
+        match filefind_web::start_web_server(
+            Arc::new(filefind_web::WebDataSource::InProcess(source)),
+            web_options.clone(),
+        )
+        .await
+        {
+            Ok(server) => {
+                let url = server.url();
+                info!("Embedded filefind-web dashboard listening at {url}");
+                if self.verbose() {
+                    print_green!("Web dashboard listening at {url}");
+                }
+                self.web_dashboard_state = WebDashboardState::Running { url };
+                self.web_server = Some(server);
+                Ok(())
+            }
+            Err(error) if filefind_web::is_addr_in_use(&error) => {
+                let url = filefind_web::format_host_port_url(&web_options.host, web_options.port);
+                let probe_host = web_options.host.clone();
+                let probe_port = web_options.port;
+                let probe =
+                    tokio::task::spawn_blocking(move || filefind_web::probe_existing_server(&probe_host, probe_port))
+                        .await
+                        .unwrap_or(filefind_web::ServerProbe::OtherListener);
+                let expected_database_id = database_identity(database_path);
+                let dashboard_state =
+                    classify_embedded_bind_contention(probe, &expected_database_id, web_options.allow_mutations, &url);
+                match &dashboard_state {
+                    WebDashboardState::ExternalCompatible { url } => {
+                        info!(
+                            "Embedded filefind-web dashboard skipped because a compatible live standalone dashboard \
+                             is already listening at {url}"
+                        );
+                        if self.verbose() {
+                            print_yellow!(
+                                "Embedded web dashboard skipped: compatible live dashboard already listening at {url}"
+                            );
+                        }
+                    }
+                    WebDashboardState::ExternalIncompatible { url, reason } => {
+                        warn!(
+                            "Embedded filefind-web dashboard could not bind at {url}: {reason}. \
+                             Daemon indexing and IPC continue without an embedded web server."
+                        );
+                        if self.verbose() {
+                            print_yellow!("Embedded web dashboard disabled ({url}): {reason}");
+                        }
+                    }
+                    WebDashboardState::PortOccupied { url } => {
+                        warn!(
+                            "Embedded filefind-web dashboard could not bind at {url}: port is occupied by an \
+                             unrelated listener. Daemon indexing and IPC continue without an embedded web server."
+                        );
+                        if self.verbose() {
+                            print_yellow!("Embedded web dashboard disabled: unrelated listener already bound at {url}");
+                        }
+                    }
+                    WebDashboardState::Disabled | WebDashboardState::Running { .. } => {}
+                }
+                self.web_dashboard_state = dashboard_state;
+                Ok(())
+            }
+            Err(error) => Err(error).context("Failed to start embedded filefind-web dashboard"),
+        }
+    }
+
     /// Reload the in-memory index from the database, if open.
     fn reload_memory_index(&self) -> Result<()> {
         if let Some(ref database) = self.database {
@@ -1610,6 +1716,46 @@ impl std::fmt::Display for DaemonState {
             Self::Starting => write!(f, "starting"),
             Self::Running => write!(f, "running"),
             Self::Stopping => write!(f, "stopping"),
+        }
+    }
+}
+
+/// Classify why an embedded `filefind-web` bind failed with `AddrInUse`.
+fn classify_embedded_bind_contention(
+    probe: filefind_web::ServerProbe,
+    expected_database_id: &str,
+    expected_allow_mutations: bool,
+    url: &str,
+) -> WebDashboardState {
+    match probe {
+        filefind_web::ServerProbe::FilefindWeb(health) => {
+            if health.source == filefind_web::DataSourceKind::OfflineDatabase {
+                return WebDashboardState::ExternalIncompatible {
+                    url: url.to_string(),
+                    reason: "an offline filefind-web snapshot is occupying this port and cannot serve live updates"
+                        .to_string(),
+                };
+            }
+            if health.database_id.as_deref() != Some(expected_database_id) {
+                return WebDashboardState::ExternalIncompatible {
+                    url: url.to_string(),
+                    reason: "a filefind-web dashboard for a different index database is occupying this port"
+                        .to_string(),
+                };
+            }
+            if health.allow_mutations != expected_allow_mutations {
+                return WebDashboardState::ExternalIncompatible {
+                    url: url.to_string(),
+                    reason: format!(
+                        "a filefind-web dashboard with allow_mutations={} is occupying this port (expected {})",
+                        health.allow_mutations, expected_allow_mutations
+                    ),
+                };
+            }
+            WebDashboardState::ExternalCompatible { url: url.to_string() }
+        }
+        filefind_web::ServerProbe::OtherListener | filefind_web::ServerProbe::NotRunning => {
+            WebDashboardState::PortOccupied { url: url.to_string() }
         }
     }
 }
@@ -4648,6 +4794,68 @@ mod test_moved_directory_exclusions {
             }),
             None,
             "excluded nested directory should be evicted from path_cache"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_embedded_web_bind_contention {
+    use super::*;
+    use filefind_web::{DataSourceKind, ServerProbe, WEB_SERVICE_NAME, WebHealthResponse};
+
+    fn sample_health(source: DataSourceKind, allow_mutations: bool, database_id: Option<&str>) -> WebHealthResponse {
+        WebHealthResponse {
+            service: WEB_SERVICE_NAME.to_string(),
+            status: "ok".to_string(),
+            source,
+            generation: 4,
+            allow_mutations,
+            database_id: database_id.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn classifies_compatible_incompatible_and_unrelated_listeners() {
+        let url = "http://127.0.0.1:7878";
+        assert_eq!(
+            classify_embedded_bind_contention(
+                ServerProbe::FilefindWeb(sample_health(DataSourceKind::DaemonIpc, true, Some("/db/a.redb"))),
+                "/db/a.redb",
+                true,
+                url
+            ),
+            WebDashboardState::ExternalCompatible { url: url.to_string() }
+        );
+        assert!(matches!(
+            classify_embedded_bind_contention(
+                ServerProbe::FilefindWeb(sample_health(DataSourceKind::OfflineDatabase, true, Some("/db/a.redb"))),
+                "/db/a.redb",
+                true,
+                url
+            ),
+            WebDashboardState::ExternalIncompatible { .. }
+        ));
+        assert!(matches!(
+            classify_embedded_bind_contention(
+                ServerProbe::FilefindWeb(sample_health(DataSourceKind::DaemonIpc, true, Some("/db/b.redb"))),
+                "/db/a.redb",
+                true,
+                url
+            ),
+            WebDashboardState::ExternalIncompatible { .. }
+        ));
+        assert!(matches!(
+            classify_embedded_bind_contention(
+                ServerProbe::FilefindWeb(sample_health(DataSourceKind::DaemonIpc, false, Some("/db/a.redb"))),
+                "/db/a.redb",
+                true,
+                url
+            ),
+            WebDashboardState::ExternalIncompatible { .. }
+        ));
+        assert_eq!(
+            classify_embedded_bind_contention(ServerProbe::OtherListener, "/db/a.redb", true, url),
+            WebDashboardState::PortOccupied { url: url.to_string() }
         );
     }
 }

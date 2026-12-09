@@ -6,13 +6,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cli_tools_common::{print_cyan, print_green, print_yellow};
 use filefind_common::config::UserConfig;
-use filefind_common::{CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IpcClient};
+use filefind_common::{CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IpcClient, database_identity};
 use filefind_web::{
-    InProcessSource, IpcSource, WebDataSource, WebServerOptions, check_existing_server, format_host_port_url,
-    open_in_browser, run_web_server,
+    InProcessSource, IpcSource, ReuseDecision, WebDataSource, WebServerOptions, evaluate_server_reuse,
+    format_host_port_url, open_in_browser, probe_existing_server, run_web_server,
 };
 
 /// Environment variable overriding the IPC socket or named pipe path.
@@ -47,18 +47,34 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         options.allow_mutations = false;
     }
 
-    if options.port != 0 && check_existing_server(&options.host, options.port) {
+    let daemon_is_live = is_live_daemon_reachable();
+    let expected_database_id = database_identity(&database_path);
+
+    if options.port != 0 {
         let url = format_host_port_url(&options.host, options.port);
-        print_green!("Filefind web dashboard is already running at {url}");
-        if !args.no_open
-            && let Err(error) = open_in_browser(&url)
-        {
-            print_yellow!("Could not open browser automatically: {error}");
+        let probe = probe_existing_server(&options.host, options.port);
+        match evaluate_server_reuse(
+            probe,
+            &expected_database_id,
+            options.allow_mutations,
+            daemon_is_live,
+            &url,
+        ) {
+            ReuseDecision::ReuseExisting(_) => {
+                print_green!("Filefind web dashboard is already running at {url}");
+                if !args.no_open
+                    && let Err(error) = open_in_browser(&url)
+                {
+                    print_yellow!("Could not open browser automatically: {error}");
+                }
+                return Ok(());
+            }
+            ReuseDecision::Incompatible { reason } => bail!("{reason}"),
+            ReuseDecision::StartNew => {}
         }
-        return Ok(());
     }
 
-    let (source, mode_label) = build_data_source(database_path)?;
+    let (source, mode_label) = build_data_source(database_path, daemon_is_live)?;
     let no_open = args.no_open;
     let read_only = !options.allow_mutations;
 
@@ -86,14 +102,31 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
     ))
 }
 
+/// Return whether a live `filefindd` daemon is reachable via IPC for this CLI invocation.
+fn is_live_daemon_reachable() -> bool {
+    let custom_ipc_path = std::env::var_os(IPC_PATH_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let should_try_ipc = custom_ipc_path.is_some()
+        || (std::env::var_os(DATABASE_PATH_ENV).is_none() && std::env::var_os(CONFIG_PATH_ENV).is_none());
+    if !should_try_ipc {
+        return false;
+    }
+
+    let mut client = IpcClient::with_timeout(IPC_QUERY_TIMEOUT);
+    if let Some(socket_path) = custom_ipc_path {
+        client = client.with_pipe_path(socket_path);
+    }
+    client.is_daemon_running()
+}
+
 /// Select IPC mode when `filefindd` is reachable (and not bypassed by isolated test env vars),
 /// falling back to a direct offline `filefind.redb` snapshot otherwise.
-fn build_data_source(database_path: PathBuf) -> Result<(WebDataSource, &'static str)> {
-    let should_try_ipc = std::env::var_os(IPC_PATH_ENV).is_some()
-        || (std::env::var_os(DATABASE_PATH_ENV).is_none() && std::env::var_os(CONFIG_PATH_ENV).is_none());
-
-    if should_try_ipc && IpcClient::with_timeout(IPC_QUERY_TIMEOUT).is_daemon_running() {
-        let custom_ipc_path = std::env::var_os(IPC_PATH_ENV).map(PathBuf::from);
+fn build_data_source(database_path: PathBuf, daemon_is_live: bool) -> Result<(WebDataSource, &'static str)> {
+    if daemon_is_live {
+        let custom_ipc_path = std::env::var_os(IPC_PATH_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         return Ok((
             WebDataSource::Ipc(IpcSource::new(database_path, custom_ipc_path)),
             "connected to filefindd via IPC",

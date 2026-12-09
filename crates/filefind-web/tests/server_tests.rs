@@ -5,7 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use filefind_common::{FileEntry, IndexedVolume, MemoryIndex, VolumeType};
 use filefind_web::{
-    CSRF_HEADER_NAME, InProcessSource, WebDataSource, WebServerOptions, check_existing_server, start_web_server,
+    CSRF_HEADER_NAME, DataSourceKind, InProcessSource, ReuseDecision, ServerProbe, WebDataSource, WebServerOptions,
+    check_existing_server, evaluate_server_reuse, probe_existing_server, start_web_server,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -97,7 +98,7 @@ fn build_seeded_source(temp_dir: &TempDir) -> Arc<WebDataSource> {
     Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
         Arc::new(RwLock::new(index)),
         None,
-        None,
+        Some(root.join("filefind.redb")),
     )))
 }
 
@@ -472,4 +473,92 @@ async fn enforces_bound_authority_on_ipv6_loopback() {
         );
         v6_server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn structured_health_probe_distinguishes_policy_database_and_unrelated_listeners() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let temp_a = TempDir::new().unwrap();
+    let temp_b = TempDir::new().unwrap();
+    let source_a = build_seeded_source(&temp_a);
+    let db_id_a = filefind_common::database_identity(&temp_a.path().join("filefind.redb"));
+    let db_id_b = filefind_common::database_identity(&temp_b.path().join("filefind.redb"));
+
+    let server = start_web_server(
+        source_a,
+        WebServerOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allow_mutations: true,
+            default_page_size: 50,
+            path_mappings: Vec::new(),
+            allow_non_loopback: false,
+        },
+    )
+    .await
+    .unwrap();
+    let port = server.bound_addr().port();
+    let url = server.url();
+
+    let probe = tokio::task::spawn_blocking(move || probe_existing_server("127.0.0.1", port))
+        .await
+        .unwrap();
+    let ServerProbe::FilefindWeb(ref health) = probe else {
+        panic!("expected FilefindWeb probe, got {probe:?}");
+    };
+    assert_eq!(health.service, "filefind-web");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.source, DataSourceKind::OfflineDatabase);
+    assert!(health.allow_mutations);
+    assert_eq!(health.database_id.as_deref(), Some(db_id_a.as_str()));
+
+    // Compatible reuse when offline daemon, matching DB, and matching mutation policy.
+    assert!(matches!(
+        evaluate_server_reuse(probe.clone(), &db_id_a, true, false, &url),
+        ReuseDecision::ReuseExisting(_)
+    ));
+    // Read-only request must never attach to a write-enabled server.
+    assert!(matches!(
+        evaluate_server_reuse(probe.clone(), &db_id_a, false, false, &url),
+        ReuseDecision::Incompatible { .. }
+    ));
+    // Different DB must be refused.
+    assert!(matches!(
+        evaluate_server_reuse(probe.clone(), &db_id_b, true, false, &url),
+        ReuseDecision::Incompatible { .. }
+    ));
+    // Offline server must not be presented as live when daemon is running.
+    assert!(matches!(
+        evaluate_server_reuse(probe, &db_id_a, true, true, &url),
+        ReuseDecision::Incompatible { .. }
+    ));
+    server.shutdown().await;
+
+    // Unrelated HTTP server returning {"status":"ok"} must be reported as OtherListener.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    let other_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = other.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"status":"ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let other_probe = tokio::task::spawn_blocking(move || probe_existing_server("127.0.0.1", other_port))
+        .await
+        .unwrap();
+    other_thread.join().unwrap();
+    assert_eq!(other_probe, ServerProbe::OtherListener);
+    assert!(matches!(
+        evaluate_server_reuse(other_probe, &db_id_a, true, false, "http://127.0.0.1:0"),
+        ReuseDecision::Incompatible { .. }
+    ));
+    assert_eq!(probe_existing_server("127.0.0.1", 0), ServerProbe::NotRunning);
 }

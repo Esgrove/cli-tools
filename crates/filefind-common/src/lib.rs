@@ -38,7 +38,7 @@ pub use config::{
 };
 pub use database::{
     Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, FileSummary, ResetOutcome, SimultaneousFileMove,
-    SimultaneousMoveCounts, VolumeStats,
+    SimultaneousMoveCounts, VolumeStats, database_identity,
 };
 pub use index_queue::{
     DrainReport, drain_pending, enqueue, enqueue_default, enqueue_default_simultaneous_file_moves, pending_count,

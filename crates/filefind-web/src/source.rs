@@ -17,7 +17,7 @@ use filefind_common::{
     IPC_QUERY_TIMEOUT, IndexAnalytics, IndexUpdater, IpcClient, MemoryIndex, VolumeStats, WebSearchFilter,
     WebSearchPage, drain_pending, enqueue, pending_count,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Control hook exposed by `filefindd` when hosting `filefind-web` in-process.
 pub trait DaemonControl: Send + Sync {
@@ -153,7 +153,7 @@ struct CachedAnalyticsEntry {
 }
 
 /// Backend data source operating mode reported to the frontend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSourceKind {
     /// Embedded inside `filefindd`, sharing `Arc<RwLock<MemoryIndex>>` with zero extra RAM.
@@ -470,6 +470,12 @@ impl WebDataSource {
             Self::InProcess(source) => source.database_path.as_deref(),
             Self::Ipc(source) => Some(source.database_path.as_path()),
         }
+    }
+
+    /// Return the canonical database identity string, when a database path is known.
+    #[must_use]
+    pub fn database_identity(&self) -> Option<String> {
+        self.database_path().map(filefind_common::database_identity)
     }
 
     /// Return the on-disk size of `filefind.redb` in bytes (`0` when unavailable).
