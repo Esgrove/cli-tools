@@ -29,7 +29,7 @@ pub use completion::{CompletionArgs, generate_shell_completion};
 pub use config::{load_user_config_section, load_user_config_section_at, parse_user_config_section};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
-pub use drive::{available_disk_space, is_network_path, try_available_disk_space};
+pub use drive::{available_disk_space, is_network_path, is_read_only_filesystem, try_available_disk_space};
 pub use file_handling::{
     CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RenameOutcome, TargetReservations,
     check_destination_parents, copy_dir_recursive, copy_file_with_times, directory_is_case_sensitive, file_reference,
@@ -93,6 +93,15 @@ const MB: u64 = KB * 1024;
 const GB: u64 = MB * 1024;
 /// Bytes per terabyte.
 const TB: u64 = GB * 1024;
+
+/// Decimal bytes per kilobyte.
+const DECIMAL_KB: u128 = 1_000;
+/// Decimal bytes per megabyte.
+const DECIMAL_MB: u128 = 1_000_000;
+/// Decimal bytes per gigabyte.
+const DECIMAL_GB: u128 = 1_000_000_000;
+/// Decimal bytes per terabyte.
+const DECIMAL_TB: u128 = 1_000_000_000_000;
 
 /// System directories that should be skipped when iterating files.
 const SYSTEM_DIRECTORIES: &[&str] = &[
@@ -296,6 +305,94 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// Parse a human-readable byte size string such as `"100MB"`, `"1.5 GiB"`, or `"512"`.
+///
+/// Accepts bare byte counts, decimal units (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`),
+/// and binary units (`KiB`, `MiB`, `GiB`, `TiB`), all case-insensitive with optional whitespace.
+/// Fractional values are rounded to the nearest byte.
+///
+/// # Examples
+///
+/// ```
+/// use cli_tools_common::parse_size;
+///
+/// assert_eq!(parse_size("512").unwrap(), 512);
+/// assert_eq!(parse_size("10MB").unwrap(), 10_000_000);
+/// assert_eq!(parse_size("1.5 GiB").unwrap(), 1_610_612_736);
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the string is empty, negative, malformed, uses an unknown unit,
+/// or exceeds `u64::MAX`.
+pub fn parse_size(text: &str) -> Result<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Size cannot be empty");
+    }
+
+    let split_index = trimmed
+        .find(|character: char| !character.is_ascii_digit() && character != '.')
+        .unwrap_or(trimmed.len());
+    let number_part = trimmed.get(..split_index).unwrap_or_default();
+    let unit_part = trimmed.get(split_index..).unwrap_or_default().trim();
+
+    if number_part.is_empty() {
+        anyhow::bail!("Invalid size '{text}': expected a non-negative number");
+    }
+
+    let multiplier = size_unit_multiplier(unit_part)
+        .with_context(|| format!("Invalid size '{text}': unknown unit '{unit_part}'"))?;
+
+    let bytes = if let Some((whole_str, fraction_str)) = number_part.split_once('.') {
+        if fraction_str.contains('.') || (whole_str.is_empty() && fraction_str.is_empty()) {
+            anyhow::bail!("Invalid size '{text}': malformed number '{number_part}'");
+        }
+        let whole: u128 = if whole_str.is_empty() {
+            0
+        } else {
+            whole_str
+                .parse()
+                .with_context(|| format!("Invalid size '{text}': number out of range"))?
+        };
+        let whole_bytes = whole
+            .checked_mul(multiplier)
+            .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?;
+
+        // Retain at most 18 fractional digits so the denominator fits in u128 without overflow.
+        let significant_fraction = fraction_str.trim_end_matches('0');
+        let capped_fraction = significant_fraction.get(..18).unwrap_or(significant_fraction);
+        let fraction_bytes = if capped_fraction.is_empty() {
+            0
+        } else {
+            let fraction_value: u128 = capped_fraction
+                .parse()
+                .with_context(|| format!("Invalid size '{text}': malformed fractional part"))?;
+            let denominator = 10_u128.pow(capped_fraction.len() as u32);
+            let scaled = fraction_value
+                .checked_mul(multiplier)
+                .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?;
+            scaled
+                .checked_add(denominator / 2)
+                .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?
+                / denominator
+        };
+
+        whole_bytes
+            .checked_add(fraction_bytes)
+            .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?
+    } else {
+        let whole: u128 = number_part
+            .parse()
+            .with_context(|| format!("Invalid size '{text}': number out of range"))?;
+        whole
+            .checked_mul(multiplier)
+            .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?
+    };
+
+    u64::try_from(bytes).with_context(|| format!("Size '{text}' overflows 64-bit byte count"))
 }
 
 /// Format duration as a human-readable string.
@@ -777,6 +874,22 @@ pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
 #[must_use]
 pub fn create_semaphore_for_io_bound() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(num_cpus::get_physical() * 2))
+}
+
+/// Byte multiplier for a case-insensitive decimal or binary size unit suffix.
+fn size_unit_multiplier(unit: &str) -> Result<u128> {
+    match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => Ok(1),
+        "k" | "kb" => Ok(DECIMAL_KB),
+        "m" | "mb" => Ok(DECIMAL_MB),
+        "g" | "gb" => Ok(DECIMAL_GB),
+        "t" | "tb" => Ok(DECIMAL_TB),
+        "kib" => Ok(u128::from(KB)),
+        "mib" => Ok(u128::from(MB)),
+        "gib" => Ok(u128::from(GB)),
+        "tib" => Ok(u128::from(TB)),
+        _ => anyhow::bail!("Supported units: B, KB, MB, GB, TB, KiB, MiB, GiB, TiB"),
+    }
 }
 
 /// Read one answer from the reader and decide what it means.
@@ -2277,5 +2390,72 @@ mod test_common_lib_mutation_gaps {
     #[test]
     fn assert_f64_eq_scales_epsilon_for_large_magnitudes() {
         assert_f64_eq(1_000_000.0, 1_000_000.0 + 1e-11);
+    }
+}
+
+#[cfg(test)]
+mod test_parse_size {
+    use super::*;
+
+    #[test]
+    fn parses_bare_bytes_and_decimal_units() {
+        assert_eq!(parse_size("0").unwrap(), 0);
+        assert_eq!(parse_size("512").unwrap(), 512);
+        assert_eq!(parse_size("512B").unwrap(), 512);
+        assert_eq!(parse_size(" 512 b ").unwrap(), 512);
+        assert_eq!(parse_size("10KB").unwrap(), 10_000);
+        assert_eq!(parse_size("10k").unwrap(), 10_000);
+        assert_eq!(parse_size("10MB").unwrap(), 10_000_000);
+        assert_eq!(parse_size("10m").unwrap(), 10_000_000);
+        assert_eq!(parse_size("2GB").unwrap(), 2_000_000_000);
+        assert_eq!(parse_size("2g").unwrap(), 2_000_000_000);
+        assert_eq!(parse_size("3TB").unwrap(), 3_000_000_000_000);
+        assert_eq!(parse_size("3t").unwrap(), 3_000_000_000_000);
+    }
+
+    #[test]
+    fn parses_binary_units_case_insensitively() {
+        assert_eq!(parse_size("1KiB").unwrap(), 1024);
+        assert_eq!(parse_size("1 kib").unwrap(), 1024);
+        assert_eq!(parse_size("2MiB").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_size("4GiB").unwrap(), 4 * 1024 * 1024 * 1024);
+        assert_eq!(parse_size("1TiB").unwrap(), 1024 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_fractional_values_with_rounding() {
+        assert_eq!(parse_size("1.5KB").unwrap(), 1_500);
+        assert_eq!(parse_size("1.5 KiB").unwrap(), 1_536);
+        assert_eq!(parse_size("1.5GiB").unwrap(), 1_610_612_736);
+        assert_eq!(parse_size(".5KB").unwrap(), 500);
+        assert_eq!(parse_size("2.0MB").unwrap(), 2_000_000);
+        assert_eq!(parse_size("1.000000000000000000001GB").unwrap(), 1_000_000_000);
+    }
+
+    #[test]
+    fn accepts_max_u64_bytes_and_rejects_overflow() {
+        assert_eq!(parse_size(&u64::MAX.to_string()).unwrap(), u64::MAX);
+        assert!(parse_size("18446744073709551616").is_err());
+        assert!(parse_size("999999999TiB").is_err());
+    }
+
+    #[test]
+    fn rejects_empty_negative_non_numeric_and_unknown_units() {
+        for invalid in [
+            "",
+            "   ",
+            "-10MB",
+            "+10MB",
+            "NaN",
+            "inf",
+            "MB",
+            ".",
+            "1.2.3MB",
+            "10XB",
+            "10 MB extra",
+            "10_000",
+        ] {
+            assert!(parse_size(invalid).is_err(), "expected error for {invalid:?}");
+        }
     }
 }
