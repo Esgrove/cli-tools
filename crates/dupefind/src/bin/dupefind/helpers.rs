@@ -25,7 +25,7 @@ use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
 use cli_tools_media::scan_cache::{CachedFileHash, ScanCache};
 use cli_tools_media::video_info::VideoInfo;
 
-/// Flush newly computed hashes to `cli-tools.db` every this many files so interrupted runs keep progress.
+/// Flush newly computed hashes to `cli-tools.redb` every this many files so interrupted runs keep progress.
 const HASH_CHECKPOINT_INTERVAL: usize = 16;
 
 #[cfg(not(test))]
@@ -94,8 +94,8 @@ pub fn clean_cache(verbose: bool) -> Result<()> {
             "{}",
             format!(
                 "Database: {}",
-                cli_tools_db::sqlite::database_path()
-                    .map_or_else(|_| "cli-tools.db".to_string(), |path| path.display().to_string())
+                cli_tools_db::store::database_path()
+                    .map_or_else(|_| "cli-tools.redb".to_string(), |path| path.display().to_string())
             )
             .bold()
         );

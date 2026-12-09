@@ -1,26 +1,31 @@
-//! `SQLite` database operations for `dirmove` stored in the unified `cli-tools.db`.
+//! `redb` database operations for `dirmove` stored in the unified `cli-tools.redb`.
 //!
 //! Stores directory names that have been used or seen in `directory_names`,
-//! importing existing rows from a legacy `dirmove.db` file on first migration.
+//! importing existing rows from a legacy `cli-tools.db` or `dirmove.db` file on first migration.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cli_tools_db::sqlite;
-use rusqlite::{Connection, OptionalExtension, params};
+use cli_tools_db::{legacy_sqlite, store};
+use redb::{
+    Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
+};
 
 use cli_tools_dirmove::utils;
 
 /// Schema migration component name for `dirmove`.
 const COMPONENT_NAME: &str = "dirmove_names";
 /// Current schema version for `directory_names`.
-const SCHEMA_VERSION: i64 = 1;
-/// Legacy database filename imported on first migration into `cli-tools.db`.
+const SCHEMA_VERSION: u64 = 1;
+/// Legacy database filename imported on first migration into `cli-tools.redb`.
 const LEGACY_DIRMOVE_DB: &str = "dirmove.db";
+
+/// Directory names table mapping `normalized_name -> display_name`.
+const DIRECTORY_NAMES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("directory_names");
 
 /// Database wrapper for directory name operations.
 pub struct Database {
-    connection: Connection,
+    backend: DatabaseBackend,
 }
 
 /// A directory name entry from the database.
@@ -36,37 +41,44 @@ pub struct DirectoryEntry {
     pub display_name: String,
 }
 
+/// Underlying `redb` handle for read-write or read-only access.
+enum DatabaseBackend {
+    ReadWrite(RedbDatabase),
+    ReadOnly(ReadOnlyDatabase),
+}
+
 impl Database {
-    /// Open or create the unified `cli-tools.db` database at the default path.
+    /// Open or create the unified `cli-tools.redb` database at the default path.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_default() -> Result<Self> {
-        let path = sqlite::database_path()?;
+        let path = store::database_path()?;
         Self::open_at(&path)
     }
 
-    /// Open or create the database at a specific path, importing from legacy `dirmove.db` if applicable.
+    /// Open or create the database at a specific path, importing from legacy `SQLite` files if applicable.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let mut connection = sqlite::open_at(path)?;
-        let legacy = if path.file_name().and_then(|name| name.to_str()) == Some(sqlite::DATABASE_FILENAME) {
-            sqlite::legacy_database_path(path, LEGACY_DIRMOVE_DB)
-        } else {
-            None
-        };
-        ensure_schema(&mut connection, legacy.as_deref())?;
-        Ok(Self { connection })
+        let database = store::open_at(path)?;
+        let legacy_paths =
+            legacy_sqlite::legacy_candidates(path, &[store::LEGACY_DATABASE_FILENAME, LEGACY_DIRMOVE_DB]);
+        ensure_schema(&database, &legacy_paths)?;
+        Ok(Self {
+            backend: DatabaseBackend::ReadWrite(database),
+        })
     }
 
     /// Open an in-memory database for testing.
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
-        let mut connection = sqlite::open_in_memory()?;
-        ensure_schema(&mut connection, None)?;
-        Ok(Self { connection })
+        let database = store::open_in_memory()?;
+        ensure_schema(&database, &[])?;
+        Ok(Self {
+            backend: DatabaseBackend::ReadWrite(database),
+        })
     }
 
     /// Open the database at the default path read-only if it already exists, without creating or mutating anything.
@@ -74,65 +86,67 @@ impl Database {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_existing() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
+        let path = store::database_path()?;
         Self::open_read_only(&path)
     }
 
-    /// Open an existing database in read-only mode without creating files or running DDL.
+    /// Open an existing database in read-only mode without creating files or running migrations.
     fn open_read_only(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
+        let Some(database) = store::open_read_only_at(path)? else {
             return Ok(None);
         };
-        Ok(Some(Self { connection }))
+        Ok(Some(Self {
+            backend: DatabaseBackend::ReadOnly(database),
+        }))
     }
 
     /// Add or update a directory name in the database.
     pub fn upsert(&self, display_name: &str) -> Result<()> {
         let normalized_name = utils::normalize_name(display_name);
-
-        self.connection
-            .execute(
-                r"
-                INSERT INTO directory_names (normalized_name, display_name)
-                VALUES (?1, ?2)
-                ON CONFLICT(normalized_name) DO UPDATE SET display_name = excluded.display_name
-                ",
-                params![normalized_name, display_name],
-            )
-            .context("Failed to upsert directory name")?;
-
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin directory name write transaction")?;
+        {
+            let mut table = write_txn
+                .open_table(DIRECTORY_NAMES_TABLE)
+                .context("Failed to open directory_names table")?;
+            table
+                .insert(normalized_name.as_str(), display_name)
+                .context("Failed to upsert directory name")?;
+        }
+        write_txn.commit().context("Failed to commit directory name upsert")?;
         Ok(())
     }
 
-    /// Upsert multiple directory names in a single `IMMEDIATE` transaction, keeping display casing current.
+    /// Upsert multiple directory names in a single write transaction, keeping display casing current.
     ///
     /// # Errors
     /// Returns an error if the transaction cannot be started or committed.
-    pub fn batch_upsert(&mut self, display_names: &[String]) -> Result<usize> {
+    pub fn batch_upsert(&self, display_names: &[String]) -> Result<usize> {
         if display_names.is_empty() {
             return Ok(0);
         }
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin directory name batch write transaction")?;
         let mut count = 0;
         {
-            let mut upsert = tx
-                .prepare(
-                    r"
-                    INSERT INTO directory_names (normalized_name, display_name)
-                    VALUES (?1, ?2)
-                    ON CONFLICT(normalized_name) DO UPDATE SET display_name = excluded.display_name
-                    ",
-                )
-                .context("Failed to prepare directory name upsert")?;
+            let mut table = write_txn
+                .open_table(DIRECTORY_NAMES_TABLE)
+                .context("Failed to open directory_names table")?;
             for display_name in display_names {
                 let normalized_name = utils::normalize_name(display_name);
-                upsert
-                    .execute(params![normalized_name, display_name])
+                table
+                    .insert(normalized_name.as_str(), display_name.as_str())
                     .context("Failed to upsert directory name")?;
                 count += 1;
             }
         }
-        tx.commit()?;
+        write_txn
+            .commit()
+            .context("Failed to commit directory name batch upsert")?;
         Ok(count)
     }
 
@@ -140,84 +154,134 @@ impl Database {
     #[cfg(test)]
     pub fn insert_if_new(&self, display_name: &str) -> Result<bool> {
         let normalized_name = utils::normalize_name(display_name);
-
-        let rows_affected = self
-            .connection
-            .execute(
-                "INSERT OR IGNORE INTO directory_names (normalized_name, display_name) VALUES (?1, ?2)",
-                params![normalized_name, display_name],
-            )
-            .context("Failed to insert directory name")?;
-
-        Ok(rows_affected > 0)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin directory name insert transaction")?;
+        let inserted = {
+            let mut table = write_txn
+                .open_table(DIRECTORY_NAMES_TABLE)
+                .context("Failed to open directory_names table")?;
+            if table
+                .get(normalized_name.as_str())
+                .context("Failed to check existing directory name")?
+                .is_some()
+            {
+                false
+            } else {
+                table
+                    .insert(normalized_name.as_str(), display_name)
+                    .context("Failed to insert directory name")?;
+                true
+            }
+        };
+        write_txn.commit().context("Failed to commit directory name insert")?;
+        Ok(inserted)
     }
 
     /// Remove a directory name by exact or normalized name.
     ///
     /// # Errors
-    /// Returns an error if the delete query fails.
+    /// Returns an error if the delete transaction fails.
     pub fn remove(&self, name: &str) -> Result<bool> {
         let normalized_name = utils::normalize_name(name);
-        let rows = self
-            .connection
-            .execute(
-                "DELETE FROM directory_names WHERE normalized_name = ?1 OR display_name = ?2",
-                params![normalized_name, name],
-            )
-            .context("Failed to remove directory name")?;
-        Ok(rows > 0)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin directory name delete transaction")?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(DIRECTORY_NAMES_TABLE)
+                .context("Failed to open directory_names table")?;
+            let mut any_removed = table
+                .remove(normalized_name.as_str())
+                .context("Failed to remove normalized directory name")?
+                .is_some();
+
+            let exact_keys: Vec<String> = {
+                let mut keys = Vec::new();
+                for entry in table.iter().context("Failed to iterate directory_names")? {
+                    let (key, value) = entry.context("Failed to read directory_names entry")?;
+                    if value.value() == name {
+                        keys.push(key.value().to_owned());
+                    }
+                }
+                keys
+            };
+            for key in exact_keys {
+                if table
+                    .remove(key.as_str())
+                    .context("Failed to remove exact directory name")?
+                    .is_some()
+                {
+                    any_removed = true;
+                }
+            }
+            any_removed
+        };
+        write_txn.commit().context("Failed to commit directory name delete")?;
+        Ok(removed)
     }
 
     /// Clear all stored directory names.
     ///
     /// # Errors
-    /// Returns an error if the delete query fails.
+    /// Returns an error if the delete transaction fails.
     pub fn clear(&self) -> Result<usize> {
-        let rows = self
-            .connection
-            .execute("DELETE FROM directory_names", [])
-            .context("Failed to clear directory names")?;
-        Ok(rows)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin directory name clear transaction")?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(DIRECTORY_NAMES_TABLE)
+                .context("Failed to open directory_names table")?;
+            let keys: Vec<String> = table
+                .iter()
+                .context("Failed to iterate directory_names")?
+                .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("Failed to collect directory_names keys")?;
+            let count = keys.len();
+            for key in keys {
+                table
+                    .remove(key.as_str())
+                    .context("Failed to remove directory_names key")?;
+            }
+            count
+        };
+        write_txn.commit().context("Failed to commit directory name clear")?;
+        Ok(removed)
     }
 
     /// Get all directory entries sorted by display name.
     pub fn get_all_entries(&self) -> Result<Vec<DirectoryEntry>> {
-        if !sqlite::table_exists(&self.connection, "main", "directory_names")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE)? else {
             return Ok(Vec::new());
+        };
+
+        let mut entries = Vec::new();
+        for entry in table.iter().context("Failed to iterate directory_names")? {
+            let (normalized, display) = entry.context("Failed to read directory_names entry")?;
+            entries.push(DirectoryEntry {
+                normalized_name: normalized.value().to_owned(),
+                display_name: display.value().to_owned(),
+            });
         }
-        let mut statement = self
-            .connection
-            .prepare("SELECT normalized_name, display_name FROM directory_names ORDER BY display_name")
-            .context("Failed to prepare query")?;
-
-        let entries = statement
-            .query_map([], |row| {
-                Ok(DirectoryEntry {
-                    normalized_name: row.get(0)?,
-                    display_name: row.get(1)?,
-                })
-            })
-            .context("Failed to execute query")?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to collect results")?;
-
+        entries.sort_by(|left, right| left.display_name.cmp(&right.display_name));
         Ok(entries)
     }
 
     /// Get the stored display name for a directory name when its normalized form matches exactly.
     pub fn exact_match_display_name(&self, directory_name: &str) -> Option<String> {
-        if !sqlite::table_exists(&self.connection, "main", "directory_names").ok()? {
-            return None;
-        }
-        self.connection
-            .query_row(
-                "SELECT display_name FROM directory_names WHERE normalized_name = ?1",
-                params![utils::normalize_name(directory_name)],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
+        let read_txn = self.begin_read().ok()?;
+        let table = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE).ok()??;
+        let normalized = utils::normalize_name(directory_name);
+        table
+            .get(normalized.as_str())
+            .ok()?
+            .map(|guard| guard.value().to_owned())
     }
 
     /// Print where the database is and every stored name to standard error.
@@ -238,12 +302,28 @@ impl Database {
     /// Get the count of directory names in the database.
     #[cfg(test)]
     pub fn count(&self) -> Result<u64> {
-        let count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM directory_names", [], |row| row.get(0))
-            .context("Failed to count entries")?;
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE)? else {
+            return Ok(0);
+        };
+        Ok(table.iter().context("Failed to iterate directory_names")?.count() as u64)
+    }
 
-        Ok(count as u64)
+    /// Begin a read transaction against the underlying database.
+    fn begin_read(&self) -> Result<ReadTransaction> {
+        match &self.backend {
+            DatabaseBackend::ReadWrite(database) => database.begin_read(),
+            DatabaseBackend::ReadOnly(database) => database.begin_read(),
+        }
+        .context("Failed to begin read transaction on directory_names database")
+    }
+
+    /// Return a writable database reference or an error if opened read-only.
+    fn require_writable(&self) -> Result<&RedbDatabase> {
+        match &self.backend {
+            DatabaseBackend::ReadWrite(database) => Ok(database),
+            DatabaseBackend::ReadOnly(_) => anyhow::bail!("Directory database was opened read-only"),
+        }
     }
 }
 
@@ -308,40 +388,59 @@ pub fn clear_entries() -> Result<()> {
     Ok(())
 }
 
-/// Ensure the `directory_names` table exists and import legacy `dirmove.db` rows once.
-fn ensure_schema(connection: &mut Connection, legacy_dirmove_db: Option<&Path>) -> Result<()> {
-    let was_uninitialized = sqlite::current_component_version(connection, COMPONENT_NAME)? == 0;
-    sqlite::migrate_component(connection, COMPONENT_NAME, SCHEMA_VERSION, |tx, current_version| {
-        if current_version < 1 {
-            tx.execute_batch(
-                r"
-                CREATE TABLE IF NOT EXISTS directory_names (
-                    id INTEGER PRIMARY KEY,
-                    normalized_name TEXT NOT NULL UNIQUE,
-                    display_name TEXT NOT NULL
-                );
-                DROP INDEX IF EXISTS idx_normalized_name;
-                ",
-            )
-            .context("Failed to create directory_names table")?;
-        }
-        Ok(())
-    })?;
+/// Ensure the `directory_names` table exists and import legacy `SQLite` rows once.
+fn ensure_schema(database: &RedbDatabase, legacy_paths: &[PathBuf]) -> Result<()> {
+    store::migrate_component(
+        database,
+        COMPONENT_NAME,
+        SCHEMA_VERSION,
+        |write_txn, current_version| {
+            if current_version < 1 {
+                let mut table = write_txn
+                    .open_table(DIRECTORY_NAMES_TABLE)
+                    .context("Failed to create directory_names table")?;
 
-    if was_uninitialized && let Some(legacy_path) = legacy_dirmove_db {
-        sqlite::import_from_legacy_database(connection, legacy_path, |tx| {
-            if sqlite::table_exists(tx, "legacy", "directory_names")? {
-                tx.execute(
-                    r"
-                    INSERT OR IGNORE INTO main.directory_names (normalized_name, display_name)
-                    SELECT normalized_name, display_name FROM legacy.directory_names
-                    ",
-                    [],
-                )
-                .context("Failed to import legacy directory_names rows")?;
+                for legacy_path in legacy_paths {
+                    import_legacy_sqlite_file(legacy_path, &mut table)?;
+                }
             }
             Ok(())
+        },
+    )
+}
+
+/// Import `directory_names` rows from a legacy `SQLite` database file into `redb`.
+fn import_legacy_sqlite_file(legacy_path: &Path, table: &mut redb::Table<'_, &str, &str>) -> Result<()> {
+    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
+        return Ok(());
+    };
+    if !legacy_sqlite::table_exists(&connection, "directory_names")? {
+        return Ok(());
+    }
+
+    let mut statement = connection
+        .prepare("SELECT normalized_name, display_name FROM directory_names")
+        .with_context(|| {
+            format!(
+                "Failed to prepare legacy directory_names query on {}",
+                legacy_path.display()
+            )
         })?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .with_context(|| format!("Failed to read legacy directory_names from {}", legacy_path.display()))?;
+
+    for row in rows {
+        let (normalized_name, display_name) = row.context("Failed to decode legacy directory_names row")?;
+        if table
+            .get(normalized_name.as_str())
+            .context("Failed to check existing directory name during legacy import")?
+            .is_none()
+        {
+            table
+                .insert(normalized_name.as_str(), display_name.as_str())
+                .context("Failed to insert legacy directory name")?;
+        }
     }
 
     Ok(())
@@ -349,11 +448,13 @@ fn ensure_schema(connection: &mut Connection, legacy_dirmove_db: Option<&Path>) 
 
 /// Resolve the unified database path for display.
 fn database_path() -> PathBuf {
-    sqlite::database_path().unwrap_or_else(|_| PathBuf::from(sqlite::DATABASE_FILENAME))
+    store::database_path().unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
 }
 
 #[cfg(test)]
 mod test_database {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+
     use super::*;
 
     #[test]
@@ -364,7 +465,7 @@ mod test_database {
 
     #[test]
     fn upsert_and_batch_upsert_update_display_casing() {
-        let mut db = Database::open_in_memory().unwrap();
+        let db = Database::open_in_memory().unwrap();
 
         db.upsert("my show").unwrap();
         db.batch_upsert(&["My Show".to_string(), "Another Show".to_string()])
@@ -402,12 +503,12 @@ mod test_database {
     }
 
     #[test]
-    fn migrates_legacy_dirmove_db_into_cli_tools_db() {
+    fn migrates_legacy_dirmove_db_into_cli_tools_redb() {
         let temp_dir = tempfile::tempdir().unwrap();
         let legacy_path = temp_dir.path().join("dirmove.db");
-        let unified_path = temp_dir.path().join("cli-tools.db");
+        let unified_path = temp_dir.path().join("cli-tools.redb");
 
-        let legacy = sqlite::open_at(&legacy_path).unwrap();
+        let legacy = Connection::open(&legacy_path).unwrap();
         legacy
             .execute_batch(
                 r"
@@ -430,7 +531,7 @@ mod test_database {
     #[test]
     fn open_read_only_reads_existing_entries_without_writing() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("cli-tools.db");
+        let db_path = temp_dir.path().join("cli-tools.redb");
         {
             let writable = Database::open_at(&db_path).expect("create db");
             writable.upsert("The Best Show").expect("upsert");

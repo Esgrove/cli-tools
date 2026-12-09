@@ -45,7 +45,7 @@ impl BenchIndex {
         }
         let changed_root = roots.first().expect("roots").clone();
 
-        let database_path = directory.path().join("filefind.db");
+        let database_path = directory.path().join("filefind.redb");
         let database = Database::open(&database_path).expect("create database");
         drop(database);
         let mut config = Config::default();
@@ -75,7 +75,7 @@ impl BenchIndex {
 
     /// Index every generated file with the `prefix` name prefix.
     fn index_files(&self, prefix: &str) {
-        let mut database = Database::open(&self.directory.path().join("filefind.db")).expect("open database");
+        let mut database = Database::open(&self.directory.path().join("filefind.redb")).expect("open database");
         let volume = IndexedVolume::new(
             "BENCH".into(),
             self.directory.path().to_string_lossy().into_owned(),

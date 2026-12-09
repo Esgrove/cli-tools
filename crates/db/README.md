@@ -1,7 +1,8 @@
 # cli-tools-db
 
-Shared `SQLite` database layer for `cli-tools`.
+Shared `redb` database layer for `cli-tools`.
 
-Manages the unified `cli-tools.db` database
-(`WAL` journal mode, busy timeout, per-component versioned migrations, and one-time legacy database import)
+Manages the unified `cli-tools.redb` database
+(`ConcurrencyMode::MultiWriter`, typed `PostcardValue` tables, per-component schema versions,
+and optional one-time read-only legacy `SQLite` database import behind the default `legacy-sqlite-import` feature)
 and the cross-tool `active_locks` lease store with background heartbeats and same-host PID liveness checks.

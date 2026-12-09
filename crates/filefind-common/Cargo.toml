@@ -15,29 +15,32 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true }
-cli-tools-db = { workspace = true }
+cli-tools-db = { workspace = true, default-features = false }
 clap = { workspace = true, optional = true }
 dirs = { workspace = true }
-postcard = { workspace = true, optional = true }
-rayon = { workspace = true, optional = true }
+postcard = { workspace = true }
+rayon = { workspace = true }
+redb = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true, features = ["functions"] }
 serde = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, optional = true }
 
 [features]
+default = ["legacy-sqlite-import"]
 # `clap::ValueEnum` derives for configuration enums used by CLI argument parsers.
 clap = ["dep:clap"]
-# The daemon IPC protocol used by the daemon and the tray, left out by index database users.
-ipc = ["dep:postcard"]
+# The daemon IPC protocol used by the daemon, CLI, and tray.
+ipc = []
+# One-time read-only import of legacy SQLite `filefind.db` databases on first open.
+legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import"]
 # `tracing_subscriber::filter::LevelFilter` conversions for `LogLevel`.
 logging = ["dep:tracing-subscriber"]
 # The index fixture for tests of tools that update the index.
 test-support = []
 # The parallel directory walker the daemon uses for roots without a readable MFT.
-walk = ["dep:rayon"]
+walk = []
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

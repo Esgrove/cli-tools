@@ -18,7 +18,9 @@ path = "src/bin/visaparse/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli"]
+default = ["cli", "legacy-sqlite-import"]
+# Import existing visaparse rows from legacy `cli-tools.db` once on first open.
+legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import"]
 # Dependencies of the visaparse binary, left out by library users with `default-features = false`.
 cli = [
     "cli-tools-common/completion",
@@ -36,12 +38,12 @@ anyhow = { workspace = true }
 askama = { workspace = true }
 blake3 = { workspace = true }
 cli-tools-common = { workspace = true }
-cli-tools-db = { workspace = true }
+cli-tools-db = { workspace = true, default-features = false }
 encoding_rs = { workspace = true }
 jiff = { workspace = true }
+redb = { workspace = true }
 regex = { workspace = true }
 roxmltree = { workspace = true }
-rusqlite = { workspace = true }
 rust_xlsxwriter = { workspace = true }
 serde = { workspace = true }
 walkdir = { workspace = true }

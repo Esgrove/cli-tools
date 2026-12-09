@@ -2,19 +2,104 @@
 //!
 //! Every search returns at most `limit` file entries,
 //! and the multi-pattern searches return only entries that match every pattern.
-
-use std::borrow::Cow;
+//! Shared pattern matchers (`CompiledNeedle`, `glob_matches`, and regex builders)
+//! are also reused by [`crate::MemoryIndex`] so in-memory and direct database searches stay identical.
 
 use anyhow::{Context, Result};
-use regex::Regex;
+use cli_tools_common::simd::{ByteSet, contains_byte_in, find_byte_in};
+use redb::{ReadableDatabase, ReadableTable};
+use regex::{Regex, RegexBuilder};
 
-use super::{Database, glob_to_sql_like, row_to_file_entry};
+use super::Database;
+use super::schema::FILES_TABLE;
 use crate::types::FileEntry;
+
+/// Precomputed byte needle paired with a SIMD [`ByteSet`] for its leading byte.
+#[derive(Debug, Clone)]
+pub struct CompiledNeedle {
+    /// Target byte sequence (lowercased up front for case-insensitive matching).
+    bytes: Vec<u8>,
+    /// Precomputed SIMD set containing `bytes[0]`, or empty when `bytes` is empty.
+    first_byte: ByteSet,
+}
+
+impl CompiledNeedle {
+    /// Compile a substring pattern with optional case folding.
+    #[must_use]
+    pub(crate) fn new(pattern: &str, case_sensitive: bool) -> Self {
+        let bytes = if case_sensitive {
+            pattern.as_bytes().to_vec()
+        } else {
+            pattern.to_lowercase().into_bytes()
+        };
+        let first_byte = bytes
+            .first()
+            .map_or_else(|| ByteSet::new(&[]), |&byte| ByteSet::new(&[byte]));
+        Self { bytes, first_byte }
+    }
+
+    /// Return whether `haystack` contains this compiled byte sequence.
+    #[must_use]
+    pub(crate) fn matches_bytes(&self, haystack: &[u8]) -> bool {
+        let needle = self.bytes.as_slice();
+        if needle.is_empty() {
+            return true;
+        }
+        let needle_len = needle.len();
+        if needle_len > haystack.len() {
+            return false;
+        }
+        if needle_len == 1 {
+            return contains_byte_in(haystack, &self.first_byte);
+        }
+
+        let last_index = needle_len - 1;
+        let Some(&last_byte) = needle.last() else {
+            return true;
+        };
+        let middle_needle = needle.get(1..last_index).unwrap_or_default();
+        let max_start = haystack.len() - needle_len;
+        let mut offset = 0;
+
+        while offset <= max_start {
+            let Some(window) = haystack.get(offset..=max_start) else {
+                return false;
+            };
+            let Some(relative) = find_byte_in(window, &self.first_byte) else {
+                return false;
+            };
+            let candidate = offset + relative;
+            if haystack.get(candidate + last_index).copied() == Some(last_byte)
+                && haystack.get(candidate + 1..candidate + last_index) == Some(middle_needle)
+            {
+                return true;
+            }
+            offset = candidate + 1;
+        }
+        false
+    }
+
+    /// Return whether `text` matches this needle, lowercasing `text` only when case-insensitive.
+    #[must_use]
+    pub(crate) fn matches_str(&self, text: &str, case_sensitive: bool) -> bool {
+        if self.bytes.is_empty() {
+            return true;
+        }
+        if case_sensitive {
+            self.matches_bytes(text.as_bytes())
+        } else if text.is_ascii() {
+            let lowered: Vec<u8> = text.bytes().map(|byte| byte.to_ascii_lowercase()).collect();
+            self.matches_bytes(&lowered)
+        } else {
+            self.matches_bytes(text.to_lowercase().as_bytes())
+        }
+    }
+}
 
 impl Database {
     /// Search for files by name pattern (case-insensitive).
     ///
-    /// Special `SQLite` `LIKE` characters (`%`, `_`, and `\`) are matched literally.
+    /// Special wildcard characters (`%`, `_`, and `\`) are matched literally.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
@@ -24,8 +109,6 @@ impl Database {
 
     /// Search for files by name substring with configurable case sensitivity.
     ///
-    /// Special `SQLite` `LIKE` characters (`%`, `_`, and `\`) are matched literally.
-    ///
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn search_by_name_with_case(
@@ -34,49 +117,16 @@ impl Database {
         case_sensitive: bool,
         limit: usize,
     ) -> Result<Vec<FileEntry>> {
-        let limit_value = i64::try_from(limit).unwrap_or(i64::MAX);
-        if case_sensitive {
-            let mut statement = self.connection.prepare(
-                r"
-                SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-                FROM files
-                WHERE instr(name, ?1) > 0
-                ORDER BY name
-                LIMIT ?2
-                ",
-            )?;
-
-            let files = statement
-                .query_map(rusqlite::params![pattern, limit_value], row_to_file_entry)?
-                .collect::<Result<Vec<_>, _>>()
-                .context("Failed to search files")?;
-
-            return Ok(files);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-
-        let search_pattern = format!("%{}%", escape_sql_like(pattern));
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE name LIKE ?1 ESCAPE '\'
-            ORDER BY name
-            LIMIT ?2
-            ",
-        )?;
-
-        let files = statement
-            .query_map(rusqlite::params![search_pattern, limit_value], row_to_file_entry)?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files")?;
-
-        Ok(files)
+        let needle = CompiledNeedle::new(pattern, case_sensitive);
+        self.scan_name_matches(limit, |name| needle.matches_str(name, case_sensitive))
     }
 
     /// Search for files matching ALL patterns (AND mode, case-insensitive).
     ///
     /// Returns files where the name contains all of the given patterns.
-    /// Special `SQLite` `LIKE` characters (`%`, `_`, and `\`) are matched literally.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
@@ -87,7 +137,6 @@ impl Database {
     /// Search for files matching ALL patterns (AND mode) with configurable case sensitivity.
     ///
     /// Returns files where the name contains all of the given patterns.
-    /// Special `SQLite` `LIKE` characters (`%`, `_`, and `\`) are matched literally.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
@@ -97,59 +146,26 @@ impl Database {
         case_sensitive: bool,
         limit: usize,
     ) -> Result<Vec<FileEntry>> {
-        if patterns.is_empty() {
+        if patterns.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-
-        // Build WHERE clause with AND for each pattern
-        let where_clauses: Vec<String> = (1..=patterns.len())
-            .map(|index| {
-                if case_sensitive {
-                    format!("instr(name, ?{index}) > 0")
-                } else {
-                    format!("name LIKE ?{index} ESCAPE '\\'")
-                }
-            })
-            .collect();
-        let where_clause = where_clauses.join(" AND ");
-
-        let sql = format!(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE {where_clause}
-            ORDER BY name
-            LIMIT ?{}
-            ",
-            patterns.len() + 1
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
-
-        // Bind all pattern parameters
-        let search_patterns: Vec<String> = patterns
+        let needles: Vec<CompiledNeedle> = patterns
             .iter()
-            .map(|pattern| {
-                if case_sensitive {
-                    pattern.clone()
-                } else {
-                    format!("%{}%", escape_sql_like(pattern))
-                }
-            })
+            .map(|pattern| CompiledNeedle::new(pattern, case_sensitive))
             .collect();
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = search_patterns
-            .iter()
-            .map(|pattern| pattern as &dyn rusqlite::ToSql)
-            .collect();
-        let limit_value = i64::try_from(limit).unwrap_or(i64::MAX);
-        params_vec.push(&limit_value);
-
-        let files = statement
-            .query_map(params_vec.as_slice(), row_to_file_entry)?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files")?;
-
-        Ok(files)
+        self.scan_name_matches(limit, |name| {
+            if case_sensitive {
+                let bytes = name.as_bytes();
+                needles.iter().all(|needle| needle.matches_bytes(bytes))
+            } else if name.is_ascii() {
+                let lowered: Vec<u8> = name.bytes().map(|byte| byte.to_ascii_lowercase()).collect();
+                needles.iter().all(|needle| needle.matches_bytes(&lowered))
+            } else {
+                let lowered = name.to_lowercase();
+                let bytes = lowered.as_bytes();
+                needles.iter().all(|needle| needle.matches_bytes(bytes))
+            }
+        })
     }
 
     /// Search for files by exact name (case-insensitive).
@@ -170,37 +186,24 @@ impl Database {
         case_sensitive: bool,
         limit: usize,
     ) -> Result<Vec<FileEntry>> {
-        let sql = if case_sensitive {
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE name = ?1 COLLATE NOCASE AND name = ?1 COLLATE BINARY
-            ORDER BY full_path
-            LIMIT ?2
-            "
-        } else {
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE name = ?1 COLLATE NOCASE
-            ORDER BY full_path
-            LIMIT ?2
-            "
-        };
-        let mut statement = self.connection.prepare(sql)?;
-
-        let files = statement
-            .query_map(
-                rusqlite::params![name, i64::try_from(limit).unwrap_or(i64::MAX)],
-                row_to_file_entry,
-            )?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files")?;
-
-        Ok(files)
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let target_lower = (!case_sensitive).then(|| name.to_lowercase());
+        self.scan_path_ordered_matches(limit, |entry_name, _| {
+            if case_sensitive {
+                entry_name == name
+            } else if entry_name.is_ascii() && name.is_ascii() {
+                entry_name.eq_ignore_ascii_case(name)
+            } else {
+                target_lower
+                    .as_deref()
+                    .is_some_and(|lower| entry_name.to_lowercase() == lower)
+            }
+        })
     }
 
-    /// Search for files by glob pattern (case-insensitive).
+    /// Search for files matching a glob pattern (case-insensitive).
     ///
     /// Supports `*` (any sequence of characters) and `?` (any single character).
     ///
@@ -210,7 +213,7 @@ impl Database {
         self.search_by_glob_with_case(pattern, false, limit)
     }
 
-    /// Search for files by glob pattern with configurable case sensitivity.
+    /// Search for files matching a glob pattern with configurable case sensitivity.
     ///
     /// Supports `*` (any sequence of characters) and `?` (any single character).
     /// Brackets `[` and `]` are matched literally in both modes.
@@ -223,45 +226,18 @@ impl Database {
         case_sensitive: bool,
         limit: usize,
     ) -> Result<Vec<FileEntry>> {
-        let limit_value = i64::try_from(limit).unwrap_or(i64::MAX);
-        if case_sensitive {
-            let sql_pattern = glob_to_sql_glob(pattern);
-            let mut statement = self.connection.prepare(
-                r"
-                SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-                FROM files
-                WHERE name GLOB ?1
-                ORDER BY name
-                LIMIT ?2
-                ",
-            )?;
-
-            let files = statement
-                .query_map(rusqlite::params![sql_pattern, limit_value], row_to_file_entry)?
-                .collect::<Result<Vec<_>, _>>()
-                .context("Failed to search files by glob")?;
-
-            return Ok(files);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-
-        let sql_pattern = glob_to_sql_like(pattern);
-
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE name LIKE ?1 ESCAPE '\'
-            ORDER BY name
-            LIMIT ?2
-            ",
-        )?;
-
-        let files = statement
-            .query_map(rusqlite::params![sql_pattern, limit_value], row_to_file_entry)?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files by glob")?;
-
-        Ok(files)
+        let lowered_pattern = (!case_sensitive).then(|| pattern.to_lowercase());
+        let target_pattern = lowered_pattern.as_deref().unwrap_or(pattern);
+        self.scan_name_matches(limit, |name| {
+            if case_sensitive {
+                glob_matches(name, target_pattern)
+            } else {
+                glob_matches(&name.to_lowercase(), target_pattern)
+            }
+        })
     }
 
     /// Search for files matching ALL glob patterns (AND mode, case-insensitive).
@@ -277,6 +253,7 @@ impl Database {
     /// Search for files matching ALL glob patterns (AND mode) with configurable case sensitivity.
     ///
     /// Returns files where the name matches all of the given glob patterns.
+    /// Brackets `[` and `]` are matched literally in both modes.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
@@ -286,104 +263,34 @@ impl Database {
         case_sensitive: bool,
         limit: usize,
     ) -> Result<Vec<FileEntry>> {
-        if patterns.is_empty() {
+        if patterns.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-
-        // Build WHERE clause with AND for each pattern
-        let where_clauses: Vec<String> = (1..=patterns.len())
-            .map(|index| {
-                if case_sensitive {
-                    format!("name GLOB ?{index}")
-                } else {
-                    format!("name LIKE ?{index} ESCAPE '\\'")
-                }
-            })
-            .collect();
-        let where_clause = where_clauses.join(" AND ");
-
-        let sql = format!(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE {where_clause}
-            ORDER BY name
-            LIMIT ?{}
-            ",
-            patterns.len() + 1
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
-
-        // Bind all pattern parameters.
-        // Collect into Vec<String> because rusqlite's ToSql requires Sized types.
-        let sql_patterns: Vec<String> = patterns
-            .iter()
-            .map(|pattern| {
-                if case_sensitive {
-                    glob_to_sql_glob(pattern).into_owned()
-                } else {
-                    glob_to_sql_like(pattern).into_owned()
-                }
-            })
-            .collect();
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = sql_patterns
-            .iter()
-            .map(|pattern| pattern as &dyn rusqlite::ToSql)
-            .collect();
-        let limit_value = i64::try_from(limit).unwrap_or(i64::MAX);
-        params_vec.push(&limit_value);
-
-        let files = statement
-            .query_map(params_vec.as_slice(), row_to_file_entry)?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files by glob")?;
-
-        Ok(files)
+        let normalized: Vec<String> = if case_sensitive {
+            patterns.to_vec()
+        } else {
+            patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
+        };
+        self.scan_name_matches(limit, |name| {
+            if case_sensitive {
+                normalized.iter().all(|pattern| glob_matches(name, pattern))
+            } else {
+                let lowered = name.to_lowercase();
+                normalized.iter().all(|pattern| glob_matches(&lowered, pattern))
+            }
+        })
     }
 
-    /// Search for files by regex pattern.
-    ///
-    /// Uses `SQLite`'s `REGEXP` function (registered at database initialization).
-    /// The regex is matched against the file name only, not the full path.
-    ///
-    /// # Arguments
-    /// * `pattern` - A regular expression pattern (Rust regex syntax)
-    /// * `case_sensitive` - Whether the match should be case-sensitive
-    /// * `limit` - Maximum number of results to return
+    /// Search for files matching a regex pattern.
     ///
     /// # Errors
-    /// Returns an error if the regex pattern is invalid or if the database operation fails.
+    /// Returns an error if the regex pattern is invalid or the database operation fails.
     pub fn search_by_regex(&self, pattern: &str, case_sensitive: bool, limit: usize) -> Result<Vec<FileEntry>> {
-        // Validate the regex pattern before querying
-        Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {pattern}"))?;
-
-        // Prepend case-insensitive flag if needed
-        let effective_pattern = if case_sensitive {
-            pattern.to_string()
-        } else {
-            format!("(?i){pattern}")
-        };
-
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE name REGEXP ?1
-            ORDER BY name
-            LIMIT ?2
-            ",
-        )?;
-
-        let files = statement
-            .query_map(
-                rusqlite::params![effective_pattern, i64::try_from(limit).unwrap_or(i64::MAX)],
-                row_to_file_entry,
-            )?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files by regex")?;
-
-        Ok(files)
+        let regex = compile_regex(pattern, case_sensitive)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.scan_name_matches(limit, |name| regex.is_match(name))
     }
 
     /// Search for files matching ALL regex patterns (AND mode).
@@ -391,7 +298,7 @@ impl Database {
     /// Returns files where the name matches all of the given regex patterns.
     ///
     /// # Errors
-    /// Returns an error if any regex pattern is invalid or if the database operation fails.
+    /// Returns an error if any regex pattern is invalid or the database operation fails.
     pub fn search_by_regexes_all(
         &self,
         patterns: &[String],
@@ -401,60 +308,19 @@ impl Database {
         if patterns.is_empty() {
             return Ok(Vec::new());
         }
-
-        // Validate all regex patterns before querying
-        for pattern in patterns {
-            Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {pattern}"))?;
+        let regexes: Vec<Regex> = patterns
+            .iter()
+            .map(|pattern| compile_regex(pattern, case_sensitive))
+            .collect::<Result<Vec<_>>>()?;
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-
-        // Build WHERE clause with AND for each pattern
-        let where_clauses: Vec<String> = (1..=patterns.len())
-            .map(|index| format!("name REGEXP ?{index}"))
-            .collect();
-        let where_clause = where_clauses.join(" AND ");
-
-        let sql = format!(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE {where_clause}
-            ORDER BY name
-            LIMIT ?{}
-            ",
-            patterns.len() + 1
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
-
-        // Bind all pattern parameters with case-insensitive flag if needed
-        let effective_patterns: Vec<String> = patterns
-            .iter()
-            .map(|pattern| {
-                if case_sensitive {
-                    pattern.clone()
-                } else {
-                    format!("(?i){pattern}")
-                }
-            })
-            .collect();
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = effective_patterns
-            .iter()
-            .map(|pattern| pattern as &dyn rusqlite::ToSql)
-            .collect();
-        let limit_value = i64::try_from(limit).unwrap_or(i64::MAX);
-        params_vec.push(&limit_value);
-
-        let files = statement
-            .query_map(params_vec.as_slice(), row_to_file_entry)?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files by regex")?;
-
-        Ok(files)
+        self.scan_name_matches(limit, |name| regexes.iter().all(|regex| regex.is_match(name)))
     }
 
-    /// Search for files by path substring (case-insensitive).
+    /// Search for files by full path pattern (case-insensitive).
     ///
-    /// Special `SQLite` `LIKE` characters (`%`, `_`, and `\`) are matched literally.
+    /// Special wildcard characters (`%`, `_`, and `\`) are matched literally.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
@@ -462,9 +328,7 @@ impl Database {
         self.search_by_path_with_case(pattern, false, limit)
     }
 
-    /// Search for files by path substring with configurable case sensitivity.
-    ///
-    /// Special `SQLite` `LIKE` characters (`%`, `_`, and `\`) are matched literally.
+    /// Search for files by full path substring with configurable case sensitivity.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
@@ -474,81 +338,127 @@ impl Database {
         case_sensitive: bool,
         limit: usize,
     ) -> Result<Vec<FileEntry>> {
-        let limit_value = i64::try_from(limit).unwrap_or(i64::MAX);
-        if case_sensitive {
-            let mut statement = self.connection.prepare(
-                r"
-                SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-                FROM files
-                WHERE instr(full_path, ?1) > 0
-                ORDER BY full_path
-                LIMIT ?2
-                ",
-            )?;
-
-            let files = statement
-                .query_map(rusqlite::params![pattern, limit_value], row_to_file_entry)?
-                .collect::<Result<Vec<_>, _>>()
-                .context("Failed to search files by path")?;
-
-            return Ok(files);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
+        let needle = CompiledNeedle::new(pattern, case_sensitive);
+        self.scan_path_ordered_matches(limit, |_, full_path| needle.matches_str(full_path, case_sensitive))
+    }
 
-        let search_pattern = format!("%{}%", escape_sql_like(pattern));
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE full_path LIKE ?1 ESCAPE '\'
-            ORDER BY full_path
-            LIMIT ?2
-            ",
-        )?;
+    /// Scan `FILES_TABLE`, filter by `predicate(&entry.name)`, and return the top `limit` entries ordered by `name`.
+    fn scan_name_matches(&self, limit: usize, predicate: impl Fn(&str) -> bool) -> Result<Vec<FileEntry>> {
+        let read_transaction = self.database.begin_read().context("Failed to begin search read")?;
+        let files_table = read_transaction
+            .open_table(FILES_TABLE)
+            .context("Failed to open files table")?;
 
-        let files = statement
-            .query_map(rusqlite::params![search_pattern, limit_value], row_to_file_entry)?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to search files by path")?;
+        let mut matches = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if predicate(&stored.name) {
+                matches.push(stored.into_entry(path_guard.value().to_string()));
+            }
+        }
+        sort_and_truncate_by_name(&mut matches, limit);
+        Ok(matches)
+    }
 
-        Ok(files)
+    /// Scan `FILES_TABLE` in `full_path` order, stopping once `limit` entries match `predicate(name, full_path)`.
+    fn scan_path_ordered_matches(
+        &self,
+        limit: usize,
+        predicate: impl Fn(&str, &str) -> bool,
+    ) -> Result<Vec<FileEntry>> {
+        let read_transaction = self.database.begin_read().context("Failed to begin search read")?;
+        let files_table = read_transaction
+            .open_table(FILES_TABLE)
+            .context("Failed to open files table")?;
+
+        let mut matches = Vec::with_capacity(limit.min(1024));
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let full_path = path_guard.value();
+            let stored = file_guard.value();
+            if predicate(&stored.name, full_path) {
+                matches.push(stored.into_entry(full_path.to_string()));
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(matches)
     }
 }
 
-/// Escape literal `SQLite` `LIKE` wildcard and escape characters using `\` as the escape character.
-fn escape_sql_like(pattern: &str) -> Cow<'_, str> {
-    if !pattern.contains(['%', '_', '\\']) {
-        return Cow::Borrowed(pattern);
-    }
-
-    let mut escaped = String::with_capacity(pattern.len() * 2);
-    for character in pattern.chars() {
-        match character {
-            '%' => escaped.push_str("\\%"),
-            '_' => escaped.push_str("\\_"),
-            '\\' => escaped.push_str("\\\\"),
-            _ => escaped.push(character),
-        }
-    }
-    Cow::Owned(escaped)
-}
-
-/// Convert a `*` and `?` glob pattern to a `SQLite` `GLOB` pattern with literal brackets.
+/// Compile a regex pattern with optional case-insensitivity.
 ///
-/// `SQLite` `GLOB` treats `[` as the start of a character class, so each `[` is escaped as `[[]`.
-fn glob_to_sql_glob(pattern: &str) -> Cow<'_, str> {
-    if !pattern.contains('[') {
-        return Cow::Borrowed(pattern);
-    }
+/// # Errors
+/// Returns an error if `pattern` is not a valid regular expression.
+pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .with_context(|| format!("Invalid regex pattern: {pattern}"))
+}
 
-    let mut escaped = String::with_capacity(pattern.len() + 4);
-    for character in pattern.chars() {
-        if character == '[' {
-            escaped.push_str("[[]");
-        } else {
-            escaped.push(character);
+/// Match `text` against a `*` and `?` glob `pattern` with literal brackets and zero heap allocations.
+#[must_use]
+pub fn glob_matches(text: &str, pattern: &str) -> bool {
+    let mut text_iter = text.chars();
+    let mut pattern_iter = pattern.chars();
+    let mut star_pattern: Option<std::str::Chars<'_>> = None;
+    let mut star_text = text.chars();
+
+    loop {
+        let next_pattern = pattern_iter.clone().next();
+        let next_text = text_iter.clone().next();
+
+        match (next_pattern, next_text) {
+            (Some('*'), _) => {
+                pattern_iter.next();
+                star_pattern = Some(pattern_iter.clone());
+                star_text = text_iter.clone();
+            }
+            (Some('?'), Some(_)) => {
+                pattern_iter.next();
+                text_iter.next();
+            }
+            (Some(pattern_char), Some(text_char)) if pattern_char == text_char => {
+                pattern_iter.next();
+                text_iter.next();
+            }
+            (None, None) => return true,
+            _ => {
+                if let Some(ref saved_pattern) = star_pattern
+                    && star_text.next().is_some()
+                {
+                    pattern_iter = saved_pattern.clone();
+                    text_iter = star_text.clone();
+                } else {
+                    return false;
+                }
+            }
         }
     }
-    Cow::Owned(escaped)
+}
+
+/// Sort `entries` by `(name, full_path)` and truncate to at most `limit` items.
+pub fn sort_and_truncate_by_name(entries: &mut Vec<FileEntry>, limit: usize) {
+    if limit == 0 {
+        entries.clear();
+        return;
+    }
+    let compare = |left: &FileEntry, right: &FileEntry| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.full_path.cmp(&right.full_path))
+    };
+    if entries.len() > limit {
+        entries.select_nth_unstable_by(limit, compare);
+        entries.truncate(limit);
+    }
+    entries.sort_by(compare);
 }
 
 #[cfg(test)]

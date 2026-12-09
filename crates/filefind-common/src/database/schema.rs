@@ -1,285 +1,726 @@
-//! Versioned schema of the filefind index database.
+//! Versioned `redb` schema and one-time legacy `SQLite` import for the filefind index database.
 //!
-//! The schema is a `cli-tools-db` migration component,
-//! so tools outside filefind that update the index can check the schema version they write to.
-//! Version 1 is the schema filefind created before it was versioned,
-//! so migrating an older database only records the version and keeps its entries.
-//! Version 2 adds the `pending_path_changes` queue that tools fill and the daemon and CLI drain.
+//! The schema is tracked as a `cli-tools-db` migration component,
+//! so tools outside filefind that update the index share the same schema version checks.
+//! When the `legacy-sqlite-import` feature is enabled and a new `filefind.redb` is initialized,
+//! an existing sibling `filefind.db` is read once in read-only mode and left untouched as a backup.
 
-use std::time::Duration;
+#[cfg(feature = "legacy-sqlite-import")]
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Transaction};
+#[cfg(feature = "legacy-sqlite-import")]
+use cli_tools_db::legacy_sqlite::{open_legacy_read_only, rusqlite::Connection, table_exists};
+use cli_tools_db::store;
+use cli_tools_db::{PostcardValue, StoredValue};
+use redb::{
+    Database as RedbDatabase, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
+    WriteTransaction,
+};
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "legacy-sqlite-import")]
+use tracing::debug;
 
-/// Migration component name of the index schema in the `schema_migrations` table.
+use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+/// Migration component name of the index schema in the `schema_versions` table.
 pub const INDEX_SCHEMA_COMPONENT: &str = "filefind_index";
 
 /// Current version of the index schema.
-pub const INDEX_SCHEMA_VERSION: i64 = 2;
+pub const INDEX_SCHEMA_VERSION: u64 = 1;
 
-/// How long a connection waits for another process to release the write lock before failing.
-///
-/// The daemon, the CLI, and tools that queue changes all write to the index, so writers wait their turn.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Meta key storing the next monotonic volume identifier.
+pub(super) const META_NEXT_VOLUME_ID: &str = "next_volume_id";
 
-/// Names and definitions of the indexes on `files` besides the unique `full_path` index.
-///
-/// A clean scan drops them while it rewrites the volumes and recreates them once afterwards,
-/// which is several times faster than updating every index for each inserted row.
-const SECONDARY_FILE_INDEXES: [SecondaryIndex; 6] = [
-    SecondaryIndex {
-        name: "idx_files_name",
-        columns: "name COLLATE NOCASE",
-    },
-    SecondaryIndex {
-        name: "idx_files_volume",
-        columns: "volume_id",
-    },
-    SecondaryIndex {
-        name: "idx_files_parent",
-        columns: "parent_id",
-    },
-    SecondaryIndex {
-        name: "idx_files_is_directory",
-        columns: "is_directory",
-    },
-    SecondaryIndex {
-        name: "idx_files_modified",
-        columns: "modified_time",
-    },
-    SecondaryIndex {
-        name: "idx_files_volume_mft",
-        columns: "volume_id, mft_reference",
-    },
-];
+/// Meta key storing the next monotonic file identifier.
+pub(super) const META_NEXT_FILE_ID: &str = "next_file_id";
 
-/// One secondary index on the `files` table.
-struct SecondaryIndex {
-    /// Index name in the schema.
-    name: &'static str,
-    /// Indexed columns as written inside `ON files(...)`.
-    columns: &'static str,
+/// Meta key storing the next monotonic pending batch identifier.
+pub(super) const META_NEXT_BATCH_ID: &str = "next_batch_id";
+
+/// Meta key storing whether secondary file indexes are currently dropped (`1`) or active (`0`).
+pub(super) const META_SECONDARY_INDEXES_DROPPED: &str = "secondary_indexes_dropped";
+
+/// Name reported for the secondary MFT lookup table when dropped.
+pub(super) const SECONDARY_MFT_INDEX_NAME: &str = "filefind_files_by_mft";
+
+/// Legacy `SQLite` filefind index filename inspected during first-open migration.
+#[cfg(any(feature = "legacy-sqlite-import", test))]
+pub(super) const LEGACY_FILEFIND_DB_FILENAME: &str = "filefind.db";
+
+/// Metadata counters and schema flags.
+pub(super) const META_TABLE: TableDefinition<'_, &str, i64> = TableDefinition::new("filefind_meta");
+
+/// Indexed volumes keyed by `volume_id`.
+pub(super) const VOLUMES_TABLE: TableDefinition<'_, i64, PostcardValue<StoredVolume>> =
+    TableDefinition::new("filefind_volumes");
+
+/// Unique lookup from volume serial number to `volume_id`.
+pub(super) const VOLUME_BY_SERIAL_TABLE: TableDefinition<'_, &str, i64> =
+    TableDefinition::new("filefind_volume_by_serial");
+
+/// Indexed files and directories keyed by their stored `full_path`.
+pub(super) const FILES_TABLE: TableDefinition<'_, &str, PostcardValue<StoredFile>> =
+    TableDefinition::new("filefind_files");
+
+/// Secondary multimap index from `(volume_id, mft_reference)` to stored `full_path` values.
+pub(super) const FILES_BY_MFT_TABLE: MultimapTableDefinition<'_, (i64, u64), &str> =
+    MultimapTableDefinition::new("filefind_files_by_mft");
+
+/// Queued batches of completed path changes keyed by monotonic `batch_id`.
+pub const PENDING_PATH_CHANGES_TABLE: TableDefinition<'_, u64, PostcardValue<StoredPendingBatch>> =
+    TableDefinition::new("filefind_pending_path_changes");
+
+/// Persisted representation of an [`IndexedVolume`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct StoredVolume {
+    /// Volume serial number or unique identifier.
+    pub serial_number: String,
+    /// Optional human-readable volume label.
+    pub label: Option<String>,
+    /// Mount point or drive root path.
+    pub mount_point: String,
+    /// Storage backend type.
+    pub volume_type: VolumeType,
+    /// Whether the volume is currently online.
+    pub is_online: bool,
+    /// Unix timestamp of the last completed scan.
+    pub last_scan_time: Option<i64>,
+    /// Last processed USN journal number.
+    pub last_usn: Option<i64>,
 }
 
-/// Apply the connection settings and migrate the index schema to the current version.
+/// Persisted representation of a [`FileEntry`] value under its `full_path` key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct StoredFile {
+    /// Monotonic entry identifier.
+    pub id: i64,
+    /// Owning volume identifier.
+    pub volume_id: i64,
+    /// Optional parent directory identifier.
+    pub parent_id: Option<i64>,
+    /// File or directory name without parent path.
+    pub name: String,
+    /// Whether the entry is a directory.
+    pub is_directory: bool,
+    /// File size in bytes.
+    pub size: u64,
+    /// Optional creation time as seconds since the Unix epoch.
+    pub created_time: Option<i64>,
+    /// Optional modification time as seconds since the Unix epoch.
+    pub modified_time: Option<i64>,
+    /// Optional NTFS MFT file reference number.
+    pub mft_reference: Option<u64>,
+}
+
+/// One queued batch of completed path changes stored in [`PENDING_PATH_CHANGES_TABLE`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredPendingBatch {
+    /// Whether the batch applies as one simultaneous set of file moves.
+    pub simultaneous: bool,
+    /// Unix timestamp when the batch was queued.
+    pub created_time: i64,
+    /// Ordered changes recorded in this batch.
+    pub changes: Vec<StoredPendingChange>,
+}
+
+/// One queued path change inside a [`StoredPendingBatch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StoredPendingChange {
+    /// A file or directory moved or renamed from `from_path` to `to_path`.
+    Moved {
+        /// Absolute source path.
+        from_path: String,
+        /// Absolute destination path.
+        to_path: String,
+        /// Whether the entry is a directory.
+        is_directory: bool,
+    },
+    /// A file or directory deleted or trashed at `from_path`.
+    Removed {
+        /// Absolute removed path.
+        from_path: String,
+        /// Whether the entry is a directory.
+        is_directory: bool,
+    },
+}
+
+impl StoredValue for StoredVolume {
+    const TYPE_NAME: &'static str = "filefind_common::StoredVolume";
+}
+
+impl StoredVolume {
+    /// Build a persisted volume value from an [`IndexedVolume`].
+    pub(super) fn from_volume(volume: &IndexedVolume) -> Self {
+        Self {
+            serial_number: volume.serial_number.clone(),
+            label: volume.label.clone(),
+            mount_point: volume.mount_point.clone(),
+            volume_type: volume.volume_type,
+            is_online: volume.is_online,
+            last_scan_time: volume.last_scan_time.map(system_time_to_unix),
+            last_usn: volume.last_usn,
+        }
+    }
+
+    /// Reconstruct an [`IndexedVolume`] with its assigned `id`.
+    pub(super) fn into_volume(self, id: i64) -> IndexedVolume {
+        IndexedVolume {
+            id: Some(id),
+            serial_number: self.serial_number,
+            label: self.label,
+            mount_point: self.mount_point,
+            volume_type: self.volume_type,
+            is_online: self.is_online,
+            last_scan_time: self.last_scan_time.and_then(unix_to_system_time),
+            last_usn: self.last_usn,
+        }
+    }
+}
+
+impl StoredValue for StoredFile {
+    const TYPE_NAME: &'static str = "filefind_common::StoredFile";
+}
+
+impl StoredFile {
+    /// Build a persisted file value from a [`FileEntry`] and its assigned `id`.
+    pub(super) fn from_entry(id: i64, entry: &FileEntry) -> Self {
+        Self {
+            id,
+            volume_id: entry.volume_id,
+            parent_id: entry.parent_id,
+            name: entry.name.clone(),
+            is_directory: entry.is_directory,
+            size: entry.size,
+            created_time: entry.created_time.map(system_time_to_unix),
+            modified_time: entry.modified_time.map(system_time_to_unix),
+            mft_reference: entry.mft_reference,
+        }
+    }
+
+    /// Reconstruct a [`FileEntry`] paired with its stored `full_path` key.
+    pub(super) fn into_entry(self, full_path: String) -> FileEntry {
+        FileEntry {
+            id: Some(self.id),
+            volume_id: self.volume_id,
+            parent_id: self.parent_id,
+            name: self.name,
+            full_path,
+            is_directory: self.is_directory,
+            size: self.size,
+            created_time: self.created_time.and_then(unix_to_system_time),
+            modified_time: self.modified_time.and_then(unix_to_system_time),
+            mft_reference: self.mft_reference,
+        }
+    }
+}
+
+impl StoredValue for StoredPendingBatch {
+    const TYPE_NAME: &'static str = "filefind_common::StoredPendingBatch";
+}
+
+/// Initialize the index schema, run any one-time legacy import, and restore missing secondary indexes.
 ///
 /// # Errors
-/// Returns an error if a pragma or a schema migration fails.
-pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
-    connection
-        .busy_timeout(BUSY_TIMEOUT)
-        .context("Failed to set the index database busy timeout")?;
-    // Journal mode cannot change inside a transaction, so the pragmas run before the migration.
-    // The 512 MB page cache fills only as pages are read, so a large limit costs nothing on small reads.
-    // A scan writes hundreds of thousands of rows into seven indexes,
-    // and a cache that holds those indexes writes them several times faster than one that keeps evicting them.
-    connection
-        .execute_batch(
-            r"
-            PRAGMA foreign_keys = ON;
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA cache_size = -524288;
-            PRAGMA temp_store = MEMORY;
-            ",
-        )
-        .context("Failed to configure the index database connection")?;
-
-    cli_tools_db::sqlite::migrate_component(
-        connection,
+/// Returns an error if the schema migration, legacy import, or secondary index rebuild fails.
+pub(super) fn initialize_schema(database: &RedbDatabase, database_path: Option<&Path>) -> Result<()> {
+    store::migrate_component(
+        database,
         INDEX_SCHEMA_COMPONENT,
         INDEX_SCHEMA_VERSION,
-        |transaction, from_version| {
+        |write_transaction, from_version| {
             if from_version < 1 {
-                create_version_1(transaction)?;
-            }
-            if from_version < 2 {
-                create_version_2(transaction)?;
+                create_version_1(write_transaction)?;
+                #[cfg(feature = "legacy-sqlite-import")]
+                if let Some(path) = database_path {
+                    import_legacy_sqlite_if_present(write_transaction, path)?;
+                }
+                #[cfg(not(feature = "legacy-sqlite-import"))]
+                let _ = database_path;
             }
             Ok(())
         },
     )?;
 
-    // A scan that stopped while its secondary indexes were dropped leaves them missing, so every open restores them.
-    create_secondary_file_indexes(connection)
-}
-
-/// Create every secondary index on `files` that does not exist.
-///
-/// # Errors
-/// Returns an error if an index cannot be created.
-pub(super) fn create_secondary_file_indexes(connection: &Connection) -> Result<()> {
-    for index in &SECONDARY_FILE_INDEXES {
-        connection
-            .execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS {} ON files({});",
-                index.name, index.columns
-            ))
-            .with_context(|| format!("Failed to create the index {}", index.name))?;
+    // A clean scan that stopped while its secondary index was dropped leaves it missing, so every open restores it.
+    if !missing_secondary_file_indexes(database)?.is_empty() {
+        create_secondary_file_indexes(database)?;
     }
+
     Ok(())
 }
 
-/// Drop every secondary index on `files`, keeping the unique `full_path` index that upserts rely on.
+/// Rebuild the secondary MFT lookup table from `FILES_TABLE` and mark secondary indexes active.
 ///
 /// # Errors
-/// Returns an error if an index cannot be dropped.
-pub(super) fn drop_secondary_file_indexes(connection: &Connection) -> Result<()> {
-    for index in &SECONDARY_FILE_INDEXES {
-        connection
-            .execute_batch(&format!("DROP INDEX IF EXISTS {};", index.name))
-            .with_context(|| format!("Failed to drop the index {}", index.name))?;
-    }
-    Ok(())
-}
+/// Returns an error if the write transaction cannot rebuild the secondary table.
+pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<()> {
+    let write_transaction = database
+        .begin_write()
+        .context("Failed to begin rebuilding secondary file indexes")?;
+    {
+        let mut mft_entries: Vec<((i64, u64), String)> = Vec::new();
+        {
+            let files_table = write_transaction
+                .open_table(FILES_TABLE)
+                .context("Failed to open files table for secondary index rebuild")?;
+            for row in files_table.iter()? {
+                let (path_guard, file_guard) = row?;
+                let stored = file_guard.value();
+                if let Some(mft_reference) = stored.mft_reference {
+                    mft_entries.push(((stored.volume_id, mft_reference), path_guard.value().to_string()));
+                }
+            }
+        }
+        mft_entries.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
-/// Names of the secondary indexes on `files` that do not exist.
-///
-/// # Errors
-/// Returns an error if the schema cannot be read.
-pub(super) fn missing_secondary_file_indexes(connection: &Connection) -> Result<Vec<&'static str>> {
-    let mut statement = connection.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1")?;
-    let mut missing = Vec::new();
-    for index in &SECONDARY_FILE_INDEXES {
-        if !statement.exists([index.name])? {
-            missing.push(index.name);
+        let _ = write_transaction.delete_multimap_table(FILES_BY_MFT_TABLE)?;
+        {
+            let mut mft_table = write_transaction
+                .open_multimap_table(FILES_BY_MFT_TABLE)
+                .context("Failed to recreate secondary MFT index table")?;
+            for ((volume_id, mft_reference), full_path) in &mft_entries {
+                mft_table.insert((*volume_id, *mft_reference), full_path.as_str())?;
+            }
+        }
+        {
+            let mut meta_table = write_transaction
+                .open_table(META_TABLE)
+                .context("Failed to open metadata table")?;
+            meta_table.insert(META_SECONDARY_INDEXES_DROPPED, 0)?;
         }
     }
-    Ok(missing)
+    write_transaction
+        .commit()
+        .context("Failed to commit rebuilt secondary file indexes")?;
+    Ok(())
 }
 
-/// Create the volumes and files tables with their indexes.
+/// Drop the secondary MFT lookup table so bulk clean scans only write the primary `FILES_TABLE`.
 ///
-/// Every statement uses `IF NOT EXISTS`, so an unversioned database from before the migrations keeps its data.
-fn create_version_1(transaction: &Transaction<'_>) -> Result<()> {
-    transaction
-        .execute_batch(
-            r"
-            -- Indexed volumes/drives
-            CREATE TABLE IF NOT EXISTS volumes (
-                id INTEGER PRIMARY KEY,
-                serial_number TEXT NOT NULL UNIQUE,
-                label TEXT,
-                mount_point TEXT NOT NULL,
-                volume_type TEXT NOT NULL,
-                last_scan_time INTEGER,
-                last_usn INTEGER,
-                is_online INTEGER NOT NULL DEFAULT 1
-            );
-
-            -- Indexed files and directories
-            CREATE TABLE IF NOT EXISTS files (
-                id INTEGER PRIMARY KEY,
-                volume_id INTEGER NOT NULL,
-                parent_id INTEGER,
-                name TEXT NOT NULL,
-                full_path TEXT NOT NULL,
-                is_directory INTEGER NOT NULL,
-                size INTEGER NOT NULL DEFAULT 0,
-                created_time INTEGER,
-                modified_time INTEGER,
-                mft_reference INTEGER,
-                FOREIGN KEY (volume_id) REFERENCES volumes(id) ON DELETE CASCADE
-            );
-
-            -- Indexes for fast searching
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_files_path ON files(full_path);
-            ",
-        )
-        .context("Failed to create the index schema")?;
-    create_secondary_file_indexes(transaction)
-}
-
-/// Create the queue of path changes that tools record for the daemon and the CLI to apply.
-///
-/// Rows of one batch share a `batch_id` and apply in `id` order.
-/// A batch of kind "simultaneous" applies as one unit, so swaps and chains of file moves stay correct.
-fn create_version_2(transaction: &Transaction<'_>) -> Result<()> {
-    transaction
-        .execute_batch(
-            r"
-            CREATE TABLE IF NOT EXISTS pending_path_changes (
-                id INTEGER PRIMARY KEY,
-                batch_id INTEGER NOT NULL,
-                batch_kind TEXT NOT NULL,
-                change_kind TEXT NOT NULL,
-                from_path TEXT NOT NULL,
-                to_path TEXT,
-                is_directory INTEGER NOT NULL,
-                created_time INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_pending_path_changes_batch ON pending_path_changes(batch_id);
-            ",
-        )
-        .context("Failed to create the pending path change queue")
-}
-
-#[cfg(test)]
-mod test_connection_settings {
-    use crate::Database;
-
-    #[test]
-    fn index_connection_uses_a_large_page_cache_and_memory_temp_store() {
-        let database = Database::open_in_memory().unwrap();
-        let connection = database.connection();
-
-        let cache_size: i64 = connection.query_row("PRAGMA cache_size", [], |row| row.get(0)).unwrap();
-        let temp_store: i64 = connection.query_row("PRAGMA temp_store", [], |row| row.get(0)).unwrap();
-
-        assert_eq!(cache_size, -524_288);
-        assert_eq!(temp_store, 2, "2 means MEMORY");
+/// # Errors
+/// Returns an error if the write transaction cannot drop the secondary table.
+pub(super) fn drop_secondary_file_indexes(database: &RedbDatabase) -> Result<()> {
+    let write_transaction = database
+        .begin_write()
+        .context("Failed to begin dropping secondary file indexes")?;
+    {
+        let _ = write_transaction.delete_multimap_table(FILES_BY_MFT_TABLE)?;
+        let mut meta_table = write_transaction
+            .open_table(META_TABLE)
+            .context("Failed to open metadata table")?;
+        meta_table.insert(META_SECONDARY_INDEXES_DROPPED, 1)?;
     }
+    write_transaction
+        .commit()
+        .context("Failed to commit dropped secondary file indexes")?;
+    Ok(())
+}
+
+/// Return the names of secondary file indexes that are currently dropped.
+///
+/// # Errors
+/// Returns an error if the metadata table cannot be read.
+pub(super) fn missing_secondary_file_indexes(database: &RedbDatabase) -> Result<Vec<&'static str>> {
+    let read_transaction = database
+        .begin_read()
+        .context("Failed to begin reading secondary index state")?;
+    let meta_table = read_transaction
+        .open_table(META_TABLE)
+        .context("Failed to open metadata table")?;
+    let dropped = meta_table
+        .get(META_SECONDARY_INDEXES_DROPPED)?
+        .is_some_and(|guard| guard.value() != 0);
+    if dropped {
+        Ok(vec![SECONDARY_MFT_INDEX_NAME])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Return whether secondary file indexes are currently active inside an open write transaction.
+///
+/// # Errors
+/// Returns an error if the metadata table cannot be read.
+pub(super) fn secondary_indexes_active_in_write(write_transaction: &WriteTransaction) -> Result<bool> {
+    let meta_table = write_transaction
+        .open_table(META_TABLE)
+        .context("Failed to open metadata table")?;
+    let dropped = meta_table
+        .get(META_SECONDARY_INDEXES_DROPPED)?
+        .is_some_and(|guard| guard.value() != 0);
+    Ok(!dropped)
+}
+
+/// Convert a [`SystemTime`] to seconds since the Unix epoch.
+pub fn system_time_to_unix(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Convert seconds since the Unix epoch to a [`SystemTime`], returning `None` for negative timestamps.
+pub fn unix_to_system_time(timestamp: i64) -> Option<SystemTime> {
+    u64::try_from(timestamp)
+        .ok()
+        .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Create all version 1 `redb` tables and initialize metadata counters.
+fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
+    {
+        let mut meta_table = write_transaction
+            .open_table(META_TABLE)
+            .context("Failed to create metadata table")?;
+        meta_table.insert(META_NEXT_VOLUME_ID, 1)?;
+        meta_table.insert(META_NEXT_FILE_ID, 1)?;
+        meta_table.insert(META_NEXT_BATCH_ID, 1)?;
+        meta_table.insert(META_SECONDARY_INDEXES_DROPPED, 0)?;
+    }
+    let _ = write_transaction
+        .open_table(VOLUMES_TABLE)
+        .context("Failed to create volumes table")?;
+    let _ = write_transaction
+        .open_table(VOLUME_BY_SERIAL_TABLE)
+        .context("Failed to create volume serial lookup table")?;
+    let _ = write_transaction
+        .open_table(FILES_TABLE)
+        .context("Failed to create files table")?;
+    let _ = write_transaction
+        .open_multimap_table(FILES_BY_MFT_TABLE)
+        .context("Failed to create secondary MFT lookup table")?;
+    let _ = write_transaction
+        .open_table(PENDING_PATH_CHANGES_TABLE)
+        .context("Failed to create pending path changes table")?;
+    Ok(())
+}
+
+/// Import volumes, files, and queued path changes from a sibling legacy `filefind.db` if present.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_sqlite_if_present(write_transaction: &WriteTransaction, database_path: &Path) -> Result<()> {
+    let Some(legacy_path) = store::legacy_database_path(database_path, LEGACY_FILEFIND_DB_FILENAME) else {
+        return Ok(());
+    };
+    let Some(connection) = open_legacy_read_only(&legacy_path)? else {
+        return Ok(());
+    };
+
+    debug!(
+        "Importing legacy SQLite filefind database from {}",
+        legacy_path.display()
+    );
+
+    let max_volume_id = import_legacy_volumes(write_transaction, &connection)?;
+    let max_file_id = import_legacy_files(write_transaction, &connection)?;
+    let max_batch_id = import_legacy_pending_changes(write_transaction, &connection)?;
+
+    let mut meta_table = write_transaction.open_table(META_TABLE)?;
+    meta_table.insert(META_NEXT_VOLUME_ID, max_volume_id.saturating_add(1))?;
+    meta_table.insert(META_NEXT_FILE_ID, max_file_id.saturating_add(1))?;
+    meta_table.insert(META_NEXT_BATCH_ID, max_batch_id.saturating_add(1))?;
+    Ok(())
+}
+
+/// Import the legacy `volumes` table into `redb`, returning the highest imported volume identifier.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_volumes(write_transaction: &WriteTransaction, connection: &Connection) -> Result<i64> {
+    let mut max_volume_id = 0_i64;
+    if !table_exists(connection, "volumes")? {
+        return Ok(max_volume_id);
+    }
+
+    let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+    let mut serial_table = write_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
+    let mut statement = connection.prepare(
+        "SELECT id, serial_number, label, mount_point, volume_type, last_scan_time, last_usn, is_online \
+         FROM volumes ORDER BY id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let serial_number: String = row.get(1)?;
+        let label: Option<String> = row.get(2)?;
+        let mount_point: String = row.get(3)?;
+        let volume_type_str: String = row.get(4)?;
+        let last_scan_time: Option<i64> = row.get(5)?;
+        let last_usn: Option<i64> = row.get(6)?;
+        let is_online: i64 = row.get(7)?;
+
+        let stored = StoredVolume {
+            serial_number: serial_number.clone(),
+            label,
+            mount_point,
+            volume_type: VolumeType::parse(&volume_type_str),
+            is_online: is_online != 0,
+            last_scan_time,
+            last_usn,
+        };
+        volumes_table.insert(id, stored)?;
+        serial_table.insert(serial_number.as_str(), id)?;
+        max_volume_id = max_volume_id.max(id);
+    }
+    Ok(max_volume_id)
+}
+
+/// Import the legacy `files` table into `redb`, returning the highest imported file identifier.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_files(write_transaction: &WriteTransaction, connection: &Connection) -> Result<i64> {
+    let mut max_file_id = 0_i64;
+    if !table_exists(connection, "files")? {
+        return Ok(max_file_id);
+    }
+
+    let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+    let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+    let mut statement = connection.prepare(
+        "SELECT id, volume_id, parent_id, name, full_path, is_directory, size, \
+         created_time, modified_time, mft_reference \
+         FROM files ORDER BY full_path",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let volume_id: i64 = row.get(1)?;
+        let parent_id: Option<i64> = row.get(2)?;
+        let name: String = row.get(3)?;
+        let full_path: String = row.get(4)?;
+        let is_directory: i64 = row.get(5)?;
+        let size: i64 = row.get(6)?;
+        let created_time: Option<i64> = row.get(7)?;
+        let modified_time: Option<i64> = row.get(8)?;
+        let mft_reference: Option<i64> = row.get(9)?;
+        let mft_u64 = mft_reference.and_then(|value| u64::try_from(value).ok());
+
+        let stored = StoredFile {
+            id,
+            volume_id,
+            parent_id,
+            name,
+            is_directory: is_directory != 0,
+            size: u64::try_from(size).unwrap_or(0),
+            created_time,
+            modified_time,
+            mft_reference: mft_u64,
+        };
+        files_table.insert(full_path.as_str(), stored)?;
+        if let Some(reference) = mft_u64 {
+            mft_table.insert((volume_id, reference), full_path.as_str())?;
+        }
+        max_file_id = max_file_id.max(id);
+    }
+    Ok(max_file_id)
+}
+
+/// Import the legacy `pending_path_changes` table into `redb`, returning the highest batch identifier.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_pending_changes(write_transaction: &WriteTransaction, connection: &Connection) -> Result<i64> {
+    let mut max_batch_id = 0_i64;
+    if !table_exists(connection, "pending_path_changes")? {
+        return Ok(max_batch_id);
+    }
+
+    let mut batches: BTreeMap<i64, StoredPendingBatch> = BTreeMap::new();
+    let mut statement = connection.prepare(
+        "SELECT batch_id, batch_kind, change_kind, from_path, to_path, is_directory, created_time \
+         FROM pending_path_changes ORDER BY id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let batch_id: i64 = row.get(0)?;
+        let batch_kind: String = row.get(1)?;
+        let change_kind: String = row.get(2)?;
+        let from_path: String = row.get(3)?;
+        let to_path: Option<String> = row.get(4)?;
+        let is_directory: i64 = row.get(5)?;
+        let created_time: i64 = row.get(6)?;
+
+        let change = match (change_kind.as_str(), to_path) {
+            ("moved", Some(destination)) => StoredPendingChange::Moved {
+                from_path,
+                to_path: destination,
+                is_directory: is_directory != 0,
+            },
+            _ => StoredPendingChange::Removed {
+                from_path,
+                is_directory: is_directory != 0,
+            },
+        };
+
+        batches
+            .entry(batch_id)
+            .or_insert_with(|| StoredPendingBatch {
+                simultaneous: batch_kind == "simultaneous",
+                created_time,
+                changes: Vec::new(),
+            })
+            .changes
+            .push(change);
+        max_batch_id = max_batch_id.max(batch_id);
+    }
+
+    let mut pending_table = write_transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
+    for (batch_id, batch) in batches {
+        if let Ok(key) = u64::try_from(batch_id) {
+            pending_table.insert(key, batch)?;
+        }
+    }
+    Ok(max_batch_id)
 }
 
 #[cfg(test)]
 mod test_secondary_file_indexes {
-    use tempfile::tempdir;
+    use tempfile::TempDir;
 
-    use crate::Database;
+    use crate::{Database, FileEntry, IndexedVolume, VolumeType};
 
     #[test]
-    fn new_database_has_every_secondary_index() {
+    fn new_database_has_every_secondary_file_index() {
         let database = Database::open_in_memory().unwrap();
-
         assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
     }
 
     #[test]
-    fn dropped_indexes_are_missing_until_created_again() {
+    fn drop_and_create_secondary_file_indexes_round_trips() {
         let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL1".into(), "/data".into(), VolumeType::Local))
+            .unwrap();
+        let mut file = FileEntry::new(volume_id, "a.txt".into(), "/data/a.txt".into(), false);
+        file.mft_reference = Some(42);
+        database.insert_file(&file).unwrap();
 
         database.drop_secondary_file_indexes().unwrap();
-        assert_eq!(database.missing_secondary_file_indexes().unwrap().len(), 6);
+        assert_eq!(database.missing_secondary_file_indexes().unwrap().len(), 1);
 
         database.create_secondary_file_indexes().unwrap();
         assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+        assert_eq!(
+            database.get_path_by_mft_reference(volume_id, 42).unwrap().as_deref(),
+            Some("/data/a.txt")
+        );
     }
 
     #[test]
-    fn reopening_restores_indexes_a_stopped_scan_left_dropped() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("filefind.db");
-        Database::open(&path).unwrap().drop_secondary_file_indexes().unwrap();
+    fn opening_database_restores_dropped_secondary_file_indexes() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("filefind.redb");
+        {
+            let database = Database::open(&path).unwrap();
+            let volume_id = database
+                .upsert_volume(&IndexedVolume::new("VOL1".into(), "/data".into(), VolumeType::Local))
+                .unwrap();
+            let mut file = FileEntry::new(volume_id, "a.txt".into(), "/data/a.txt".into(), false);
+            file.mft_reference = Some(99);
+            database.insert_file(&file).unwrap();
+            database.drop_secondary_file_indexes().unwrap();
+        }
 
         let reopened = Database::open(&path).unwrap();
-
         assert_eq!(reopened.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+        assert_eq!(
+            reopened.get_path_by_mft_reference(1, 99).unwrap().as_deref(),
+            Some("/data/a.txt")
+        );
     }
 
     #[test]
-    fn dropping_keeps_the_unique_path_index() {
+    fn dropping_secondary_indexes_keeps_full_path_uniqueness() {
         let database = Database::open_in_memory().unwrap();
-
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL1".into(), "/data".into(), VolumeType::Local))
+            .unwrap();
         database.drop_secondary_file_indexes().unwrap();
 
-        let exists: bool = database
-            .connection()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_path')",
-                [],
-                |row| row.get(0),
-            )
+        database
+            .insert_file(&FileEntry::new(volume_id, "a.txt".into(), "/data/a.txt".into(), false))
             .unwrap();
-        assert!(exists);
+        database
+            .insert_file(&FileEntry::new(volume_id, "a.txt".into(), "/data/a.txt".into(), false))
+            .unwrap();
+
+        assert_eq!(database.get_stats().unwrap().total_files, 1);
+    }
+}
+
+#[cfg(all(test, feature = "legacy-sqlite-import"))]
+mod test_legacy_sqlite_import {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use crate::{Database, index_queue};
+
+    #[test]
+    fn imports_volumes_files_and_pending_changes_from_sibling_filefind_db() {
+        let directory = TempDir::new().unwrap();
+        let legacy_path = directory.path().join("filefind.db");
+        let redb_path = directory.path().join("filefind.redb");
+
+        {
+            let connection = Connection::open(&legacy_path).unwrap();
+            connection
+                .execute_batch(
+                    r"
+                    CREATE TABLE volumes (
+                        id INTEGER PRIMARY KEY,
+                        serial_number TEXT NOT NULL UNIQUE,
+                        label TEXT,
+                        mount_point TEXT NOT NULL,
+                        volume_type TEXT NOT NULL,
+                        last_scan_time INTEGER,
+                        last_usn INTEGER,
+                        is_online INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE files (
+                        id INTEGER PRIMARY KEY,
+                        volume_id INTEGER NOT NULL,
+                        parent_id INTEGER,
+                        name TEXT NOT NULL,
+                        full_path TEXT NOT NULL UNIQUE,
+                        is_directory INTEGER NOT NULL,
+                        size INTEGER NOT NULL DEFAULT 0,
+                        created_time INTEGER,
+                        modified_time INTEGER,
+                        mft_reference INTEGER
+                    );
+                    CREATE TABLE pending_path_changes (
+                        id INTEGER PRIMARY KEY,
+                        batch_id INTEGER NOT NULL,
+                        batch_kind TEXT NOT NULL,
+                        change_kind TEXT NOT NULL,
+                        from_path TEXT NOT NULL,
+                        to_path TEXT,
+                        is_directory INTEGER NOT NULL,
+                        created_time INTEGER NOT NULL
+                    );
+                    INSERT INTO volumes (id, serial_number, label, mount_point, volume_type, last_usn, is_online)
+                    VALUES (5, 'SER-1', 'Data', '/data', 'local', 1234, 1);
+                    INSERT INTO files (id, volume_id, name, full_path, is_directory, size, mft_reference)
+                    VALUES (10, 5, 'hello.txt', '/data/hello.txt', 0, 512, 77);
+                    INSERT INTO pending_path_changes (id, batch_id, batch_kind, change_kind, from_path, to_path, is_directory, created_time)
+                    VALUES (1, 3, 'sequential', 'moved', '/data/hello.txt', '/data/world.txt', 0, 1700000000);
+                    ",
+                )
+                .unwrap();
+        }
+
+        let database = Database::open(&redb_path).unwrap();
+        let volumes = database.get_all_volumes().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].id, Some(5));
+        assert_eq!(volumes[0].serial_number, "SER-1");
+        assert_eq!(volumes[0].last_usn, Some(1234));
+
+        let file = database.get_file_by_path("/data/hello.txt").unwrap().unwrap();
+        assert_eq!(file.id, Some(10));
+        assert_eq!(file.size, 512);
+        assert_eq!(file.mft_reference, Some(77));
+        assert_eq!(
+            database.get_path_by_mft_reference(5, 77).unwrap().as_deref(),
+            Some("/data/hello.txt")
+        );
+        assert!(index_queue::has_pending(&database).unwrap());
+        assert_eq!(index_queue::pending_count(&database).unwrap(), 1);
+        assert!(legacy_path.is_file(), "legacy SQLite file must remain untouched");
     }
 }

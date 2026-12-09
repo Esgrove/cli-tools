@@ -1,10 +1,11 @@
-//! Cross-tool active file locks stored in `cli-tools.db`.
+//! Cross-tool active file locks stored in `cli-tools.redb`.
 //!
 //! Coordinates concurrent executions of `vconvert` and sibling tools (`vres`, `thumbs`, `dirmove`, `dupefind`)
 //! so two processes do not convert, move, rename, or delete the same file at the same time.
 //! Locks carry an owner ID, process ID, host name, and sliding TTL lease refreshed by a background heartbeat thread.
 //! Stale locks from crashed processes expire automatically via TTL or same-host PID liveness checks.
 
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -15,26 +16,30 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError},
     System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
-use crate::sqlite;
+use crate::codec::{PostcardValue, StoredValue};
+use crate::store;
 
 /// Schema migration component name for `active_locks`.
 const COMPONENT_NAME: &str = "core_locks";
 /// Current schema version for `active_locks`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: u64 = 1;
 /// Default lock lease time-to-live in seconds.
 pub const DEFAULT_LOCK_TTL_SECS: i64 = 120;
+/// `redb` table mapping normalized lock paths to their [`LockInfo`] records.
+const ACTIVE_LOCKS_TABLE: TableDefinition<&str, PostcardValue<LockInfo>> = TableDefinition::new("active_locks");
 /// Process-wide sequence counter ensuring distinct owner IDs within one process.
 static OWNER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-/// Metadata describing an active lock row in `active_locks`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Metadata describing an active lock entry in `active_locks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInfo {
     /// Canonicalized or normalized path protected by this lock.
     pub canonical_path: String,
@@ -56,10 +61,10 @@ pub struct LockInfo {
     pub expires_at: i64,
 }
 
-/// RAII guard holding one or more `active_locks` rows until dropped or explicitly released.
+/// RAII guard holding one or more `active_locks` entries until dropped or explicitly released.
 #[derive(Debug)]
 pub struct FileLockGuard {
-    db_path: PathBuf,
+    database: Arc<Database>,
     owner_id: String,
     locked_paths: Vec<String>,
     stop: Arc<HeartbeatStop>,
@@ -67,10 +72,11 @@ pub struct FileLockGuard {
     released: bool,
 }
 
-/// Store for acquiring, inspecting, and releasing cross-tool locks in `cli-tools.db`.
+/// Store for acquiring, inspecting, and releasing cross-tool locks in `cli-tools.redb`.
 #[derive(Debug, Clone)]
 pub struct ActiveLockStore {
     db_path: PathBuf,
+    database: Arc<Database>,
     owner_id: String,
     tool: String,
     pid: u32,
@@ -81,7 +87,7 @@ pub struct ActiveLockStore {
 /// Result of acquiring several independent lock groups with [`ActiveLockStore::try_acquire_each`].
 #[derive(Debug)]
 pub struct BatchAcquire {
-    /// Guard holding the rows of every acquired group until dropped or released.
+    /// Guard holding the entries of every acquired group until dropped or released.
     pub guard: FileLockGuard,
     /// One entry per requested group, in order: `None` when acquired,
     /// or the lock that blocked it, which may belong to an earlier group of the same call.
@@ -104,6 +110,10 @@ pub enum AcquireOutcome {
     AlreadyLocked(LockInfo),
 }
 
+impl StoredValue for LockInfo {
+    const TYPE_NAME: &'static str = "cli_tools_db::LockInfo";
+}
+
 impl FileLockGuard {
     /// Return the normalized path keys protected by this guard.
     #[must_use]
@@ -116,7 +126,7 @@ impl FileLockGuard {
         self.release_inner();
     }
 
-    /// Stop the heartbeat thread and delete all lock rows owned by this guard.
+    /// Stop the heartbeat thread and delete all lock entries owned by this guard.
     fn release_inner(&mut self) {
         if self.released {
             return;
@@ -131,7 +141,7 @@ impl FileLockGuard {
             let _ = handle.join();
         }
 
-        let _ = release_paths_at(&self.db_path, &self.owner_id, &self.locked_paths);
+        let _ = release_paths_in_database(&self.database, &self.owner_id, &self.locked_paths);
     }
 }
 
@@ -142,12 +152,12 @@ impl Drop for FileLockGuard {
 }
 
 impl ActiveLockStore {
-    /// Open the cross-tool lock store against the default `cli-tools.db`.
+    /// Open the cross-tool lock store against the default `cli-tools.redb`.
     ///
     /// # Errors
     /// Returns an error if the database path cannot be resolved or initialized.
     pub fn open_default(tool: impl Into<String>) -> Result<Self> {
-        let db_path = sqlite::database_path()?;
+        let db_path = store::database_path()?;
         Self::open_at(db_path, tool)
     }
 
@@ -156,9 +166,8 @@ impl ActiveLockStore {
     /// # Errors
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(db_path: PathBuf, tool: impl Into<String>) -> Result<Self> {
-        let mut connection = sqlite::open_at(&db_path)?;
-        ensure_schema(&mut connection)?;
-        drop(connection);
+        let database = store::open_at(&db_path)?;
+        ensure_schema(&database)?;
 
         let pid = std::process::id();
         let hostname = current_hostname();
@@ -167,6 +176,7 @@ impl ActiveLockStore {
 
         Ok(Self {
             db_path,
+            database: Arc::new(database),
             owner_id,
             tool: tool.into(),
             pid,
@@ -180,6 +190,12 @@ impl ActiveLockStore {
     pub const fn with_ttl_secs(mut self, ttl_secs: i64) -> Self {
         self.ttl_secs = if ttl_secs < 1 { 1 } else { ttl_secs };
         self
+    }
+
+    /// Return the path to the backing database file.
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// Return this store's unique owner identifier.
@@ -200,37 +216,55 @@ impl ActiveLockStore {
             return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new())));
         }
 
-        let mut connection = sqlite::open_at(&self.db_path)?;
         let now = unix_now_secs();
         let expires_at = now.saturating_add(self.ttl_secs);
 
-        let tx = sqlite::immediate_transaction(&mut connection)?;
-        prune_stale_locks(&tx, now, &self.hostname, self.pid, is_process_alive)?;
+        let write_txn = self
+            .database
+            .begin_write()
+            .context("Failed to begin active lock write transaction")?;
 
-        // A path held by another guard of this same store is locked too.
-        // Guards release their rows by owner and path, so granting it twice would let one release unlock the other.
-        for key in &normalized_paths {
-            if let Some(existing) = query_lock(&tx, key)? {
-                tx.commit().context("Failed to commit stale-lock cleanup")?;
-                return Ok(AcquireOutcome::AlreadyLocked(existing));
+        let blocking = {
+            let mut table = write_txn
+                .open_table(ACTIVE_LOCKS_TABLE)
+                .context("Failed to open active_locks table")?;
+            prune_stale_locks(&mut table, now, &self.hostname, self.pid, is_process_alive)?;
+
+            // A path held by another guard of this same store is locked too.
+            // Guards release their rows by owner and path, so granting it twice would let one release unlock the other.
+            let mut existing_holder = None;
+            for key in &normalized_paths {
+                if let Some(existing) = table.get(key.as_str()).context("Failed to query active_locks")? {
+                    existing_holder = Some(existing.value());
+                    break;
+                }
             }
+
+            if existing_holder.is_none() {
+                for key in &normalized_paths {
+                    let info = self.build_lock_info(key, operation, now, expires_at);
+                    table
+                        .insert(key.as_str(), &info)
+                        .with_context(|| format!("Failed to acquire active lock for {key}"))?;
+                }
+            }
+            existing_holder
+        };
+
+        write_txn.commit().context("Failed to commit active lock transaction")?;
+
+        if let Some(existing) = blocking {
+            return Ok(AcquireOutcome::AlreadyLocked(existing));
         }
-
-        for key in &normalized_paths {
-            self.insert_lock_row(&tx, key, operation, now, expires_at)?;
-        }
-
-        tx.commit().context("Failed to commit active lock acquisition")?;
-
         Ok(AcquireOutcome::Acquired(self.guard_for(normalized_paths)))
     }
 
     /// Acquire each group of `paths_per_group` independently for `operation` in one transaction.
     ///
     /// A group is acquired only when none of its paths is locked,
-    /// including by an earlier group of the same call, so two groups never share a lock row.
-    /// The one returned guard holds every acquired row, with one heartbeat thread.
-    /// One [`Self::try_acquire`] call per group would open a connection,
+    /// including by an earlier group of the same call, so two groups never share a lock entry.
+    /// The one returned guard holds every acquired entry, with one heartbeat thread.
+    /// One [`Self::try_acquire`] call per group would run a separate write transaction,
     /// prune stale locks, and start a heartbeat thread for each group.
     ///
     /// # Errors
@@ -247,31 +281,43 @@ impl ActiveLockStore {
             });
         }
 
-        let mut connection = sqlite::open_at(&self.db_path)?;
         let now = unix_now_secs();
         let expires_at = now.saturating_add(self.ttl_secs);
-        let tx = sqlite::immediate_transaction(&mut connection)?;
-        prune_stale_locks(&tx, now, &self.hostname, self.pid, is_process_alive)?;
+        let write_txn = self
+            .database
+            .begin_write()
+            .context("Failed to begin batch active lock write transaction")?;
 
         let mut holders = Vec::with_capacity(groups.len());
         let mut acquired_keys = Vec::new();
-        for keys in groups {
-            let mut holder = None;
-            for key in &keys {
-                if let Some(existing) = query_lock(&tx, key)? {
-                    holder = Some(existing);
-                    break;
-                }
-            }
-            if holder.is_none() {
+        {
+            let mut table = write_txn
+                .open_table(ACTIVE_LOCKS_TABLE)
+                .context("Failed to open active_locks table")?;
+            prune_stale_locks(&mut table, now, &self.hostname, self.pid, is_process_alive)?;
+
+            for keys in groups {
+                let mut holder = None;
                 for key in &keys {
-                    self.insert_lock_row(&tx, key, operation, now, expires_at)?;
+                    if let Some(existing) = table.get(key.as_str()).context("Failed to query active_locks")? {
+                        holder = Some(existing.value());
+                        break;
+                    }
                 }
-                acquired_keys.extend(keys);
+                if holder.is_none() {
+                    for key in &keys {
+                        let info = self.build_lock_info(key, operation, now, expires_at);
+                        table
+                            .insert(key.as_str(), &info)
+                            .with_context(|| format!("Failed to acquire active lock for {key}"))?;
+                    }
+                    acquired_keys.extend(keys);
+                }
+                holders.push(holder);
             }
-            holders.push(holder);
         }
-        tx.commit().context("Failed to commit active lock acquisition")?;
+
+        write_txn.commit().context("Failed to commit active lock acquisition")?;
 
         Ok(BatchAcquire {
             guard: self.guard_for(acquired_keys),
@@ -297,37 +343,32 @@ impl ActiveLockStore {
             return Ok(None);
         }
 
-        let Some(connection) = sqlite::open_read_only_at(&self.db_path)? else {
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin read transaction for lock lookup")?;
+        let Some(table) = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE)? else {
             return Ok(None);
         };
-        if !sqlite::table_exists(&connection, "main", "active_locks")? {
-            return Ok(None);
-        }
 
         let now = unix_now_secs();
         for key in &keys {
-            if let Some(info) = query_lock(&connection, key)?
-                && info.owner_id != self.owner_id
-                && is_lock_live(&info, now, &self.hostname)
-            {
-                return Ok(Some(info));
+            if let Some(guard) = table.get(key.as_str()).context("Failed to query active_locks")? {
+                let info = guard.value();
+                if info.owner_id != self.owner_id && is_lock_live(&info, now, &self.hostname) {
+                    return Ok(Some(info));
+                }
             }
         }
         Ok(None)
     }
 
-    /// Release every lock row currently owned by this store (useful in signal handlers).
+    /// Release every lock entry currently owned by this store (useful in signal handlers).
     ///
     /// # Errors
     /// Returns an error if the database delete fails.
     pub fn release_all_owned(&self) -> Result<usize> {
-        let mut connection = sqlite::open_at(&self.db_path)?;
-        let tx = sqlite::immediate_transaction(&mut connection)?;
-        let deleted = tx
-            .execute("DELETE FROM active_locks WHERE owner_id = ?1", params![&self.owner_id])
-            .context("Failed to release owned active locks")?;
-        tx.commit().context("Failed to commit active lock release")?;
-        Ok(deleted)
+        release_owner_in_database(&self.database, &self.owner_id)
     }
 
     /// List all currently live locks in the database.
@@ -335,77 +376,46 @@ impl ActiveLockStore {
     /// # Errors
     /// Returns an error if querying the database fails.
     pub fn list_live_locks(&self) -> Result<Vec<LockInfo>> {
-        let Some(connection) = sqlite::open_read_only_at(&self.db_path)? else {
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin read transaction for listing locks")?;
+        let Some(table) = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE)? else {
             return Ok(Vec::new());
         };
-        if !sqlite::table_exists(&connection, "main", "active_locks")? {
-            return Ok(Vec::new());
-        }
         let now = unix_now_secs();
-        let mut statement = connection.prepare(
-            r"
-            SELECT canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
-            FROM active_locks
-            ORDER BY started_at ASC
-            ",
-        )?;
-        let mut rows = statement.query([])?;
         let mut locks = Vec::new();
-        while let Some(row) = rows.next()? {
-            let info = lock_info_from_row(row)?;
+        for entry in table.iter().context("Failed to iterate active_locks")? {
+            let (_key, value) = entry.context("Failed to read active_locks entry")?;
+            let info = value.value();
             if is_lock_live(&info, now, &self.hostname) {
                 locks.push(info);
             }
         }
+        locks.sort_by_key(|info| info.started_at);
         Ok(locks)
     }
 
-    /// Insert or take over the lock row of `key` for this owner.
-    fn insert_lock_row(
-        &self,
-        connection: &Connection,
-        key: &str,
-        operation: &str,
-        now: i64,
-        expires_at: i64,
-    ) -> Result<()> {
-        connection
-            .prepare_cached(
-                r"
-                INSERT INTO active_locks (
-                    canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(canonical_path) DO UPDATE SET
-                    owner_id = excluded.owner_id,
-                    tool = excluded.tool,
-                    operation = excluded.operation,
-                    pid = excluded.pid,
-                    hostname = excluded.hostname,
-                    heartbeat_at = excluded.heartbeat_at,
-                    expires_at = excluded.expires_at
-                ",
-            )?
-            .execute(params![
-                key,
-                &self.owner_id,
-                &self.tool,
-                operation,
-                i64::from(self.pid),
-                &self.hostname,
-                now,
-                now,
-                expires_at,
-            ])
-            .with_context(|| format!("Failed to acquire active lock for {key}"))?;
-        Ok(())
+    /// Construct a [`LockInfo`] owned by this store for `key`.
+    fn build_lock_info(&self, key: &str, operation: &str, now: i64, expires_at: i64) -> LockInfo {
+        LockInfo {
+            canonical_path: key.to_string(),
+            owner_id: self.owner_id.clone(),
+            tool: self.tool.clone(),
+            operation: operation.to_string(),
+            pid: self.pid,
+            hostname: self.hostname.clone(),
+            started_at: now,
+            heartbeat_at: now,
+            expires_at,
+        }
     }
 
-    /// Guard holding the committed rows of `locked_paths`, with a heartbeat thread when there are any.
+    /// Guard holding the committed entries of `locked_paths`, with a heartbeat thread when there are any.
     fn guard_for(&self, locked_paths: Vec<String>) -> FileLockGuard {
         if locked_paths.is_empty() {
             return FileLockGuard {
-                db_path: self.db_path.clone(),
+                database: Arc::clone(&self.database),
                 owner_id: self.owner_id.clone(),
                 locked_paths,
                 stop: Arc::new(HeartbeatStop {
@@ -421,14 +431,14 @@ impl ActiveLockStore {
             condvar: Condvar::new(),
         });
         let heartbeat_handle = spawn_heartbeat(
-            self.db_path.clone(),
+            Arc::clone(&self.database),
             self.owner_id.clone(),
             locked_paths.clone(),
             self.ttl_secs,
             Arc::clone(&stop),
         );
         FileLockGuard {
-            db_path: self.db_path.clone(),
+            database: Arc::clone(&self.database),
             owner_id: self.owner_id.clone(),
             locked_paths,
             stop,
@@ -438,34 +448,24 @@ impl ActiveLockStore {
     }
 }
 
-/// Ensure the `active_locks` table and indexes exist in `connection`.
+/// Ensure the `active_locks` table exists in `database`.
 ///
 /// # Errors
 /// Returns an error if the migration fails.
-pub fn ensure_schema(connection: &mut Connection) -> Result<()> {
-    sqlite::migrate_component(connection, COMPONENT_NAME, SCHEMA_VERSION, |tx, current_version| {
-        if current_version < 1 {
-            tx.execute_batch(
-                r"
-                CREATE TABLE IF NOT EXISTS active_locks (
-                    canonical_path TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    tool TEXT NOT NULL,
-                    operation TEXT NOT NULL,
-                    pid INTEGER NOT NULL,
-                    hostname TEXT NOT NULL,
-                    started_at INTEGER NOT NULL,
-                    heartbeat_at INTEGER NOT NULL,
-                    expires_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_active_locks_owner ON active_locks(owner_id);
-                CREATE INDEX IF NOT EXISTS idx_active_locks_expires ON active_locks(expires_at);
-                ",
-            )
-            .context("Failed to create active_locks table")?;
-        }
-        Ok(())
-    })
+pub fn ensure_schema(database: &Database) -> Result<()> {
+    store::migrate_component(
+        database,
+        COMPONENT_NAME,
+        SCHEMA_VERSION,
+        |write_txn, current_version| {
+            if current_version < 1 {
+                let _table = write_txn
+                    .open_table(ACTIVE_LOCKS_TABLE)
+                    .context("Failed to create active_locks table")?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Release every active lock owned by `owner_id` in the database at `db_path`.
@@ -478,29 +478,22 @@ pub fn release_owner_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
     if !db_path.is_file() {
         return Ok(0);
     }
-    let mut connection = sqlite::open_at(db_path)?;
-    if !sqlite::table_exists(&connection, "main", "active_locks")? {
-        return Ok(0);
-    }
-    let tx = sqlite::immediate_transaction(&mut connection)?;
-    let deleted = tx.execute("DELETE FROM active_locks WHERE owner_id = ?1", params![owner_id])?;
-    tx.commit()?;
-    Ok(deleted)
+    let database = store::open_at(db_path)?;
+    release_owner_in_database(&database, owner_id)
 }
 
-/// Check whether `path` is currently locked by any live process in the default `cli-tools.db`.
+/// Check whether `path` is currently locked by any live process in the default `cli-tools.redb`.
 ///
 /// Intended for read-mostly or lightweight callers that only want to skip actively locked files
 /// without holding a long-lived `ActiveLockStore`.
 #[must_use]
 pub fn is_path_locked_in_default_db(path: &Path) -> Option<LockInfo> {
-    let db_path = sqlite::database_path().ok()?;
-    let connection = sqlite::open_read_only_at(&db_path).ok()??;
-    if !sqlite::table_exists(&connection, "main", "active_locks").ok()? {
-        return None;
-    }
+    let db_path = store::database_path().ok()?;
+    let database = store::open_read_only_at(&db_path).ok()??;
+    let read_txn = database.begin_read().ok()?;
+    let table = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE).ok()??;
     let key = normalize_lock_path(path);
-    let info = query_lock(&connection, &key).ok()??;
+    let info = table.get(key.as_str()).ok()??.value();
     let now = unix_now_secs();
     let hostname = current_hostname();
     is_lock_live(&info, now, &hostname).then_some(info)
@@ -675,7 +668,7 @@ fn normalize_unique_lock_paths(paths: &[PathBuf]) -> Vec<String> {
 
 /// Spawn the background heartbeat refresher thread for a lock guard.
 fn spawn_heartbeat(
-    db_path: PathBuf,
+    database: Arc<Database>,
     owner_id: String,
     locked_paths: Vec<String>,
     ttl_secs: i64,
@@ -700,7 +693,7 @@ fn spawn_heartbeat(
                 Err(_) => break,
             }
             drop(stopped);
-            let _ = refresh_heartbeat(&db_path, &owner_id, &locked_paths, ttl_secs);
+            let _ = refresh_heartbeat(&database, &owner_id, &locked_paths, ttl_secs);
             stopped = match stop.mutex.lock() {
                 Ok(guard) => guard,
                 Err(_) => break,
@@ -709,102 +702,131 @@ fn spawn_heartbeat(
     })
 }
 
-/// Extend `heartbeat_at` and `expires_at` for all lock rows held by `owner_id`.
-fn refresh_heartbeat(db_path: &Path, owner_id: &str, locked_paths: &[String], ttl_secs: i64) -> Result<()> {
-    let mut connection = sqlite::open_at(db_path)?;
+/// Extend `heartbeat_at` and `expires_at` for all lock entries held by `owner_id`.
+fn refresh_heartbeat(database: &Database, owner_id: &str, locked_paths: &[String], ttl_secs: i64) -> Result<()> {
+    if locked_paths.is_empty() {
+        return Ok(());
+    }
     let now = unix_now_secs();
     let expires_at = now.saturating_add(ttl_secs);
-    let tx = sqlite::immediate_transaction(&mut connection)?;
-    for key in locked_paths {
-        tx.execute(
-            r"
-            UPDATE active_locks
-            SET heartbeat_at = ?1, expires_at = ?2
-            WHERE canonical_path = ?3 AND owner_id = ?4
-            ",
-            params![now, expires_at, key, owner_id],
-        )?;
+    let write_txn = database
+        .begin_write()
+        .context("Failed to begin heartbeat transaction")?;
+    {
+        let mut table = write_txn
+            .open_table(ACTIVE_LOCKS_TABLE)
+            .context("Failed to open active_locks table for heartbeat")?;
+        for key in locked_paths {
+            let updated = table
+                .get(key.as_str())
+                .context("Failed to read lock for heartbeat")?
+                .map(|guard| guard.value())
+                .filter(|info| info.owner_id == owner_id)
+                .map(|mut info| {
+                    info.heartbeat_at = now;
+                    info.expires_at = expires_at;
+                    info
+                });
+            if let Some(info) = updated {
+                table
+                    .insert(key.as_str(), &info)
+                    .context("Failed to refresh active lock heartbeat")?;
+            }
+        }
     }
-    tx.commit()?;
+    write_txn.commit().context("Failed to commit heartbeat refresh")?;
     Ok(())
 }
 
 /// Delete the specified locked paths owned by `owner_id`.
-fn release_paths_at(db_path: &Path, owner_id: &str, locked_paths: &[String]) -> Result<()> {
-    let mut connection = sqlite::open_at(db_path)?;
-    let tx = sqlite::immediate_transaction(&mut connection)?;
-    for key in locked_paths {
-        tx.execute(
-            "DELETE FROM active_locks WHERE canonical_path = ?1 AND owner_id = ?2",
-            params![key, owner_id],
-        )?;
+fn release_paths_in_database(database: &Database, owner_id: &str, locked_paths: &[String]) -> Result<()> {
+    if locked_paths.is_empty() {
+        return Ok(());
     }
-    tx.commit()?;
+    let write_txn = database
+        .begin_write()
+        .context("Failed to begin active lock release transaction")?;
+    {
+        let mut table = write_txn
+            .open_table(ACTIVE_LOCKS_TABLE)
+            .context("Failed to open active_locks table for release")?;
+        for key in locked_paths {
+            let owned = table
+                .get(key.as_str())
+                .context("Failed to inspect active lock during release")?
+                .is_some_and(|guard| guard.value().owner_id == owner_id);
+            if owned {
+                table
+                    .remove(key.as_str())
+                    .context("Failed to remove active lock during release")?;
+            }
+        }
+    }
+    write_txn.commit().context("Failed to commit active lock release")?;
     Ok(())
+}
+
+/// Delete every entry owned by `owner_id` inside `database`.
+fn release_owner_in_database(database: &Database, owner_id: &str) -> Result<usize> {
+    let write_txn = database
+        .begin_write()
+        .context("Failed to begin owner lock cleanup transaction")?;
+    let deleted = {
+        let mut table = write_txn
+            .open_table(ACTIVE_LOCKS_TABLE)
+            .context("Failed to open active_locks table")?;
+        let mut keys_to_remove = Vec::new();
+        for entry in table.iter().context("Failed to iterate active_locks")? {
+            let (key, value) = entry.context("Failed to read active_locks entry")?;
+            if value.value().owner_id == owner_id {
+                keys_to_remove.push(key.value().to_string());
+            }
+        }
+        let count = keys_to_remove.len();
+        for key in &keys_to_remove {
+            table.remove(key.as_str()).context("Failed to remove owned lock")?;
+        }
+        count
+    };
+    write_txn.commit().context("Failed to commit active lock release")?;
+    Ok(deleted)
 }
 
 /// Prune expired locks and locks whose same-host process ID is no longer alive.
 ///
-/// Rows of `own_pid` belong to the running process and are never checked.
-/// Every other process ID on this host is checked once with `is_alive`, however many rows it holds.
+/// Entries of `own_pid` belong to the running process and are never checked.
+/// Every other process ID on this host is checked once with `is_alive`, however many entries it holds.
 fn prune_stale_locks(
-    tx: &rusqlite::Transaction<'_>,
+    table: &mut Table<'_, &str, PostcardValue<LockInfo>>,
     now: i64,
     local_hostname: &str,
     own_pid: u32,
     is_alive: impl Fn(u32) -> bool,
 ) -> Result<()> {
-    tx.execute("DELETE FROM active_locks WHERE expires_at <= ?1", params![now])
-        .context("Failed to delete expired active locks")?;
+    let mut keys_to_delete = Vec::new();
+    let mut pid_liveness: HashMap<u32, bool> = HashMap::new();
 
-    let mut statement = tx.prepare("SELECT DISTINCT pid FROM active_locks WHERE hostname = ?1 AND pid != ?2")?;
-    let pids = statement
-        .query_map(params![local_hostname, i64::from(own_pid)], |row| row.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    drop(statement);
-
-    for stored_pid in pids {
-        let pid = u32::try_from(stored_pid).unwrap_or(0);
-        if !is_alive(pid) {
-            tx.execute(
-                "DELETE FROM active_locks WHERE hostname = ?1 AND pid = ?2",
-                params![local_hostname, stored_pid],
-            )?;
+    for entry in table.iter().context("Failed to scan active_locks for stale entries")? {
+        let (key, value) = entry.context("Failed to read active_locks entry")?;
+        let info = value.value();
+        if info.expires_at <= now {
+            keys_to_delete.push(key.value().to_string());
+            continue;
+        }
+        if info.hostname == local_hostname && info.pid != own_pid {
+            let alive = *pid_liveness.entry(info.pid).or_insert_with(|| is_alive(info.pid));
+            if !alive {
+                keys_to_delete.push(key.value().to_string());
+            }
         }
     }
+
+    for key in &keys_to_delete {
+        table
+            .remove(key.as_str())
+            .context("Failed to delete stale active lock")?;
+    }
     Ok(())
-}
-
-/// Query a single lock row by canonical path key.
-fn query_lock(connection: &Connection, canonical_path: &str) -> Result<Option<LockInfo>> {
-    connection
-        .query_row(
-            r"
-            SELECT canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
-            FROM active_locks
-            WHERE canonical_path = ?1
-            ",
-            params![canonical_path],
-            lock_info_from_row,
-        )
-        .optional()
-        .context("Failed to query active_locks")
-}
-
-/// Decode a [`LockInfo`] from a SQLite row.
-fn lock_info_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LockInfo> {
-    let pid_i64: i64 = row.get(4)?;
-    Ok(LockInfo {
-        canonical_path: row.get(0)?,
-        owner_id: row.get(1)?,
-        tool: row.get(2)?,
-        operation: row.get(3)?,
-        pid: u32::try_from(pid_i64).unwrap_or(0),
-        hostname: row.get(5)?,
-        started_at: row.get(6)?,
-        heartbeat_at: row.get(7)?,
-        expires_at: row.get(8)?,
-    })
 }
 
 /// Return whether `info` has not expired and, on the local host, belongs to a live PID.
@@ -873,13 +895,14 @@ mod test_process_liveness {
 
 #[cfg(test)]
 mod test_active_locks {
-    use super::*;
     use tempfile::TempDir;
+
+    use super::*;
 
     #[test]
     fn acquires_blocks_second_owner_and_releases_on_drop() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let file = dir.path().join("video.mp4");
         std::fs::write(&file, b"video").unwrap();
 
@@ -908,7 +931,7 @@ mod test_active_locks {
     #[test]
     fn guards_of_one_store_exclude_each_other() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let shared = dir.path().join("shared.mp4");
         let other = dir.path().join("other.jpg");
         std::fs::write(&shared, b"video").unwrap();
@@ -934,7 +957,7 @@ mod test_active_locks {
     #[test]
     fn reclaims_stale_expired_and_dead_pid_locks() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let file = dir.path().join("clip.mkv");
         std::fs::write(&file, b"clip").unwrap();
 
@@ -942,18 +965,29 @@ mod test_active_locks {
         let key = normalize_lock_path(&file);
 
         // Insert a stale lock whose PID cannot exist and whose TTL has expired.
-        let conn = sqlite::open_at(&db_path).unwrap();
-        conn.execute(
-            r"
-            INSERT INTO active_locks (
-                canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
-            )
-            VALUES (?1, 'dead:999999:1', 'vconvert', 'convert', 999999, ?2, 1, 1, 2)
-            ",
-            params![key, current_hostname()],
-        )
-        .unwrap();
-        drop(conn);
+        let database = store::open_at(&db_path).unwrap();
+        let write_txn = database.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            table
+                .insert(
+                    key.as_str(),
+                    &LockInfo {
+                        canonical_path: key.clone(),
+                        owner_id: "dead:999999:1".to_string(),
+                        tool: "vconvert".to_string(),
+                        operation: "convert".to_string(),
+                        pid: 999_999,
+                        hostname: current_hostname(),
+                        started_at: 1,
+                        heartbeat_at: 1,
+                        expires_at: 2,
+                    },
+                )
+                .unwrap();
+        }
+        write_txn.commit().unwrap();
+        drop(database);
 
         assert!(store.is_locked_by_other(&file).unwrap().is_none());
         let outcome = store.try_acquire(&[file], "convert").unwrap();
@@ -963,7 +997,7 @@ mod test_active_locks {
     #[test]
     fn multi_threaded_workers_acquire_disjoint_locks_safely() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let file = dir.path().join("shared.mkv");
         std::fs::write(&file, b"data").unwrap();
 
@@ -1001,7 +1035,7 @@ mod test_active_locks {
     #[test]
     fn release_owner_in_db_clears_active_locks_for_owner() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let file = dir.path().join("video.mp4");
         std::fs::write(&file, b"data").unwrap();
 
@@ -1028,8 +1062,9 @@ mod test_lock_path_normalization {
     #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt;
 
-    use super::*;
     use tempfile::TempDir;
+
+    use super::*;
 
     #[test]
     fn bare_and_dot_relative_paths_match_absolute_lock_key() {
@@ -1045,7 +1080,7 @@ mod test_lock_path_normalization {
         assert_eq!(bare_key, normalize_lock_path(&absolute));
 
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let owner_one = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
         let owner_two = ActiveLockStore::open_at(db_path, "vres").unwrap();
 
@@ -1091,7 +1126,7 @@ mod test_lock_path_normalization {
             normalize_lock_path(&lower_uncreated)
         );
 
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let converter = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
         let scanner = ActiveLockStore::open_at(db_path, "vres").unwrap();
 
@@ -1127,7 +1162,7 @@ mod test_lock_path_normalization {
         assert_ne!(first_key, percent_key);
         assert_ne!(second_key, percent_key);
 
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let owner_one = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
         let owner_two = ActiveLockStore::open_at(db_path, "vres").unwrap();
 
@@ -1178,13 +1213,14 @@ mod test_lock_path_normalization {
 
 #[cfg(test)]
 mod test_locks_mutation_gaps {
-    use super::*;
     use tempfile::TempDir;
+
+    use super::*;
 
     #[test]
     fn guard_paths_explicit_release_ttl_clamping_live_listing_and_release_all() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("locks.db");
+        let db_path = dir.path().join("locks.redb");
         let file_a = dir.path().join("a.mp4");
         let file_b = dir.path().join("b.mp4");
 
@@ -1206,7 +1242,7 @@ mod test_locks_mutation_gaps {
         assert_eq!(guard.locked_paths().len(), 2);
         assert_eq!(store.list_live_locks().unwrap().len(), 2);
 
-        // Explicit release drops rows immediately before Drop runs.
+        // Explicit release drops entries immediately before Drop runs.
         guard.release();
         assert_eq!(store.list_live_locks().unwrap().len(), 0);
 
@@ -1222,32 +1258,37 @@ mod test_locks_mutation_gaps {
     #[test]
     fn heartbeat_refresh_remote_host_liveness_and_time_helpers_work() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("hb.db");
+        let db_path = dir.path().join("hb.redb");
         let target = dir.path().join("clip.mp4");
 
         assert!(unix_now_secs() > 1_700_000_000);
         let host = current_hostname();
         assert_ne!(host, "");
 
-        let store = ActiveLockStore::open_at(db_path.clone(), "tool")
-            .unwrap()
-            .with_ttl_secs(10);
+        let store = ActiveLockStore::open_at(db_path, "tool").unwrap().with_ttl_secs(10);
         let AcquireOutcome::Acquired(guard) = store.try_acquire(std::slice::from_ref(&target), "convert").unwrap()
         else {
             panic!("expected lock");
         };
         let key = normalize_lock_path(&target);
         let old_now = unix_now_secs() - 500;
-        let conn = sqlite::open_at(&db_path).unwrap();
-        conn.execute(
-            "UPDATE active_locks SET heartbeat_at = ?1, expires_at = ?2 WHERE canonical_path = ?3",
-            rusqlite::params![old_now, old_now + 10, key],
-        )
-        .unwrap();
+        let write_txn = store.database.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            let mut info = table.get(key.as_str()).unwrap().unwrap().value();
+            info.heartbeat_at = old_now;
+            info.expires_at = old_now + 10;
+            table.insert(key.as_str(), &info).unwrap();
+        }
+        write_txn.commit().unwrap();
 
-        refresh_heartbeat(&db_path, store.owner_id(), guard.locked_paths(), 120).unwrap();
-        let refreshed = query_lock(&conn, &key).unwrap().unwrap();
+        refresh_heartbeat(&store.database, store.owner_id(), guard.locked_paths(), 120).unwrap();
+        let read_txn = store.database.begin_read().unwrap();
+        let table = read_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+        let refreshed = table.get(key.as_str()).unwrap().unwrap().value();
         assert!(refreshed.expires_at > unix_now_secs());
+        drop(table);
+        drop(read_txn);
         drop(guard);
 
         // A lock owned by another host stays live while unexpired even if its PID is dead locally.
@@ -1270,40 +1311,52 @@ mod test_locks_mutation_gaps {
 mod test_batch_locks {
     use std::cell::RefCell;
 
-    use super::*;
     use tempfile::TempDir;
 
-    /// Insert an unexpired lock row for `pid` on this host that no store owns.
-    fn insert_foreign_row(connection: &Connection, key: &str, pid: i64) {
-        connection
-            .execute(
-                r"
-                INSERT INTO active_locks (
-                    canonical_path, owner_id, tool, operation, pid, hostname, started_at, heartbeat_at, expires_at
+    use super::*;
+
+    /// Insert an unexpired lock entry for `pid` on this host that no store owns.
+    fn insert_foreign_entry(database: &Database, key: &str, pid: u32) {
+        let write_txn = database.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            table
+                .insert(
+                    key,
+                    &LockInfo {
+                        canonical_path: key.to_string(),
+                        owner_id: "other".to_string(),
+                        tool: "vconvert".to_string(),
+                        operation: "convert".to_string(),
+                        pid,
+                        hostname: current_hostname(),
+                        started_at: 1,
+                        heartbeat_at: 1,
+                        expires_at: unix_now_secs() + 600,
+                    },
                 )
-                VALUES (?1, 'other', 'vconvert', 'convert', ?2, ?3, 1, 1, ?4)
-                ",
-                params![key, pid, current_hostname(), unix_now_secs() + 600],
-            )
-            .unwrap();
+                .unwrap();
+        }
+        write_txn.commit().unwrap();
     }
 
-    /// Lock keys stored for the local host, sorted.
-    fn stored_keys(connection: &Connection) -> Vec<String> {
-        let mut statement = connection
-            .prepare("SELECT canonical_path FROM active_locks ORDER BY canonical_path")
-            .unwrap();
-        statement
-            .query_map([], |row| row.get(0))
+    /// Lock keys stored in `database`, sorted.
+    fn stored_keys(database: &Database) -> Vec<String> {
+        let read_txn = database.begin_read().unwrap();
+        let table = read_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+        let mut keys: Vec<String> = table
+            .iter()
             .unwrap()
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .unwrap()
+            .map(|entry| entry.unwrap().0.value().to_string())
+            .collect();
+        keys.sort();
+        keys
     }
 
     #[test]
     fn batch_acquires_free_groups_and_reports_locked_ones() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let [first, busy, last, target] =
             ["first.mkv", "busy.mkv", "last.mkv", "target.mkv"].map(|name| dir.path().join(name));
         let other_tool = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
@@ -1349,7 +1402,7 @@ mod test_batch_locks {
     #[test]
     fn batch_of_empty_groups_acquires_nothing() {
         let dir = TempDir::new().unwrap();
-        let store = ActiveLockStore::open_at(dir.path().join("cli-tools.db"), "dirmove").unwrap();
+        let store = ActiveLockStore::open_at(dir.path().join("cli-tools.redb"), "dirmove").unwrap();
 
         let batch = store.try_acquire_each(&[Vec::new(), Vec::new()], "move").unwrap();
 
@@ -1365,32 +1418,34 @@ mod test_batch_locks {
     #[test]
     fn pruning_checks_each_other_process_once_and_never_the_own_process() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
-        let _store = ActiveLockStore::open_at(db_path.clone(), "dirmove").unwrap();
+        let db_path = dir.path().join("cli-tools.redb");
+        let store = ActiveLockStore::open_at(db_path, "dirmove").unwrap();
         let own_pid = std::process::id();
-        let mut connection = sqlite::open_at(&db_path).unwrap();
         for (key, pid) in [
-            ("own-a", i64::from(own_pid)),
-            ("own-b", i64::from(own_pid)),
+            ("own-a", own_pid),
+            ("own-b", own_pid),
             ("dead-a", 777_777),
             ("dead-b", 777_777),
             ("alive", 888_888),
         ] {
-            insert_foreign_row(&connection, key, pid);
+            insert_foreign_entry(&store.database, key, pid);
         }
         let checked = RefCell::new(Vec::new());
 
-        let tx = sqlite::immediate_transaction(&mut connection).unwrap();
-        prune_stale_locks(&tx, unix_now_secs(), &current_hostname(), own_pid, |pid| {
-            checked.borrow_mut().push(pid);
-            pid == 888_888
-        })
-        .unwrap();
-        tx.commit().unwrap();
+        let write_txn = store.database.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            prune_stale_locks(&mut table, unix_now_secs(), &current_hostname(), own_pid, |pid| {
+                checked.borrow_mut().push(pid);
+                pid == 888_888
+            })
+            .unwrap();
+        }
+        write_txn.commit().unwrap();
 
         let mut checked = checked.into_inner();
         checked.sort_unstable();
         assert_eq!(checked, [777_777, 888_888]);
-        assert_eq!(stored_keys(&connection), ["alive", "own-a", "own-b"]);
+        assert_eq!(stored_keys(&store.database), ["alive", "own-a", "own-b"]);
     }
 }

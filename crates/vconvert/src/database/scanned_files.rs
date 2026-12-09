@@ -1,49 +1,22 @@
-//! Scanned file and hash cache operations for `vconvert` on the unified `cli-tools.db`.
+//! Scanned file and hash cache operations for `vconvert` on the unified `cli-tools.redb`.
 //!
-//! Stores ffprobe results by path, size, and nanosecond modification timestamp so later scans
-//! and sibling media tools (`dupefind`, `vstats`, `vres`, `thumbs`) reuse cached metadata
-//! without re-running ffprobe.
+//! Stores ffprobe results in the shared `scanned_files` and `file_hashes` `redb` tables
+//! so later scans and sibling media tools (`dupefind`, `vstats`, `vres`, `thumbs`)
+//! reuse cached metadata without re-running ffprobe.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cli_tools_db::sqlite;
-use cli_tools_media::scan_cache::is_definitively_missing;
+use cli_tools_db::store;
+use cli_tools_media::scan_cache::{
+    FILE_HASHES_TABLE, PENDING_FILES_TABLE, SCANNED_FILES_TABLE, ScannedFileRecord, is_definitively_missing,
+};
 use rayon::prelude::*;
-#[cfg(test)]
-use rusqlite::OptionalExtension;
-use rusqlite::params;
+use redb::ReadableTable;
 
 use super::{Database, file_modified_time_ns, unix_now_secs};
 use crate::types::VideoInfo;
-
-/// Upsert of one scanned file row from a probe result.
-///
-/// The coded size is recorded as unknown and the rotation as none,
-/// since the stored width and height are already the displayed size.
-const UPSERT_SCANNED_FILE_SQL: &str = r"
-    INSERT INTO scanned_files (
-        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-        coded_width, coded_height, rotation, frames_per_second, bit_depth,
-        scanned_time, modified_time_ns
-    )
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9, ?10, ?11)
-    ON CONFLICT(full_path) DO UPDATE SET
-        size_bytes = excluded.size_bytes,
-        codec = excluded.codec,
-        bitrate_kbps = excluded.bitrate_kbps,
-        duration = excluded.duration,
-        width = excluded.width,
-        height = excluded.height,
-        coded_width = excluded.coded_width,
-        coded_height = excluded.coded_height,
-        rotation = excluded.rotation,
-        frames_per_second = excluded.frames_per_second,
-        bit_depth = excluded.bit_depth,
-        scanned_time = excluded.scanned_time,
-        modified_time_ns = excluded.modified_time_ns
-";
 
 impl Database {
     /// Insert or update a single scanned file cache entry.
@@ -59,32 +32,29 @@ impl Database {
         };
         let now = unix_now_secs();
         let modified_time_ns = file_modified_time_ns(path);
+        let record = scanned_record_from_video_info(info, now, modified_time_ns);
 
-        self.connection
-            .execute(
-                UPSERT_SCANNED_FILE_SQL,
-                params![
-                    path_str,
-                    info.size_bytes as i64,
-                    info.codec,
-                    info.bitrate_kbps as i64,
-                    info.duration,
-                    info.width,
-                    info.height,
-                    info.frames_per_second,
-                    i64::from(info.bit_depth),
-                    now,
-                    modified_time_ns,
-                ],
-            )
-            .context("Failed to upsert scanned file")?;
-
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin scanned file write transaction")?;
+        {
+            let mut table = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            table
+                .insert(path_str, &record)
+                .context("Failed to upsert scanned file")?;
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit scanned file write transaction")?;
         Ok(())
     }
 
-    /// Insert or update multiple scanned file cache entries in a single `IMMEDIATE` transaction.
+    /// Insert or update multiple scanned file cache entries in a single write transaction.
     ///
-    /// All filesystem `stat()` calls run before taking the `SQLite` write lock.
+    /// All filesystem `stat()` calls run before taking the write transaction.
     ///
     /// # Errors
     /// Returns an error if the transaction cannot be started or committed.
@@ -107,33 +77,28 @@ impl Database {
         }
 
         let now = unix_now_secs();
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin scanned files batch transaction")?;
         let mut count = 0;
 
-        let mut upsert = transaction
-            .prepare(UPSERT_SCANNED_FILE_SQL)
-            .context("Failed to upsert scanned file")?;
-        for (path_str, info, modified_time_ns) in prepared {
-            upsert
-                .execute(params![
-                    path_str,
-                    info.size_bytes as i64,
-                    info.codec,
-                    info.bitrate_kbps as i64,
-                    info.duration,
-                    info.width,
-                    info.height,
-                    info.frames_per_second,
-                    i64::from(info.bit_depth),
-                    now,
-                    modified_time_ns,
-                ])
-                .context("Failed to upsert scanned file")?;
-            count += 1;
+        {
+            let mut table = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            for (path_str, info, modified_time_ns) in prepared {
+                let record = scanned_record_from_video_info(info, now, modified_time_ns);
+                table
+                    .insert(path_str, &record)
+                    .context("Failed to upsert scanned file")?;
+                count += 1;
+            }
         }
-        drop(upsert);
 
-        transaction.commit()?;
+        write_txn
+            .commit()
+            .context("Failed to commit scanned files batch transaction")?;
         Ok(count)
     }
 
@@ -148,17 +113,61 @@ impl Database {
         if old_str == new_str {
             return Ok(());
         }
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        for table in ["scanned_files", "file_hashes", "pending_files"] {
-            if sqlite::table_exists(&tx, "main", table)? {
-                tx.execute(&format!("DELETE FROM {table} WHERE full_path = ?1"), params![new_str])?;
-                tx.execute(
-                    &format!("UPDATE {table} SET full_path = ?1 WHERE full_path = ?2"),
-                    params![new_str, old_str],
-                )?;
+
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin move_cached_path transaction")?;
+        {
+            let mut scanned = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            let _ = scanned
+                .remove(new_str)
+                .context("Failed to clear target scanned entry")?;
+            let moved_scanned = scanned
+                .remove(old_str)
+                .context("Failed to remove source scanned entry")?
+                .map(|guard| guard.value());
+            if let Some(record) = moved_scanned {
+                scanned
+                    .insert(new_str, &record)
+                    .context("Failed to insert moved scanned entry")?;
+            }
+
+            let mut hashes = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+            let _ = hashes.remove(new_str).context("Failed to clear target hash entry")?;
+            let moved_hash = hashes
+                .remove(old_str)
+                .context("Failed to remove source hash entry")?
+                .map(|guard| guard.value());
+            if let Some(record) = moved_hash {
+                hashes
+                    .insert(new_str, &record)
+                    .context("Failed to insert moved hash entry")?;
+            }
+
+            let mut pending = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let _ = pending
+                .remove(new_str)
+                .context("Failed to clear target pending entry")?;
+            let moved_pending = pending
+                .remove(old_str)
+                .context("Failed to remove source pending entry")?
+                .map(|guard| guard.value().to_vec());
+            if let Some(bytes) = moved_pending {
+                pending
+                    .insert(new_str, bytes.as_slice())
+                    .context("Failed to insert moved pending entry")?;
             }
         }
-        tx.commit()?;
+        write_txn
+            .commit()
+            .context("Failed to commit move_cached_path transaction")?;
         Ok(())
     }
 
@@ -170,14 +179,24 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(());
         };
-        if sqlite::table_exists(&self.connection, "main", "scanned_files")? {
-            self.connection
-                .execute("DELETE FROM scanned_files WHERE full_path = ?1", params![path_str])?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin remove_cached_path transaction")?;
+        {
+            let mut scanned = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            let _ = scanned.remove(path_str).context("Failed to remove scanned file")?;
+
+            let mut hashes = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+            let _ = hashes.remove(path_str).context("Failed to remove file hash")?;
         }
-        if sqlite::table_exists(&self.connection, "main", "file_hashes")? {
-            self.connection
-                .execute("DELETE FROM file_hashes WHERE full_path = ?1", params![path_str])?;
-        }
+        write_txn
+            .commit()
+            .context("Failed to commit remove_cached_path transaction")?;
         Ok(())
     }
 
@@ -187,34 +206,21 @@ impl Database {
     /// Returns an error if the database operation fails.
     #[cfg(test)]
     pub fn find_scanned_file(&self, path: &Path, size_bytes: u64) -> Result<Option<VideoInfo>> {
-        let path_str = path.to_string_lossy();
-
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, bit_depth
-            FROM scanned_files
-            WHERE full_path = ?1 AND size_bytes = ?2
-            ",
-        )?;
-
-        let info = statement
-            .query_row(params![path_str, size_bytes as i64], |row| {
-                Ok(VideoInfo {
-                    codec: row.get(0)?,
-                    bitrate_kbps: row.get::<_, i64>(1)? as u64,
-                    size_bytes: row.get::<_, i64>(2)? as u64,
-                    duration: row.get(3)?,
-                    width: row.get::<_, i64>(4)? as u32,
-                    height: row.get::<_, i64>(5)? as u32,
-                    frames_per_second: row.get(6)?,
-                    bit_depth: row.get::<_, i64>(7)? as u8,
-                    warning: None,
-                })
-            })
-            .optional()
-            .context("Failed to query scanned file")?;
-
-        Ok(info)
+        let Some(path_str) = path.to_str() else {
+            return Ok(None);
+        };
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
+            return Ok(None);
+        };
+        let Some(guard) = table.get(path_str).context("Failed to query scanned file")? else {
+            return Ok(None);
+        };
+        let record = guard.value();
+        if record.size_bytes != size_bytes {
+            return Ok(None);
+        }
+        Ok(Some(video_info_from_scanned_record(&record)))
     }
 
     /// Load all scanned file cache entries into a `HashMap` keyed by full path.
@@ -222,34 +228,17 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_all_scanned_files(&self) -> Result<HashMap<String, VideoInfo>> {
-        if !sqlite::table_exists(&self.connection, "main", "scanned_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(HashMap::new());
-        }
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT full_path, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, bit_depth
-            FROM scanned_files
-            ",
-        )?;
+        };
 
-        let mut rows = statement.query([])?;
         let mut entries = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let info = VideoInfo {
-                codec: row.get(1)?,
-                bitrate_kbps: row.get::<_, i64>(2)? as u64,
-                size_bytes: row.get::<_, i64>(3)? as u64,
-                duration: row.get(4)?,
-                width: row.get::<_, i64>(5)? as u32,
-                height: row.get::<_, i64>(6)? as u32,
-                frames_per_second: row.get(7)?,
-                bit_depth: row.get::<_, i64>(8)? as u8,
-                warning: None,
-            };
-            entries.insert(path, info);
+        for entry in table.iter().context("Failed to iterate scanned_files")? {
+            let (key, value) = entry.context("Failed to read scanned_files entry")?;
+            let record = value.value();
+            entries.insert(key.value().to_owned(), video_info_from_scanned_record(&record));
         }
-
         Ok(entries)
     }
 
@@ -258,35 +247,21 @@ impl Database {
     /// # Errors
     /// Returns an error if the database query fails.
     pub(crate) fn get_all_scanned_files_with_mtime(&self) -> Result<HashMap<String, (VideoInfo, i64)>> {
-        if !sqlite::table_exists(&self.connection, "main", "scanned_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(HashMap::new());
-        }
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT full_path, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, bit_depth, modified_time_ns
-            FROM scanned_files
-            ",
-        )?;
+        };
 
-        let mut rows = statement.query([])?;
         let mut entries = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let info = VideoInfo {
-                codec: row.get(1)?,
-                bitrate_kbps: row.get::<_, i64>(2)? as u64,
-                size_bytes: row.get::<_, i64>(3)? as u64,
-                duration: row.get(4)?,
-                width: row.get::<_, i64>(5)? as u32,
-                height: row.get::<_, i64>(6)? as u32,
-                frames_per_second: row.get(7)?,
-                bit_depth: row.get::<_, i64>(8)? as u8,
-                warning: None,
-            };
-            let modified_time_ns: i64 = row.get(9)?;
-            entries.insert(path, (info, modified_time_ns));
+        for entry in table.iter().context("Failed to iterate scanned_files")? {
+            let (key, value) = entry.context("Failed to read scanned_files entry")?;
+            let record = value.value();
+            let modified_time_ns = record.modified_time_ns;
+            entries.insert(
+                key.value().to_owned(),
+                (video_info_from_scanned_record(&record), modified_time_ns),
+            );
         }
-
         Ok(entries)
     }
 
@@ -298,7 +273,36 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn remove_missing_scanned_files(&mut self) -> Result<usize> {
-        self.remove_missing_cache_table("scanned_files")
+        let all_paths = self.collect_table_paths(SCANNED_FILES_TABLE)?;
+        let missing_paths = find_missing_paths(&all_paths);
+        if missing_paths.is_empty() {
+            return Ok(0);
+        }
+
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin remove_missing_scanned_files transaction")?;
+        let mut removed = 0usize;
+        {
+            let mut table = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            for path in &missing_paths {
+                if let Some(path_str) = path.to_str()
+                    && table
+                        .remove(path_str)
+                        .context("Failed to remove missing scanned file")?
+                        .is_some()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit remove_missing_scanned_files transaction")?;
+        Ok(removed)
     }
 
     /// Remove `file_hashes` entries for files confirmed missing on mounted volumes.
@@ -306,7 +310,36 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn remove_missing_file_hashes(&mut self) -> Result<usize> {
-        self.remove_missing_cache_table("file_hashes")
+        let all_paths = self.collect_table_paths(FILE_HASHES_TABLE)?;
+        let missing_paths = find_missing_paths(&all_paths);
+        if missing_paths.is_empty() {
+            return Ok(0);
+        }
+
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin remove_missing_file_hashes transaction")?;
+        let mut removed = 0usize;
+        {
+            let mut table = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+            for path in &missing_paths {
+                if let Some(path_str) = path.to_str()
+                    && table
+                        .remove(path_str)
+                        .context("Failed to remove missing file hash")?
+                        .is_some()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit remove_missing_file_hashes transaction")?;
+        Ok(removed)
     }
 
     /// Return the total number of entries in the scanned files cache.
@@ -314,13 +347,11 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn scanned_file_count(&self) -> Result<u64> {
-        if !sqlite::table_exists(&self.connection, "main", "scanned_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(0);
-        }
-        let count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM scanned_files", [], |row| row.get(0))?;
-        Ok(u64::try_from(count).unwrap_or(0))
+        };
+        Ok(table.iter().context("Failed to iterate scanned_files")?.count() as u64)
     }
 
     /// Return the total number of entries in the shared file hashes cache.
@@ -328,65 +359,80 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn file_hash_count(&self) -> Result<u64> {
-        if !sqlite::table_exists(&self.connection, "main", "file_hashes")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
             return Ok(0);
-        }
-        let count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM file_hashes", [], |row| row.get(0))?;
-        Ok(u64::try_from(count).unwrap_or(0))
-    }
-
-    /// Prune definitively missing file rows from a cache table keyed by `full_path`.
-    fn remove_missing_cache_table(&mut self, table_name: &str) -> Result<usize> {
-        if !sqlite::table_exists(&self.connection, "main", table_name)? {
-            return Ok(0);
-        }
-        let all_paths: Vec<PathBuf> = {
-            let mut statement = self
-                .connection
-                .prepare(&format!("SELECT full_path FROM {table_name}"))?;
-            let mut rows = statement.query([])?;
-            let mut collected = Vec::new();
-            while let Some(row) = rows.next()? {
-                collected.push(PathBuf::from(row.get::<_, String>(0)?));
-            }
-            collected
         };
-
-        if all_paths.is_empty() {
-            return Ok(0);
-        }
-
-        let drive_groups = group_paths_by_drive(&all_paths);
-        let missing_paths: Vec<PathBuf> = drive_groups
-            .into_par_iter()
-            .flat_map(|(_drive, paths)| {
-                paths
-                    .into_iter()
-                    .filter(|path| is_definitively_missing(path))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        if missing_paths.is_empty() {
-            return Ok(0);
-        }
-
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        let delete_sql = format!("DELETE FROM {table_name} WHERE full_path = ?1");
-        let mut removed = 0usize;
-        let mut delete = transaction.prepare(&delete_sql)?;
-        for path in &missing_paths {
-            if let Some(path_str) = path.to_str() {
-                removed += delete.execute(params![path_str])?;
-            }
-        }
-        drop(delete);
-        transaction.commit()?;
-
-        Ok(removed)
+        Ok(table.iter().context("Failed to iterate file_hashes")?.count() as u64)
     }
+
+    /// Collect all path keys from a string-keyed `redb` table.
+    fn collect_table_paths<V: redb::Value + 'static>(
+        &self,
+        definition: redb::TableDefinition<'_, &str, V>,
+    ) -> Result<Vec<PathBuf>> {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, definition)? else {
+            return Ok(Vec::new());
+        };
+        let mut paths = Vec::new();
+        for entry in table.iter().context("Failed to iterate cache table keys")? {
+            let (key, _) = entry.context("Failed to read cache table key")?;
+            paths.push(PathBuf::from(key.value()));
+        }
+        Ok(paths)
+    }
+}
+
+/// Convert `vconvert`'s [`VideoInfo`] into a shared [`ScannedFileRecord`].
+fn scanned_record_from_video_info(info: &VideoInfo, scanned_time: i64, modified_time_ns: i64) -> ScannedFileRecord {
+    ScannedFileRecord {
+        size_bytes: info.size_bytes,
+        codec: info.codec.clone(),
+        bitrate_kbps: info.bitrate_kbps,
+        duration: info.duration,
+        width: info.width,
+        height: info.height,
+        coded_width: 0,
+        coded_height: 0,
+        rotation: 0,
+        frames_per_second: info.frames_per_second,
+        bit_depth: info.bit_depth,
+        scanned_time,
+        modified_time_ns,
+    }
+}
+
+/// Convert a shared [`ScannedFileRecord`] into `vconvert`'s [`VideoInfo`].
+fn video_info_from_scanned_record(record: &ScannedFileRecord) -> VideoInfo {
+    VideoInfo {
+        codec: record.codec.clone(),
+        bitrate_kbps: record.bitrate_kbps,
+        size_bytes: record.size_bytes,
+        duration: record.duration,
+        width: record.width,
+        height: record.height,
+        frames_per_second: record.frames_per_second,
+        bit_depth: record.bit_depth,
+        warning: None,
+    }
+}
+
+/// Filter `all_paths` in parallel per drive root to those confirmed missing on mounted volumes.
+fn find_missing_paths(all_paths: &[PathBuf]) -> Vec<PathBuf> {
+    if all_paths.is_empty() {
+        return Vec::new();
+    }
+    let drive_groups = group_paths_by_drive(all_paths);
+    drive_groups
+        .into_par_iter()
+        .flat_map(|(_drive, paths)| {
+            paths
+                .into_iter()
+                .filter(|path| is_definitively_missing(path))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Extract a drive or mount-point key from a path for grouping.
@@ -527,12 +573,14 @@ mod test_group_paths_by_drive {
 
 #[cfg(test)]
 mod test_scanned_files_mutation_gaps {
+    use cli_tools_media::scan_cache::FileHashRecord;
+
     use super::*;
 
     #[test]
     fn cache_move_remove_and_file_hash_cleanup_work() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("cache.db");
+        let db_path = dir.path().join("cache.redb");
         let mut db = Database::open_at(&db_path).unwrap();
 
         let existing = dir.path().join("keep.mp4");
@@ -562,28 +610,27 @@ mod test_scanned_files_mutation_gaps {
 
         // Seed file_hashes directly and verify file_hash_count and remove_missing_file_hashes.
         assert_eq!(db.file_hash_count().unwrap(), 0);
-        db.connection
-            .execute(
-                "CREATE TABLE IF NOT EXISTS file_hashes (
-                    full_path TEXT PRIMARY KEY,
-                    size_bytes INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL,
-                    blake3_hash TEXT NOT NULL,
-                    hashed_time INTEGER NOT NULL
-                )",
-                [],
-            )
-            .unwrap();
         let missing_one = dir.path().join("gone1.mp4");
         let missing_two = dir.path().join("gone2.mp4");
-        for path in [&existing, &missing_one, &missing_two] {
-            db.connection
-                .execute(
-                    "INSERT INTO file_hashes (full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time)
-                     VALUES (?1, 4, 1, 'deadbeef', 1)",
-                    [path.to_string_lossy().as_ref()],
-                )
-                .unwrap();
+        {
+            let write_txn = db.require_writable().unwrap().begin_write().unwrap();
+            {
+                let mut hashes = write_txn.open_table(FILE_HASHES_TABLE).unwrap();
+                for path in [&existing, &missing_one, &missing_two] {
+                    hashes
+                        .insert(
+                            path.to_str().unwrap(),
+                            &FileHashRecord {
+                                size_bytes: 4,
+                                modified_time_ns: 1,
+                                blake3_hash: "deadbeef".to_string(),
+                                hashed_time: 1,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            write_txn.commit().unwrap();
         }
         assert_eq!(db.file_hash_count().unwrap(), 3);
         assert_eq!(db.remove_missing_file_hashes().unwrap(), 2);

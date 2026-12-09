@@ -1,69 +1,52 @@
-//! `SQLite` database operations for video convert.
+//! `redb` database operations for video convert.
 //!
-//! Stores pending files that need conversion, remuxing, or subtitle processing.
+//! Stores pending files that need conversion, remuxing, or subtitle processing in `cli-tools.redb`.
 //! The scanned file cache lives in the `scanned_files` submodule.
-
-#![expect(
-    clippy::cast_possible_wrap,
-    reason = "SQLite stores sizes and timestamps as i64, which they fit"
-)]
 
 mod scanned_files;
 
+use std::cmp::Reverse;
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+#[cfg(feature = "legacy-sqlite-import")]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use cli_tools_db::sqlite;
-use cli_tools_media::scan_cache::{ensure_schema as ensure_media_cache_schema, mount_root_is_available};
-use rayon::prelude::*;
-use rusqlite::{Connection, OptionalExtension, params};
-
-use crate::bitrate_limit::{
-    HD_720_MAX_HEIGHT, HD_1080_MAX_HEIGHT, HIGH_FRAME_RATE_THRESHOLD, MinimumBitrate, ResolutionTier,
+#[cfg(feature = "legacy-sqlite-import")]
+use cli_tools_db::legacy_sqlite;
+use cli_tools_db::store;
+use cli_tools_media::scan_cache::{
+    PENDING_FILES_TABLE, ensure_schema as ensure_media_cache_schema, mount_root_is_available,
 };
+use rayon::prelude::*;
+use redb::{
+    Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::bitrate_limit::{MinimumBitrate, equivalent_height};
 use crate::options::SortOrder;
 use crate::types::VideoInfo;
 
 /// Schema migration component name for `pending_files`.
 const PENDING_COMPONENT: &str = "vconvert_pending";
 /// Current schema version for `pending_files`.
-const PENDING_SCHEMA_VERSION: i64 = 2;
-/// Legacy database filename imported on first migration into `cli-tools.db`.
+const PENDING_SCHEMA_VERSION: u64 = 1;
+/// Legacy database filename imported on first migration into `cli-tools.redb`.
+#[cfg(feature = "legacy-sqlite-import")]
 const LEGACY_VCONVERT_DB: &str = "vconvert.db";
-/// Upsert of one pending file row, keyed by its full path.
-const UPSERT_PENDING_FILE_SQL: &str = r"
-    INSERT INTO pending_files (
-        full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-        frames_per_second, bit_depth, action, movie_mode, created_time,
-        modified_time, modified_time_ns, disk_size_bytes
-    )
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-    ON CONFLICT(full_path) DO UPDATE SET
-        extension = excluded.extension,
-        codec = excluded.codec,
-        bitrate_kbps = excluded.bitrate_kbps,
-        size_bytes = excluded.size_bytes,
-        duration = excluded.duration,
-        width = excluded.width,
-        height = excluded.height,
-        frames_per_second = excluded.frames_per_second,
-        bit_depth = excluded.bit_depth,
-        action = excluded.action,
-        movie_mode = excluded.movie_mode,
-        modified_time = excluded.modified_time,
-        modified_time_ns = excluded.modified_time_ns,
-        disk_size_bytes = excluded.disk_size_bytes
-";
-/// Delete of one pending file row by its id.
-const DELETE_PENDING_FILE_BY_ID_SQL: &str = "DELETE FROM pending_files WHERE id = ?1";
 
-/// SQL expression computing the same equivalent height as `bitrate_limit::equivalent_height`.
-const SQL_EQUIVALENT_HEIGHT: &str = "MAX(MIN(width, height), MAX(width, height) * 9 / 16)";
+/// Metadata table storing monotonic counters for `pending_files`.
+const PENDING_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("vconvert_pending_meta");
+/// Metadata key for the next generated pending file ID.
+const NEXT_ID_KEY: &str = "next_id";
 
-/// Database wrapper for pending file and shared scan cache operations on `cli-tools.db`.
+/// Database wrapper for pending file and shared scan cache operations on `cli-tools.redb`.
 pub struct Database {
-    connection: Connection,
+    backend: DatabaseBackend,
     db_path: Option<PathBuf>,
 }
 
@@ -101,7 +84,7 @@ pub struct PendingFile {
     /// Unix timestamp (seconds) when the current lease was taken or refreshed.
     pub claimed_at: Option<i64>,
     /// When the entry was added to the database.
-    #[allow(dead_code, reason = "the column is stored and read back but not used")]
+    #[allow(dead_code, reason = "the field is stored and read back but not used")]
     pub created_time: i64,
     /// File modification time in whole seconds since the Unix epoch, if recorded.
     pub modified_time: Option<i64>,
@@ -175,7 +158,7 @@ pub struct PendingFileFilter {
     pub sort: Option<SortOrder>,
 }
 
-/// Pre-stat entry ready to write inside an `IMMEDIATE` transaction.
+/// Pre-stat entry ready to write inside a write transaction.
 struct PreparedPendingEntry<'a> {
     path_str: &'a str,
     extension: String,
@@ -186,8 +169,31 @@ struct PreparedPendingEntry<'a> {
     disk_size_bytes: Option<u64>,
 }
 
+/// Persisted `postcard` representation of one `pending_files` entry (keyed by `full_path`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPendingFile {
+    id: i64,
+    extension: String,
+    codec: String,
+    bitrate_kbps: u64,
+    size_bytes: u64,
+    duration: f64,
+    width: u32,
+    height: u32,
+    frames_per_second: f64,
+    bit_depth: u8,
+    action: PendingAction,
+    movie_mode: bool,
+    claimed_by: Option<String>,
+    claimed_at: Option<i64>,
+    created_time: i64,
+    modified_time: Option<i64>,
+    modified_time_ns: i64,
+    disk_size_bytes: Option<u64>,
+}
+
 /// Action type for a pending file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingAction {
     /// File needs full conversion to HEVC.
     Convert,
@@ -210,13 +216,19 @@ pub enum PendingDiskState {
     Current(std::fs::Metadata),
 }
 
+/// Underlying `redb` handle for read-write or read-only access.
+enum DatabaseBackend {
+    ReadWrite(RedbDatabase),
+    ReadOnly(ReadOnlyDatabase),
+}
+
 impl Database {
-    /// Open or create the unified `cli-tools.db` database at the default path.
+    /// Open or create the unified `cli-tools.redb` database at the default path.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_default() -> Result<Self> {
-        let path = sqlite::database_path()?;
+        let path = store::database_path()?;
         Self::open_at(&path)
     }
 
@@ -225,18 +237,18 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let connection = sqlite::open_at(path)?;
-        let legacy = if path.file_name().and_then(|name| name.to_str()) == Some(sqlite::DATABASE_FILENAME) {
-            sqlite::legacy_database_path(path, LEGACY_VCONVERT_DB)
-        } else {
-            None
-        };
-        let mut database = Self {
-            connection,
+        let database = store::open_at(path)?;
+        #[cfg(feature = "legacy-sqlite-import")]
+        let legacy_paths =
+            legacy_sqlite::legacy_candidates(path, &[store::LEGACY_DATABASE_FILENAME, LEGACY_VCONVERT_DB]);
+        #[cfg(not(feature = "legacy-sqlite-import"))]
+        let legacy_paths: Vec<PathBuf> = Vec::new();
+        let instance = Self {
+            backend: DatabaseBackend::ReadWrite(database),
             db_path: Some(path.to_path_buf()),
         };
-        database.initialize_with_legacy(legacy.as_deref())?;
-        Ok(database)
+        instance.initialize_with_legacy(&legacy_paths)?;
+        Ok(instance)
     }
 
     /// Open an empty in-memory database, for tests and for runs that keep no state.
@@ -244,13 +256,13 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be created.
     pub fn open_in_memory() -> Result<Self> {
-        let connection = sqlite::open_in_memory()?;
-        let mut database = Self {
-            connection,
+        let database = store::open_in_memory()?;
+        let instance = Self {
+            backend: DatabaseBackend::ReadWrite(database),
             db_path: None,
         };
-        database.initialize_with_legacy(None)?;
-        Ok(database)
+        instance.initialize_with_legacy(&[])?;
+        Ok(instance)
     }
 
     /// Open the default unified database in read-only mode, returning `Ok(None)` if it does not exist yet.
@@ -258,7 +270,7 @@ impl Database {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
+        let path = store::database_path()?;
         Self::open_read_only_at(&path)
     }
 
@@ -267,11 +279,11 @@ impl Database {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
+        let Some(database) = store::open_read_only_at(path)? else {
             return Ok(None);
         };
         Ok(Some(Self {
-            connection,
+            backend: DatabaseBackend::ReadOnly(database),
             db_path: Some(path.to_path_buf()),
         }))
     }
@@ -313,35 +325,37 @@ impl Database {
         };
         let now = unix_now_secs();
         let (modified_time, modified_time_ns, disk_size_bytes) = read_file_disk_metadata(path);
+        let entry = PreparedPendingEntry {
+            path_str,
+            extension: extension.to_lowercase(),
+            info,
+            action,
+            modified_time,
+            modified_time_ns,
+            disk_size_bytes,
+        };
 
-        self.connection
-            .execute(
-                UPSERT_PENDING_FILE_SQL,
-                params![
-                    path_str,
-                    extension.to_lowercase(),
-                    info.codec,
-                    info.bitrate_kbps as i64,
-                    info.size_bytes as i64,
-                    info.duration,
-                    info.width,
-                    info.height,
-                    info.frames_per_second,
-                    i64::from(info.bit_depth),
-                    action.as_str(),
-                    i64::from(movie_mode),
-                    now,
-                    modified_time,
-                    modified_time_ns,
-                    disk_size_bytes.map(|size| size as i64),
-                ],
-            )
-            .context("Failed to insert pending file")?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin pending file write transaction")?;
+        let row_id = {
+            let mut pending_table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let mut meta_table = write_txn
+                .open_table(PENDING_META_TABLE)
+                .context("Failed to open vconvert_pending_meta table")?;
+            upsert_pending_in_tables(&mut pending_table, &mut meta_table, &entry, movie_mode, now)?
+        };
+        write_txn
+            .commit()
+            .context("Failed to commit pending file write transaction")?;
 
-        Ok(self.connection.last_insert_rowid())
+        Ok(row_id)
     }
 
-    /// Insert or update multiple pending files in a single `IMMEDIATE` transaction.
+    /// Insert or update multiple pending files in a single write transaction.
     ///
     /// All filesystem metadata reads happen before opening the write transaction.
     ///
@@ -354,7 +368,7 @@ impl Database {
         self.batch_upsert_pending_files_with_mode(entries, false)
     }
 
-    /// Insert or update multiple pending files with explicit movie-mode state in a single `IMMEDIATE` transaction.
+    /// Insert or update multiple pending files with explicit movie-mode state in a single write transaction.
     ///
     /// # Errors
     /// Returns an error if the transaction cannot be started or committed.
@@ -367,7 +381,7 @@ impl Database {
             return Ok(0);
         }
 
-        // Collect all filesystem stat calls in parallel before taking the SQLite write lock.
+        // Collect all filesystem stat calls in parallel before taking the write transaction.
         // The collected entries keep the input order.
         let prepared: Vec<PreparedPendingEntry<'_>> = entries
             .par_iter()
@@ -391,39 +405,29 @@ impl Database {
         }
 
         let now = unix_now_secs();
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin pending files batch transaction")?;
         let mut count = 0;
 
-        let mut upsert = transaction
-            .prepare(UPSERT_PENDING_FILE_SQL)
-            .context("Failed to insert pending file")?;
-        for entry in prepared {
-            let entry_movie_mode = movie_mode || entry.action == PendingAction::SubtitleMux;
-            upsert
-                .execute(params![
-                    entry.path_str,
-                    entry.extension,
-                    entry.info.codec,
-                    entry.info.bitrate_kbps as i64,
-                    entry.info.size_bytes as i64,
-                    entry.info.duration,
-                    entry.info.width,
-                    entry.info.height,
-                    entry.info.frames_per_second,
-                    i64::from(entry.info.bit_depth),
-                    entry.action.as_str(),
-                    i64::from(entry_movie_mode),
-                    now,
-                    entry.modified_time,
-                    entry.modified_time_ns,
-                    entry.disk_size_bytes.map(|size| size as i64),
-                ])
-                .context("Failed to insert pending file")?;
-            count += 1;
+        {
+            let mut pending_table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let mut meta_table = write_txn
+                .open_table(PENDING_META_TABLE)
+                .context("Failed to open vconvert_pending_meta table")?;
+            for entry in &prepared {
+                let entry_movie_mode = movie_mode || entry.action == PendingAction::SubtitleMux;
+                let _ = upsert_pending_in_tables(&mut pending_table, &mut meta_table, entry, entry_movie_mode, now)?;
+                count += 1;
+            }
         }
-        drop(upsert);
 
-        transaction.commit()?;
+        write_txn
+            .commit()
+            .context("Failed to commit pending files batch transaction")?;
         Ok(count)
     }
 
@@ -440,18 +444,42 @@ impl Database {
         };
         let now = unix_now_secs();
         let stale_before = now.saturating_sub(lease_ttl_secs);
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        let updated = tx.execute(
-            r"
-            UPDATE pending_files
-            SET claimed_by = ?1, claimed_at = ?2
-            WHERE full_path = ?3
-              AND (claimed_by IS NULL OR claimed_by = ?1 OR COALESCE(claimed_at, 0) <= ?4)
-            ",
-            params![owner_id, now, path_str, stale_before],
-        )?;
-        tx.commit()?;
-        Ok(updated > 0)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin claim_pending_file transaction")?;
+        let claimed = {
+            let mut table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let existing = table
+                .get(path_str)
+                .context("Failed to read pending file for claim")?
+                .map(|guard| decode_pending(guard.value()))
+                .transpose()?;
+            if let Some(mut record) = existing {
+                let can_claim = record.claimed_by.is_none()
+                    || record.claimed_by.as_deref() == Some(owner_id)
+                    || record.claimed_at.unwrap_or(0) <= stale_before;
+                if can_claim {
+                    record.claimed_by = Some(owner_id.to_owned());
+                    record.claimed_at = Some(now);
+                    let encoded = encode_pending(&record)?;
+                    table
+                        .insert(path_str, encoded.as_slice())
+                        .context("Failed to persist pending file claim")?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        write_txn
+            .commit()
+            .context("Failed to commit claim_pending_file transaction")?;
+        Ok(claimed)
     }
 
     /// Release a pending-file claim owned by `owner_id`.
@@ -462,12 +490,33 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(());
         };
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        tx.execute(
-            "UPDATE pending_files SET claimed_by = NULL, claimed_at = NULL WHERE full_path = ?1 AND claimed_by = ?2",
-            params![path_str, owner_id],
-        )?;
-        tx.commit()?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin release_pending_claim transaction")?;
+        {
+            let mut table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let existing = table
+                .get(path_str)
+                .context("Failed to read pending file for claim release")?
+                .map(|guard| decode_pending(guard.value()))
+                .transpose()?;
+            if let Some(mut record) = existing
+                && record.claimed_by.as_deref() == Some(owner_id)
+            {
+                record.claimed_by = None;
+                record.claimed_at = None;
+                let encoded = encode_pending(&record)?;
+                table
+                    .insert(path_str, encoded.as_slice())
+                    .context("Failed to persist claim release")?;
+            }
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit release_pending_claim transaction")?;
         Ok(())
     }
 
@@ -476,13 +525,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the update fails.
     pub fn release_all_pending_claims(&mut self, owner_id: &str) -> Result<usize> {
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        let count = tx.execute(
-            "UPDATE pending_files SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ?1",
-            params![owner_id],
-        )?;
-        tx.commit()?;
-        Ok(count)
+        release_claims_in_database(self.require_writable()?, owner_id)
     }
 
     /// Get pending files with optional filtering.
@@ -490,51 +533,19 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_pending_files(&self, filter: &PendingFileFilter) -> Result<Vec<PendingFile>> {
-        if !sqlite::table_exists(&self.connection, "main", "pending_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
-        }
-        let (where_clause, params_vec) = build_pending_where_clause(filter);
-
-        let has_post_filters =
-            !filter.include.is_empty() || !filter.exclude.is_empty() || !filter.path_prefixes.is_empty();
-        let limit_clause = if has_post_filters {
-            String::new()
-        } else {
-            filter.limit.map_or_default(|limit| format!("LIMIT {limit}"))
         };
 
-        let order_clause = filter.sort.map_or_else(
-            || "ORDER BY action, size_bytes DESC".to_string(),
-            |sort| format!("ORDER BY {}", sort.sql_order_clause()),
-        );
-
-        let sql = format!(
-            r"
-            SELECT id, full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                   frames_per_second, bit_depth, action, movie_mode, claimed_by, claimed_at,
-                   created_time, modified_time, modified_time_ns, disk_size_bytes
-            FROM pending_files
-            {where_clause}
-            {order_clause}
-            {limit_clause}
-            "
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(std::convert::AsRef::as_ref).collect();
-        let rows = statement.query_map(params_refs.as_slice(), row_to_pending_file)?;
-
-        let mut files = rows
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to query pending files")?;
-
-        if !filter.path_prefixes.is_empty() {
-            files.retain(|file| {
-                filter
-                    .path_prefixes
-                    .iter()
-                    .any(|prefix| file.full_path.starts_with(prefix))
-            });
+        let mut files = Vec::new();
+        for entry in table.iter().context("Failed to iterate pending_files")? {
+            let (key, value) = entry.context("Failed to read pending_files entry")?;
+            let record = decode_pending(value.value())?;
+            let pending = stored_to_pending_file(key.value(), record);
+            if matches_pending_filter(&pending, filter) {
+                files.push(pending);
+            }
         }
 
         if !filter.include.is_empty() || !filter.exclude.is_empty() {
@@ -551,7 +562,9 @@ impl Database {
             }
         }
 
-        if has_post_filters && let Some(limit) = filter.limit {
+        sort_pending_files(&mut files, filter.sort);
+
+        if let Some(limit) = filter.limit {
             files.truncate(limit);
         }
 
@@ -563,29 +576,18 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_pending_file(&self, path: &Path) -> Result<Option<PendingFile>> {
-        if !sqlite::table_exists(&self.connection, "main", "pending_files")? {
-            return Ok(None);
-        }
         let Some(path_str) = path.to_str() else {
             return Ok(None);
         };
-
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                   frames_per_second, bit_depth, action, movie_mode, claimed_by, claimed_at,
-                   created_time, modified_time, modified_time_ns, disk_size_bytes
-            FROM pending_files
-            WHERE full_path = ?1
-            ",
-        )?;
-
-        let file = statement
-            .query_row(params![path_str], row_to_pending_file)
-            .optional()
-            .context("Failed to query pending file")?;
-
-        Ok(file)
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
+            return Ok(None);
+        };
+        let Some(guard) = table.get(path_str).context("Failed to query pending file")? else {
+            return Ok(None);
+        };
+        let record = decode_pending(guard.value())?;
+        Ok(Some(stored_to_pending_file(path_str, record)))
     }
 
     /// Remove a pending file by path.
@@ -598,13 +600,23 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(false);
         };
-
-        let rows_affected = self
-            .connection
-            .execute("DELETE FROM pending_files WHERE full_path = ?1", params![path_str])
-            .context("Failed to remove pending file")?;
-
-        Ok(rows_affected > 0)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin remove_pending_file transaction")?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            table
+                .remove(path_str)
+                .context("Failed to remove pending file")?
+                .is_some()
+        };
+        write_txn
+            .commit()
+            .context("Failed to commit remove_pending_file transaction")?;
+        Ok(removed)
     }
 
     /// Remove a pending file by ID.
@@ -614,51 +626,100 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn remove_pending_file_by_id(&self, id: i64) -> Result<bool> {
-        let rows_affected = self
-            .connection
-            .execute(DELETE_PENDING_FILE_BY_ID_SQL, params![id])
-            .context("Failed to remove pending file")?;
-
-        Ok(rows_affected > 0)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin remove_pending_file_by_id transaction")?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let matching_key = {
+                let mut found = None;
+                for entry in table.iter().context("Failed to iterate pending_files")? {
+                    let (key, value) = entry.context("Failed to read pending_files entry")?;
+                    let record = decode_pending(value.value())?;
+                    if record.id == id {
+                        found = Some(key.value().to_owned());
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some(key) = matching_key {
+                table
+                    .remove(key.as_str())
+                    .context("Failed to remove pending file by id")?
+                    .is_some()
+            } else {
+                false
+            }
+        };
+        write_txn
+            .commit()
+            .context("Failed to commit remove_pending_file_by_id transaction")?;
+        Ok(removed)
     }
 
     /// Remove the pending rows of files that are missing from a mounted volume or changed since their scan.
     ///
     /// Every row is loaded once and its disk state read with one metadata call per file,
-    /// in parallel and outside the `SQLite` write transaction.
+    /// in parallel and outside the write transaction.
     /// Paths on offline or unmounted drives are kept.
-    /// The stale rows are then deleted in one transaction with one prepared statement.
+    /// The stale rows are then deleted in one write transaction.
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn remove_stale_pending_files(&mut self) -> Result<StalePendingCounts> {
         let files = self.get_pending_files(&PendingFileFilter::default())?;
-        let disk_states: Vec<(i64, PendingDiskState)> =
-            files.par_iter().map(|file| (file.id, file.disk_state())).collect();
-        let mut missing_ids = Vec::new();
-        let mut changed_ids = Vec::new();
-        for (id, state) in disk_states {
+        let disk_states: Vec<(String, PendingDiskState)> = files
+            .par_iter()
+            .filter_map(|file| Some((file.full_path.to_str()?.to_owned(), file.disk_state())))
+            .collect();
+        let mut missing_paths = Vec::new();
+        let mut changed_paths = Vec::new();
+        for (path, state) in disk_states {
             match state {
-                PendingDiskState::Missing => missing_ids.push(id),
-                PendingDiskState::Changed => changed_ids.push(id),
+                PendingDiskState::Missing => missing_paths.push(path),
+                PendingDiskState::Changed => changed_paths.push(path),
                 PendingDiskState::Unavailable | PendingDiskState::Current(_) => {}
             }
         }
-        if missing_ids.is_empty() && changed_ids.is_empty() {
+        if missing_paths.is_empty() && changed_paths.is_empty() {
             return Ok(StalePendingCounts::default());
         }
 
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin remove_stale_pending_files transaction")?;
         let mut counts = StalePendingCounts::default();
-        let mut delete = transaction.prepare(DELETE_PENDING_FILE_BY_ID_SQL)?;
-        for id in &missing_ids {
-            counts.missing += delete.execute(params![id])?;
+        {
+            let mut table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            for path in &missing_paths {
+                if table
+                    .remove(path.as_str())
+                    .context("Failed to remove missing pending file")?
+                    .is_some()
+                {
+                    counts.missing += 1;
+                }
+            }
+            for path in &changed_paths {
+                if table
+                    .remove(path.as_str())
+                    .context("Failed to remove changed pending file")?
+                    .is_some()
+                {
+                    counts.changed += 1;
+                }
+            }
         }
-        for id in &changed_ids {
-            counts.changed += delete.execute(params![id])?;
-        }
-        drop(delete);
-        transaction.commit()?;
+        write_txn
+            .commit()
+            .context("Failed to commit remove_stale_pending_files transaction")?;
         Ok(counts)
     }
 
@@ -669,12 +730,32 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn clear(&self) -> Result<usize> {
-        let rows_affected = self
-            .connection
-            .execute("DELETE FROM pending_files", [])
-            .context("Failed to clear pending files")?;
-
-        Ok(rows_affected)
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin clear pending_files transaction")?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            let keys: Vec<String> = table
+                .iter()
+                .context("Failed to iterate pending_files")?
+                .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("Failed to collect pending_files keys")?;
+            let count = keys.len();
+            for key in keys {
+                let _ = table
+                    .remove(key.as_str())
+                    .context("Failed to remove pending_files key")?;
+            }
+            count
+        };
+        write_txn
+            .commit()
+            .context("Failed to commit clear pending_files transaction")?;
+        Ok(removed)
     }
 
     /// Get statistics about the database contents.
@@ -683,31 +764,20 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn get_stats(&self) -> Result<DatabaseStats> {
         let mut stats = DatabaseStats::default();
-        if !sqlite::table_exists(&self.connection, "main", "pending_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(stats);
-        }
+        };
 
-        // Get total count and size
-        let mut statement = self
-            .connection
-            .prepare("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM pending_files")?;
-        let (total_files, total_size): (i64, i64) = statement.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        stats.total_files = total_files as u64;
-        stats.total_size = total_size as u64;
-
-        // Get counts by action
-        let mut statement = self
-            .connection
-            .prepare("SELECT action, COUNT(*) FROM pending_files GROUP BY action")?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
-
-        for row in rows {
-            let (action, count) = row?;
-            match action.as_str() {
-                "convert" => stats.convert_count = count as u64,
-                "remux" => stats.remux_count = count as u64,
-                "subtitle_mux" => stats.subtitle_mux_count = count as u64,
-                _ => {}
+        for entry in table.iter().context("Failed to iterate pending_files")? {
+            let (_, value) = entry.context("Failed to read pending_files entry")?;
+            let record = decode_pending(value.value())?;
+            stats.total_files += 1;
+            stats.total_size += record.size_bytes;
+            match record.action {
+                PendingAction::Convert => stats.convert_count += 1,
+                PendingAction::Remux => stats.remux_count += 1,
+                PendingAction::SubtitleMux => stats.subtitle_mux_count += 1,
             }
         }
 
@@ -719,30 +789,33 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_extension_stats(&self) -> Result<Vec<ExtensionStats>> {
-        if !sqlite::table_exists(&self.connection, "main", "pending_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
+        };
+
+        let mut by_extension: HashMap<String, (u64, u64)> = HashMap::new();
+        for entry in table.iter().context("Failed to iterate pending_files")? {
+            let (_, value) = entry.context("Failed to read pending_files entry")?;
+            let record = decode_pending(value.value())?;
+            let totals = by_extension.entry(record.extension).or_insert((0, 0));
+            totals.0 += 1;
+            totals.1 += record.size_bytes;
         }
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT extension, COUNT(*), COALESCE(SUM(size_bytes), 0)
-            FROM pending_files
-            GROUP BY extension
-            ORDER BY COUNT(*) DESC
-            ",
-        )?;
 
-        let rows = statement.query_map([], |row| {
-            Ok(ExtensionStats {
-                extension: row.get(0)?,
-                count: row.get::<_, i64>(1)? as u64,
-                total_size: row.get::<_, i64>(2)? as u64,
+        let mut stats: Vec<ExtensionStats> = by_extension
+            .into_iter()
+            .map(|(extension, (count, total_size))| ExtensionStats {
+                extension,
+                count,
+                total_size,
             })
-        })?;
-
-        let stats = rows
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to query extension stats")?;
-
+            .collect();
+        stats.sort_by(|left, right| {
+            Reverse(left.count)
+                .cmp(&Reverse(right.count))
+                .then_with(|| left.extension.cmp(&right.extension))
+        });
         Ok(stats)
     }
 
@@ -752,26 +825,41 @@ impl Database {
     /// Returns an error if the database operation fails.
     #[cfg(test)]
     pub fn get_extensions(&self) -> Result<Vec<String>> {
-        if !sqlite::table_exists(&self.connection, "main", "pending_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
+        };
+
+        let mut extensions = BTreeSet::new();
+        for entry in table.iter().context("Failed to iterate pending_files")? {
+            let (_, value) = entry.context("Failed to read pending_files entry")?;
+            let record = decode_pending(value.value())?;
+            extensions.insert(record.extension);
         }
-        let mut statement = self
-            .connection
-            .prepare("SELECT DISTINCT extension FROM pending_files ORDER BY extension")?;
+        Ok(extensions.into_iter().collect())
+    }
 
-        let rows = statement.query_map([], |row| row.get(0))?;
+    /// Begin a read transaction against the underlying database.
+    pub(super) fn begin_read(&self) -> Result<ReadTransaction> {
+        match &self.backend {
+            DatabaseBackend::ReadWrite(database) => database.begin_read(),
+            DatabaseBackend::ReadOnly(database) => database.begin_read(),
+        }
+        .context("Failed to begin read transaction on vconvert database")
+    }
 
-        let extensions = rows
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to query extensions")?;
-
-        Ok(extensions)
+    /// Return a writable database reference or an error if opened read-only.
+    pub(super) fn require_writable(&self) -> Result<&RedbDatabase> {
+        match &self.backend {
+            DatabaseBackend::ReadWrite(database) => Ok(database),
+            DatabaseBackend::ReadOnly(_) => anyhow::bail!("vconvert database was opened read-only"),
+        }
     }
 
     /// Get the database path for display purposes.
     #[must_use]
     pub fn path() -> PathBuf {
-        sqlite::database_path().unwrap_or_else(|_| PathBuf::from(sqlite::DATABASE_FILENAME))
+        store::database_path().unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
     }
 
     /// Release every pending-file claim owned by `owner_id` in the database at `db_path`.
@@ -784,119 +872,55 @@ impl Database {
         if !db_path.is_file() {
             return Ok(0);
         }
-        let mut connection = sqlite::open_at(db_path)?;
-        if !sqlite::table_exists(&connection, "main", "pending_files")? {
-            return Ok(0);
-        }
-        let tx = sqlite::immediate_transaction(&mut connection)?;
-        let count = tx.execute(
-            "UPDATE pending_files SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ?1",
-            params![owner_id],
-        )?;
-        tx.commit()?;
-        Ok(count)
+        let database = store::open_at(db_path)?;
+        release_claims_in_database(&database, owner_id)
     }
 
-    /// Initialize shared media cache, active locks, and `pending_files` schemas via versioned migrations.
+    /// Initialize shared media cache and `pending_files` schemas via versioned migrations.
     ///
     /// Legacy `pending_files` rows are imported inside the initial migration transaction
     /// so a failed import rolls back cleanly instead of recording the schema version as initialized.
-    fn initialize_with_legacy(&mut self, legacy_vconvert_db: Option<&Path>) -> Result<()> {
-        cli_tools_db::locks::ensure_schema(&mut self.connection)?;
-        ensure_media_cache_schema(&mut self.connection, legacy_vconvert_db)?;
+    fn initialize_with_legacy(&self, legacy_paths: &[PathBuf]) -> Result<()> {
+        let database = self.require_writable()?;
+        ensure_media_cache_schema(database, legacy_paths)?;
 
-        let initial_version = sqlite::current_component_version(&self.connection, PENDING_COMPONENT)?;
-        if initial_version >= PENDING_SCHEMA_VERSION {
-            return Ok(());
-        }
-
-        let attached_legacy = if initial_version == 0
-            && let Some(legacy_path) = legacy_vconvert_db
-            && let Some(legacy_str) = legacy_path.to_str()
-        {
-            self.connection
-                .execute("ATTACH DATABASE ?1 AS legacy", params![legacy_str])
-                .with_context(|| format!("Failed to attach legacy database {}", legacy_path.display()))?;
-            true
-        } else {
-            false
-        };
-
-        let migration_result = sqlite::migrate_component(
-            &mut self.connection,
+        store::migrate_component(
+            database,
             PENDING_COMPONENT,
             PENDING_SCHEMA_VERSION,
-            |tx, current_version| {
+            |write_txn, current_version| {
                 if current_version < 1 {
-                    tx.execute_batch(
-                        r"
-                        CREATE TABLE IF NOT EXISTS pending_files (
-                            id INTEGER PRIMARY KEY,
-                            full_path TEXT NOT NULL UNIQUE,
-                            extension TEXT NOT NULL,
-                            codec TEXT NOT NULL,
-                            bitrate_kbps INTEGER NOT NULL,
-                            size_bytes INTEGER NOT NULL,
-                            duration REAL NOT NULL,
-                            width INTEGER NOT NULL,
-                            height INTEGER NOT NULL,
-                            frames_per_second REAL NOT NULL,
-                            bit_depth INTEGER NOT NULL DEFAULT 0,
-                            action TEXT NOT NULL,
-                            movie_mode INTEGER NOT NULL DEFAULT 0,
-                            claimed_by TEXT,
-                            claimed_at INTEGER,
-                            created_time INTEGER NOT NULL,
-                            modified_time INTEGER,
-                            modified_time_ns INTEGER NOT NULL DEFAULT 0,
-                            disk_size_bytes INTEGER
-                        );
-
-                        CREATE INDEX IF NOT EXISTS idx_pending_action ON pending_files(action);
-                        CREATE INDEX IF NOT EXISTS idx_pending_extension ON pending_files(extension);
-                        CREATE INDEX IF NOT EXISTS idx_pending_bitrate ON pending_files(bitrate_kbps);
-                        CREATE INDEX IF NOT EXISTS idx_pending_duration ON pending_files(duration);
-                        ",
-                    )
-                    .context("Failed to create pending_files table")?;
-                }
-                if current_version < 2 {
-                    sqlite::add_column_if_missing(tx, "pending_files", "bit_depth", "INTEGER NOT NULL DEFAULT 0")?;
-                    sqlite::add_column_if_missing(
-                        tx,
-                        "pending_files",
-                        "modified_time_ns",
-                        "INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                    sqlite::add_column_if_missing(tx, "pending_files", "disk_size_bytes", "INTEGER")?;
-                    sqlite::add_column_if_missing(tx, "pending_files", "movie_mode", "INTEGER NOT NULL DEFAULT 0")?;
-                    sqlite::add_column_if_missing(tx, "pending_files", "claimed_by", "TEXT")?;
-                    sqlite::add_column_if_missing(tx, "pending_files", "claimed_at", "INTEGER")?;
-                    if attached_legacy && current_version == 0 {
-                        import_attached_legacy_pending_files(tx)?;
+                    #[cfg(feature = "legacy-sqlite-import")]
+                    {
+                        let mut pending = write_txn
+                            .open_table(PENDING_FILES_TABLE)
+                            .context("Failed to create pending_files table")?;
+                        let mut meta = write_txn
+                            .open_table(PENDING_META_TABLE)
+                            .context("Failed to create vconvert_pending_meta table")?;
+                        for legacy_path in legacy_paths {
+                            import_legacy_pending_files(legacy_path, &mut pending, &mut meta)?;
+                        }
                     }
-                    tx.execute_batch(
-                        "DELETE FROM pending_files WHERE frames_per_second < 1.0 OR frames_per_second > 240.0;",
-                    )
-                    .context("Failed to prune invalid fps rows from pending_files")?;
+                    #[cfg(not(feature = "legacy-sqlite-import"))]
+                    {
+                        let _ = legacy_paths;
+                        let _ = write_txn
+                            .open_table(PENDING_FILES_TABLE)
+                            .context("Failed to create pending_files table")?;
+                        let _ = write_txn
+                            .open_table(PENDING_META_TABLE)
+                            .context("Failed to create vconvert_pending_meta table")?;
+                    }
                 }
                 Ok(())
             },
-        );
-
-        if attached_legacy {
-            let detach_result = self.connection.execute("DETACH DATABASE legacy", []);
-            migration_result?;
-            detach_result.context("Failed to detach legacy database")?;
-            return Ok(());
-        }
-
-        migration_result
+        )
     }
 
     #[cfg(test)]
-    fn initialize(&mut self) -> Result<()> {
-        self.initialize_with_legacy(None)
+    fn initialize(&self) -> Result<()> {
+        self.initialize_with_legacy(&[])
     }
 }
 
@@ -960,7 +984,9 @@ impl PendingFile {
         self.modified_time.is_some_and(|stored_secs| {
             modified
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(true, |duration| duration.as_secs() as i64 != stored_secs)
+                .ok()
+                .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+                != Some(stored_secs)
         })
     }
 }
@@ -994,6 +1020,7 @@ impl std::fmt::Display for ExtensionStats {
 
 impl PendingAction {
     /// Parse action from string.
+    #[cfg(any(feature = "legacy-sqlite-import", test))]
     fn from_str(value: &str) -> Self {
         match value {
             "remux" => Self::Remux,
@@ -1027,163 +1054,325 @@ pub(crate) fn file_modified_time_ns(path: &Path) -> i64 {
         .map_or(0, system_time_to_unix_nanos)
 }
 
-/// Build the SQL `WHERE` clause and bound parameter list for [`PendingFileFilter`].
-fn build_pending_where_clause(filter: &PendingFileFilter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
-    let mut conditions = Vec::new();
-    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-
-    if let Some(action) = filter.action {
-        params_vec.push(Box::new(action.as_str().to_string()));
-        conditions.push(format!("action = ?{}", params_vec.len()));
-    }
-
-    if !filter.extensions.is_empty() {
-        let placeholders: Vec<String> = filter
-            .extensions
-            .iter()
-            .map(|ext| {
-                params_vec.push(Box::new(ext.to_lowercase()));
-                format!("?{}", params_vec.len())
-            })
-            .collect();
-        conditions.push(format!("extension IN ({})", placeholders.join(", ")));
-    }
-
-    if let Some(min_bitrate) = filter.min_bitrate {
-        let threshold = bitrate_limit_sql_threshold(min_bitrate, &mut params_vec);
-        conditions.push(format!(
-            "(action != '{}' OR bitrate_kbps >= {threshold})",
-            PendingAction::Convert.as_str(),
-        ));
-    }
-
-    if let Some(max_bitrate) = filter.max_bitrate {
-        params_vec.push(Box::new(max_bitrate as i64));
-        conditions.push(format!(
-            "(action != '{}' OR bitrate_kbps <= ?{})",
-            PendingAction::Convert.as_str(),
-            params_vec.len()
-        ));
-    }
-
-    if let Some(min_duration) = filter.min_duration {
-        params_vec.push(Box::new(min_duration));
-        conditions.push(format!(
-            "(action != '{}' OR duration >= ?{})",
-            PendingAction::Convert.as_str(),
-            params_vec.len()
-        ));
-    }
-
-    if let Some(max_duration) = filter.max_duration {
-        params_vec.push(Box::new(max_duration));
-        conditions.push(format!(
-            "(action != '{}' OR duration <= ?{})",
-            PendingAction::Convert.as_str(),
-            params_vec.len()
-        ));
-    }
-
-    if let Some(min_resolution) = filter.min_resolution {
-        params_vec.push(Box::new(i64::from(min_resolution)));
-        let param_index = params_vec.len();
-        conditions.push(format!(
-            "(action != '{}' OR MAX(MIN(width, height), (MAX(width, height) * 9) / 16) >= ?{param_index})",
-            PendingAction::Convert.as_str(),
-        ));
-    }
-
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
-    (where_clause, params_vec)
+/// Encode a [`StoredPendingFile`] with `postcard`.
+fn encode_pending(record: &StoredPendingFile) -> Result<Vec<u8>> {
+    postcard::to_stdvec(record).context("Failed to serialize pending file record")
 }
 
-/// Build a SQL expression giving the minimum bitrate for each `pending_files` row.
-///
-/// Bitrate values are pushed to `parameters` and referenced by position.
-fn bitrate_limit_sql_threshold(limit: MinimumBitrate, parameters: &mut Vec<Box<dyn rusqlite::ToSql>>) -> String {
-    let mut push = |value: u64| {
-        parameters.push(Box::new(value.cast_signed()));
-        format!("?{}", parameters.len())
+/// Decode a [`StoredPendingFile`] from `postcard` bytes.
+fn decode_pending(bytes: &[u8]) -> Result<StoredPendingFile> {
+    postcard::from_bytes(bytes).context("Failed to deserialize pending file record")
+}
+
+/// Allocate the next monotonic ID from `vconvert_pending_meta`.
+fn allocate_next_id(meta: &mut redb::Table<'_, &str, u64>) -> Result<i64> {
+    let next = meta
+        .get(NEXT_ID_KEY)
+        .context("Failed to read next pending ID")?
+        .map_or(1u64, |guard| guard.value());
+    meta.insert(NEXT_ID_KEY, next.saturating_add(1))
+        .context("Failed to advance next pending ID")?;
+    Ok(i64::try_from(next).unwrap_or(i64::MAX))
+}
+
+/// Insert or update a single pending file inside open write tables, preserving its ID and claim if present.
+fn upsert_pending_in_tables(
+    pending_table: &mut redb::Table<'_, &str, &[u8]>,
+    meta_table: &mut redb::Table<'_, &str, u64>,
+    entry: &PreparedPendingEntry<'_>,
+    movie_mode: bool,
+    now: i64,
+) -> Result<i64> {
+    let existing = pending_table
+        .get(entry.path_str)
+        .context("Failed to read existing pending file")?
+        .map(|guard| decode_pending(guard.value()))
+        .transpose()?;
+
+    let (id, created_time, claimed_by, claimed_at) = if let Some(prev) = existing {
+        (prev.id, prev.created_time, prev.claimed_by, prev.claimed_at)
+    } else {
+        (allocate_next_id(meta_table)?, now, None, None)
     };
-    match limit {
-        MinimumBitrate::Fixed(value) => push(value),
-        MinimumBitrate::Tiered(tiers) => {
-            let mut frame_rate_case = |tier: ResolutionTier| {
-                let high = push(tiers.threshold(tier, true));
-                let standard = push(tiers.threshold(tier, false));
-                format!("CASE WHEN frames_per_second > {HIGH_FRAME_RATE_THRESHOLD} THEN {high} ELSE {standard} END")
-            };
-            let hd_720 = frame_rate_case(ResolutionTier::Hd720);
-            let hd_1080 = frame_rate_case(ResolutionTier::Hd1080);
-            let qhd_1440 = frame_rate_case(ResolutionTier::Qhd1440);
-            format!(
-                "(CASE WHEN {SQL_EQUIVALENT_HEIGHT} <= {HD_720_MAX_HEIGHT} THEN {hd_720} \
-                 WHEN {SQL_EQUIVALENT_HEIGHT} <= {HD_1080_MAX_HEIGHT} THEN {hd_1080} \
-                 ELSE {qhd_1440} END)"
-            )
+
+    let record = StoredPendingFile {
+        id,
+        extension: entry.extension.clone(),
+        codec: entry.info.codec.clone(),
+        bitrate_kbps: entry.info.bitrate_kbps,
+        size_bytes: entry.info.size_bytes,
+        duration: entry.info.duration,
+        width: entry.info.width,
+        height: entry.info.height,
+        frames_per_second: entry.info.frames_per_second,
+        bit_depth: entry.info.bit_depth,
+        action: entry.action,
+        movie_mode,
+        claimed_by,
+        claimed_at,
+        created_time,
+        modified_time: entry.modified_time,
+        modified_time_ns: entry.modified_time_ns,
+        disk_size_bytes: entry.disk_size_bytes,
+    };
+    let encoded = encode_pending(&record)?;
+    pending_table
+        .insert(entry.path_str, encoded.as_slice())
+        .context("Failed to insert pending file")?;
+    Ok(id)
+}
+
+/// Release every pending-file claim owned by `owner_id` inside `database`.
+fn release_claims_in_database(database: &RedbDatabase, owner_id: &str) -> Result<usize> {
+    let write_txn = database
+        .begin_write()
+        .context("Failed to begin release_all_pending_claims transaction")?;
+    let released = {
+        let mut table = write_txn
+            .open_table(PENDING_FILES_TABLE)
+            .context("Failed to open pending_files table")?;
+        let mut updates: Vec<(String, StoredPendingFile)> = Vec::new();
+        for entry in table.iter().context("Failed to iterate pending_files")? {
+            let (key, value) = entry.context("Failed to read pending_files entry")?;
+            let mut record = decode_pending(value.value())?;
+            if record.claimed_by.as_deref() == Some(owner_id) {
+                record.claimed_by = None;
+                record.claimed_at = None;
+                updates.push((key.value().to_owned(), record));
+            }
+        }
+        let count = updates.len();
+        for (key, record) in updates {
+            let encoded = encode_pending(&record)?;
+            table
+                .insert(key.as_str(), encoded.as_slice())
+                .context("Failed to clear pending file claim")?;
+        }
+        count
+    };
+    write_txn
+        .commit()
+        .context("Failed to commit release_all_pending_claims transaction")?;
+    Ok(released)
+}
+
+/// Convert a [`StoredPendingFile`] and its key path into a [`PendingFile`].
+fn stored_to_pending_file(full_path: &str, record: StoredPendingFile) -> PendingFile {
+    PendingFile {
+        id: record.id,
+        full_path: PathBuf::from(full_path),
+        extension: record.extension,
+        codec: record.codec,
+        bitrate_kbps: record.bitrate_kbps,
+        size_bytes: record.size_bytes,
+        duration: record.duration,
+        width: record.width,
+        height: record.height,
+        frames_per_second: record.frames_per_second,
+        bit_depth: record.bit_depth,
+        action: record.action,
+        movie_mode: record.movie_mode,
+        claimed_by: record.claimed_by,
+        claimed_at: record.claimed_at,
+        created_time: record.created_time,
+        modified_time: record.modified_time,
+        modified_time_ns: record.modified_time_ns,
+        disk_size_bytes: record.disk_size_bytes,
+    }
+}
+
+/// Check whether `file` satisfies the non-pattern criteria of `filter`.
+fn matches_pending_filter(file: &PendingFile, filter: &PendingFileFilter) -> bool {
+    if let Some(action) = filter.action
+        && file.action != action
+    {
+        return false;
+    }
+
+    if !filter.extensions.is_empty()
+        && !filter
+            .extensions
+            .iter()
+            .any(|ext| ext.eq_ignore_ascii_case(&file.extension))
+    {
+        return false;
+    }
+
+    if !filter.path_prefixes.is_empty()
+        && !filter
+            .path_prefixes
+            .iter()
+            .any(|prefix| file.full_path.starts_with(prefix))
+    {
+        return false;
+    }
+
+    if file.action == PendingAction::Convert {
+        if let Some(min_bitrate) = filter.min_bitrate
+            && file.bitrate_kbps < min_bitrate.threshold(file.width, file.height, file.frames_per_second)
+        {
+            return false;
+        }
+        if let Some(max_bitrate) = filter.max_bitrate
+            && file.bitrate_kbps > max_bitrate
+        {
+            return false;
+        }
+        if let Some(min_duration) = filter.min_duration
+            && file.duration < min_duration
+        {
+            return false;
+        }
+        if let Some(max_duration) = filter.max_duration
+            && file.duration > max_duration
+        {
+            return false;
+        }
+        if let Some(min_resolution) = filter.min_resolution
+            && equivalent_height(file.width, file.height) < u64::from(min_resolution)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Compute the conversion impact score `(bitrate_kbps / frames_per_second) * duration`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bitrate values are small enough that f64 preserves full sorting precision"
+)]
+fn conversion_impact(file: &PendingFile) -> f64 {
+    if file.frames_per_second > 0.0 {
+        (file.bitrate_kbps as f64 / file.frames_per_second) * file.duration
+    } else {
+        0.0
+    }
+}
+
+/// Sort `files` according to `sort`, defaulting to `(action ASC, size_bytes DESC)`.
+fn sort_pending_files(files: &mut [PendingFile], sort: Option<SortOrder>) {
+    match sort {
+        None => files.sort_by(|left, right| {
+            left.action
+                .as_str()
+                .cmp(right.action.as_str())
+                .then_with(|| right.size_bytes.cmp(&left.size_bytes))
+        }),
+        Some(SortOrder::Bitrate) => files.sort_by_key(|file| std::cmp::Reverse(file.bitrate_kbps)),
+        Some(SortOrder::Size) => files.sort_by_key(|file| std::cmp::Reverse(file.size_bytes)),
+        Some(SortOrder::SizeAsc) => files.sort_by_key(|file| file.size_bytes),
+        Some(SortOrder::Duration) => files.sort_by(|left, right| right.duration.total_cmp(&left.duration)),
+        Some(SortOrder::DurationAsc) => files.sort_by(|left, right| left.duration.total_cmp(&right.duration)),
+        Some(SortOrder::Resolution) => files.sort_by(|left, right| {
+            let left_pixels = u64::from(left.width) * u64::from(left.height);
+            let right_pixels = u64::from(right.width) * u64::from(right.height);
+            right_pixels.cmp(&left_pixels)
+        }),
+        Some(SortOrder::ResolutionAsc) => files.sort_by(|left, right| {
+            let left_pixels = u64::from(left.width) * u64::from(left.height);
+            let right_pixels = u64::from(right.width) * u64::from(right.height);
+            left_pixels.cmp(&right_pixels)
+        }),
+        Some(SortOrder::Impact) => {
+            files.sort_by(|left, right| conversion_impact(right).total_cmp(&conversion_impact(left)));
+        }
+        Some(SortOrder::Name) => {
+            files.sort_by(|left, right| left.full_path.to_string_lossy().cmp(&right.full_path.to_string_lossy()));
         }
     }
 }
 
-/// Convert a database row to a `PendingFile`.
-fn row_to_pending_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingFile> {
-    Ok(PendingFile {
-        id: row.get(0)?,
-        full_path: PathBuf::from(row.get::<_, String>(1)?),
-        extension: row.get(2)?,
-        codec: row.get(3)?,
-        bitrate_kbps: row.get::<_, i64>(4)? as u64,
-        size_bytes: row.get::<_, i64>(5)? as u64,
-        duration: row.get(6)?,
-        width: row.get::<_, i64>(7)? as u32,
-        height: row.get::<_, i64>(8)? as u32,
-        frames_per_second: row.get(9)?,
-        bit_depth: row.get::<_, i64>(10)? as u8,
-        action: PendingAction::from_str(&row.get::<_, String>(11)?),
-        movie_mode: row.get::<_, i64>(12)? != 0,
-        claimed_by: row.get(13)?,
-        claimed_at: row.get(14)?,
-        created_time: row.get(15)?,
-        modified_time: row.get(16)?,
-        modified_time_ns: row.get(17)?,
-        disk_size_bytes: row.get::<_, Option<i64>>(18)?.map(|size| size as u64),
-    })
-}
-
-/// Copy `pending_files` rows from an already-attached `legacy` database inside the initial migration transaction.
-fn import_attached_legacy_pending_files(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    if !sqlite::table_exists(tx, "legacy", "pending_files")? {
+/// Copy `pending_files` rows from a legacy `SQLite` database file into `redb` during initial migration.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_pending_files(
+    legacy_path: &Path,
+    pending_table: &mut redb::Table<'_, &str, &[u8]>,
+    meta_table: &mut redb::Table<'_, &str, u64>,
+) -> Result<()> {
+    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
+        return Ok(());
+    };
+    if !legacy_sqlite::table_exists(&connection, "pending_files")? {
         return Ok(());
     }
-    let has_bit_depth = sqlite::column_exists(tx, "legacy", "pending_files", "bit_depth")?;
-    let has_mtime_ns = sqlite::column_exists(tx, "legacy", "pending_files", "modified_time_ns")?;
-    let has_disk_size = sqlite::column_exists(tx, "legacy", "pending_files", "disk_size_bytes")?;
+
+    let has_bit_depth = legacy_sqlite::column_exists(&connection, "pending_files", "bit_depth")?;
+    let has_mtime_ns = legacy_sqlite::column_exists(&connection, "pending_files", "modified_time_ns")?;
+    let has_disk_size = legacy_sqlite::column_exists(&connection, "pending_files", "disk_size_bytes")?;
+    let has_movie_mode = legacy_sqlite::column_exists(&connection, "pending_files", "movie_mode")?;
     let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
     let mtime_ns_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
     let disk_size_expr = if has_disk_size { "disk_size_bytes" } else { "NULL" };
-    tx.execute(
-        &format!(
-            r"
-            INSERT OR IGNORE INTO main.pending_files (
-                full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                frames_per_second, bit_depth, action, movie_mode, created_time,
-                modified_time, modified_time_ns, disk_size_bytes
-            )
-            SELECT full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                   frames_per_second, {bit_depth_expr}, action,
-                   CASE WHEN action = 'subtitle_mux' THEN 1 ELSE 0 END,
-                   created_time, modified_time, {mtime_ns_expr}, {disk_size_expr}
-            FROM legacy.pending_files
-            WHERE frames_per_second >= 1.0 AND frames_per_second <= 240.0
-            "
-        ),
-        [],
-    )
-    .context("Failed to import legacy pending_files rows")?;
+    let movie_mode_expr = if has_movie_mode {
+        "movie_mode"
+    } else {
+        "CASE WHEN action = 'subtitle_mux' THEN 1 ELSE 0 END"
+    };
+
+    let sql = format!(
+        "SELECT full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
+                frames_per_second, {bit_depth_expr}, action, {movie_mode_expr},
+                created_time, modified_time, {mtime_ns_expr}, {disk_size_expr}
+         FROM pending_files
+         WHERE frames_per_second >= 1.0 AND frames_per_second <= 240.0"
+    );
+    let mut statement = connection.prepare(&sql).with_context(|| {
+        format!(
+            "Failed to prepare legacy pending_files query on {}",
+            legacy_path.display()
+        )
+    })?;
+    let rows = statement
+        .query_map([], |row| {
+            let action_str: String = row.get(10)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                StoredPendingFile {
+                    id: 0,
+                    extension: row.get(1)?,
+                    codec: row.get(2)?,
+                    bitrate_kbps: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    size_bytes: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    duration: row.get(5)?,
+                    width: u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                    height: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    frames_per_second: row.get(8)?,
+                    bit_depth: u8::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                    action: PendingAction::from_str(&action_str),
+                    movie_mode: row.get::<_, i64>(11)? != 0,
+                    claimed_by: None,
+                    claimed_at: None,
+                    created_time: row.get(12)?,
+                    modified_time: row.get(13)?,
+                    modified_time_ns: row.get(14)?,
+                    disk_size_bytes: row.get::<_, Option<i64>>(15)?.and_then(|size| u64::try_from(size).ok()),
+                },
+            ))
+        })
+        .with_context(|| format!("Failed to read legacy pending_files from {}", legacy_path.display()))?;
+
+    let mut seen_paths = HashSet::new();
+    for row in rows {
+        let (full_path, mut record) = row.context("Failed to decode legacy pending_files row")?;
+        if !seen_paths.insert(full_path.clone()) {
+            continue;
+        }
+        if pending_table
+            .get(full_path.as_str())
+            .context("Failed to check existing pending file during legacy import")?
+            .is_some()
+        {
+            continue;
+        }
+        record.id = allocate_next_id(meta_table)?;
+        let encoded = encode_pending(&record)?;
+        pending_table
+            .insert(full_path.as_str(), encoded.as_slice())
+            .context("Failed to insert legacy pending file")?;
+    }
+
     Ok(())
 }
 
@@ -1199,7 +1388,7 @@ fn read_file_disk_metadata(path: &Path) -> (Option<i64>, i64, Option<u64>) {
     let modified_secs = modified
         .duration_since(UNIX_EPOCH)
         .ok()
-        .map(|duration| duration.as_secs() as i64);
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok());
     let modified_ns = system_time_to_unix_nanos(modified);
     (modified_secs, modified_ns, disk_size)
 }
@@ -1208,7 +1397,7 @@ fn read_file_disk_metadata(path: &Path) -> (Option<i64>, i64, Option<u64>) {
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Convert a [`SystemTime`] to signed nanoseconds relative to the Unix epoch.
@@ -1253,15 +1442,36 @@ mod test_database {
 
     #[test]
     fn initialize_preserves_shared_scan_cache_rows_written_by_dupefind() {
-        let mut database = Database::open_in_memory().expect("open initial");
-        database
-            .connection
-            .execute(
-                "INSERT INTO scanned_files (full_path, size_bytes, codec, bitrate_kbps, duration, width, height, frames_per_second, bit_depth, scanned_time)
-                 VALUES ('/videos/dupefind_entry.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 0.0, 0, 100)",
-                [],
-            )
-            .expect("insert dupefind row");
+        let database = Database::open_in_memory().expect("open initial");
+        {
+            let write_txn = database.require_writable().unwrap().begin_write().unwrap();
+            {
+                let mut table = write_txn
+                    .open_table(cli_tools_media::scan_cache::SCANNED_FILES_TABLE)
+                    .unwrap();
+                table
+                    .insert(
+                        "/videos/dupefind_entry.mkv",
+                        &cli_tools_media::scan_cache::ScannedFileRecord {
+                            size_bytes: 5000,
+                            codec: "hevc".to_string(),
+                            bitrate_kbps: 4000,
+                            duration: 60.0,
+                            width: 1920,
+                            height: 1080,
+                            coded_width: 0,
+                            coded_height: 0,
+                            rotation: 0,
+                            frames_per_second: 0.0,
+                            bit_depth: 0,
+                            scanned_time: 100,
+                            modified_time_ns: 0,
+                        },
+                    )
+                    .unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
 
         database.initialize().expect("reinitialize");
         let entries = database.get_all_scanned_files().expect("read scanned");
@@ -2725,71 +2935,12 @@ mod test_schema_updates {
     use super::*;
 
     #[test]
-    fn add_column_if_missing_adds_column_only_once() {
-        let mut connection = sqlite::open_in_memory().expect("Failed to open in-memory database");
-        connection
-            .execute("CREATE TABLE legacy_files (id INTEGER PRIMARY KEY)", [])
-            .expect("Failed to create legacy table");
-
-        let tx = sqlite::immediate_transaction(&mut connection).expect("begin tx");
-        sqlite::add_column_if_missing(&tx, "legacy_files", "bit_depth", "INTEGER NOT NULL DEFAULT 8")
-            .expect("Failed to add missing column");
-        sqlite::add_column_if_missing(&tx, "legacy_files", "bit_depth", "INTEGER NOT NULL DEFAULT 8")
-            .expect("Existing column should be left unchanged");
-        tx.commit().expect("commit tx");
-
-        let mut statement = connection
-            .prepare("PRAGMA table_info(legacy_files)")
-            .expect("Failed to inspect legacy table");
-        let bit_depth_columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("Failed to query legacy columns")
-            .filter_map(std::result::Result::ok)
-            .filter(|name| name == "bit_depth")
-            .count();
-
-        assert_eq!(bit_depth_columns, 1);
-    }
-
-    #[test]
-    fn migration_v2_removes_entries_with_invalid_frame_rates() {
-        let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
-        let invalid_info = VideoInfo {
-            codec: "h264".to_string(),
-            bitrate_kbps: 8_000,
-            size_bytes: 1_000,
-            duration: 60.0,
-            width: 1920,
-            height: 1080,
-            frames_per_second: 0.5,
-            bit_depth: 8,
-            warning: None,
-        };
-        let pending_path = PathBuf::from("invalid-pending.mkv");
-        let scanned_path = PathBuf::from("invalid-scanned.mkv");
-        database
-            .upsert_pending_file(&pending_path, "mkv", &invalid_info, PendingAction::Convert)
-            .expect("Failed to insert invalid pending entry");
-        database
-            .upsert_scanned_file(&scanned_path, &invalid_info)
-            .expect("Failed to insert invalid scanned entry");
-
-        // Reset migration versions to 1 to exercise the v1 -> v2 cleanup migration.
-        database
-            .connection
-            .execute("UPDATE schema_migrations SET version = 1", [])
-            .expect("reset schema version");
-        database.initialize().expect("Failed to reinitialize database");
-
-        assert!(
-            database
-                .get_pending_files(&PendingFileFilter::default())
-                .expect("Failed to query pending entries")
-                .is_empty()
-        );
+    fn initialize_is_idempotent_and_records_schema_version() {
+        let database = Database::open_in_memory().expect("Failed to open in-memory database");
+        database.initialize().expect("reinitialize should succeed");
         assert_eq!(
-            database.scanned_file_count().expect("Failed to count scanned entries"),
-            0
+            store::current_component_version(database.require_writable().unwrap(), PENDING_COMPONENT).unwrap(),
+            PENDING_SCHEMA_VERSION
         );
     }
 }
@@ -3046,27 +3197,19 @@ mod test_database_statistics_display {
             ("convert.mkv", PendingAction::Convert),
             ("remux.mkv", PendingAction::Remux),
             ("subtitles.mkv", PendingAction::SubtitleMux),
-            ("unknown.mkv", PendingAction::Convert),
         ] {
             database
                 .upsert_pending_file(Path::new(name), "mkv", &info, action)
                 .expect("Failed to insert pending file");
         }
-        database
-            .connection
-            .execute(
-                "UPDATE pending_files SET action = 'future_action' WHERE full_path = 'unknown.mkv'",
-                [],
-            )
-            .expect("Failed to set unknown action");
 
         let stats = database.get_stats().expect("Failed to query database statistics");
 
-        assert_eq!(stats.total_files, 4);
+        assert_eq!(stats.total_files, 3);
         assert_eq!(stats.convert_count, 1);
         assert_eq!(stats.remux_count, 1);
         assert_eq!(stats.subtitle_mux_count, 1);
-        assert_eq!(stats.total_size, 4_194_304);
+        assert_eq!(stats.total_size, 3_145_728);
     }
 
     #[test]
@@ -3186,13 +3329,14 @@ mod test_unified_db_and_leasing {
         assert_eq!(results[0].full_path, movie_a);
     }
 
+    #[cfg(feature = "legacy-sqlite-import")]
     #[test]
-    fn migrates_legacy_vconvert_db_into_cli_tools_db() {
+    fn migrates_legacy_vconvert_db_into_cli_tools_redb() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.db");
+        let unified_path = dir.path().join("cli-tools.redb");
 
-        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
         legacy_conn
             .execute_batch(
                 r"
@@ -3215,7 +3359,9 @@ mod test_unified_db_and_leasing {
                 INSERT INTO pending_files (
                     full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
                     frames_per_second, bit_depth, action, created_time
-                ) VALUES ('/legacy/clip.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100);
+                ) VALUES
+                    ('/legacy/clip.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100),
+                    ('/legacy/bad_fps.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 0.5, 10, 'convert', 100);
                 ",
             )
             .unwrap();
@@ -3228,17 +3374,19 @@ mod test_unified_db_and_leasing {
             .expect("legacy pending row imported");
         assert_eq!(row.bit_depth, 10);
         assert_eq!(row.action, PendingAction::Convert);
+        assert!(db.get_pending_file(Path::new("/legacy/bad_fps.mkv")).unwrap().is_none());
         assert!(legacy_path.is_file());
     }
 
+    #[cfg(feature = "legacy-sqlite-import")]
     #[test]
     fn failed_legacy_pending_import_rolls_back_schema_version_and_retries_once_repaired() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.db");
+        let unified_path = dir.path().join("cli-tools.redb");
 
         // Create a legacy database whose pending_files table is malformed (missing required columns).
-        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
         legacy_conn
             .execute_batch("CREATE TABLE pending_files (id INTEGER PRIMARY KEY, full_path TEXT NOT NULL);")
             .unwrap();
@@ -3248,9 +3396,9 @@ mod test_unified_db_and_leasing {
             Database::open_at(&unified_path).is_err(),
             "opening with a broken legacy pending_files schema should fail"
         );
-        let check_conn = sqlite::open_at(&unified_path).unwrap();
+        let check_conn = store::open_at(&unified_path).unwrap();
         assert_eq!(
-            sqlite::current_component_version(&check_conn, PENDING_COMPONENT).unwrap(),
+            store::current_component_version(&check_conn, PENDING_COMPONENT).unwrap(),
             0,
             "failed legacy import must not mark pending schema as initialized"
         );
@@ -3259,7 +3407,7 @@ mod test_unified_db_and_leasing {
         // Repair the legacy database and reopen.
         // The pending row must now import.
         std::fs::remove_file(&legacy_path).unwrap();
-        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
         legacy_conn
             .execute_batch(
                 r"
@@ -3549,7 +3697,7 @@ mod test_database_mutation_gaps {
     #[test]
     fn open_read_only_path_claims_and_timestamp_helpers_work() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("vconvert.db");
+        let db_path = dir.path().join("vconvert.redb");
         let mut db = Database::open_at(&db_path).unwrap();
         assert_ne!(Database::path(), PathBuf::new());
 
@@ -3600,7 +3748,8 @@ mod test_database_mutation_gaps {
             .unwrap()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
-            .as_secs() as i64;
+            .as_secs()
+            .cast_signed();
         let same_secs = PendingFile {
             id: 1,
             full_path: first,

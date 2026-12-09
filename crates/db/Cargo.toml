@@ -1,6 +1,6 @@
 [package]
 name = "cli-tools-db"
-description = "Shared SQLite database connection, migrations, and cross-tool active file locks for cli-tools"
+description = "Shared redb database connection, typed storage, migrations, and cross-tool active file locks for cli-tools"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -12,11 +12,19 @@ readme = "README.md"
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["legacy-sqlite-import"]
+# Read-only one-time import from legacy SQLite `.db` files on first migration.
+legacy-sqlite-import = ["dep:rusqlite"]
+
 [dependencies]
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true }
 dunce = { workspace = true }
-rusqlite = { workspace = true }
+postcard = { workspace = true }
+redb = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+serde = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

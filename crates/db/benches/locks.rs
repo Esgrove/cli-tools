@@ -30,7 +30,7 @@ fn move_groups(directory: &TempDir, count: usize) -> Vec<Vec<PathBuf>> {
 /// Benchmark locking every group of a batch with separate calls and with one batch call.
 fn bench_acquire_batch(c: &mut Criterion) {
     let directory = TempDir::new().expect("create temp directory");
-    let store = ActiveLockStore::open_at(directory.path().join("cli-tools.db"), "bench").expect("open lock store");
+    let store = ActiveLockStore::open_at(directory.path().join("cli-tools.redb"), "bench").expect("open lock store");
 
     let mut group = c.benchmark_group("locks/acquire_batch");
     group.sample_size(10);

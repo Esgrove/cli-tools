@@ -24,6 +24,7 @@ pub mod index_queue;
 pub mod index_updates;
 #[cfg(feature = "ipc")]
 pub mod ipc;
+pub mod memory_index;
 pub mod scope;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -32,15 +33,21 @@ pub mod types;
 pub mod walk;
 
 pub use config::{CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config};
-pub use database::{Database, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, VolumeStats};
+pub use database::{
+    Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, FileSummary, SimultaneousFileMove,
+    SimultaneousMoveCounts, VolumeStats,
+};
 pub use index_queue::{DrainReport, drain_pending, enqueue_default, enqueue_default_simultaneous_file_moves};
 pub use index_updates::{
     IndexUpdateReport, IndexUpdater, update_default_index, update_default_index_simultaneous_file_moves,
 };
 #[cfg(feature = "ipc")]
 pub use ipc::{
-    DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, IpcClient, get_ipc_path, read_message, write_message,
+    DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, DuplicateGroup, DuplicatesQuery, IPC_QUERY_TIMEOUT,
+    IpcClient, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, SearchMode, SearchQuery, VolumeStatsEntry, get_ipc_path,
+    read_message, read_message_with_limit, write_message,
 };
+pub use memory_index::MemoryIndex;
 pub use scope::{IndexScope, VolumeMount};
 pub use types::{FileChangeEvent, FileEntry, IndexedVolume, VolumeType};
 

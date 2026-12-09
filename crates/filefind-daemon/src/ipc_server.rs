@@ -19,10 +19,10 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -42,12 +42,14 @@ use windows::Win32::System::Pipes::{
     PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
-use filefind_common::{DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, get_ipc_path};
+use filefind_common::{
+    DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, MemoryIndex, VolumeStatsEntry, get_ipc_path,
+};
 
 /// Atomic wrapper for daemon state.
 pub struct AtomicDaemonState(AtomicU8);
 
-/// Shared state that the IPC server uses to report daemon status.
+/// Shared state that the IPC server uses to report daemon status and serve live index queries.
 pub struct IpcServerState {
     /// Current daemon state.
     pub state: AtomicDaemonState,
@@ -61,6 +63,8 @@ pub struct IpcServerState {
     pub monitored_volumes: AtomicU64,
     /// Daemon start time.
     pub start_time: Instant,
+    /// Compact in-memory mirror of the active index queried concurrently by IPC clients.
+    pub memory_index: RwLock<MemoryIndex>,
 }
 
 /// IPC server that handles client connections.
@@ -168,6 +172,7 @@ impl IpcServerState {
             indexed_directories: AtomicU64::new(0),
             monitored_volumes: AtomicU64::new(0),
             start_time: Instant::now(),
+            memory_index: RwLock::new(MemoryIndex::new()),
         }
     }
 
@@ -192,6 +197,50 @@ impl IpcServerState {
                 .store(stats.total_directories, Ordering::Relaxed);
             self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
         }
+    }
+
+    /// Update file counts from the in-memory index in constant time.
+    pub fn update_from_memory_index(&self) {
+        let stats = self
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_stats();
+        self.indexed_files.store(stats.total_files, Ordering::Relaxed);
+        self.indexed_directories
+            .store(stats.total_directories, Ordering::Relaxed);
+        self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
+    }
+
+    /// Reload the in-memory index from `database` without blocking readers during the read pass,
+    /// then swap it in under a brief write lock and refresh the status counters.
+    ///
+    /// # Errors
+    /// Returns an error if reading from `database` fails.
+    pub fn reload_memory_index(&self, database: &Database) -> Result<()> {
+        let fresh = MemoryIndex::load_from_database(database)?;
+        let stats = fresh.get_stats();
+        {
+            let mut guard = self
+                .memory_index
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = fresh;
+        }
+        self.indexed_files.store(stats.total_files, Ordering::Relaxed);
+        self.indexed_directories
+            .store(stats.total_directories, Ordering::Relaxed);
+        self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Run a closure with exclusive write access to the in-memory index.
+    pub fn with_memory_index_mut<R>(&self, operation: impl FnOnce(&mut MemoryIndex) -> R) -> R {
+        let mut guard = self
+            .memory_index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        operation(&mut guard)
     }
 }
 
@@ -449,9 +498,12 @@ impl IpcServer {
             match bound.listener.accept() {
                 Ok((stream, _)) => {
                     debug!("Client connected to IPC server");
-                    if let Err(error) = self.handle_unix_client_sync(&stream) {
-                        warn!("Error handling client: {}", error);
-                    }
+                    let server = self.clone();
+                    std::thread::spawn(move || {
+                        if let Err(error) = server.handle_unix_client_sync(&stream) {
+                            warn!("Error handling client: {}", error);
+                        }
+                    });
                 }
                 Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     // No connection available, sleep briefly and try again
@@ -472,9 +524,8 @@ impl IpcServer {
     #[cfg(not(windows))]
     fn handle_unix_client_sync(&self, stream: &UnixStream) -> Result<()> {
         stream.set_nonblocking(false)?;
-        let timeout = Some(filefind_common::ipc::IPC_TIMEOUT);
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+        stream.set_read_timeout(Some(filefind_common::ipc::IPC_TIMEOUT))?;
+        stream.set_write_timeout(Some(filefind_common::IPC_QUERY_TIMEOUT))?;
 
         // Read the command using binary protocol
         let mut reader = stream;
@@ -550,7 +601,77 @@ impl IpcServer {
                     DaemonResponse::Error("Failed to send prune command".to_string())
                 }
             }
+            DaemonCommand::Search(query) => {
+                debug!("Received search query: {:?}", query);
+                let index = self
+                    .state
+                    .memory_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match index.execute_search(&query) {
+                    Ok(results) => DaemonResponse::SearchResults(results),
+                    Err(error) => DaemonResponse::Error(format!("Search failed: {error}")),
+                }
+            }
+            DaemonCommand::FindDuplicates(query) => {
+                debug!("Received duplicate search query: {:?}", query);
+                let index = self
+                    .state
+                    .memory_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                DaemonResponse::DuplicateGroups(index.execute_duplicates(&query))
+            }
+            DaemonCommand::GetIndexStats => {
+                debug!("Received index stats request");
+                let index = self
+                    .state
+                    .memory_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                DaemonResponse::IndexStats(index.get_stats())
+            }
+            DaemonCommand::GetVolumes => {
+                debug!("Received volumes request");
+                let index = self
+                    .state
+                    .memory_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                DaemonResponse::Volumes(index.get_all_volumes())
+            }
+            DaemonCommand::GetVolumeStats { volume_id } => self.handle_volume_stats_request(volume_id),
         }
+    }
+
+    /// Answer a `GetVolumeStats` IPC request from the in-memory index.
+    fn handle_volume_stats_request(&self, volume_id: Option<i64>) -> DaemonResponse {
+        debug!("Received volume stats request: {volume_id:?}");
+        let entries = {
+            let index = self
+                .state
+                .memory_index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            volume_id.map_or_else(
+                || {
+                    let mut list: Vec<VolumeStatsEntry> = index
+                        .get_all_volume_stats()
+                        .into_iter()
+                        .map(|(id, stats)| VolumeStatsEntry { volume_id: id, stats })
+                        .collect();
+                    list.sort_by_key(|entry| entry.volume_id);
+                    list
+                },
+                |id| {
+                    vec![VolumeStatsEntry {
+                        volume_id: id,
+                        stats: index.get_volume_stats(id),
+                    }]
+                },
+            )
+        };
+        DaemonResponse::VolumeStats(entries)
     }
 }
 
@@ -648,7 +769,7 @@ fn create_pipe_instance(
     first_instance: bool,
 ) -> Result<HANDLE> {
     /// Size of the pipe input and output buffers in bytes.
-    const PIPE_BUFFER_SIZE: u32 = 4096;
+    const PIPE_BUFFER_SIZE: u32 = 65_536;
 
     let open_mode = if first_instance {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -1635,12 +1756,12 @@ mod tests {
     /// This helper retries with short back-off to tolerate that race.
     fn send_command_retry(
         client: &filefind_common::IpcClient,
-        command: DaemonCommand,
+        command: &DaemonCommand,
         max_attempts: u32,
     ) -> anyhow::Result<DaemonResponse> {
         let mut last_error = None;
         for attempt in 0..max_attempts {
-            match client.send_command(command) {
+            match client.send_command(command.clone()) {
                 Ok(response) => return Ok(response),
                 Err(error) => {
                     last_error = Some(error);
@@ -1682,7 +1803,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let ping_path = pipe_path.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(send_command_retry(&test_client(&ping_path), DaemonCommand::Ping, 3));
+            let _ = sender.send(send_command_retry(&test_client(&ping_path), &DaemonCommand::Ping, 3));
         });
         let response = receiver.recv_timeout(std::time::Duration::from_secs(5));
 
@@ -1820,21 +1941,21 @@ mod tests {
         assert!(matches!(command, IpcToDaemon::Pause));
 
         // Confirm status reflects paused (retry to handle pipe recreation gap).
-        let response = send_command_retry(&client, DaemonCommand::GetStatus, 5).expect("get_status after pause");
+        let response = send_command_retry(&client, &DaemonCommand::GetStatus, 5).expect("get_status after pause");
         match response {
             DaemonResponse::Status(status) => assert!(status.is_paused),
             other => panic!("Expected Status, got {other:?}"),
         }
 
         // Resume (retry to handle pipe recreation gap).
-        let response = send_command_retry(&client, DaemonCommand::Resume, 5).expect("resume should succeed");
+        let response = send_command_retry(&client, &DaemonCommand::Resume, 5).expect("resume should succeed");
         assert!(matches!(response, DaemonResponse::Ok));
         assert!(!state.is_paused.load(Ordering::Relaxed));
 
         let command = receiver.try_recv().expect("Should have received Resume");
         assert!(matches!(command, IpcToDaemon::Resume));
 
-        let response = send_command_retry(&client, DaemonCommand::GetStatus, 5).expect("get_status after resume");
+        let response = send_command_retry(&client, &DaemonCommand::GetStatus, 5).expect("get_status after resume");
         match response {
             DaemonResponse::Status(status) => assert!(!status.is_paused),
             other => panic!("Expected Status, got {other:?}"),
@@ -1874,38 +1995,38 @@ mod tests {
         assert!(matches!(response, DaemonResponse::Pong));
 
         // GetStatus (retry for pipe gap)
-        let response = send_command_retry(&client, DaemonCommand::GetStatus, 5).expect("GetStatus");
+        let response = send_command_retry(&client, &DaemonCommand::GetStatus, 5).expect("GetStatus");
         match response {
             DaemonResponse::Status(status) => assert_eq!(status.indexed_files, 100),
             other => panic!("Expected Status, got {other:?}"),
         }
 
         // Pause (retry for pipe gap)
-        let response = send_command_retry(&client, DaemonCommand::Pause, 5).expect("Pause");
+        let response = send_command_retry(&client, &DaemonCommand::Pause, 5).expect("Pause");
         assert!(matches!(response, DaemonResponse::Ok));
         let cmd = receiver.try_recv().expect("channel Pause");
         assert!(matches!(cmd, IpcToDaemon::Pause));
 
         // Resume (retry for pipe gap)
-        let response = send_command_retry(&client, DaemonCommand::Resume, 5).expect("Resume");
+        let response = send_command_retry(&client, &DaemonCommand::Resume, 5).expect("Resume");
         assert!(matches!(response, DaemonResponse::Ok));
         let cmd = receiver.try_recv().expect("channel Resume");
         assert!(matches!(cmd, IpcToDaemon::Resume));
 
         // Rescan (retry for pipe gap)
-        let response = send_command_retry(&client, DaemonCommand::Rescan, 5).expect("Rescan");
+        let response = send_command_retry(&client, &DaemonCommand::Rescan, 5).expect("Rescan");
         assert!(matches!(response, DaemonResponse::Ok));
         let cmd = receiver.try_recv().expect("channel Rescan");
         assert!(matches!(cmd, IpcToDaemon::Rescan));
 
         // Prune (retry for pipe gap)
-        let response = send_command_retry(&client, DaemonCommand::Prune, 5).expect("Prune");
+        let response = send_command_retry(&client, &DaemonCommand::Prune, 5).expect("Prune");
         assert!(matches!(response, DaemonResponse::Ok));
         let cmd = receiver.try_recv().expect("channel Prune");
         assert!(matches!(cmd, IpcToDaemon::Prune));
 
         // Stop (retry for pipe gap, last since a real daemon would exit)
-        let response = send_command_retry(&client, DaemonCommand::Stop, 5).expect("Stop");
+        let response = send_command_retry(&client, &DaemonCommand::Stop, 5).expect("Stop");
         assert!(matches!(response, DaemonResponse::Ok));
         let cmd = receiver.try_recv().expect("channel Stop");
         assert!(matches!(cmd, IpcToDaemon::Stop));
@@ -1923,7 +2044,7 @@ mod tests {
         // Use retry to handle the gap between pipe instances.
         for index in 0..5 {
             let client = test_client(&pipe_path);
-            let response = send_command_retry(&client, DaemonCommand::Ping, 5)
+            let response = send_command_retry(&client, &DaemonCommand::Ping, 5)
                 .unwrap_or_else(|error| panic!("Ping from client {index}: {error}"));
             assert!(
                 matches!(response, DaemonResponse::Pong),
@@ -1954,7 +2075,7 @@ mod tests {
 
         for expected_state in transitions {
             state.state.store(expected_state);
-            let response = send_command_retry(&client, DaemonCommand::GetStatus, 5).expect("get_status");
+            let response = send_command_retry(&client, &DaemonCommand::GetStatus, 5).expect("get_status");
             match response {
                 DaemonResponse::Status(status) => assert_eq!(
                     status.state, expected_state,
@@ -1985,7 +2106,7 @@ mod tests {
         state.indexed_files.store(10_000, Ordering::Relaxed);
         state.indexed_directories.store(500, Ordering::Relaxed);
 
-        let response = send_command_retry(&client, DaemonCommand::GetStatus, 5).expect("mid-scan status");
+        let response = send_command_retry(&client, &DaemonCommand::GetStatus, 5).expect("mid-scan status");
         match response {
             DaemonResponse::Status(status) => {
                 assert_eq!(status.indexed_files, 10_000);
@@ -1999,7 +2120,7 @@ mod tests {
         state.indexed_directories.store(50_000, Ordering::Relaxed);
         state.monitored_volumes.store(4, Ordering::Relaxed);
 
-        let response = send_command_retry(&client, DaemonCommand::GetStatus, 5).expect("final status");
+        let response = send_command_retry(&client, &DaemonCommand::GetStatus, 5).expect("final status");
         match response {
             DaemonResponse::Status(status) => {
                 assert_eq!(status.indexed_files, 1_000_000);
@@ -2074,7 +2195,7 @@ mod tests {
             let handle = std::thread::spawn(move || {
                 for iteration in 0..3 {
                     let client = test_client(&path);
-                    let response = send_command_retry(&client, DaemonCommand::Ping, 8)
+                    let response = send_command_retry(&client, &DaemonCommand::Ping, 8)
                         .unwrap_or_else(|error| panic!("Thread {thread_index} iteration {iteration} failed: {error}"));
                     assert!(
                         matches!(response, DaemonResponse::Pong),
@@ -2250,5 +2371,129 @@ mod test_unix_socket_ownership {
         drop(stalled);
         shutdown.store(true, Ordering::Relaxed);
         wait_for_socket_removed(&socket_path);
+    }
+}
+
+#[cfg(test)]
+mod test_ipc_queries {
+    use filefind_common::{DuplicatesQuery, FileEntry, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeType};
+
+    use super::*;
+
+    fn unique_query_pipe_path(name: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(r"\\.\pipe\filefind-query-{name}-{}", std::process::id()))
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::temp_dir().join(format!("filefind-query-{name}-{}.sock", std::process::id()))
+        }
+    }
+
+    fn seed_state(state: &IpcServerState) -> (i64, i64) {
+        let database = Database::open_in_memory().unwrap();
+        let vol_c = database
+            .upsert_volume(&IndexedVolume::new("SN-C".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let vol_d = database
+            .upsert_volume(&IndexedVolume::new("SN-D".into(), "D:".into(), VolumeType::Local))
+            .unwrap();
+
+        let entries = [
+            FileEntry {
+                size: 1_000,
+                ..FileEntry::new(vol_c, "report.pdf".into(), r"C:\docs\report.pdf".into(), false)
+            },
+            FileEntry {
+                size: 2_000,
+                ..FileEntry::new(vol_d, "report.docx".into(), r"D:\archive\report.docx".into(), false)
+            },
+            FileEntry {
+                size: 500,
+                ..FileEntry::new(vol_c, "notes.txt".into(), r"C:\docs\notes.txt".into(), false)
+            },
+            FileEntry::new(vol_c, "docs".into(), r"C:\docs".into(), true),
+        ];
+        for entry in &entries {
+            database.insert_file(entry).unwrap();
+        }
+        state.reload_memory_index(&database).unwrap();
+        (vol_c, vol_d)
+    }
+
+    #[test]
+    fn search_duplicates_and_stats_over_ipc() {
+        let pipe_path = unique_query_pipe_path("roundtrip");
+        let state = Arc::new(IpcServerState::new());
+        let (vol_c, vol_d) = seed_state(&state);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let _receiver =
+            spawn_ipc_server_with_path(Arc::clone(&state), Arc::clone(&shutdown), Some(pipe_path.clone())).unwrap();
+
+        let client = IpcClient::new().with_pipe_path(pipe_path);
+
+        let search_results = client
+            .search(SearchQuery {
+                patterns: vec!["report".into()],
+                mode: SearchMode::Auto,
+                case_sensitive: false,
+                match_all: false,
+                limit: 100,
+            })
+            .unwrap();
+        assert_eq!(search_results.len(), 2);
+
+        let glob_results = client
+            .search(SearchQuery {
+                patterns: vec!["*.txt".into()],
+                mode: SearchMode::Auto,
+                case_sensitive: false,
+                match_all: false,
+                limit: 100,
+            })
+            .unwrap();
+        assert_eq!(glob_results.len(), 1);
+        assert_eq!(glob_results[0].name, "notes.txt");
+
+        let duplicates = client
+            .find_duplicates(DuplicatesQuery {
+                drives: Vec::new(),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates[0].stem, "report");
+        assert_eq!(duplicates[0].files.len(), 2);
+
+        let index_stats = client.get_index_stats().unwrap();
+        assert_eq!(index_stats.total_files, 3);
+        assert_eq!(index_stats.total_directories, 1);
+        assert_eq!(index_stats.total_size, 3_500);
+        assert_eq!(index_stats.volume_count, 2);
+
+        let volumes = client.get_volumes().unwrap();
+        assert_eq!(volumes.len(), 2);
+
+        let vol_c_stats = client.get_volume_stats(Some(vol_c)).unwrap();
+        assert_eq!(vol_c_stats.len(), 1);
+        assert_eq!(vol_c_stats[0].volume_id, vol_c);
+        assert_eq!(vol_c_stats[0].stats.file_count, 2);
+        assert_eq!(vol_c_stats[0].stats.directory_count, 1);
+
+        let all_vol_stats = client.get_volume_stats(None).unwrap();
+        assert_eq!(all_vol_stats.len(), 2);
+        assert!(
+            all_vol_stats
+                .iter()
+                .any(|entry| entry.volume_id == vol_d && entry.stats.file_count == 1)
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        {
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe_path);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
     }
 }

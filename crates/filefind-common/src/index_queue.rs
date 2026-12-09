@@ -15,23 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cli_tools_common::PathChange;
-use rusqlite::{OptionalExtension, params};
 
 use crate::config::UserConfig;
-use crate::database::{Database, WriteScope};
+use crate::database::Database;
+use crate::database::schema::{StoredPendingBatch, StoredPendingChange};
 use crate::index_updates::{IndexUpdateReport, IndexUpdater, absolute_path_string};
-
-/// Stored kind of a batch whose changes apply one after another.
-const SEQUENTIAL_BATCH: &str = "sequential";
-
-/// Stored kind of a batch of file moves that happen at the same time, such as swaps and chains.
-const SIMULTANEOUS_BATCH: &str = "simultaneous";
-
-/// Stored kind of a moved or renamed entry.
-const MOVED_CHANGE: &str = "moved";
-
-/// Stored kind of a removed or trashed entry.
-const REMOVED_CHANGE: &str = "removed";
 
 /// What draining the queue did to the index.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -42,48 +30,6 @@ pub struct DrainReport {
     pub report: IndexUpdateReport,
     /// The applied changes that moved or removed a directory, for callers that cache directory paths.
     pub directory_changes: Vec<PathChange>,
-}
-
-/// One batch read from the queue.
-struct QueuedBatch {
-    /// Identifier shared by the rows of the batch.
-    batch_id: i64,
-    /// Whether the batch applies as one simultaneous set of file moves.
-    simultaneous: bool,
-    /// The changes of the batch in the order they were recorded.
-    changes: Vec<PathChange>,
-}
-
-/// One change in the column form the queue stores.
-struct QueuedRow {
-    /// "moved" or "removed".
-    change_kind: &'static str,
-    /// Absolute source path, or the removed path.
-    from_path: String,
-    /// Absolute destination path of a move.
-    to_path: Option<String>,
-    /// Whether the entry is a directory.
-    is_directory: bool,
-}
-
-impl QueuedRow {
-    /// Convert `change` to its stored form, resolving its paths to absolute UTF-8 strings.
-    fn from_change(change: &PathChange) -> Result<Self> {
-        Ok(match change {
-            PathChange::Moved { from, to, is_directory } => Self {
-                change_kind: MOVED_CHANGE,
-                from_path: absolute_path_string(from)?,
-                to_path: Some(absolute_path_string(to)?),
-                is_directory: *is_directory,
-            },
-            PathChange::Removed { path, is_directory } => Self {
-                change_kind: REMOVED_CHANGE,
-                from_path: absolute_path_string(path)?,
-                to_path: None,
-                is_directory: *is_directory,
-            },
-        })
-    }
 }
 
 /// Queue `changes` for the user's filefind index, when there is one, and return the warnings to show.
@@ -112,50 +58,26 @@ pub fn enqueue_default_simultaneous_file_moves(changes: &[PathChange]) -> Vec<St
 /// Returns an error if the batch cannot be written.
 pub fn enqueue(database: &Database, changes: &[PathChange], simultaneous: bool) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
-    let mut rows = Vec::with_capacity(changes.len());
+    let mut stored_changes = Vec::with_capacity(changes.len());
     for change in changes {
-        match QueuedRow::from_change(change) {
-            Ok(row) => rows.push(row),
+        match stored_change_from_path_change(change) {
+            Ok(stored) => stored_changes.push(stored),
             Err(error) => warnings.push(format!("{}: {error:#}", change.source().display())),
         }
     }
-    if rows.is_empty() {
+    if stored_changes.is_empty() {
         return Ok(warnings);
     }
 
     let created_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX));
-    let batch_kind = if simultaneous {
-        SIMULTANEOUS_BATCH
-    } else {
-        SEQUENTIAL_BATCH
+    let batch = StoredPendingBatch {
+        simultaneous,
+        created_time,
+        changes: stored_changes,
     };
-    let transaction = WriteScope::begin_immediate(database.connection()).context("Failed to begin queuing changes")?;
-    let batch_id: i64 = transaction.query_row(
-        "SELECT COALESCE(MAX(batch_id), 0) + 1 FROM pending_path_changes",
-        [],
-        |row| row.get(0),
-    )?;
-    {
-        let mut statement = transaction.prepare(
-            "INSERT INTO pending_path_changes \
-             (batch_id, batch_kind, change_kind, from_path, to_path, is_directory, created_time) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for row in &rows {
-            statement.execute(params![
-                batch_id,
-                batch_kind,
-                row.change_kind,
-                row.from_path,
-                row.to_path,
-                row.is_directory,
-                created_time,
-            ])?;
-        }
-    }
-    transaction.commit().context("Failed to commit the queued changes")?;
+    let _ = database.enqueue_pending_batch(batch)?;
     Ok(warnings)
 }
 
@@ -164,12 +86,7 @@ pub fn enqueue(database: &Database, changes: &[PathChange], simultaneous: bool) 
 /// # Errors
 /// Returns an error if the queue cannot be read.
 pub fn has_pending(database: &Database) -> Result<bool> {
-    database
-        .connection()
-        .query_row("SELECT EXISTS(SELECT 1 FROM pending_path_changes)", [], |row| {
-            row.get(0)
-        })
-        .context("Failed to check the pending index changes")
+    database.has_pending_batches()
 }
 
 /// Return the number of queued changes.
@@ -177,11 +94,7 @@ pub fn has_pending(database: &Database) -> Result<bool> {
 /// # Errors
 /// Returns an error if the queue cannot be read.
 pub fn pending_count(database: &Database) -> Result<usize> {
-    let count: i64 = database
-        .connection()
-        .query_row("SELECT COUNT(*) FROM pending_path_changes", [], |row| row.get(0))
-        .context("Failed to count the pending index changes")?;
-    Ok(usize::try_from(count).unwrap_or(0))
+    database.pending_change_count()
 }
 
 /// Apply every queued batch to the index in order, removing each batch as it is applied.
@@ -218,6 +131,43 @@ pub fn drain_with_config(config: &UserConfig) -> Vec<String> {
     }
 }
 
+/// Convert `change` to its stored form, resolving its paths to absolute UTF-8 strings.
+fn stored_change_from_path_change(change: &PathChange) -> Result<StoredPendingChange> {
+    Ok(match change {
+        PathChange::Moved { from, to, is_directory } => StoredPendingChange::Moved {
+            from_path: absolute_path_string(from)?,
+            to_path: absolute_path_string(to)?,
+            is_directory: *is_directory,
+        },
+        PathChange::Removed { path, is_directory } => StoredPendingChange::Removed {
+            from_path: absolute_path_string(path)?,
+            is_directory: *is_directory,
+        },
+    })
+}
+
+/// Convert a [`StoredPendingChange`] back to a [`PathChange`].
+fn path_change_from_stored(stored: StoredPendingChange) -> PathChange {
+    match stored {
+        StoredPendingChange::Moved {
+            from_path,
+            to_path,
+            is_directory,
+        } => PathChange::Moved {
+            from: from_path.into(),
+            to: to_path.into(),
+            is_directory,
+        },
+        StoredPendingChange::Removed {
+            from_path,
+            is_directory,
+        } => PathChange::Removed {
+            path: from_path.into(),
+            is_directory,
+        },
+    }
+}
+
 /// Queue `changes` for the index named by `config` and return the warnings to show.
 fn enqueue_with_config(config: &UserConfig, changes: &[PathChange], simultaneous: bool) -> Vec<String> {
     if changes.is_empty() {
@@ -240,22 +190,24 @@ fn enqueue_with_config(config: &UserConfig, changes: &[PathChange], simultaneous
 /// Apply and remove the oldest queued batch in one transaction, returning false when the queue is empty.
 fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<bool> {
     let database = updater.database();
-    let transaction =
-        WriteScope::begin_immediate(database.connection()).context("Failed to begin applying queued changes")?;
-    let Some(batch) = read_oldest_batch(database)? else {
+    let session = database
+        .begin_write_session()
+        .context("Failed to begin applying queued changes")?;
+    let Some((batch_id, batch)) = session
+        .read_oldest_pending_batch()
+        .context("Failed to read the pending index changes")?
+    else {
         return Ok(false);
     };
 
+    let changes: Vec<PathChange> = batch.changes.into_iter().map(path_change_from_stored).collect();
     let report = if batch.simultaneous {
-        updater.apply_simultaneous_file_moves(&batch.changes)
+        updater.apply_simultaneous_file_moves_in_session(&session, &changes)
     } else {
-        updater.apply(&batch.changes)
+        updater.apply_in_session(&session, &changes)
     };
-    transaction.execute(
-        "DELETE FROM pending_path_changes WHERE batch_id = ?1",
-        params![batch.batch_id],
-    )?;
-    transaction
+    session.delete_pending_batch(batch_id)?;
+    session
         .commit()
         .context("Failed to commit the applied queued changes")?;
 
@@ -264,62 +216,13 @@ fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<b
     drain.report.removed += report.removed;
     drain.report.not_indexed += report.not_indexed;
     drain.report.errors.extend(report.errors);
-    drain
-        .directory_changes
-        .extend(batch.changes.into_iter().filter(|change| {
-            matches!(
-                change,
-                PathChange::Moved { is_directory: true, .. } | PathChange::Removed { is_directory: true, .. }
-            )
-        }));
-    Ok(true)
-}
-
-/// Read every row of the oldest batch in the queue.
-fn read_oldest_batch(database: &Database) -> Result<Option<QueuedBatch>> {
-    let connection = database.connection();
-    let Some((batch_id, batch_kind)) = connection
-        .query_row(
-            "SELECT batch_id, batch_kind FROM pending_path_changes ORDER BY id LIMIT 1",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    drain.directory_changes.extend(changes.into_iter().filter(|change| {
+        matches!(
+            change,
+            PathChange::Moved { is_directory: true, .. } | PathChange::Removed { is_directory: true, .. }
         )
-        .optional()
-        .context("Failed to read the pending index changes")?
-    else {
-        return Ok(None);
-    };
-
-    let mut statement = connection.prepare(
-        "SELECT change_kind, from_path, to_path, is_directory FROM pending_path_changes \
-         WHERE batch_id = ?1 ORDER BY id",
-    )?;
-    let changes = statement
-        .query_map(params![batch_id], |row| {
-            let change_kind: String = row.get(0)?;
-            let from_path: String = row.get(1)?;
-            let to_path: Option<String> = row.get(2)?;
-            let is_directory: bool = row.get(3)?;
-            Ok(match (change_kind.as_str(), to_path) {
-                (MOVED_CHANGE, Some(to_path)) => PathChange::Moved {
-                    from: from_path.into(),
-                    to: to_path.into(),
-                    is_directory,
-                },
-                _ => PathChange::Removed {
-                    path: from_path.into(),
-                    is_directory,
-                },
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .context("Failed to read the pending index changes")?;
-
-    Ok(Some(QueuedBatch {
-        batch_id,
-        simultaneous: batch_kind == SIMULTANEOUS_BATCH,
-        changes,
-    }))
+    }));
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -348,7 +251,7 @@ mod test_index_queue {
             let temp = TempDir::new().unwrap();
             fs::create_dir_all(temp.path().join("indexed")).unwrap();
             let mut config = UserConfig::default();
-            config.daemon.database_path = Some(temp.path().join("filefind.db"));
+            config.daemon.database_path = Some(temp.path().join("filefind.redb"));
             config.daemon.paths = vec![temp.path().join("indexed").to_string_lossy().to_string()];
             let index = Self { temp, config };
             index
@@ -458,13 +361,12 @@ mod test_index_queue {
         let index = QueueIndex::new();
         index.index(&["a.txt", "b.txt"]);
         let database = index.database();
-        database
-            .connection()
-            .execute(
-                "UPDATE files SET size = 1 WHERE full_path = ?1",
-                params![index.path("a.txt").to_string_lossy()],
-            )
+        let mut entry_a = database
+            .get_file_by_path(&index.path("a.txt").to_string_lossy())
+            .unwrap()
             .unwrap();
+        entry_a.size = 1;
+        database.insert_file(&entry_a).unwrap();
 
         enqueue(
             &database,
@@ -578,7 +480,7 @@ mod test_index_queue {
     fn queuing_without_an_index_does_nothing_and_creates_no_database() {
         let temp = TempDir::new().unwrap();
         let mut config = UserConfig::default();
-        let database_path = temp.path().join("filefind.db");
+        let database_path = temp.path().join("filefind.redb");
         config.daemon.database_path = Some(database_path.clone());
 
         let warnings = enqueue_with_config(
@@ -618,13 +520,18 @@ mod test_index_queue {
 
         enqueue(&database, &[PathChange::removed_file(Path::new("relative.txt"))], false).unwrap();
 
-        let stored: String = database
-            .connection()
-            .query_row("SELECT from_path FROM pending_path_changes", [], |row| row.get(0))
-            .unwrap();
+        let session = database.begin_write_session().unwrap();
+        let (_, batch) = session.read_oldest_pending_batch().unwrap().unwrap();
+        let StoredPendingChange::Removed { from_path, .. } = &batch.changes[0] else {
+            panic!("expected removed change");
+        };
         assert_eq!(
-            stored,
-            std::env::current_dir().unwrap().join("relative.txt").to_string_lossy()
+            from_path,
+            &std::env::current_dir()
+                .unwrap()
+                .join("relative.txt")
+                .to_string_lossy()
+                .into_owned()
         );
     }
 

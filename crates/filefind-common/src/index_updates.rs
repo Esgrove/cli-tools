@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, file_reference};
 
 use crate::config::UserConfig;
-use crate::database::{Database, WriteScope};
+use crate::database::{Database, DatabaseWriteSession};
 use crate::scope::{IndexScope, path_to_utf8};
 
 use root_resolver::RootResolver;
@@ -104,37 +104,37 @@ impl IndexUpdater {
     /// since the index stores absolute paths.
     #[must_use]
     pub fn apply(&self, changes: &[PathChange]) -> IndexUpdateReport {
-        let mut report = IndexUpdateReport::default();
-        let resolver = match self.root_resolver() {
-            Ok(resolver) => resolver,
+        let session = match self.database.begin_write_session() {
+            Ok(session) => session,
             Err(error) => {
-                report.errors.push(format!("{error:#}"));
-                return report;
-            }
-        };
-        // One transaction for the whole batch, with each change in its own savepoint,
-        // so a failed change rolls back alone and the rest commit together.
-        let batch = match WriteScope::begin_immediate(self.database.connection()) {
-            Ok(batch) => batch,
-            Err(error) => {
+                let mut report = IndexUpdateReport::default();
                 report.errors.push(format!("Failed to begin the index update: {error}"));
                 return report;
             }
         };
-        for change in changes {
-            match self.apply_change_in_savepoint(change, &resolver) {
-                Ok(ChangeOutcome::Moved) => report.moved += 1,
-                Ok(ChangeOutcome::Removed) => report.removed += 1,
-                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
-                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
-            }
-        }
-        if let Err(error) = batch.commit() {
+        let mut report = self.apply_in_session(&session, changes);
+        if let Err(error) = session.commit() {
             report
                 .errors
                 .push(format!("Failed to commit the index update: {error}"));
             report.moved = 0;
             report.removed = 0;
+        }
+        report
+    }
+
+    /// Apply `changes` in order inside an existing [`DatabaseWriteSession`].
+    #[must_use]
+    pub(crate) fn apply_in_session(&self, session: &DatabaseWriteSession, changes: &[PathChange]) -> IndexUpdateReport {
+        let mut report = IndexUpdateReport::default();
+        let resolver = self.root_resolver(session);
+        for change in changes {
+            match self.apply_change(session, change, &resolver) {
+                Ok(ChangeOutcome::Moved) => report.moved += 1,
+                Ok(ChangeOutcome::Removed) => report.removed += 1,
+                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
+                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
+            }
         }
         report
     }
@@ -145,17 +145,40 @@ impl IndexUpdater {
     /// and never inserts unindexed sources.
     #[must_use]
     pub fn apply_simultaneous_file_moves(&self, changes: &[PathChange]) -> IndexUpdateReport {
+        if changes.is_empty() {
+            return IndexUpdateReport::default();
+        }
+        let session = match self.database.begin_write_session() {
+            Ok(session) => session,
+            Err(error) => {
+                let mut report = IndexUpdateReport::default();
+                report.errors.push(format!("Failed to begin the index update: {error}"));
+                return report;
+            }
+        };
+        let mut report = self.apply_simultaneous_file_moves_in_session(&session, changes);
+        if let Err(error) = session.commit() {
+            report
+                .errors
+                .push(format!("Failed to commit the index update: {error}"));
+            report.moved = 0;
+            report.removed = 0;
+        }
+        report
+    }
+
+    /// Apply a simultaneous batch of file moves inside an existing [`DatabaseWriteSession`].
+    #[must_use]
+    pub(crate) fn apply_simultaneous_file_moves_in_session(
+        &self,
+        session: &DatabaseWriteSession,
+        changes: &[PathChange],
+    ) -> IndexUpdateReport {
         let mut report = IndexUpdateReport::default();
         if changes.is_empty() {
             return report;
         }
-        let resolver = match self.root_resolver() {
-            Ok(resolver) => resolver,
-            Err(error) => {
-                report.errors.push(format!("{error:#}"));
-                return report;
-            }
-        };
+        let resolver = self.root_resolver(session);
 
         let mut resolved_moves = Vec::with_capacity(changes.len());
         for change in changes {
@@ -187,7 +210,7 @@ impl IndexUpdater {
                 }
             };
 
-            let resolved_from = match self.find_indexed_entry(&from_abs, &resolver) {
+            let resolved_from = match Self::find_indexed_entry(session, &from_abs, &resolver) {
                 Ok(Some(matched)) => matched.stored_path,
                 Ok(None) => resolver.resolve_destination(&from_abs),
                 Err(error) => {
@@ -196,16 +219,10 @@ impl IndexUpdater {
                 }
             };
             let resolved_to = resolver.resolve_destination(&to_abs);
-            let in_scope = match self.is_indexed_location(&resolved_to) {
-                Ok(in_scope) => in_scope,
-                Err(error) => {
-                    report.errors.push(format!("{}: {error:#}", to.display()));
-                    return report;
-                }
-            };
+            let in_scope = self.is_indexed_location(session, &resolved_to);
             let new_name = crate::scope::extract_entry_name(&resolved_to).to_string();
             let (new_path, mft_reference) = if in_scope {
-                let reference = if self.database.is_on_ntfs_volume(&resolved_to).unwrap_or(false) {
+                let reference = if session.is_on_ntfs_volume(&resolved_to) {
                     file_reference(Path::new(&resolved_to))
                 } else {
                     None
@@ -223,7 +240,7 @@ impl IndexUpdater {
             });
         }
 
-        match self.database.reconcile_simultaneous_file_moves(&resolved_moves) {
+        match session.reconcile_simultaneous_file_moves(&resolved_moves) {
             Ok(counts) => {
                 report.moved = counts.moved;
                 report.removed = counts.removed;
@@ -235,7 +252,7 @@ impl IndexUpdater {
     }
 
     /// Collect deduplicated volume mount points and configured roots in stored spelling.
-    fn collect_stored_roots(&self) -> Result<Vec<String>> {
+    fn collect_stored_roots(&self, session: &DatabaseWriteSession) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut roots = Vec::new();
         for root in &self.scope.roots {
@@ -243,38 +260,36 @@ impl IndexUpdater {
                 roots.push(root.clone());
             }
         }
-        for volume in self.database.get_all_volumes()? {
+        for volume in session.volumes() {
             if !volume.mount_point.is_empty() && seen.insert(volume.mount_point.clone()) {
-                roots.push(volume.mount_point);
+                roots.push(volume.mount_point.clone());
             }
         }
-        Ok(roots)
+        roots
     }
 
     /// Create the resolver for one batch of changes over the stored roots.
-    fn root_resolver(&self) -> Result<RootResolver> {
-        Ok(RootResolver::new(self.collect_stored_roots()?))
-    }
-
-    /// Apply one change inside its own savepoint, rolling back only that change when it fails partway.
-    fn apply_change_in_savepoint(&self, change: &PathChange, resolver: &RootResolver) -> Result<ChangeOutcome> {
-        let savepoint = WriteScope::begin(self.database.connection())?;
-        let outcome = self.apply_change(change, resolver)?;
-        savepoint.commit()?;
-        Ok(outcome)
+    fn root_resolver(&self, session: &DatabaseWriteSession) -> RootResolver {
+        RootResolver::new(self.collect_stored_roots(session))
     }
 
     /// Apply one change to the index.
-    fn apply_change(&self, change: &PathChange, resolver: &RootResolver) -> Result<ChangeOutcome> {
+    fn apply_change(
+        &self,
+        session: &DatabaseWriteSession,
+        change: &PathChange,
+        resolver: &RootResolver,
+    ) -> Result<ChangeOutcome> {
         match change {
             PathChange::Moved { from, to, is_directory } => self.apply_move(
+                session,
                 &absolute_path_string(from)?,
                 &absolute_path_string(to)?,
                 *is_directory,
                 resolver,
             ),
             PathChange::Removed { path, is_directory } => {
-                self.apply_removal(&absolute_path_string(path)?, *is_directory, resolver)
+                Self::apply_removal(session, &absolute_path_string(path)?, *is_directory, resolver)
             }
         }
     }
@@ -282,25 +297,26 @@ impl IndexUpdater {
     /// Move the indexed entry at `from`, and everything under it for a directory, to `to`.
     fn apply_move(
         &self,
+        session: &DatabaseWriteSession,
         from: &str,
         to: &str,
         is_directory_hint: bool,
         resolver: &RootResolver,
     ) -> Result<ChangeOutcome> {
-        let (resolved_from, is_directory) = if let Some(matched) = self.find_indexed_entry(from, resolver)? {
+        let (resolved_from, is_directory) = if let Some(matched) = Self::find_indexed_entry(session, from, resolver)? {
             (matched.stored_path, is_directory_hint || matched.entry.is_directory)
-        } else if is_directory_hint && let Some(path) = self.find_indexed_subtree(from, resolver)? {
+        } else if is_directory_hint && let Some(path) = Self::find_indexed_subtree(session, from, resolver)? {
             (path, true)
         } else {
             return Ok(ChangeOutcome::NotIndexed);
         };
 
         let resolved_to = resolver.resolve_destination(to);
-        if !self.is_indexed_location(&resolved_to)? {
+        if !self.is_indexed_location(session, &resolved_to) {
             if is_directory {
-                self.database.delete_files_under_path(&resolved_from)?;
+                session.delete_files_under_path(&resolved_from)?;
             } else {
-                self.database.delete_file_by_path(&resolved_from)?;
+                session.delete_file_by_path(&resolved_from)?;
             }
             return Ok(ChangeOutcome::Removed);
         }
@@ -308,17 +324,12 @@ impl IndexUpdater {
         let new_name = crate::scope::extract_entry_name(&resolved_to).to_string();
         // A rename keeps the file reference and a copy to the destination gets a new one,
         // so entries on an NTFS volume take the reference they have on disk after the move.
-        let reads_references = self.database.is_on_ntfs_volume(&resolved_to)?;
+        let reads_references = session.is_on_ntfs_volume(&resolved_to);
         if is_directory {
-            let outcome = self.database.reconcile_moved_directory_in_scope(
-                &resolved_from,
-                &resolved_to,
-                &new_name,
-                &self.scope,
-            )?;
+            let outcome =
+                session.reconcile_moved_directory_in_scope(&resolved_from, &resolved_to, &new_name, &self.scope)?;
             if outcome.moved > 0 && reads_references {
-                self.database
-                    .refresh_mft_references_under_path(&resolved_to, |path| file_reference(Path::new(path)))?;
+                session.refresh_mft_references_under_path(&resolved_to, |path| file_reference(Path::new(path)))?;
             }
             return Ok(if outcome.moved > 0 {
                 ChangeOutcome::Moved
@@ -333,23 +344,33 @@ impl IndexUpdater {
         } else {
             None
         };
-        if self
-            .database
-            .reconcile_moved_file(&resolved_from, &resolved_to, &new_name, true, reference)?
-        {
+        if session.reconcile_moved_file(&resolved_from, &resolved_to, &new_name, true, reference)? {
             Ok(ChangeOutcome::Moved)
         } else {
             Ok(ChangeOutcome::NotIndexed)
         }
     }
 
+    /// Check whether `path` is on an indexed volume, inside configured roots, and not excluded.
+    fn is_indexed_location(&self, session: &DatabaseWriteSession, path: &str) -> bool {
+        let Some(volume) = session.volume_for_path(path) else {
+            return false;
+        };
+        self.scope.is_included(path, Some(&volume.mount_point))
+    }
+
     /// Remove the indexed entry at `path`, and everything under it for a directory.
-    fn apply_removal(&self, path: &str, is_directory: bool, resolver: &RootResolver) -> Result<ChangeOutcome> {
-        if let Some(matched) = self.find_indexed_entry(path, resolver)? {
+    fn apply_removal(
+        session: &DatabaseWriteSession,
+        path: &str,
+        is_directory: bool,
+        resolver: &RootResolver,
+    ) -> Result<ChangeOutcome> {
+        if let Some(matched) = Self::find_indexed_entry(session, path, resolver)? {
             let removed = if is_directory || matched.entry.is_directory {
-                self.database.delete_files_under_path(&matched.stored_path)? > 0
+                session.delete_files_under_path(&matched.stored_path)? > 0
             } else {
-                self.database.delete_file_by_path(&matched.stored_path)?
+                session.delete_file_by_path(&matched.stored_path)?
             };
             return Ok(if removed {
                 ChangeOutcome::Removed
@@ -359,8 +380,8 @@ impl IndexUpdater {
         }
 
         if is_directory
-            && let Some(resolved_path) = self.find_indexed_subtree(path, resolver)?
-            && self.database.delete_files_under_path(&resolved_path)? > 0
+            && let Some(resolved_path) = Self::find_indexed_subtree(session, path, resolver)?
+            && session.delete_files_under_path(&resolved_path)? > 0
         {
             return Ok(ChangeOutcome::Removed);
         }
@@ -371,15 +392,19 @@ impl IndexUpdater {
     /// Look up `path` directly in the index, falling back to aliased stored roots when absent.
     ///
     /// On Windows a path spelled with different letter case also matches its one indexed spelling.
-    fn find_indexed_entry(&self, path: &str, resolver: &RootResolver) -> Result<Option<IndexedEntryMatch>> {
-        if let Some(entry) = self.database.get_file_by_path(path)? {
+    fn find_indexed_entry(
+        session: &DatabaseWriteSession,
+        path: &str,
+        resolver: &RootResolver,
+    ) -> Result<Option<IndexedEntryMatch>> {
+        if let Some(entry) = session.get_file_by_path(path)? {
             return Ok(Some(IndexedEntryMatch {
                 stored_path: path.to_string(),
                 entry,
             }));
         }
         if cfg!(windows)
-            && let Some(entry) = self.database.get_file_by_path_ignoring_case(path)?
+            && let Some(entry) = session.get_file_by_path_ignoring_case(path)?
         {
             return Ok(Some(IndexedEntryMatch {
                 stored_path: entry.full_path.clone(),
@@ -395,7 +420,7 @@ impl IndexUpdater {
             while let Some(candidate) = candidates.get(cursor)
                 && candidate.relative_depth == depth
             {
-                if let Some(entry) = self.database.get_file_by_path(&candidate.mapped_path)? {
+                if let Some(entry) = session.get_file_by_path(&candidate.mapped_path)? {
                     depth_matches.push(IndexedEntryMatch {
                         stored_path: candidate.mapped_path.clone(),
                         entry,
@@ -415,8 +440,12 @@ impl IndexUpdater {
     }
 
     /// Find `path` or an unambiguous aliased root spelling that has indexed descendants.
-    fn find_indexed_subtree(&self, path: &str, resolver: &RootResolver) -> Result<Option<String>> {
-        if self.database.has_entries_under_path(path)? {
+    fn find_indexed_subtree(
+        session: &DatabaseWriteSession,
+        path: &str,
+        resolver: &RootResolver,
+    ) -> Result<Option<String>> {
+        if session.has_entries_under_path(path)? {
             return Ok(Some(path.to_string()));
         }
 
@@ -428,7 +457,7 @@ impl IndexUpdater {
             while let Some(candidate) = candidates.get(cursor)
                 && candidate.relative_depth == depth
             {
-                if self.database.has_entries_under_path(&candidate.mapped_path)? {
+                if session.has_entries_under_path(&candidate.mapped_path)? {
                     depth_matches.push(candidate.mapped_path.clone());
                 }
                 cursor += 1;
@@ -442,14 +471,6 @@ impl IndexUpdater {
         }
 
         Ok(None)
-    }
-
-    /// Check whether `path` is on an indexed volume, inside configured roots, and not excluded.
-    fn is_indexed_location(&self, path: &str) -> Result<bool> {
-        let Some(volume) = self.database.get_volume_for_path(path)? else {
-            return Ok(false);
-        };
-        Ok(self.scope.is_included(path, Some(&volume.mount_point)))
     }
 }
 
@@ -1343,7 +1364,7 @@ mod test_shared_scope_and_volumes {
 
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!((report.moved, report.removed), (0, 3));
-        assert!(database.search_by_path("", 100).unwrap().is_empty());
+        assert_eq!(database.search_by_path("", 100).unwrap(), []);
     }
 
     #[cfg(unix)]
@@ -1746,7 +1767,8 @@ mod test_index_updates_mutation_gaps {
                 Vec::new(),
             ),
         };
-        let roots = updater.collect_stored_roots().unwrap();
+        let session = updater.database.begin_write_session().unwrap();
+        let roots = updater.collect_stored_roots(&session);
         assert_eq!(roots, vec!["/media/two".to_string(), "/media/one".to_string()]);
     }
 
@@ -1892,15 +1914,14 @@ mod test_index_updates_mutation_gaps {
                 ),
             };
             let roots = RootResolver::new(vec![alias_one_str, alias_two_str]);
+            let session = updater.database.begin_write_session().unwrap();
             assert!(
-                updater
-                    .find_indexed_entry(&real_dir.join("sub/dup.txt").to_string_lossy(), &roots)
+                IndexUpdater::find_indexed_entry(&session, &real_dir.join("sub/dup.txt").to_string_lossy(), &roots)
                     .unwrap()
                     .is_none()
             );
             assert!(
-                updater
-                    .find_indexed_subtree(&real_dir.join("sub").to_string_lossy(), &roots)
+                IndexUpdater::find_indexed_subtree(&session, &real_dir.join("sub").to_string_lossy(), &roots)
                     .unwrap()
                     .is_none()
             );

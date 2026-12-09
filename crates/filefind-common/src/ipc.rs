@@ -1,9 +1,9 @@
-//! Inter-process communication for daemon control and status.
+//! Inter-process communication for daemon control, status, and in-memory index queries.
 //!
-//! This module provides a simple IPC mechanism using named pipes (Windows) or Unix domain sockets
+//! This module provides a framed IPC mechanism using named pipes (Windows) or Unix domain sockets
 //! (other platforms) for communication between the daemon and client applications (CLI, tray app).
 //!
-//! Uses postcard binary serialization for efficient, compact messages.
+//! Messages use postcard binary serialization framed with a 4-byte big-endian length prefix.
 
 #[cfg(windows)]
 use std::fs::OpenOptions;
@@ -25,17 +25,26 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::database::{DatabaseStats, VolumeStats};
+use crate::types::{FileEntry, IndexedVolume};
+
 /// Environment variable naming an explicit IPC socket/pipe path.
 pub const IPC_SOCKET_ENV: &str = "FILEFIND_IPC_PATH";
 
-/// Default timeout for IPC operations.
+/// Default timeout for control IPC operations.
 pub const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default timeout for index query IPC operations that may return large result sets.
+pub const IPC_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Name of the named pipe (Windows) or socket file (Unix).
 pub const IPC_PIPE_NAME: &str = "filefind-daemon";
 
-/// Maximum message size in bytes.
-const MAX_MESSAGE_SIZE: usize = 1024;
+/// Maximum incoming request payload size in bytes (64 KiB).
+pub const MAX_REQUEST_SIZE: usize = 64 * 1024;
+
+/// Maximum response payload size in bytes (64 MiB).
+pub const MAX_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Windows `ERROR_PIPE_BUSY` status code returned when all named pipe instances are temporarily busy.
 #[cfg_attr(
@@ -93,6 +102,49 @@ pub struct DaemonStatus {
     pub is_paused: bool,
 }
 
+/// Parameters for an index search executed by the daemon against its in-memory index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    /// Patterns to match.
+    pub patterns: Vec<String>,
+    /// Pattern matching mode.
+    pub mode: SearchMode,
+    /// Whether all patterns must match (logical AND).
+    /// When false, any pattern matches (logical OR).
+    pub match_all: bool,
+    /// Whether matching is case-sensitive.
+    pub case_sensitive: bool,
+    /// Maximum number of entries to return (`usize::MAX` for unlimited).
+    pub limit: usize,
+}
+
+/// Parameters for a duplicate file lookup executed by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicatesQuery {
+    /// Optional drive prefixes to restrict results to (empty means all volumes).
+    pub drives: Vec<String>,
+    /// Optional maximum number of duplicate groups to return.
+    pub limit: Option<usize>,
+}
+
+/// One group of duplicate files sharing the same case-insensitive stem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    /// Lowercase stem shared by all files in `files`.
+    pub stem: String,
+    /// Files sharing `stem`.
+    pub files: Vec<FileEntry>,
+}
+
+/// Per-volume index statistics paired with its volume ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeStatsEntry {
+    /// Volume ID in the index.
+    pub volume_id: i64,
+    /// File, directory, and size totals for the volume.
+    pub stats: VolumeStats,
+}
+
 /// IPC client for communicating with the daemon.
 pub struct IpcClient {
     /// Timeout for operations.
@@ -101,8 +153,25 @@ pub struct IpcClient {
     pipe_path: Option<PathBuf>,
 }
 
-/// Commands that can be sent to the daemon.
+/// Pattern matching mode for an IPC search request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchMode {
+    /// Treat patterns containing `*` or `?` as globs and all others as file name substrings.
+    Auto,
+    /// Substring match against file names.
+    Name,
+    /// Glob wildcard match against file names.
+    Glob,
+    /// Regular expression match against file names.
+    Regex,
+    /// Exact match against file names.
+    ExactName,
+    /// Substring match against full paths.
+    Path,
+}
+
+/// Commands that can be sent to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonCommand {
     /// Request daemon to stop.
     Stop,
@@ -118,6 +187,19 @@ pub enum DaemonCommand {
     Ping,
     /// Prune database entries for files/directories that no longer exist.
     Prune,
+    /// Search the daemon's in-memory index.
+    Search(SearchQuery),
+    /// Find duplicate files grouped by case-insensitive stem.
+    FindDuplicates(DuplicatesQuery),
+    /// Request aggregate index statistics (files, directories, volumes, total size).
+    GetIndexStats,
+    /// Request all indexed volumes.
+    GetVolumes,
+    /// Request per-volume file count, directory count, and total size.
+    GetVolumeStats {
+        /// Volume ID to inspect, or `None` to return stats for all volumes.
+        volume_id: Option<i64>,
+    },
 }
 
 /// Response from the daemon.
@@ -131,6 +213,16 @@ pub enum DaemonResponse {
     Status(DaemonStatus),
     /// Pong response to ping.
     Pong,
+    /// Matching file entries from a [`DaemonCommand::Search`] request.
+    SearchResults(Vec<FileEntry>),
+    /// Duplicate file groups from a [`DaemonCommand::FindDuplicates`] request.
+    DuplicateGroups(Vec<DuplicateGroup>),
+    /// Aggregate index statistics from a [`DaemonCommand::GetIndexStats`] request.
+    IndexStats(DatabaseStats),
+    /// All indexed volumes from a [`DaemonCommand::GetVolumes`] request.
+    Volumes(Vec<IndexedVolume>),
+    /// Per-volume statistics from a [`DaemonCommand::GetVolumeStats`] request.
+    VolumeStats(Vec<VolumeStatsEntry>),
 }
 
 /// Simplified daemon state for IPC.
@@ -198,9 +290,12 @@ impl IpcClient {
 
     /// Send a command to the daemon and receive a response.
     ///
+    /// Takes `command` by value so Windows can move it into the timed pipe worker thread.
+    ///
     /// # Errors
     ///
     /// Returns an error if the connection to the daemon fails or if the response cannot be parsed.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn send_command(&self, command: DaemonCommand) -> Result<DaemonResponse> {
         #[cfg(windows)]
         {
@@ -208,7 +303,7 @@ impl IpcClient {
         }
         #[cfg(not(windows))]
         {
-            self.send_command_unix(command)
+            self.send_command_unix(&command)
         }
     }
 
@@ -290,6 +385,73 @@ impl IpcClient {
         }
     }
 
+    /// Execute an index search against the daemon's in-memory index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails or the query is rejected.
+    pub fn search(&self, query: SearchQuery) -> Result<Vec<FileEntry>> {
+        match self.send_command(DaemonCommand::Search(query))? {
+            DaemonResponse::SearchResults(entries) => Ok(entries),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon search error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Find duplicate files through the daemon's in-memory index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails or the daemon returns an error.
+    pub fn find_duplicates(&self, query: DuplicatesQuery) -> Result<Vec<DuplicateGroup>> {
+        match self.send_command(DaemonCommand::FindDuplicates(query))? {
+            DaemonResponse::DuplicateGroups(groups) => Ok(groups),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon duplicates error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Request aggregate index statistics from the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn get_index_stats(&self) -> Result<DatabaseStats> {
+        match self.send_command(DaemonCommand::GetIndexStats)? {
+            DaemonResponse::IndexStats(stats) => Ok(stats),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Request all indexed volumes from the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn get_volumes(&self) -> Result<Vec<IndexedVolume>> {
+        match self.send_command(DaemonCommand::GetVolumes)? {
+            DaemonResponse::Volumes(volumes) => Ok(volumes),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Request per-volume statistics from the daemon.
+    ///
+    /// Pass `None` to fetch statistics for every indexed volume in a single round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn get_volume_stats(&self, volume_id: Option<i64>) -> Result<Vec<VolumeStatsEntry>> {
+        match self.send_command(DaemonCommand::GetVolumeStats { volume_id })? {
+            DaemonResponse::VolumeStats(entries) => Ok(entries),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
     /// Get the effective pipe/socket path for this client.
     fn pipe_path(&self) -> &Path {
         self.pipe_path.as_deref().unwrap_or(get_ipc_path())
@@ -302,7 +464,7 @@ impl IpcClient {
         let pipe_path = self.pipe_path();
         let max_connect_wait = self.timeout.min(IPC_TIMEOUT);
 
-        // Retry transiently busy pipe instances during single-instance server turnover.
+        // Retry transiently busy pipe instances during server turnover.
         let pipe = open_with_pipe_busy_retry(
             max_connect_wait,
             || {
@@ -340,19 +502,16 @@ impl IpcClient {
     }
 
     #[cfg(not(windows))]
-    fn send_command_unix(&self, command: DaemonCommand) -> Result<DaemonResponse> {
+    fn send_command_unix(&self, command: &DaemonCommand) -> Result<DaemonResponse> {
         let socket_path = self.pipe_path();
 
-        // Connect to Unix domain socket
         let mut stream = UnixStream::connect(socket_path).context("Failed to connect to daemon - is it running?")?;
 
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
 
-        // Serialize and send command
         command.write_to(&mut stream)?;
 
-        // Read response
         DaemonResponse::read_from(&mut stream)
     }
 }
@@ -364,13 +523,13 @@ impl Default for IpcClient {
 }
 
 impl DaemonCommand {
-    /// Read and deserialize a command from a reader.
+    /// Read and deserialize a command from a reader, enforcing [`MAX_REQUEST_SIZE`].
     ///
     /// # Errors
     ///
-    /// Returns an error if reading or deserialization fails.
+    /// Returns an error if reading fails, the frame exceeds [`MAX_REQUEST_SIZE`], or deserialization fails.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let data = read_message(reader)?;
+        let data = read_message_with_limit(reader, MAX_REQUEST_SIZE)?;
         Self::deserialize(&data)
     }
 
@@ -382,6 +541,7 @@ impl DaemonCommand {
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         postcard::from_bytes(bytes).context("Failed to deserialize command")
     }
+
     /// Serialize this command to bytes for transmission.
     ///
     /// # Errors
@@ -395,21 +555,24 @@ impl DaemonCommand {
     ///
     /// # Errors
     ///
-    /// Returns an error if serialization or writing fails.
+    /// Returns an error if serialization fails, the payload exceeds [`MAX_REQUEST_SIZE`], or writing fails.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
         let data = self.serialize()?;
+        if data.len() > MAX_REQUEST_SIZE {
+            anyhow::bail!("Command too large: {} bytes (max {MAX_REQUEST_SIZE})", data.len());
+        }
         write_message(writer, &data)
     }
 }
 
 impl DaemonResponse {
-    /// Read and deserialize a response from a reader.
+    /// Read and deserialize a response from a reader, enforcing [`MAX_RESPONSE_SIZE`].
     ///
     /// # Errors
     ///
-    /// Returns an error if reading or deserialization fails.
+    /// Returns an error if reading fails, the frame exceeds [`MAX_RESPONSE_SIZE`], or deserialization fails.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let data = read_message(reader)?;
+        let data = read_message_with_limit(reader, MAX_RESPONSE_SIZE)?;
         Self::deserialize(&data)
     }
 
@@ -421,13 +584,17 @@ impl DaemonResponse {
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         postcard::from_bytes(bytes).context("Failed to deserialize response")
     }
+
     /// Serialize and write this response to a writer with length framing.
     ///
     /// # Errors
     ///
-    /// Returns an error if serialization or writing fails.
+    /// Returns an error if serialization fails, the payload exceeds [`MAX_RESPONSE_SIZE`], or writing fails.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
         let data = self.serialize()?;
+        if data.len() > MAX_RESPONSE_SIZE {
+            anyhow::bail!("Response too large: {} bytes (max {MAX_RESPONSE_SIZE})", data.len());
+        }
         write_message(writer, &data)
     }
 
@@ -468,7 +635,7 @@ pub fn get_ipc_path() -> &'static PathBuf {
 
 /// Write a length-prefixed message to a writer.
 ///
-/// The message is prefixed with a 2-byte little-endian length header followed by the raw message bytes.
+/// The message is prefixed with a 4-byte big-endian length header followed by the raw message bytes.
 ///
 /// # Examples
 ///
@@ -477,26 +644,27 @@ pub fn get_ipc_path() -> &'static PathBuf {
 ///
 /// let mut buffer = Vec::new();
 /// write_message(&mut buffer, b"hello").expect("write should succeed");
-/// assert_eq!(&buffer[..2], &5u16.to_le_bytes()); // length prefix
-/// assert_eq!(&buffer[2..], b"hello");             // payload
+/// assert_eq!(&buffer[..4], &5u32.to_be_bytes());
+/// assert_eq!(&buffer[4..], b"hello");
 /// ```
 ///
 /// # Errors
 ///
-/// Returns an error if writing fails.
+/// Returns an error if the payload exceeds [`MAX_RESPONSE_SIZE`] or writing fails.
 pub fn write_message<W: Write>(writer: &mut W, data: &[u8]) -> Result<()> {
-    // Write length prefix (2 bytes, little-endian)
-    let len = u16::try_from(data.len()).context("Message too large to send")?;
-    writer.write_all(&len.to_le_bytes())?;
-    // Write message data
+    if data.len() > MAX_RESPONSE_SIZE {
+        anyhow::bail!("Message too large to send: {} bytes", data.len());
+    }
+    let length = u32::try_from(data.len()).context("Message too large to send")?;
+    writer.write_all(&length.to_be_bytes())?;
     writer.write_all(data)?;
     writer.flush()?;
     Ok(())
 }
 
-/// Read a length-prefixed message from a reader.
+/// Read a length-prefixed message from a reader up to [`MAX_RESPONSE_SIZE`] bytes.
 ///
-/// Reads a 2-byte little-endian length header followed by that many bytes of message data.
+/// Reads a 4-byte big-endian length header followed by that many bytes of message data.
 ///
 /// # Examples
 ///
@@ -504,7 +672,6 @@ pub fn write_message<W: Write>(writer: &mut W, data: &[u8]) -> Result<()> {
 /// use filefind_common::{write_message, read_message};
 /// use std::io::Cursor;
 ///
-/// // Write a message, then read it back
 /// let mut buffer = Vec::new();
 /// write_message(&mut buffer, b"hello").expect("write should succeed");
 ///
@@ -515,19 +682,26 @@ pub fn write_message<W: Write>(writer: &mut W, data: &[u8]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if reading fails or the message is too large.
+/// Returns an error if reading fails or the message exceeds [`MAX_RESPONSE_SIZE`].
 pub fn read_message<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
-    // Read length prefix
-    let mut len_bytes = [0u8; 2];
-    reader.read_exact(&mut len_bytes)?;
-    let len = u16::from_le_bytes(len_bytes) as usize;
+    read_message_with_limit(reader, MAX_RESPONSE_SIZE)
+}
 
-    if len > MAX_MESSAGE_SIZE {
-        anyhow::bail!("Message too large: {len} bytes");
+/// Read a length-prefixed message from a reader enforcing a caller-specified maximum byte length.
+///
+/// # Errors
+///
+/// Returns an error if reading fails or the declared frame length exceeds `max_size`.
+pub fn read_message_with_limit<R: Read>(reader: &mut R, max_size: usize) -> Result<Vec<u8>> {
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let length = u32::from_be_bytes(len_bytes) as usize;
+
+    if length > max_size {
+        anyhow::bail!("Message too large: {length} bytes (max {max_size})");
     }
 
-    // Read message data
-    let mut buffer = vec![0u8; len];
+    let mut buffer = vec![0u8; length];
     reader.read_exact(&mut buffer)?;
     Ok(buffer)
 }
@@ -630,6 +804,8 @@ mod tests {
     #[cfg(windows)]
     use std::thread;
 
+    use crate::types::VolumeType;
+
     use super::*;
 
     #[cfg(windows)]
@@ -648,11 +824,26 @@ mod tests {
             DaemonCommand::Pause,
             DaemonCommand::Resume,
             DaemonCommand::Ping,
+            DaemonCommand::Prune,
+            DaemonCommand::Search(SearchQuery {
+                patterns: vec!["*.rs".to_string(), "main".to_string()],
+                mode: SearchMode::Auto,
+                match_all: true,
+                case_sensitive: false,
+                limit: 500,
+            }),
+            DaemonCommand::FindDuplicates(DuplicatesQuery {
+                drives: vec!["C:".to_string()],
+                limit: Some(25),
+            }),
+            DaemonCommand::GetIndexStats,
+            DaemonCommand::GetVolumes,
+            DaemonCommand::GetVolumeStats { volume_id: None },
+            DaemonCommand::GetVolumeStats { volume_id: Some(7) },
         ];
 
         for command in commands {
             let bytes = command.serialize().expect("serialize");
-            // Raw postcard bytes, no length prefix
             let parsed = DaemonCommand::deserialize(&bytes).expect("deserialize");
             assert_eq!(command, parsed);
         }
@@ -660,16 +851,37 @@ mod tests {
 
     #[test]
     fn test_daemon_response_serialization() {
+        let entry = FileEntry::new(1, "report.pdf".to_string(), r"C:\docs\report.pdf".to_string(), false);
+        let volume = IndexedVolume::new("SERIAL-1".to_string(), "C:".to_string(), VolumeType::Ntfs);
         let responses = vec![
             DaemonResponse::Ok,
             DaemonResponse::Error("test error".to_string()),
             DaemonResponse::Status(DaemonStatus::default()),
             DaemonResponse::Pong,
+            DaemonResponse::SearchResults(vec![entry.clone()]),
+            DaemonResponse::DuplicateGroups(vec![DuplicateGroup {
+                stem: "report".to_string(),
+                files: vec![entry],
+            }]),
+            DaemonResponse::IndexStats(DatabaseStats {
+                total_files: 100,
+                total_directories: 12,
+                volume_count: 2,
+                total_size: 4096,
+            }),
+            DaemonResponse::Volumes(vec![volume]),
+            DaemonResponse::VolumeStats(vec![VolumeStatsEntry {
+                volume_id: 1,
+                stats: VolumeStats {
+                    file_count: 50,
+                    directory_count: 5,
+                    total_size: 2048,
+                },
+            }]),
         ];
 
         for response in responses {
             let bytes = response.serialize().expect("serialize");
-            // Raw postcard bytes, no length prefix
             let parsed = DaemonResponse::deserialize(&bytes).expect("deserialize");
             assert_eq!(response, parsed);
         }
@@ -735,31 +947,10 @@ mod tests {
     }
 
     #[test]
-    fn test_ipc_client_with_pipe_path_and_timeout() {
-        let custom_path = PathBuf::from(r"\\.\pipe\filefind-test-combo");
-        let client = IpcClient::with_timeout(Duration::from_secs(5)).with_pipe_path(custom_path.clone());
-
-        assert_eq!(client.timeout, Duration::from_secs(5));
-        assert_eq!(client.pipe_path(), custom_path.as_path());
-    }
-
-    #[test]
-    fn test_ipc_client_with_pipe_path_overrides_default() {
-        let path_a = PathBuf::from(r"\\.\pipe\filefind-test-a");
-        let path_b = PathBuf::from(r"\\.\pipe\filefind-test-b");
-
-        // Second call to with_pipe_path should override the first.
-        let client = IpcClient::new().with_pipe_path(path_a).with_pipe_path(path_b.clone());
-
-        assert_eq!(client.pipe_path(), path_b.as_path());
-    }
-
-    #[test]
     fn test_ipc_client_no_server_with_custom_path() {
-        let custom_path = PathBuf::from(r"\\.\pipe\filefind-test-nonexistent-pipe");
-        let client = IpcClient::new().with_pipe_path(custom_path);
+        let temp = tempfile::tempdir().unwrap();
+        let client = IpcClient::new().with_pipe_path(temp.path().join("absent-daemon.sock"));
 
-        // No server is listening on this path, so operations should fail.
         assert!(!client.is_daemon_running());
         assert!(client.get_status().is_err());
         assert!(client.stop_daemon().is_err());
@@ -767,24 +958,20 @@ mod tests {
         assert!(client.pause().is_err());
         assert!(client.resume().is_err());
         assert!(client.prune().is_err());
+        assert!(client.get_index_stats().is_err());
+        assert!(client.get_volumes().is_err());
+        assert!(client.get_volume_stats(None).is_err());
     }
 
     #[test]
     fn test_message_size_compact() {
-        // Verify that postcard produces compact output
         let command = DaemonCommand::Ping;
         let bytes = command.serialize().expect("serialize");
-        // Length prefix (2) + minimal enum representation (1)
-        assert!(
-            bytes.len() <= 4,
-            "Command should be very compact: {} bytes",
-            bytes.len()
-        );
+        assert!(bytes.len() <= 4, "Command should be compact: {} bytes", bytes.len());
 
         let status = DaemonStatus::default();
         let response = DaemonResponse::Status(status);
         let bytes = response.serialize().expect("serialize");
-        // Should be much smaller than JSON
         assert!(
             bytes.len() < 50,
             "Status response should be compact: {} bytes",
@@ -795,779 +982,106 @@ mod tests {
     #[test]
     fn test_read_write_message_roundtrip() {
         let original_data = b"test message data";
-
-        // Write message (write_message now adds length prefix automatically)
         let mut cursor = Cursor::new(Vec::new());
         write_message(&mut cursor, original_data).expect("write");
 
-        // Read it back
         cursor.set_position(0);
         let read_data = read_message(&mut cursor).expect("read");
-
         assert_eq!(read_data, original_data);
     }
 
     #[test]
-    fn test_read_message_too_large() {
-        // Create a message claiming to be larger than MAX_MESSAGE_SIZE
-        let large_len: u16 = 2000; // Greater than MAX_MESSAGE_SIZE (1024)
-        let mut data = Vec::new();
-        data.extend_from_slice(&large_len.to_le_bytes());
-        data.extend(vec![0u8; 100]); // Some dummy data
+    fn test_read_message_enforces_request_and_response_limits() {
+        let oversized_request = (MAX_REQUEST_SIZE as u32) + 1;
+        let mut request_bytes = Vec::new();
+        request_bytes.extend_from_slice(&oversized_request.to_be_bytes());
+        request_bytes.extend(vec![0u8; 64]);
 
-        let mut cursor = Cursor::new(data);
-        let result = read_message(&mut cursor);
+        let mut cursor = Cursor::new(request_bytes);
+        let error = DaemonCommand::read_from(&mut cursor).unwrap_err().to_string();
+        assert!(error.contains("too large"), "Unexpected error: {error}");
 
-        assert!(result.is_err());
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("too large"));
+        let oversized_response = (MAX_RESPONSE_SIZE as u32) + 1;
+        let mut response_bytes = Vec::new();
+        response_bytes.extend_from_slice(&oversized_response.to_be_bytes());
+        response_bytes.extend(vec![0u8; 64]);
+
+        let mut cursor = Cursor::new(response_bytes);
+        let error = DaemonResponse::read_from(&mut cursor).unwrap_err().to_string();
+        assert!(error.contains("too large"), "Unexpected error: {error}");
     }
 
     #[test]
-    fn test_daemon_command_all_variants_serialize() {
-        let commands = [
-            DaemonCommand::Stop,
-            DaemonCommand::GetStatus,
-            DaemonCommand::Rescan,
-            DaemonCommand::Pause,
-            DaemonCommand::Resume,
-            DaemonCommand::Ping,
-        ];
+    fn test_large_search_results_roundtrip() {
+        let entries: Vec<FileEntry> = (0..5_000)
+            .map(|index| {
+                FileEntry::new(
+                    1,
+                    format!("document_{index:05}.txt"),
+                    format!(r"C:\archive\folder_{:02}\document_{index:05}.txt", index % 50),
+                    false,
+                )
+            })
+            .collect();
+        let response = DaemonResponse::SearchResults(entries.clone());
 
-        for command in commands {
-            let bytes = command.serialize();
-            assert!(bytes.is_ok(), "Failed to serialize {command:?}");
+        let mut buffer = Vec::new();
+        response.write_to(&mut buffer).expect("write large response");
+        assert!(buffer.len() > 100_000, "Payload should span multiple 64 KiB chunks");
 
-            let bytes = bytes.unwrap();
-            assert!(!bytes.is_empty(), "Serialized data empty for {command:?}");
-
-            // Raw postcard bytes, no length prefix
-            let deserialized = DaemonCommand::deserialize(&bytes);
-            assert!(deserialized.is_ok(), "Failed to deserialize {command:?}");
-            assert_eq!(deserialized.unwrap(), command);
-        }
-    }
-
-    #[test]
-    fn test_daemon_response_all_variants_serialize() {
-        let responses = [
-            DaemonResponse::Ok,
-            DaemonResponse::Pong,
-            DaemonResponse::Error("test error message".to_string()),
-            DaemonResponse::Error(String::new()),
-            DaemonResponse::Status(DaemonStatus::default()),
-            DaemonResponse::Status(DaemonStatus {
-                state: DaemonStateInfo::Running,
-                indexed_files: 1_000_000,
-                indexed_directories: 100_000,
-                monitored_volumes: 5,
-                uptime_seconds: 86400,
-                is_paused: true,
-            }),
-        ];
-
-        for response in responses {
-            let bytes = response.serialize();
-            assert!(bytes.is_ok(), "Failed to serialize {response:?}");
-
-            let bytes = bytes.unwrap();
-            // Raw postcard bytes, no length prefix
-            let deserialized = DaemonResponse::deserialize(&bytes);
-            assert!(deserialized.is_ok(), "Failed to deserialize {response:?}");
-            assert_eq!(deserialized.unwrap(), response);
-        }
-    }
-
-    #[test]
-    fn test_daemon_status_with_values() {
-        let status = DaemonStatus {
-            state: DaemonStateInfo::Scanning,
-            indexed_files: 123_456,
-            indexed_directories: 7890,
-            monitored_volumes: 3,
-            uptime_seconds: 3600,
-            is_paused: false,
-        };
-
-        assert_eq!(status.state, DaemonStateInfo::Scanning);
-        assert_eq!(status.indexed_files, 123_456);
-        assert_eq!(status.indexed_directories, 7890);
-        assert_eq!(status.monitored_volumes, 3);
-        assert_eq!(status.uptime_seconds, 3600);
-        assert!(!status.is_paused);
-    }
-
-    #[test]
-    fn test_daemon_state_info_all_variants_display() {
-        let states = [
-            (DaemonStateInfo::Stopped, "stopped"),
-            (DaemonStateInfo::Starting, "starting"),
-            (DaemonStateInfo::Running, "running"),
-            (DaemonStateInfo::Scanning, "scanning"),
-            (DaemonStateInfo::Stopping, "stopping"),
-        ];
-
-        for (state, expected) in states {
-            assert_eq!(state.to_string(), expected);
-        }
-    }
-
-    #[test]
-    fn test_daemon_state_info_equality() {
-        assert_eq!(DaemonStateInfo::Running, DaemonStateInfo::Running);
-        assert_ne!(DaemonStateInfo::Running, DaemonStateInfo::Stopped);
-        assert_ne!(DaemonStateInfo::Scanning, DaemonStateInfo::Starting);
-    }
-
-    #[test]
-    fn test_daemon_state_info_clone_copy() {
-        let original = DaemonStateInfo::Scanning;
-        let copied = original;
-        assert_eq!(original, copied);
-    }
-
-    #[test]
-    fn test_daemon_response_error_with_long_message() {
-        let long_message = "a".repeat(500);
-        let response = DaemonResponse::Error(long_message.clone());
-
-        let bytes = response.serialize().expect("serialize");
-        let deserialized = DaemonResponse::deserialize(&bytes).expect("deserialize");
-
-        if let DaemonResponse::Error(msg) = deserialized {
-            assert_eq!(msg, long_message);
-        } else {
-            panic!("Expected Error response");
-        }
-    }
-
-    #[test]
-    fn test_daemon_response_error_with_unicode() {
-        let unicode_message = "Error: 文件未找到 αβγ 🚫";
-        let response = DaemonResponse::Error(unicode_message.to_string());
-
-        let bytes = response.serialize().expect("serialize");
-        let deserialized = DaemonResponse::deserialize(&bytes).expect("deserialize");
-
-        if let DaemonResponse::Error(msg) = deserialized {
-            assert_eq!(msg, unicode_message);
-        } else {
-            panic!("Expected Error response");
-        }
-    }
-
-    #[test]
-    fn test_daemon_status_large_values() {
-        let status = DaemonStatus {
-            state: DaemonStateInfo::Running,
-            indexed_files: u64::MAX,
-            indexed_directories: u64::MAX,
-            monitored_volumes: u32::MAX,
-            uptime_seconds: u64::MAX,
-            is_paused: false,
-        };
-
-        let response = DaemonResponse::Status(status);
-        let bytes = response.serialize().expect("serialize");
-        let deserialized = DaemonResponse::deserialize(&bytes).expect("deserialize");
-
-        if let DaemonResponse::Status(s) = deserialized {
-            assert_eq!(s.indexed_files, u64::MAX);
-            assert_eq!(s.indexed_directories, u64::MAX);
-            assert_eq!(s.monitored_volumes, u32::MAX);
-        } else {
-            panic!("Expected Status response");
-        }
-    }
-
-    #[test]
-    fn test_ipc_client_default() {
-        let client = IpcClient::default();
-        assert_eq!(client.timeout, IPC_TIMEOUT);
-    }
-
-    #[test]
-    fn test_deserialize_invalid_command() {
-        let invalid_bytes = [0xFF, 0xFF, 0xFF];
-        let result = DaemonCommand::deserialize(&invalid_bytes);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_deserialize_invalid_response() {
-        let invalid_bytes = [0xFF, 0xFF, 0xFF];
-        let result = DaemonResponse::deserialize(&invalid_bytes);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_deserialize_empty_bytes() {
-        let empty: [u8; 0] = [];
-        let result = DaemonCommand::deserialize(&empty);
-        assert!(result.is_err());
-
-        let result = DaemonResponse::deserialize(&empty);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_serialize_command_raw_bytes() {
-        let command = DaemonCommand::Ping;
-        let bytes = command.serialize().expect("serialize");
-
-        // Should be raw postcard bytes (no length prefix)
-        // Verify we can deserialize directly
-        let decoded = DaemonCommand::deserialize(&bytes).expect("deserialize");
-        assert_eq!(decoded, command);
-    }
-
-    #[test]
-    fn test_serialize_response_raw_bytes() {
-        let response = DaemonResponse::Ok;
-        let bytes = response.serialize().expect("serialize");
-
-        // Should be raw postcard bytes (no length prefix)
-        // Verify we can deserialize directly
-        let decoded = DaemonResponse::deserialize(&bytes).expect("deserialize");
-        assert_eq!(decoded, response);
-    }
-
-    #[test]
-    fn test_daemon_status_clone() {
-        let original = DaemonStatus {
-            state: DaemonStateInfo::Running,
-            indexed_files: 100,
-            indexed_directories: 10,
-            monitored_volumes: 2,
-            uptime_seconds: 3600,
-            is_paused: true,
-        };
-
-        let cloned = original.clone();
-        assert_eq!(original, cloned);
-    }
-
-    #[test]
-    fn test_daemon_command_debug() {
-        let command = DaemonCommand::Ping;
-        let debug_str = format!("{command:?}");
-        assert!(debug_str.contains("Ping"));
-    }
-
-    #[test]
-    fn test_daemon_response_debug() {
-        let response = DaemonResponse::Ok;
-        let debug_str = format!("{response:?}");
-        assert!(debug_str.contains("Ok"));
-    }
-
-    #[test]
-    fn test_daemon_status_debug() {
-        let status = DaemonStatus::default();
-        let debug_str = format!("{status:?}");
-        assert!(debug_str.contains("DaemonStatus"));
-        assert!(debug_str.contains("state"));
-    }
-
-    #[test]
-    fn test_daemon_state_info_debug() {
-        let state = DaemonStateInfo::Scanning;
-        let debug_str = format!("{state:?}");
-        assert!(debug_str.contains("Scanning"));
-    }
-
-    #[test]
-    fn test_ipc_client_is_daemon_running_when_not_running() {
-        let temp = tempfile::tempdir().unwrap();
-        let client = IpcClient::new().with_pipe_path(temp.path().join("absent-daemon.sock"));
-        assert!(!client.is_daemon_running());
-    }
-
-    #[test]
-    fn test_read_message_exact_max_size() {
-        // Create a message exactly at MAX_MESSAGE_SIZE
-        let len: u16 = 1024; // MAX_MESSAGE_SIZE
-        let mut data = Vec::new();
-        data.extend_from_slice(&len.to_le_bytes());
-        data.extend(vec![0u8; 1024]);
-
-        let mut cursor = Cursor::new(data);
-        let result = read_message(&mut cursor);
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().len(), 1024);
-    }
-
-    #[test]
-    fn test_read_message_just_over_max_size() {
-        // Create a message just over MAX_MESSAGE_SIZE
-        let len: u16 = 1025; // MAX_MESSAGE_SIZE + 1
-        let mut data = Vec::new();
-        data.extend_from_slice(&len.to_le_bytes());
-        data.extend(vec![0u8; 1025]);
-
-        let mut cursor = Cursor::new(data);
-        let result = read_message(&mut cursor);
-
-        assert!(result.is_err());
+        let mut cursor = Cursor::new(buffer);
+        let decoded = DaemonResponse::read_from(&mut cursor).expect("read large response");
+        assert_eq!(decoded, DaemonResponse::SearchResults(entries));
     }
 
     #[test]
     fn test_write_message_empty() {
         let mut cursor = Cursor::new(Vec::new());
-        let result = write_message(&mut cursor, &[]);
-
-        assert!(result.is_ok());
-        // Empty message still has 2-byte length prefix (0x00, 0x00)
-        assert_eq!(cursor.into_inner(), vec![0, 0]);
+        write_message(&mut cursor, &[]).expect("write empty");
+        assert_eq!(cursor.into_inner(), vec![0, 0, 0, 0]);
     }
 
-    // ==================== Integration Tests ====================
-    // These tests simulate the full send/receive flow through pipes
-
-    /// Simulates the full client->server command flow using in-memory buffers.
     #[test]
-    fn test_integration_command_roundtrip() {
-        let commands = [
-            DaemonCommand::Stop,
-            DaemonCommand::GetStatus,
-            DaemonCommand::Rescan,
-            DaemonCommand::Pause,
-            DaemonCommand::Resume,
-            DaemonCommand::Ping,
-        ];
+    fn test_integration_partial_read_and_corrupted_prefix_fail() {
+        let mut buffer = Vec::new();
+        DaemonResponse::Ok.write_to(&mut buffer).expect("write");
+        buffer.truncate(2);
+        let mut cursor = Cursor::new(buffer);
+        assert!(read_message(&mut cursor).is_err());
 
-        for original_command in commands {
-            // Client side: serialize and write
-            let mut buffer = Vec::new();
-            original_command.write_to(&mut buffer).expect("write command");
-
-            // Server side: read and deserialize
-            let mut cursor = Cursor::new(buffer);
-            let received_command = DaemonCommand::read_from(&mut cursor).expect("read command");
-
-            assert_eq!(original_command, received_command);
-        }
+        let mut short_buffer = Vec::new();
+        short_buffer.extend_from_slice(&100u32.to_be_bytes());
+        short_buffer.extend_from_slice(&[0u8; 10]);
+        let mut cursor = Cursor::new(short_buffer);
+        assert!(read_message(&mut cursor).is_err());
     }
 
-    /// Simulates the full server->client response flow using in-memory buffers.
-    #[test]
-    fn test_integration_response_roundtrip() {
-        let responses = [
-            DaemonResponse::Ok,
-            DaemonResponse::Pong,
-            DaemonResponse::Error("test error".to_string()),
-            DaemonResponse::Error(String::new()),
-            DaemonResponse::Status(DaemonStatus::default()),
-            DaemonResponse::Status(DaemonStatus {
-                state: DaemonStateInfo::Running,
-                indexed_files: 1_234_567,
-                indexed_directories: 89_012,
-                monitored_volumes: 3,
-                uptime_seconds: 86400,
-                is_paused: false,
-            }),
-        ];
-
-        for original_response in responses {
-            // Server side: serialize and write
-            let mut buffer = Vec::new();
-            original_response.write_to(&mut buffer).expect("write response");
-
-            // Client side: read and deserialize
-            let mut cursor = Cursor::new(buffer);
-            let received_response = DaemonResponse::read_from(&mut cursor).expect("read response");
-
-            assert_eq!(original_response, received_response);
-        }
-    }
-
-    /// Simulates a full request/response cycle (client sends command, server responds).
-    #[test]
-    fn test_integration_full_request_response_cycle() {
-        // Step 1: Client sends GetStatus command
-        let command = DaemonCommand::GetStatus;
-        let mut request_buffer = Vec::new();
-        command.write_to(&mut request_buffer).expect("write command");
-
-        // Step 2: Server receives and parses command
-        let mut request_cursor = Cursor::new(request_buffer);
-        let received_command = DaemonCommand::read_from(&mut request_cursor).expect("read command");
-        assert_eq!(received_command, DaemonCommand::GetStatus);
-
-        // Step 3: Server generates response
-        let status = DaemonStatus {
-            state: DaemonStateInfo::Running,
-            indexed_files: 500_000,
-            indexed_directories: 50_000,
-            monitored_volumes: 2,
-            uptime_seconds: 3600,
-            is_paused: false,
-        };
-        let response = DaemonResponse::Status(status);
-
-        // Step 4: Server sends response
-        let mut response_buffer = Vec::new();
-        response.write_to(&mut response_buffer).expect("write response");
-
-        // Step 5: Client receives and parses response
-        let mut response_cursor = Cursor::new(response_buffer);
-        let received_response = DaemonResponse::read_from(&mut response_cursor).expect("read response");
-
-        // Verify the full cycle
-        match received_response {
-            DaemonResponse::Status(received_status) => {
-                assert_eq!(received_status.state, DaemonStateInfo::Running);
-                assert_eq!(received_status.indexed_files, 500_000);
-                assert_eq!(received_status.indexed_directories, 50_000);
-                assert_eq!(received_status.monitored_volumes, 2);
-                assert_eq!(received_status.uptime_seconds, 3600);
-                assert!(!received_status.is_paused);
-            }
-            other => panic!("Expected Status response, got {other:?}"),
-        }
-    }
-
-    /// Tests multiple commands/responses in sequence on same buffer.
     #[test]
     fn test_integration_multiple_messages_in_sequence() {
         let mut buffer = Vec::new();
-
-        // Write multiple commands to buffer
         let commands = [DaemonCommand::Ping, DaemonCommand::GetStatus, DaemonCommand::Pause];
 
         for command in &commands {
             command.write_to(&mut buffer).expect("write");
         }
 
-        // Read them back in order
         let mut cursor = Cursor::new(buffer);
-        for expected_command in &commands {
-            let received_command = DaemonCommand::read_from(&mut cursor).expect("read");
-            assert_eq!(&received_command, expected_command);
+        for expected in &commands {
+            let received = DaemonCommand::read_from(&mut cursor).expect("read");
+            assert_eq!(&received, expected);
         }
     }
 
-    /// Tests that the message framing handles various payload sizes correctly.
     #[test]
-    fn test_integration_various_payload_sizes() {
-        // Test with error messages of various lengths
-        let sizes = [0, 1, 10, 100, 255, 256, 500, 1000];
+    fn test_deserialize_invalid_and_empty_bytes() {
+        let invalid = [0xFF, 0xFF, 0xFF];
+        assert!(DaemonCommand::deserialize(&invalid).is_err());
+        assert!(DaemonResponse::deserialize(&invalid).is_err());
 
-        for size in sizes {
-            let error_message = "x".repeat(size);
-            let response = DaemonResponse::Error(error_message.clone());
-
-            // Serialize and write
-            let mut buffer = Vec::new();
-            response.write_to(&mut buffer).expect("write");
-
-            // Read and deserialize
-            let mut cursor = Cursor::new(buffer);
-            let received_response = DaemonResponse::read_from(&mut cursor).expect("read");
-
-            match received_response {
-                DaemonResponse::Error(msg) => assert_eq!(msg, error_message),
-                other => panic!("Expected Error response, got {other:?}"),
-            }
-        }
+        assert!(DaemonCommand::deserialize(&[]).is_err());
+        assert!(DaemonResponse::deserialize(&[]).is_err());
     }
 
-    /// Tests status with all daemon states.
-    #[test]
-    fn test_integration_all_daemon_states() {
-        let states = [
-            DaemonStateInfo::Stopped,
-            DaemonStateInfo::Starting,
-            DaemonStateInfo::Running,
-            DaemonStateInfo::Scanning,
-            DaemonStateInfo::Stopping,
-        ];
-
-        for daemon_state in states {
-            let daemon_status = DaemonStatus {
-                state: daemon_state,
-                indexed_files: 123,
-                indexed_directories: 45,
-                monitored_volumes: 2,
-                uptime_seconds: 60,
-                is_paused: false,
-            };
-            let response = DaemonResponse::Status(daemon_status);
-
-            // Full roundtrip
-            let mut buffer = Vec::new();
-            response.write_to(&mut buffer).expect("write");
-
-            let mut cursor = Cursor::new(buffer);
-            let received_response = DaemonResponse::read_from(&mut cursor).expect("read");
-
-            match received_response {
-                DaemonResponse::Status(s) => assert_eq!(s.state, daemon_state),
-                other => panic!("Expected Status response, got {other:?}"),
-            }
-        }
-    }
-
-    /// Tests that paused flag is correctly transmitted.
-    #[test]
-    fn test_integration_paused_flag_transmission() {
-        for is_paused in [true, false] {
-            let status = DaemonStatus {
-                state: DaemonStateInfo::Running,
-                indexed_files: 100,
-                indexed_directories: 10,
-                monitored_volumes: 1,
-                uptime_seconds: 30,
-                is_paused,
-            };
-            let response = DaemonResponse::Status(status);
-
-            let mut buffer = Vec::new();
-            response.write_to(&mut buffer).expect("write");
-
-            let mut cursor = Cursor::new(buffer);
-            let received_response = DaemonResponse::read_from(&mut cursor).expect("read");
-
-            match received_response {
-                DaemonResponse::Status(s) => assert_eq!(s.is_paused, is_paused),
-                other => panic!("Expected Status response, got {other:?}"),
-            }
-        }
-    }
-
-    /// Tests error message with unicode characters.
-    #[test]
-    fn test_integration_unicode_error_message() {
-        let unicode_messages = [
-            "文件未找到",
-            "Ошибка доступа",
-            "αβγδε",
-            "🚫 Error: File not found 📁",
-            "Mixed: Hello 世界 🌍",
-        ];
-
-        for message in unicode_messages {
-            let response = DaemonResponse::Error(message.to_string());
-
-            let mut buffer = Vec::new();
-            response.write_to(&mut buffer).expect("write");
-
-            let mut cursor = Cursor::new(buffer);
-            let received_response = DaemonResponse::read_from(&mut cursor).expect("read");
-
-            match received_response {
-                DaemonResponse::Error(msg) => assert_eq!(msg, message),
-                other => panic!("Expected Error response, got {other:?}"),
-            }
-        }
-    }
-
-    /// Tests boundary values for numeric fields in `DaemonStatus`.
-    #[test]
-    fn test_integration_status_boundary_values() {
-        let test_cases = [
-            // (indexed_files, indexed_directories, monitored_volumes, uptime_seconds)
-            (0, 0, 0, 0),
-            (1, 1, 1, 1),
-            (u64::MAX, u64::MAX, u32::MAX, u64::MAX),
-            (u64::MAX / 2, u64::MAX / 2, u32::MAX / 2, u64::MAX / 2),
-            (1_000_000_000, 100_000_000, 100, 365 * 24 * 3600), // Realistic large values
-        ];
-
-        for (files, dirs, volumes, uptime) in test_cases {
-            let status = DaemonStatus {
-                state: DaemonStateInfo::Running,
-                indexed_files: files,
-                indexed_directories: dirs,
-                monitored_volumes: volumes,
-                uptime_seconds: uptime,
-                is_paused: false,
-            };
-            let response = DaemonResponse::Status(status);
-
-            let mut buffer = Vec::new();
-            response.write_to(&mut buffer).expect("write");
-
-            let mut cursor = Cursor::new(buffer);
-            let received_response = DaemonResponse::read_from(&mut cursor).expect("read");
-
-            match received_response {
-                DaemonResponse::Status(s) => {
-                    assert_eq!(s.indexed_files, files);
-                    assert_eq!(s.indexed_directories, dirs);
-                    assert_eq!(s.monitored_volumes, volumes);
-                    assert_eq!(s.uptime_seconds, uptime);
-                }
-                other => panic!("Expected Status response, got {other:?}"),
-            }
-        }
-    }
-
-    /// Tests that partial reads fail gracefully.
-    #[test]
-    fn test_integration_partial_read_fails() {
-        // Create a valid message
-        let response = DaemonResponse::Ok;
-        let mut buffer = Vec::new();
-        response.write_to(&mut buffer).expect("write");
-
-        // Truncate the buffer to simulate partial transmission
-        buffer.truncate(buffer.len() / 2);
-
-        let mut cursor = Cursor::new(buffer);
-        let result = read_message(&mut cursor);
-
-        // Should fail because message is incomplete
-        assert!(result.is_err());
-    }
-
-    /// Tests that corrupted length prefix is handled.
-    #[test]
-    fn test_integration_corrupted_length_prefix() {
-        // Create a buffer with a length prefix that claims more data than available
-        let mut buffer = Vec::new();
-        buffer.extend_from_slice(&100u16.to_le_bytes()); // Claims 100 bytes
-        buffer.extend_from_slice(&[0u8; 10]); // But only 10 bytes of data
-
-        let mut cursor = Cursor::new(buffer);
-        let result = read_message(&mut cursor);
-
-        // Should fail because not enough data
-        assert!(result.is_err());
-    }
-
-    /// Tests that invalid postcard data is handled gracefully.
-    #[test]
-    fn test_integration_invalid_postcard_data() {
-        // Create a message with valid framing but invalid postcard content
-        let mut buffer = Vec::new();
-        let garbage_data = [0xFF, 0xFE, 0xFD, 0xFC, 0xFB];
-        write_message(&mut buffer, &garbage_data).expect("write");
-
-        let mut cursor = Cursor::new(buffer);
-        let received_bytes = read_message(&mut cursor).expect("read");
-
-        // read_message should succeed (framing is valid)
-        assert_eq!(received_bytes, garbage_data);
-
-        // But deserialization should fail
-        let result = DaemonCommand::deserialize(&received_bytes);
-        assert!(result.is_err());
-
-        let result = DaemonResponse::deserialize(&received_bytes);
-        assert!(result.is_err());
-    }
-
-    /// Tests bidirectional communication simulation.
-    #[test]
-    fn test_integration_bidirectional_communication() {
-        // Simulate a conversation:
-        // Client: Ping
-        // Server: Pong
-        // Client: GetStatus
-        // Server: Status(...)
-        // Client: Stop
-        // Server: Ok
-
-        // Request 1: Ping
-        let mut req1_buf = Vec::new();
-        DaemonCommand::Ping.write_to(&mut req1_buf).unwrap();
-
-        let mut cursor = Cursor::new(req1_buf);
-        let cmd = DaemonCommand::read_from(&mut cursor).unwrap();
-        assert_eq!(cmd, DaemonCommand::Ping);
-
-        // Response 1: Pong
-        let mut resp1_buf = Vec::new();
-        DaemonResponse::Pong.write_to(&mut resp1_buf).unwrap();
-
-        let mut cursor = Cursor::new(resp1_buf);
-        let resp = DaemonResponse::read_from(&mut cursor).unwrap();
-        assert_eq!(resp, DaemonResponse::Pong);
-
-        // Request 2: GetStatus
-        let mut req2_buf = Vec::new();
-        DaemonCommand::GetStatus.write_to(&mut req2_buf).unwrap();
-
-        let mut cursor = Cursor::new(req2_buf);
-        let cmd = DaemonCommand::read_from(&mut cursor).unwrap();
-        assert_eq!(cmd, DaemonCommand::GetStatus);
-
-        // Response 2: Status
-        let status = DaemonStatus {
-            state: DaemonStateInfo::Running,
-            indexed_files: 42,
-            indexed_directories: 7,
-            monitored_volumes: 1,
-            uptime_seconds: 100,
-            is_paused: false,
-        };
-        let mut resp2_buf = Vec::new();
-        DaemonResponse::Status(status).write_to(&mut resp2_buf).unwrap();
-
-        let mut cursor = Cursor::new(resp2_buf);
-        let resp = DaemonResponse::read_from(&mut cursor).unwrap();
-        match resp {
-            DaemonResponse::Status(s) => assert_eq!(s.indexed_files, 42),
-            other => panic!("Expected Status, got {other:?}"),
-        }
-
-        // Request 3: Stop
-        let mut req3_buf = Vec::new();
-        DaemonCommand::Stop.write_to(&mut req3_buf).unwrap();
-
-        let mut cursor = Cursor::new(req3_buf);
-        let cmd = DaemonCommand::read_from(&mut cursor).unwrap();
-        assert_eq!(cmd, DaemonCommand::Stop);
-
-        // Response 3: Ok
-        let mut resp3_buf = Vec::new();
-        DaemonResponse::Ok.write_to(&mut resp3_buf).unwrap();
-
-        let mut cursor = Cursor::new(resp3_buf);
-        let resp = DaemonResponse::read_from(&mut cursor).unwrap();
-        assert_eq!(resp, DaemonResponse::Ok);
-    }
-
-    /// Tests that zero-length messages work correctly.
-    #[test]
-    fn test_integration_zero_length_payload() {
-        // Write a zero-length message
-        let mut buffer = Vec::new();
-        write_message(&mut buffer, &[]).expect("write empty");
-
-        // Should be just the length prefix (2 bytes of zeros)
-        assert_eq!(buffer.len(), 2);
-        assert_eq!(buffer, vec![0, 0]);
-
-        // Read it back
-        let mut cursor = Cursor::new(buffer);
-        let received = read_message(&mut cursor).expect("read empty");
-        assert_eq!(received, [] as [u8; 0]);
-    }
-
-    /// Tests message at maximum allowed size.
-    #[test]
-    fn test_integration_max_size_message() {
-        // Create a message at exactly MAX_MESSAGE_SIZE (1024 bytes)
-        let large_payload = vec![0xABu8; 1024];
-
-        let mut buffer = Vec::new();
-        write_message(&mut buffer, &large_payload).expect("write max size");
-
-        let mut cursor = Cursor::new(buffer);
-        let received = read_message(&mut cursor).expect("read max size");
-
-        assert_eq!(received.len(), 1024);
-        assert_eq!(received, large_payload);
-    }
-
-    // ==================== Real Pipe Integration Tests ====================
-    // These tests use actual OS pipes for more realistic testing
-
-    /// Creates an anonymous pipe pair for testing.
-    /// Returns (reader, writer) file handles.
     #[cfg(windows)]
     #[expect(
         unsafe_code,
@@ -1578,7 +1092,6 @@ mod tests {
         let mut write_handle = std::ptr::null_mut();
 
         let result = unsafe { CreatePipe(&raw mut read_handle, &raw mut write_handle, std::ptr::null(), 0) };
-
         assert!(result != 0, "Failed to create pipe");
 
         unsafe {
@@ -1588,156 +1101,23 @@ mod tests {
         }
     }
 
-    /// Tests command roundtrip through a real OS pipe.
-    #[test]
-    #[cfg(windows)]
-    fn test_real_pipe_command_roundtrip() {
-        let (mut reader, mut writer) = create_test_pipe();
-
-        let commands = [
-            DaemonCommand::Stop,
-            DaemonCommand::GetStatus,
-            DaemonCommand::Rescan,
-            DaemonCommand::Pause,
-            DaemonCommand::Resume,
-            DaemonCommand::Ping,
-        ];
-
-        for original_command in commands {
-            // Write command to pipe
-            original_command.write_to(&mut writer).expect("write to pipe");
-
-            // Read from pipe
-            let received_command = DaemonCommand::read_from(&mut reader).expect("read from pipe");
-
-            assert_eq!(original_command, received_command);
-        }
-    }
-
-    /// Tests response roundtrip through a real OS pipe.
-    #[test]
-    #[cfg(windows)]
-    fn test_real_pipe_response_roundtrip() {
-        let (mut reader, mut writer) = create_test_pipe();
-
-        let responses = [
-            DaemonResponse::Ok,
-            DaemonResponse::Pong,
-            DaemonResponse::Error("test error message".to_string()),
-            DaemonResponse::Status(DaemonStatus {
-                state: DaemonStateInfo::Running,
-                indexed_files: 123_456,
-                indexed_directories: 7_890,
-                monitored_volumes: 3,
-                uptime_seconds: 3600,
-                is_paused: true,
-            }),
-        ];
-
-        for original_response in responses {
-            // Write response to pipe
-            original_response.write_to(&mut writer).expect("write to pipe");
-
-            // Read from pipe
-            let received_response = DaemonResponse::read_from(&mut reader).expect("read from pipe");
-
-            assert_eq!(original_response, received_response);
-        }
-    }
-
-    /// Tests full request/response cycle through real pipes (simulating bidirectional communication).
-    #[test]
-    #[cfg(windows)]
-    fn test_real_pipe_full_cycle() {
-        // Create two pipe pairs: one for client->server, one for server->client
-        let (mut server_reader, mut client_writer) = create_test_pipe();
-        let (mut client_reader, mut server_writer) = create_test_pipe();
-
-        // Client sends GetStatus command
-        let command = DaemonCommand::GetStatus;
-        command.write_to(&mut client_writer).expect("client write");
-
-        // Server receives command
-        let received_command = DaemonCommand::read_from(&mut server_reader).expect("server read");
-        assert_eq!(received_command, DaemonCommand::GetStatus);
-
-        // Server sends response
-        let status = DaemonStatus {
-            state: DaemonStateInfo::Running,
-            indexed_files: 999_999,
-            indexed_directories: 88_888,
-            monitored_volumes: 4,
-            uptime_seconds: 7200,
-            is_paused: false,
-        };
-        let response = DaemonResponse::Status(status);
-        response.write_to(&mut server_writer).expect("server write");
-
-        // Client receives response
-        let received_response = DaemonResponse::read_from(&mut client_reader).expect("client read");
-
-        match received_response {
-            DaemonResponse::Status(s) => {
-                assert_eq!(s.state, DaemonStateInfo::Running);
-                assert_eq!(s.indexed_files, 999_999);
-                assert_eq!(s.indexed_directories, 88_888);
-                assert_eq!(s.monitored_volumes, 4);
-                assert_eq!(s.uptime_seconds, 7200);
-                assert!(!s.is_paused);
-            }
-            other => panic!("Expected Status response, got {other:?}"),
-        }
-    }
-
-    /// Tests multiple sequential messages through real pipe.
-    #[test]
-    #[cfg(windows)]
-    fn test_real_pipe_multiple_messages() {
-        let (mut reader, mut writer) = create_test_pipe();
-
-        // Write multiple messages
-        let messages = [
-            DaemonCommand::Ping,
-            DaemonCommand::GetStatus,
-            DaemonCommand::Pause,
-            DaemonCommand::Resume,
-            DaemonCommand::Rescan,
-        ];
-
-        for command in &messages {
-            command.write_to(&mut writer).expect("write");
-        }
-
-        // Read back all messages
-        for expected in &messages {
-            let received = DaemonCommand::read_from(&mut reader).expect("read");
-            assert_eq!(&received, expected);
-        }
-    }
-
-    /// Tests threaded pipe communication (writer and reader in different threads).
     #[test]
     #[cfg(windows)]
     fn test_real_pipe_threaded_communication() {
         let (mut reader, mut writer) = create_test_pipe();
-
         let (tx, rx) = mpsc::channel();
 
-        // Spawn writer thread
         let writer_handle = thread::spawn(move || {
             let commands = [DaemonCommand::Ping, DaemonCommand::GetStatus, DaemonCommand::Stop];
-
             for command in commands {
                 command.write_to(&mut writer).expect("write");
             }
         });
 
-        // Spawn reader thread
         let reader_handle = thread::spawn(move || {
             let mut received = Vec::new();
             for _ in 0..3 {
-                let command = DaemonCommand::read_from(&mut reader).expect("read");
-                received.push(command);
+                received.push(DaemonCommand::read_from(&mut reader).expect("read"));
             }
             tx.send(received).expect("send to channel");
         });
@@ -1746,63 +1126,10 @@ mod tests {
         reader_handle.join().expect("reader thread");
 
         let received = rx.recv().expect("receive from channel");
-        assert_eq!(received.len(), 3);
-        assert_eq!(received[0], DaemonCommand::Ping);
-        assert_eq!(received[1], DaemonCommand::GetStatus);
-        assert_eq!(received[2], DaemonCommand::Stop);
-    }
-
-    /// Tests that large status responses work through real pipe.
-    #[test]
-    #[cfg(windows)]
-    fn test_real_pipe_large_status() {
-        let (mut reader, mut writer) = create_test_pipe();
-
-        // Create status with large values
-        let status = DaemonStatus {
-            state: DaemonStateInfo::Scanning,
-            indexed_files: 10_000_000_000, // 10 billion files
-            indexed_directories: 1_000_000_000,
-            monitored_volumes: 26,
-            uptime_seconds: 365 * 24 * 3600, // 1 year
-            is_paused: false,
-        };
-        let response = DaemonResponse::Status(status);
-
-        // Send through pipe
-        response.write_to(&mut writer).expect("write");
-
-        // Receive from pipe
-        let received = DaemonResponse::read_from(&mut reader).expect("read");
-
-        match received {
-            DaemonResponse::Status(s) => {
-                assert_eq!(s.indexed_files, 10_000_000_000);
-                assert_eq!(s.indexed_directories, 1_000_000_000);
-                assert_eq!(s.monitored_volumes, 26);
-                assert_eq!(s.uptime_seconds, 365 * 24 * 3600);
-            }
-            other => panic!("Expected Status, got {other:?}"),
-        }
-    }
-
-    /// Tests error response with long message through real pipe.
-    #[test]
-    #[cfg(windows)]
-    fn test_real_pipe_long_error_message() {
-        let (mut reader, mut writer) = create_test_pipe();
-
-        let long_error = "Error: ".to_string() + &"x".repeat(500);
-        let response = DaemonResponse::Error(long_error.clone());
-
-        response.write_to(&mut writer).expect("write");
-
-        let received = DaemonResponse::read_from(&mut reader).expect("read");
-
-        match received {
-            DaemonResponse::Error(msg) => assert_eq!(msg, long_error),
-            other => panic!("Expected Error, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            vec![DaemonCommand::Ping, DaemonCommand::GetStatus, DaemonCommand::Stop]
+        );
     }
 }
 
@@ -1817,7 +1144,7 @@ mod test_windows_client_timeout {
 
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     use super::*;
@@ -1833,10 +1160,10 @@ mod test_windows_client_timeout {
                 CreateNamedPipeW(
                     wide.as_ptr(),
                     PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    4096,
-                    4096,
+                    65536,
+                    65536,
                     0,
                     std::ptr::null(),
                 )

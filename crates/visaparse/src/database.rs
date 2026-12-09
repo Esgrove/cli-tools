@@ -1,36 +1,45 @@
-//! Incremental `SQLite` statement store inside the unified `cli-tools.db` database.
+//! Incremental `redb` statement store inside the unified `cli-tools.redb` database.
 //!
-//! Stores parsed Finvoice XML statements and transactions in `visa_statements` and `visa_items`,
+//! Stores parsed Finvoice XML statements and transactions in `visa_statements` and `visa_hash_index`,
 //! skips unchanged files on subsequent runs, deduplicates identical statements by BLAKE3 hash,
+//! imports existing rows from a legacy `cli-tools.db` once on first open,
 //! and re-applies current normalization and category rules dynamically when querying stored items.
 
-#![expect(
-    clippy::cast_possible_wrap,
-    reason = "SQLite stores file sizes, timestamps, and row indices as i64"
-)]
-
+use std::collections::BTreeSet;
+#[cfg(feature = "legacy-sqlite-import")]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use cli_tools_db::sqlite;
+use cli_tools_db::codec::{PostcardValue, StoredValue};
+#[cfg(feature = "legacy-sqlite-import")]
+use cli_tools_db::legacy_sqlite;
+use cli_tools_db::store;
 use jiff::civil::Date;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use redb::{Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
 
 use crate::parse::{check_reconciliation, parse_statement_file};
 use crate::rules::ProcessingRules;
 use crate::types::{DateFilter, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem};
 
-/// Schema migration component name in `cli-tools.db`.
+/// Schema migration component name in `cli-tools.redb`.
 const COMPONENT_NAME: &str = "visaparse";
 
-/// Current schema version for `visa_statements` and `visa_items`.
-const SCHEMA_VERSION: i64 = 1;
+/// Current schema version for `visa_statements` and `visa_hash_index`.
+const SCHEMA_VERSION: u64 = 1;
 
-/// `SQLite` handle for `visaparse` tables stored inside `cli-tools.db`.
+/// Statements table keyed by canonical `source_path`, storing metadata and embedded transaction items.
+const VISA_STATEMENTS_TABLE: TableDefinition<&str, PostcardValue<StoredStatement>> =
+    TableDefinition::new("visa_statements");
+
+/// Secondary index mapping `content_hash -> source_path` for O(1) duplicate detection.
+const VISA_HASH_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("visa_hash_index");
+
+/// `redb` handle for `visaparse` tables stored inside `cli-tools.redb`.
 pub struct VisaDatabase {
-    connection: Connection,
+    backend: DatabaseBackend,
 }
 
 /// Counts and reconciliation warnings produced by one `sync_files` operation.
@@ -48,7 +57,7 @@ pub struct SyncSummary {
     pub warnings: Vec<ReconciliationWarning>,
 }
 
-/// High-level summary of stored statements and transactions in `cli-tools.db`.
+/// High-level summary of stored statements and transactions in `cli-tools.redb`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DatabaseStatus {
     /// Number of stored statement files.
@@ -67,62 +76,101 @@ pub struct DatabaseStatus {
     pub warnings: Vec<ReconciliationWarning>,
 }
 
-/// Cached file metadata for an already-imported statement path.
-struct StoredFileStamp {
-    id: i64,
+/// Persisted representation of one imported credit card statement and its transactions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredStatement {
+    content_hash: String,
     file_size: u64,
     modified_time: Option<i64>,
     modified_time_ns: i64,
+    invoice_number: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    statement_year: i32,
+    statement_month: i32,
+    declared_total_cents: Option<i64>,
+    parsed_total_cents: i64,
+    card_name: Option<String>,
+    imported_at: i64,
+    items: Vec<StoredVisaItem>,
+}
+
+/// Persisted representation of one transaction row embedded inside a [`StoredStatement`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredVisaItem {
+    item_date: String,
+    year: i32,
+    month: i32,
+    raw_name: String,
+    normalized_name: String,
+    sum_cents: i64,
+}
+
+/// Underlying `redb` handle for read-write or read-only access.
+enum DatabaseBackend {
+    ReadWrite(Database),
+    ReadOnly(ReadOnlyDatabase),
 }
 
 impl VisaDatabase {
-    /// Open (or create) the default unified `cli-tools.db` and ensure `visaparse` tables exist.
+    /// Open (or create) the default unified `cli-tools.redb` and ensure `visaparse` tables exist.
     ///
     /// # Errors
     /// Returns an error if the database path cannot be resolved, opened, or migrated.
     pub fn open_default() -> Result<Self> {
-        let mut connection = sqlite::open_default()?;
-        ensure_schema(&mut connection)?;
-        Ok(Self { connection })
+        let path = store::database_path()?;
+        Self::open_at(&path)
     }
 
-    /// Open (or create) a `SQLite` database at `path` and ensure `visaparse` tables exist.
+    /// Open (or create) a `redb` database at `path` and ensure `visaparse` tables exist.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let mut connection = sqlite::open_at(path)?;
-        ensure_schema(&mut connection)?;
-        Ok(Self { connection })
+        let database = store::open_at(path)?;
+        #[cfg(feature = "legacy-sqlite-import")]
+        let legacy_paths = cli_tools_db::legacy_sqlite::legacy_candidates(path, &[store::LEGACY_DATABASE_FILENAME]);
+        #[cfg(not(feature = "legacy-sqlite-import"))]
+        let legacy_paths: Vec<PathBuf> = Vec::new();
+        ensure_schema(&database, &legacy_paths)?;
+        Ok(Self {
+            backend: DatabaseBackend::ReadWrite(database),
+        })
     }
 
-    /// Open an in-memory `SQLite` database with the `visaparse` schema initialized.
+    /// Open an in-memory `redb` database with the `visaparse` schema initialized.
     ///
     /// # Errors
     /// Returns an error if creating or migrating the in-memory database fails.
     pub fn open_in_memory() -> Result<Self> {
-        let mut connection = sqlite::open_in_memory()?;
-        ensure_schema(&mut connection)?;
-        Ok(Self { connection })
+        let database = store::open_in_memory()?;
+        ensure_schema(&database, &[])?;
+        Ok(Self {
+            backend: DatabaseBackend::ReadWrite(database),
+        })
     }
 
-    /// Open the default unified `cli-tools.db` in read-only mode, returning `Ok(None)` if it does not exist.
+    /// Open the default unified `cli-tools.redb` in read-only mode, returning `Ok(None)` if it does not exist.
     ///
     /// # Errors
     /// Returns an error if the path cannot be resolved or an existing database cannot be opened.
     pub fn open_read_only_default() -> Result<Option<Self>> {
-        Ok(sqlite::open_read_only_default()?.map(|connection| Self { connection }))
+        Ok(store::open_read_only_default()?.map(|database| Self {
+            backend: DatabaseBackend::ReadOnly(database),
+        }))
     }
 
-    /// Open a `SQLite` database at `path` in read-only mode, returning `Ok(None)` if it does not exist.
+    /// Open a `redb` database at `path` in read-only mode, returning `Ok(None)` if it does not exist.
     ///
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        Ok(sqlite::open_read_only_at(path)?.map(|connection| Self { connection }))
+        Ok(store::open_read_only_at(path)?.map(|database| Self {
+            backend: DatabaseBackend::ReadOnly(database),
+        }))
     }
 
-    /// Incrementally synchronize XML statement files into `visa_statements` and `visa_items`.
+    /// Incrementally synchronize XML statement files into `visa_statements` and `visa_hash_index`.
     ///
     /// Unchanged files matching `(file_size, modified_time, modified_time_ns)` are skipped
     /// without reading XML unless `force_reparse` is true.
@@ -130,7 +178,7 @@ impl VisaDatabase {
     /// as duplicates and skipped.
     ///
     /// # Errors
-    /// Returns an error if reading, parsing, or writing to `SQLite` fails.
+    /// Returns an error if reading, parsing, or writing to `redb` fails.
     pub fn sync_files(
         &mut self,
         files: &[PathBuf],
@@ -140,66 +188,33 @@ impl VisaDatabase {
         let mut summary = SyncSummary::default();
         let now = current_unix_timestamp();
 
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        for file in files {
-            let canonical_path = normalize_source_path(file);
-            let source_path_str = canonical_path.to_string_lossy().into_owned();
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin visaparse sync write transaction")?;
 
-            let existing_by_path = load_file_stamp(&transaction, &source_path_str)?;
-            if !force_reparse
-                && let Some(ref stamp) = existing_by_path
-                && file_matches_stamp(file, stamp)
-            {
-                summary.skipped += 1;
-                continue;
-            }
+        {
+            let mut statements = write_txn
+                .open_table(VISA_STATEMENTS_TABLE)
+                .context("Failed to open visa_statements table")?;
+            let mut hash_index = write_txn
+                .open_table(VISA_HASH_INDEX_TABLE)
+                .context("Failed to open visa_hash_index table")?;
 
-            let parsed = parse_statement_file(file, rules)?;
-            let meta = &parsed.metadata;
-            if let Some(declared_cents) = meta.declared_total_cents
-                && declared_cents != meta.parsed_total_cents
-            {
-                summary.warnings.push(ReconciliationWarning::TotalMismatch {
-                    source_path: source_path_str.clone(),
-                    invoice_number: meta.invoice_number.clone(),
-                    declared_cents,
-                    parsed_cents: meta.parsed_total_cents,
-                    difference_cents: meta.parsed_total_cents - declared_cents,
-                });
-            }
-
-            if let Some((existing_id, existing_path)) = find_statement_by_hash(&transaction, &meta.content_hash)? {
-                if existing_path != source_path_str {
-                    summary.duplicates += 1;
-                    summary.warnings.push(ReconciliationWarning::DuplicateStatement {
-                        source_path: source_path_str,
-                        existing_path,
-                        content_hash: meta.content_hash.clone(),
-                    });
-                    continue;
-                }
-
-                update_statement_row(&transaction, existing_id, &source_path_str, meta, now)?;
-                if force_reparse {
-                    replace_statement_items(&transaction, existing_id, &parsed.items)?;
-                    summary.updated += 1;
-                } else {
-                    summary.skipped += 1;
-                }
-                continue;
-            }
-
-            if let Some(existing) = existing_by_path {
-                update_statement_row(&transaction, existing.id, &source_path_str, meta, now)?;
-                replace_statement_items(&transaction, existing.id, &parsed.items)?;
-                summary.updated += 1;
-            } else {
-                let statement_id = insert_statement_row(&transaction, &source_path_str, meta, now)?;
-                replace_statement_items(&transaction, statement_id, &parsed.items)?;
-                summary.added += 1;
+            for file in files {
+                sync_single_file(
+                    file,
+                    rules,
+                    force_reparse,
+                    now,
+                    &mut statements,
+                    &mut hash_index,
+                    &mut summary,
+                )?;
             }
         }
-        transaction
+
+        write_txn
             .commit()
             .context("Failed to commit visaparse sync transaction")?;
         Ok(summary)
@@ -208,39 +223,32 @@ impl VisaDatabase {
     /// Query stored transactions matching `filter`, re-applying `rules` dynamically to each stored raw name.
     ///
     /// # Errors
-    /// Returns an error if querying `SQLite` or parsing a stored date fails.
+    /// Returns an error if querying `redb` or parsing a stored date fails.
     pub fn query_items(&self, filter: &DateFilter, rules: &ProcessingRules) -> Result<Vec<VisaItem>> {
-        if !sqlite::table_exists(&self.connection, "main", "visa_items")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
             return Ok(Vec::new());
-        }
-
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT item_date, raw_name, sum_cents
-                 FROM visa_items
-                 ORDER BY item_date ASC, row_index ASC",
-            )
-            .context("Failed to prepare visa_items query")?;
-
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
+        };
 
         let mut items = Vec::new();
-        for row_result in rows {
-            let (date_text, raw_name, sum_cents) = row_result?;
-            let date = Date::strptime("%Y-%m-%d", &date_text)
-                .with_context(|| format!("Invalid stored item date: {date_text}"))?;
-            let name = rules.normalization.normalize(&raw_name);
-            let category = rules.categories.classify(&name);
-            let item = VisaItem::new(date, raw_name, name, sum_cents, category);
-            if filter.matches_item(&item) {
-                items.push(item);
+        for entry in table.iter().context("Failed to iterate visa_statements")? {
+            let (_, value) = entry.context("Failed to read visa_statements entry")?;
+            let statement = value.value();
+            for stored_item in &statement.items {
+                let date = Date::strptime("%Y-%m-%d", &stored_item.item_date)
+                    .with_context(|| format!("Invalid stored item date: {}", stored_item.item_date))?;
+                let name = rules.normalization.normalize(&stored_item.raw_name);
+                let category = rules.categories.classify(&name);
+                let item = VisaItem::new(
+                    date,
+                    stored_item.raw_name.clone(),
+                    name,
+                    stored_item.sum_cents,
+                    category,
+                );
+                if filter.matches_item(&item) {
+                    items.push(item);
+                }
             }
         }
         items.sort_unstable();
@@ -250,141 +258,134 @@ impl VisaDatabase {
     /// Query stored statement metadata matching `filter`'s year and month bounds.
     ///
     /// # Errors
-    /// Returns an error if querying `SQLite` or parsing stored dates fails.
+    /// Returns an error if querying `redb` fails.
     pub fn query_statements(&self, filter: &DateFilter) -> Result<Vec<StatementMetadata>> {
-        if !sqlite::table_exists(&self.connection, "main", "visa_statements")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
             return Ok(Vec::new());
-        }
-
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT source_path, content_hash, file_size, modified_time, modified_time_ns,
-                        invoice_number, period_start, period_end, statement_year, statement_month,
-                        declared_total_cents, parsed_total_cents, card_name
-                 FROM visa_statements
-                 ORDER BY statement_year ASC, statement_month ASC, source_path ASC",
-            )
-            .context("Failed to prepare visa_statements query")?;
-
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, i32>(8)?,
-                row.get::<_, i32>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, Option<String>>(12)?,
-            ))
-        })?;
+        };
 
         let mut result = Vec::new();
-        for row_result in rows {
-            let (
-                source_path,
-                content_hash,
-                file_size,
-                modified_time,
-                modified_time_ns,
-                invoice_number,
-                period_start,
-                period_end,
-                statement_year,
-                statement_month,
-                declared_total_cents,
-                parsed_total_cents,
-                card_name,
-            ) = row_result?;
+        for entry in table.iter().context("Failed to iterate visa_statements")? {
+            let (key, value) = entry.context("Failed to read visa_statements entry")?;
+            let source_path = key.value();
+            let stored = value.value();
 
-            if !filter.matches_year_month(statement_year, statement_month) {
+            if !filter.matches_year_month(stored.statement_year, stored.statement_month) {
                 continue;
             }
 
-            let parsed_start = period_start
+            let parsed_start = stored
+                .period_start
                 .as_deref()
                 .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
-            let parsed_end = period_end
+            let parsed_end = stored
+                .period_end
                 .as_deref()
                 .and_then(|text| Date::strptime("%Y-%m-%d", text).ok());
 
             result.push(StatementMetadata {
                 source_path: PathBuf::from(source_path),
-                content_hash,
-                file_size: file_size.max(0) as u64,
-                modified_time,
-                modified_time_ns,
-                invoice_number,
+                content_hash: stored.content_hash,
+                file_size: stored.file_size,
+                modified_time: stored.modified_time,
+                modified_time_ns: stored.modified_time_ns,
+                invoice_number: stored.invoice_number,
                 period_start: parsed_start,
                 period_end: parsed_end,
                 statement_month: StatementMonth {
-                    year: statement_year,
-                    month: statement_month,
+                    year: stored.statement_year,
+                    month: stored.statement_month,
                 },
-                declared_total_cents,
-                parsed_total_cents,
-                card_name,
+                declared_total_cents: stored.declared_total_cents,
+                parsed_total_cents: stored.parsed_total_cents,
+                card_name: stored.card_name,
             });
         }
+
+        result.sort_by(|left, right| {
+            (left.statement_month.year, left.statement_month.month, &left.source_path).cmp(&(
+                right.statement_month.year,
+                right.statement_month.month,
+                &right.source_path,
+            ))
+        });
         Ok(result)
     }
 
     /// Return all distinct transaction years stored in the database, sorted ascending.
     ///
     /// # Errors
-    /// Returns an error if querying `SQLite` fails.
+    /// Returns an error if querying `redb` fails.
     pub fn available_years(&self) -> Result<Vec<i32>> {
-        if !sqlite::table_exists(&self.connection, "main", "visa_items")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
             return Ok(Vec::new());
+        };
+
+        let mut years = BTreeSet::new();
+        for entry in table.iter().context("Failed to iterate visa_statements")? {
+            let (_, value) = entry.context("Failed to read visa_statements entry")?;
+            for item in &value.value().items {
+                years.insert(item.year);
+            }
         }
-        let mut statement = self
-            .connection
-            .prepare("SELECT DISTINCT year FROM visa_items ORDER BY year ASC")
-            .context("Failed to query available years")?;
-        let years = statement
-            .query_map([], |row| row.get::<_, i32>(0))?
-            .collect::<rusqlite::Result<Vec<i32>>>()?;
-        Ok(years)
+        Ok(years.into_iter().collect())
     }
 
     /// Collect an overview of stored statements, items, date bounds, and reconciliation warnings.
     ///
     /// # Errors
-    /// Returns an error if querying `SQLite` fails.
+    /// Returns an error if querying `redb` fails.
     pub fn status(&self) -> Result<DatabaseStatus> {
         let statements = self.query_statements(&DateFilter::default())?;
-        let years = self.available_years()?;
         let warnings = check_reconciliation(&statements);
 
-        if !sqlite::table_exists(&self.connection, "main", "visa_items")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENTS_TABLE)? else {
             return Ok(DatabaseStatus {
                 statement_count: statements.len(),
                 item_count: 0,
-                years,
+                years: Vec::new(),
                 earliest_date: None,
                 latest_date: None,
                 net_total_cents: 0,
                 warnings,
             });
-        }
+        };
 
-        let (item_count, earliest_date, latest_date, net_total_cents): (i64, Option<String>, Option<String>, i64) =
-            self.connection.query_row(
-                "SELECT COUNT(*), MIN(item_date), MAX(item_date), COALESCE(SUM(sum_cents), 0) FROM visa_items",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+        let mut item_count: usize = 0;
+        let mut years = BTreeSet::new();
+        let mut earliest_date: Option<String> = None;
+        let mut latest_date: Option<String> = None;
+        let mut net_total_cents: i64 = 0;
+
+        for entry in table.iter().context("Failed to iterate visa_statements")? {
+            let (_, value) = entry.context("Failed to read visa_statements entry")?;
+            for item in &value.value().items {
+                item_count += 1;
+                years.insert(item.year);
+                net_total_cents += item.sum_cents;
+
+                if earliest_date
+                    .as_deref()
+                    .is_none_or(|current| item.item_date.as_str() < current)
+                {
+                    earliest_date = Some(item.item_date.clone());
+                }
+                if latest_date
+                    .as_deref()
+                    .is_none_or(|current| item.item_date.as_str() > current)
+                {
+                    latest_date = Some(item.item_date.clone());
+                }
+            }
+        }
 
         Ok(DatabaseStatus {
             statement_count: statements.len(),
-            item_count: item_count.max(0) as usize,
-            years,
+            item_count,
+            years: years.into_iter().collect(),
             earliest_date,
             latest_date,
             net_total_cents,
@@ -392,36 +393,50 @@ impl VisaDatabase {
         })
     }
 
-    /// Delete stored statement rows whose source file no longer exists on disk, cascading to their items.
+    /// Delete stored statement rows whose source file no longer exists on disk, removing their embedded items.
     ///
     /// # Errors
     /// Returns an error if querying or deleting rows fails.
     pub fn prune_missing_statements(&mut self) -> Result<usize> {
-        if !sqlite::table_exists(&self.connection, "main", "visa_statements")? {
-            return Ok(0);
-        }
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin prune_missing_statements transaction")?;
+        let removed_count = {
+            let mut statements = write_txn
+                .open_table(VISA_STATEMENTS_TABLE)
+                .context("Failed to open visa_statements table")?;
+            let mut hash_index = write_txn
+                .open_table(VISA_HASH_INDEX_TABLE)
+                .context("Failed to open visa_hash_index table")?;
 
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        let missing_ids: Vec<i64> = {
-            let mut query = transaction.prepare("SELECT id, source_path FROM visa_statements")?;
-            let rows = query.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
-            let mut missing = Vec::new();
-            for row_result in rows {
-                let (id, path) = row_result?;
-                if !Path::new(&path).is_file() {
-                    missing.push(id);
+            let missing: Vec<(String, String)> = {
+                let mut entries = Vec::new();
+                for entry in statements.iter().context("Failed to iterate visa_statements")? {
+                    let (key, value) = entry.context("Failed to read visa_statements entry")?;
+                    let path = key.value();
+                    if !Path::new(path).is_file() {
+                        entries.push((path.to_owned(), value.value().content_hash));
+                    }
                 }
+                entries
+            };
+
+            for (path, content_hash) in &missing {
+                let _ = statements
+                    .remove(path.as_str())
+                    .context("Failed to remove missing statement")?;
+                let _ = hash_index
+                    .remove(content_hash.as_str())
+                    .context("Failed to remove missing statement hash")?;
             }
-            missing
+            missing.len()
         };
 
-        for id in &missing_ids {
-            transaction.execute("DELETE FROM visa_statements WHERE id = ?1", params![id])?;
-        }
-        transaction
+        write_txn
             .commit()
             .context("Failed to commit prune_missing_statements transaction")?;
-        Ok(missing_ids.len())
+        Ok(removed_count)
     }
 
     /// Delete every stored statement and transaction from the database, returning removed statement count.
@@ -429,59 +444,366 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if deleting rows fails.
     pub fn clear_all(&mut self) -> Result<usize> {
-        if !sqlite::table_exists(&self.connection, "main", "visa_statements")? {
-            return Ok(0);
+        let write_txn = self
+            .require_writable()?
+            .begin_write()
+            .context("Failed to begin clear_all transaction")?;
+        let removed_count = {
+            let mut statements = write_txn
+                .open_table(VISA_STATEMENTS_TABLE)
+                .context("Failed to open visa_statements table")?;
+            let mut hash_index = write_txn
+                .open_table(VISA_HASH_INDEX_TABLE)
+                .context("Failed to open visa_hash_index table")?;
+
+            let statement_keys: Vec<String> = statements
+                .iter()
+                .context("Failed to iterate visa_statements")?
+                .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("Failed to collect visa_statements keys")?;
+            let hash_keys: Vec<String> = hash_index
+                .iter()
+                .context("Failed to iterate visa_hash_index")?
+                .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("Failed to collect visa_hash_index keys")?;
+
+            let count = statement_keys.len();
+            for key in statement_keys {
+                let _ = statements
+                    .remove(key.as_str())
+                    .context("Failed to remove statement during clear_all")?;
+            }
+            for key in hash_keys {
+                let _ = hash_index
+                    .remove(key.as_str())
+                    .context("Failed to remove hash index entry during clear_all")?;
+            }
+            count
+        };
+
+        write_txn.commit().context("Failed to commit clear_all transaction")?;
+        Ok(removed_count)
+    }
+
+    /// Begin a read transaction against the underlying database.
+    fn begin_read(&self) -> Result<ReadTransaction> {
+        match &self.backend {
+            DatabaseBackend::ReadWrite(database) => database.begin_read(),
+            DatabaseBackend::ReadOnly(database) => database.begin_read(),
         }
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
-        let removed = transaction.execute("DELETE FROM visa_statements", [])?;
-        transaction.commit().context("Failed to commit clear_all transaction")?;
-        Ok(removed)
+        .context("Failed to begin read transaction on visaparse database")
+    }
+
+    /// Return a writable database reference or an error if opened read-only.
+    fn require_writable(&self) -> Result<&Database> {
+        match &self.backend {
+            DatabaseBackend::ReadWrite(database) => Ok(database),
+            DatabaseBackend::ReadOnly(_) => anyhow::bail!("VisaDatabase was opened read-only"),
+        }
     }
 }
 
-/// Ensure the `visa_statements` and `visa_items` schema exists at `SCHEMA_VERSION`.
-fn ensure_schema(connection: &mut Connection) -> Result<()> {
-    sqlite::migrate_component(connection, COMPONENT_NAME, SCHEMA_VERSION, |transaction, _from| {
-        transaction
-            .execute_batch(
-                r"
-                CREATE TABLE IF NOT EXISTS visa_statements (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source_path TEXT NOT NULL UNIQUE,
-                    content_hash TEXT NOT NULL UNIQUE,
-                    file_size INTEGER NOT NULL,
-                    modified_time INTEGER,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 0,
-                    invoice_number TEXT,
-                    period_start TEXT,
-                    period_end TEXT,
-                    statement_year INTEGER NOT NULL,
-                    statement_month INTEGER NOT NULL,
-                    declared_total_cents INTEGER,
-                    parsed_total_cents INTEGER NOT NULL,
-                    card_name TEXT,
-                    imported_at INTEGER NOT NULL
-                );
+impl StoredValue for StoredStatement {
+    const TYPE_NAME: &'static str = "cli_tools_visaparse::StoredStatement";
+}
 
-                CREATE TABLE IF NOT EXISTS visa_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    statement_id INTEGER NOT NULL REFERENCES visa_statements(id) ON DELETE CASCADE,
-                    row_index INTEGER NOT NULL,
-                    item_date TEXT NOT NULL,
-                    year INTEGER NOT NULL,
-                    month INTEGER NOT NULL,
-                    raw_name TEXT NOT NULL,
-                    normalized_name TEXT NOT NULL,
-                    sum_cents INTEGER NOT NULL
-                );
+/// Ensure the `visa_statements` and `visa_hash_index` tables exist and import legacy `SQLite` rows once.
+fn ensure_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
+    store::migrate_component(
+        database,
+        COMPONENT_NAME,
+        SCHEMA_VERSION,
+        |write_txn, current_version| {
+            if current_version < 1 {
+                #[cfg(feature = "legacy-sqlite-import")]
+                {
+                    let mut statements = write_txn
+                        .open_table(VISA_STATEMENTS_TABLE)
+                        .context("Failed to create visa_statements table")?;
+                    let mut hash_index = write_txn
+                        .open_table(VISA_HASH_INDEX_TABLE)
+                        .context("Failed to create visa_hash_index table")?;
 
-                CREATE INDEX IF NOT EXISTS idx_visa_items_statement_id ON visa_items(statement_id);
-                CREATE INDEX IF NOT EXISTS idx_visa_items_year_month ON visa_items(year, month);
-                ",
+                    for legacy_path in legacy_paths {
+                        import_legacy_sqlite_file(legacy_path, &mut statements, &mut hash_index)?;
+                    }
+                }
+                #[cfg(not(feature = "legacy-sqlite-import"))]
+                {
+                    let _ = legacy_paths;
+                    let _ = write_txn
+                        .open_table(VISA_STATEMENTS_TABLE)
+                        .context("Failed to create visa_statements table")?;
+                    let _ = write_txn
+                        .open_table(VISA_HASH_INDEX_TABLE)
+                        .context("Failed to create visa_hash_index table")?;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Synchronize a single XML statement file inside an open write transaction.
+fn sync_single_file(
+    file: &Path,
+    rules: &ProcessingRules,
+    force_reparse: bool,
+    now: i64,
+    statements: &mut redb::Table<'_, &str, PostcardValue<StoredStatement>>,
+    hash_index: &mut redb::Table<'_, &str, &str>,
+    summary: &mut SyncSummary,
+) -> Result<()> {
+    let canonical_path = normalize_source_path(file);
+    let source_path_str = canonical_path.to_string_lossy().into_owned();
+
+    let existing_by_path = statements
+        .get(source_path_str.as_str())
+        .context("Failed to look up statement by source_path")?
+        .map(|guard| guard.value());
+
+    if !force_reparse
+        && let Some(ref existing) = existing_by_path
+        && file_matches_statement(file, existing)
+    {
+        summary.skipped += 1;
+        return Ok(());
+    }
+
+    let parsed = parse_statement_file(file, rules)?;
+    let meta = &parsed.metadata;
+    if let Some(declared_cents) = meta.declared_total_cents
+        && declared_cents != meta.parsed_total_cents
+    {
+        summary.warnings.push(ReconciliationWarning::TotalMismatch {
+            source_path: source_path_str.clone(),
+            invoice_number: meta.invoice_number.clone(),
+            declared_cents,
+            parsed_cents: meta.parsed_total_cents,
+            difference_cents: meta.parsed_total_cents - declared_cents,
+        });
+    }
+
+    let existing_path_for_hash = hash_index
+        .get(meta.content_hash.as_str())
+        .context("Failed to look up statement by content_hash")?
+        .map(|guard| guard.value().to_owned());
+
+    if let Some(existing_path) = existing_path_for_hash {
+        if existing_path != source_path_str {
+            summary.duplicates += 1;
+            summary.warnings.push(ReconciliationWarning::DuplicateStatement {
+                source_path: source_path_str,
+                existing_path,
+                content_hash: meta.content_hash.clone(),
+            });
+            return Ok(());
+        }
+
+        let items = if force_reparse {
+            to_stored_items(&parsed.items)
+        } else if let Some(existing) = existing_by_path {
+            existing.items
+        } else {
+            to_stored_items(&parsed.items)
+        };
+        let updated_record = build_stored_statement(meta, now, items);
+        statements
+            .insert(source_path_str.as_str(), &updated_record)
+            .context("Failed to update statement record")?;
+
+        if force_reparse {
+            summary.updated += 1;
+        } else {
+            summary.skipped += 1;
+        }
+        return Ok(());
+    }
+
+    let new_record = build_stored_statement(meta, now, to_stored_items(&parsed.items));
+    if let Some(previous) = existing_by_path {
+        if previous.content_hash != meta.content_hash {
+            let _ = hash_index
+                .remove(previous.content_hash.as_str())
+                .context("Failed to remove old content_hash index entry")?;
+        }
+        statements
+            .insert(source_path_str.as_str(), &new_record)
+            .context("Failed to update statement record")?;
+        hash_index
+            .insert(meta.content_hash.as_str(), source_path_str.as_str())
+            .context("Failed to update content_hash index")?;
+        summary.updated += 1;
+    } else {
+        statements
+            .insert(source_path_str.as_str(), &new_record)
+            .context("Failed to insert statement record")?;
+        hash_index
+            .insert(meta.content_hash.as_str(), source_path_str.as_str())
+            .context("Failed to insert content_hash index")?;
+        summary.added += 1;
+    }
+
+    Ok(())
+}
+
+/// Import `visa_statements` and `visa_items` rows from a legacy `SQLite` database file into `redb`.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_sqlite_file(
+    legacy_path: &Path,
+    statements_table: &mut redb::Table<'_, &str, PostcardValue<StoredStatement>>,
+    hash_index_table: &mut redb::Table<'_, &str, &str>,
+) -> Result<()> {
+    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
+        return Ok(());
+    };
+    if !legacy_sqlite::table_exists(&connection, "visa_statements")? {
+        return Ok(());
+    }
+
+    let mut items_by_statement = load_legacy_visa_items(&connection, legacy_path)?;
+
+    let mut stmt_query = connection
+        .prepare(
+            "SELECT id, source_path, content_hash, file_size, modified_time, modified_time_ns,
+                    invoice_number, period_start, period_end, statement_year, statement_month,
+                    declared_total_cents, parsed_total_cents, card_name, imported_at
+             FROM visa_statements",
+        )
+        .with_context(|| {
+            format!(
+                "Failed to prepare legacy visa_statements query on {}",
+                legacy_path.display()
             )
-            .context("Failed to create visaparse database tables")?;
-        Ok(())
-    })
+        })?;
+    let stmt_rows = stmt_query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                StoredStatement {
+                    content_hash: row.get(2)?,
+                    file_size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    modified_time: row.get(4)?,
+                    modified_time_ns: row.get(5)?,
+                    invoice_number: row.get(6)?,
+                    period_start: row.get(7)?,
+                    period_end: row.get(8)?,
+                    statement_year: row.get(9)?,
+                    statement_month: row.get(10)?,
+                    declared_total_cents: row.get(11)?,
+                    parsed_total_cents: row.get(12)?,
+                    card_name: row.get(13)?,
+                    imported_at: row.get(14)?,
+                    items: Vec::new(),
+                },
+            ))
+        })
+        .with_context(|| format!("Failed to read legacy visa_statements from {}", legacy_path.display()))?;
+
+    for row in stmt_rows {
+        let (id, source_path, mut record) = row.context("Failed to decode legacy visa_statements row")?;
+
+        if statements_table
+            .get(source_path.as_str())
+            .context("Failed to check existing statement during legacy import")?
+            .is_some()
+            || hash_index_table
+                .get(record.content_hash.as_str())
+                .context("Failed to check existing hash during legacy import")?
+                .is_some()
+        {
+            continue;
+        }
+
+        record.items = items_by_statement.remove(&id).unwrap_or_default();
+        statements_table
+            .insert(source_path.as_str(), &record)
+            .context("Failed to insert legacy visa_statement")?;
+        hash_index_table
+            .insert(record.content_hash.as_str(), source_path.as_str())
+            .context("Failed to insert legacy visa_hash_index")?;
+    }
+
+    Ok(())
+}
+
+/// Load legacy `visa_items` grouped by `statement_id` from a `SQLite` connection.
+#[cfg(feature = "legacy-sqlite-import")]
+fn load_legacy_visa_items(
+    connection: &legacy_sqlite::rusqlite::Connection,
+    legacy_path: &Path,
+) -> Result<HashMap<i64, Vec<StoredVisaItem>>> {
+    let mut items_by_statement: HashMap<i64, Vec<StoredVisaItem>> = HashMap::new();
+    if !legacy_sqlite::table_exists(connection, "visa_items")? {
+        return Ok(items_by_statement);
+    }
+
+    let mut item_query = connection
+        .prepare(
+            "SELECT statement_id, item_date, year, month, raw_name, normalized_name, sum_cents
+             FROM visa_items
+             ORDER BY statement_id ASC, row_index ASC",
+        )
+        .with_context(|| format!("Failed to prepare legacy visa_items query on {}", legacy_path.display()))?;
+    let item_rows = item_query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                StoredVisaItem {
+                    item_date: row.get(1)?,
+                    year: row.get(2)?,
+                    month: row.get(3)?,
+                    raw_name: row.get(4)?,
+                    normalized_name: row.get(5)?,
+                    sum_cents: row.get(6)?,
+                },
+            ))
+        })
+        .with_context(|| format!("Failed to read legacy visa_items from {}", legacy_path.display()))?;
+
+    for row in item_rows {
+        let (statement_id, item) = row.context("Failed to decode legacy visa_items row")?;
+        items_by_statement.entry(statement_id).or_default().push(item);
+    }
+    Ok(items_by_statement)
+}
+
+/// Convert domain [`VisaItem`] slices into persisted [`StoredVisaItem`] records.
+fn to_stored_items(items: &[VisaItem]) -> Vec<StoredVisaItem> {
+    items
+        .iter()
+        .map(|item| StoredVisaItem {
+            item_date: item.iso_date(),
+            year: i32::from(item.date.year()),
+            month: i32::from(item.date.month()),
+            raw_name: item.raw_name.clone(),
+            normalized_name: item.name.clone(),
+            sum_cents: item.sum_cents,
+        })
+        .collect()
+}
+
+/// Build a [`StoredStatement`] record from parsed metadata and transaction items.
+fn build_stored_statement(meta: &StatementMetadata, imported_at: i64, items: Vec<StoredVisaItem>) -> StoredStatement {
+    StoredStatement {
+        content_hash: meta.content_hash.clone(),
+        file_size: meta.file_size,
+        modified_time: meta.modified_time,
+        modified_time_ns: meta.modified_time_ns,
+        invoice_number: meta.invoice_number.clone(),
+        period_start: meta.period_start.map(|date| date.strftime("%Y-%m-%d").to_string()),
+        period_end: meta.period_end.map(|date| date.strftime("%Y-%m-%d").to_string()),
+        statement_year: meta.statement_month.year,
+        statement_month: meta.statement_month.month,
+        declared_total_cents: meta.declared_total_cents,
+        parsed_total_cents: meta.parsed_total_cents,
+        card_name: meta.card_name.clone(),
+        imported_at,
+        items,
+    }
 }
 
 /// Canonicalize `path` when possible so relative and absolute references share one key.
@@ -493,18 +815,18 @@ fn normalize_source_path(path: &Path) -> PathBuf {
 fn current_unix_timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Check whether `file`'s current size and modification timestamp match a stored stamp.
-fn file_matches_stamp(file: &Path, stamp: &StoredFileStamp) -> bool {
+/// Check whether `file`'s current size and modification timestamp match a stored statement record.
+fn file_matches_statement(file: &Path, stored: &StoredStatement) -> bool {
     let Ok(metadata) = std::fs::metadata(file) else {
         return false;
     };
-    if metadata.len() != stamp.file_size {
+    if metadata.len() != stored.file_size {
         return false;
     }
-    let Some(stored_secs) = stamp.modified_time else {
+    let Some(stored_secs) = stored.modified_time else {
         return false;
     };
     let Ok(modified) = metadata.modified() else {
@@ -513,145 +835,10 @@ fn file_matches_stamp(file: &Path, stamp: &StoredFileStamp) -> bool {
     let Ok(duration) = modified.duration_since(UNIX_EPOCH) else {
         return false;
     };
-    duration.as_secs() as i64 == stored_secs && i64::from(duration.subsec_nanos()) == stamp.modified_time_ns
-}
-
-/// Look up an existing statement's file stamp by `source_path`.
-fn load_file_stamp(transaction: &Transaction<'_>, source_path: &str) -> Result<Option<StoredFileStamp>> {
-    transaction
-        .query_row(
-            "SELECT id, file_size, modified_time, modified_time_ns
-             FROM visa_statements WHERE source_path = ?1",
-            params![source_path],
-            |row| {
-                Ok(StoredFileStamp {
-                    id: row.get(0)?,
-                    file_size: row.get::<_, i64>(1)?.max(0) as u64,
-                    modified_time: row.get(2)?,
-                    modified_time_ns: row.get(3)?,
-                })
-            },
-        )
-        .optional()
-        .context("Failed to query visa_statements by path")
-}
-
-/// Look up an existing statement `(id, source_path)` by its BLAKE3 content hash.
-fn find_statement_by_hash(transaction: &Transaction<'_>, content_hash: &str) -> Result<Option<(i64, String)>> {
-    transaction
-        .query_row(
-            "SELECT id, source_path FROM visa_statements WHERE content_hash = ?1",
-            params![content_hash],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .context("Failed to query visa_statements by content hash")
-}
-
-/// Insert a new `visa_statements` row and return its generated row ID.
-fn insert_statement_row(
-    transaction: &Transaction<'_>,
-    source_path: &str,
-    meta: &StatementMetadata,
-    imported_at: i64,
-) -> Result<i64> {
-    let period_start = meta.period_start.map(|date| date.strftime("%Y-%m-%d").to_string());
-    let period_end = meta.period_end.map(|date| date.strftime("%Y-%m-%d").to_string());
-    transaction.execute(
-        "INSERT INTO visa_statements (
-            source_path, content_hash, file_size, modified_time, modified_time_ns,
-            invoice_number, period_start, period_end, statement_year, statement_month,
-            declared_total_cents, parsed_total_cents, card_name, imported_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
-            source_path,
-            meta.content_hash,
-            meta.file_size as i64,
-            meta.modified_time,
-            meta.modified_time_ns,
-            meta.invoice_number,
-            period_start,
-            period_end,
-            meta.statement_month.year,
-            meta.statement_month.month,
-            meta.declared_total_cents,
-            meta.parsed_total_cents,
-            meta.card_name,
-            imported_at,
-        ],
-    )?;
-    Ok(transaction.last_insert_rowid())
-}
-
-/// Update an existing `visa_statements` row in place.
-fn update_statement_row(
-    transaction: &Transaction<'_>,
-    id: i64,
-    source_path: &str,
-    meta: &StatementMetadata,
-    imported_at: i64,
-) -> Result<()> {
-    let period_start = meta.period_start.map(|date| date.strftime("%Y-%m-%d").to_string());
-    let period_end = meta.period_end.map(|date| date.strftime("%Y-%m-%d").to_string());
-    transaction.execute(
-        "UPDATE visa_statements SET
-            source_path = ?1,
-            content_hash = ?2,
-            file_size = ?3,
-            modified_time = ?4,
-            modified_time_ns = ?5,
-            invoice_number = ?6,
-            period_start = ?7,
-            period_end = ?8,
-            statement_year = ?9,
-            statement_month = ?10,
-            declared_total_cents = ?11,
-            parsed_total_cents = ?12,
-            card_name = ?13,
-            imported_at = ?14
-         WHERE id = ?15",
-        params![
-            source_path,
-            meta.content_hash,
-            meta.file_size as i64,
-            meta.modified_time,
-            meta.modified_time_ns,
-            meta.invoice_number,
-            period_start,
-            period_end,
-            meta.statement_month.year,
-            meta.statement_month.month,
-            meta.declared_total_cents,
-            meta.parsed_total_cents,
-            meta.card_name,
-            imported_at,
-            id,
-        ],
-    )?;
-    Ok(())
-}
-
-/// Replace all `visa_items` rows belonging to `statement_id`.
-fn replace_statement_items(transaction: &Transaction<'_>, statement_id: i64, items: &[VisaItem]) -> Result<()> {
-    transaction.execute("DELETE FROM visa_items WHERE statement_id = ?1", params![statement_id])?;
-    let mut insert = transaction.prepare(
-        "INSERT INTO visa_items (
-            statement_id, row_index, item_date, year, month, raw_name, normalized_name, sum_cents
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
-    for (row_index, item) in items.iter().enumerate() {
-        insert.execute(params![
-            statement_id,
-            row_index as i64,
-            item.iso_date(),
-            i32::from(item.date.year()),
-            i32::from(item.date.month()),
-            item.raw_name,
-            item.name,
-            item.sum_cents,
-        ])?;
-    }
-    Ok(())
+    let Ok(secs) = i64::try_from(duration.as_secs()) else {
+        return false;
+    };
+    secs == stored_secs && i64::from(duration.subsec_nanos()) == stored.modified_time_ns
 }
 
 #[cfg(test)]
@@ -779,7 +966,7 @@ mod test_visa_database {
     #[test]
     fn read_only_open_prune_and_clear_work_cleanly() {
         let tree = TempTree::new();
-        let db_path = tree.join("cli-tools.db");
+        let db_path = tree.join("cli-tools.redb");
         assert!(VisaDatabase::open_read_only_at(&db_path).unwrap().is_none());
 
         let xml_path = tree.file_with(
@@ -811,5 +998,72 @@ mod test_visa_database {
             .unwrap();
         assert_eq!(writable.clear_all().unwrap(), 1);
         assert_eq!(writable.status().unwrap().item_count, 0);
+    }
+
+    #[cfg(feature = "legacy-sqlite-import")]
+    #[test]
+    fn migrates_legacy_sqlite_statements_and_items_once() {
+        let tree = TempTree::new();
+        let legacy_path = tree.join("cli-tools.db");
+        let redb_path = tree.join("cli-tools.redb");
+
+        let legacy = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
+        legacy
+            .execute_batch(
+                r"
+                CREATE TABLE visa_statements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_path TEXT NOT NULL UNIQUE,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    file_size INTEGER NOT NULL,
+                    modified_time INTEGER,
+                    modified_time_ns INTEGER NOT NULL DEFAULT 0,
+                    invoice_number TEXT,
+                    period_start TEXT,
+                    period_end TEXT,
+                    statement_year INTEGER NOT NULL,
+                    statement_month INTEGER NOT NULL,
+                    declared_total_cents INTEGER,
+                    parsed_total_cents INTEGER NOT NULL,
+                    card_name TEXT,
+                    imported_at INTEGER NOT NULL
+                );
+                CREATE TABLE visa_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    statement_id INTEGER NOT NULL,
+                    row_index INTEGER NOT NULL,
+                    item_date TEXT NOT NULL,
+                    year INTEGER NOT NULL,
+                    month INTEGER NOT NULL,
+                    raw_name TEXT NOT NULL,
+                    normalized_name TEXT NOT NULL,
+                    sum_cents INTEGER NOT NULL
+                );
+                INSERT INTO visa_statements (
+                    id, source_path, content_hash, file_size, modified_time, modified_time_ns,
+                    invoice_number, period_start, period_end, statement_year, statement_month,
+                    declared_total_cents, parsed_total_cents, card_name, imported_at
+                ) VALUES (
+                    1, '/statements/2024_feb.xml', 'deadbeef', 123, 1700000000, 0,
+                    'INV-1', '2024-02-01', '2024-02-29', 2024, 2,
+                    2550, 2550, 'Gold', 1700000000
+                );
+                INSERT INTO visa_items (
+                    statement_id, row_index, item_date, year, month, raw_name, normalized_name, sum_cents
+                ) VALUES (
+                    1, 0, '2024-02-05', 2024, 2, 'K-MARKET KAMPPI', 'K-MARKET', 2550
+                );
+                ",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let database = VisaDatabase::open_at(&redb_path).unwrap();
+        let status = database.status().unwrap();
+        assert_eq!(status.statement_count, 1);
+        assert_eq!(status.item_count, 1);
+        assert_eq!(status.net_total_cents, 2_550);
+        assert_eq!(status.years, vec![2024]);
+        assert!(legacy_path.is_file());
     }
 }

@@ -1,170 +1,781 @@
-//! Write scopes that nest, so a batch of index updates can share one transaction.
+//! Scoped `redb` write session for batching index mutations in a single atomic transaction.
 //!
-//! [`WriteScope`] begins a transaction when the connection has none open,
-//! and a savepoint inside the open transaction otherwise.
-//! The database methods write through it, so the same method commits on its own when called alone,
-//! and only releases its savepoint when a caller has wrapped many calls in one batch.
-//! Dropping a scope without committing rolls back only that scope.
+//! Both standalone [`crate::Database`] mutation calls and batched [`crate::IndexUpdater`] /
+//! [`crate::index_queue`] updates share [`DatabaseWriteSession`],
+//! so multi-change batches commit with one transaction instead of one per file.
 
-use std::ops::Deref;
+use std::borrow::Cow;
+use std::collections::HashSet;
 
-use rusqlite::Connection;
+use anyhow::{Context, Result};
+use redb::{Database as RedbDatabase, ReadableTable, Table, WriteTransaction};
 
-/// Savepoint name of a nested scope. Nested savepoints may share a name, and each release ends the innermost one.
-const SAVEPOINT_NAME: &str = "filefind_write";
+use super::schema::{
+    FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE, PENDING_PATH_CHANGES_TABLE, StoredFile,
+    StoredPendingBatch, VOLUMES_TABLE, secondary_indexes_active_in_write,
+};
+use super::{DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts};
+use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
+use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
-/// An open transaction or savepoint on a borrowed connection.
-pub struct WriteScope<'connection> {
-    /// The connection the scope writes through.
-    connection: &'connection Connection,
-    /// Whether the scope is a savepoint inside a transaction that was already open.
-    nested: bool,
-    /// Whether the scope was committed, so dropping it must not roll back.
-    finished: bool,
+/// An open `redb` write transaction with cached volume metadata for batched index mutations.
+pub struct DatabaseWriteSession {
+    /// Underlying `redb` write transaction, dropped on rollback or committed via [`Self::commit`].
+    transaction: WriteTransaction,
+    /// Snapshot of indexed volumes loaded when the session starts.
+    volumes: Vec<IndexedVolume>,
+    /// Whether `FILES_BY_MFT_TABLE` should be kept updated by mutations in this session.
+    secondary_indexes_active: bool,
 }
 
-impl<'connection> WriteScope<'connection> {
-    /// Begin a deferred transaction, or a savepoint when a transaction is already open.
+impl DatabaseWriteSession {
+    /// Begin a new atomic write session on `database`.
     ///
     /// # Errors
-    /// Returns an error if the transaction or savepoint cannot begin.
-    pub(crate) fn begin(connection: &'connection Connection) -> rusqlite::Result<Self> {
-        Self::begin_with(connection, "BEGIN DEFERRED")
-    }
-
-    /// Begin an immediate transaction that takes the write lock up front, or a savepoint inside an open one.
-    ///
-    /// # Errors
-    /// Returns an error if the transaction or savepoint cannot begin.
-    pub(crate) fn begin_immediate(connection: &'connection Connection) -> rusqlite::Result<Self> {
-        Self::begin_with(connection, "BEGIN IMMEDIATE")
-    }
-
-    /// Begin a scope, using `begin_statement` for a top level transaction.
-    fn begin_with(connection: &'connection Connection, begin_statement: &str) -> rusqlite::Result<Self> {
-        let nested = !connection.is_autocommit();
-        if nested {
-            connection.execute_batch(&format!("SAVEPOINT {SAVEPOINT_NAME}"))?;
-        } else {
-            connection.execute_batch(begin_statement)?;
-        }
+    /// Returns an error if the write transaction or volume metadata cannot be opened.
+    pub(crate) fn begin(database: &RedbDatabase) -> Result<Self> {
+        let transaction = database
+            .begin_write()
+            .context("Failed to begin index write transaction")?;
+        let secondary_indexes_active = secondary_indexes_active_in_write(&transaction)?;
+        let volumes = load_volumes_in_write(&transaction)?;
         Ok(Self {
-            connection,
-            nested,
-            finished: false,
+            transaction,
+            volumes,
+            secondary_indexes_active,
         })
     }
 
-    /// Commit the transaction, or release the savepoint into the enclosing transaction.
+    /// Commit every mutation performed in this session atomically.
     ///
     /// # Errors
-    /// Returns an error if the commit or release fails, in which case the scope is rolled back.
-    pub(crate) fn commit(mut self) -> rusqlite::Result<()> {
-        let statement = if self.nested {
-            format!("RELEASE {SAVEPOINT_NAME}")
-        } else {
-            "COMMIT".to_string()
+    /// Returns an error if committing the `redb` transaction fails.
+    pub(crate) fn commit(self) -> Result<()> {
+        self.transaction
+            .commit()
+            .context("Failed to commit index write transaction")
+    }
+
+    /// Return the indexed volumes cached by this session.
+    #[must_use]
+    pub(crate) fn volumes(&self) -> &[IndexedVolume] {
+        &self.volumes
+    }
+
+    /// Resolve the best matching indexed volume ID for `path`.
+    #[must_use]
+    pub(crate) fn volume_id_for_path(&self, path: &str) -> Option<i64> {
+        self.volume_for_path(path).map(|mount| mount.volume_id)
+    }
+
+    /// Resolve the best matching indexed volume ID and mount point for `path`.
+    #[must_use]
+    pub(crate) fn volume_for_path(&self, path: &str) -> Option<VolumeMount> {
+        let mounts: Vec<VolumeMount> = self
+            .volumes
+            .iter()
+            .filter_map(|volume| {
+                volume.id.map(|volume_id| VolumeMount {
+                    volume_id,
+                    mount_point: volume.mount_point.clone(),
+                })
+            })
+            .collect();
+        find_most_specific_volume(path, &mounts).cloned()
+    }
+
+    /// Return whether `path` belongs to an indexed NTFS volume.
+    #[must_use]
+    pub(crate) fn is_on_ntfs_volume(&self, path: &str) -> bool {
+        let Some(volume_id) = self.volume_id_for_path(path) else {
+            return false;
         };
-        self.connection.execute_batch(&statement)?;
-        self.finished = true;
+        self.volumes
+            .iter()
+            .find(|volume| volume.id == Some(volume_id))
+            .is_some_and(|volume| volume.volume_type == VolumeType::Ntfs)
+    }
+
+    /// Fetch the entry stored at exact `path` inside the current transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the files table cannot be read.
+    pub(crate) fn get_file_by_path(&self, path: &str) -> Result<Option<FileEntry>> {
+        let files_table = self.transaction.open_table(FILES_TABLE)?;
+        let entry = files_table
+            .get(path)?
+            .map(|guard| guard.value().into_entry(path.to_string()));
+        Ok(entry)
+    }
+
+    /// Fetch the single entry whose path matches `path` ASCII case-insensitively.
+    ///
+    /// Returns `None` when zero or more than one entry matches (ambiguous on case-sensitive trees).
+    ///
+    /// # Errors
+    /// Returns an error if the files table cannot be scanned.
+    pub(crate) fn get_file_by_path_ignoring_case(&self, path: &str) -> Result<Option<FileEntry>> {
+        let files_table = self.transaction.open_table(FILES_TABLE)?;
+        let mut matched: Option<(String, StoredFile)> = None;
+        for row in files_table.iter()? {
+            let (key_guard, value_guard) = row?;
+            let key = key_guard.value();
+            if key.eq_ignore_ascii_case(path) {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some((key.to_string(), value_guard.value()));
+            }
+        }
+        Ok(matched.map(|(full_path, stored)| stored.into_entry(full_path)))
+    }
+
+    /// Return whether `path` or any descendant under `path` is indexed.
+    ///
+    /// # Errors
+    /// Returns an error if the files table cannot be queried.
+    pub(crate) fn has_entries_under_path(&self, path: &str) -> Result<bool> {
+        let files_table = self.transaction.open_table(FILES_TABLE)?;
+        has_subtree_entries(&files_table, path)
+    }
+
+    /// Delete the entry stored at exact `path`, returning whether a row was removed.
+    ///
+    /// # Errors
+    /// Returns an error if the files or MFT index table cannot be updated.
+    pub(crate) fn delete_file_by_path(&self, path: &str) -> Result<bool> {
+        let removed = {
+            let mut files_table = self.transaction.open_table(FILES_TABLE)?;
+            files_table.remove(path)?.map(|guard| guard.value())
+        };
+        let Some(removed) = removed else {
+            return Ok(false);
+        };
+
+        if self.secondary_indexes_active
+            && let Some(mft_reference) = removed.mft_reference
+        {
+            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            mft_table.remove((removed.volume_id, mft_reference), path)?;
+        }
+        Ok(true)
+    }
+
+    /// Delete `path` and every descendant entry under it, returning the number of deleted rows.
+    ///
+    /// # Errors
+    /// Returns an error if the files or MFT index table cannot be updated.
+    pub(crate) fn delete_files_under_path(&self, path: &str) -> Result<usize> {
+        let entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, path, true)?
+        };
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let count = entries.len();
+        self.remove_collected_entries(&entries)?;
+        Ok(count)
+    }
+
+    /// Refresh `mft_reference` on `path` and every descendant using `reference_of`.
+    ///
+    /// # Errors
+    /// Returns an error if the files or MFT index table cannot be updated.
+    pub(crate) fn refresh_mft_references_under_path(
+        &self,
+        path: &str,
+        reference_of: impl Fn(&str) -> Option<u64>,
+    ) -> Result<usize> {
+        let entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, path, true)?
+        };
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let total_matched = entries.len();
+        let mut files_table = self.transaction.open_table(FILES_TABLE)?;
+        let mut mft_removals = Vec::new();
+        let mut mft_insertions = Vec::new();
+
+        for (full_path, mut stored) in entries {
+            let old_reference = stored.mft_reference;
+            let new_reference = reference_of(&full_path);
+            if old_reference != new_reference {
+                if let Some(old_ref) = old_reference {
+                    mft_removals.push(((stored.volume_id, old_ref), full_path.clone()));
+                }
+                if let Some(new_ref) = new_reference {
+                    mft_insertions.push(((stored.volume_id, new_ref), full_path.clone()));
+                }
+                stored.mft_reference = new_reference;
+                files_table.insert(full_path.as_str(), stored)?;
+            }
+        }
+        drop(files_table);
+
+        if self.secondary_indexes_active && (!mft_removals.is_empty() || !mft_insertions.is_empty()) {
+            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            for (key, full_path) in &mft_removals {
+                mft_table.remove(*key, full_path.as_str())?;
+            }
+            for (key, full_path) in &mft_insertions {
+                mft_table.insert(*key, full_path.as_str())?;
+            }
+        }
+
+        Ok(total_matched)
+    }
+
+    /// Rebase `old_path` and its descendants to `new_path`, failing if any destination path already exists.
+    ///
+    /// # Errors
+    /// Returns an error if a destination path conflicts with another indexed entry.
+    pub(crate) fn rebase_files_under_path(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize> {
+        let source_entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, old_path, false)?
+        };
+        if source_entries.is_empty() {
+            return Ok(0);
+        }
+
+        let source_keys: HashSet<&str> = source_entries.iter().map(|(key, _)| key.as_str()).collect();
+        let mut rebased = Vec::with_capacity(source_entries.len());
+        {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            for (full_path, stored) in &source_entries {
+                let suffix = full_path.get(old_path.len()..).unwrap_or_default();
+                let target_path = format!("{new_path}{suffix}");
+                if !source_keys.contains(target_path.as_str()) && files_table.get(target_path.as_str())?.is_some() {
+                    anyhow::bail!("UNIQUE constraint failed: files.full_path already contains {target_path}");
+                }
+                let mut updated = stored.clone();
+                if full_path == old_path {
+                    updated.name = new_name.to_string();
+                }
+                rebased.push((target_path, updated));
+            }
+        }
+
+        let count = rebased.len();
+        self.remove_collected_entries(&source_entries)?;
+        self.insert_collected_entries(&rebased)?;
+        Ok(count)
+    }
+
+    /// Replace stale destination entries, rebase a directory subtree, and update volume ownership.
+    ///
+    /// # Errors
+    /// Returns an error if the destination is not inside an indexed volume.
+    pub(crate) fn reconcile_moved_directory(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize> {
+        if old_path == new_path {
+            return Ok(0);
+        }
+
+        let source_entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, old_path, false)?
+        };
+        if source_entries.is_empty() {
+            return Ok(0);
+        }
+
+        let Some(target_volume_id) = self.volume_id_for_path(new_path) else {
+            anyhow::bail!("Destination volume is not indexed: {new_path}");
+        };
+
+        // Snapshot destination entries to clear before mutating.
+        let dest_entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, new_path, true)?
+        };
+
+        let mut rebased = Vec::with_capacity(source_entries.len());
+        for (full_path, mut stored) in source_entries.iter().cloned() {
+            let suffix = full_path.get(old_path.len()..).unwrap_or_default();
+            let target_path = format!("{new_path}{suffix}");
+            if full_path == old_path {
+                stored.name = new_name.to_string();
+            }
+            if stored.volume_id != target_volume_id {
+                stored.mft_reference = None;
+                stored.volume_id = target_volume_id;
+            }
+            rebased.push((target_path, stored));
+        }
+
+        let count = rebased.len();
+        self.remove_collected_entries(&dest_entries)?;
+        self.remove_collected_entries(&source_entries)?;
+        self.insert_collected_entries(&rebased)?;
+        Ok(count)
+    }
+
+    /// Replace stale destination entries, rebase a directory subtree, update volume ownership,
+    /// and prune descendants excluded by `scope`.
+    ///
+    /// # Errors
+    /// Returns an error if the destination is not inside an indexed volume.
+    pub(crate) fn reconcile_moved_directory_in_scope(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_name: &str,
+        scope: &IndexScope,
+    ) -> Result<DirectoryMoveOutcome> {
+        if old_path == new_path {
+            return Ok(DirectoryMoveOutcome::default());
+        }
+
+        let source_entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, old_path, false)?
+        };
+        if source_entries.is_empty() {
+            return Ok(DirectoryMoveOutcome::default());
+        }
+
+        let Some(target_volume) = self.volume_for_path(new_path) else {
+            anyhow::bail!("Destination volume is not indexed: {new_path}");
+        };
+
+        let dest_entries = {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            collect_subtree_entries(&files_table, new_path, true)?
+        };
+
+        let mut outcome = DirectoryMoveOutcome::default();
+        let mut kept = Vec::with_capacity(source_entries.len());
+
+        for (full_path, mut stored) in source_entries.iter().cloned() {
+            let suffix = full_path.get(old_path.len()..).unwrap_or_default();
+            let rebased_path = format!("{new_path}{suffix}");
+            if scope.is_subtree_entry_included(&rebased_path, new_path, Some(&target_volume.mount_point)) {
+                if full_path == old_path {
+                    stored.name = new_name.to_string();
+                }
+                if stored.volume_id != target_volume.volume_id {
+                    stored.mft_reference = None;
+                    stored.volume_id = target_volume.volume_id;
+                }
+                kept.push((rebased_path, stored));
+                outcome.moved += 1;
+            } else {
+                outcome.pruned += 1;
+                if stored.is_directory {
+                    outcome.pruned_directories.push(rebased_path);
+                }
+            }
+        }
+
+        self.remove_collected_entries(&dest_entries)?;
+        self.remove_collected_entries(&source_entries)?;
+        self.insert_collected_entries(&kept)?;
+        Ok(outcome)
+    }
+
+    /// Update a file's path and name while clearing its MFT reference, failing on destination collision.
+    ///
+    /// # Errors
+    /// Returns an error if `new_path` already exists when `new_path != old_path`.
+    pub(crate) fn update_file_path(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<bool> {
+        let Some(mut stored) = self.get_stored_file(old_path)? else {
+            return Ok(false);
+        };
+        if old_path != new_path && self.get_stored_file(new_path)?.is_some() {
+            anyhow::bail!("UNIQUE constraint failed: files.full_path already contains {new_path}");
+        }
+
+        let old_entry = (old_path.to_string(), stored.clone());
+        stored.name = new_name.to_string();
+        stored.mft_reference = None;
+
+        self.remove_collected_entries(&[old_entry])?;
+        self.insert_collected_entries(&[(new_path.to_string(), stored)])?;
+        Ok(true)
+    }
+
+    /// Reconcile a moved file and replace any stale or overwritten destination row.
+    ///
+    /// # Errors
+    /// Returns an error if the destination is not inside an indexed volume.
+    pub(crate) fn reconcile_moved_file(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_name: &str,
+        overwrite: bool,
+        mft_reference: Option<u64>,
+    ) -> Result<bool> {
+        let Some(source_stored) = self.get_stored_file(old_path)? else {
+            return Ok(false);
+        };
+
+        let existing_dest = if old_path == new_path {
+            Some(source_stored.clone())
+        } else {
+            self.get_stored_file(new_path)?
+        };
+
+        let destination_volume_id = existing_dest
+            .as_ref()
+            .map(|entry| entry.volume_id)
+            .or_else(|| self.volume_id_for_path(new_path));
+        let Some(target_volume_id) = destination_volume_id else {
+            anyhow::bail!("Destination volume is not indexed: {new_path}");
+        };
+
+        let _ = overwrite;
+        let mut to_remove = vec![(old_path.to_string(), source_stored.clone())];
+        if old_path != new_path
+            && let Some(dest_stored) = existing_dest
+        {
+            to_remove.push((new_path.to_string(), dest_stored));
+        }
+
+        let mut updated = source_stored;
+        updated.name = new_name.to_string();
+        updated.volume_id = target_volume_id;
+        updated.mft_reference = mft_reference;
+
+        self.remove_collected_entries(&to_remove)?;
+        self.insert_collected_entries(&[(new_path.to_string(), updated)])?;
+        Ok(true)
+    }
+
+    /// Reconcile a simultaneous batch of file moves (swaps and chains) without losing metadata.
+    ///
+    /// # Errors
+    /// Returns an error if duplicate sources/destinations appear or an in-scope destination has no volume.
+    pub(crate) fn reconcile_simultaneous_file_moves(
+        &self,
+        moves: &[SimultaneousFileMove],
+    ) -> Result<SimultaneousMoveCounts> {
+        if moves.is_empty() {
+            return Ok(SimultaneousMoveCounts::default());
+        }
+
+        let mut seen_sources = HashSet::with_capacity(moves.len());
+        let mut seen_destinations = HashSet::with_capacity(moves.len());
+        let mut indexed_volumes = Vec::with_capacity(moves.len());
+
+        for item in moves {
+            if !seen_sources.insert(item.old_path.as_str()) {
+                anyhow::bail!(
+                    "Duplicate source path in simultaneous file move batch: {}",
+                    item.old_path
+                );
+            }
+            if let Some(ref dest) = item.new_path {
+                if !seen_destinations.insert(dest.as_str()) {
+                    anyhow::bail!("Duplicate destination path in simultaneous file move batch: {dest}");
+                }
+                indexed_volumes.push(self.volume_id_for_path(dest));
+            } else {
+                indexed_volumes.push(None);
+            }
+        }
+
+        let mut snapshots = Vec::new();
+        let mut to_remove = Vec::new();
+        let mut counts = SimultaneousMoveCounts::default();
+
+        for (item, indexed_volume) in moves.iter().zip(indexed_volumes) {
+            if item.new_path.as_deref() == Some(item.old_path.as_str()) {
+                continue;
+            }
+            let source_row = self.get_stored_file(&item.old_path)?;
+            if let Some(ref dest) = item.new_path
+                && let Some(dest_row) = self.get_stored_file(dest)?
+            {
+                to_remove.push((dest.clone(), dest_row));
+            }
+
+            let Some(stored) = source_row else {
+                counts.not_indexed += 1;
+                continue;
+            };
+            to_remove.push((item.old_path.clone(), stored.clone()));
+
+            let target_volume_id = if let Some(ref dest) = item.new_path {
+                let existing_dest_volume = self.get_stored_file(dest)?.map(|entry| entry.volume_id);
+                let Some(volume_id) = existing_dest_volume.or(indexed_volume) else {
+                    anyhow::bail!("Destination volume is not indexed: {dest}");
+                };
+                Some(volume_id)
+            } else {
+                None
+            };
+
+            snapshots.push((stored, item, target_volume_id));
+        }
+
+        self.remove_collected_entries(&to_remove)?;
+
+        let mut next_file_id = self.read_meta(META_NEXT_FILE_ID, 1)?;
+        let mut to_insert = Vec::with_capacity(snapshots.len());
+        for (mut stored, item, target_volume_id) in snapshots {
+            let (Some(dest), Some(volume_id)) = (&item.new_path, target_volume_id) else {
+                counts.removed += 1;
+                continue;
+            };
+            stored.id = next_file_id;
+            next_file_id = next_file_id.saturating_add(1);
+            stored.volume_id = volume_id;
+            stored.name.clone_from(&item.new_name);
+            stored.mft_reference = item.mft_reference;
+            to_insert.push((dest.clone(), stored));
+            counts.moved += 1;
+        }
+
+        self.insert_collected_entries(&to_insert)?;
+        self.write_meta(META_NEXT_FILE_ID, next_file_id)?;
+        Ok(counts)
+    }
+
+    /// Remove the source entry when the destination already exists, otherwise move it to `new_path`.
+    ///
+    /// # Errors
+    /// Returns an error if the destination does not exist and is not inside an indexed volume.
+    pub(crate) fn reconcile_identical_file(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<bool> {
+        let Some(mut stored) = self.get_stored_file(old_path)? else {
+            return Ok(false);
+        };
+
+        if self.get_stored_file(new_path)?.is_some() {
+            return self.delete_file_by_path(old_path);
+        }
+
+        let Some(target_volume_id) = self.volume_id_for_path(new_path) else {
+            anyhow::bail!("Destination volume is not indexed: {new_path}");
+        };
+
+        let old_entry = (old_path.to_string(), stored.clone());
+        stored.name = new_name.to_string();
+        stored.volume_id = target_volume_id;
+        stored.mft_reference = None;
+
+        self.remove_collected_entries(&[old_entry])?;
+        self.insert_collected_entries(&[(new_path.to_string(), stored)])?;
+        Ok(true)
+    }
+
+    /// Read the oldest queued batch of pending path changes inside this write transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the pending changes table cannot be read.
+    pub(crate) fn read_oldest_pending_batch(&self) -> Result<Option<(u64, StoredPendingBatch)>> {
+        let pending_table = self.transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
+        let oldest = pending_table
+            .first()?
+            .map(|(key_guard, value_guard)| (key_guard.value(), value_guard.value()));
+        Ok(oldest)
+    }
+
+    /// Delete one pending path change batch by its `batch_id` inside this write transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the pending changes table cannot be updated.
+    pub(crate) fn delete_pending_batch(&self, batch_id: u64) -> Result<()> {
+        let mut pending_table = self.transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
+        let _ = pending_table.remove(batch_id)?;
+        Ok(())
+    }
+
+    /// Fetch the raw [`StoredFile`] at `path`.
+    fn get_stored_file(&self, path: &str) -> Result<Option<StoredFile>> {
+        let files_table = self.transaction.open_table(FILES_TABLE)?;
+        Ok(files_table.get(path)?.map(|guard| guard.value()))
+    }
+
+    /// Remove collected `(full_path, stored)` rows from `FILES_TABLE` and `FILES_BY_MFT_TABLE`.
+    fn remove_collected_entries(&self, entries: &[(String, StoredFile)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut files_table = self.transaction.open_table(FILES_TABLE)?;
+            for (full_path, _) in entries {
+                let _ = files_table.remove(full_path.as_str())?;
+            }
+        }
+        if self.secondary_indexes_active {
+            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            for (full_path, stored) in entries {
+                if let Some(mft_reference) = stored.mft_reference {
+                    mft_table.remove((stored.volume_id, mft_reference), full_path.as_str())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert collected `(full_path, stored)` rows into `FILES_TABLE` and `FILES_BY_MFT_TABLE`.
+    fn insert_collected_entries(&self, entries: &[(String, StoredFile)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut files_table = self.transaction.open_table(FILES_TABLE)?;
+            for (full_path, stored) in entries {
+                files_table.insert(full_path.as_str(), stored.clone())?;
+            }
+        }
+        if self.secondary_indexes_active {
+            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            for (full_path, stored) in entries {
+                if let Some(mft_reference) = stored.mft_reference {
+                    mft_table.insert((stored.volume_id, mft_reference), full_path.as_str())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a metadata integer from `META_TABLE`, returning `default` if absent.
+    fn read_meta(&self, key: &str, default: i64) -> Result<i64> {
+        let meta_table = self.transaction.open_table(META_TABLE)?;
+        Ok(meta_table.get(key)?.map_or(default, |guard| guard.value()))
+    }
+
+    /// Write a metadata integer to `META_TABLE`.
+    fn write_meta(&self, key: &str, value: i64) -> Result<()> {
+        let mut meta_table = self.transaction.open_table(META_TABLE)?;
+        meta_table.insert(key, value)?;
         Ok(())
     }
 }
 
-impl Deref for WriteScope<'_> {
-    type Target = Connection;
+/// Return whether `path` is a Unix path key whose only directory separator is `/`.
+pub(super) fn is_unix_path_key(path: &str) -> bool {
+    path.starts_with('/') && !crate::scope::is_windows_style_path(path)
+}
 
-    fn deref(&self) -> &Connection {
-        self.connection
+/// Return the backslash spelling of a Windows path, avoiding allocation when already using backslashes.
+pub(super) fn windows_backslash_spelling(path: &str) -> Cow<'_, str> {
+    if path.contains('/') {
+        Cow::Owned(path.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(path)
     }
 }
 
-impl Drop for WriteScope<'_> {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
+/// Return the half-open lexicographic range `[start, end)` covering all strings starting with `prefix` + `separator`.
+///
+/// Supports `/` (`0x2F` -> `0x30` `'0'`) and `\` (`0x5C` -> `0x5D` `']'`).
+pub(super) fn subtree_range_bounds(prefix: &str, separator: char) -> (String, String) {
+    let next_char = match separator {
+        '/' => '0',
+        '\\' => ']',
+        other => other,
+    };
+    let mut start = String::with_capacity(prefix.len() + 1);
+    start.push_str(prefix);
+    start.push(separator);
+
+    let mut end = String::with_capacity(prefix.len() + 1);
+    end.push_str(prefix);
+    end.push(next_char);
+    (start, end)
+}
+
+/// Return whether `table` contains `path` or any descendant under `path`.
+///
+/// # Errors
+/// Returns an error if querying the table fails.
+pub(super) fn has_subtree_entries<T>(table: &T, path: &str) -> Result<bool>
+where
+    T: ReadableTable<&'static str, cli_tools_db::PostcardValue<StoredFile>>,
+{
+    if is_unix_path_key(path) {
+        if table.get(path)?.is_some() {
+            return Ok(true);
         }
-        let statement = if self.nested {
-            format!("ROLLBACK TO {SAVEPOINT_NAME}; RELEASE {SAVEPOINT_NAME}")
-        } else {
-            "ROLLBACK".to_string()
-        };
-        // A failed rollback leaves nothing to recover here, and the connection reports it on its next use.
-        let _ = self.connection.execute_batch(&statement);
+        let (start, end) = subtree_range_bounds(path, '/');
+        return Ok(table.range(start.as_str()..end.as_str())?.next().is_some());
     }
+
+    let backslash_path = windows_backslash_spelling(path);
+    let roots: Vec<&str> = if backslash_path.as_ref() == path {
+        vec![path]
+    } else {
+        vec![path, backslash_path.as_ref()]
+    };
+
+    for root in roots {
+        if table.get(root)?.is_some() {
+            return Ok(true);
+        }
+        for separator in ['\\', '/'] {
+            let (start, end) = subtree_range_bounds(root, separator);
+            if table.range(start.as_str()..end.as_str())?.next().is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
-#[cfg(test)]
-mod test_write_scope {
-    use super::*;
+/// Collect `path` and all descendants under `path` from an open writable `FILES_TABLE`.
+fn collect_subtree_entries(
+    table: &Table<'_, &'static str, cli_tools_db::PostcardValue<StoredFile>>,
+    path: &str,
+    include_backslash_spelling: bool,
+) -> Result<Vec<(String, StoredFile)>> {
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
 
-    fn connection_with_table() -> Connection {
-        let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE items (name TEXT)").unwrap();
-        connection
+    if is_unix_path_key(path) {
+        if let Some(guard) = table.get(path)? {
+            results.push((path.to_string(), guard.value()));
+        }
+        let (start, end) = subtree_range_bounds(path, '/');
+        for row in table.range(start.as_str()..end.as_str())? {
+            let (key_guard, value_guard) = row?;
+            results.push((key_guard.value().to_string(), value_guard.value()));
+        }
+        return Ok(results);
     }
 
-    fn names(connection: &Connection) -> Vec<String> {
-        let mut statement = connection.prepare("SELECT name FROM items ORDER BY name").unwrap();
-        statement
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+    let backslash_path = windows_backslash_spelling(path);
+    let roots: Vec<&str> = if include_backslash_spelling && backslash_path.as_ref() != path {
+        vec![path, backslash_path.as_ref()]
+    } else {
+        vec![path]
+    };
+
+    for root in roots {
+        if let Some(guard) = table.get(root)?
+            && seen.insert(root.to_string())
+        {
+            results.push((root.to_string(), guard.value()));
+        }
+        for separator in ['\\', '/'] {
+            let (start, end) = subtree_range_bounds(root, separator);
+            for row in table.range(start.as_str()..end.as_str())? {
+                let (key_guard, value_guard) = row?;
+                let key = key_guard.value().to_string();
+                if seen.insert(key.clone()) {
+                    results.push((key, value_guard.value()));
+                }
+            }
+        }
     }
 
-    fn insert(connection: &Connection, name: &str) {
-        connection
-            .execute("INSERT INTO items (name) VALUES (?1)", [name])
-            .unwrap();
+    Ok(results)
+}
+
+/// Load all indexed volumes inside an open write transaction.
+fn load_volumes_in_write(transaction: &WriteTransaction) -> Result<Vec<IndexedVolume>> {
+    let volumes_table = transaction.open_table(VOLUMES_TABLE)?;
+    let mut volumes = Vec::new();
+    for row in volumes_table.iter()? {
+        let (id_guard, value_guard) = row?;
+        volumes.push(value_guard.value().into_volume(id_guard.value()));
     }
-
-    #[test]
-    fn a_top_level_scope_commits_and_rolls_back_like_a_transaction() {
-        let connection = connection_with_table();
-
-        let scope = WriteScope::begin(&connection).unwrap();
-        insert(&scope, "kept");
-        scope.commit().unwrap();
-
-        let scope = WriteScope::begin(&connection).unwrap();
-        insert(&scope, "dropped");
-        drop(scope);
-
-        assert_eq!(names(&connection), vec!["kept"]);
-        assert!(connection.is_autocommit());
-    }
-
-    #[test]
-    fn a_dropped_nested_scope_only_rolls_back_its_own_writes() {
-        let connection = connection_with_table();
-
-        let batch = WriteScope::begin_immediate(&connection).unwrap();
-        let first = WriteScope::begin(&connection).unwrap();
-        insert(&first, "first");
-        first.commit().unwrap();
-        let failed = WriteScope::begin(&connection).unwrap();
-        insert(&failed, "failed");
-        drop(failed);
-        let last = WriteScope::begin(&connection).unwrap();
-        insert(&last, "last");
-        last.commit().unwrap();
-        assert!(!connection.is_autocommit(), "the batch stays open after nested commits");
-        batch.commit().unwrap();
-
-        assert_eq!(names(&connection), vec!["first", "last"]);
-    }
-
-    #[test]
-    fn dropping_the_batch_rolls_back_committed_nested_scopes() {
-        let connection = connection_with_table();
-
-        let batch = WriteScope::begin_immediate(&connection).unwrap();
-        let nested = WriteScope::begin(&connection).unwrap();
-        insert(&nested, "inside");
-        nested.commit().unwrap();
-        drop(batch);
-
-        assert_eq!(names(&connection), Vec::<String>::new());
-    }
+    Ok(volumes)
 }

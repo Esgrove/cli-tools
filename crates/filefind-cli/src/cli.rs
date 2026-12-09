@@ -14,11 +14,12 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use cli_tools_common::{format_number, format_size, print_error};
 use filefind_common::config::OutputFormat;
 use filefind_common::types::FileEntry;
-use filefind_common::{Database, IndexedVolume};
+use filefind_common::{IndexedVolume, VolumeStats};
 
 use crate::config::CliConfig;
 use crate::hyperlink::Hyperlinker;
 use crate::mover::{self, MoveCandidate};
+use crate::query::{QueryBackend, entry_matches_drives};
 use crate::utils::{DirectoryFileCounts, HighlightPatterns};
 use crate::{SortBy, VolumeSortBy, utils};
 
@@ -76,18 +77,18 @@ enum OutputOutcome {
 }
 
 /// List all indexed volumes.
-pub fn list_volumes(database: &Database, sort_by: VolumeSortBy) -> Result<()> {
-    write_volumes(database, sort_by, stdout_output())
+pub fn list_volumes(backend: &QueryBackend<'_>, sort_by: VolumeSortBy) -> Result<()> {
+    write_volumes(backend, sort_by, stdout_output())
 }
 
 /// Run the search with the given configuration.
-pub fn run_search(config: &CliConfig, database: &Database) -> Result<()> {
-    run_search_to(config, database, stdout_output())
+pub fn run_search(config: &CliConfig, backend: &QueryBackend<'_>) -> Result<()> {
+    run_search_to(config, backend, stdout_output())
 }
 
 /// Show index statistics.
-pub fn show_stats(database: &Database) -> Result<()> {
-    let stats = database.get_stats()?;
+pub fn show_stats(backend: &QueryBackend<'_>) -> Result<()> {
+    let stats = backend.get_stats()?;
 
     println!("Volumes:     {}", stats.volume_count);
     println!("Files:       {}", stats.total_files);
@@ -100,29 +101,29 @@ pub fn show_stats(database: &Database) -> Result<()> {
 /// Show duplicate files grouped by case-insensitive file stem.
 ///
 /// The stem is the name without extension.
-/// Queries the database for all non-directory files that share a stem.
+/// Queries the daemon or database for all non-directory files that share a stem.
 /// Displays each group with the stem as a header.
 /// Lists the full paths underneath each header.
 pub fn show_duplicates(
-    database: &Database,
+    backend: &QueryBackend<'_>,
     drives: &[String],
     limit: Option<usize>,
     verbose: bool,
     hyperlinks: &Hyperlinker,
 ) -> Result<()> {
-    show_duplicates_to(database, drives, limit, verbose, hyperlinks, stdout_output())
+    show_duplicates_to(backend, drives, limit, verbose, hyperlinks, stdout_output())
 }
 
 /// Write the indexed volumes to `output`, aligned in columns.
-fn write_volumes(database: &Database, sort_by: VolumeSortBy, output: impl Write) -> Result<()> {
-    let volumes = database.get_all_volumes()?;
+fn write_volumes(backend: &QueryBackend<'_>, sort_by: VolumeSortBy, output: impl Write) -> Result<()> {
+    let (volumes, stats_by_volume) = backend.get_volumes_with_stats()?;
 
     if volumes.is_empty() {
         write_output(output, |output| writeln!(output, "No volumes indexed yet"))?;
         return Ok(());
     }
 
-    let mut volume_data = get_volume_data(database, &volumes)?;
+    let mut volume_data = build_volume_display_data(&volumes, &stats_by_volume);
 
     // Sort by the specified field
     match sort_by {
@@ -183,7 +184,7 @@ fn write_volumes(database: &Database, sort_by: VolumeSortBy, output: impl Write)
 /// Run the search and write the results to `output`, then move the matches if requested.
 ///
 /// The output is flushed and dropped before any move prompt, which releases a locked stdout.
-fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) -> Result<()> {
+fn run_search_to(config: &CliConfig, backend: &QueryBackend<'_>, output: impl Write) -> Result<()> {
     if config.patterns.is_empty() {
         print_error!("No search pattern provided");
         bail!("Usage: filefind <pattern> [patterns...]\n       filefind stats\n       filefind volumes");
@@ -191,14 +192,7 @@ fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) ->
 
     let start_time = Instant::now();
 
-    // Search with all patterns and combine results
-    let results = if config.match_all {
-        // AND mode: find results that match ALL patterns
-        search_all_patterns(config, database)?
-    } else {
-        // OR mode (default): find results that match ANY pattern
-        search_any_pattern(config, database)?
-    };
+    let results = backend.search(config)?;
 
     let search_duration = start_time.elapsed();
 
@@ -277,6 +271,7 @@ fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) ->
             .filter(|item| !item.stored.is_directory)
             .map(|item| MoveCandidate::from_mapped(item.stored, item.display.full_path))
             .collect();
+        let database = backend.database_for_move()?;
         return mover::move_files(
             &move_candidates,
             destination,
@@ -292,7 +287,7 @@ fn run_search_to(config: &CliConfig, database: &Database, output: impl Write) ->
 
 /// Find the duplicate file groups and write them to `output`.
 fn show_duplicates_to(
-    database: &Database,
+    backend: &QueryBackend<'_>,
     drives: &[String],
     limit: Option<usize>,
     verbose: bool,
@@ -302,7 +297,7 @@ fn show_duplicates_to(
     let start_time = Instant::now();
 
     let progress_bar = duplicate_progress_bar();
-    let all_groups_result = database.find_duplicates_with_progress(|processed, total| {
+    let groups_result = backend.find_duplicates(drives, |processed, total| {
         if total == 0 {
             progress_bar.set_message("No files to scan");
             return;
@@ -317,24 +312,7 @@ fn show_duplicates_to(
         }
     });
     progress_bar.finish_and_clear();
-    let all_groups = all_groups_result?;
-
-    // Filter by drive if specified
-    let groups: Vec<(String, Vec<FileEntry>)> = if drives.is_empty() {
-        all_groups
-    } else {
-        all_groups
-            .into_iter()
-            .filter_map(|(stem, files)| {
-                let filtered = filter_by_drives(files, drives);
-                if filtered.len() >= 2 {
-                    Some((stem, filtered))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
+    let groups = groups_result?;
 
     let search_duration = start_time.elapsed();
 
@@ -750,8 +728,11 @@ fn display_info(
     Ok(())
 }
 
-/// Collect volume data with stats for alignment calculations
-fn get_volume_data(database: &Database, volumes: &[IndexedVolume]) -> Result<Vec<VolumeDisplayData>> {
+/// Collect volume display rows from volumes and per-volume statistics.
+fn build_volume_display_data(
+    volumes: &[IndexedVolume],
+    stats_by_volume: &HashMap<i64, VolumeStats>,
+) -> Vec<VolumeDisplayData> {
     volumes
         .iter()
         .map(|volume| {
@@ -762,21 +743,23 @@ fn get_volume_data(database: &Database, volumes: &[IndexedVolume]) -> Result<Vec
                 format!("{} {}", volume.mount_point, label)
             };
 
-            let (file_count, size_formatted, total_size_bytes) = if let Some(volume_id) = volume.id {
-                let volume_stats = database.get_volume_stats(volume_id)?;
-                (
-                    volume_stats.file_count,
-                    format_size(volume_stats.total_size),
-                    volume_stats.total_size,
-                )
-            } else {
-                (0, String::from("N/A"), 0)
-            };
+            let (file_count, size_formatted, total_size_bytes) = volume
+                .id
+                .and_then(|volume_id| stats_by_volume.get(&volume_id))
+                .map_or_else(
+                    || (0, String::from("N/A"), 0),
+                    |volume_stats| {
+                        (
+                            volume_stats.file_count,
+                            format_size(volume_stats.total_size),
+                            volume_stats.total_size,
+                        )
+                    },
+                );
 
-            // Check if the volume is actually accessible
             let is_online = utils::check_path_accessible(&volume.mount_point);
 
-            Ok(VolumeDisplayData {
+            VolumeDisplayData {
                 mount_label,
                 volume_type: volume.volume_type.to_string(),
                 status: if is_online { "online" } else { "offline" }.to_string(),
@@ -784,29 +767,13 @@ fn get_volume_data(database: &Database, volumes: &[IndexedVolume]) -> Result<Vec
                 file_count,
                 size_formatted,
                 total_size_bytes,
-            })
+            }
         })
         .collect()
 }
 
-/// Check whether a path matches any of the requested drive filters.
-fn entry_matches_drives(full_path: &str, drives: &[String]) -> bool {
-    if drives.is_empty() {
-        return true;
-    }
-
-    let entry_drive = full_path.chars().next().map(|character| character.to_ascii_uppercase());
-    entry_drive.is_some_and(|drive_char| {
-        drives.iter().any(|drive| {
-            drive
-                .chars()
-                .next()
-                .is_some_and(|character| character.to_ascii_uppercase() == drive_char)
-        })
-    })
-}
-
 /// Filter results to only include entries on specified drives.
+#[cfg(test)]
 fn filter_by_drives(results: Vec<FileEntry>, drives: &[String]) -> Vec<FileEntry> {
     if drives.is_empty() {
         return results;
@@ -866,105 +833,6 @@ fn print_entry_info(
     writeln!(output, "{size_str}{count_str}  {path_display}")
 }
 
-/// Search for results matching ANY pattern (OR mode).
-fn search_any_pattern(config: &CliConfig, database: &Database) -> Result<Vec<FileEntry>> {
-    let mut seen_ids: HashSet<i64> = HashSet::new();
-    let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut results = Vec::new();
-
-    for pattern in &config.patterns {
-        let pattern_results = if config.regex {
-            database.search_by_regex(pattern, config.case_sensitive, usize::MAX)?
-        } else if pattern.contains('*') || pattern.contains('?') {
-            database.search_by_glob_with_case(pattern, config.case_sensitive, usize::MAX)?
-        } else {
-            database.search_by_name_with_case(pattern, config.case_sensitive, usize::MAX)?
-        };
-
-        // Deduplicate results across patterns by row ID, which is unique per indexed path
-        for entry in pattern_results {
-            let is_new = match entry.id {
-                Some(id) => seen_ids.insert(id),
-                None => seen_paths.insert(entry.full_path.clone()),
-            };
-            if is_new {
-                results.push(entry);
-            }
-        }
-    }
-
-    Ok(results)
-}
-
-/// Search for results matching ALL patterns (AND mode).
-///
-/// Uses SQL-level AND for efficient single-query search.
-fn search_all_patterns(config: &CliConfig, database: &Database) -> Result<Vec<FileEntry>> {
-    if config.patterns.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Check if all patterns are the same type (all glob or all plain)
-    let all_glob = config
-        .patterns
-        .iter()
-        .all(|pattern| pattern.contains('*') || pattern.contains('?'));
-    let any_glob = config
-        .patterns
-        .iter()
-        .any(|pattern| pattern.contains('*') || pattern.contains('?'));
-
-    if config.regex {
-        // All regex patterns - use SQL-level AND
-        database.search_by_regexes_all(&config.patterns, config.case_sensitive, usize::MAX)
-    } else if all_glob {
-        // All glob patterns - use SQL-level AND
-        database.search_by_globs_all_with_case(&config.patterns, config.case_sensitive, usize::MAX)
-    } else if !any_glob {
-        // All plain name patterns - use SQL-level AND
-        database.search_by_names_all_with_case(&config.patterns, config.case_sensitive, usize::MAX)
-    } else {
-        // Mixed glob and plain patterns - fall back to multiple queries with intersection
-        search_all_patterns_mixed(config, database)
-    }
-}
-
-/// Search for results matching ALL patterns when patterns are mixed (some glob, some plain).
-///
-/// Falls back to multiple queries with intersection.
-fn search_all_patterns_mixed(config: &CliConfig, database: &Database) -> Result<Vec<FileEntry>> {
-    let Some(first_pattern) = config.patterns.first() else {
-        return Ok(Vec::new());
-    };
-    let mut results: Vec<FileEntry> = if first_pattern.contains('*') || first_pattern.contains('?') {
-        database.search_by_glob_with_case(first_pattern, config.case_sensitive, usize::MAX)?
-    } else {
-        database.search_by_name_with_case(first_pattern, config.case_sensitive, usize::MAX)?
-    };
-
-    // For each additional pattern, filter results to only those that also match
-    for pattern in config.patterns.iter().skip(1) {
-        let pattern_results: HashSet<String> = if pattern.contains('*') || pattern.contains('?') {
-            database.search_by_glob_with_case(pattern, config.case_sensitive, usize::MAX)?
-        } else {
-            database.search_by_name_with_case(pattern, config.case_sensitive, usize::MAX)?
-        }
-        .into_iter()
-        .map(|entry| entry.full_path)
-        .collect();
-
-        // Keep only results that also match this pattern
-        results.retain(|entry| pattern_results.contains(&entry.full_path));
-
-        // Early exit if no results remain
-        if results.is_empty() {
-            break;
-        }
-    }
-
-    Ok(results)
-}
-
 #[cfg(test)]
 mod tests {
     use cli_tools_common::strip_ansi_codes;
@@ -974,6 +842,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::query::{search_all_patterns, search_all_patterns_mixed, search_any_pattern};
     use crate::test_utils::{make_dir, make_file, native_path};
 
     /// Helper to create a test volume.
@@ -1069,22 +938,36 @@ mod tests {
     /// Run a search and return its output without colours.
     pub(super) fn search_output(config: &CliConfig, database: &Database) -> String {
         let mut output = Vec::new();
-        run_search_to(config, database, &mut output).unwrap();
+        let backend = QueryBackend::from_database_ref(database);
+        run_search_to(config, &backend, &mut output).unwrap();
         plain_text(output)
     }
 
     /// List the volumes and return the output without colours.
     fn volumes_output(database: &Database, sort_by: VolumeSortBy) -> String {
         let mut output = Vec::new();
-        write_volumes(database, sort_by, &mut output).unwrap();
+        let backend = QueryBackend::from_database_ref(database);
+        write_volumes(&backend, sort_by, &mut output).unwrap();
         plain_text(output)
     }
 
     /// Show the duplicates and return the output without colours.
     fn duplicates_output(database: &Database, drives: &[String], limit: Option<usize>, verbose: bool) -> String {
         let mut output = Vec::new();
-        show_duplicates_to(database, drives, limit, verbose, &Hyperlinker::disabled(), &mut output).unwrap();
+        let backend = QueryBackend::from_database_ref(database);
+        show_duplicates_to(&backend, drives, limit, verbose, &Hyperlinker::disabled(), &mut output).unwrap();
         plain_text(output)
+    }
+
+    /// Collect volume display data directly from a test database.
+    fn get_volume_data(database: &Database, volumes: &[IndexedVolume]) -> Result<Vec<VolumeDisplayData>> {
+        let mut stats_by_volume = HashMap::new();
+        for volume in volumes {
+            if let Some(volume_id) = volume.id {
+                stats_by_volume.insert(volume_id, database.get_volume_stats(volume_id)?);
+            }
+        }
+        Ok(build_volume_display_data(volumes, &stats_by_volume))
     }
 
     // ── EntryStatus ───────────────────────────────────────────────
@@ -1200,14 +1083,14 @@ mod tests {
             make_file("b.txt", "D:\\b.txt", 200),
         ];
         let result = filter_by_drives(entries, &["Z".to_string()]);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [filefind_common::FileEntry; 0]);
     }
 
     #[test]
     fn test_filter_by_drives_empty_entries() {
         let entries: Vec<FileEntry> = Vec::new();
         let result = filter_by_drives(entries, &["C".to_string()]);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [filefind_common::FileEntry; 0]);
     }
 
     #[test]
@@ -1271,7 +1154,7 @@ mod tests {
         let database = setup_database();
         let config = search_config(vec!["nonexistent_file_xyz"]);
         let results = search_any_pattern(&config, &database).expect("Search failed");
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [filefind_common::FileEntry; 0]);
     }
 
     #[test]
@@ -1304,7 +1187,7 @@ mod tests {
         let database = setup_database();
         let config = search_config(vec![]);
         let results = search_any_pattern(&config, &database).expect("Search failed");
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [filefind_common::FileEntry; 0]);
     }
 
     // ── search_all_patterns (AND mode) ────────────────────────────
@@ -1341,7 +1224,7 @@ mod tests {
         let mut config = search_config(vec!["readme", "config"]);
         config.match_all = true;
         let results = search_all_patterns(&config, &database).expect("Search failed");
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [filefind_common::FileEntry; 0]);
     }
 
     #[test]
@@ -1350,7 +1233,7 @@ mod tests {
         let mut config = search_config(vec![]);
         config.match_all = true;
         let results = search_all_patterns(&config, &database).expect("Search failed");
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [filefind_common::FileEntry; 0]);
     }
 
     #[test]
@@ -1396,7 +1279,7 @@ mod tests {
         let mut config = search_config(vec!["*.json", "readme"]);
         config.match_all = true;
         let results = search_all_patterns(&config, &database).expect("Search failed");
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [filefind_common::FileEntry; 0]);
     }
 
     #[test]
@@ -1405,7 +1288,7 @@ mod tests {
         let mut config = search_config(vec![]);
         config.match_all = true;
         let results = search_all_patterns_mixed(&config, &database).expect("Search failed");
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [filefind_common::FileEntry; 0]);
     }
 
     // ── show_stats ────────────────────────────────────────────────
@@ -1419,7 +1302,7 @@ mod tests {
         assert_eq!(stats.volume_count, 0);
         assert_eq!(stats.total_size, 0);
         // show_stats should succeed on empty database
-        show_stats(&database).expect("show_stats failed on empty database");
+        show_stats(&QueryBackend::from_database_ref(&database)).expect("show_stats failed on empty database");
     }
 
     #[test]
@@ -1433,7 +1316,7 @@ mod tests {
         assert_eq!(stats.volume_count, 1);
         // 1024 + 512 + 2048 + 4096 + 8192 = 15872
         assert_eq!(stats.total_size, 15872);
-        show_stats(&database).expect("show_stats failed with data");
+        show_stats(&QueryBackend::from_database_ref(&database)).expect("show_stats failed with data");
     }
 
     // ── list_volumes ──────────────────────────────────────────────
@@ -1969,8 +1852,8 @@ mod tests {
         let dirs: Vec<&FileEntry> = Vec::new();
         let files: Vec<&FileEntry> = Vec::new();
         // Both empty. Should produce no output without panicking
-        assert!(dirs.is_empty());
-        assert!(files.is_empty());
+        assert_eq!(dirs, [] as [&filefind_common::FileEntry; 0]);
+        assert_eq!(files, [] as [&filefind_common::FileEntry; 0]);
         display_grouped_output(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
@@ -1979,8 +1862,8 @@ mod tests {
         let config = search_config(vec![]);
         let dirs: Vec<&FileEntry> = Vec::new();
         let files: Vec<&FileEntry> = Vec::new();
-        assert!(dirs.is_empty());
-        assert!(files.is_empty());
+        assert_eq!(dirs, [] as [&filefind_common::FileEntry; 0]);
+        assert_eq!(files, [] as [&filefind_common::FileEntry; 0]);
         display_name(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
@@ -1989,8 +1872,8 @@ mod tests {
         let config = search_config(vec![]);
         let dirs: Vec<&FileEntry> = Vec::new();
         let files: Vec<&FileEntry> = Vec::new();
-        assert!(dirs.is_empty());
-        assert!(files.is_empty());
+        assert_eq!(dirs, [] as [&filefind_common::FileEntry; 0]);
+        assert_eq!(files, [] as [&filefind_common::FileEntry; 0]);
         display_list(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
@@ -1999,8 +1882,8 @@ mod tests {
         let config = search_config(vec![]);
         let dirs: Vec<&FileEntry> = Vec::new();
         let files: Vec<&FileEntry> = Vec::new();
-        assert!(dirs.is_empty());
-        assert!(files.is_empty());
+        assert_eq!(dirs, [] as [&filefind_common::FileEntry; 0]);
+        assert_eq!(files, [] as [&filefind_common::FileEntry; 0]);
         display_info(&mut Vec::new(), &dirs, &files, &config, &HighlightPatterns::new(&[])).unwrap();
     }
 
@@ -2079,7 +1962,8 @@ mod tests {
     fn test_run_search_no_patterns_returns_error_with_usage_message() {
         let database = setup_database();
         let config = search_config(vec![]);
-        let err = run_search_to(&config, &database, Vec::new()).expect_err("Should fail with no patterns");
+        let err = run_search_to(&config, &QueryBackend::from_database_ref(&database), Vec::new())
+            .expect_err("Should fail with no patterns");
         let msg = err.to_string();
         assert!(msg.contains("Usage"), "Error should contain usage hint, got: {msg}");
     }
@@ -2590,8 +2474,8 @@ mod test_mapped_search_entries {
 
 #[cfg(test)]
 mod test_readonly_rendering {
-    use filefind_common::IndexScope;
     use filefind_common::types::{IndexedVolume, VolumeType};
+    use filefind_common::{Database, IndexScope};
     use tempfile::TempDir;
 
     use super::*;
@@ -2910,6 +2794,7 @@ mod test_case_sensitive_search {
 
     use super::tests::search_config;
     use super::*;
+    use crate::query::{search_all_patterns, search_any_pattern};
     use crate::test_utils::make_file;
 
     fn case_database() -> Database {

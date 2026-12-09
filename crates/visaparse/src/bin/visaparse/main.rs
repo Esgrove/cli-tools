@@ -1,6 +1,6 @@
 //! visaparse - Parse Finvoice XML credit card statement files.
 //!
-//! Parses Finvoice XML statements, stores them incrementally in `cli-tools.db`,
+//! Parses Finvoice XML statements, stores them incrementally in `cli-tools.redb`,
 //! renders terminal statistics and Unicode charts, and exports CSV, Excel,
 //! and self-contained offline interactive HTML reports across one or more years.
 
@@ -56,7 +56,7 @@ pub struct VisaParseArgs {
     #[arg(short = 'H', long)]
     pub html: bool,
 
-    /// Skip syncing parsed statements into `cli-tools.db`.
+    /// Skip syncing parsed statements into `cli-tools.redb`.
     #[arg(short = 'D', long)]
     pub no_db: bool,
 
@@ -148,7 +148,7 @@ struct ReportArgs {
 /// Arguments for `visaparse stats`.
 #[derive(Args, Debug)]
 struct StatsArgs {
-    /// Optional XML file or directory (reads stored data from `cli-tools.db` when omitted).
+    /// Optional XML file or directory (reads stored data from `cli-tools.redb` when omitted).
     #[arg(value_hint = clap::ValueHint::AnyPath)]
     path: Option<PathBuf>,
 
@@ -176,7 +176,7 @@ struct StatusArgs {
     #[arg(short = 'P', long)]
     prune_missing: bool,
 
-    /// Delete all stored visaparse statements and transactions from `cli-tools.db`.
+    /// Delete all stored visaparse statements and transactions from `cli-tools.redb`.
     #[arg(short, long)]
     clear: bool,
 
@@ -188,19 +188,19 @@ struct StatusArgs {
 /// Subcommands for visaparse.
 #[derive(Subcommand, Debug)]
 enum VisaParseCommand {
-    /// Incrementally import XML statements into `cli-tools.db`.
+    /// Incrementally import XML statements into `cli-tools.redb`.
     #[command(name = "import")]
     Import(ImportArgs),
 
-    /// Generate HTML, Excel, or CSV reports from stored `cli-tools.db` data.
+    /// Generate HTML, Excel, or CSV reports from stored `cli-tools.redb` data.
     #[command(name = "report")]
     Report(ReportArgs),
 
-    /// Print terminal statistics and charts from `cli-tools.db` or an XML path.
+    /// Print terminal statistics and charts from `cli-tools.redb` or an XML path.
     #[command(name = "stats")]
     Stats(StatsArgs),
 
-    /// Inspect or maintain stored statement data in `cli-tools.db`.
+    /// Inspect or maintain stored statement data in `cli-tools.redb`.
     #[command(name = "status")]
     Status(StatusArgs),
 
@@ -226,7 +226,7 @@ fn main() -> Result<()> {
     }
 }
 
-/// Parse statements from the configured path, optionally sync into `cli-tools.db`,
+/// Parse statements from the configured path, optionally sync into `cli-tools.redb`,
 /// print terminal statistics and charts, and write requested report files.
 fn run_default_parse(config: &Config) -> Result<()> {
     if config.input_path.is_file() {
@@ -336,7 +336,7 @@ fn run_default_parse(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Incrementally import XML statements into `cli-tools.db`.
+/// Incrementally import XML statements into `cli-tools.redb`.
 fn run_import(args: &ImportArgs, verbose: bool) -> Result<()> {
     let user_config = VisaParseConfig::get_user_config()?;
     let rules = user_config.processing_rules();
@@ -378,7 +378,7 @@ fn run_import(args: &ImportArgs, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-/// Generate HTML, Excel, or CSV reports directly from `cli-tools.db`.
+/// Generate HTML, Excel, or CSV reports directly from `cli-tools.redb`.
 fn run_report(args: &ReportArgs, verbose: bool) -> Result<()> {
     let user_config = VisaParseConfig::get_user_config()?;
     let rules = user_config.processing_rules();
@@ -392,7 +392,7 @@ fn run_report(args: &ReportArgs, verbose: bool) -> Result<()> {
     )?;
 
     let Some(database) = VisaDatabase::open_read_only_default()? else {
-        bail!("No stored visaparse data found in cli-tools.db. Run `visaparse import <path>` first.");
+        bail!("No stored visaparse data found in cli-tools.redb. Run `visaparse import <path>` first.");
     };
     let items = database.query_items(&filter, &rules)?;
     let statements = database.query_statements(&filter)?;
@@ -438,7 +438,7 @@ fn run_report(args: &ReportArgs, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-/// Print terminal analytics or JSON statistics from `cli-tools.db` or an explicit XML path.
+/// Print terminal analytics or JSON statistics from `cli-tools.redb` or an explicit XML path.
 fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
     let user_config = VisaParseConfig::get_user_config()?;
     let rules = user_config.processing_rules();
@@ -473,7 +473,7 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         (parsed_items, parsed_statements)
     } else {
         let Some(database) = VisaDatabase::open_read_only_default()? else {
-            bail!("No stored visaparse data found in cli-tools.db. Pass a path or run `visaparse import <path>`.");
+            bail!("No stored visaparse data found in cli-tools.redb. Pass a path or run `visaparse import <path>`.");
         };
         (
             database.query_items(&filter, &rules)?,
@@ -496,14 +496,14 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
     render_statistics(&mut io::stdout().lock(), &stats, render_options)
 }
 
-/// Inspect, prune, or clear stored statement data in `cli-tools.db`.
+/// Inspect, prune, or clear stored statement data in `cli-tools.redb`.
 fn run_status(args: &StatusArgs) -> Result<()> {
     if args.clear {
         let mut database = VisaDatabase::open_default()?;
         let removed = database.clear_all()?;
         println!(
             "{}",
-            format!("Cleared {removed} stored statement(s) from cli-tools.db").green()
+            format!("Cleared {removed} stored statement(s) from cli-tools.redb").green()
         );
         return Ok(());
     }
@@ -513,7 +513,7 @@ fn run_status(args: &StatusArgs) -> Result<()> {
         let pruned = database.prune_missing_statements()?;
         println!(
             "{}",
-            format!("Pruned {pruned} missing statement(s) from cli-tools.db").green()
+            format!("Pruned {pruned} missing statement(s) from cli-tools.redb").green()
         );
     }
 
@@ -584,7 +584,7 @@ fn format_years(years: &[i32]) -> String {
     }
 }
 
-/// Sync parsed XML files into `cli-tools.db`, returning any sync warnings without aborting if the DB is disabled.
+/// Sync parsed XML files into `cli-tools.redb`, returning any sync warnings without aborting if the DB is disabled.
 fn sync_statements_to_default_db(
     files: &[PathBuf],
     rules: &cli_tools_visaparse::ProcessingRules,
@@ -606,7 +606,7 @@ fn sync_statements_to_default_db(
             Ok(sync.warnings)
         }
         Err(error) => {
-            cli_tools_common::print_yellow!("Skipping cli-tools.db sync: {error}");
+            cli_tools_common::print_yellow!("Skipping cli-tools.redb sync: {error}");
             Ok(Vec::new())
         }
     }

@@ -39,7 +39,7 @@ pub static DATABASE_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(PROJECT_NAME)
-        .join(format!("{PROJECT_NAME}.db"))
+        .join(format!("{PROJECT_NAME}.redb"))
 });
 
 /// Root configuration structure that wraps all sections.
