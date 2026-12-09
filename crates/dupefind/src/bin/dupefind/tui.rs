@@ -657,7 +657,7 @@ fn apply_actions_with(
     let mut scan_cache = if cfg!(test) {
         None
     } else {
-        cli_tools_media::scan_cache::ScanCache::open().ok()
+        cli_tools_media::scan_cache::ScanCache::open_default_optional()?
     };
 
     let mut errors: Vec<String> = Vec::new();

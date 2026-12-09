@@ -132,9 +132,13 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     } else {
         ActiveLockStore::open_default_optional("vres")?
     };
-    let mut cache = if config.no_cache { None } else { ScanCache::open().ok() };
+    let mut cache = if config.dryrun && config.no_cache {
+        None
+    } else {
+        ScanCache::open_default_optional()?
+    };
 
-    let (results, probe_failures) = get_resolutions(files, cache.as_mut())?;
+    let (results, probe_failures) = get_resolutions(files, if config.no_cache { None } else { cache.as_mut() })?;
     let (remaining, deletions) = match config.delete_limit {
         Some(limit) => delete_low_resolution_files(results, limit, config, cache.as_mut(), lock_store.as_ref()),
         None => (results, OperationCounts::default()),

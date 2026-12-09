@@ -116,14 +116,15 @@ impl DirMove {
     /// Create mode runs last and uses the first output root for newly-created directories.
     pub fn run(&self) -> anyhow::Result<()> {
         let result = self.run_passes();
-        self.update_filefind_index();
+        self.apply_completed_changes();
         result
     }
 
     /// Run every pass, stopping at the first failing one.
     fn run_passes(&self) -> anyhow::Result<()> {
-        // Verify the lock store and quiescent cutover state before mutating any files.
+        // Verify the lock store, quiescent cutover, and shared media/pending cache before mutating any files.
         let _ = self.open_lock_store()?;
+        let _ = self.open_scan_cache()?;
 
         // Unwanted directories are deleted and unpack directories unpacked in a single directory walk.
         self.unpack_directories()?;
@@ -165,13 +166,25 @@ impl DirMove {
         )
     }
 
-    /// Queue the moves and removals of this run for the filefind daemon to apply to the user's index.
+    /// Reconcile completed path changes in `ScanCache` (`scanned_files`, `file_hashes`, and `pending_files`)
+    /// and queue them for the filefind daemon to apply to the user's index.
     ///
-    /// Tests run in process, where the user's real index must not be touched, so they skip it.
-    fn update_filefind_index(&self) {
+    /// Tests run in process, where the user's real databases must not be touched, so they skip it.
+    fn apply_completed_changes(&self) {
         let changes = self.path_changes.take();
-        if cfg!(test) {
+        if cfg!(test) || self.config.dryrun || changes.is_empty() {
             return;
+        }
+        match self.open_scan_cache() {
+            Ok(Some(mut cache)) => {
+                if let Err(error) = cache.reconcile_path_changes(&changes) {
+                    print_yellow!("Could not update the media scan cache: {error}");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                print_yellow!("Could not open the media scan cache: {error}");
+            }
         }
         for warning in filefind_common::enqueue_default(&changes) {
             print_yellow!("Could not update the filefind index: {warning}");
@@ -184,6 +197,15 @@ impl DirMove {
             Ok(None)
         } else {
             ActiveLockStore::open_default_optional("dirmove")
+        }
+    }
+
+    /// Open the shared media scan and pending-files cache unless running a dry run or in-process unit tests.
+    fn open_scan_cache(&self) -> anyhow::Result<Option<ScanCache>> {
+        if self.config.dryrun || cfg!(test) {
+            Ok(None)
+        } else {
+            ScanCache::open_default_optional()
         }
     }
 
@@ -980,19 +1002,6 @@ impl DirMove {
             &mut self.reporter(),
         )?;
         report.skipped_files.extend(locked_skips);
-
-        if !self.config.dryrun
-            && !cfg!(test)
-            && !report.moved_files.is_empty()
-            && let Ok(mut cache) = ScanCache::open()
-        {
-            let moves: Vec<(PathBuf, PathBuf)> = report
-                .moved_files
-                .iter()
-                .map(|old_path| (old_path.clone(), dir_path.join(path_to_filename_string(old_path))))
-                .collect();
-            let _ = cache.move_cached_paths(&moves);
-        }
         drop(guard);
 
         Ok(report)

@@ -781,6 +781,7 @@ dependencies = [
  "cli-tools-db",
  "colored",
  "criterion",
+ "postcard",
  "proptest",
  "redb",
  "regex",

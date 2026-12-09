@@ -18,6 +18,7 @@ blake3 = { workspace = true }
 cli-tools-common = { workspace = true }
 cli-tools-db = { workspace = true, optional = true, default-features = false }
 colored = { workspace = true }
+postcard = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
 regex = { workspace = true }
 serde = { workspace = true, optional = true }
@@ -27,7 +28,7 @@ walkdir = { workspace = true }
 default = ["legacy-sqlite-import"]
 # Read-only one-time import from legacy SQLite `.db` files when `scan-cache` is enabled.
 legacy-sqlite-import = ["cli-tools-db?/legacy-sqlite-import"]
-scan-cache = ["dep:cli-tools-db", "dep:redb", "dep:serde"]
+scan-cache = ["dep:cli-tools-db", "dep:postcard", "dep:redb", "dep:serde"]
 
 [dev-dependencies]
 criterion = { workspace = true }

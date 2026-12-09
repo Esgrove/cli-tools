@@ -934,3 +934,78 @@ fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names(
     let after_stdout = String::from_utf8_lossy(&list_after.stdout);
     assert!(after_stdout.contains("Show.Alpha"), "{after_stdout}");
 }
+
+#[test]
+fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconvert_run() {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+    use cli_tools_media::scan_cache::PENDING_FILES_TABLE;
+    use redb::{ReadableDatabase, ReadableTable};
+
+    let home = TempTree::new();
+    let tree = TempTree::with_entries(&["Inbox/Show.Alpha.S01E01.mkv", "Library/Show.Alpha/"]);
+    let canonical_tree = std::fs::canonicalize(tree.path()).unwrap();
+    let source_file = canonical_tree.join("Inbox/Show.Alpha.S01E01.mkv");
+    let expected_dest = canonical_tree.join("Library/Show.Alpha/Show.Alpha.S01E01.mkv");
+
+    let db_dir = home.join(".local/share/cli-tools");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let legacy_path = db_dir.join("cli-tools.db");
+    let redb_path = db_dir.join("cli-tools.redb");
+
+    let connection = Connection::open(&legacy_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES ('vconvert_pending', 1);
+             CREATE TABLE pending_files (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 full_path TEXT NOT NULL UNIQUE,
+                 extension TEXT NOT NULL,
+                 codec TEXT NOT NULL,
+                 bitrate_kbps INTEGER NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 duration REAL NOT NULL,
+                 width INTEGER NOT NULL,
+                 height INTEGER NOT NULL,
+                 frames_per_second REAL NOT NULL,
+                 action TEXT NOT NULL,
+                 created_time INTEGER NOT NULL DEFAULT 0,
+                 modified_time INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO pending_files (
+                 full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, action
+             ) VALUES (?1, 'mkv', 'h264', 8500, 4096, 90.0, 1920, 1080, 24.0, 'convert')",
+            [source_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let output = run_dirmove(
+        home.path(),
+        &["--auto", "--output", &tree.join("Library").to_string_lossy()],
+        &tree.join("Inbox"),
+    );
+    assert!(
+        output.status.success(),
+        "dirmove failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(expected_dest.is_file());
+
+    let redb = cli_tools_db::store::open_read_only_at(&redb_path)
+        .unwrap()
+        .expect("cli-tools.redb should be created");
+    let read_txn = redb.begin_read().unwrap();
+    let table = read_txn.open_table(PENDING_FILES_TABLE).unwrap();
+    let mut paths: Vec<String> = table
+        .iter()
+        .unwrap()
+        .map(|entry| entry.unwrap().0.value().to_owned())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec![expected_dest.to_string_lossy().into_owned()]);
+}
