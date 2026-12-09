@@ -1,0 +1,10 @@
+{
+  "extends": "../../web/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["../../web/node_modules/@types"],
+    "paths": {
+      "@cli-tools/web-theme": ["../../web/theme/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
+}

@@ -5,10 +5,13 @@
 
 #[cfg(windows)]
 use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -33,6 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use cli_tools_common::format_number;
+use filefind_common::config::UserConfig;
 use filefind_common::{DaemonStateInfo, DaemonStatus, IpcClient};
 
 use crate::icons;
@@ -43,8 +47,12 @@ mod menu_ids {
     pub const START: &str = "start";
     pub const STOP: &str = "stop";
     pub const RESCAN: &str = "rescan";
+    pub const OPEN_WEB: &str = "open_web";
     pub const QUIT: &str = "quit";
 }
+
+/// Timeout for probing whether `filefind-web` is already listening before spawning `filefind web`.
+const WEB_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Polling interval for daemon status checks on the background worker thread.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -91,6 +99,8 @@ enum WorkerCommand {
     Stop,
     /// Send a Rescan IPC request to the running daemon.
     Rescan,
+    /// Open or launch the local filefind web dashboard.
+    OpenWeb,
     /// Shut down the background worker thread.
     Shutdown,
 }
@@ -283,6 +293,12 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
                             break;
                         }
                     }
+                    Ok(WorkerCommand::OpenWeb) => {
+                        info!("Opening Filefind Web UI...");
+                        if let Err(error) = open_web_ui() {
+                            error!("Failed to open Web UI: {error:#}");
+                        }
+                    }
                     Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
                         if status_sender.send(get_daemon_status(&ipc_client)).is_err() {
@@ -333,6 +349,9 @@ fn drain_menu_events(
             menu_ids::RESCAN => {
                 let _ = command_sender.send(WorkerCommand::Rescan);
             }
+            menu_ids::OPEN_WEB => {
+                let _ = command_sender.send(WorkerCommand::OpenWeb);
+            }
             menu_ids::QUIT => {
                 info!("Quitting tray application");
                 quit_requested = true;
@@ -371,6 +390,7 @@ fn create_menu() -> Result<(Menu, MenuItems)> {
     let start_item = MenuItem::with_id(menu_ids::START, "Start daemon", true, None);
     let stop_item = MenuItem::with_id(menu_ids::STOP, "Stop daemon", false, None);
     let rescan_item = MenuItem::with_id(menu_ids::RESCAN, "Rescan", false, None);
+    let open_web_item = MenuItem::with_id(menu_ids::OPEN_WEB, "Open Web UI", true, None);
 
     // Quit item
     let quit_item = MenuItem::with_id(menu_ids::QUIT, "Quit", true, None);
@@ -380,6 +400,8 @@ fn create_menu() -> Result<(Menu, MenuItems)> {
 
     // Build the menu
     menu.append(&status_item)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&open_web_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&start_item)?;
     menu.append(&stop_item)?;
@@ -528,14 +550,155 @@ fn format_status_tooltip(status: &DaemonStatus) -> String {
 
 /// Resolve the sibling `filefindd` binary next to `current_exe`, falling back to `PATH`.
 fn resolve_daemon_executable(current_exe: Option<&Path>) -> PathBuf {
-    let binary_name = if cfg!(windows) { "filefindd.exe" } else { "filefindd" };
+    resolve_sibling_executable(current_exe, "filefindd")
+}
+
+/// Resolve the sibling `filefind` CLI binary next to `current_exe`, falling back to `PATH`.
+fn resolve_cli_executable(current_exe: Option<&Path>) -> PathBuf {
+    resolve_sibling_executable(current_exe, "filefind")
+}
+
+/// Resolve a sibling binary next to `current_exe`, falling back to looking it up on `PATH`.
+fn resolve_sibling_executable(current_exe: Option<&Path>, base_name: &str) -> PathBuf {
+    let binary_name = if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
     if let Some(exe) = current_exe {
-        let sibling = exe.with_file_name(binary_name);
+        let sibling = exe.with_file_name(&binary_name);
         if sibling.is_file() {
             return sibling;
         }
     }
     PathBuf::from(binary_name)
+}
+
+/// Open the local `filefind` web dashboard, reusing a running server or spawning `filefind web`.
+fn open_web_ui() -> Result<()> {
+    let user_config = UserConfig::load();
+    let host = user_config.web.host.trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let port = user_config.web.port;
+    let url = format_web_url(host, port);
+
+    if probe_web_health(host, port) {
+        info!("Reusing running filefind web dashboard at {url}");
+        return open_url_in_browser(&url);
+    }
+
+    let current_exe = std::env::current_exe().ok();
+    let cli_path = resolve_cli_executable(current_exe.as_deref());
+    info!("Spawning {} web to serve dashboard at {url}", cli_path.display());
+
+    let mut command = Command::new(&cli_path);
+    command
+        .arg("web")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    command
+        .spawn()
+        .with_context(|| format!("Failed to spawn {} web", cli_path.display()))?;
+    Ok(())
+}
+
+/// Format an `http://host:port` URL, bracketing IPv6 literals.
+fn format_web_url(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+/// Probe `http://<host>:<port>/api/health` with a short timeout using only the standard library.
+fn probe_web_health(host: &str, port: u16) -> bool {
+    let connect_host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let Ok(mut addrs) = (connect_host, port).to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, WEB_HEALTH_PROBE_TIMEOUT) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(WEB_HEALTH_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WEB_HEALTH_PROBE_TIMEOUT));
+    let request = format!("GET /api/health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buffer = [0u8; 2048];
+    let mut received = Vec::new();
+    while received.len() < buffer.len() {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(bytes_read) => {
+                if let Some(chunk) = buffer.get(..bytes_read) {
+                    received.extend_from_slice(chunk);
+                }
+                let text = String::from_utf8_lossy(&received);
+                if text.starts_with("HTTP/1.1 200") && text.contains("\"status\":\"ok\"") {
+                    return true;
+                }
+            }
+        }
+    }
+    let response = String::from_utf8_lossy(&received);
+    response.starts_with("HTTP/1.1 200") && response.contains("\"status\":\"ok\"")
+}
+
+/// Open `url` in the system's default browser without inheriting stdio.
+fn open_url_in_browser(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Failed to open browser for {url}"))?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Failed to open browser for {url}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Failed to open browser for {url}"))?;
+        Ok(())
+    }
 }
 
 /// Start the daemon process with elevated privileges on Windows.
@@ -957,5 +1120,55 @@ mod test_unix_daemon_launcher {
             !state.starts_with('Z'),
             "launcher child {pid} was left as a zombie process (state={state:?})"
         );
+    }
+}
+
+#[cfg(test)]
+mod test_web_launcher {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn formats_ipv4_hostname_and_ipv6_web_urls() {
+        assert_eq!(format_web_url("127.0.0.1", 7878), "http://127.0.0.1:7878");
+        assert_eq!(format_web_url("localhost", 8080), "http://localhost:8080");
+        assert_eq!(format_web_url("::1", 7878), "http://[::1]:7878");
+    }
+
+    #[test]
+    fn resolves_sibling_filefind_cli_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let tray_path = temp.path().join("filefind-tray");
+        let cli_name = if cfg!(windows) { "filefind.exe" } else { "filefind" };
+        let cli_path = temp.path().join(cli_name);
+        std::fs::write(&cli_path, b"fake").unwrap();
+
+        assert_eq!(resolve_cli_executable(Some(&tray_path)), cli_path);
+        assert_eq!(resolve_cli_executable(None), PathBuf::from(cli_name));
+    }
+
+    #[test]
+    fn probes_running_health_endpoint_and_rejects_closed_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut discard = [0u8; 512];
+                let _ = stream.read(&mut discard);
+                let body = r#"{"status":"ok"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        assert!(probe_web_health("127.0.0.1", port));
+        server_thread.join().unwrap();
+
+        assert!(!probe_web_health("127.0.0.1", port));
     }
 }

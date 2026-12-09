@@ -1,0 +1,173 @@
+/**
+ * Shared light and dark HSL color tokens, semantic tone triplets, surfaces,
+ * elevation shadows, and offline-safe typography for cli-tools web views.
+ */
+
+:root {
+  /* Base surfaces and neutrals (light theme) */
+  --background: 40 10% 96%;
+  --subtle: 40 8% 94%;
+  --card: 0 0% 100%;
+  --popover: 0 0% 100%;
+  --secondary: 40 8% 90.5%;
+  --muted: 40 8% 92%;
+  --border: 40 7% 84%;
+  --input: 40 7% 84%;
+  --ring: 212 72% 36%;
+  --foreground: 240 8% 7%;
+  --muted-foreground: 240 5% 38%;
+
+  /* Semantic status and emphasis colors */
+  --positive: 154 72% 26%;
+  --warning: 32 88% 30%;
+  --danger: 350 78% 38%;
+  --highlight: 39 72% 28%;
+  --accent: 212 72% 36%;
+  --teal: 178 68% 25%;
+  --purple: 264 60% 44%;
+
+  /* Additional chart series hues */
+  --series-magenta: 314 58% 37%;
+  --series-amber: 26 56% 34%;
+  --series-lime: 86 74% 24%;
+  --series-coral: 13 70% 36%;
+
+  /* Derived semantic tone triplets */
+  --tone-positive-fg: hsl(var(--positive));
+  --tone-positive-bg: hsl(var(--positive) / 0.1);
+  --tone-positive-border: hsl(var(--positive) / 0.34);
+
+  --tone-warning-fg: hsl(var(--warning));
+  --tone-warning-bg: hsl(var(--warning) / 0.1);
+  --tone-warning-border: hsl(var(--warning) / 0.38);
+
+  --tone-danger-fg: hsl(var(--danger));
+  --tone-danger-bg: hsl(var(--danger) / 0.1);
+  --tone-danger-border: hsl(var(--danger) / 0.38);
+
+  --tone-accent-fg: hsl(var(--accent));
+  --tone-accent-bg: hsl(var(--accent) / 0.08);
+  --tone-accent-border: hsl(var(--accent) / 0.28);
+
+  --tone-teal-fg: hsl(var(--teal));
+  --tone-teal-bg: hsl(var(--teal) / 0.08);
+  --tone-teal-border: hsl(var(--teal) / 0.28);
+
+  --tone-purple-fg: hsl(var(--purple));
+  --tone-purple-bg: hsl(var(--purple) / 0.08);
+  --tone-purple-border: hsl(var(--purple) / 0.28);
+
+  --tone-highlight-fg: hsl(var(--highlight));
+  --tone-highlight-bg: hsl(var(--highlight) / 0.09);
+  --tone-highlight-border: hsl(var(--highlight) / 0.3);
+
+  --tone-muted-fg: hsl(var(--muted-foreground));
+  --tone-muted-bg: hsl(var(--secondary) / 0.55);
+  --tone-muted-border: hsl(var(--border));
+
+  /* Shared surfaces, chrome, elevation, and chart tokens */
+  --surface-glass: hsl(var(--card) / 0.92);
+  --surface-strip: hsl(var(--subtle) / 0.72);
+  --surface-section: hsl(var(--subtle) / 0.45);
+  --surface-panel: hsl(var(--card) / 0.78);
+  --surface-elevated: hsl(var(--popover) / 0.98);
+  --surface-hover: hsl(var(--secondary) / 0.65);
+  --border-subtle: hsl(var(--border) / 0.65);
+  --border-strong: hsl(var(--foreground) / 0.42);
+  --ambient-glow-1: hsl(var(--accent) / 0.04);
+  --ambient-glow-2: hsl(var(--positive) / 0.03);
+  --pulse-glow: 0 0 8px hsl(var(--positive) / 0.45);
+  --focus-ring: 0 0 0 2px hsl(var(--ring) / 0.18);
+  --shadow-card: 0 10px 24px hsl(var(--foreground) / 0.09);
+  --shadow-float: 0 4px 14px hsl(var(--foreground) / 0.12);
+  --chart-bar-opacity: 0.86;
+  --chart-grid: hsl(var(--border) / 0.7);
+  --chart-axis-text: hsl(var(--muted-foreground));
+
+  /* Offline-safe typography */
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Chakra Petch", "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.dark {
+  /* Base surfaces and neutrals (dark theme) */
+  --background: 240 6% 3.5%;
+  --subtle: 240 6% 5%;
+  --card: 240 6% 6.8%;
+  --popover: 240 6% 8%;
+  --secondary: 240 6% 10%;
+  --muted: 240 5% 12%;
+  --border: 240 6% 14.5%;
+  --input: 240 6% 14.5%;
+  --ring: 210 66% 63%;
+  --foreground: 60 5% 93%;
+  --muted-foreground: 240 4% 56%;
+
+  /* Semantic status and emphasis colors */
+  --positive: 152 68% 52%;
+  --warning: 38 86% 56%;
+  --danger: 350 84% 65%;
+  --highlight: 42 56% 59%;
+  --accent: 210 66% 63%;
+  --teal: 176 56% 50%;
+  --purple: 264 58% 69%;
+
+  /* Additional chart series hues */
+  --series-magenta: 312 50% 66%;
+  --series-amber: 26 58% 62%;
+  --series-lime: 84 72% 53%;
+  --series-coral: 13 72% 66%;
+
+  /* Derived semantic tone triplets */
+  --tone-positive-fg: hsl(var(--positive));
+  --tone-positive-bg: hsl(var(--positive) / 0.1);
+  --tone-positive-border: hsl(var(--positive) / 0.34);
+
+  --tone-warning-fg: hsl(var(--warning));
+  --tone-warning-bg: hsl(var(--warning) / 0.11);
+  --tone-warning-border: hsl(var(--warning) / 0.38);
+
+  --tone-danger-fg: hsl(var(--danger));
+  --tone-danger-bg: hsl(var(--danger) / 0.11);
+  --tone-danger-border: hsl(var(--danger) / 0.38);
+
+  --tone-accent-fg: hsl(var(--accent));
+  --tone-accent-bg: hsl(var(--accent) / 0.08);
+  --tone-accent-border: hsl(var(--accent) / 0.24);
+
+  --tone-teal-fg: hsl(var(--teal));
+  --tone-teal-bg: hsl(var(--teal) / 0.08);
+  --tone-teal-border: hsl(var(--teal) / 0.24);
+
+  --tone-purple-fg: hsl(var(--purple));
+  --tone-purple-bg: hsl(var(--purple) / 0.08);
+  --tone-purple-border: hsl(var(--purple) / 0.24);
+
+  --tone-highlight-fg: hsl(var(--highlight));
+  --tone-highlight-bg: hsl(var(--highlight) / 0.08);
+  --tone-highlight-border: hsl(var(--highlight) / 0.25);
+
+  --tone-muted-fg: hsl(var(--muted-foreground));
+  --tone-muted-bg: hsl(var(--secondary) / 0.55);
+  --tone-muted-border: hsl(var(--border));
+
+  /* Dark surface, elevation, and chart tuning */
+  --surface-glass: hsl(var(--card) / 0.9);
+  --surface-strip: hsl(var(--subtle) / 0.85);
+  --surface-section: hsl(var(--subtle) / 0.55);
+  --surface-panel: hsl(var(--card) / 0.72);
+  --surface-elevated: hsl(var(--popover) / 0.97);
+  --surface-hover: hsl(var(--secondary) / 0.75);
+  --border-subtle: hsl(var(--border) / 0.7);
+  --border-strong: hsl(var(--foreground) / 0.36);
+  --ambient-glow-1: hsl(var(--accent) / 0.04);
+  --ambient-glow-2: hsl(var(--positive) / 0.028);
+  --pulse-glow: 0 0 8px hsl(var(--positive) / 0.65);
+  --focus-ring: 0 0 0 2px hsl(var(--ring) / 0.22);
+  --shadow-card: 0 12px 28px hsl(0 0% 0% / 0.55);
+  --shadow-float: 0 4px 16px hsl(0 0% 0% / 0.45);
+  --chart-bar-opacity: 0.84;
+  --chart-grid: hsl(var(--border) / 0.75);
+  --chart-axis-text: hsl(var(--muted-foreground));
+}

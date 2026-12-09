@@ -113,29 +113,29 @@ repos:
 
       - id: oxfmt-format
         name: oxfmt format
-        description: Format TypeScript and CSS files in crates/visaparse/web with oxfmt.
-        entry: bun run --cwd crates/visaparse/web format
+        description: Format TypeScript and CSS files in the shared Bun web workspace with oxfmt.
+        entry: bun run --cwd crates/web format
         pass_filenames: false
-        files: '^crates/visaparse/web/(src|tests|scripts)/'
+        files: '^crates/(web|visaparse/web|filefind-web/web)/(src|tests|scripts|theme)/'
         language: system
         priority: 1
 
       # After oxfmt, so oxlint inspects the formatted TypeScript sources.
       - id: oxlint-check
         name: oxlint lint
-        description: Lint TypeScript files in crates/visaparse/web with oxlint.
-        entry: bun run --cwd crates/visaparse/web lint
+        description: Lint TypeScript files across the shared Bun web workspace with oxlint.
+        entry: bun run --cwd crates/web lint
         pass_filenames: false
-        files: '^crates/visaparse/web/'
+        files: '^crates/(web|visaparse/web|filefind-web/web)/'
         language: system
         priority: 2
 
-      # After oxlint, verify TypeScript types and unit tests with Bun.
+      # After oxlint, verify TypeScript types and unit tests across all web packages with Bun.
       - id: bun-web-verify
         name: bun web typecheck and tests
-        description: Run bun check and bun test for crates/visaparse/web.
-        entry: bun run --cwd crates/visaparse/web verify
+        description: Run bun verify across crates/web, crates/visaparse/web, and crates/filefind-web/web.
+        entry: bun run --cwd crates/web verify
         pass_filenames: false
-        files: '^crates/visaparse/web/'
+        files: '^crates/(web|visaparse/web|filefind-web/web)/'
         language: system
         priority: 3

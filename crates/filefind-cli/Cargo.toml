@@ -24,9 +24,11 @@ clap_complete = { workspace = true }
 colored = { workspace = true }
 ctrlc = { workspace = true }
 filefind-common = { workspace = true, features = ["clap", "ipc"] }
+filefind-web = { workspace = true }
 indicatif = { workspace = true }
 regex = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["completion", "test-support"] }

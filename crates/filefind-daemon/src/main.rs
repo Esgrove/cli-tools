@@ -63,6 +63,10 @@ enum Command {
         /// Force a full rescan of all volumes
         #[arg(short, long)]
         rescan: bool,
+
+        /// Host the embedded local web dashboard in-process
+        #[arg(short = 'w', long)]
+        web: bool,
     },
 
     /// Stop the running daemon
@@ -157,10 +161,16 @@ fn main() -> Result<()> {
     tracing::trace!("{config:#?}");
 
     match args.command {
-        Some(Command::Start { foreground, rescan, .. }) => {
+        Some(Command::Start {
+            foreground,
+            rescan,
+            web,
+            ..
+        }) => {
             let options = daemon::DaemonOptions {
                 foreground,
                 rescan,
+                web,
                 ..Default::default()
             };
             commands::start_daemon(&options, &config)
@@ -399,11 +409,28 @@ mod tests {
                 foreground,
                 hidden,
                 rescan,
+                web,
             }) => {
                 assert!(!foreground);
                 assert!(!hidden);
                 assert!(!rescan);
+                assert!(!web);
             }
+            other => panic!("Expected Start command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_start_web_flag() {
+        let cli = parse(&["start", "-w"]);
+        match cli.command {
+            Some(Command::Start { web, .. }) => assert!(web),
+            other => panic!("Expected Start command, got {other:?}"),
+        }
+
+        let cli_long = parse(&["start", "--web"]);
+        match cli_long.command {
+            Some(Command::Start { web, .. }) => assert!(web),
             other => panic!("Expected Start command, got {other:?}"),
         }
     }

@@ -183,65 +183,7 @@ impl CliConfig {
     ///
     /// This helps match different naming conventions (dots, spaces, or no separator).
     fn expand_patterns(patterns: &[String]) -> Vec<String> {
-        let mut expanded = Vec::new();
-
-        for pattern in patterns {
-            expanded.push(pattern.clone());
-
-            // Skip glob patterns with wildcards
-            if pattern.contains('*') || pattern.contains('?') {
-                continue;
-            }
-
-            // If pattern contains dots, add space-separated and no-separator variants
-            if pattern.contains('.') {
-                let space_variant = pattern.replace('.', " ");
-                if !space_variant.is_empty() && space_variant != *pattern {
-                    expanded.push(space_variant);
-                }
-
-                let empty_variant = pattern.replace('.', "");
-                if !empty_variant.is_empty() && empty_variant != *pattern {
-                    expanded.push(empty_variant);
-                }
-            }
-            // If pattern contains spaces, add dot-separated and no-separator variants
-            else if pattern.contains(' ') {
-                let dot_variant = pattern.replace(' ', ".");
-                if !dot_variant.is_empty() && dot_variant != *pattern {
-                    expanded.push(dot_variant);
-                }
-
-                let empty_variant = pattern.replace(' ', "");
-                if !empty_variant.is_empty() && empty_variant != *pattern {
-                    expanded.push(empty_variant);
-                }
-            }
-        }
-
-        // When multiple simple patterns are given (no dots, spaces, or globs),
-        // also add combined forms so e.g. "some name" also matches "somename" and "some.name"
-        let simple_patterns: Vec<&str> = patterns
-            .iter()
-            .filter(|pattern| {
-                !pattern.contains('*') && !pattern.contains('?') && !pattern.contains('.') && !pattern.contains(' ')
-            })
-            .map(String::as_str)
-            .collect();
-
-        if simple_patterns.len() > 1 {
-            let concatenated: String = simple_patterns.concat();
-            if !expanded.contains(&concatenated) {
-                expanded.push(concatenated);
-            }
-
-            let dot_joined = simple_patterns.join(".");
-            if !expanded.contains(&dot_joined) {
-                expanded.push(dot_joined);
-            }
-        }
-
-        expanded
+        filefind_common::expand_dot_patterns(patterns)
     }
 }
 

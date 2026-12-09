@@ -494,3 +494,15 @@ fn move_into_excluded_directory_removes_source_from_index() {
         "excluded destination must not be stored in index"
     );
 }
+
+#[test]
+fn web_subcommand_help_lists_expected_flags() {
+    let harness = CliHarness::new();
+    let output = harness.run(&["web", "-h"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("-H, --host"));
+    assert!(stdout.contains("-p, --port"));
+    assert!(stdout.contains("-n, --no-open"));
+    assert!(stdout.contains("-R, --read-only"));
+}

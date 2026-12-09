@@ -19,13 +19,14 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use filefind_web::DaemonControl;
+use filefind_web::source::AnalyticsCache;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 #[cfg(windows)]
@@ -43,7 +44,8 @@ use windows::Win32::System::Pipes::{
 };
 
 use filefind_common::{
-    DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, MemoryIndex, VolumeStatsEntry, get_ipc_path,
+    AnalyticsQuery, DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery,
+    DirectoryRollup, IndexAnalytics, MemoryIndex, VolumeStatsEntry, get_ipc_path,
 };
 
 /// Atomic wrapper for daemon state.
@@ -61,10 +63,22 @@ pub struct IpcServerState {
     pub indexed_directories: AtomicU64,
     /// Number of monitored volumes.
     pub monitored_volumes: AtomicU64,
+    /// Number of queued external path changes awaiting drain.
+    pub pending_changes: AtomicUsize,
     /// Daemon start time.
     pub start_time: Instant,
-    /// Compact in-memory mirror of the active index queried concurrently by IPC clients.
-    pub memory_index: RwLock<MemoryIndex>,
+    /// Compact in-memory mirror of the active index queried concurrently by IPC and embedded web clients.
+    pub memory_index: Arc<RwLock<MemoryIndex>>,
+    /// Lazy generation-keyed analytics and directory rollup cache shared across IPC web queries.
+    analytics_cache: AnalyticsCache,
+}
+
+/// Bridge exposing daemon control actions to an embedded `filefind-web` server.
+pub struct EmbeddedDaemonControl {
+    /// Shared daemon status and live index state.
+    state: Arc<IpcServerState>,
+    /// Non-blocking channel delivering control commands to the daemon loop.
+    command_sender: mpsc::Sender<IpcToDaemon>,
 }
 
 /// IPC server that handles client connections.
@@ -117,6 +131,8 @@ pub enum IpcToDaemon {
     Resume,
     /// Request to prune missing entries from the database.
     Prune,
+    /// Request to drain queued external path changes immediately.
+    DrainPendingQueue,
 }
 
 impl AtomicDaemonState {
@@ -171,14 +187,21 @@ impl IpcServerState {
             indexed_files: AtomicU64::new(0),
             indexed_directories: AtomicU64::new(0),
             monitored_volumes: AtomicU64::new(0),
+            pending_changes: AtomicUsize::new(0),
             start_time: Instant::now(),
-            memory_index: RwLock::new(MemoryIndex::new()),
+            memory_index: Arc::new(RwLock::new(MemoryIndex::new())),
+            analytics_cache: AnalyticsCache::new(),
         }
     }
 
     /// Get the current daemon status.
     #[must_use]
     pub fn get_status(&self) -> DaemonStatus {
+        let index_generation = self
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation();
         DaemonStatus {
             state: self.state.load(),
             indexed_files: self.indexed_files.load(Ordering::Relaxed),
@@ -186,6 +209,8 @@ impl IpcServerState {
             monitored_volumes: self.monitored_volumes.load(Ordering::Relaxed) as u32,
             uptime_seconds: self.start_time.elapsed().as_secs(),
             is_paused: self.is_paused.load(Ordering::Relaxed),
+            index_generation,
+            pending_changes: self.pending_changes.load(Ordering::Relaxed),
         }
     }
 
@@ -247,6 +272,54 @@ impl IpcServerState {
 impl Default for IpcServerState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl EmbeddedDaemonControl {
+    /// Create a new embedded daemon control adapter for `filefind-web`.
+    #[must_use]
+    pub const fn new(state: Arc<IpcServerState>, command_sender: mpsc::Sender<IpcToDaemon>) -> Self {
+        Self { state, command_sender }
+    }
+}
+
+impl DaemonControl for EmbeddedDaemonControl {
+    fn get_status(&self) -> DaemonStatus {
+        self.state.get_status()
+    }
+
+    fn trigger_rescan(&self) -> Result<()> {
+        self.command_sender
+            .try_send(IpcToDaemon::Rescan)
+            .context("Failed to queue daemon rescan command")
+    }
+
+    fn pause(&self) -> Result<()> {
+        self.command_sender
+            .try_send(IpcToDaemon::Pause)
+            .context("Failed to queue daemon pause command")?;
+        self.state.is_paused.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<()> {
+        self.command_sender
+            .try_send(IpcToDaemon::Resume)
+            .context("Failed to queue daemon resume command")?;
+        self.state.is_paused.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn trigger_prune(&self) -> Result<()> {
+        self.command_sender
+            .try_send(IpcToDaemon::Prune)
+            .context("Failed to queue daemon prune command")
+    }
+
+    fn drain_pending_queue(&self) -> Result<()> {
+        self.command_sender
+            .try_send(IpcToDaemon::DrainPendingQueue)
+            .context("Failed to queue pending-change drain command")
     }
 }
 
@@ -550,56 +623,27 @@ impl IpcServer {
     /// Handle a daemon command synchronously and return a response.
     fn handle_command_sync(&self, command: DaemonCommand) -> DaemonResponse {
         match command {
-            DaemonCommand::Ping => {
-                debug!("Received ping");
-                DaemonResponse::Pong
-            }
-            DaemonCommand::GetStatus => {
-                debug!("Received status request");
-                let status = self.state.get_status();
-                DaemonResponse::Status(status)
-            }
-            DaemonCommand::Stop => {
-                info!("Received stop command");
-                if self.command_sender.blocking_send(IpcToDaemon::Stop).is_ok() {
-                    DaemonResponse::Ok
-                } else {
-                    DaemonResponse::Error("Failed to send stop command".to_string())
-                }
-            }
-            DaemonCommand::Rescan => {
-                info!("Received rescan command");
-                if self.command_sender.blocking_send(IpcToDaemon::Rescan).is_ok() {
-                    DaemonResponse::Ok
-                } else {
-                    DaemonResponse::Error("Failed to send rescan command".to_string())
-                }
-            }
+            DaemonCommand::Ping => DaemonResponse::Pong,
+            DaemonCommand::GetStatus => DaemonResponse::Status(self.state.get_status()),
+            DaemonCommand::Stop => self.forward_control_command(IpcToDaemon::Stop, "stop"),
+            DaemonCommand::Rescan => self.forward_control_command(IpcToDaemon::Rescan, "rescan"),
             DaemonCommand::Pause => {
-                info!("Received pause command");
-                if self.command_sender.blocking_send(IpcToDaemon::Pause).is_ok() {
+                let response = self.forward_control_command(IpcToDaemon::Pause, "pause");
+                if matches!(response, DaemonResponse::Ok) {
                     self.state.is_paused.store(true, Ordering::Relaxed);
-                    DaemonResponse::Ok
-                } else {
-                    DaemonResponse::Error("Failed to send pause command".to_string())
                 }
+                response
             }
             DaemonCommand::Resume => {
-                info!("Received resume command");
-                if self.command_sender.blocking_send(IpcToDaemon::Resume).is_ok() {
+                let response = self.forward_control_command(IpcToDaemon::Resume, "resume");
+                if matches!(response, DaemonResponse::Ok) {
                     self.state.is_paused.store(false, Ordering::Relaxed);
-                    DaemonResponse::Ok
-                } else {
-                    DaemonResponse::Error("Failed to send resume command".to_string())
                 }
+                response
             }
-            DaemonCommand::Prune => {
-                info!("Received prune command");
-                if self.command_sender.blocking_send(IpcToDaemon::Prune).is_ok() {
-                    DaemonResponse::Ok
-                } else {
-                    DaemonResponse::Error("Failed to send prune command".to_string())
-                }
+            DaemonCommand::Prune => self.forward_control_command(IpcToDaemon::Prune, "prune"),
+            DaemonCommand::DrainPendingQueue => {
+                self.forward_control_command(IpcToDaemon::DrainPendingQueue, "drain pending queue")
             }
             DaemonCommand::Search(query) => {
                 debug!("Received search query: {:?}", query);
@@ -623,7 +667,6 @@ impl IpcServer {
                 DaemonResponse::DuplicateGroups(index.execute_duplicates(&query))
             }
             DaemonCommand::GetIndexStats => {
-                debug!("Received index stats request");
                 let index = self
                     .state
                     .memory_index
@@ -632,7 +675,6 @@ impl IpcServer {
                 DaemonResponse::IndexStats(index.get_stats())
             }
             DaemonCommand::GetVolumes => {
-                debug!("Received volumes request");
                 let index = self
                     .state
                     .memory_index
@@ -641,7 +683,105 @@ impl IpcServer {
                 DaemonResponse::Volumes(index.get_all_volumes())
             }
             DaemonCommand::GetVolumeStats { volume_id } => self.handle_volume_stats_request(volume_id),
+            DaemonCommand::GetIndexGeneration => {
+                let generation = self
+                    .state
+                    .memory_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .generation();
+                DaemonResponse::IndexGeneration(generation)
+            }
+            DaemonCommand::WebSearch(filter) => self.handle_web_search_request(&filter),
+            DaemonCommand::GetAnalytics(query) => self.handle_analytics_request(&query),
+            DaemonCommand::ListDirectory(query) => self.handle_list_directory_request(&query),
         }
+    }
+
+    /// Forward an IPC control command to the daemon main loop.
+    fn forward_control_command(&self, command: IpcToDaemon, label: &str) -> DaemonResponse {
+        info!("Received {label} command");
+        if self.command_sender.blocking_send(command).is_ok() {
+            DaemonResponse::Ok
+        } else {
+            DaemonResponse::Error(format!("Failed to send {label} command"))
+        }
+    }
+
+    /// Answer a filtered paginated `WebSearch` IPC request.
+    fn handle_web_search_request(&self, filter: &filefind_common::WebSearchFilter) -> DaemonResponse {
+        debug!("Received web search request");
+        let index = self
+            .state
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match index.search_filtered(filter) {
+            Ok(page) => DaemonResponse::WebSearchResults(page),
+            Err(error) => DaemonResponse::Error(format!("Web search failed: {error}")),
+        }
+    }
+
+    /// Answer a `GetAnalytics` IPC request using the lazy generation-keyed cache.
+    fn handle_analytics_request(&self, query: &AnalyticsQuery) -> DaemonResponse {
+        debug!("Received analytics request: {query:?}");
+        let (_, analytics) = self.cached_analytics(query.volume_id, Some(query.now_unix));
+        DaemonResponse::Analytics(Box::new((*analytics).clone()))
+    }
+
+    /// Answer a `ListDirectory` IPC request using the lazy generation-keyed directory rollup.
+    fn handle_list_directory_request(&self, query: &DirectoryListQuery) -> DaemonResponse {
+        debug!("Received list directory request: {query:?}");
+        let (rollup, _) = self.cached_analytics(query.volume_id, None);
+        let index = self
+            .state
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let listing = index.list_directory_with_rollup(query, &rollup);
+        drop(index);
+        DaemonResponse::DirectoryListing(listing)
+    }
+
+    /// Return or lazily compute the `(DirectoryRollup, IndexAnalytics)` pair for `volume_id`.
+    fn cached_analytics(
+        &self,
+        volume_id: Option<i64>,
+        requested_now: Option<i64>,
+    ) -> (Arc<DirectoryRollup>, Arc<IndexAnalytics>) {
+        let generation = self
+            .state
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation();
+        if let Some(cached) = self.state.analytics_cache.get_in_process(volume_id, generation) {
+            return cached;
+        }
+        let now_unix = requested_now.filter(|timestamp| *timestamp > 0).unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        });
+        let (computed_generation, rollup, analytics) = {
+            let index = self
+                .state
+                .memory_index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let actual_gen = index.generation();
+            let rollup = index.compute_directory_rollup(volume_id);
+            let analytics = index.compute_analytics_with_rollup(volume_id, now_unix, &rollup);
+            drop(index);
+            (actual_gen, Arc::new(rollup), Arc::new(analytics))
+        };
+        self.state.analytics_cache.insert_in_process(
+            volume_id,
+            computed_generation,
+            Arc::clone(&rollup),
+            Arc::clone(&analytics),
+        );
+        (rollup, analytics)
     }
 
     /// Answer a `GetVolumeStats` IPC request from the in-memory index.
@@ -722,8 +862,20 @@ impl Drop for PipeSecurity {
 ///
 /// # Errors
 /// Returns an error if the IPC endpoint cannot be acquired (for example when another daemon is already running).
+#[allow(dead_code, reason = "used by tests and callers without an embedded web server")]
 pub fn spawn_ipc_server(state: Arc<IpcServerState>, shutdown: Arc<AtomicBool>) -> Result<mpsc::Receiver<IpcToDaemon>> {
     spawn_ipc_server_with_path(state, shutdown, None)
+}
+
+/// Spawn the IPC server and return both the command sender (for embedded web control) and receiver.
+///
+/// # Errors
+/// Returns an error if the IPC endpoint cannot be bound or owned exclusively.
+pub fn spawn_ipc_server_with_control(
+    state: Arc<IpcServerState>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(mpsc::Sender<IpcToDaemon>, mpsc::Receiver<IpcToDaemon>)> {
+    spawn_ipc_server_inner(state, shutdown, None)
 }
 
 /// Spawn the IPC server as a background thread with an optional custom pipe path and wait for readiness.
@@ -737,10 +889,20 @@ pub fn spawn_ipc_server_with_path(
     shutdown: Arc<AtomicBool>,
     pipe_path: Option<PathBuf>,
 ) -> Result<mpsc::Receiver<IpcToDaemon>> {
+    let (_sender, receiver) = spawn_ipc_server_inner(state, shutdown, pipe_path)?;
+    Ok(receiver)
+}
+
+/// Internal helper that spawns the IPC server thread and returns both ends of the daemon command channel.
+fn spawn_ipc_server_inner(
+    state: Arc<IpcServerState>,
+    shutdown: Arc<AtomicBool>,
+    pipe_path: Option<PathBuf>,
+) -> Result<(mpsc::Sender<IpcToDaemon>, mpsc::Receiver<IpcToDaemon>)> {
     let (command_sender, command_receiver) = mpsc::channel(32);
     let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
 
-    let mut server = IpcServer::new(state, command_sender, shutdown);
+    let mut server = IpcServer::new(state, command_sender.clone(), shutdown);
     if let Some(path) = pipe_path {
         server = server.with_pipe_path(path);
     }
@@ -756,7 +918,7 @@ pub fn spawn_ipc_server_with_path(
         .recv()
         .context("IPC server thread exited before reporting readiness")??;
 
-    Ok(command_receiver)
+    Ok((command_sender, command_receiver))
 }
 
 /// Create one named pipe instance at `pipe_path_wide` with the given security attributes.
@@ -2488,6 +2650,64 @@ mod test_ipc_queries {
                 .iter()
                 .any(|entry| entry.volume_id == vol_d && entry.stats.file_count == 1)
         );
+
+        shutdown.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        {
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe_path);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+
+    #[test]
+    fn web_analytics_search_explorer_and_drain_over_ipc() {
+        let pipe_path = unique_query_pipe_path("web_queries");
+        let state = Arc::new(IpcServerState::new());
+        let (vol_c, _vol_d) = seed_state(&state);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut receiver =
+            spawn_ipc_server_with_path(Arc::clone(&state), Arc::clone(&shutdown), Some(pipe_path.clone())).unwrap();
+
+        let client = IpcClient::new().with_pipe_path(pipe_path);
+
+        let generation = client.get_index_generation().unwrap();
+        assert!(generation > 0);
+
+        let web_page = client
+            .web_search(filefind_common::WebSearchFilter {
+                query: "report".to_string(),
+                volume_id: Some(vol_c),
+                ..filefind_common::WebSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(web_page.total_matches, 1);
+        assert_eq!(web_page.entries[0].name, "report.pdf");
+
+        let analytics = client
+            .get_analytics(AnalyticsQuery {
+                volume_id: None,
+                now_unix: 1_750_000_000,
+            })
+            .unwrap();
+        assert_eq!(analytics.total_files, 3);
+        assert_eq!(analytics.total_size, 3_500);
+
+        let listing = client
+            .list_directory(DirectoryListQuery {
+                volume_id: Some(vol_c),
+                path: None,
+                ..DirectoryListQuery::default()
+            })
+            .unwrap();
+        assert!(
+            listing
+                .children
+                .iter()
+                .any(|node| node.name.contains("Docs") || node.is_directory)
+        );
+
+        client.drain_pending_queue().unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(IpcToDaemon::DrainPendingQueue)));
 
         shutdown.store(true, Ordering::Relaxed);
         #[cfg(windows)]

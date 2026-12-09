@@ -1,0 +1,16 @@
+[package]
+name = "cli-tools-web"
+description = "Shared web color theme, CSS components, and inline SVG chart primitives for cli-tools web views"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

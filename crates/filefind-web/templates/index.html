@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="filefind-csrf" content="{{ csrf_token }}">
+  <meta name="filefind-allow-mutations" content="{{ allow_mutations }}">
+  <meta name="filefind-page-size" content="{{ default_page_size }}">
+  <title>Filefind</title>
+  <script>
+{{ theme_bootstrap_js|safe }}
+  </script>
+  <link rel="stylesheet" href="/assets/theme.css">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="app-bar">
+    <div class="app-bar-group">
+      <div class="brand">
+        <span class="pulse-dot is-muted" id="daemon-pulse-dot" aria-hidden="true"></span>
+        <span class="brand-title">FILEFIND</span>
+      </div>
+      <span class="pill" id="daemon-state-pill" title="Daemon connection and status">Connecting…</span>
+      <span class="pill" id="header-files-pill">0 files</span>
+      <span class="pill" id="header-size-pill">0 B</span>
+      <span class="pill pill-accent hidden" id="header-pending-pill">0 queued</span>
+    </div>
+
+    <nav class="tab-bar" id="nav-tabs" aria-label="Primary views">
+      <button type="button" class="tab-btn is-active" data-tab="overview">Overview</button>
+      <button type="button" class="tab-btn" data-tab="search">Search</button>
+      <button type="button" class="tab-btn" data-tab="explorer">Explorer</button>
+      <button type="button" class="tab-btn" data-tab="metrics">Filetypes &amp; Metrics</button>
+    </nav>
+
+    <div class="app-bar-group">
+      <button type="button" class="btn" id="btn-refresh" title="Refresh index data">Refresh</button>
+      <button type="button" class="btn hidden" id="btn-rescan" title="Trigger daemon rescan">Rescan</button>
+      <button type="button" class="btn hidden" id="btn-pause-resume" title="Pause or resume daemon indexing">Pause</button>
+      <button type="button" class="btn" id="btn-theme" data-theme-toggle>Theme</button>
+    </div>
+  </header>
+
+  <main class="main-layout">
+    <!-- Overview View -->
+    <section class="view-section" id="view-overview" data-view="overview">
+      <div class="kpi-grid" id="overview-kpis" aria-label="Index KPIs"></div>
+
+      <div class="grid-2">
+        <section class="panel" data-chart-root>
+          <div class="panel-head">
+            <h2 class="panel-title">Indexed Volumes</h2>
+            <span class="chart-readout" id="volume-chart-readout" data-chart-readout data-default-readout="Hover a volume bar or click to explore">Hover a volume bar or click to explore</span>
+          </div>
+          <div id="overview-volume-chart" class="chart-host"></div>
+          <div class="table-wrap" style="margin-top:0.75rem">
+            <table class="data-table" id="overview-volumes-table">
+              <thead>
+                <tr>
+                  <th>Volume</th>
+                  <th>Root</th>
+                  <th>Type</th>
+                  <th>Status</th>
+                  <th class="num">Files</th>
+                  <th class="num">Dirs</th>
+                  <th class="num">Size</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" data-chart-root>
+          <div class="panel-head">
+            <h2 class="panel-title">Storage by Category</h2>
+            <span class="chart-readout" id="category-chart-readout" data-chart-readout data-default-readout="Click any slice to filter in Search">Click any slice to filter in Search</span>
+          </div>
+          <div id="overview-category-chart" class="chart-host"></div>
+          <div class="category-legend" id="overview-category-legend"></div>
+        </section>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Daemon &amp; Index Health</h2>
+            <span class="chart-readout" id="health-source-badge">Loading…</span>
+          </div>
+          <dl class="health-grid" id="overview-health-grid"></dl>
+          <div class="health-actions" id="overview-daemon-actions">
+            <button type="button" class="btn" id="btn-health-rescan">Trigger Rescan</button>
+            <button type="button" class="btn" id="btn-health-prune">Prune Offline</button>
+            <button type="button" class="btn" id="btn-health-refresh">Reload Index</button>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Top Directories by Size</h2>
+            <span class="chart-readout">Click any directory to browse</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="overview-top-dirs-table">
+              <thead>
+                <tr>
+                  <th>Directory</th>
+                  <th class="num">Files</th>
+                  <th class="num">Total Size</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Search View -->
+    <section class="view-section hidden" id="view-search" data-view="search">
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Instant Index Search</h2>
+          <span class="chart-readout" id="search-status-readout">Press / to focus search</span>
+        </div>
+
+        <form class="search-controls" id="search-form" autocomplete="off">
+          <div class="search-primary-row">
+            <input
+              type="search"
+              id="search-query"
+              class="input-control search-input"
+              placeholder="Search files and directories (e.g. report 2026, *.mkv, foo.bar)…"
+              aria-label="Search query"
+            >
+            <select id="search-mode" class="input-control" aria-label="Match mode">
+              <option value="auto">Auto (Name / Glob)</option>
+              <option value="name">Substring Name</option>
+              <option value="glob">Glob (* ?)</option>
+              <option value="regex">Regex</option>
+              <option value="exact">Exact Name</option>
+              <option value="path">Full Path</option>
+            </select>
+            <select id="search-kind" class="input-control" aria-label="Entry type">
+              <option value="all">Files &amp; Dirs</option>
+              <option value="files">Files only</option>
+              <option value="directories">Dirs only</option>
+            </select>
+            <select id="search-volume" class="input-control" aria-label="Volume filter">
+              <option value="">All volumes</option>
+            </select>
+            <select id="search-category" class="input-control" aria-label="Category filter">
+              <option value="">All categories</option>
+              <option value="video">Video</option>
+              <option value="audio">Audio</option>
+              <option value="image">Images</option>
+              <option value="document">Documents</option>
+              <option value="archive">Archives</option>
+              <option value="code">Code</option>
+              <option value="executable">Binaries</option>
+              <option value="data">Data</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+
+          <div class="search-secondary-row">
+            <input type="text" id="search-extensions" class="input-control" placeholder="Extensions (e.g. mkv,mp4)" aria-label="Extensions">
+            <input type="text" id="search-path-prefix" class="input-control" placeholder="Path prefix (e.g. D:\Media)" aria-label="Path prefix">
+            <input type="text" id="search-min-size" class="input-control input-narrow" placeholder="Min size (10MB)" aria-label="Minimum size">
+            <input type="text" id="search-max-size" class="input-control input-narrow" placeholder="Max size (5GB)" aria-label="Maximum size">
+            <label class="checkbox-label"><input type="checkbox" id="search-or"> OR terms</label>
+            <label class="checkbox-label"><input type="checkbox" id="search-case"> Case</label>
+            <label class="checkbox-label"><input type="checkbox" id="search-dots" checked> Dot/space</label>
+            <button type="button" class="btn" id="btn-search-reset">Reset</button>
+          </div>
+        </form>
+
+        <div class="bulk-bar hidden" id="search-bulk-bar">
+          <span class="pill pill-accent" id="search-selected-count">0 selected</span>
+          <button type="button" class="btn" id="btn-bulk-copy">Copy Paths</button>
+          <button type="button" class="btn" id="btn-bulk-move">Move…</button>
+          <button type="button" class="btn btn-danger" id="btn-bulk-trash">Trash…</button>
+          <button type="button" class="btn" id="btn-bulk-clear">Clear</button>
+        </div>
+
+        <div class="table-wrap" style="margin-top:0.75rem">
+          <table class="data-table" id="search-results-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="search-select-all" aria-label="Select all rows on page"></th>
+                <th class="sortable" data-sort="name">Name</th>
+                <th class="sortable" data-sort="path">Path</th>
+                <th class="sortable num" data-sort="size">Size</th>
+                <th class="sortable num" data-sort="modified">Modified</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="pagination-bar" id="search-pagination">
+          <span class="chart-readout" id="search-page-info">0 results</span>
+          <div class="pagination-controls">
+            <button type="button" class="btn" id="btn-search-prev" disabled>Previous</button>
+            <button type="button" class="btn" id="btn-search-next" disabled>Next</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- Directory Explorer View -->
+    <section class="view-section hidden" id="view-explorer" data-view="explorer">
+      <section class="panel">
+        <div class="panel-head">
+          <div class="explorer-head-left">
+            <h2 class="panel-title">Directory Size Explorer</h2>
+            <nav class="breadcrumbs" id="explorer-breadcrumbs" aria-label="Directory path"></nav>
+          </div>
+          <div class="explorer-controls">
+            <select id="explorer-volume" class="input-control" aria-label="Explorer volume">
+              <option value="">All volumes</option>
+            </select>
+            <select id="explorer-sort" class="input-control" aria-label="Explorer sort">
+              <option value="size">Sort by Size</option>
+              <option value="name">Sort by Name</option>
+              <option value="modified">Sort by Modified</option>
+            </select>
+            <button type="button" class="btn" id="btn-explorer-search-here">Search Here</button>
+          </div>
+        </div>
+
+        <div class="explorer-summary" id="explorer-summary"></div>
+
+        <div class="table-wrap" style="margin-top:0.75rem">
+          <table class="data-table" id="explorer-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th class="num">Files</th>
+                <th class="num">Size</th>
+                <th class="col-share">Share</th>
+                <th class="num">Modified</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- Filetypes & Metrics View -->
+    <section class="view-section hidden" id="view-metrics" data-view="metrics">
+      <div class="metrics-toolbar">
+        <div class="app-bar-group">
+          <label for="metrics-volume" class="toolbar-label">Scope:</label>
+          <select id="metrics-volume" class="input-control" aria-label="Metrics volume scope">
+            <option value="">All volumes</option>
+          </select>
+          <div class="segmented" id="metrics-metric-toggle" role="group" aria-label="Chart metric">
+            <button type="button" class="seg-btn is-active" data-metric="bytes">By Size</button>
+            <button type="button" class="seg-btn" data-metric="count">By File Count</button>
+          </div>
+        </div>
+        <span class="chart-readout" id="metrics-scope-summary">Loading metrics…</span>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel" data-chart-root>
+          <div class="panel-head">
+            <h2 class="panel-title">Top Extensions</h2>
+            <span class="chart-readout" id="ext-chart-readout" data-chart-readout data-default-readout="Click any bar to filter in Search">Click any bar to filter in Search</span>
+          </div>
+          <div id="metrics-extensions-chart" class="chart-host"></div>
+        </section>
+
+        <section class="panel" data-chart-root>
+          <div class="panel-head">
+            <h2 class="panel-title">Category Breakdown</h2>
+            <span class="chart-readout" id="metrics-cat-readout" data-chart-readout data-default-readout="Click any slice or row to filter in Search">Click any slice or row to filter in Search</span>
+          </div>
+          <div id="metrics-category-donut" class="chart-host"></div>
+          <div class="table-wrap" style="margin-top:0.75rem">
+            <table class="data-table" id="metrics-categories-table">
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th class="num">Files</th>
+                  <th class="num">Size</th>
+                  <th class="num">Share</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel" data-chart-root>
+          <div class="panel-head">
+            <h2 class="panel-title">File Size Distribution</h2>
+            <span class="chart-readout" id="size-hist-readout" data-chart-readout data-default-readout="Hover a bucket for counts &amp; bytes">Hover a bucket for counts &amp; bytes</span>
+          </div>
+          <div id="metrics-size-chart" class="chart-host"></div>
+        </section>
+
+        <section class="panel" data-chart-root>
+          <div class="panel-head">
+            <h2 class="panel-title">Modification Age Distribution</h2>
+            <span class="chart-readout" id="age-hist-readout" data-chart-readout data-default-readout="Hover a bucket for counts &amp; bytes">Hover a bucket for counts &amp; bytes</span>
+          </div>
+          <div id="metrics-age-chart" class="chart-host"></div>
+        </section>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Largest Files</h2>
+            <span class="chart-readout">Top 50 files in scope</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="metrics-largest-files-table">
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Path</th>
+                  <th class="num">Size</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Duplicate Candidates</h2>
+            <span class="chart-readout" id="metrics-dupes-summary">0 groups</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="metrics-duplicates-table">
+              <thead>
+                <tr>
+                  <th>Stem</th>
+                  <th class="num">Copies</th>
+                  <th class="num">Reclaimable</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <div class="floating-tooltip" id="chart-tooltip"></div>
+  <div class="toast-container" id="toast-stack" aria-live="polite"></div>
+
+  <div class="modal-backdrop hidden" id="action-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <form class="modal-dialog" id="action-modal-form">
+      <div class="modal-head">
+        <h3 class="panel-title" id="modal-title">Confirm Action</h3>
+        <button type="button" class="btn" id="modal-close">Close</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="modal-cancel">Cancel</button>
+        <button type="submit" class="btn" id="modal-confirm">Confirm</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

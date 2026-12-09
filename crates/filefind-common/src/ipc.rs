@@ -27,6 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::database::{DatabaseStats, VolumeStats};
 use crate::types::{FileEntry, IndexedVolume};
+pub use crate::web_query::SearchMode;
+use crate::web_query::{
+    AnalyticsQuery, DirectoryListQuery, DirectoryListing, IndexAnalytics, WebSearchFilter, WebSearchPage,
+};
 
 /// Environment variable naming an explicit IPC socket/pipe path.
 pub const IPC_SOCKET_ENV: &str = "FILEFIND_IPC_PATH";
@@ -100,6 +104,10 @@ pub struct DaemonStatus {
     pub uptime_seconds: u64,
     /// Whether indexing is currently paused.
     pub is_paused: bool,
+    /// Monotonic mutation counter of the daemon's in-memory index.
+    pub index_generation: u64,
+    /// Number of queued external path changes awaiting drain.
+    pub pending_changes: usize,
 }
 
 /// Parameters for an index search executed by the daemon against its in-memory index.
@@ -153,23 +161,6 @@ pub struct IpcClient {
     pipe_path: Option<PathBuf>,
 }
 
-/// Pattern matching mode for an IPC search request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SearchMode {
-    /// Treat patterns containing `*` or `?` as globs and all others as file name substrings.
-    Auto,
-    /// Substring match against file names.
-    Name,
-    /// Glob wildcard match against file names.
-    Glob,
-    /// Regular expression match against file names.
-    Regex,
-    /// Exact match against file names.
-    ExactName,
-    /// Substring match against full paths.
-    Path,
-}
-
 /// Commands that can be sent to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonCommand {
@@ -200,6 +191,16 @@ pub enum DaemonCommand {
         /// Volume ID to inspect, or `None` to return stats for all volumes.
         volume_id: Option<i64>,
     },
+    /// Request the current monotonic mutation generation of the in-memory index.
+    GetIndexGeneration,
+    /// Execute a filtered, sorted, paginated web search against the in-memory index.
+    WebSearch(WebSearchFilter),
+    /// Compute or fetch cached single-pass analytics over the in-memory index.
+    GetAnalytics(AnalyticsQuery),
+    /// List one directory level with rolled-up recursive sizes.
+    ListDirectory(DirectoryListQuery),
+    /// Drain any queued external path changes immediately into the database and memory index.
+    DrainPendingQueue,
 }
 
 /// Response from the daemon.
@@ -223,6 +224,14 @@ pub enum DaemonResponse {
     Volumes(Vec<IndexedVolume>),
     /// Per-volume statistics from a [`DaemonCommand::GetVolumeStats`] request.
     VolumeStats(Vec<VolumeStatsEntry>),
+    /// Current monotonic in-memory index generation from [`DaemonCommand::GetIndexGeneration`].
+    IndexGeneration(u64),
+    /// Filtered, paginated search page from [`DaemonCommand::WebSearch`].
+    WebSearchResults(WebSearchPage),
+    /// Single-pass index analytics snapshot from [`DaemonCommand::GetAnalytics`].
+    Analytics(Box<IndexAnalytics>),
+    /// Directory drill-down listing from [`DaemonCommand::ListDirectory`].
+    DirectoryListing(DirectoryListing),
 }
 
 /// Simplified daemon state for IPC.
@@ -249,6 +258,8 @@ impl Default for DaemonStatus {
             monitored_volumes: 0,
             uptime_seconds: 0,
             is_paused: false,
+            index_generation: 0,
+            pending_changes: 0,
         }
     }
 }
@@ -448,6 +459,71 @@ impl IpcClient {
         match self.send_command(DaemonCommand::GetVolumeStats { volume_id })? {
             DaemonResponse::VolumeStats(entries) => Ok(entries),
             DaemonResponse::Error(error) => anyhow::bail!("Daemon error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Request the current monotonic mutation generation of the daemon's in-memory index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn get_index_generation(&self) -> Result<u64> {
+        match self.send_command(DaemonCommand::GetIndexGeneration)? {
+            DaemonResponse::IndexGeneration(generation) => Ok(generation),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Execute a filtered, sorted, paginated web search against the daemon's in-memory index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails or the query is rejected.
+    pub fn web_search(&self, filter: WebSearchFilter) -> Result<WebSearchPage> {
+        match self.send_command(DaemonCommand::WebSearch(filter))? {
+            DaemonResponse::WebSearchResults(page) => Ok(page),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon web search error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Request pre-aggregated index analytics from the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn get_analytics(&self, query: AnalyticsQuery) -> Result<IndexAnalytics> {
+        match self.send_command(DaemonCommand::GetAnalytics(query))? {
+            DaemonResponse::Analytics(analytics) => Ok(*analytics),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon analytics error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Request a directory drill-down listing with rolled-up recursive sizes from the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn list_directory(&self, query: DirectoryListQuery) -> Result<DirectoryListing> {
+        match self.send_command(DaemonCommand::ListDirectory(query))? {
+            DaemonResponse::DirectoryListing(listing) => Ok(listing),
+            DaemonResponse::Error(error) => anyhow::bail!("Daemon directory listing error: {error}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+
+    /// Ask the daemon to drain any queued external path changes immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communication with the daemon fails.
+    pub fn drain_pending_queue(&self) -> Result<()> {
+        match self.send_command(DaemonCommand::DrainPendingQueue)? {
+            DaemonResponse::Ok => Ok(()),
+            DaemonResponse::Error(error) => anyhow::bail!("Failed to drain pending queue: {error}"),
             other => anyhow::bail!("Unexpected response: {other:?}"),
         }
     }
