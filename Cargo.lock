@@ -1801,6 +1801,7 @@ dependencies = [
  "criterion",
  "filefind-common",
  "futures",
+ "getrandom 0.4.4",
  "reqwest",
  "serde",
  "serde_json",

@@ -497,6 +497,13 @@ impl ActiveLockStore {
 ///
 /// # Errors
 /// Returns an error if an existing legacy `SQLite` file cannot be inspected or read.
+#[cfg_attr(
+    not(feature = "legacy-sqlite-import"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "inspects SQLite files at runtime when legacy-sqlite-import is enabled"
+    )
+)]
 pub fn find_active_legacy_workers(legacy_paths: &[PathBuf]) -> Result<Vec<ActiveLegacyWorker>> {
     #[cfg(feature = "legacy-sqlite-import")]
     {

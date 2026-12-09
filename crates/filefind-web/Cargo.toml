@@ -22,6 +22,7 @@ cli-tools-db = { workspace = true, default-features = false }
 cli-tools-web = { workspace = true }
 filefind-common = { workspace = true, default-features = false, features = ["ipc"] }
 futures = { workspace = true }
+getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
