@@ -256,6 +256,10 @@ pub(super) fn ensure_no_running_legacy_daemon(destination: &std::path::Path, leg
 
 /// No-op when `legacy-sqlite-import` or `ipc` is disabled.
 #[cfg(not(all(feature = "legacy-sqlite-import", feature = "ipc")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Result signature used when ipc and legacy-sqlite-import are enabled"
+)]
 pub(super) const fn ensure_no_running_legacy_daemon(
     _destination: &std::path::Path,
     _legacy_sources: &[PathBuf],

@@ -861,7 +861,12 @@ pub fn ensure_schema(database: &Database, legacy_db_paths: &[PathBuf]) -> Result
                         .open_table(FILE_HASHES_TABLE)
                         .context("Failed to create file_hashes table")?;
 
-                    for legacy_path in legacy_db_paths {
+                    let authoritative = legacy_sqlite::select_authoritative_legacy_sources(
+                        legacy_db_paths,
+                        COMPONENT_NAME,
+                        &["scanned_files", "file_hashes"],
+                    )?;
+                    for legacy_path in &authoritative {
                         import_legacy_sqlite_file(legacy_path, &mut scanned, &mut hashes)?;
                     }
                 }

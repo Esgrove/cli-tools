@@ -68,6 +68,63 @@ pub fn column_exists(connection: &Connection, table_name: &str, column_name: &st
     Ok(false)
 }
 
+/// Return the recorded schema version for `component` inside a legacy `SQLite` database, or `0` if absent.
+///
+/// # Errors
+/// Returns an error if inspecting `schema_migrations` fails.
+pub fn legacy_component_version(connection: &Connection, component: &str) -> Result<i64> {
+    if !table_exists(connection, "schema_migrations")? {
+        return Ok(0);
+    }
+    let version = connection
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE component = ?1",
+            params![component],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .with_context(|| format!("Failed to query legacy schema_migrations for {component}"))?;
+    Ok(version.unwrap_or(0))
+}
+
+/// Select the authoritative legacy `SQLite` source files for `component` from priority-ordered `candidates`.
+///
+/// If a higher-priority candidate (such as unified `cli-tools.db`) recorded `component` in `schema_migrations`,
+/// that database is authoritative even when its tables are empty,
+/// and lower-priority standalone `.db` files are not imported.
+/// When no candidate records `component` in `schema_migrations`,
+/// candidates containing any table in `table_names` are returned in priority order
+/// so pre-unified standalone databases and unmarked test fixtures continue to import cleanly.
+///
+/// # Errors
+/// Returns an error if an existing candidate cannot be opened or inspected as a `SQLite` database.
+pub fn select_authoritative_legacy_sources(
+    candidates: &[PathBuf],
+    component: &str,
+    table_names: &[&str],
+) -> Result<Vec<PathBuf>> {
+    let mut unmarked_matches = Vec::new();
+    for candidate in candidates {
+        let Some(connection) = open_legacy_read_only(candidate)? else {
+            continue;
+        };
+        if legacy_component_version(&connection, component)? > 0 {
+            return Ok(vec![candidate.clone()]);
+        }
+        let mut has_any_table = false;
+        for &table_name in table_names {
+            if table_exists(&connection, table_name)? {
+                has_any_table = true;
+                break;
+            }
+        }
+        if has_any_table {
+            unmarked_matches.push(candidate.clone());
+        }
+    }
+    Ok(unmarked_matches)
+}
+
 /// Return existing sibling legacy `SQLite` database files to import from, in priority order.
 ///
 /// Checks `cli-tools.db` first, followed by each filename in `extra_filenames`.
@@ -126,5 +183,108 @@ mod test_legacy_sqlite {
 
         let candidates = legacy_candidates(&redb_path, &["vconvert.db", "cli-tools.db", "missing.db"]);
         assert_eq!(candidates, vec![unified, tool_legacy]);
+    }
+
+    #[test]
+    fn initialized_unified_component_is_authoritative_even_when_empty() {
+        let dir = TempDir::new().unwrap();
+        let unified = dir.path().join("cli-tools.db");
+        let standalone = dir.path().join("dirmove.db");
+
+        let unified_conn = Connection::open(&unified).unwrap();
+        unified_conn
+            .execute_batch(
+                r"
+                CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+                INSERT INTO schema_migrations (component, version) VALUES ('dirmove_names', 1);
+                CREATE TABLE directory_names (id INTEGER PRIMARY KEY, normalized_name TEXT, display_name TEXT);
+                ",
+            )
+            .unwrap();
+        drop(unified_conn);
+
+        let standalone_conn = Connection::open(&standalone).unwrap();
+        standalone_conn
+            .execute_batch(
+                r"
+                CREATE TABLE directory_names (id INTEGER PRIMARY KEY, normalized_name TEXT, display_name TEXT);
+                INSERT INTO directory_names (normalized_name, display_name) VALUES ('old', 'Old');
+                ",
+            )
+            .unwrap();
+        drop(standalone_conn);
+
+        let selected =
+            select_authoritative_legacy_sources(&[unified.clone(), standalone], "dirmove_names", &["directory_names"])
+                .unwrap();
+        assert_eq!(selected, vec![unified]);
+    }
+
+    #[test]
+    fn partial_unified_migration_falls_back_to_standalone_for_unmigrated_components() {
+        let dir = TempDir::new().unwrap();
+        let unified = dir.path().join("cli-tools.db");
+        let standalone = dir.path().join("vconvert.db");
+
+        let unified_conn = Connection::open(&unified).unwrap();
+        unified_conn
+            .execute_batch(
+                r"
+                CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+                INSERT INTO schema_migrations (component, version) VALUES ('visaparse', 1);
+                CREATE TABLE visa_statements (id INTEGER PRIMARY KEY);
+                ",
+            )
+            .unwrap();
+        drop(unified_conn);
+
+        let standalone_conn = Connection::open(&standalone).unwrap();
+        standalone_conn
+            .execute_batch("CREATE TABLE pending_files (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(standalone_conn);
+
+        let selected_pending = select_authoritative_legacy_sources(
+            &[unified.clone(), standalone.clone()],
+            "vconvert_pending",
+            &["pending_files"],
+        )
+        .unwrap();
+        assert_eq!(selected_pending, vec![standalone]);
+
+        let selected_visa = select_authoritative_legacy_sources(
+            std::slice::from_ref(&unified),
+            "visaparse",
+            &["visa_statements", "visa_items"],
+        )
+        .unwrap();
+        assert_eq!(selected_visa, vec![unified]);
+    }
+
+    #[test]
+    fn unmarked_fixtures_retain_union_compatibility() {
+        let dir = TempDir::new().unwrap();
+        let unified = dir.path().join("cli-tools.db");
+        let standalone = dir.path().join("vconvert.db");
+
+        let unified_conn = Connection::open(&unified).unwrap();
+        unified_conn
+            .execute_batch("CREATE TABLE scanned_files (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(unified_conn);
+
+        let standalone_conn = Connection::open(&standalone).unwrap();
+        standalone_conn
+            .execute_batch("CREATE TABLE file_hashes (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(standalone_conn);
+
+        let selected = select_authoritative_legacy_sources(
+            &[unified.clone(), standalone.clone()],
+            "media_cache",
+            &["scanned_files", "file_hashes"],
+        )
+        .unwrap();
+        assert_eq!(selected, vec![unified, standalone]);
     }
 }

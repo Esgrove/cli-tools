@@ -903,7 +903,12 @@ impl Database {
                         let mut meta = write_txn
                             .open_table(PENDING_META_TABLE)
                             .context("Failed to create vconvert_pending_meta table")?;
-                        for legacy_path in legacy_paths {
+                        let authoritative = legacy_sqlite::select_authoritative_legacy_sources(
+                            legacy_paths,
+                            PENDING_COMPONENT,
+                            &["pending_files"],
+                        )?;
+                        for legacy_path in &authoritative {
                             import_legacy_pending_files(legacy_path, &mut pending, &mut meta)?;
                         }
                     }
@@ -3459,6 +3464,94 @@ mod test_unified_db_and_leasing {
                 .unwrap()
                 .is_none(),
             "already-initialized database must not re-import removed legacy rows"
+        );
+    }
+
+    #[cfg(feature = "legacy-sqlite-import")]
+    #[test]
+    fn cleared_initialized_unified_sqlite_component_does_not_resurrect_standalone_vconvert_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let unified_sqlite = dir.path().join("cli-tools.db");
+        let standalone_sqlite = dir.path().join("vconvert.db");
+        let unified_redb = dir.path().join("cli-tools.redb");
+
+        let unified_conn = legacy_sqlite::rusqlite::Connection::open(&unified_sqlite).unwrap();
+        unified_conn
+            .execute_batch(
+                r"
+                CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+                INSERT INTO schema_migrations (component, version) VALUES ('vconvert_pending', 2);
+                INSERT INTO schema_migrations (component, version) VALUES ('media_cache', 2);
+                CREATE TABLE pending_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE,
+                    extension TEXT NOT NULL,
+                    codec TEXT NOT NULL,
+                    bitrate_kbps INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    frames_per_second REAL NOT NULL,
+                    bit_depth INTEGER NOT NULL DEFAULT 10,
+                    action TEXT NOT NULL,
+                    created_time INTEGER NOT NULL,
+                    modified_time INTEGER
+                );
+                CREATE TABLE scanned_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE,
+                    size_bytes INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    bitrate_kbps INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    frames_per_second REAL NOT NULL,
+                    bit_depth INTEGER NOT NULL DEFAULT 8,
+                    scanned_time INTEGER NOT NULL,
+                    modified_time_ns INTEGER NOT NULL DEFAULT 0
+                );
+                ",
+            )
+            .unwrap();
+        drop(unified_conn);
+
+        let standalone_conn = legacy_sqlite::rusqlite::Connection::open(&standalone_sqlite).unwrap();
+        standalone_conn
+            .execute_batch(
+                r"
+                CREATE TABLE pending_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE,
+                    extension TEXT NOT NULL,
+                    codec TEXT NOT NULL,
+                    bitrate_kbps INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    frames_per_second REAL NOT NULL,
+                    bit_depth INTEGER NOT NULL DEFAULT 10,
+                    action TEXT NOT NULL,
+                    created_time INTEGER NOT NULL,
+                    modified_time INTEGER
+                );
+                INSERT INTO pending_files (
+                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
+                    frames_per_second, bit_depth, action, created_time
+                ) VALUES ('/stale/deleted_in_v14.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100);
+                ",
+            )
+            .unwrap();
+        drop(standalone_conn);
+
+        let db = Database::open_at(&unified_redb).unwrap();
+        assert!(
+            db.get_pending_file(Path::new("/stale/deleted_in_v14.mkv"))
+                .unwrap()
+                .is_none(),
+            "cleared unified cli-tools.db must be authoritative over stale vconvert.db"
         );
     }
 }

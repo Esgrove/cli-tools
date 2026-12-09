@@ -404,7 +404,12 @@ fn ensure_schema(database: &RedbDatabase, legacy_paths: &[PathBuf]) -> Result<()
                     .open_table(DIRECTORY_NAMES_TABLE)
                     .context("Failed to create directory_names table")?;
 
-                for legacy_path in legacy_paths {
+                let authoritative = legacy_sqlite::select_authoritative_legacy_sources(
+                    legacy_paths,
+                    COMPONENT_NAME,
+                    &["directory_names"],
+                )?;
+                for legacy_path in &authoritative {
                     import_legacy_sqlite_file(legacy_path, &mut table)?;
                 }
             }
@@ -530,6 +535,48 @@ mod test_database {
         let db = Database::open_at(&unified_path).unwrap();
         assert_eq!(db.exact_match_display_name("Jane.Doe"), Some("Jane Doe".to_string()));
         assert!(legacy_path.is_file());
+    }
+
+    #[test]
+    fn cleared_initialized_unified_dirmove_component_ignores_stale_standalone_db() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let unified_sqlite = temp_dir.path().join("cli-tools.db");
+        let standalone_sqlite = temp_dir.path().join("dirmove.db");
+        let unified_redb = temp_dir.path().join("cli-tools.redb");
+
+        let unified = Connection::open(&unified_sqlite).unwrap();
+        unified
+            .execute_batch(
+                r"
+                CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+                INSERT INTO schema_migrations (component, version) VALUES ('dirmove_names', 1);
+                CREATE TABLE directory_names (
+                    id INTEGER PRIMARY KEY,
+                    normalized_name TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        drop(unified);
+
+        let standalone = Connection::open(&standalone_sqlite).unwrap();
+        standalone
+            .execute_batch(
+                r"
+                CREATE TABLE directory_names (
+                    id INTEGER PRIMARY KEY,
+                    normalized_name TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL
+                );
+                INSERT INTO directory_names (normalized_name, display_name) VALUES ('stale', 'Stale Name');
+                ",
+            )
+            .unwrap();
+        drop(standalone);
+
+        let db = Database::open_at(&unified_redb).unwrap();
+        assert_eq!(db.get_all_entries().unwrap().len(), 0);
     }
 
     #[test]
