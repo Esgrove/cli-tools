@@ -18,7 +18,9 @@ pub(crate) mod schema;
 pub(crate) mod search;
 mod write_scope;
 
-pub use schema::{INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION};
+pub use schema::{
+    DEFAULT_DATABASE_FILENAME, INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION, LEGACY_FILEFIND_DB_FILENAME,
+};
 pub(crate) use write_scope::DatabaseWriteSession;
 
 #[cfg(test)]
@@ -134,8 +136,10 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self> {
-        let database = store::open_at(path).with_context(|| format!("Failed to open database: {}", path.display()))?;
-        schema::initialize_schema(&database, Some(path))?;
+        let resolved = Self::resolve_paths(path)?;
+        let database = store::open_at(&resolved.destination)
+            .with_context(|| format!("Failed to open database: {}", resolved.destination.display()))?;
+        schema::initialize_schema(&database, &resolved.legacy_sources)?;
         debug!("Database schema initialized");
         Ok(Self { database })
     }
@@ -146,7 +150,7 @@ impl Database {
     /// Returns an error if the database cannot be created.
     pub fn open_in_memory() -> Result<Self> {
         let database = store::open_in_memory().context("Failed to open in-memory database")?;
-        schema::initialize_schema(&database, None)?;
+        schema::initialize_schema(&database, &[])?;
         debug!("In-memory database schema initialized");
         Ok(Self { database })
     }
@@ -1248,6 +1252,14 @@ impl Database {
     #[must_use]
     pub(crate) const fn inner(&self) -> &RedbDatabase {
         &self.database
+    }
+
+    /// Resolve the `redb` destination path and legacy `SQLite` sources for a filefind index path.
+    ///
+    /// # Errors
+    /// Returns an error if `path` or its derived destination is invalid, ambiguous, or aliased.
+    pub fn resolve_paths(path: &Path) -> Result<store::ResolvedDatabasePaths> {
+        store::resolve_database_paths(path, DEFAULT_DATABASE_FILENAME, &[LEGACY_FILEFIND_DB_FILENAME])
     }
 }
 

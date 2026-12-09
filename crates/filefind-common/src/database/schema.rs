@@ -7,7 +7,7 @@
 
 #[cfg(feature = "legacy-sqlite-import")]
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -46,9 +46,11 @@ pub(super) const META_SECONDARY_INDEXES_DROPPED: &str = "secondary_indexes_dropp
 /// Name reported for the secondary MFT lookup table when dropped.
 pub(super) const SECONDARY_MFT_INDEX_NAME: &str = "filefind_files_by_mft";
 
+/// Default `redb` filefind index filename stored in the local data directory.
+pub const DEFAULT_DATABASE_FILENAME: &str = "filefind.redb";
+
 /// Legacy `SQLite` filefind index filename inspected during first-open migration.
-#[cfg(any(feature = "legacy-sqlite-import", test))]
-pub(super) const LEGACY_FILEFIND_DB_FILENAME: &str = "filefind.db";
+pub const LEGACY_FILEFIND_DB_FILENAME: &str = "filefind.db";
 
 /// Metadata counters and schema flags.
 pub(super) const META_TABLE: TableDefinition<'_, &str, i64> = TableDefinition::new("filefind_meta");
@@ -225,7 +227,7 @@ impl StoredValue for StoredPendingBatch {
 ///
 /// # Errors
 /// Returns an error if the schema migration, legacy import, or secondary index rebuild fails.
-pub(super) fn initialize_schema(database: &RedbDatabase, database_path: Option<&Path>) -> Result<()> {
+pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathBuf]) -> Result<()> {
     store::migrate_component(
         database,
         INDEX_SCHEMA_COMPONENT,
@@ -234,11 +236,11 @@ pub(super) fn initialize_schema(database: &RedbDatabase, database_path: Option<&
             if from_version < 1 {
                 create_version_1(write_transaction)?;
                 #[cfg(feature = "legacy-sqlite-import")]
-                if let Some(path) = database_path {
-                    import_legacy_sqlite_if_present(write_transaction, path)?;
+                if let Some(legacy_path) = legacy_sources.first() {
+                    import_legacy_sqlite_file(write_transaction, legacy_path)?;
                 }
                 #[cfg(not(feature = "legacy-sqlite-import"))]
-                let _ = database_path;
+                let _ = legacy_sources;
             }
             Ok(())
         },
@@ -396,13 +398,10 @@ fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
     Ok(())
 }
 
-/// Import volumes, files, and queued path changes from a sibling legacy `filefind.db` if present.
+/// Import volumes, files, and queued path changes from a resolved legacy `SQLite` database file.
 #[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_sqlite_if_present(write_transaction: &WriteTransaction, database_path: &Path) -> Result<()> {
-    let Some(legacy_path) = store::legacy_database_path(database_path, LEGACY_FILEFIND_DB_FILENAME) else {
-        return Ok(());
-    };
-    let Some(connection) = open_legacy_read_only(&legacy_path)? else {
+fn import_legacy_sqlite_file(write_transaction: &WriteTransaction, legacy_path: &std::path::Path) -> Result<()> {
+    let Some(connection) = open_legacy_read_only(legacy_path)? else {
         return Ok(());
     };
 
@@ -722,5 +721,94 @@ mod test_legacy_sqlite_import {
         assert!(index_queue::has_pending(&database).unwrap());
         assert_eq!(index_queue::pending_count(&database).unwrap(), 1);
         assert!(legacy_path.is_file(), "legacy SQLite file must remain untouched");
+    }
+
+    #[test]
+    fn opening_existing_sqlite_override_path_redirects_to_sibling_redb_and_preserves_wal_data() {
+        let directory = TempDir::new().unwrap();
+        let legacy_path = directory.path().join("custom.db");
+        let sibling_redb = directory.path().join("custom.redb");
+        let unrelated_default = directory.path().join("filefind.db");
+
+        {
+            let connection = Connection::open(&legacy_path).unwrap();
+            connection
+                .execute_batch(
+                    r"
+                    PRAGMA journal_mode = WAL;
+                    PRAGMA wal_autocheckpoint = 0;
+                    CREATE TABLE volumes (
+                        id INTEGER PRIMARY KEY,
+                        serial_number TEXT NOT NULL UNIQUE,
+                        label TEXT,
+                        mount_point TEXT NOT NULL,
+                        volume_type TEXT NOT NULL,
+                        last_scan_time INTEGER,
+                        last_usn INTEGER,
+                        is_online INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE files (
+                        id INTEGER PRIMARY KEY,
+                        volume_id INTEGER NOT NULL,
+                        parent_id INTEGER,
+                        name TEXT NOT NULL,
+                        full_path TEXT NOT NULL UNIQUE,
+                        is_directory INTEGER NOT NULL,
+                        size INTEGER NOT NULL DEFAULT 0,
+                        created_time INTEGER,
+                        modified_time INTEGER,
+                        mft_reference INTEGER
+                    );
+                    INSERT INTO volumes (id, serial_number, label, mount_point, volume_type, is_online)
+                    VALUES (1, 'CUSTOM-VOL', 'Custom', '/custom', 'local', 1);
+                    INSERT INTO files (id, volume_id, name, full_path, is_directory, size)
+                    VALUES (1, 1, 'wal.txt', '/custom/wal.txt', 0, 42);
+                    ",
+                )
+                .unwrap();
+
+            let unrelated = Connection::open(&unrelated_default).unwrap();
+            unrelated
+                .execute_batch(
+                    r"
+                    CREATE TABLE volumes (
+                        id INTEGER PRIMARY KEY,
+                        serial_number TEXT NOT NULL UNIQUE,
+                        label TEXT,
+                        mount_point TEXT NOT NULL,
+                        volume_type TEXT NOT NULL,
+                        last_scan_time INTEGER,
+                        last_usn INTEGER,
+                        is_online INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE files (
+                        id INTEGER PRIMARY KEY,
+                        volume_id INTEGER NOT NULL,
+                        parent_id INTEGER,
+                        name TEXT NOT NULL,
+                        full_path TEXT NOT NULL UNIQUE,
+                        is_directory INTEGER NOT NULL,
+                        size INTEGER NOT NULL DEFAULT 0,
+                        created_time INTEGER,
+                        modified_time INTEGER,
+                        mft_reference INTEGER
+                    );
+                    INSERT INTO volumes (id, serial_number, label, mount_point, volume_type, is_online)
+                    VALUES (9, 'UNRELATED', 'Other', '/other', 'local', 1);
+                    INSERT INTO files (id, volume_id, name, full_path, is_directory, size)
+                    VALUES (9, 9, 'other.txt', '/other/other.txt', 0, 1);
+                    ",
+                )
+                .unwrap();
+
+            let database = Database::open(&legacy_path).unwrap();
+            assert!(sibling_redb.is_file());
+            assert!(database.get_file_by_path("/custom/wal.txt").unwrap().is_some());
+            assert!(database.get_file_by_path("/other/other.txt").unwrap().is_none());
+            drop(database);
+
+            let reopened = Database::open(&legacy_path).unwrap();
+            assert!(reopened.get_file_by_path("/custom/wal.txt").unwrap().is_some());
+        }
     }
 }

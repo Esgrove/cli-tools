@@ -127,9 +127,10 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let database = store::open_at(path)?;
+        let resolved = store::resolve_unified_database_paths(path, &[])?;
+        let database = store::open_at(&resolved.destination)?;
         #[cfg(feature = "legacy-sqlite-import")]
-        let legacy_paths = cli_tools_db::legacy_sqlite::legacy_candidates(path, &[store::LEGACY_DATABASE_FILENAME]);
+        let legacy_paths = resolved.legacy_sources;
         #[cfg(not(feature = "legacy-sqlite-import"))]
         let legacy_paths: Vec<PathBuf> = Vec::new();
         ensure_schema(&database, &legacy_paths)?;
@@ -155,9 +156,8 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if the path cannot be resolved or an existing database cannot be opened.
     pub fn open_read_only_default() -> Result<Option<Self>> {
-        Ok(store::open_read_only_default()?.map(|database| Self {
-            backend: DatabaseBackend::ReadOnly(database),
-        }))
+        let path = store::database_path()?;
+        Self::open_read_only_at(&path)
     }
 
     /// Open a `redb` database at `path` in read-only mode, returning `Ok(None)` if it does not exist.
@@ -165,7 +165,8 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        Ok(store::open_read_only_at(path)?.map(|database| Self {
+        let resolved = store::resolve_unified_database_paths(path, &[])?;
+        Ok(store::open_read_only_at(&resolved.destination)?.map(|database| Self {
             backend: DatabaseBackend::ReadOnly(database),
         }))
     }

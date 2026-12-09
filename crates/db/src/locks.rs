@@ -166,7 +166,13 @@ impl ActiveLockStore {
     /// # Errors
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(db_path: PathBuf, tool: impl Into<String>) -> Result<Self> {
-        let database = store::open_at(&db_path)?;
+        let resolved = store::resolve_unified_database_paths(&db_path, &[])?;
+        let destination = if resolved.destination == db_path {
+            db_path
+        } else {
+            resolved.destination
+        };
+        let database = store::open_at(&destination)?;
         ensure_schema(&database)?;
 
         let pid = std::process::id();
@@ -175,7 +181,7 @@ impl ActiveLockStore {
         let owner_id = format!("{hostname}:{pid}:{seq}");
 
         Ok(Self {
-            db_path,
+            db_path: destination,
             database: Arc::new(database),
             owner_id,
             tool: tool.into(),
@@ -475,10 +481,11 @@ pub fn ensure_schema(database: &Database) -> Result<()> {
 /// # Errors
 /// Returns an error if the database cannot be opened or updated.
 pub fn release_owner_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
-    if !db_path.is_file() {
+    let resolved = store::resolve_unified_database_paths(db_path, &[])?;
+    if !resolved.destination.is_file() {
         return Ok(0);
     }
-    let database = store::open_at(db_path)?;
+    let database = store::open_at(&resolved.destination)?;
     release_owner_in_database(&database, owner_id)
 }
 
@@ -489,7 +496,8 @@ pub fn release_owner_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
 #[must_use]
 pub fn is_path_locked_in_default_db(path: &Path) -> Option<LockInfo> {
     let db_path = store::database_path().ok()?;
-    let database = store::open_read_only_at(&db_path).ok()??;
+    let resolved = store::resolve_unified_database_paths(&db_path, &[]).ok()?;
+    let database = store::open_read_only_at(&resolved.destination).ok()??;
     let read_txn = database.begin_read().ok()?;
     let table = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE).ok()??;
     let key = normalize_lock_path(path);

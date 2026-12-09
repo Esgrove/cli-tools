@@ -36,7 +36,6 @@ const PENDING_COMPONENT: &str = "vconvert_pending";
 /// Current schema version for `pending_files`.
 const PENDING_SCHEMA_VERSION: u64 = 1;
 /// Legacy database filename imported on first migration into `cli-tools.redb`.
-#[cfg(feature = "legacy-sqlite-import")]
 const LEGACY_VCONVERT_DB: &str = "vconvert.db";
 
 /// Metadata table storing monotonic counters for `pending_files`.
@@ -237,15 +236,15 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let database = store::open_at(path)?;
+        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
+        let database = store::open_at(&resolved.destination)?;
         #[cfg(feature = "legacy-sqlite-import")]
-        let legacy_paths =
-            legacy_sqlite::legacy_candidates(path, &[store::LEGACY_DATABASE_FILENAME, LEGACY_VCONVERT_DB]);
+        let legacy_paths = resolved.legacy_sources;
         #[cfg(not(feature = "legacy-sqlite-import"))]
         let legacy_paths: Vec<PathBuf> = Vec::new();
         let instance = Self {
             backend: DatabaseBackend::ReadWrite(database),
-            db_path: Some(path.to_path_buf()),
+            db_path: Some(resolved.destination),
         };
         instance.initialize_with_legacy(&legacy_paths)?;
         Ok(instance)
@@ -279,12 +278,13 @@ impl Database {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(database) = store::open_read_only_at(path)? else {
+        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
+        let Some(database) = store::open_read_only_at(&resolved.destination)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             backend: DatabaseBackend::ReadOnly(database),
-            db_path: Some(path.to_path_buf()),
+            db_path: Some(resolved.destination),
         }))
     }
 
@@ -869,10 +869,11 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or updated.
     pub fn release_all_pending_claims_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
-        if !db_path.is_file() {
+        let resolved = store::resolve_unified_database_paths(db_path, &[LEGACY_VCONVERT_DB])?;
+        if !resolved.destination.is_file() {
             return Ok(0);
         }
-        let database = store::open_at(db_path)?;
+        let database = store::open_at(&resolved.destination)?;
         release_claims_in_database(&database, owner_id)
     }
 
