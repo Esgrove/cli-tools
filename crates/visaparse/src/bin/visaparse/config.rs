@@ -6,19 +6,21 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use cli_tools_visaparse::{CategoryRules, DEFAULT_FILTER_PREFIXES, NormalizationRules, ProcessingRules};
+use cli_tools_visaparse::{
+    CategoryRules, DEFAULT_FILTER_PREFIXES, DateFilter, NormalizationRules, ProcessingRules, StatementMonth,
+};
 use serde::Deserialize;
 
 use crate::VisaParseArgs;
 
-/// Default number of merchant totals to display in verbose output.
+/// Default number of merchant totals to display in terminal output.
 pub const DEFAULT_NUM_TOTALS: usize = 20;
 
 /// User configuration from the `[visaparse]` section of `cli-tools.toml`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VisaParseConfig {
-    /// How many merchant total sums to print with verbose output.
+    /// How many merchant total sums to print in terminal output.
     #[serde(default)]
     pub number: Option<usize>,
     /// Only print information without writing to file.
@@ -27,6 +29,12 @@ pub struct VisaParseConfig {
     /// Print verbose output.
     #[serde(default)]
     pub verbose: bool,
+    /// Also generate an interactive offline HTML report in default mode.
+    #[serde(default)]
+    pub html: bool,
+    /// Skip syncing parsed statements into `cli-tools.db`.
+    #[serde(default)]
+    pub no_db: bool,
     /// Disable Unicode bar charts and sparklines in terminal output.
     #[serde(default)]
     pub no_charts: bool,
@@ -47,7 +55,7 @@ pub struct VisaParseConfig {
     pub categories: BTreeMap<String, Vec<String>>,
 }
 
-/// Final resolved configuration combined from CLI arguments and user config.
+/// Final resolved configuration for the default `visaparse [PATH]` run.
 #[derive(Debug)]
 pub struct Config {
     /// Input path (file or directory).
@@ -56,10 +64,14 @@ pub struct Config {
     pub output_path: PathBuf,
     /// Only print information without writing to file.
     pub print: bool,
-    /// How many merchant total sums to print with verbose output.
+    /// How many merchant total sums to print in terminal output.
     pub number: usize,
     /// Print verbose output.
     pub verbose: bool,
+    /// Also generate an interactive offline HTML report.
+    pub html: bool,
+    /// Skip syncing parsed statements into `cli-tools.db`.
+    pub no_db: bool,
     /// Disable Unicode bar charts and sparklines in terminal output.
     pub no_charts: bool,
     /// Normalization, categorization, and DJ filtering rules.
@@ -107,6 +119,12 @@ impl VisaParseConfig {
             filter_prefixes,
         }
     }
+
+    /// Resolve effective merchant display count from an optional CLI flag and this config.
+    #[must_use]
+    pub fn resolve_number(&self, cli_number: Option<usize>) -> usize {
+        cli_number.or(self.number).unwrap_or(DEFAULT_NUM_TOTALS)
+    }
 }
 
 impl Config {
@@ -128,8 +146,10 @@ impl Config {
 
         let print = args.print || user_config.print;
         let verbose = args.verbose || user_config.verbose;
+        let html = args.html || user_config.html;
+        let no_db = args.no_db || user_config.no_db;
         let no_charts = args.no_charts || user_config.no_charts;
-        let number = args.number.or(user_config.number).unwrap_or(DEFAULT_NUM_TOTALS);
+        let number = user_config.resolve_number(args.number);
         let rules = user_config.processing_rules();
 
         Ok(Self {
@@ -138,10 +158,35 @@ impl Config {
             print,
             number,
             verbose,
+            html,
+            no_db,
             no_charts,
             rules,
         })
     }
+}
+
+/// Build a `DateFilter` from CLI year, month-range, category, and merchant arguments.
+///
+/// # Errors
+/// Returns an error if `--from` or `--to` cannot be parsed as `YYYY-MM`.
+pub fn build_date_filter(
+    years: &[i32],
+    all_years: bool,
+    from: Option<&str>,
+    to: Option<&str>,
+    categories: &[String],
+    merchant: Option<&str>,
+) -> Result<DateFilter> {
+    let parsed_from = from.map(StatementMonth::parse_year_month).transpose()?;
+    let parsed_to = to.map(StatementMonth::parse_year_month).transpose()?;
+    Ok(DateFilter {
+        years: if all_years { Vec::new() } else { years.to_vec() },
+        from: parsed_from,
+        to: parsed_to,
+        categories: categories.to_vec(),
+        merchant_query: merchant.map(ToOwned::to_owned),
+    })
 }
 
 #[cfg(test)]
@@ -149,12 +194,15 @@ mod test_visa_parse_config {
     use super::*;
 
     #[test]
-    fn parses_visaparse_section_including_custom_rules() {
+    fn parses_visaparse_section_including_custom_rules_and_flags() {
         let toml = r#"
 [visaparse]
 number = 50
 print = true
 verbose = true
+html = true
+no_db = true
+no_charts = true
 filter_prefixes = ["wolt", "Alko"]
 replace_pairs = [["HELSINKI", ""]]
 replace_contains = [["LOCAL CAFE", "CAFE"]]
@@ -167,6 +215,9 @@ Studio = ["BANDCAMP", "THOMANN"]
         assert_eq!(config.number, Some(50));
         assert!(config.print);
         assert!(config.verbose);
+        assert!(config.html);
+        assert!(config.no_db);
+        assert!(config.no_charts);
         let rules = config.processing_rules();
         assert_eq!(rules.filter_prefixes, vec!["WOLT", "ALKO"]);
         assert_eq!(rules.normalization.normalize("Osto Local Cafe 1"), "CAFE");
@@ -179,6 +230,7 @@ Studio = ["BANDCAMP", "THOMANN"]
             number: Some(50),
             print: false,
             verbose: true,
+            html: true,
             ..VisaParseConfig::default()
         };
         let args = VisaParseArgs {
@@ -187,6 +239,8 @@ Studio = ["BANDCAMP", "THOMANN"]
             output: None,
             print: true,
             number: Some(10),
+            html: false,
+            no_db: true,
             no_charts: false,
             verbose: false,
         };
@@ -194,5 +248,28 @@ Studio = ["BANDCAMP", "THOMANN"]
         assert_eq!(config.number, 10);
         assert!(config.print);
         assert!(config.verbose);
+        assert!(config.html);
+        assert!(config.no_db);
+    }
+
+    #[test]
+    fn builds_date_filter_and_rejects_invalid_month() {
+        let filter = build_date_filter(
+            &[2024, 2025],
+            false,
+            Some("2024-03"),
+            Some("2025-06"),
+            &["Groceries".to_string()],
+            Some("K-MARKET"),
+        )
+        .unwrap();
+        assert_eq!(filter.years, vec![2024, 2025]);
+        assert_eq!(filter.from, Some(StatementMonth { year: 2024, month: 3 }));
+        assert_eq!(filter.to, Some(StatementMonth { year: 2025, month: 6 }));
+
+        let all_years = build_date_filter(&[2024], true, None, None, &[], None).unwrap();
+        assert_eq!(all_years.years, [] as [i32; 0]);
+
+        assert!(build_date_filter(&[], false, Some("2024-99"), None, &[], None).is_err());
     }
 }
