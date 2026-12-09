@@ -3,14 +3,28 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
 use jiff::civil::Date;
+use regex::Regex;
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
 
 /// Fallback category label for merchants that do not match any configured rule.
 pub const UNCATEGORIZED: &str = "Other";
+
+/// Unified regex matching a trailing signed currency amount with optional space-grouped thousands.
+///
+/// Accepts ASCII `-`, Unicode minus `−` (`U+2212`), and `+`, decimal comma or dot,
+/// and ASCII space, NBSP (`U+00A0`), NNBSP (`U+202F`), thin space (`U+2009`), or figure space (`U+2007`)
+/// as thousands grouping separators.
+static RE_TRAILING_SIGNED_AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:(?P<before>\S.*?)\s+)?(?P<sum>[+\-\u{2212}]?(?:\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009}\u{2007}]\d{3})+|\d+)[,.]\d+)\s*$",
+    )
+    .expect("valid trailing signed amount pattern")
+});
 
 /// Year and month identifying a statement period or filter boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -364,9 +378,23 @@ pub fn cents_to_euros(cents: i64) -> f64 {
     cents as f64 / 100.0
 }
 
+/// Split `input` into `(prefix, trailing_amount)` using the unified signed currency amount grammar.
+///
+/// Matches optional leading sign (`-`, `−`, or `+`), space-grouped thousands
+/// (ASCII space, NBSP, NNBSP, thin space, or figure space), and comma or dot decimal fractions.
+/// Returns `None` if `input` does not end with a decimal currency amount.
+#[must_use]
+pub fn extract_trailing_signed_amount(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim();
+    let captures = RE_TRAILING_SIGNED_AMOUNT.captures(trimmed)?;
+    let sum = captures.name("sum")?.as_str().trim();
+    let before = captures.name("before").map_or("", |group| group.as_str().trim());
+    Some((before, sum))
+}
+
 /// Parse a Finnish currency string into exact signed integer cents without floating-point drift.
 ///
-/// Accepts space-grouped thousands (ASCII space, no-break space, narrow no-break space),
+/// Accepts space-grouped thousands (ASCII space, no-break space, narrow no-break space, thin space, figure space),
 /// leading sign (`-`, `−`, or `+`), integer amounts without decimals,
 /// and comma or dot decimal separators. Fractional digits beyond cents are rounded half away from zero.
 ///
@@ -376,7 +404,7 @@ pub fn parse_sum_cents(value: &str) -> Result<i64> {
     let cleaned: String = value
         .trim()
         .chars()
-        .filter(|character| !matches!(character, ' ' | '\u{00a0}' | '\u{202f}'))
+        .filter(|character| !is_thousands_group_space(*character))
         .collect();
     if cleaned.is_empty() {
         bail!("Failed to parse empty sum value");
@@ -489,6 +517,11 @@ fn format_cents_with_separator(cents: i64, separator: char) -> String {
     }
 }
 
+/// Return whether `character` is a supported thousands-grouping whitespace character.
+const fn is_thousands_group_space(character: char) -> bool {
+    matches!(character, ' ' | '\u{00a0}' | '\u{202f}' | '\u{2009}' | '\u{2007}')
+}
+
 /// Insert ASCII spaces between groups of three digits from the right.
 fn group_thousands(digits: &str) -> String {
     let len = digits.len();
@@ -539,8 +572,41 @@ mod test_parse_sum_cents {
         assert_eq!(parse_sum_cents("12,5").unwrap(), 1_250);
         assert_eq!(parse_sum_cents("-123,45").unwrap(), -12_345);
         assert_eq!(parse_sum_cents("-0,05").unwrap(), -5);
+        assert_eq!(parse_sum_cents("\u{2212}25,50").unwrap(), -2_550);
+        assert_eq!(parse_sum_cents("\u{2212}1 234,56").unwrap(), -123_456);
+        assert_eq!(parse_sum_cents("\u{2212}1\u{00a0}234,56").unwrap(), -123_456);
+        assert_eq!(parse_sum_cents("\u{2212}1\u{202f}234,56").unwrap(), -123_456);
+        assert_eq!(parse_sum_cents("\u{2212}1\u{2009}234.56").unwrap(), -123_456);
+        assert_eq!(parse_sum_cents("\u{2212}1\u{2007}234,56").unwrap(), -123_456);
+        assert_eq!(parse_sum_cents("+1 234,56").unwrap(), 123_456);
         assert_eq!(parse_sum_cents("1,234567").unwrap(), 123);
         assert_eq!(parse_sum_cents("1,235").unwrap(), 124);
+    }
+
+    #[test]
+    fn extracts_trailing_signed_amounts_without_absorbing_sign_or_thousands_group() {
+        assert_eq!(
+            extract_trailing_signed_amount("Hyvitys MERCHANT \u{2212}25,50"),
+            Some(("Hyvitys MERCHANT", "\u{2212}25,50"))
+        );
+        assert_eq!(
+            extract_trailing_signed_amount("Hyvitys MERCHANT \u{2212}1 234,56"),
+            Some(("Hyvitys MERCHANT", "\u{2212}1 234,56"))
+        );
+        for space in [' ', '\u{00a0}', '\u{202f}', '\u{2009}', '\u{2007}'] {
+            let line = format!("KAIKKI TAPAHTUMAT YHTEENSÄ  \u{2212}1{space}234,56");
+            let (before, amount) = extract_trailing_signed_amount(&line).expect("should match summary total");
+            assert_eq!(before, "KAIKKI TAPAHTUMAT YHTEENSÄ");
+            assert_eq!(parse_sum_cents(amount).unwrap(), -123_456);
+        }
+        assert_eq!(
+            extract_trailing_signed_amount("Hyvitys STORE \u{2212}1 234.56"),
+            Some(("Hyvitys STORE", "\u{2212}1 234.56"))
+        );
+        assert_eq!(
+            extract_trailing_signed_amount("Osto STORE +1 234,56"),
+            Some(("Osto STORE", "+1 234,56"))
+        );
     }
 
     #[test]

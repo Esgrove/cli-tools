@@ -12,7 +12,8 @@ use walkdir::WalkDir;
 
 use crate::rules::ProcessingRules;
 use crate::types::{
-    MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem, parse_sum_cents,
+    MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem,
+    extract_trailing_signed_amount, parse_sum_cents,
 };
 use crate::xml::read_xml_file;
 
@@ -21,11 +22,6 @@ static RE_SEPARATORS: LazyLock<Regex> =
 
 static RE_WHITESPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s{2,}").expect("Failed to create regex pattern for whitespace"));
-
-static RE_TRAILING_SUM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?P<before>\S.*?)\s+)??(?P<sum>-?(?:\d{1,3}(?:[ \u{00a0}\u{202f}]\d{3})+|\d+),\d+)$")
-        .expect("Failed to create regex pattern for trailing sum")
-});
 
 /// Result of deduplicating parsed statements by their BLAKE3 `content_hash`.
 #[derive(Debug, Clone, Default)]
@@ -320,11 +316,8 @@ fn split_item_text(input: &str) -> (String, String, String) {
 /// then falling back to the last double space or last whitespace.
 fn split_from_last_whitespaces(input: &str) -> (&str, &str) {
     let trimmed = input.trim();
-    if let Some(captures) = RE_TRAILING_SUM.captures(trimmed)
-        && let Some(sum) = captures.name("sum")
-    {
-        let before = captures.name("before").map_or("", |group| group.as_str().trim());
-        return (before, sum.as_str().trim());
+    if let Some((before, sum)) = extract_trailing_signed_amount(trimmed) {
+        return (before, sum);
     }
     if let Some((before, after)) = trimmed.rsplit_once("  ") {
         (before.trim(), after.trim())
@@ -663,5 +656,68 @@ mod test_reconciliation_and_parsing {
         // Legitimate duplicate rows within one statement are both preserved.
         assert_eq!(dedup.statements[1].items.len(), 2);
         assert_eq!(dedup.statements[1].metadata.parsed_total_cents, 1_000);
+    }
+
+    #[test]
+    fn parses_unicode_minus_grouped_rows_and_reconciles_negative_summary_totals() {
+        let tree = TempTree::new();
+        let rules = ProcessingRules::default();
+
+        for (label, space) in [
+            ("ascii", " "),
+            ("nbsp", "\u{00a0}"),
+            ("nnbsp", "\u{202f}"),
+            ("thin", "\u{2009}"),
+            ("figure", "\u{2007}"),
+        ] {
+            let xml = format!(
+                concat!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                    "<Finvoice>\n",
+                    "  <InvoiceDetails>\n",
+                    "    <InvoicingPeriodEndDate Format=\"CCYYMMDD\">20240229</InvoicingPeriodEndDate>\n",
+                    "  </InvoiceDetails>\n",
+                    "  <SpecificationDetails>\n",
+                    "    <SpecificationFreeText>05.02. Hyvitys FINNAIR REFUND  \u{2212}25,50</SpecificationFreeText>\n",
+                    "    <SpecificationFreeText>06.02. Hyvitys HOTEL REFUND \u{2212}1{space}234,56</SpecificationFreeText>\n",
+                    "    <SpecificationFreeText>07.02. Hyvitys DOT REFUND \u{2212}1{space}000.00</SpecificationFreeText>\n",
+                    "    <SpecificationFreeText>KAIKKI TAPAHTUMAT YHTEENSÄ  \u{2212}2{space}260,06</SpecificationFreeText>\n",
+                    "  </SpecificationDetails>\n",
+                    "</Finvoice>\n",
+                ),
+                space = space,
+            );
+            let path = tree.file_with(&format!("refunds_{label}.xml"), xml);
+            let statement = parse_statement_file(&path, &rules).unwrap();
+
+            assert_eq!(statement.items.len(), 3, "variant {label}");
+            assert_eq!(statement.items[0].raw_name, "Hyvitys FINNAIR REFUND", "variant {label}");
+            assert_eq!(statement.items[0].name, "FINNAIR", "variant {label}");
+            assert_eq!(statement.items[0].sum_cents, -2_550, "variant {label}");
+            assert_eq!(statement.items[1].raw_name, "Hyvitys HOTEL REFUND", "variant {label}");
+            assert_eq!(statement.items[1].name, "HYVITYS HOTEL REFUND", "variant {label}");
+            assert_eq!(statement.items[1].sum_cents, -123_456, "variant {label}");
+            assert_eq!(statement.items[2].raw_name, "Hyvitys DOT REFUND", "variant {label}");
+            assert_eq!(statement.items[2].name, "HYVITYS DOT REFUND", "variant {label}");
+            assert_eq!(statement.items[2].sum_cents, -100_000, "variant {label}");
+
+            assert_eq!(statement.metadata.parsed_total_cents, -226_006, "variant {label}");
+            assert_eq!(
+                statement.metadata.declared_total_cents,
+                Some(-226_006),
+                "variant {label}"
+            );
+            assert_eq!(
+                check_reconciliation(&[statement.metadata]),
+                Vec::new(),
+                "variant {label}"
+            );
+
+            // Persisting to redb keeps the exact negative amounts.
+            let mut db = crate::database::VisaDatabase::open_in_memory().unwrap();
+            db.sync_files(&[path], &rules, false).unwrap();
+            let stored = db.query_items(&crate::types::DateFilter::default(), &rules).unwrap();
+            assert_eq!(stored.iter().map(|item| item.sum_cents).sum::<i64>(), -226_006);
+        }
     }
 }
