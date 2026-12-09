@@ -44,8 +44,8 @@ use windows::Win32::System::Pipes::{
 };
 
 use filefind_common::{
-    AnalyticsQuery, DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery,
-    DirectoryRollup, IndexAnalytics, MemoryIndex, VolumeStatsEntry, get_ipc_path,
+    AnalyticsQuery, Config, DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery,
+    DirectoryRollup, IndexAnalytics, IndexUpdater, MemoryIndex, VolumeStatsEntry, get_ipc_path, index_queue,
 };
 
 /// Atomic wrapper for daemon state.
@@ -71,6 +71,12 @@ pub struct IpcServerState {
     pub memory_index: Arc<RwLock<MemoryIndex>>,
     /// Lazy generation-keyed analytics and directory rollup cache shared across IPC web queries.
     analytics_cache: AnalyticsCache,
+    /// Strictly monotonic generation counter stamped onto every published snapshot and delta.
+    published_generation: AtomicU64,
+    /// Durable database revision reflected by the currently published [`MemoryIndex`].
+    published_revision: AtomicU64,
+    /// Optional live database context attached once the daemon opens `filefind.redb`.
+    sync_context: RwLock<Option<LiveSyncContext>>,
 }
 
 /// Bridge exposing daemon control actions to an embedded `filefind-web` server.
@@ -95,6 +101,16 @@ pub struct IpcServer {
     shutdown: Arc<AtomicBool>,
     /// Custom pipe/socket path. When `None`, uses the default from [`get_ipc_path`].
     pipe_path: Option<PathBuf>,
+}
+
+/// Live database handle and user configuration used by [`IpcServerState`] to drain queued changes
+/// and publish newer committed database revisions before answering read queries.
+#[derive(Clone)]
+struct LiveSyncContext {
+    /// Shared handle to the daemon's `filefind.redb` database.
+    database: Arc<Database>,
+    /// User configuration used when draining queued external path changes.
+    config: Config,
 }
 
 /// Bound Unix domain socket paired with the exclusive lock file that owns it for the daemon lifetime.
@@ -191,7 +207,26 @@ impl IpcServerState {
             start_time: Instant::now(),
             memory_index: Arc::new(RwLock::new(MemoryIndex::new())),
             analytics_cache: AnalyticsCache::new(),
+            published_generation: AtomicU64::new(0),
+            published_revision: AtomicU64::new(0),
+            sync_context: RwLock::new(None),
         }
+    }
+
+    /// Attach the live database handle and user configuration so read requests can verify freshness.
+    pub fn attach_database(&self, database: Arc<Database>, config: Config) {
+        let mut guard = self
+            .sync_context
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(LiveSyncContext { database, config });
+    }
+
+    /// Return the durable database revision currently reflected by the published in-memory index.
+    #[cfg(test)]
+    #[must_use]
+    pub fn published_revision(&self) -> u64 {
+        self.published_revision.load(Ordering::Acquire)
     }
 
     /// Get the current daemon status.
@@ -237,35 +272,143 @@ impl IpcServerState {
         self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
     }
 
-    /// Reload the in-memory index from `database` without blocking readers during the read pass,
-    /// then swap it in under a brief write lock and refresh the status counters.
+    /// Install `fresh` as the published in-memory index unless a newer durable revision is already published.
     ///
-    /// # Errors
-    /// Returns an error if reading from `database` fails.
-    pub fn reload_memory_index(&self, database: &Database) -> Result<()> {
-        let fresh = MemoryIndex::load_from_database(database)?;
-        let stats = fresh.get_stats();
-        {
+    /// Stamps a strictly monotonic generation so derived analytics and directory rollups always invalidate
+    /// when a new snapshot is published. Returns `true` when `fresh` was installed.
+    pub fn publish_snapshot(&self, mut fresh: MemoryIndex) -> bool {
+        let stats = {
             let mut guard = self
                 .memory_index
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let fresh_revision = fresh.durable_revision();
+            if fresh_revision < guard.durable_revision() {
+                return false;
+            }
+            let next_generation = self
+                .published_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            fresh.set_generation(next_generation);
+            let stats = fresh.get_stats();
             *guard = fresh;
-        }
+            drop(guard);
+            self.published_revision.store(fresh_revision, Ordering::Release);
+            stats
+        };
         self.indexed_files.store(stats.total_files, Ordering::Relaxed);
         self.indexed_directories
             .store(stats.total_directories, Ordering::Relaxed);
         self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
+        true
+    }
+
+    /// Reload the in-memory index from `database` without blocking readers during the read pass,
+    /// then publish it atomically if its durable revision is not older than the published revision.
+    ///
+    /// # Errors
+    /// Returns an error if reading from `database` fails.
+    pub fn reload_memory_index(&self, database: &Database) -> Result<bool> {
+        let fresh = MemoryIndex::load_from_database(database)?;
+        Ok(self.publish_snapshot(fresh))
+    }
+
+    /// Reload and publish a fresh snapshot only if `database` holds a newer durable revision.
+    ///
+    /// On warm steady-state reads this performs one lightweight metadata lookup with no full reload.
+    ///
+    /// # Errors
+    /// Returns an error if checking the revision or reloading from `database` fails.
+    pub fn sync_if_stale(&self, database: &Database) -> Result<bool> {
+        let durable_revision = database.index_revision()?;
+        if durable_revision > self.published_revision.load(Ordering::Acquire) {
+            self.reload_memory_index(database)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Publish an in-place delta when `database` advanced by exactly one revision from the published snapshot,
+    /// otherwise reload a single consistent snapshot from `database`.
+    ///
+    /// # Errors
+    /// Returns an error if reading the database revision or falling back to a full reload fails.
+    pub fn publish_delta_or_reload(
+        &self,
+        database: &Database,
+        apply_delta: impl FnOnce(&mut MemoryIndex),
+    ) -> Result<()> {
+        let durable_revision = database.index_revision()?;
+        let applied_in_place = {
+            let mut guard = self
+                .memory_index
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_revision = guard.durable_revision();
+            if durable_revision == current_revision {
+                true
+            } else if durable_revision == current_revision.saturating_add(1) {
+                apply_delta(&mut guard);
+                let next_generation = self
+                    .published_generation
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1);
+                guard.set_generation(next_generation);
+                guard.set_durable_revision(durable_revision);
+                let stats = guard.get_stats();
+                drop(guard);
+                self.published_revision.store(durable_revision, Ordering::Release);
+                self.indexed_files.store(stats.total_files, Ordering::Relaxed);
+                self.indexed_directories
+                    .store(stats.total_directories, Ordering::Relaxed);
+                self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
+                true
+            } else {
+                drop(guard);
+                false
+            }
+        };
+
+        if !applied_in_place {
+            let _ = self.reload_memory_index(database)?;
+        }
         Ok(())
     }
 
-    /// Run a closure with exclusive write access to the in-memory index.
-    pub fn with_memory_index_mut<R>(&self, operation: impl FnOnce(&mut MemoryIndex) -> R) -> R {
-        let mut guard = self
-            .memory_index
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        operation(&mut guard)
+    /// Ensure any queued external path changes and newer committed database revisions are published
+    /// before answering a read query.
+    pub fn ensure_published_for_read(&self) {
+        let context = self
+            .sync_context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(context) = context else {
+            return;
+        };
+
+        match index_queue::pending_count(&context.database) {
+            Ok(0) => {
+                self.pending_changes.store(0, Ordering::Relaxed);
+            }
+            Ok(count) => {
+                self.pending_changes.store(count, Ordering::Relaxed);
+                if let Ok(Some(updater)) = IndexUpdater::open_with_config(&context.config) {
+                    let _ = index_queue::drain_pending(&updater);
+                }
+                if let Ok(remaining) = index_queue::pending_count(&context.database) {
+                    self.pending_changes.store(remaining, Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                warn!("Failed to check queued index changes before read: {error:#}");
+            }
+        }
+
+        if let Err(error) = self.sync_if_stale(&context.database) {
+            warn!("Failed to synchronize published index snapshot before read: {error:#}");
+        }
     }
 }
 
@@ -317,9 +460,14 @@ impl DaemonControl for EmbeddedDaemonControl {
     }
 
     fn drain_pending_queue(&self) -> Result<()> {
+        self.state.ensure_published_for_read();
         self.command_sender
             .try_send(IpcToDaemon::DrainPendingQueue)
             .context("Failed to queue pending-change drain command")
+    }
+
+    fn sync_before_read(&self) {
+        self.state.ensure_published_for_read();
     }
 }
 
@@ -624,7 +772,10 @@ impl IpcServer {
     fn handle_command_sync(&self, command: DaemonCommand) -> DaemonResponse {
         match command {
             DaemonCommand::Ping => DaemonResponse::Pong,
-            DaemonCommand::GetStatus => DaemonResponse::Status(self.state.get_status()),
+            DaemonCommand::GetStatus => {
+                self.state.ensure_published_for_read();
+                DaemonResponse::Status(self.state.get_status())
+            }
             DaemonCommand::Stop => self.forward_control_command(IpcToDaemon::Stop, "stop"),
             DaemonCommand::Rescan => self.forward_control_command(IpcToDaemon::Rescan, "rescan"),
             DaemonCommand::Pause => {
@@ -643,10 +794,12 @@ impl IpcServer {
             }
             DaemonCommand::Prune => self.forward_control_command(IpcToDaemon::Prune, "prune"),
             DaemonCommand::DrainPendingQueue => {
+                self.state.ensure_published_for_read();
                 self.forward_control_command(IpcToDaemon::DrainPendingQueue, "drain pending queue")
             }
             DaemonCommand::Search(query) => {
                 debug!("Received search query: {:?}", query);
+                self.state.ensure_published_for_read();
                 let index = self
                     .state
                     .memory_index
@@ -659,6 +812,7 @@ impl IpcServer {
             }
             DaemonCommand::FindDuplicates(query) => {
                 debug!("Received duplicate search query: {:?}", query);
+                self.state.ensure_published_for_read();
                 let index = self
                     .state
                     .memory_index
@@ -667,6 +821,7 @@ impl IpcServer {
                 DaemonResponse::DuplicateGroups(index.execute_duplicates(&query))
             }
             DaemonCommand::GetIndexStats => {
+                self.state.ensure_published_for_read();
                 let index = self
                     .state
                     .memory_index
@@ -675,6 +830,7 @@ impl IpcServer {
                 DaemonResponse::IndexStats(index.get_stats())
             }
             DaemonCommand::GetVolumes => {
+                self.state.ensure_published_for_read();
                 let index = self
                     .state
                     .memory_index
@@ -682,8 +838,12 @@ impl IpcServer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 DaemonResponse::Volumes(index.get_all_volumes())
             }
-            DaemonCommand::GetVolumeStats { volume_id } => self.handle_volume_stats_request(volume_id),
+            DaemonCommand::GetVolumeStats { volume_id } => {
+                self.state.ensure_published_for_read();
+                self.handle_volume_stats_request(volume_id)
+            }
             DaemonCommand::GetIndexGeneration => {
+                self.state.ensure_published_for_read();
                 let generation = self
                     .state
                     .memory_index
@@ -692,9 +852,18 @@ impl IpcServer {
                     .generation();
                 DaemonResponse::IndexGeneration(generation)
             }
-            DaemonCommand::WebSearch(filter) => self.handle_web_search_request(&filter),
-            DaemonCommand::GetAnalytics(query) => self.handle_analytics_request(&query),
-            DaemonCommand::ListDirectory(query) => self.handle_list_directory_request(&query),
+            DaemonCommand::WebSearch(filter) => {
+                self.state.ensure_published_for_read();
+                self.handle_web_search_request(&filter)
+            }
+            DaemonCommand::GetAnalytics(query) => {
+                self.state.ensure_published_for_read();
+                self.handle_analytics_request(&query)
+            }
+            DaemonCommand::ListDirectory(query) => {
+                self.state.ensure_published_for_read();
+                self.handle_list_directory_request(&query)
+            }
         }
     }
 
@@ -729,15 +898,33 @@ impl IpcServer {
         DaemonResponse::Analytics(Box::new((*analytics).clone()))
     }
 
-    /// Answer a `ListDirectory` IPC request using the lazy generation-keyed directory rollup.
+    /// Answer a `ListDirectory` IPC request using one consistent snapshot and directory rollup.
     fn handle_list_directory_request(&self, query: &DirectoryListQuery) -> DaemonResponse {
         debug!("Received list directory request: {query:?}");
-        let (rollup, _) = self.cached_analytics(query.volume_id, None);
         let index = self
             .state
             .memory_index
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = index.generation();
+        let rollup = if let Some((cached_rollup, _)) =
+            self.state.analytics_cache.get_in_process(query.volume_id, generation)
+        {
+            cached_rollup
+        } else {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX));
+            let computed_rollup = Arc::new(index.compute_directory_rollup(query.volume_id));
+            let analytics = Arc::new(index.compute_analytics_with_rollup(query.volume_id, now_unix, &computed_rollup));
+            self.state.analytics_cache.insert_in_process(
+                query.volume_id,
+                generation,
+                Arc::clone(&computed_rollup),
+                analytics,
+            );
+            computed_rollup
+        };
         let listing = index.list_directory_with_rollup(query, &rollup);
         drop(index);
         DaemonResponse::DirectoryListing(listing)
@@ -2715,5 +2902,210 @@ mod test_ipc_queries {
             let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe_path);
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+#[cfg(test)]
+mod test_published_revisions {
+    use cli_tools_common::PathChange;
+    use filefind_common::{FileEntry, IndexedVolume, SearchMode, SearchQuery, VolumeType};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn ipc_reads_immediately_publish_queued_changes_external_drains_and_paused_explorer_growth() {
+        let temp_dir = TempDir::new().unwrap();
+        let root_dir = temp_dir.path().join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = temp_dir.path().join("filefind.redb");
+
+        let mut config = Config::default();
+        config.daemon.database_path = Some(db_path.clone());
+        config.daemon.paths = vec![root_dir.to_string_lossy().to_string()];
+
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "PUB-VOL".into(),
+                root_dir.to_string_lossy().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let old_file = root_dir.join("clip_1.txt");
+        let new_file = root_dir.join("clip.txt");
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "clip_1.txt".into(),
+                old_file.to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+
+        let state = Arc::new(IpcServerState::new());
+        state.attach_database(Arc::clone(&database), config);
+        assert!(state.reload_memory_index(&database).unwrap());
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, _receiver) = mpsc::channel(32);
+        let server = IpcServer::new(Arc::clone(&state), sender, shutdown);
+
+        // Prime analytics and explorer caches while monitoring is paused (1 file).
+        state.is_paused.store(true, Ordering::Relaxed);
+        let initial_analytics = match server.handle_command_sync(DaemonCommand::GetAnalytics(AnalyticsQuery {
+            volume_id: None,
+            now_unix: 1_750_000_000,
+        })) {
+            DaemonResponse::Analytics(analytics) => analytics,
+            other => panic!("expected Analytics response, got {other:?}"),
+        };
+        assert_eq!(initial_analytics.total_files, 1);
+
+        let initial_listing = match server.handle_command_sync(DaemonCommand::ListDirectory(DirectoryListQuery {
+            volume_id: Some(volume_id),
+            path: Some(root_dir.to_string_lossy().to_string()),
+            ..DirectoryListQuery::default()
+        })) {
+            DaemonResponse::DirectoryListing(listing) => listing,
+            other => panic!("expected DirectoryListing response, got {other:?}"),
+        };
+        assert_eq!(initial_listing.total_files, 1);
+
+        // 1) Simulate rxrename queueing a rename, then immediately run an IPC search (no daemon tick!).
+        index_queue::enqueue(&database, &[PathChange::moved_file(&old_file, &new_file)], false).unwrap();
+        let search_response = server.handle_command_sync(DaemonCommand::Search(SearchQuery {
+            patterns: vec!["clip.txt".into()],
+            mode: SearchMode::ExactName,
+            case_sensitive: false,
+            match_all: true,
+            limit: 10,
+        }));
+        match search_response {
+            DaemonResponse::SearchResults(results) => {
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].name, "clip.txt");
+            }
+            other => panic!("expected SearchResults response, got {other:?}"),
+        }
+
+        // 2) External reader/writer commits a second file while monitoring is still paused.
+        let second_file = root_dir.join("second.txt");
+        let external_handle = Database::open(&db_path).unwrap();
+        external_handle
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "second.txt".into(),
+                second_file.to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+
+        // Primed explorer and analytics must immediately reflect 2 files even while paused.
+        let grown_analytics = match server.handle_command_sync(DaemonCommand::GetAnalytics(AnalyticsQuery {
+            volume_id: None,
+            now_unix: 1_750_000_000,
+        })) {
+            DaemonResponse::Analytics(analytics) => analytics,
+            other => panic!("expected Analytics response, got {other:?}"),
+        };
+        assert_eq!(grown_analytics.total_files, 2);
+        assert!(grown_analytics.generation > initial_analytics.generation);
+
+        let grown_listing = match server.handle_command_sync(DaemonCommand::ListDirectory(DirectoryListQuery {
+            volume_id: Some(volume_id),
+            path: Some(root_dir.to_string_lossy().to_string()),
+            ..DirectoryListQuery::default()
+        })) {
+            DaemonResponse::DirectoryListing(listing) => listing,
+            other => panic!("expected DirectoryListing response, got {other:?}"),
+        };
+        assert_eq!(grown_listing.total_files, 2);
+    }
+
+    #[test]
+    fn competing_stale_snapshot_is_rejected_and_revision_gap_reloads_instead_of_applying_delta() {
+        let temp_dir = TempDir::new().unwrap();
+        let root_dir = temp_dir.path().join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = temp_dir.path().join("filefind.redb");
+
+        let mut config = Config::default();
+        config.daemon.database_path = Some(db_path.clone());
+        config.daemon.paths = vec![root_dir.to_string_lossy().to_string()];
+
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "GAP-VOL".into(),
+                root_dir.to_string_lossy().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "first.txt".into(),
+                root_dir.join("first.txt").to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+
+        let state = Arc::new(IpcServerState::new());
+        state.attach_database(Arc::clone(&database), config);
+        assert!(state.reload_memory_index(&database).unwrap());
+
+        let external_handle = Database::open(&db_path).unwrap();
+        external_handle
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "second.txt".into(),
+                root_dir.join("second.txt").to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+        assert!(state.reload_memory_index(&database).unwrap());
+
+        // Competing stale reload must NEVER overwrite a newer published revision.
+        let mut stale_snapshot = MemoryIndex::new();
+        stale_snapshot.set_durable_revision(1);
+        assert!(!state.publish_snapshot(stale_snapshot));
+        assert_eq!(state.published_revision(), external_handle.index_revision().unwrap());
+
+        // Predecessor-checked delta: external gap > 1 reloads snapshot instead of applying delta.
+        external_handle
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "third.txt".into(),
+                root_dir.join("third.txt").to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+        external_handle
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "fourth.txt".into(),
+                root_dir.join("fourth.txt").to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+        let mut delta_ran = false;
+        state
+            .publish_delta_or_reload(&database, |_| {
+                delta_ran = true;
+            })
+            .unwrap();
+        assert!(
+            !delta_ran,
+            "gap > 1 must reload snapshot instead of applying delta to stale predecessor"
+        );
+        assert_eq!(
+            state
+                .memory_index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            4
+        );
     }
 }

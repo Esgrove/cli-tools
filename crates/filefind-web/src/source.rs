@@ -53,6 +53,9 @@ pub trait DaemonControl: Send + Sync {
     /// # Errors
     /// Returns an error if the daemon cannot accept the command.
     fn drain_pending_queue(&self) -> Result<()>;
+
+    /// Ensure any newly committed durable database revision is published before answering a read.
+    fn sync_before_read(&self) {}
 }
 
 /// Snapshot of daemon health, source mode, and queue state exposed by `/api/daemon/status` and SSE.
@@ -320,8 +323,16 @@ impl InProcessSource {
         }
     }
 
+    /// Synchronize the in-process index with any newly committed durable revision before a read.
+    fn sync_before_read(&self) {
+        if let Some(ref control) = self.daemon_control {
+            control.sync_before_read();
+        }
+    }
+
     /// Compute or fetch the generation-cached `(DirectoryRollup, IndexAnalytics)` pair.
     fn get_or_compute_bundle(&self, volume_id: Option<i64>) -> Result<(Arc<DirectoryRollup>, Arc<IndexAnalytics>)> {
+        self.sync_before_read();
         let index = self
             .memory_index
             .read()
@@ -336,6 +347,30 @@ impl InProcessSource {
         self.cache
             .insert_in_process(volume_id, generation, Arc::clone(&rollup), Arc::clone(&analytics));
         Ok((rollup, analytics))
+    }
+
+    /// Fetch a directory listing and its rollup from the exact same locked snapshot.
+    fn list_directory_consistent(&self, query: &DirectoryListQuery) -> Result<DirectoryListing> {
+        self.sync_before_read();
+        let index = self
+            .memory_index
+            .read()
+            .map_err(|_| anyhow::anyhow!("Memory index lock poisoned"))?;
+        let generation = index.generation();
+        let rollup = if let Some((cached_rollup, _)) = self.cache.get_in_process(query.volume_id, generation) {
+            cached_rollup
+        } else {
+            let computed_rollup = Arc::new(index.compute_directory_rollup(query.volume_id));
+            let analytics = Arc::new(index.compute_analytics_with_rollup(
+                query.volume_id,
+                current_unix_seconds(),
+                &computed_rollup,
+            ));
+            self.cache
+                .insert_in_process(query.volume_id, generation, Arc::clone(&computed_rollup), analytics);
+            computed_rollup
+        };
+        Ok(index.list_directory_with_rollup(query, &rollup))
     }
 
     /// Apply completed filesystem path changes to the local database and in-memory index.
@@ -476,6 +511,7 @@ impl WebDataSource {
                     }
                 },
                 |control| {
+                    control.sync_before_read();
                     let status = control.get_status();
                     DaemonStatusSnapshot {
                         daemon_connected: true,
@@ -530,6 +566,7 @@ impl WebDataSource {
     pub fn volumes_with_stats(&self) -> Result<Vec<VolumeOverviewRow>> {
         let (volumes, stats_by_volume) = match self {
             Self::InProcess(source) => {
+                source.sync_before_read();
                 let index = source
                     .memory_index
                     .read()
@@ -609,14 +646,7 @@ impl WebDataSource {
     /// Returns an error if querying the index or daemon fails.
     pub fn list_directory(&self, query: &DirectoryListQuery) -> Result<DirectoryListing> {
         match self {
-            Self::InProcess(source) => {
-                let (rollup, _) = source.get_or_compute_bundle(query.volume_id)?;
-                let index = source
-                    .memory_index
-                    .read()
-                    .map_err(|_| anyhow::anyhow!("Memory index lock poisoned"))?;
-                Ok(index.list_directory_with_rollup(query, &rollup))
-            }
+            Self::InProcess(source) => source.list_directory_consistent(query),
             Self::Ipc(source) => source.client.list_directory(query.clone()),
         }
     }
@@ -628,6 +658,7 @@ impl WebDataSource {
     pub fn search(&self, filter: &WebSearchFilter) -> Result<WebSearchPage> {
         match self {
             Self::InProcess(source) => {
+                source.sync_before_read();
                 let index = source
                     .memory_index
                     .read()
