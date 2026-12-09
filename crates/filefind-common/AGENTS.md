@@ -13,31 +13,38 @@ The other filefind crates have their own `AGENTS.md`:
 
 - `lib.rs` - Library root, re-exports, path classification, and drive mapping helpers
 - `config.rs` - User configuration file handling (`clap` and `logging` adapters are optional Cargo features)
-- `database.rs` - `SQLite` index database operations
+- `database.rs` - `redb` index database operations
 - `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem
-- `database/schema.rs` - Versioned index schema, migrated as the `filefind_index` component of `cli-tools-db`
-- `database/search.rs` - Name, exact name, glob, regex, and path searches
+- `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`,
+  with optional one-time read-only legacy `filefind.db` import
+- `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning
+- `memory_index.rs` - Compact arena-backed in-memory index with Rayon and SIMD parallel queries
 - `scope.rs` - Shared component-aware root ownership, `exclude`, `exclude_patterns`, hidden checks,
   the recycle bin and system folders that are always excluded,
   and UTF-8 path validation
-- `database/write_scope.rs` - Write transaction that nests as a savepoint inside an open transaction
+- `database/write_scope.rs` - Scoped write transaction for batching index reconciliation
 - `index_updates.rs` - `IndexUpdater`, which applies the moves
   and removals other tools report as `PathChange` with aliased-root resolution
 - `index_updates/root_resolver.rs` - Mapping changed paths to the stored roots,
   touching only the drives the change is on
 - `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
-- `ipc.rs` - Daemon IPC client and protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
+- `ipc.rs` - Daemon IPC client and 4-byte framed protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
 - `types.rs` - File entries, volumes, and file change events
 - `walk.rs` - Parallel directory walker behind the `walk` feature, with a replaceable `DirectoryReader`
 
 ## Database
 
-- `SQLite` stores the index, by default in `filefind/filefind.db` under the local data directory.
-- Files are keyed by their full path, with a unique index on `full_path` and a case-insensitive index on `name`.
-  Directories are ordinary rows with `is_directory` set.
+- `redb` (`ConcurrencyMode::MultiWriter`) stores the persistent index,
+  by default in `filefind/filefind.redb` under the local data directory.
+  On first creation with the default `legacy-sqlite-import` feature enabled,
+  an existing sibling `filefind.db` is imported once in read-only mode and left untouched as a backup.
+- Files are keyed by their full path in a B+tree (`files`),
+  enabling fast lexicographic prefix range scans for subtree deletes, rebases, and `reconcile_moved_directory`.
+  A secondary multimap (`files_by_mft`) maps `(volume_id, mft_reference)` to `full_path` for USN lookups.
+  Directories are ordinary entries with `is_directory` set.
 - Volume serial numbers identify drives, so a reconnected drive keeps its entries.
-- The schema version is recorded in `schema_migrations` through `cli_tools_db::sqlite::migrate_component`.
+- The schema version is recorded in `schema_versions` through `cli_tools_db::store`.
   Bump `INDEX_SCHEMA_VERSION` and add a migration step for every schema change.
 - `update_file_path()` updates a file's stored path after a move and clears its MFT reference.
 - `reconcile_moved_file()` moves a file entry and stores the file reference it has at its new path.
@@ -47,12 +54,18 @@ The other filefind crates have their own `AGENTS.md`:
 - `reconcile_moved_directory()` replaces stale destination rows,
   rebases a directory subtree (even without an indexed parent row), updates volume ownership,
   and preserves valid same-volume MFT references in one transaction.
-- The CLI and the daemon open the database directly. WAL mode lets the CLI write while the daemon runs.
-- Every connection gets a 512 MB page cache, which fills only as pages are used.
-  Scan writes into the seven file indexes run about four times faster than with a cache that keeps evicting them.
-- A clean scan drops the secondary file indexes with `drop_secondary_file_indexes()` while it rewrites the volumes,
-  and recreates them once with `create_secondary_file_indexes()`.
-  Every database open creates missing secondary indexes, so an interrupted scan never leaves them dropped.
+- `MultiWriter` lets `filefindd`, `filefind`, and external tools share `filefind.redb` safely across processes.
+- A clean scan drops the secondary MFT index with `drop_secondary_file_indexes()` while it rewrites the volumes,
+  and recreates it once with `create_secondary_file_indexes()`.
+  Every database open rebuilds missing secondary indexes, so an interrupted scan never leaves them dropped.
+
+## In-memory index
+
+- `MemoryIndex` loads all volumes and file entries from `filefind.redb` into contiguous UTF-8 arenas
+  (`names`, `lower_names`, `full_paths`, `lower_full_paths`) and fixed-size `CompactEntry` records.
+- Searches and duplicate grouping scan `MemoryIndex` in parallel using `rayon` and `cli_tools_common::simd`.
+- `filefindd` holds `Arc<RwLock<MemoryIndex>>`, keeping it synchronized with every persisted scan,
+  USN, watcher, prune, and queued change mutation while answering concurrent IPC queries from `filefind`.
 
 ## Directory walking
 
@@ -65,9 +78,11 @@ The other filefind crates have their own `AGENTS.md`:
 
 - Named pipes on Windows (`\\.\pipe\filefind-daemon`),
   private per-user Unix domain sockets on macOS and Linux (`FILEFIND_IPC_PATH` overrides the path).
-- Postcard serialized commands and responses, framed with a two byte length prefix.
-- Commands: stop, status, rescan, pause, resume, ping, and prune.
-- The client in `ipc.rs` is used by the tray app and daemon CLI subcommands.
+- Postcard serialized commands and responses, framed with a four byte big-endian length prefix
+  (64 KiB max request, 64 MiB max response).
+- Commands: stop, status, rescan, pause, resume, ping, prune, search, find duplicates,
+  index stats, volumes, and volume stats.
+- The client in `ipc.rs` is used by `filefind`, the tray app, and daemon CLI subcommands.
   The server lives in `crates/filefind-daemon/src/ipc_server.rs`
   and holds an exclusive lock file for the daemon lifetime on Unix.
   On Windows it creates the first pipe instance exclusively, so a second daemon fails to start.
@@ -108,21 +123,22 @@ and queue them with `enqueue_default` at the end of a run, printing the warnings
 Queuing never creates the database and does no file system work,
 so a tool finishes without waiting on the index.
 
-- The `pending_path_changes` table of schema version 2 holds the queue.
+- The `pending_path_changes` table holds the queue.
   Paths are stored as absolute UTF-8 strings, grouped in batches applied in order.
   A simultaneous batch, such as the file swaps of flipdate, is applied as one unit with `apply_simultaneous_file_moves`.
-- `drain_pending` applies and deletes each batch in one immediate transaction,
+- `drain_pending` applies and deletes each batch atomically in one `redb` write transaction,
   so a crash or a second drainer never applies a batch twice or loses one.
-- The daemon checks for queued changes on every loop tick and at startup, and moves its directory path cache along.
-  The CLI drains the queue before every command, so searches see the changes when the daemon is not running.
-- `IndexUpdater::apply` runs a batch in one transaction with a savepoint per change,
-  so a failed change keeps the changes before and after it.
+- The daemon checks for queued changes on every loop tick and at startup,
+  updating its directory path cache and in-memory index.
+  The CLI drains the queue before direct fallback reads when the daemon is not running.
+- `IndexUpdater::apply` applies a batch inside a single write session,
+  keeping successful changes while recording errors for any failed ones.
 - `index_updates/root_resolver.rs` maps a changed path to the stored roots.
   A path that is textually inside a root touches no root on disk.
   Otherwise only local roots and roots on the same network share as the changed path are resolved,
   once per batch, so offline mapped drives are never contacted.
 - `update_default_index` still applies changes directly, for library users that need the result at once.
-- The database opens with a 30 second busy timeout, so a tool queuing while the daemon writes waits instead of failing.
+- `redb` `MultiWriter` coordinates concurrent cross-process writers automatically.
 
 The updater only moves and removes entries that are already indexed and never adds new ones,
 since the daemon's exclude rules decide what belongs in the index.

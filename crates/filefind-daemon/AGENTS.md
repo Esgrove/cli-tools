@@ -95,4 +95,7 @@ and the root `AGENTS.md` for the general workspace rules.
 ## IPC server
 
 The server runs in a dedicated thread and talks to the main daemon loop through tokio channels.
-The shared `IpcServerState` uses atomic types to share status information safely between threads.
+The shared `IpcServerState` uses atomic types for daemon status
+and an `RwLock<MemoryIndex>` kept synchronized with `filefind.redb`
+so concurrent IPC search, duplicate, volume, and statistics queries from `filefind` run in parallel
+without blocking the daemon event loop.

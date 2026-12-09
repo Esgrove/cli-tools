@@ -61,9 +61,9 @@ exclude_patterns = ["*.tmp", "~$*", "Thumbs.db", "*.parts"]
 
 # Database location.
 # Defaults:
-#   Windows: %LOCALAPPDATA%\filefind\filefind.db
-#   macOS:   ~/Library/Application Support/filefind/filefind.db
-#   Linux:   ${XDG_DATA_HOME:-~/.local/share}/filefind/filefind.db
+#   Windows: %LOCALAPPDATA%\filefind\filefind.redb
+#   macOS:   ~/Library/Application Support/filefind/filefind.redb
+#   Linux:   ${XDG_DATA_HOME:-~/.local/share}/filefind/filefind.redb
 # Can also be overridden with the FILEFIND_DB environment variable.
 # database_path = ""
 

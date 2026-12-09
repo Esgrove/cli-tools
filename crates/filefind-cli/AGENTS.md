@@ -6,16 +6,21 @@ and the root `AGENTS.md` for the general workspace rules.
 
 ## Modules
 
-- `main.rs` - CLI entry point and search logic
+- `main.rs` - CLI entry point and subcommand dispatch
 - `cli.rs` - Search execution, result display, and move dispatch
 - `config.rs` - CLI configuration merging the user config with the CLI arguments
 - `hyperlink.rs` - OSC 8 terminal hyperlinks for result paths
 - `mover.rs` - Move planning, progress, database reconciliation, and abort handling
 - `mover/transfer.rs` - File system rename, copy, and verification
+- `query.rs` - `QueryBackend` dispatching read queries to `filefindd` over IPC with direct `filefind.redb` fallback
 - `utils.rs` - Match highlighting, path accessibility checks, and directory sizes
 
 ## Search
 
+- **IPC first with direct fallback**: `QueryBackend` sends search, duplicate, volume,
+  and statistics requests to the live `filefindd` daemon's in-memory index over IPC.
+  When the daemon is not running or `FILEFIND_DB` / `FILEFIND_CONFIG` isolates a run without `FILEFIND_IPC_PATH`,
+  it drains `pending_path_changes` and reads `filefind.redb` directly.
 - **Pattern expansion**: dot separated patterns like "some.name" also search "some name" and "somename".
 - **Glob patterns**: `*` and `?` wildcards.
 - **Regex search**: full regex support with `-r`.

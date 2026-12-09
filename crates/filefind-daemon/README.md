@@ -267,7 +267,7 @@ scan_interval_seconds = 3600
 # Log level: "error", "warn", "info", "debug", "trace"
 log_level = "info"
 
-# Database location (default: ~/.local/share/filefind/filefind.db)
+# Database location (default: ~/.local/share/filefind/filefind.redb)
 # database_path = ""
 ```
 
