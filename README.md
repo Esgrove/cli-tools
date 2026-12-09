@@ -973,6 +973,9 @@ Every Rust project also gets the built-in `check`, `bump`, and `update` groups w
 `xtask check` formats, applies clippy fixes, builds, and runs the tests with nextest when it is installed,
 `xtask bump -c` bumps the version and commits it,
 and `xtask update -c` upgrades the dependencies, runs the checks, and commits the result.
+`xtask clean` inspects and removes stale Rust, CMake, and platform toolchain
+or package manager caches with `-d/--dryrun` for size checks and `-f/--force` for non-interactive cleanup,
+and every project gets the built-in `cache-check` and `cache-clean` tasks.
 Projects can also use it as a library and add their own Rust builtins.
 See the [crate README](./crates/xtask/README.md) for the task file reference.
 
@@ -982,6 +985,7 @@ Run a project's tasks from xtask.toml in parallel
 Usage: xtask [OPTIONS] [TASK|GROUP]... [COMMAND]
 
 Commands:
+  clean       Inspect and clean build artifacts and toolchain or package manager caches
   list        List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
@@ -997,7 +1001,7 @@ Options:
   -O, --output <OUTPUT>  Output style: interactive progress, CI log stream, or plain lines [possible values: auto, rich, ci, plain]
   -K, --color <COLOR>    When to use ANSI colors [possible values: auto, always, never]
   -T, --tail-lines <N>   Live output lines shown per running task in rich mode, 0 for a spinner only
-  -d, --dryrun           Print the resolved commands without running them
+  -d, --dryrun           Print the resolved commands or cache sizes without modifying anything
   -v, --verbose          Print commands as they run
   -h, --help             Print help (see more with '--help')
   -V, --version          Print version

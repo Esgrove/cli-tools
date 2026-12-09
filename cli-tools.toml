@@ -513,3 +513,46 @@ replace = [
 
 # Stop starting new tasks after the first failure
 # fail_fast = false
+
+[xtask.clean]
+# Default age threshold in days, caches modified more recently are kept (default: 0)
+# days = 7
+
+# Default minimum target size to include (for example "100MB" or "1GiB")
+# min_size = "100MB"
+
+# Warn when total reclaimable cache size reaches or exceeds this threshold
+# warn_size = "25GB"
+
+# Warn when any single target reaches or exceeds this threshold
+# warn_target_size = "10GB"
+
+# Default scope for `xtask clean`: "all", "project", or "global"
+# scope = "all"
+
+# Extra root directories scanned recursively for Rust and CMake build directories
+# scan_roots = ["~/Developer"]
+
+# Maximum directory depth when scanning for projects (default: 6)
+# max_depth = 6
+
+# Directories skipped during recursive scanning
+# skip = ["~/Downloads"]
+
+# Platform default global targets or categories to disable
+# (for example "go-build", "ccache", "cargo-registry", "xcode-derived-data", "xcode-caches", "homebrew", "scoop", "winget")
+# disable_defaults = []
+
+# Policy for preserving compiled Rust executables when cleaning target/: "none", "extract", or "same_dir"
+# keep_executables = "none"
+
+# Keep empty target directories instead of removing the directory itself
+# keep_empty_dir = false
+
+# Custom global cache paths (must be absolute or start with ~, ${ENV}, or %ENV%)
+# [[xtask.clean.paths]]
+# name = "npm cache"
+# path = "~/.npm"
+# days = 14
+# granularity = "files"
+# platforms = ["unix"]
