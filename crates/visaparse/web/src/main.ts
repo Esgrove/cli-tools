@@ -1,36 +1,30 @@
 /**
- * Browser entrypoint for the self-contained offline visaparse HTML report.
+ * Lightweight browser interaction island for the Askama-rendered visaparse HTML report.
  *
- * Hydrates embedded JSON payload data, wires filter controls and theme persistence,
- * and renders KPIs, reconciliation alerts, interactive SVG charts, and transaction tables.
+ * All statistics, KPIs, SVG charts, and tables are rendered in Rust.
+ * This script binds theme persistence, SVG hover readouts and tooltips,
+ * panel view toggles, and client-side filtering/sorting/pagination on transaction rows.
  */
 
 import {
-  type ChartContext,
-  createHtmlElement,
-  renderCategorySection,
-  renderCumulativeChart,
-  renderMonthlyChart,
-  renderTopMerchantsChart,
-  renderWeekdayChart,
-  resolveCategoryColor,
-} from "./charts";
-import { buildFilteredCsv, computeMetrics, filterItems, formatDelta, formatEuro, sortItems } from "./metrics";
-import type { ComputedMetrics, ReportItem, ReportPayload, ReportState, SortField } from "./types";
+  type SortDirection,
+  type SortField,
+  type TableFilter,
+  type TransactionRowData,
+  buildCsvFromRows,
+  compareTransactionRows,
+  matchesTableFilter,
+} from "./table";
 
 const THEME_STORAGE_KEY = "visaparse-theme";
 const PAGE_SIZE = 100;
 
-/** Parses the embedded `<script id="visaparse-data">` JSON payload. */
-function readPayload(): ReportPayload {
-  const dataElement = document.getElementById("visaparse-data");
-  if (!dataElement?.textContent) {
-    return {};
-  }
-  return JSON.parse(dataElement.textContent) as ReportPayload;
+interface BoundTransactionRow {
+  element: HTMLTableRowElement;
+  data: TransactionRowData;
 }
 
-/** Updates theme toggle button text and accessibility label to match active theme. */
+/** Updates theme toggle button text and aria-label to reflect the active theme. */
 function syncThemeButtonLabel(): void {
   const button = document.getElementById("btn-theme");
   if (!button) {
@@ -41,503 +35,99 @@ function syncThemeButtonLabel(): void {
   button.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
 }
 
-/** Renders the multi-year summary table when more than one calendar year is active. */
-function renderYearlyTable(metrics: ComputedMetrics): void {
-  const panel = document.getElementById("yearly-panel");
-  const tbody = document.querySelector("#yearly-table tbody");
-  const readout = document.getElementById("yearly-readout");
-  if (!panel || !tbody || !readout) {
-    return;
+/** Positions the floating tooltip near the pointer without clipping viewport bounds. */
+function positionTooltip(tooltip: HTMLElement, event: MouseEvent): void {
+  const padding = 12;
+  let left = event.clientX + padding;
+  let top = event.clientY + padding;
+  const rect = tooltip.getBoundingClientRect();
+  if (left + rect.width > window.innerWidth - 8) {
+    left = Math.max(8, event.clientX - rect.width - padding);
   }
-  if (metrics.yearly.length <= 1) {
-    panel.classList.add("hidden");
-    return;
+  if (top + rect.height > window.innerHeight - 8) {
+    top = Math.max(8, event.clientY - rect.height - padding);
   }
-  panel.classList.remove("hidden");
-  readout.textContent = `${metrics.yearly.length} years covered`;
-  tbody.innerHTML = "";
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+}
 
-  for (let i = 0; i < metrics.yearly.length; i += 1) {
-    const row = metrics.yearly[i];
-    if (!row) {
-      continue;
+/** Binds hover column highlights, live focus readouts, and floating tooltips on Rust-rendered SVGs. */
+function initChartHoverInteractions(tooltip: HTMLElement): void {
+  const panels = document.querySelectorAll<HTMLElement>("[data-chart-root]");
+  for (const panel of panels) {
+    const readout = panel.querySelector<HTMLElement>("[data-chart-readout]");
+    const defaultReadout = readout?.dataset.defaultReadout ?? readout?.textContent ?? "";
+    const columns = Array.from(panel.querySelectorAll<SVGElement>("[data-chart-col]"));
+
+    for (const column of columns) {
+      column.addEventListener("mouseenter", (event: MouseEvent) => {
+        for (const other of columns) {
+          other.classList.toggle("is-active", other === column);
+        }
+        const info = column.getAttribute("data-chart-readout") ?? defaultReadout;
+        if (readout) {
+          readout.textContent = info;
+        }
+        tooltip.textContent = column.getAttribute("data-tooltip") ?? info;
+        tooltip.classList.add("is-visible");
+        positionTooltip(tooltip, event);
+      });
+      column.addEventListener("mousemove", (event: MouseEvent) => {
+        positionTooltip(tooltip, event);
+      });
+      column.addEventListener("mouseleave", () => {
+        column.classList.remove("is-active");
+        if (readout) {
+          readout.textContent = defaultReadout;
+        }
+        tooltip.classList.remove("is-visible");
+      });
     }
-    const previous = i > 0 ? metrics.yearly[i - 1] : undefined;
-    const tr = createHtmlElement("tr");
-    tr.appendChild(createHtmlElement("td", { style: "font-weight:700" }, String(row.year)));
-    tr.appendChild(createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(row.net)));
-    tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(row.gross)));
-    tr.appendChild(createHtmlElement("td", { class: "num tone-positive" }, formatEuro(row.refunds)));
-    tr.appendChild(createHtmlElement("td", { class: "num" }, String(row.count)));
-    tr.appendChild(createHtmlElement("td", { class: "num" }, String(row.activeMonths)));
-    tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(row.monthlyAvg)));
-    const delta = previous ? formatDelta(previous.net, row.net) : { text: "—", className: "tone-muted" };
-    tr.appendChild(createHtmlElement("td", { class: `num ${delta.className}` }, delta.text));
-    tbody.appendChild(tr);
   }
 }
 
-/** Bootstraps the interactive visaparse HTML report inside the current browser document. */
-function initReport(): void {
-  const payload = readPayload();
-  const allItems: ReportItem[] = Array.isArray(payload.items) ? payload.items : [];
-  const allYears = Array.from(new Set(allItems.map((item) => item.year))).toSorted((a, b) => a - b);
-  const allCategories = Array.from(new Set(allItems.map((item) => item.category))).toSorted();
-  const tooltipElement = document.getElementById("floating-tooltip");
-  if (!tooltipElement) {
-    return;
-  }
-
-  const state: ReportState = {
-    selectedYears: new Set<number>(),
-    category: "",
-    search: "",
-    djOnly: false,
-    monthlyMode: "timeline",
-    merchantMode: "spend",
-    insightMode: "largest",
-    sortField: "date",
-    sortDir: "desc",
-    page: 0,
-    showAllRows: false,
-  };
-
-  const chartContext: ChartContext = {
-    allYears,
-    allCategories,
-    tooltipElement,
-    onSelectCategory: (category) => {
-      state.category = category;
-      state.page = 0;
-      renderAll();
-    },
-    onSelectMerchant: (merchant) => {
-      state.search = merchant;
-      const searchInput = document.getElementById("merchant-search");
-      if (searchInput instanceof HTMLInputElement) {
-        searchInput.value = merchant;
+/** Binds view-switching buttons for pre-rendered panel tabs (Timeline/YoY, Spend/Freq, Largest/Movers). */
+function initPanelToggles(): void {
+  const buttons = document.querySelectorAll<HTMLButtonElement>("[data-panel-toggle]");
+  for (const button of buttons) {
+    button.addEventListener("click", () => {
+      const group = button.dataset.panelToggle;
+      const target = button.dataset.panelTarget;
+      if (!group || !target) {
+        return;
       }
-      state.page = 0;
-      renderAll();
-    },
-  };
-
-  function renderFilterControls(): void {
-    const yearWrap = document.getElementById("year-filters");
-    if (yearWrap) {
-      yearWrap.innerHTML = "";
-      yearWrap.appendChild(createHtmlElement("span", { class: "control-label" }, "Years"));
-
-      const allButton = createHtmlElement(
-        "button",
-        {
-          type: "button",
-          class: `btn${state.selectedYears.size === 0 ? " is-active" : ""}`,
-        },
-        `All (${allYears.length})`,
-      );
-      allButton.addEventListener("click", () => {
-        state.selectedYears.clear();
-        state.page = 0;
-        renderAll();
-      });
-      yearWrap.appendChild(allButton);
-
-      for (const year of allYears) {
-        const isActive = state.selectedYears.has(year);
-        const button = createHtmlElement(
-          "button",
-          {
-            type: "button",
-            class: `btn${isActive ? " is-active" : ""}`,
-          },
-          String(year),
-        );
-        button.addEventListener("click", () => {
-          if (state.selectedYears.has(year)) {
-            state.selectedYears.delete(year);
-          } else {
-            state.selectedYears.add(year);
-          }
-          state.page = 0;
-          renderAll();
-        });
-        yearWrap.appendChild(button);
+      for (const sibling of document.querySelectorAll<HTMLButtonElement>(`[data-panel-toggle="${group}"]`)) {
+        sibling.classList.toggle("is-active", sibling.dataset.panelTarget === target);
       }
-    }
-
-    const select = document.getElementById("category-filter");
-    if (select instanceof HTMLSelectElement) {
-      if (select.options.length <= 1) {
-        for (const category of allCategories) {
-          select.appendChild(createHtmlElement("option", { value: category }, category));
-        }
+      for (const view of document.querySelectorAll<HTMLElement>(`[data-panel-view="${group}"]`)) {
+        view.classList.toggle("hidden", view.dataset.panelName !== target);
       }
-      select.value = state.category;
-    }
-
-    const djButton = document.getElementById("btn-dj-only");
-    djButton?.classList.toggle("is-dj-active", state.djOnly);
-  }
-
-  function renderHeaderAndKpis(metrics: ComputedMetrics): void {
-    const rangePill = document.getElementById("header-range-pill");
-    if (rangePill) {
-      rangePill.textContent =
-        metrics.earliest && metrics.latest ? `${metrics.earliest} .. ${metrics.latest}` : "No data";
-    }
-    const countPill = document.getElementById("header-count-pill");
-    if (countPill) {
-      countPill.textContent = `${metrics.totalCount} items · ${metrics.activeMonths} mo`;
-    }
-
-    const recon = payload.reconciliation ?? {
-      warnings: [],
-      statement_count: 0,
-      matched_statements: 0,
-      mismatched_statements: 0,
-    };
-    const reconPill = document.getElementById("header-recon-pill");
-    if (reconPill) {
-      if (recon.warnings.length > 0) {
-        reconPill.classList.remove("hidden", "pill-positive");
-        reconPill.classList.add(recon.mismatched_statements > 0 ? "pill-danger" : "pill-warning");
-        reconPill.textContent = `${recon.warnings.length} notice${recon.warnings.length === 1 ? "" : "s"}`;
-      } else if (recon.statement_count > 0) {
-        reconPill.classList.remove("hidden", "pill-warning", "pill-danger");
-        reconPill.classList.add("pill-positive");
-        reconPill.textContent = `${recon.statement_count} statements ok`;
-      } else {
-        reconPill.classList.add("hidden");
-      }
-    }
-
-    const kpiGrid = document.getElementById("kpi-grid");
-    if (!kpiGrid) {
-      return;
-    }
-    kpiGrid.innerHTML = "";
-    const tiles = [
-      {
-        label: "Net Spending",
-        value: formatEuro(metrics.net),
-        sub: `${metrics.totalCount} transactions · ${metrics.uniqueMerchants} merchants`,
-        toneClass: "tone-highlight",
-      },
-      {
-        label: "Gross Purchases",
-        value: formatEuro(metrics.gross),
-        sub: `${metrics.purchaseCount} charges`,
-        toneClass: "",
-      },
-      {
-        label: "Refunds & Credits",
-        value: formatEuro(metrics.refunds),
-        sub: `${metrics.refundCount} refund${metrics.refundCount === 1 ? "" : "s"}`,
-        toneClass: "tone-positive",
-      },
-      {
-        label: "Monthly Average",
-        value: formatEuro(metrics.monthlyAvg),
-        sub: `across ${metrics.activeMonths} active month${metrics.activeMonths === 1 ? "" : "s"}`,
-        toneClass: "tone-teal",
-      },
-      {
-        label: "Median / P90 Ticket",
-        value: metrics.median !== null ? formatEuro(metrics.median) : "—",
-        sub: `P90 ${metrics.p90 !== null ? formatEuro(metrics.p90) : "—"}`,
-        toneClass: "tone-accent",
-      },
-      {
-        label: "DJ Sheet Share",
-        value: formatEuro(metrics.djNet),
-        sub: `${metrics.djShare.toFixed(1)}% · ${metrics.djCount} items`,
-        toneClass: "tone-purple",
-      },
-    ];
-
-    for (const tile of tiles) {
-      const box = createHtmlElement("div", { class: "kpi-tile" });
-      box.appendChild(createHtmlElement("div", { class: "kpi-label" }, tile.label));
-      box.appendChild(createHtmlElement("div", { class: `kpi-value ${tile.toneClass}`.trim() }, tile.value));
-      box.appendChild(createHtmlElement("div", { class: "kpi-sub" }, tile.sub));
-      kpiGrid.appendChild(box);
-    }
-  }
-
-  function renderReconciliation(): void {
-    const warnings = payload.reconciliation?.warnings ?? [];
-    const panel = document.getElementById("reconciliation-panel");
-    const list = document.getElementById("reconciliation-list");
-    const summary = document.getElementById("reconciliation-summary");
-    if (!panel || !list || !summary) {
-      return;
-    }
-    if (warnings.length === 0) {
-      panel.classList.add("hidden");
-      return;
-    }
-
-    panel.classList.remove("hidden");
-    summary.textContent = `${warnings.length} reconciliation notice(s)`;
-    list.innerHTML = "";
-
-    for (const warning of warnings) {
-      const row = createHtmlElement("div", { class: "alert-item" });
-      if (warning.kind === "total_mismatch") {
-        row.appendChild(createHtmlElement("span", { class: "pill pill-danger" }, "MISMATCH"));
-        row.appendChild(
-          createHtmlElement(
-            "span",
-            {},
-            `${warning.source_path}: declared ${formatEuro(warning.declared_cents)} vs parsed ${formatEuro(warning.parsed_cents)} (diff ${formatEuro(warning.difference_cents)})`,
-          ),
-        );
-      } else if (warning.kind === "duplicate_statement") {
-        row.appendChild(createHtmlElement("span", { class: "pill pill-warning" }, "DUPLICATE"));
-        row.appendChild(createHtmlElement("span", {}, `${warning.source_path} duplicates ${warning.existing_path}`));
-      } else if (warning.kind === "missing_months") {
-        row.appendChild(createHtmlElement("span", { class: "pill pill-warning" }, "GAP"));
-        const labels = warning.missing
-          .map((entry) => `${entry.year}-${entry.month < 10 ? `0${entry.month}` : String(entry.month)}`)
-          .join(", ");
-        row.appendChild(createHtmlElement("span", {}, `Missing statement month(s): ${labels}`));
-      }
-      list.appendChild(row);
-    }
-  }
-
-  function renderInsights(metrics: ComputedMetrics): void {
-    const recurringBody = document.querySelector("#recurring-table tbody");
-    const recurringReadout = document.getElementById("recurring-readout");
-    const recurring = payload.recurring ?? [];
-    if (recurringBody && recurringReadout) {
-      recurringBody.innerHTML = "";
-      if (recurring.length === 0) {
-        recurringReadout.textContent = "none detected";
-        const emptyRow = createHtmlElement("tr");
-        emptyRow.appendChild(
-          createHtmlElement(
-            "td",
-            { colspan: "6", class: "empty-state" },
-            "No recurring subscriptions detected (requires 3+ months).",
-          ),
-        );
-        recurringBody.appendChild(emptyRow);
-      } else {
-        const annualSum = recurring.reduce((sum, entry) => sum + entry.estimated_annual_cents, 0);
-        recurringReadout.textContent = `${recurring.length} detected · est. ${formatEuro(annualSum)}/yr`;
-        for (const entry of recurring.slice(0, 15)) {
-          const tr = createHtmlElement("tr");
-          const nameCell = createHtmlElement("td");
-          const link = createHtmlElement("span", { class: "merchant-link" }, entry.name);
-          link.addEventListener("click", () => {
-            chartContext.onSelectMerchant(entry.name);
-          });
-          nameCell.appendChild(link);
-          tr.appendChild(nameCell);
-          tr.appendChild(createHtmlElement("td", {}, entry.category));
-          tr.appendChild(createHtmlElement("td", { class: "num" }, String(entry.distinct_months)));
-          tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(entry.typical_amount_cents)));
-          tr.appendChild(
-            createHtmlElement("td", { class: "num tone-teal" }, formatEuro(entry.estimated_monthly_cents)),
-          );
-          tr.appendChild(
-            createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(entry.estimated_annual_cents)),
-          );
-          recurringBody.appendChild(tr);
-        }
-      }
-    }
-
-    const movers = payload.yoy_movers ?? [];
-    const btnLargest = document.getElementById("btn-insight-largest");
-    const btnMovers = document.getElementById("btn-insight-movers");
-    const head = document.querySelector("#insight-table thead");
-    const body = document.querySelector("#insight-table tbody");
-    const title = document.getElementById("right-insight-title");
-    const readout = document.getElementById("insight-readout");
-    if (!btnLargest || !btnMovers || !head || !body || !title || !readout) {
-      return;
-    }
-
-    btnMovers.classList.toggle("hidden", movers.length === 0);
-    if (movers.length === 0) {
-      state.insightMode = "largest";
-    }
-    btnLargest.classList.toggle("is-active", state.insightMode === "largest");
-    btnMovers.classList.toggle("is-active", state.insightMode === "movers");
-
-    head.innerHTML = "";
-    body.innerHTML = "";
-
-    const firstMover = movers[0];
-    if (state.insightMode === "movers" && firstMover) {
-      title.textContent = "YoY Merchant Movers";
-      readout.textContent = `${firstMover.current_year} vs ${firstMover.previous_year}`;
-      const headerRow = createHtmlElement("tr");
-      const headers = ["Merchant", String(firstMover.previous_year), String(firstMover.current_year), "Change"];
-      headers.forEach((heading, idx) => {
-        headerRow.appendChild(createHtmlElement("th", { class: idx > 0 ? "num" : "" }, heading));
-      });
-      head.appendChild(headerRow);
-      for (const mover of movers.slice(0, 15)) {
-        const tr = createHtmlElement("tr");
-        tr.appendChild(createHtmlElement("td", {}, mover.name));
-        tr.appendChild(createHtmlElement("td", { class: "num tone-muted" }, formatEuro(mover.previous_cents)));
-        tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(mover.current_cents)));
-        const deltaClass = mover.delta_cents > 0 ? "tone-danger" : "tone-positive";
-        const prefix = mover.delta_cents > 0 ? "+" : "";
-        tr.appendChild(
-          createHtmlElement("td", { class: `num ${deltaClass}` }, `${prefix}${formatEuro(mover.delta_cents)}`),
-        );
-        body.appendChild(tr);
-      }
-      return;
-    }
-
-    title.textContent = "Largest Purchases";
-    readout.textContent = `top ${metrics.largest.length}`;
-    const headerRow = createHtmlElement("tr");
-    ["Date", "Merchant", "Category", "Amount"].forEach((heading, idx) => {
-      headerRow.appendChild(createHtmlElement("th", { class: idx === 3 ? "num" : "" }, heading));
     });
-    head.appendChild(headerRow);
-
-    if (metrics.largest.length === 0) {
-      const emptyRow = createHtmlElement("tr");
-      emptyRow.appendChild(
-        createHtmlElement("td", { colspan: "4", class: "empty-state" }, "No positive purchases match the filter."),
-      );
-      body.appendChild(emptyRow);
-      return;
-    }
-
-    for (const item of metrics.largest) {
-      const tr = createHtmlElement("tr");
-      tr.appendChild(createHtmlElement("td", { class: "tone-muted" }, item.date));
-      tr.appendChild(createHtmlElement("td", {}, item.name));
-      tr.appendChild(createHtmlElement("td", {}, item.category));
-      tr.appendChild(createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(item.sum_cents)));
-      body.appendChild(tr);
-    }
   }
+}
 
-  function renderTransactionsTable(filtered: readonly ReportItem[]): void {
-    const sorted = sortItems(filtered, state.sortField, state.sortDir);
-    const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
-    if (state.page >= totalPages) {
-      state.page = totalPages - 1;
-    }
-    const pageSlice = state.showAllRows ? sorted : sorted.slice(state.page * PAGE_SIZE, (state.page + 1) * PAGE_SIZE);
-
-    const tbody = document.querySelector("#transactions-table tbody");
-    if (tbody) {
-      tbody.innerHTML = "";
-      if (pageSlice.length === 0) {
-        const emptyRow = createHtmlElement("tr");
-        emptyRow.appendChild(
-          createHtmlElement("td", { colspan: "4", class: "empty-state" }, "No transactions match the active filters."),
-        );
-        tbody.appendChild(emptyRow);
-      } else {
-        for (const item of pageSlice) {
-          const tr = createHtmlElement("tr");
-          tr.appendChild(createHtmlElement("td", { class: "tone-muted" }, item.date));
-
-          const nameCell = createHtmlElement("td");
-          const link = createHtmlElement("span", { class: "merchant-link", title: item.raw_name }, item.name);
-          link.addEventListener("click", () => {
-            chartContext.onSelectMerchant(item.name);
-          });
-          nameCell.appendChild(link);
-          tr.appendChild(nameCell);
-
-          const categoryCell = createHtmlElement("td");
-          const badge = createHtmlElement("span", { class: "cat-badge" });
-          badge.appendChild(
-            createHtmlElement("span", {
-              class: "legend-swatch",
-              style: `background:${resolveCategoryColor(allCategories, item.category)}`,
-            }),
-          );
-          badge.appendChild(createHtmlElement("span", {}, item.category));
-          categoryCell.appendChild(badge);
-          tr.appendChild(categoryCell);
-
-          const amountClass = item.sum_cents < 0 ? "num tone-positive" : "num";
-          tr.appendChild(createHtmlElement("td", { class: amountClass }, formatEuro(item.sum_cents)));
-          tbody.appendChild(tr);
-        }
-      }
-    }
-
-    const readout = document.getElementById("transactions-readout");
-    if (readout) {
-      readout.textContent = `${sorted.length} matching transaction${sorted.length === 1 ? "" : "s"}`;
-    }
-    const pageInfo = document.getElementById("transactions-page-info");
-    if (pageInfo) {
-      pageInfo.textContent = state.showAllRows
-        ? `Showing all ${sorted.length} rows`
-        : `Page ${state.page + 1} of ${totalPages} (${sorted.length} rows)`;
-    }
-
-    const prevButton = document.getElementById("btn-prev-page");
-    if (prevButton instanceof HTMLButtonElement) {
-      prevButton.disabled = state.showAllRows || state.page === 0;
-    }
-    const nextButton = document.getElementById("btn-next-page");
-    if (nextButton instanceof HTMLButtonElement) {
-      nextButton.disabled = state.showAllRows || state.page >= totalPages - 1;
-    }
-    const toggleAllButton = document.getElementById("btn-toggle-all");
-    if (toggleAllButton) {
-      toggleAllButton.textContent = state.showAllRows ? "Paginate" : "Show All";
-    }
-
-    const headers = document.querySelectorAll<HTMLTableCellElement>("#transactions-table th[data-sort]");
-    for (const header of headers) {
-      const field = header.getAttribute("data-sort") as SortField | null;
-      if (!field) {
-        continue;
-      }
-      const baseLabel =
-        field === "date" ? "Date" : field === "name" ? "Merchant" : field === "category" ? "Category" : "Amount";
-      header.textContent =
-        field === state.sortField ? `${baseLabel}${state.sortDir === "asc" ? " ↑" : " ↓"}` : baseLabel;
-    }
+/** Extracts typed row metadata from Rust-rendered `<tr data-tx-row="1">` elements. */
+function readTransactionRows(tbody: HTMLElement): BoundTransactionRow[] {
+  const rows: BoundTransactionRow[] = [];
+  for (const element of tbody.querySelectorAll<HTMLTableRowElement>('tr[data-tx-row="1"]')) {
+    rows.push({
+      element,
+      data: {
+        year: Number(element.dataset.year ?? "0"),
+        date: element.dataset.date ?? "",
+        name: element.dataset.name ?? "",
+        rawName: element.dataset.raw ?? "",
+        category: element.dataset.category ?? "",
+        cents: Number(element.dataset.cents ?? "0"),
+        isDj: element.dataset.dj === "1",
+      },
+    });
   }
+  return rows;
+}
 
-  function exportFilteredCsv(): void {
-    const csvContent = buildFilteredCsv(filterItems(allItems, state));
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8" });
-    const objectUrl = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = objectUrl;
-    anchor.download = "visaparse-filtered.csv";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(objectUrl);
-  }
-
-  function renderAll(): void {
-    const filtered = filterItems(allItems, state);
-    const metrics = computeMetrics(filtered);
-    renderFilterControls();
-    renderHeaderAndKpis(metrics);
-    renderReconciliation();
-    renderYearlyTable(metrics);
-    renderMonthlyChart(metrics, state, chartContext);
-    renderCumulativeChart(metrics, chartContext);
-    renderCategorySection(metrics, state, chartContext);
-    renderWeekdayChart(metrics, chartContext);
-    renderTopMerchantsChart(metrics, state, chartContext);
-    renderInsights(metrics);
-    renderTransactionsTable(filtered);
-  }
-
+/** Bootstraps all lightweight report interactions inside the current document. */
+function initReport(): void {
   document.getElementById("btn-theme")?.addEventListener("click", () => {
     const nextDark = !document.documentElement.classList.contains("dark");
     document.documentElement.classList.toggle("dark", nextDark);
@@ -548,110 +138,243 @@ function initReport(): void {
     }
     syncThemeButtonLabel();
   });
+  syncThemeButtonLabel();
 
   document.getElementById("btn-print")?.addEventListener("click", () => {
     window.print();
   });
-  document.getElementById("btn-export-csv")?.addEventListener("click", exportFilteredCsv);
+
+  const tooltip = document.getElementById("floating-tooltip");
+  if (tooltip) {
+    initChartHoverInteractions(tooltip);
+  }
+  initPanelToggles();
+
+  const tbody = document.getElementById("transactions-tbody");
+  if (!tbody) {
+    return;
+  }
+  const tableBody: HTMLElement = tbody;
+
+  const allRows = readTransactionRows(tableBody);
+  const filter: TableFilter = {
+    selectedYears: new Set<number>(),
+    category: "",
+    search: "",
+    djOnly: false,
+  };
+  let sortField: SortField = "date";
+  let sortDir: SortDirection = "desc";
+  let page = 0;
+  let showAllRows = false;
+
+  const emptyMessageRow = document.createElement("tr");
+  const emptyCell = document.createElement("td");
+  emptyCell.colSpan = 4;
+  emptyCell.className = "empty-state";
+  emptyCell.textContent = "No transactions match the active filters.";
+  emptyMessageRow.appendChild(emptyCell);
+
+  function getMatchingSortedRows(): BoundTransactionRow[] {
+    return allRows
+      .filter((entry) => matchesTableFilter(entry.data, filter))
+      .toSorted((left, right) => compareTransactionRows(left.data, right.data, sortField, sortDir));
+  }
+
+  function updateTable(): void {
+    const matching = getMatchingSortedRows();
+    const totalPages = Math.max(1, Math.ceil(matching.length / PAGE_SIZE));
+    if (page >= totalPages) {
+      page = totalPages - 1;
+    }
+
+    const visibleSlice = showAllRows ? matching : matching.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+    const fragment = document.createDocumentFragment();
+    if (visibleSlice.length === 0) {
+      fragment.appendChild(emptyMessageRow);
+    } else {
+      for (const entry of visibleSlice) {
+        fragment.appendChild(entry.element);
+      }
+    }
+    tableBody.replaceChildren(fragment);
+
+    const readout = document.getElementById("transactions-readout");
+    if (readout) {
+      readout.textContent = `${matching.length} matching transaction${matching.length === 1 ? "" : "s"}`;
+    }
+    const pageInfo = document.getElementById("transactions-page-info");
+    if (pageInfo) {
+      pageInfo.textContent = showAllRows
+        ? `Showing all ${matching.length} rows`
+        : `Page ${page + 1} of ${totalPages} (${matching.length} rows)`;
+    }
+
+    const prevButton = document.getElementById("btn-prev-page");
+    if (prevButton instanceof HTMLButtonElement) {
+      prevButton.disabled = showAllRows || page === 0;
+    }
+    const nextButton = document.getElementById("btn-next-page");
+    if (nextButton instanceof HTMLButtonElement) {
+      nextButton.disabled = showAllRows || page >= totalPages - 1;
+    }
+    const toggleAllButton = document.getElementById("btn-toggle-all");
+    if (toggleAllButton) {
+      toggleAllButton.textContent = showAllRows ? "Paginate" : "Show All";
+    }
+
+    for (const button of document.querySelectorAll<HTMLButtonElement>("[data-year-filter]")) {
+      const value = button.dataset.yearFilter;
+      if (value === "all") {
+        button.classList.toggle("is-active", filter.selectedYears.size === 0);
+      } else if (value) {
+        button.classList.toggle("is-active", filter.selectedYears.has(Number(value)));
+      }
+    }
+
+    const categorySelect = document.getElementById("category-filter");
+    if (categorySelect instanceof HTMLSelectElement) {
+      categorySelect.value = filter.category;
+    }
+    for (const catRow of document.querySelectorAll<HTMLElement>(".cat-row[data-filter-category]")) {
+      catRow.classList.toggle(
+        "is-selected",
+        catRow.dataset.filterCategory === filter.category && filter.category !== "",
+      );
+    }
+    document.getElementById("btn-dj-only")?.classList.toggle("is-dj-active", filter.djOnly);
+
+    for (const header of document.querySelectorAll<HTMLTableCellElement>("#transactions-table th[data-sort]")) {
+      const field = header.dataset.sort as SortField | undefined;
+      if (!field) {
+        continue;
+      }
+      const base =
+        field === "date" ? "Date" : field === "name" ? "Merchant" : field === "category" ? "Category" : "Amount";
+      header.textContent = field === sortField ? `${base}${sortDir === "asc" ? " ↑" : " ↓"}` : base;
+    }
+  }
+
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-year-filter]")) {
+    button.addEventListener("click", () => {
+      const value = button.dataset.yearFilter;
+      if (value === "all") {
+        filter.selectedYears.clear();
+      } else if (value) {
+        const year = Number(value);
+        if (filter.selectedYears.has(year)) {
+          filter.selectedYears.delete(year);
+        } else {
+          filter.selectedYears.add(year);
+        }
+      }
+      page = 0;
+      updateTable();
+    });
+  }
 
   document.getElementById("category-filter")?.addEventListener("change", (event) => {
     if (event.target instanceof HTMLSelectElement) {
-      state.category = event.target.value;
-      state.page = 0;
-      renderAll();
+      filter.category = event.target.value;
+      page = 0;
+      updateTable();
     }
   });
 
   document.getElementById("merchant-search")?.addEventListener("input", (event) => {
     if (event.target instanceof HTMLInputElement) {
-      state.search = event.target.value;
-      state.page = 0;
-      renderAll();
+      filter.search = event.target.value;
+      page = 0;
+      updateTable();
     }
   });
 
   document.getElementById("btn-dj-only")?.addEventListener("click", () => {
-    state.djOnly = !state.djOnly;
-    state.page = 0;
-    renderAll();
+    filter.djOnly = !filter.djOnly;
+    page = 0;
+    updateTable();
   });
 
   document.getElementById("btn-reset-filters")?.addEventListener("click", () => {
-    state.selectedYears.clear();
-    state.category = "";
-    state.search = "";
-    state.djOnly = false;
-    state.page = 0;
+    filter.selectedYears.clear();
+    filter.category = "";
+    filter.search = "";
+    filter.djOnly = false;
+    page = 0;
     const searchInput = document.getElementById("merchant-search");
     if (searchInput instanceof HTMLInputElement) {
       searchInput.value = "";
     }
-    renderAll();
+    updateTable();
   });
 
-  document.getElementById("btn-monthly-timeline")?.addEventListener("click", () => {
-    state.monthlyMode = "timeline";
-    renderAll();
-  });
-  document.getElementById("btn-monthly-yoy")?.addEventListener("click", () => {
-    state.monthlyMode = "yoy";
-    renderAll();
-  });
-  document.getElementById("btn-merchants-spend")?.addEventListener("click", () => {
-    state.merchantMode = "spend";
-    renderAll();
-  });
-  document.getElementById("btn-merchants-freq")?.addEventListener("click", () => {
-    state.merchantMode = "freq";
-    renderAll();
-  });
-  document.getElementById("btn-insight-largest")?.addEventListener("click", () => {
-    state.insightMode = "largest";
-    renderAll();
-  });
-  document.getElementById("btn-insight-movers")?.addEventListener("click", () => {
-    state.insightMode = "movers";
-    renderAll();
-  });
-
-  document.getElementById("btn-prev-page")?.addEventListener("click", () => {
-    if (state.page > 0) {
-      state.page -= 1;
-      renderTransactionsTable(filterItems(allItems, state));
-    }
-  });
-  document.getElementById("btn-next-page")?.addEventListener("click", () => {
-    state.page += 1;
-    renderTransactionsTable(filterItems(allItems, state));
-  });
-  document.getElementById("btn-toggle-all")?.addEventListener("click", () => {
-    state.showAllRows = !state.showAllRows;
-    renderTransactionsTable(filterItems(allItems, state));
-  });
-
-  const sortableHeaders = document.querySelectorAll<HTMLTableCellElement>("#transactions-table th[data-sort]");
-  for (const header of sortableHeaders) {
-    header.addEventListener("click", () => {
-      const field = header.getAttribute("data-sort") as SortField | null;
-      if (!field) {
-        return;
-      }
-      if (state.sortField === field) {
-        state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
-      } else {
-        state.sortField = field;
-        state.sortDir = field === "name" || field === "category" ? "asc" : "desc";
-      }
-      renderTransactionsTable(filterItems(allItems, state));
+  for (const trigger of document.querySelectorAll<Element>("[data-filter-category]")) {
+    trigger.addEventListener("click", () => {
+      const category = trigger.getAttribute("data-filter-category") ?? "";
+      filter.category = filter.category === category ? "" : category;
+      page = 0;
+      updateTable();
     });
   }
 
-  const footerTimestamp = document.getElementById("footer-generated-at");
-  if (footerTimestamp) {
-    footerTimestamp.textContent = payload.generated_at ? `Generated ${payload.generated_at}` : "";
+  for (const trigger of document.querySelectorAll<Element>("[data-filter-merchant]")) {
+    trigger.addEventListener("click", () => {
+      const merchant = trigger.getAttribute("data-filter-merchant") ?? "";
+      filter.search = filter.search === merchant ? "" : merchant;
+      const searchInput = document.getElementById("merchant-search");
+      if (searchInput instanceof HTMLInputElement) {
+        searchInput.value = filter.search;
+      }
+      page = 0;
+      updateTable();
+    });
   }
-  syncThemeButtonLabel();
-  renderAll();
+
+  document.getElementById("btn-prev-page")?.addEventListener("click", () => {
+    if (page > 0) {
+      page -= 1;
+      updateTable();
+    }
+  });
+  document.getElementById("btn-next-page")?.addEventListener("click", () => {
+    page += 1;
+    updateTable();
+  });
+  document.getElementById("btn-toggle-all")?.addEventListener("click", () => {
+    showAllRows = !showAllRows;
+    updateTable();
+  });
+
+  for (const header of document.querySelectorAll<HTMLTableCellElement>("#transactions-table th[data-sort]")) {
+    header.addEventListener("click", () => {
+      const field = header.dataset.sort as SortField | undefined;
+      if (!field) {
+        return;
+      }
+      if (sortField === field) {
+        sortDir = sortDir === "asc" ? "desc" : "asc";
+      } else {
+        sortField = field;
+        sortDir = field === "name" || field === "category" ? "asc" : "desc";
+      }
+      updateTable();
+    });
+  }
+
+  document.getElementById("btn-export-csv")?.addEventListener("click", () => {
+    const csvContent = buildCsvFromRows(getMatchingSortedRows().map((entry) => entry.data));
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8" });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = "visaparse-filtered.csv";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(objectUrl);
+  });
+
+  updateTable();
 }
 
 initReport();

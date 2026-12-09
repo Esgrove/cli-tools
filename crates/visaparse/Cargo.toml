@@ -28,10 +28,12 @@ cli = [
     "dep:cli-tools-version",
     "dep:colored",
     "dep:console",
+    "dep:serde_json",
 ]
 
 [dependencies]
 anyhow = { workspace = true }
+askama = { workspace = true }
 blake3 = { workspace = true }
 cli-tools-common = { workspace = true }
 cli-tools-db = { workspace = true }
@@ -42,7 +44,6 @@ roxmltree = { workspace = true }
 rusqlite = { workspace = true }
 rust_xlsxwriter = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 walkdir = { workspace = true }
 
 clap = { workspace = true, optional = true }
@@ -50,9 +51,11 @@ clap_complete = { workspace = true, optional = true }
 cli-tools-version = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 console = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [[test]]

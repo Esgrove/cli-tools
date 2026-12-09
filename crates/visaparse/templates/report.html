@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }}</title>
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("visaparse-theme"); } catch (e) {}
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      if (saved === "dark" || (!saved && prefersDark)) {
+        document.documentElement.classList.add("dark");
+      }
+    })();
+  </script>
+  <style>
+{{ css|safe }}
+  </style>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="app-bar-group">
+      <div class="brand">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <span class="brand-title">VISAPARSE</span>
+      </div>
+      <span class="pill">{{ date_range }}</span>
+      <span class="pill">{{ item_count_pill }}</span>
+      {% if !recon_pill_text.is_empty() %}
+      <span class="pill {{ recon_pill_class }}">{{ recon_pill_text }}</span>
+      {% endif %}
+    </div>
+    <div class="app-bar-group no-print">
+      <button type="button" class="btn" id="btn-export-csv">Export CSV</button>
+      <button type="button" class="btn" id="btn-print">Print / PDF</button>
+      <button type="button" class="btn" id="btn-theme" data-theme-toggle>Theme</button>
+    </div>
+  </header>
+
+  <main class="main-layout">
+    <section class="kpi-grid" aria-label="Key metrics">
+      {% for tile in kpi_tiles %}
+      <div class="kpi-tile">
+        <div class="kpi-label">{{ tile.label }}</div>
+        <div class="kpi-value {{ tile.tone_class }}">{{ tile.value }}</div>
+        <div class="kpi-sub">{{ tile.subtitle }}</div>
+      </div>
+      {% endfor %}
+    </section>
+
+    {% if !reconciliation_alerts.is_empty() %}
+    <section class="alert-panel" aria-label="Reconciliation warnings">
+      <div class="panel-head" style="margin-bottom:0">
+        <h2 class="panel-title tone-warning">Reconciliation Notices</h2>
+        <span class="chart-readout">{{ reconciliation_alerts.len() }} reconciliation notice(s)</span>
+      </div>
+      <div class="alert-list">
+        {% for alert in reconciliation_alerts %}
+        <div class="alert-item">
+          <span class="pill {{ alert.badge_class }}">{{ alert.badge_label }}</span>
+          <span>{{ alert.message }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if yearly_rows.len() > 1 %}
+    <section class="panel" aria-label="Yearly comparison">
+      <div class="panel-head">
+        <h2 class="panel-title">Yearly Comparison (YoY)</h2>
+        <span class="chart-readout">{{ yearly_rows.len() }} years covered</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Year</th>
+              <th class="num">Net Total</th>
+              <th class="num">Purchases</th>
+              <th class="num">Refunds</th>
+              <th class="num">Items</th>
+              <th class="num">Months</th>
+              <th class="num">Avg / Month</th>
+              <th class="num">YoY Change</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in yearly_rows %}
+            <tr>
+              <td style="font-weight:700">{{ row.year }}</td>
+              <td class="num tone-highlight">{{ row.net }}</td>
+              <td class="num">{{ row.gross }}</td>
+              <td class="num tone-positive">{{ row.refunds }}</td>
+              <td class="num">{{ row.count }}</td>
+              <td class="num">{{ row.active_months }}</td>
+              <td class="num">{{ row.monthly_avg }}</td>
+              <td class="num {{ row.yoy_class }}">{{ row.yoy_text }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="grid-2">
+      <article class="panel" data-chart-root="monthly">
+        <div class="panel-head">
+          <h2 class="panel-title">Monthly Spending</h2>
+          <div class="control-group">
+            {% if !monthly_yoy_svg.is_empty() %}
+            <button type="button" class="btn is-active no-print" data-panel-toggle="monthly" data-panel-target="timeline">Timeline</button>
+            <button type="button" class="btn no-print" data-panel-toggle="monthly" data-panel-target="yoy">YoY Overlay</button>
+            {% endif %}
+            <span class="chart-readout" data-chart-readout data-default-readout="Hover a bar for monthly breakdown">Hover a bar for monthly breakdown</span>
+          </div>
+        </div>
+        <div data-panel-view="monthly" data-panel-name="timeline">
+          <div class="chart-wrap">{{ monthly_timeline_svg|safe }}</div>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch" style="background:hsl(var(--teal))"></span><span>Monthly Net</span></span>
+            <span class="legend-item"><span class="legend-swatch" style="background:hsl(var(--highlight))"></span><span>3-Month Rolling Avg</span></span>
+          </div>
+        </div>
+        {% if !monthly_yoy_svg.is_empty() %}
+        <div class="hidden" data-panel-view="monthly" data-panel-name="yoy">
+          <div class="chart-wrap">{{ monthly_yoy_svg|safe }}</div>
+          <div class="chart-legend">
+            {% for item in year_legend %}
+            <span class="legend-item"><span class="legend-swatch" style="background:{{ item.color }}"></span><span>{{ item.label }}</span></span>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+      </article>
+
+      <article class="panel" data-chart-root="cumulative">
+        <div class="panel-head">
+          <h2 class="panel-title">Cumulative Spending</h2>
+          <span class="chart-readout" data-chart-readout data-default-readout="{{ cumulative_readout }}">{{ cumulative_readout }}</span>
+        </div>
+        <div class="chart-wrap">{{ cumulative_svg|safe }}</div>
+        {% if year_legend.len() > 1 %}
+        <div class="chart-legend">
+          {% for item in year_legend %}
+          <span class="legend-item"><span class="legend-swatch" style="background:{{ item.color }}"></span><span>{{ item.label }}</span></span>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </article>
+    </section>
+
+    <section class="grid-2">
+      <article class="panel" data-chart-root="categories">
+        <div class="panel-head">
+          <h2 class="panel-title">Spending by Category</h2>
+          <span class="chart-readout" data-chart-readout data-default-readout="Click a category to filter transactions">Click a category to filter transactions</span>
+        </div>
+        <div class="category-layout">
+          <div>{{ category_donut_svg|safe }}</div>
+          <div class="cat-list">
+            {% for cat in category_rows %}
+            <div class="cat-row" data-filter-category="{{ cat.name }}">
+              <span class="legend-swatch" style="background:{{ cat.color }}"></span>
+              <span class="cat-name">{{ cat.name }}</span>
+              <span class="tone-muted">{{ cat.share }}</span>
+              <span>{{ cat.net }}</span>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+      </article>
+
+      <article class="panel" data-chart-root="weekdays">
+        <div class="panel-head">
+          <h2 class="panel-title">Weekday Distribution</h2>
+          <span class="chart-readout" data-chart-readout data-default-readout="{{ weekday_readout }}">{{ weekday_readout }}</span>
+        </div>
+        <div class="chart-wrap">{{ weekday_svg|safe }}</div>
+      </article>
+    </section>
+
+    <section class="panel" data-chart-root="merchants">
+      <div class="panel-head">
+        <h2 class="panel-title">Top Merchants</h2>
+        <div class="control-group">
+          <button type="button" class="btn is-active no-print" data-panel-toggle="merchants" data-panel-target="spend">By Spend</button>
+          <button type="button" class="btn no-print" data-panel-toggle="merchants" data-panel-target="freq">By Frequency</button>
+          <span class="chart-readout" data-chart-readout data-default-readout="Click a merchant bar to filter transactions">Click a merchant bar to filter transactions</span>
+        </div>
+      </div>
+      <div data-panel-view="merchants" data-panel-name="spend">
+        <div class="chart-wrap">{{ merchants_spend_svg|safe }}</div>
+      </div>
+      <div class="hidden" data-panel-view="merchants" data-panel-name="freq">
+        <div class="chart-wrap">{{ merchants_freq_svg|safe }}</div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <article class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Recurring Subscriptions</h2>
+          <span class="chart-readout">{{ recurring_readout }}</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Merchant</th>
+                <th>Category</th>
+                <th class="num">Months</th>
+                <th class="num">Typical</th>
+                <th class="num">Est. / Mo</th>
+                <th class="num">Est. / Yr</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% if recurring_rows.is_empty() %}
+              <tr><td colspan="6" class="empty-state">No recurring subscriptions detected (requires 3+ months).</td></tr>
+              {% else %}
+              {% for row in recurring_rows %}
+              <tr>
+                <td><span class="merchant-link" data-filter-merchant="{{ row.name }}">{{ row.name }}</span></td>
+                <td>{{ row.category }}</td>
+                <td class="num">{{ row.distinct_months }}</td>
+                <td class="num">{{ row.typical }}</td>
+                <td class="num tone-teal">{{ row.monthly }}</td>
+                <td class="num tone-highlight">{{ row.annual }}</td>
+              </tr>
+              {% endfor %}
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Notable Highlights</h2>
+          <div class="control-group">
+            <button type="button" class="btn is-active no-print" data-panel-toggle="insights" data-panel-target="largest">Largest</button>
+            {% if !yoy_mover_rows.is_empty() %}
+            <button type="button" class="btn no-print" data-panel-toggle="insights" data-panel-target="movers">YoY Movers</button>
+            {% endif %}
+          </div>
+        </div>
+        <div data-panel-view="insights" data-panel-name="largest">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Merchant</th>
+                  <th>Category</th>
+                  <th class="num">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% if largest_rows.is_empty() %}
+                <tr><td colspan="4" class="empty-state">No positive purchases recorded.</td></tr>
+                {% else %}
+                {% for row in largest_rows %}
+                <tr>
+                  <td class="tone-muted">{{ row.date }}</td>
+                  <td><span class="merchant-link" data-filter-merchant="{{ row.name }}">{{ row.name }}</span></td>
+                  <td>{{ row.category }}</td>
+                  <td class="num tone-highlight">{{ row.amount }}</td>
+                </tr>
+                {% endfor %}
+                {% endif %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        {% if !yoy_mover_rows.is_empty() %}
+        <div class="hidden" data-panel-view="insights" data-panel-name="movers">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Merchant</th>
+                  <th class="num">{{ movers_previous_year }}</th>
+                  <th class="num">{{ movers_current_year }}</th>
+                  <th class="num">Change</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for row in yoy_mover_rows %}
+                <tr>
+                  <td><span class="merchant-link" data-filter-merchant="{{ row.name }}">{{ row.name }}</span></td>
+                  <td class="num tone-muted">{{ row.previous }}</td>
+                  <td class="num">{{ row.current }}</td>
+                  <td class="num {{ row.delta_class }}">{{ row.delta }}</td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        {% endif %}
+      </article>
+    </section>
+
+    <section class="panel" aria-label="Transactions explorer">
+      <div class="panel-head">
+        <h2 class="panel-title">Transactions</h2>
+        <span class="chart-readout" id="transactions-readout">{{ transaction_rows.len() }} matching transaction(s)</span>
+      </div>
+      <div class="control-strip no-print" style="margin:0 -18px 10px -18px;border-top:1px solid hsl(var(--border))">
+        <div class="control-group" id="year-filters">
+          <span class="control-label">Years</span>
+          <button type="button" class="btn is-active" data-year-filter="all">All ({{ available_years.len() }})</button>
+          {% for year in available_years %}
+          <button type="button" class="btn" data-year-filter="{{ year }}">{{ year }}</button>
+          {% endfor %}
+        </div>
+        <div class="control-group">
+          <label class="control-label" for="category-filter">Category</label>
+          <select id="category-filter" class="select">
+            <option value="">All categories</option>
+            {% for cat in category_rows %}
+            <option value="{{ cat.name }}">{{ cat.name }}</option>
+            {% endfor %}
+          </select>
+          <label class="control-label" for="merchant-search">Search</label>
+          <input id="merchant-search" class="input" type="search" placeholder="Filter merchant or raw text…">
+          <button type="button" class="btn" id="btn-dj-only">DJ Only</button>
+          <button type="button" class="btn" id="btn-reset-filters">Reset</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="transactions-table">
+          <thead>
+            <tr>
+              <th class="is-sortable" data-sort="date">Date ↓</th>
+              <th class="is-sortable" data-sort="name">Merchant</th>
+              <th class="is-sortable" data-sort="category">Category</th>
+              <th class="num is-sortable" data-sort="cents">Amount</th>
+            </tr>
+          </thead>
+          <tbody id="transactions-tbody">
+            {% if transaction_rows.is_empty() %}
+            <tr data-empty-row="1"><td colspan="4" class="empty-state">No transactions recorded.</td></tr>
+            {% else %}
+            {% for row in transaction_rows %}
+            <tr
+              data-tx-row="1"
+              data-year="{{ row.year }}"
+              data-date="{{ row.date }}"
+              data-name="{{ row.name }}"
+              data-raw="{{ row.raw_name }}"
+              data-category="{{ row.category }}"
+              data-cents="{{ row.sum_cents }}"
+              data-dj="{{ row.is_dj }}"
+            >
+              <td class="tone-muted">{{ row.date }}</td>
+              <td><span class="merchant-link" title="{{ row.raw_name }}" data-filter-merchant="{{ row.name }}">{{ row.name }}</span></td>
+              <td>
+                <span class="cat-badge">
+                  <span class="legend-swatch" style="background:{{ row.category_color }}"></span>
+                  <span>{{ row.category }}</span>
+                </span>
+              </td>
+              <td class="num {{ row.amount_class }}">{{ row.amount }}</td>
+            </tr>
+            {% endfor %}
+            {% endif %}
+          </tbody>
+        </table>
+      </div>
+      <div class="table-footer no-print">
+        <span id="transactions-page-info">Showing all {{ transaction_rows.len() }} rows</span>
+        <div class="control-group">
+          <button type="button" class="btn" id="btn-prev-page">Prev</button>
+          <button type="button" class="btn" id="btn-next-page">Next</button>
+          <button type="button" class="btn" id="btn-toggle-all">Show All</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="report-footer">
+    <span>Generated offline by visaparse</span>
+    <span>Generated {{ generated_at }}</span>
+  </footer>
+
+  <div class="floating-tooltip" id="floating-tooltip" role="tooltip"></div>
+
+  <script>
+{{ js|safe }}
+  </script>
+</body>
+</html>
