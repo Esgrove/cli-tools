@@ -259,13 +259,12 @@ impl ActiveLockStore {
             return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new())));
         }
 
-        let now = unix_now_secs();
-        let expires_at = now.saturating_add(self.ttl_secs);
-
         let write_txn = self
             .database
             .begin_write()
             .context("Failed to begin active lock write transaction")?;
+        let now = unix_now_secs();
+        let expires_at = now.saturating_add(self.ttl_secs);
 
         let blocking = {
             let mut table = write_txn
@@ -324,12 +323,12 @@ impl ActiveLockStore {
             });
         }
 
-        let now = unix_now_secs();
-        let expires_at = now.saturating_add(self.ttl_secs);
         let write_txn = self
             .database
             .begin_write()
             .context("Failed to begin batch active lock write transaction")?;
+        let now = unix_now_secs();
+        let expires_at = now.saturating_add(self.ttl_secs);
 
         let mut holders = Vec::with_capacity(groups.len());
         let mut acquired_keys = Vec::new();
@@ -800,11 +799,11 @@ fn refresh_heartbeat(database: &Database, owner_id: &str, locked_paths: &[String
     if locked_paths.is_empty() {
         return Ok(());
     }
-    let now = unix_now_secs();
-    let expires_at = now.saturating_add(ttl_secs);
     let write_txn = database
         .begin_write()
         .context("Failed to begin heartbeat transaction")?;
+    let now = unix_now_secs();
+    let expires_at = now.saturating_add(ttl_secs);
     {
         let mut table = write_txn
             .open_table(ACTIVE_LOCKS_TABLE)
@@ -1935,5 +1934,118 @@ mod test_quiescent_cutover {
 
         let store = ActiveLockStore::open_at(redb_path, "dirmove").unwrap();
         assert_eq!(store.tool, "dirmove");
+    }
+}
+
+#[cfg(test)]
+mod test_lease_timing_after_writer_wait {
+    use std::sync::mpsc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn try_acquire_try_acquire_each_and_heartbeat_stamp_leases_after_writer_wait() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("contended.redb");
+        let store = Arc::new(ActiveLockStore::open_at(db_path, "vconvert").unwrap().with_ttl_secs(2));
+        let path_one = dir.path().join("one.mkv");
+        let path_two = dir.path().join("two.mkv");
+
+        // 1. Contended try_acquire: wait exceeds ttl_secs (2s), yet acquired lease must start AFTER writer release.
+        let held_write = store.database.begin_write().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_store = Arc::clone(&store);
+        let worker_path = path_one.clone();
+        let handle = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker_store
+                .try_acquire(std::slice::from_ref(&worker_path), "convert")
+                .unwrap()
+        });
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(2100));
+        let released_at = unix_now_secs();
+        held_write.commit().unwrap();
+
+        let AcquireOutcome::Acquired(guard_one) = handle.join().unwrap() else {
+            panic!("expected lock acquisition after writer release");
+        };
+        let key_one = normalize_lock_path(&path_one);
+        let info_one = {
+            let read_txn = store.database.begin_read().unwrap();
+            let table = read_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            table.get(key_one.as_str()).unwrap().unwrap().value()
+        };
+        assert!(
+            info_one.started_at >= released_at,
+            "try_acquire must stamp started_at after writer wait: started_at={} released_at={}",
+            info_one.started_at,
+            released_at
+        );
+        assert_eq!(info_one.expires_at, info_one.started_at + 2);
+        assert!(info_one.expires_at > unix_now_secs());
+
+        // 2. Contended try_acquire_each: stamp after writer release.
+        let held_write = store.database.begin_write().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_store = Arc::clone(&store);
+        let worker_path = path_two.clone();
+        let handle = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker_store.try_acquire_each(&[vec![worker_path]], "move").unwrap()
+        });
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(2100));
+        let released_at = unix_now_secs();
+        held_write.commit().unwrap();
+
+        let batch = handle.join().unwrap();
+        let key_two = normalize_lock_path(&path_two);
+        let info_two = {
+            let read_txn = store.database.begin_read().unwrap();
+            let table = read_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            table.get(key_two.as_str()).unwrap().unwrap().value()
+        };
+        assert!(
+            info_two.started_at >= released_at,
+            "try_acquire_each must stamp started_at after writer wait: started_at={} released_at={}",
+            info_two.started_at,
+            released_at
+        );
+        assert_eq!(info_two.expires_at, info_two.started_at + 2);
+
+        // 3. Contended refresh_heartbeat: stamp heartbeat_at and expires_at after writer release.
+        let held_write = store.database.begin_write().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_db = Arc::clone(&store.database);
+        let owner = store.owner_id().to_owned();
+        let locked = vec![key_two.clone()];
+        let handle = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            refresh_heartbeat(&worker_db, &owner, &locked, 2).unwrap();
+        });
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(2100));
+        let released_at = unix_now_secs();
+        held_write.commit().unwrap();
+        handle.join().unwrap();
+
+        let refreshed = {
+            let read_txn = store.database.begin_read().unwrap();
+            let table = read_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            table.get(key_two.as_str()).unwrap().unwrap().value()
+        };
+        assert!(
+            refreshed.heartbeat_at >= released_at,
+            "refresh_heartbeat must stamp heartbeat_at after writer wait: heartbeat_at={} released_at={}",
+            refreshed.heartbeat_at,
+            released_at
+        );
+        assert_eq!(refreshed.expires_at, refreshed.heartbeat_at + 2);
+
+        drop(batch);
+        drop(guard_one);
     }
 }
