@@ -11,14 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use filefind_common::types::IndexedVolume;
-use filefind_common::{Database, extract_drive_letter_from_str};
+use filefind_common::{Database, FileSummary, extract_drive_letter_from_str};
 use rayon::prelude::*;
 use tracing::{debug, info, trace, warn};
-
-/// Batch size for delete operations to avoid SQL statement size limits.
-const DELETE_BATCH_SIZE: usize = 500;
 
 /// Statistics from a prune operation.
 #[derive(Debug, Default, Clone)]
@@ -31,24 +28,17 @@ pub struct PruneStats {
     pub entries_checked: u64,
     /// Number of filesystem checks skipped due to missing parent directories.
     pub checks_skipped: u64,
+    /// Full paths deleted from the database, used to mirror removals in the in-memory index.
+    pub removed_paths: Vec<String>,
 }
 
 /// Entry from the database to check for existence.
-struct EntryToCheck {
-    /// Database row ID.
-    id: i64,
-    /// Owning volume ID.
-    volume_id: i64,
-    /// Full path of the entry.
-    full_path: String,
-    /// Whether this is a directory.
-    is_directory: bool,
-}
+type EntryToCheck = FileSummary;
 
 /// Results from checking a single volume's entries.
 struct VolumeCheckResult {
-    /// IDs of entries to delete.
-    ids_to_delete: Vec<i64>,
+    /// Full paths of entries to delete.
+    paths_to_delete: Vec<String>,
     /// Count of directories to be removed.
     directories_removed: u64,
     /// Count of files to be removed.
@@ -120,16 +110,17 @@ pub fn prune_volume_entries(database: &Database, volume_id: i64, verbose: bool) 
 
     let result = check_volume_entries_with_probe(entries, &probe_path_presence);
 
+    if !result.paths_to_delete.is_empty() {
+        database.delete_files_by_paths(&result.paths_to_delete)?;
+    }
+
     let stats = PruneStats {
         directories_removed: result.directories_removed,
         files_removed: result.files_removed,
         entries_checked: result.entries_checked,
         checks_skipped: result.checks_skipped,
+        removed_paths: result.paths_to_delete,
     };
-
-    if !result.ids_to_delete.is_empty() {
-        delete_entries_by_ids(database, &result.ids_to_delete)?;
-    }
 
     info!(
         "Volume {} prune: checked {} entries, removed {} files and {} directories",
@@ -208,20 +199,21 @@ pub fn prune_multiple_volumes(
 
     // Step 3: Aggregate results and delete from database (sequential)
     let mut stats = PruneStats::default();
-    let mut all_ids_to_delete: Vec<i64> = Vec::new();
+    let mut all_paths_to_delete: Vec<String> = Vec::new();
 
     for result in volume_results {
         stats.directories_removed += result.directories_removed;
         stats.files_removed += result.files_removed;
         stats.entries_checked += result.entries_checked;
         stats.checks_skipped += result.checks_skipped;
-        all_ids_to_delete.extend(result.ids_to_delete);
+        all_paths_to_delete.extend(result.paths_to_delete);
     }
 
-    if !all_ids_to_delete.is_empty() {
-        let deleted = delete_entries_by_ids(database, &all_ids_to_delete)?;
+    if !all_paths_to_delete.is_empty() {
+        let deleted = database.delete_files_by_paths(&all_paths_to_delete)?;
         debug!("Deleted {} entries from database", deleted);
     }
+    stats.removed_paths = all_paths_to_delete;
 
     info!(
         "Multi-volume prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
@@ -268,21 +260,22 @@ fn prune_missing_entries_with_probe(
 
     // Aggregate results
     let mut stats = PruneStats::default();
-    let mut all_ids_to_delete: Vec<i64> = Vec::new();
+    let mut all_paths_to_delete: Vec<String> = Vec::new();
 
     for result in volume_results {
         stats.directories_removed += result.directories_removed;
         stats.files_removed += result.files_removed;
         stats.entries_checked += result.entries_checked;
         stats.checks_skipped += result.checks_skipped;
-        all_ids_to_delete.extend(result.ids_to_delete);
+        all_paths_to_delete.extend(result.paths_to_delete);
     }
 
     // Delete all missing entries from database
-    if !all_ids_to_delete.is_empty() {
-        let deleted = delete_entries_by_ids(database, &all_ids_to_delete)?;
+    if !all_paths_to_delete.is_empty() {
+        let deleted = database.delete_files_by_paths(&all_paths_to_delete)?;
         debug!("Deleted {} entries from database", deleted);
     }
+    stats.removed_paths = all_paths_to_delete;
 
     info!(
         "Prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
@@ -370,7 +363,7 @@ fn path_is_within_mount(path: &str, mount_point: &str) -> bool {
     path == trimmed || path.strip_prefix(trimmed).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Check entries for a single volume and return IDs to delete.
+/// Check entries for a single volume and return paths to delete.
 ///
 /// Processes directories first (sorted by path length) to enable parent-directory caching.
 /// Only confirmed `Missing` entries are scheduled for deletion.
@@ -380,7 +373,7 @@ fn check_volume_entries_with_probe(
     probe: &(impl Fn(&Path) -> PathPresence + Sync),
 ) -> VolumeCheckResult {
     let mut result = VolumeCheckResult {
-        ids_to_delete: Vec::new(),
+        paths_to_delete: Vec::new(),
         directories_removed: 0,
         files_removed: 0,
         entries_checked: 0,
@@ -405,7 +398,7 @@ fn check_volume_entries_with_probe(
         if is_parent_missing(&entry.full_path, &missing_directories) {
             trace!("Skipping {} - parent directory is missing", entry.full_path);
             result.checks_skipped += 1;
-            result.ids_to_delete.push(entry.id);
+            result.paths_to_delete.push(entry.full_path.clone());
             result.directories_removed += 1;
             missing_directories.insert(entry.full_path);
             continue;
@@ -424,7 +417,7 @@ fn check_volume_entries_with_probe(
             }
             PathPresence::Missing => {
                 debug!("Directory no longer exists: {}", entry.full_path);
-                result.ids_to_delete.push(entry.id);
+                result.paths_to_delete.push(entry.full_path.clone());
                 result.directories_removed += 1;
                 missing_directories.insert(entry.full_path);
             }
@@ -442,7 +435,7 @@ fn check_volume_entries_with_probe(
         if is_parent_missing(&entry.full_path, &missing_directories) {
             trace!("Skipping {} - parent directory is missing", entry.full_path);
             result.checks_skipped += 1;
-            result.ids_to_delete.push(entry.id);
+            result.paths_to_delete.push(entry.full_path);
             result.files_removed += 1;
             continue;
         }
@@ -469,7 +462,7 @@ fn check_volume_entries_with_probe(
             PathPresence::Missing => {
                 trace!("Skipping {} - parent directory doesn't exist", entry.full_path);
                 result.checks_skipped += 1;
-                result.ids_to_delete.push(entry.id);
+                result.paths_to_delete.push(entry.full_path);
                 result.files_removed += 1;
                 continue;
             }
@@ -483,7 +476,7 @@ fn check_volume_entries_with_probe(
 
         if probe(Path::new(&entry.full_path)) == PathPresence::Missing {
             debug!("File no longer exists: {}", entry.full_path);
-            result.ids_to_delete.push(entry.id);
+            result.paths_to_delete.push(entry.full_path);
             result.files_removed += 1;
         }
     }
@@ -585,30 +578,7 @@ fn group_entries_by_volume(entries: Vec<EntryToCheck>) -> HashMap<String, Vec<En
 
 /// Get all entries from the database.
 fn get_all_entries(database: &Database) -> Result<Vec<EntryToCheck>> {
-    let connection = database.connection();
-
-    let mut statement = connection
-        .prepare(
-            r"
-            SELECT id, volume_id, full_path, is_directory
-            FROM files
-            ",
-        )
-        .context("Failed to prepare entries query")?;
-
-    let entries = statement
-        .query_map([], |row| {
-            Ok(EntryToCheck {
-                id: row.get(0)?,
-                volume_id: row.get(1)?,
-                full_path: row.get(2)?,
-                is_directory: row.get(3)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .context("Failed to query entries")?;
-
-    Ok(entries)
+    database.get_file_summaries(None, None)
 }
 
 /// Get entries for a specific volume from the database.
@@ -616,89 +586,7 @@ fn get_all_entries(database: &Database) -> Result<Vec<EntryToCheck>> {
 /// If `max_id` is provided, only returns entries with `id <= max_id`.
 /// This is useful to skip entries that were just inserted during the current scan.
 fn get_entries_for_volume(database: &Database, volume_id: i64, max_id: Option<i64>) -> Result<Vec<EntryToCheck>> {
-    let connection = database.connection();
-
-    let entries = if let Some(max) = max_id {
-        let mut statement = connection
-            .prepare(
-                r"
-                SELECT id, volume_id, full_path, is_directory
-                FROM files
-                WHERE volume_id = ?1 AND id <= ?2
-                ",
-            )
-            .context("Failed to prepare volume entries query")?;
-
-        statement
-            .query_map([volume_id, max], |row| {
-                Ok(EntryToCheck {
-                    id: row.get(0)?,
-                    volume_id: row.get(1)?,
-                    full_path: row.get(2)?,
-                    is_directory: row.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to query volume entries")?
-    } else {
-        let mut statement = connection
-            .prepare(
-                r"
-                SELECT id, volume_id, full_path, is_directory
-                FROM files
-                WHERE volume_id = ?1
-                ",
-            )
-            .context("Failed to prepare volume entries query")?;
-
-        statement
-            .query_map([volume_id], |row| {
-                Ok(EntryToCheck {
-                    id: row.get(0)?,
-                    volume_id: row.get(1)?,
-                    full_path: row.get(2)?,
-                    is_directory: row.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to query volume entries")?
-    };
-
-    Ok(entries)
-}
-
-/// Delete entries from the database by their IDs.
-fn delete_entries_by_ids(database: &Database, ids: &[i64]) -> Result<u64> {
-    if ids.is_empty() {
-        return Ok(0);
-    }
-
-    let connection = database.connection();
-
-    // Use a transaction for better performance
-    let transaction = connection.unchecked_transaction()?;
-
-    let mut deleted = 0u64;
-
-    for chunk in ids.chunks(DELETE_BATCH_SIZE) {
-        // Build a parameterized query with placeholders
-        let placeholders: Vec<&str> = chunk.iter().map(|_| "?").collect();
-        let query = format!("DELETE FROM files WHERE id IN ({})", placeholders.join(", "));
-
-        let mut statement = transaction.prepare(&query)?;
-
-        // Bind all the IDs
-        for (index, id) in chunk.iter().enumerate() {
-            statement.raw_bind_parameter(index + 1, *id)?;
-        }
-
-        let rows = statement.raw_execute()?;
-        deleted += rows as u64;
-    }
-
-    transaction.commit()?;
-
-    Ok(deleted)
+    database.get_file_summaries(Some(volume_id), max_id)
 }
 
 #[cfg(test)]

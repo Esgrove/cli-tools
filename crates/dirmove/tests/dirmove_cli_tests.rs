@@ -58,7 +58,7 @@ fn dirmove_command(home: &Path) -> Command {
         // Skip the user config, since Windows resolves the home directory without HOME.
         .env("CLI_TOOLS_CONFIG", "")
         // Windows resolves the data directory from the known folder API and ignores HOME.
-        .env("CLI_TOOLS_DB", home.join(".local/share/cli-tools/cli-tools.db"))
+        .env("CLI_TOOLS_DB", home.join(".local/share/cli-tools/cli-tools.redb"))
         .env("FILEFIND_DB", home.join("filefind.db"))
         .env("FILEFIND_CONFIG", home.join("filefind.toml"))
         .env("NO_COLOR", "1")
@@ -68,7 +68,7 @@ fn dirmove_command(home: &Path) -> Command {
 
 /// Return whether the name database exists anywhere under `home`.
 fn database_exists(home: &TempTree) -> bool {
-    home.files().iter().any(|file| file.ends_with("cli-tools.db"))
+    home.files().iter().any(|file| file.ends_with("cli-tools.redb"))
 }
 
 /// Standard output as text.
@@ -598,7 +598,7 @@ fn unpack_and_merge_skip_directories_with_actively_locked_files() {
     let locked_merge_file = tree.file_with("Inbox/Show Alpha/locked.mkv", "locked vid");
     tree.dir("Library/Show Alpha");
     let home = TempTree::new();
-    let db_path = home.join(".local/share/cli-tools/cli-tools.db");
+    let db_path = home.join(".local/share/cli-tools/cli-tools.redb");
 
     let store = ActiveLockStore::open_at(db_path, "vconvert").expect("open lock store");
     let _guard = match store
@@ -638,7 +638,7 @@ fn file_moves_skip_actively_locked_files_and_move_the_rest() {
     tree.file_with("Inbox/Show.Alpha.S01E03.mkv", "three");
     tree.dir("Library/Show Alpha");
     let home = TempTree::new();
-    let db_path = home.join(".local/share/cli-tools/cli-tools.db");
+    let db_path = home.join(".local/share/cli-tools/cli-tools.redb");
     let store = ActiveLockStore::open_at(db_path, "vconvert").expect("open lock store");
     let AcquireOutcome::Acquired(_guard) = store
         .try_acquire(std::slice::from_ref(&locked_file), "convert")

@@ -1,13 +1,15 @@
 //! Duplicate detection that groups indexed files by their case-insensitive file stem.
 //!
-//! The scan counts stems in one pass over the file names,
-//! then collects the entries of every stem that occurs more than once.
+//! The scan reads non-directory entries once in `full_path` order,
+//! counts stems in a first pass, and collects every stem occurring more than once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
+use redb::{ReadableDatabase, ReadableTable};
 
-use super::{Database, row_to_file_entry};
+use super::Database;
+use super::schema::{FILES_TABLE, StoredFile};
 use crate::types::FileEntry;
 
 /// Number of processed files between duplicate scan progress updates.
@@ -31,8 +33,7 @@ impl Database {
     /// Find duplicate files and report scan progress.
     ///
     /// The progress callback receives `(processed, total)` counts.
-    /// Duplicate detection scans file names once to count stems.
-    /// It then scans file entries once to collect matching groups.
+    /// Duplicate detection counts stems in a first pass and collects matching groups in a second pass.
     /// Therefore, `total` is twice the number of indexed non-directory files.
     ///
     /// # Errors
@@ -41,117 +42,133 @@ impl Database {
     where
         F: FnMut(u64, u64),
     {
-        let total_files_count = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM files WHERE is_directory = 0", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .context("Failed to count files for duplicate scan")?;
-        let total_files = u64::try_from(total_files_count).context("File count was negative")?;
+        let files = self.read_non_directory_files()?;
+        let total_files = u64::try_from(files.len()).unwrap_or(u64::MAX);
         let total_work = total_files.saturating_mul(2);
         update_progress(0, total_work);
 
-        if total_files == 0 {
+        if files.is_empty() {
             return Ok(Vec::new());
         }
 
-        let duplicate_stems = self.find_duplicate_stems(total_work, &mut update_progress)?;
+        let duplicate_stems = find_duplicate_stems(&files, total_work, &mut update_progress);
 
         if duplicate_stems.is_empty() {
             update_progress(total_work, total_work);
             return Ok(Vec::new());
         }
 
-        let groups = self.collect_duplicate_groups(&duplicate_stems, total_files, total_work, &mut update_progress)?;
+        let groups = collect_duplicate_groups(files, &duplicate_stems, total_files, total_work, &mut update_progress);
         update_progress(total_work, total_work);
 
         Ok(groups.into_iter().collect())
     }
 
-    /// Scan indexed file names and return stems that appear more than once.
-    ///
-    /// Reports progress while reading each file name.
-    /// The returned stems are lowercased for case-insensitive grouping.
-    fn find_duplicate_stems<F>(&self, total_work: u64, update_progress: &mut F) -> Result<HashSet<String>>
-    where
-        F: FnMut(u64, u64),
-    {
-        let mut stem_counts: HashMap<String, u64> = HashMap::new();
-        let mut file_statement = self.connection.prepare(
-            r"
-            SELECT name
-            FROM files
-            WHERE is_directory = 0
-            ",
-        )?;
-        let mut rows = file_statement.query([])?;
-        let mut processed = 0;
-        let mut stem = String::new();
+    /// Read all non-directory rows once in ascending `full_path` order.
+    fn read_non_directory_files(&self) -> Result<Vec<(String, StoredFile)>> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin duplicate scan read")?;
+        let files_table = read_transaction
+            .open_table(FILES_TABLE)
+            .context("Failed to open files table for duplicate scan")?;
 
-        while let Some(row) = rows.next()? {
-            lowercase_into(file_stem(row.get_ref(0)?.as_str()?), &mut stem);
-            if let Some(count) = stem_counts.get_mut(stem.as_str()) {
-                *count += 1;
+        let mut files = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if !stored.is_directory {
+                files.push((path_guard.value().to_string(), stored));
+            }
+        }
+        Ok(files)
+    }
+}
+
+/// Return the filename stem using filefind's duplicate matching rules.
+///
+/// The stem is the portion before the final dot.
+/// Dotfiles such as `.gitignore` keep their full name as the stem.
+#[must_use]
+pub fn file_stem(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    }
+}
+
+/// Replace the contents of `buffer` with `text` lowercased.
+///
+/// ASCII text is lowercased in place in the reused buffer.
+/// Other text goes through `str::to_lowercase`, which also handles a final sigma.
+pub fn lowercase_into(text: &str, buffer: &mut String) {
+    buffer.clear();
+    if text.is_ascii() {
+        buffer.push_str(text);
+        buffer.make_ascii_lowercase();
+    } else {
+        buffer.push_str(&text.to_lowercase());
+    }
+}
+
+/// Count stems across `files` and return the lowercased stems that occur more than once.
+fn find_duplicate_stems<F>(files: &[(String, StoredFile)], total_work: u64, update_progress: &mut F) -> HashSet<String>
+where
+    F: FnMut(u64, u64),
+{
+    let mut stem_counts: HashMap<String, u64> = HashMap::new();
+    let mut processed = 0_u64;
+    let mut stem = String::new();
+
+    for (_, stored) in files {
+        lowercase_into(file_stem(&stored.name), &mut stem);
+        if let Some(count) = stem_counts.get_mut(stem.as_str()) {
+            *count += 1;
+        } else {
+            stem_counts.insert(stem.clone(), 1);
+        }
+        processed += 1;
+        report_duplicate_progress(processed, total_work, update_progress);
+    }
+    update_progress(processed, total_work);
+
+    stem_counts
+        .into_iter()
+        .filter_map(|(stem, count)| (count >= 2).then_some(stem))
+        .collect()
+}
+
+/// Collect entries whose stems belong to `duplicate_stems`, preserving ascending `full_path` order.
+fn collect_duplicate_groups<F>(
+    files: Vec<(String, StoredFile)>,
+    duplicate_stems: &HashSet<String>,
+    total_files: u64,
+    total_work: u64,
+    update_progress: &mut F,
+) -> BTreeMap<String, Vec<FileEntry>>
+where
+    F: FnMut(u64, u64),
+{
+    let mut groups: BTreeMap<String, Vec<FileEntry>> = BTreeMap::new();
+    let mut processed = total_files;
+    let mut stem = String::new();
+
+    for (full_path, stored) in files {
+        lowercase_into(file_stem(&stored.name), &mut stem);
+        if duplicate_stems.contains(stem.as_str()) {
+            let entry = stored.into_entry(full_path);
+            if let Some(group) = groups.get_mut(stem.as_str()) {
+                group.push(entry);
             } else {
-                stem_counts.insert(stem.clone(), 1);
+                groups.insert(stem.clone(), vec![entry]);
             }
-            processed += 1;
-            report_duplicate_progress(processed, total_work, update_progress);
         }
-        update_progress(processed, total_work);
-
-        Ok(stem_counts
-            .into_iter()
-            .filter_map(|(stem, count)| (count >= 2).then_some(stem))
-            .collect())
+        processed += 1;
+        report_duplicate_progress(processed, total_work, update_progress);
     }
 
-    /// Collect file entries whose stems are known duplicates.
-    ///
-    /// Groups are keyed by lowercased stem.
-    /// Files are read ordered by full path.
-    /// This preserves path order within each duplicate group.
-    /// Progress starts at `total_files` because stem counting is the first half of the scan.
-    fn collect_duplicate_groups<F>(
-        &self,
-        duplicate_stems: &HashSet<String>,
-        total_files: u64,
-        total_work: u64,
-        update_progress: &mut F,
-    ) -> Result<BTreeMap<String, Vec<FileEntry>>>
-    where
-        F: FnMut(u64, u64),
-    {
-        let mut file_statement = self.connection.prepare(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE is_directory = 0
-            ORDER BY full_path
-            ",
-        )?;
-        let mut rows = file_statement.query([])?;
-        let mut groups: BTreeMap<String, Vec<FileEntry>> = BTreeMap::new();
-        let mut processed = total_files;
-        let mut stem = String::new();
-
-        while let Some(row) = rows.next()? {
-            // Only rows with a duplicate stem are read into a full entry
-            lowercase_into(file_stem(row.get_ref(3)?.as_str()?), &mut stem);
-            if duplicate_stems.contains(stem.as_str()) {
-                let entry = row_to_file_entry(row)?;
-                if let Some(group) = groups.get_mut(stem.as_str()) {
-                    group.push(entry);
-                } else {
-                    groups.insert(stem.clone(), vec![entry]);
-                }
-            }
-            processed += 1;
-            report_duplicate_progress(processed, total_work, update_progress);
-        }
-
-        Ok(groups)
-    }
+    groups
 }
 
 /// Report duplicate scan progress at throttled intervals.
@@ -164,31 +181,6 @@ where
 {
     if processed == total || processed.is_multiple_of(DUPLICATE_PROGRESS_UPDATE_INTERVAL) {
         update_progress(processed, total);
-    }
-}
-
-/// Return the filename stem using filefind's duplicate matching rules.
-///
-/// The stem is the portion before the final dot.
-/// Dotfiles such as `.gitignore` keep their full name as the stem.
-fn file_stem(name: &str) -> &str {
-    match name.rsplit_once('.') {
-        Some((stem, _)) if !stem.is_empty() => stem,
-        _ => name,
-    }
-}
-
-/// Replace the contents of `buffer` with `text` lowercased.
-///
-/// ASCII text is lowercased in place in the reused buffer.
-/// Other text goes through `str::to_lowercase`, which also handles a final sigma.
-fn lowercase_into(text: &str, buffer: &mut String) {
-    buffer.clear();
-    if text.is_ascii() {
-        buffer.push_str(text);
-        buffer.make_ascii_lowercase();
-    } else {
-        buffer.push_str(&text.to_lowercase());
     }
 }
 

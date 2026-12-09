@@ -126,16 +126,6 @@ struct DriveUsnBatch {
     next_usn: i64,
 }
 
-/// Database row loaded while rebuilding the directory MFT path cache.
-struct CachedDirectoryRow {
-    /// Uppercase Windows drive letter derived from the volume mount point, if any.
-    drive_letter: Option<char>,
-    /// MFT file reference number of the directory.
-    mft_reference: u64,
-    /// Full indexed directory path.
-    path: String,
-}
-
 /// Volume monitor that tracks a single volume.
 struct VolumeMonitor {
     /// USN monitor for NTFS volumes (None for non-NTFS).
@@ -241,10 +231,8 @@ impl Daemon {
 
         self.database = Some(database);
 
-        // Update IPC state with database stats
-        if let Some(ref database) = self.database {
-            self.ipc_state.update_from_database(database);
-        }
+        // Load the persisted index into RAM right away so IPC queries work during startup scans.
+        self.reload_memory_index()?;
 
         // Arm the file watcher before walking so changes during startup scans are buffered and replayed.
         // Drives that get a USN monitor after the scan are left to their journal.
@@ -276,15 +264,13 @@ impl Daemon {
                     self.recovery_pending = true;
                 }
             }
-
-            // Update stats after scan
-            if let Some(ref database) = self.database {
-                self.ipc_state.update_from_database(database);
-            }
         }
 
         // Apply the changes tools queued while the daemon was not running, so the cache sees their paths.
         self.apply_queued_path_changes();
+
+        // Refresh the in-memory index after startup scan and queued updates.
+        self.reload_memory_index()?;
 
         // Build path cache for USN and volume path resolution
         self.build_path_cache()?;
@@ -431,10 +417,6 @@ impl Daemon {
                         warn!("Requested rescan incomplete, will retry: {error:#}");
                         self.recovery_pending = true;
                     }
-                    // Update stats after rescan
-                    if let Some(ref database) = self.database {
-                        self.ipc_state.update_from_database(database);
-                    }
                     self.ipc_state.state.store(DaemonStateInfo::Running);
                 }
                 IpcToDaemon::Pause => {
@@ -457,13 +439,17 @@ impl Daemon {
                                     "Prune completed: removed {} files and {} directories",
                                     stats.files_removed, stats.directories_removed
                                 );
+                                if !stats.removed_paths.is_empty() {
+                                    self.ipc_state.with_memory_index_mut(|index| {
+                                        index.delete_files_by_paths(&stats.removed_paths);
+                                    });
+                                }
                             }
                             Err(error) => {
                                 error!("Prune failed: {}", error);
                             }
                         }
-                        // Update stats after prune
-                        self.ipc_state.update_from_database(database);
+                        self.ipc_state.update_from_memory_index();
                     }
                     self.ipc_state.state.store(DaemonStateInfo::Running);
                 }
@@ -510,8 +496,11 @@ impl Daemon {
             warn!("File watcher could not start: {error:#}");
             failed_monitors += 1;
         }
-        if let Some(ref database) = self.database {
-            self.ipc_state.update_from_database(database);
+        if let Err(error) = self.reload_memory_index() {
+            warn!("Failed to reload in-memory index after scan: {error:#}");
+            if let Some(ref database) = self.database {
+                self.ipc_state.update_from_database(database);
+            }
         }
         self.update_monitored_volumes_count();
         let outcome = scan_result?;
@@ -792,6 +781,8 @@ impl Daemon {
             }
         }
 
+        self.ipc_state.update_from_memory_index();
+
         any_failed
     }
 
@@ -821,12 +812,20 @@ impl Daemon {
                     warn!("Could not remove directory moved out of the index: {error:#}");
                     return false;
                 }
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.delete_files_under_path(&old_path);
+                });
                 debug!("Directory moved out of the index: {old_path}");
                 self.path_cache.remove_subtree(drive_letter, &old_path);
             }
-        } else if let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
-            warn!("Could not remove file moved out of the index: {error:#}");
-            return false;
+        } else {
+            if let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
+                warn!("Could not remove file moved out of the index: {error:#}");
+                return false;
+            }
+            self.ipc_state.with_memory_index_mut(|index| {
+                index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
+            });
         }
         true
     }
@@ -840,11 +839,14 @@ impl Daemon {
             if change.is_rename_new()
                 && let Some(old_path) = self.path_cache.get(&key).map(str::to_string)
             {
-                if let Some(ref database) = self.database
-                    && let Err(error) = database.delete_files_under_path(&old_path)
-                {
-                    warn!("Could not remove directory moved out of scope: {error:#}");
-                    return false;
+                if let Some(ref database) = self.database {
+                    if let Err(error) = database.delete_files_under_path(&old_path) {
+                        warn!("Could not remove directory moved out of scope: {error:#}");
+                        return false;
+                    }
+                    self.ipc_state.with_memory_index_mut(|index| {
+                        index.delete_files_under_path(&old_path);
+                    });
                 }
                 self.path_cache.rebase_subtree(drive_letter, &old_path, &path);
             }
@@ -852,10 +854,14 @@ impl Daemon {
         } else if change.is_rename_new()
             && let Some(volume_id) = self.get_volume_id_for_path(Path::new(&path))
             && let Some(ref database) = self.database
-            && let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference])
         {
-            warn!("Could not remove file moved out of scope: {error:#}");
-            return false;
+            if let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
+                warn!("Could not remove file moved out of scope: {error:#}");
+                return false;
+            }
+            self.ipc_state.with_memory_index_mut(|index| {
+                index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
+            });
         }
         true
     }
@@ -876,6 +882,9 @@ impl Daemon {
                     error!("Failed to move indexed path {}: {}", old_path, error);
                     return false;
                 }
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.reconcile_moved_file(&old_path, path, &change.name, true, reference);
+                });
             }
             Err(error) => {
                 error!("Failed to find old path for renamed file {}: {}", path, error);
@@ -903,9 +912,7 @@ impl Daemon {
             needs_rescan |= !self.handle_change_event_with_reference(event, None);
         }
 
-        if let Some(ref database) = self.database {
-            self.ipc_state.update_from_database(database);
-        }
+        self.ipc_state.update_from_memory_index();
 
         needs_rescan
     }
@@ -923,6 +930,9 @@ impl Daemon {
         };
         match database.delete_files_by_mft_references(volume_id, &[reference]) {
             Ok(deleted) => {
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.delete_files_by_mft_references(volume_id, &[reference]);
+                });
                 if deleted > 0 {
                     debug!("Deleted the entry of MFT reference {reference} from {drive_letter}:");
                 }
@@ -971,11 +981,14 @@ impl Daemon {
             mft_reference: change.file_reference,
         };
         if change.is_delete() {
-            if let Some(ref database) = self.database
-                && let Err(error) = database.delete_files_under_path(path)
-            {
-                error!("Failed to remove deleted directory subtree {}: {}", path, error);
-                return false;
+            if let Some(ref database) = self.database {
+                if let Err(error) = database.delete_files_under_path(path) {
+                    error!("Failed to remove deleted directory subtree {}: {}", path, error);
+                    return false;
+                }
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.delete_files_under_path(path);
+                });
             }
             self.path_cache.remove_subtree(drive_letter, path);
         } else if change.is_rename_new() {
@@ -992,7 +1005,12 @@ impl Daemon {
                 let mut pruned_directories = Vec::new();
                 if let Some(ref database) = self.database {
                     match database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope) {
-                        Ok(outcome) => pruned_directories = outcome.pruned_directories,
+                        Ok(outcome) => {
+                            pruned_directories = outcome.pruned_directories;
+                            self.ipc_state.with_memory_index_mut(|index| {
+                                index.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope);
+                            });
+                        }
                         Err(error) => {
                             error!("Failed to rebase renamed directory {}: {}", old_path, error);
                             return false;
@@ -1033,7 +1051,7 @@ impl Daemon {
         match event {
             FileChangeEvent::Created(path) => self.handle_created_event(db, &path, file_reference),
             FileChangeEvent::Modified(path) => self.handle_modified_event(db, &path, file_reference),
-            FileChangeEvent::Deleted(path) => Self::handle_deleted_event(db, &path),
+            FileChangeEvent::Deleted(path) => self.handle_deleted_event(db, &path),
             FileChangeEvent::Renamed { from, to } => self.handle_renamed_event(db, &from, &to, file_reference),
         }
     }
@@ -1064,6 +1082,9 @@ impl Daemon {
             error!("Failed to insert file {}: {}", path.display(), error);
             return false;
         }
+        self.ipc_state.with_memory_index_mut(|index| {
+            index.upsert_file(&entry);
+        });
 
         !metadata.is_dir() || self.index_directory_descendants(db, volume_id, path)
     }
@@ -1090,9 +1111,12 @@ impl Daemon {
                     error!("Failed to update modified file {}: {}", path.display(), error);
                     return false;
                 }
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.upsert_file(&entry);
+                });
                 true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::handle_deleted_event(db, path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.handle_deleted_event(db, path),
             Err(_) => true,
         }
     }
@@ -1125,6 +1149,13 @@ impl Daemon {
                 );
                 return false;
             }
+            self.ipc_state.with_memory_index_mut(|index| {
+                if is_directory {
+                    index.delete_files_under_path(&from_str);
+                } else {
+                    index.delete_file_by_path(&from_str);
+                }
+            });
             return true;
         }
 
@@ -1135,15 +1166,23 @@ impl Daemon {
             if to_metadata.as_ref().is_none_or(std::fs::Metadata::is_dir) {
                 return self.rename_indexed_directory(db, from, to);
             }
-            if !from.exists()
-                && let Err(error) = db.delete_files_under_path(&from_str)
-            {
-                error!("Failed to delete old directory path {}: {}", from.display(), error);
+            if !from.exists() {
+                if let Err(error) = db.delete_files_under_path(&from_str) {
+                    error!("Failed to delete old directory path {}: {}", from.display(), error);
+                    return false;
+                }
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.delete_files_under_path(&from_str);
+                });
+            }
+        } else {
+            if let Err(error) = db.delete_file_by_path(&from_str) {
+                error!("Failed to delete old path {}: {}", from.display(), error);
                 return false;
             }
-        } else if let Err(error) = db.delete_file_by_path(&from_str) {
-            error!("Failed to delete old path {}: {}", from.display(), error);
-            return false;
+            self.ipc_state.with_memory_index_mut(|index| {
+                index.delete_file_by_path(&from_str);
+            });
         }
 
         let Some(volume_id) = self.get_volume_id_for_path(to) else {
@@ -1159,6 +1198,9 @@ impl Daemon {
                 error!("Failed to insert renamed file {}: {}", to.display(), error);
                 return false;
             }
+            self.ipc_state.with_memory_index_mut(|index| {
+                index.upsert_file(&entry);
+            });
             if metadata.is_dir() && !self.index_directory_descendants(db, volume_id, to) {
                 return false;
             }
@@ -1231,8 +1273,14 @@ impl Daemon {
                     failure.error
                 );
             }
+            if let Err(reload_error) = self.ipc_state.reload_memory_index(db) {
+                warn!("Failed to reload in-memory index after partial directory walk: {reload_error:#}");
+            }
             return false;
         }
+        self.ipc_state.with_memory_index_mut(|index| {
+            index.upsert_files(&batch);
+        });
         ok
     }
 
@@ -1245,6 +1293,14 @@ impl Daemon {
 
         let db = self.database.as_ref()?;
         db.get_volume_id_for_path(&path_str).ok().flatten()
+    }
+
+    /// Reload the in-memory index from the database, if open.
+    fn reload_memory_index(&self) -> Result<()> {
+        if let Some(ref database) = self.database {
+            self.ipc_state.reload_memory_index(database)?;
+        }
+        Ok(())
     }
 
     /// Build the path cache from the database for faster path resolution.
@@ -1266,33 +1322,19 @@ impl Daemon {
 
         // Query all directories with MFT references
         self.path_cache.clear();
-        let connection = db.connection();
-        let mut stmt = connection.prepare(
-            "SELECT volumes.mount_point, files.mft_reference, files.full_path FROM files \
-             JOIN volumes ON files.volume_id = volumes.id \
-             WHERE files.is_directory = 1 AND files.mft_reference IS NOT NULL",
-        )?;
-
-        let entries = stmt.query_map([], |row| {
-            let mount_point: String = row.get(0)?;
-            let mft_ref: i64 = row.get(1)?;
-            let path: String = row.get(2)?;
-            Ok(CachedDirectoryRow {
-                drive_letter: mount_point.chars().next().map(|drive| drive.to_ascii_uppercase()),
-                mft_reference: mft_ref as u64,
-                path,
-            })
-        })?;
-
-        for entry in entries {
-            let row = entry?;
-            if let Some(drive_letter) = row.drive_letter {
+        for directory in db.get_directory_mft_paths()? {
+            if let Some(drive_letter) = directory
+                .mount_point
+                .chars()
+                .next()
+                .map(|drive| drive.to_ascii_uppercase())
+            {
                 self.path_cache.insert(
                     DirectoryCacheKey {
                         drive_letter,
-                        mft_reference: row.mft_reference,
+                        mft_reference: directory.mft_reference,
                     },
-                    row.path,
+                    directory.full_path,
                 );
             }
         }
@@ -1337,8 +1379,13 @@ impl Daemon {
         for error in &drain.report.errors {
             warn!("Queued index change failed: {error}");
         }
-        if let Some(ref database) = self.database {
-            self.ipc_state.update_from_database(database);
+        if drain.batches > 0
+            && let Err(error) = self.reload_memory_index()
+        {
+            warn!("Failed to reload in-memory index after queued updates: {error:#}");
+            if let Some(ref database) = self.database {
+                self.ipc_state.update_from_database(database);
+            }
         }
     }
 
@@ -1380,6 +1427,9 @@ impl Daemon {
 
         match db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope) {
             Ok(outcome) => {
+                self.ipc_state.with_memory_index_mut(|index| {
+                    index.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope);
+                });
                 debug!(
                     "Moved {} indexed entries (pruned {}) from {} to {}",
                     outcome.moved,
@@ -1401,25 +1451,8 @@ impl Daemon {
         }
     }
 
-    /// Convert a USN change to a file change event.
-    fn usn_change_to_event(change: &UsnChange, full_path: &str) -> Option<FileChangeEvent> {
-        let path = PathBuf::from(full_path);
-
-        if change.is_create() {
-            Some(FileChangeEvent::Created(path))
-        } else if change.is_delete() {
-            Some(FileChangeEvent::Deleted(path))
-        } else if change.is_rename_new() {
-            Some(FileChangeEvent::Created(path))
-        } else if change.is_modify() {
-            Some(FileChangeEvent::Modified(path))
-        } else {
-            None
-        }
-    }
-
     /// Remove a deleted file or directory subtree from the index.
-    fn handle_deleted_event(db: &Database, path: &Path) -> bool {
+    fn handle_deleted_event(&self, db: &Database, path: &Path) -> bool {
         debug!("File deleted: {}", path.display());
         let path_str = path.to_string_lossy();
         let is_directory = match db.get_file_by_path(&path_str) {
@@ -1438,7 +1471,31 @@ impl Daemon {
             error!("Failed to delete {}: {}", path.display(), error);
             return false;
         }
+        self.ipc_state.with_memory_index_mut(|index| {
+            if is_directory {
+                index.delete_files_under_path(&path_str);
+            } else {
+                index.delete_file_by_path(&path_str);
+            }
+        });
         true
+    }
+
+    /// Convert a USN change to a file change event.
+    fn usn_change_to_event(change: &UsnChange, full_path: &str) -> Option<FileChangeEvent> {
+        let path = PathBuf::from(full_path);
+
+        if change.is_create() {
+            Some(FileChangeEvent::Created(path))
+        } else if change.is_delete() {
+            Some(FileChangeEvent::Deleted(path))
+        } else if change.is_rename_new() {
+            Some(FileChangeEvent::Created(path))
+        } else if change.is_modify() {
+            Some(FileChangeEvent::Modified(path))
+        } else {
+            None
+        }
     }
 }
 
@@ -1565,11 +1622,9 @@ mod tests {
             "a rename over an indexed file must not request a rescan"
         );
         let database = daemon.database.as_ref().expect("database");
-        assert!(
-            database
-                .search_by_path("C:\\Docs\\new.txt", 1)
-                .expect("search")
-                .is_empty()
+        assert_eq!(
+            database.search_by_path("C:\\Docs\\new.txt", 1).expect("search"),
+            [] as [filefind_common::FileEntry; 0]
         );
         assert_eq!(
             database
@@ -1713,11 +1768,9 @@ mod tests {
             Some("C:\\Other\\Old")
         );
         let database = daemon.database.as_ref().expect("database");
-        assert!(
-            database
-                .search_by_path("C:\\Docs\\Old\\child.txt", 1)
-                .expect("search")
-                .is_empty()
+        assert_eq!(
+            database.search_by_path("C:\\Docs\\Old\\child.txt", 1).expect("search"),
+            [] as [filefind_common::FileEntry; 0]
         );
     }
 
@@ -2609,11 +2662,9 @@ mod tests {
                 .is_none()
         );
         let database = daemon.database.as_ref().expect("database");
-        assert!(
-            database
-                .search_by_path("C:\\new\\child\\file.txt", 10)
-                .expect("search")
-                .is_empty()
+        assert_eq!(
+            database.search_by_path("C:\\new\\child\\file.txt", 10).expect("search"),
+            [] as [filefind_common::FileEntry; 0]
         );
         assert_eq!(
             database

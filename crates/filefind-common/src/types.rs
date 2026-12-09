@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 /// Information about an indexed volume/drive.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedVolume {
     /// Database ID (None if not yet persisted).
     pub id: Option<i64>,
@@ -36,7 +36,7 @@ pub struct IndexedVolume {
 }
 
 /// A file or directory entry in the index.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     /// Database ID (None if not yet persisted).
     pub id: Option<i64>,

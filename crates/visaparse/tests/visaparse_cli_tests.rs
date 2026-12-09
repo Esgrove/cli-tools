@@ -1,7 +1,7 @@
 //! End to end CLI tests for the `visaparse` binary.
 //!
 //! Each run sets isolated `CLI_TOOLS_CONFIG` and `CLI_TOOLS_DB` paths under a temporary directory
-//! so tests never touch user configuration or the user's `cli-tools.db`.
+//! so tests never touch user configuration or the user's `cli-tools.redb`.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -17,8 +17,8 @@ fn run_visaparse(tree: &TempTree, args: &[&str]) -> Output {
         .env("HOME", tree.path())
         // Skip the user config, since Windows resolves the home directory without HOME.
         .env("CLI_TOOLS_CONFIG", "")
-        // Isolate cli-tools.db so tests never touch the user's database.
-        .env("CLI_TOOLS_DB", tree.join("home/cli-tools.db"))
+        // Isolate cli-tools.redb so tests never touch the user's database.
+        .env("CLI_TOOLS_DB", tree.join("home/cli-tools.redb"))
         .env("USERPROFILE", tree.path())
         .env("NO_COLOR", "1")
         .output()
@@ -65,7 +65,7 @@ fn default_mode_with_html_and_no_db_writes_all_reports_without_creating_db() {
     assert!(tree.join("reports/VISA.csv").is_file());
     assert!(tree.join("reports/VISA.xlsx").is_file());
     assert!(tree.join("reports/VISA.html").is_file());
-    assert!(!tree.join("home/cli-tools.db").exists());
+    assert!(!tree.join("home/cli-tools.redb").exists());
 
     let html = tree.read("reports/VISA.html");
     assert!(html.contains("<!DOCTYPE html>"));
@@ -114,7 +114,7 @@ fn import_report_stats_and_status_work_across_multiple_years_from_db() {
     assert_eq!(year_stats_json["yearly"].as_array().unwrap().len(), 1);
     assert_eq!(year_stats_json["yearly"][0]["year"], 2025);
 
-    // Report generates multi-year HTML, Excel, and CSV directly from cli-tools.db.
+    // Report generates multi-year HTML, Excel, and CSV directly from cli-tools.redb.
     let report_output = run_visaparse(&tree, &["report", "-a", "-H", "-x", "-c", "-o", "reports/multi"]);
     assert!(
         report_output.status.success(),

@@ -1,6 +1,6 @@
 # cli-tools-visaparse
 
-Parse Finvoice XML credit card statements, store them incrementally in `cli-tools.db`,
+Parse Finvoice XML credit card statements, store them incrementally in `cli-tools.redb`,
 compute multi-year spending analytics, render Unicode terminal charts,
 and generate CSV, Excel, and self-contained offline HTML reports.
 

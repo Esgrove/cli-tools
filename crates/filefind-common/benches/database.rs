@@ -1,7 +1,7 @@
 //! Criterion benchmarks for indexed file database operations.
 //!
-//! Uses deterministic SQLite fixtures, in memory or in a temporary directory, and never touches a live index.
-//! The scan write benchmarks use a file-backed WAL database like the daemon,
+//! Uses deterministic redb fixtures, in memory or in a temporary directory, and never touches a live index.
+//! The scan write benchmarks use a file-backed database like the daemon,
 //! with entries in scrambled path order like an MFT read returns them.
 
 use std::hint::black_box;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use filefind_common::database::Database;
+use filefind_common::memory_index::MemoryIndex;
 use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
 use tempfile::TempDir;
 
@@ -169,7 +170,7 @@ fn scanned_entries(volume_id: i64) -> Vec<FileEntry> {
 /// File-backed index holding one previous scan of the benchmark volume, with the volume id and the new scan.
 fn previously_scanned_index() -> (TempDir, Database, i64, Vec<FileEntry>) {
     let directory = TempDir::new().expect("create benchmark directory");
-    let mut database = Database::open(&directory.path().join("filefind.db")).expect("open benchmark database");
+    let mut database = Database::open(&directory.path().join("filefind.redb")).expect("open benchmark database");
     let volume_id = database.upsert_volume(&scan_volume()).expect("insert volume");
     let entries = scanned_entries(volume_id);
     database
@@ -244,5 +245,58 @@ fn bench_duplicates(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_insert, bench_search, bench_duplicates, bench_scan_write);
+fn bench_memory_search(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_index/search");
+    for count in sizes() {
+        let database = fixture(count, 20);
+        let index = MemoryIndex::load_from_database(&database).expect("load memory index");
+        group.bench_function(BenchmarkId::new("name_common", count), |bench| {
+            bench.iter(|| black_box(index.search_by_name(black_box("project_"), 100)));
+        });
+        group.bench_function(BenchmarkId::new("name_rare", count), |bench| {
+            bench.iter(|| black_box(index.search_by_name(black_box("project_00001234"), 100)));
+        });
+        group.bench_function(BenchmarkId::new("glob", count), |bench| {
+            bench.iter(|| black_box(index.search_by_glob(black_box("project_*.jpg"), 100)));
+        });
+        group.bench_function(BenchmarkId::new("regex", count), |bench| {
+            bench.iter(|| {
+                black_box(
+                    index
+                        .search_by_regex(black_box(r"^project_\d{8}\.jpg$"), false, 100)
+                        .expect("search regex"),
+                )
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_memory_duplicates(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_index/duplicates");
+    for count in sizes() {
+        for duplicate_percent in [2, 50] {
+            let database = fixture(count, duplicate_percent);
+            let index = MemoryIndex::load_from_database(&database).expect("load memory index");
+            group.throughput(Throughput::Elements(count as u64));
+            group.bench_function(
+                BenchmarkId::new(format!("{duplicate_percent}_percent"), count),
+                |bench| {
+                    bench.iter(|| black_box(index.find_duplicates()));
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_insert,
+    bench_search,
+    bench_duplicates,
+    bench_scan_write,
+    bench_memory_search,
+    bench_memory_duplicates
+);
 criterion_main!(benches);

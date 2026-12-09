@@ -16,19 +16,23 @@ path = "src/lib.rs"
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 cli-tools-common = { workspace = true }
-cli-tools-db = { workspace = true, optional = true }
+cli-tools-db = { workspace = true, optional = true, default-features = false }
 colored = { workspace = true }
+redb = { workspace = true, optional = true }
 regex = { workspace = true }
-rusqlite = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 walkdir = { workspace = true }
 
 [features]
-scan-cache = ["dep:cli-tools-db", "dep:rusqlite"]
+default = ["legacy-sqlite-import"]
+# Read-only one-time import from legacy SQLite `.db` files when `scan-cache` is enabled.
+legacy-sqlite-import = ["cli-tools-db?/legacy-sqlite-import"]
+scan-cache = ["dep:cli-tools-db", "dep:redb", "dep:serde"]
 
 [dev-dependencies]
+criterion = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
-criterion = { workspace = true }
 
 [[test]]
 name = "scan_cache_integration_tests"

@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod hyperlink;
 mod mover;
+mod query;
 #[cfg(test)]
 mod test_utils;
 mod utils;
@@ -11,17 +12,14 @@ mod utils;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use anyhow::bail;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 use cli_tools_common::generate_shell_completion;
-use cli_tools_common::{print_error, print_yellow};
 use filefind_common::config::{HyperlinkMode, UserConfig};
-use filefind_common::database::Database;
-use filefind_common::index_queue;
 
 use crate::config::CliConfig;
+use crate::query::QueryBackend;
 
 #[derive(Parser)]
 #[command(
@@ -200,28 +198,17 @@ fn main() -> Result<()> {
         colored::control::set_override(false);
     }
 
-    // Check the database exists for all commands that need it
-    if !config.database_path.exists() {
-        print_error!("Database not found at: {}", config.database_path.display());
-        bail!("Run the filefind daemon first to build the index");
-    }
-
-    // Apply the changes other tools queued, so results reflect them even when the daemon is not running.
-    for warning in index_queue::drain_with_config(&user_config) {
-        print_yellow!("Could not apply a queued filefind index change: {warning}");
-    }
-
-    let database = Database::open(&config.database_path)?;
+    let backend = QueryBackend::from_config(user_config, &config);
 
     // Handle subcommands
     match &config.command {
-        Some(Command::Stats) => cli::show_stats(&database),
-        Some(Command::Volumes { sort }) => cli::list_volumes(&database, sort.unwrap_or(VolumeSortBy::Name)),
+        Some(Command::Stats) => cli::show_stats(&backend),
+        Some(Command::Volumes { sort }) => cli::list_volumes(&backend, sort.unwrap_or(VolumeSortBy::Name)),
         Some(Command::Duplicates { drive, limit }) => {
-            cli::show_duplicates(&database, drive, *limit, config.verbose, &config.hyperlinks)
+            cli::show_duplicates(&backend, drive, *limit, config.verbose, &config.hyperlinks)
         }
         Some(Command::Completion { .. }) => unreachable!("Handled above"),
-        None => cli::run_search(&config, &database),
+        None => cli::run_search(&config, &backend),
     }
 }
 

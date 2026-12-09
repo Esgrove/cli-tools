@@ -1,38 +1,43 @@
-//! `SQLite` database operations for filefind.
+//! Embedded `redb` database operations for filefind.
 //!
-//! Handles storing and querying the file index.
+//! Handles storing and querying the file index using `ConcurrencyMode::MultiWriter`.
 
-use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use regex::Regex;
-use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension};
-use tracing::{debug, trace};
+use cli_tools_db::store;
+use redb::{Database as RedbDatabase, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata};
+use tracing::debug;
 
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
-mod duplicates;
-mod schema;
-mod search;
+pub(crate) mod duplicates;
+pub(crate) mod schema;
+pub(crate) mod search;
 mod write_scope;
 
 pub use schema::{INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION};
-pub(crate) use write_scope::WriteScope;
+pub(crate) use write_scope::DatabaseWriteSession;
 
-/// Batch size for MFT reference delete operations.
-const MFT_DELETE_BATCH_SIZE: usize = 500;
+#[cfg(test)]
+use schema::unix_to_system_time;
+use schema::{
+    FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_BATCH_ID, META_NEXT_FILE_ID, META_NEXT_VOLUME_ID, META_TABLE,
+    PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE,
+    secondary_indexes_active_in_write, system_time_to_unix,
+};
+#[cfg(test)]
+use write_scope::is_unix_path_key;
 
 /// Database wrapper for file index operations.
 pub struct Database {
-    connection: Connection,
+    database: RedbDatabase,
 }
 
 /// Statistics about the database contents.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DatabaseStats {
     /// Total number of indexed files.
     pub total_files: u64,
@@ -45,7 +50,7 @@ pub struct DatabaseStats {
 }
 
 /// Statistics about a single volume.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeStats {
     /// Total number of indexed files on this volume.
     pub file_count: u64,
@@ -53,6 +58,30 @@ pub struct VolumeStats {
     pub directory_count: u64,
     /// Total size of all indexed files on this volume in bytes.
     pub total_size: u64,
+}
+
+/// Directory path and MFT reference paired with its owning volume mount point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryMftEntry {
+    /// Mount point of the volume holding this directory.
+    pub mount_point: String,
+    /// NTFS MFT reference number of this directory.
+    pub mft_reference: u64,
+    /// Stored full path of this directory.
+    pub full_path: String,
+}
+
+/// Lightweight entry projection for pruning and consistency checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSummary {
+    /// Database entry identifier.
+    pub id: i64,
+    /// Owning volume identifier.
+    pub volume_id: i64,
+    /// Stored full path of the entry.
+    pub full_path: String,
+    /// Whether the entry is a directory.
+    pub is_directory: bool,
 }
 
 /// A failed [`Database::insert_files_until_error`] call.
@@ -105,19 +134,10 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self> {
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create database directory: {}", parent.display()))?;
-        }
-
-        let connection =
-            Connection::open(path).with_context(|| format!("Failed to open database: {}", path.display()))?;
-
-        let mut database = Self { connection };
-        database.initialize()?;
-
-        Ok(database)
+        let database = store::open_at(path).with_context(|| format!("Failed to open database: {}", path.display()))?;
+        schema::initialize_schema(&database, Some(path))?;
+        debug!("Database schema initialized");
+        Ok(Self { database })
     }
 
     /// Open an in-memory database (useful for testing).
@@ -125,12 +145,10 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be created.
     pub fn open_in_memory() -> Result<Self> {
-        let connection = Connection::open_in_memory().context("Failed to open in-memory database")?;
-
-        let mut database = Self { connection };
-        database.initialize()?;
-
-        Ok(database)
+        let database = store::open_in_memory().context("Failed to open in-memory database")?;
+        schema::initialize_schema(&database, None)?;
+        debug!("In-memory database schema initialized");
+        Ok(Self { database })
     }
 
     /// Add or update a volume in the database.
@@ -138,44 +156,34 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn upsert_volume(&self, volume: &IndexedVolume) -> Result<i64> {
-        let volume_type_str = volume.volume_type.as_str();
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin volume upsert transaction")?;
+        let volume_id = {
+            let mut serial_table = write_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
+            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
 
-        self.connection
-            .execute(
-                r"
-                INSERT INTO volumes (serial_number, label, mount_point, volume_type, last_scan_time, last_usn, is_online)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ON CONFLICT(serial_number) DO UPDATE SET
-                    label = excluded.label,
-                    mount_point = excluded.mount_point,
-                    volume_type = excluded.volume_type,
-                    last_scan_time = excluded.last_scan_time,
-                    last_usn = COALESCE(excluded.last_usn, volumes.last_usn),
-                    is_online = excluded.is_online
-                ",
-                rusqlite::params![
-                    volume.serial_number,
-                    volume.label,
-                    volume.mount_point,
-                    volume_type_str,
-                    volume.last_scan_time.map(system_time_to_unix),
-                    volume.last_usn,
-                    volume.is_online,
-                ],
-            )
-            .context("Failed to upsert volume")?;
+            if let Some(existing_id_guard) = serial_table.get(volume.serial_number.as_str())? {
+                let existing_id = existing_id_guard.value();
+                drop(existing_id_guard);
+                let existing_usn = volumes_table.get(existing_id)?.and_then(|guard| guard.value().last_usn);
+                let mut stored = StoredVolume::from_volume(volume);
+                stored.last_usn = stored.last_usn.or(existing_usn);
+                volumes_table.insert(existing_id, stored)?;
+                existing_id
+            } else {
+                let mut meta_table = write_transaction.open_table(META_TABLE)?;
+                let next_id = meta_table.get(META_NEXT_VOLUME_ID)?.map_or(1, |guard| guard.value());
+                meta_table.insert(META_NEXT_VOLUME_ID, next_id.saturating_add(1))?;
+                drop(meta_table);
 
-        // last_insert_rowid() returns 0 when ON CONFLICT triggers an UPDATE,
-        // so we need to query for the actual ID by serial number
-        let volume_id: i64 = self
-            .connection
-            .query_row(
-                "SELECT id FROM volumes WHERE serial_number = ?1",
-                rusqlite::params![volume.serial_number],
-                |row| row.get(0),
-            )
-            .context("Failed to get volume ID after upsert")?;
-
+                volumes_table.insert(next_id, StoredVolume::from_volume(volume))?;
+                serial_table.insert(volume.serial_number.as_str(), next_id)?;
+                next_id
+            }
+        };
+        write_transaction.commit().context("Failed to commit volume upsert")?;
         Ok(volume_id)
     }
 
@@ -184,31 +192,14 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_volume_by_serial(&self, serial_number: &str) -> Result<Option<IndexedVolume>> {
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, serial_number, label, mount_point, volume_type, last_scan_time, last_usn, is_online
-            FROM volumes
-            WHERE serial_number = ?1
-            ",
-        )?;
-
-        let volume = statement
-            .query_row(rusqlite::params![serial_number], |row| {
-                Ok(IndexedVolume {
-                    id: Some(row.get(0)?),
-                    serial_number: row.get(1)?,
-                    label: row.get(2)?,
-                    mount_point: row.get(3)?,
-                    volume_type: VolumeType::parse(row.get::<_, String>(4)?.as_str()),
-                    last_scan_time: row.get::<_, Option<i64>>(5)?.and_then(unix_to_system_time),
-                    last_usn: row.get(6)?,
-                    is_online: row.get(7)?,
-                })
-            })
-            .optional()
-            .context("Failed to query volume")?;
-
-        Ok(volume)
+        let read_transaction = self.database.begin_read().context("Failed to begin volume query")?;
+        let serial_table = read_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
+        let Some(id_guard) = serial_table.get(serial_number)? else {
+            return Ok(None);
+        };
+        let id = id_guard.value();
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        Ok(volumes_table.get(id)?.map(|guard| guard.value().into_volume(id)))
     }
 
     /// Get all indexed volumes.
@@ -216,29 +207,13 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_all_volumes(&self) -> Result<Vec<IndexedVolume>> {
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT id, serial_number, label, mount_point, volume_type, last_scan_time, last_usn, is_online
-            FROM volumes
-            ",
-        )?;
-
-        let volumes = statement
-            .query_map([], |row| {
-                Ok(IndexedVolume {
-                    id: Some(row.get(0)?),
-                    serial_number: row.get(1)?,
-                    label: row.get(2)?,
-                    mount_point: row.get(3)?,
-                    volume_type: VolumeType::parse(row.get::<_, String>(4)?.as_str()),
-                    last_scan_time: row.get::<_, Option<i64>>(5)?.and_then(unix_to_system_time),
-                    last_usn: row.get(6)?,
-                    is_online: row.get(7)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to query volumes")?;
-
+        let read_transaction = self.database.begin_read().context("Failed to begin volume query")?;
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        let mut volumes = Vec::new();
+        for row in volumes_table.iter()? {
+            let (id_guard, value_guard) = row?;
+            volumes.push(value_guard.value().into_volume(id_guard.value()));
+        }
         Ok(volumes)
     }
 
@@ -287,40 +262,52 @@ impl Database {
     /// Insert a file entry into the database.
     ///
     /// # Errors
-    /// Returns an error if the database operation fails.
+    /// Returns an error if `file.volume_id` does not exist or the database operation fails.
     pub fn insert_file(&self, file: &FileEntry) -> Result<i64> {
-        self.connection
-            .prepare_cached(
-                r"
-                INSERT INTO files (volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(full_path) DO UPDATE SET
-                    volume_id = excluded.volume_id,
-                    parent_id = excluded.parent_id,
-                    name = excluded.name,
-                    is_directory = excluded.is_directory,
-                    size = excluded.size,
-                    created_time = excluded.created_time,
-                    modified_time = excluded.modified_time,
-                    mft_reference = excluded.mft_reference
-                ",
-            )
-            .and_then(|mut statement| {
-                statement.execute(rusqlite::params![
-                    file.volume_id,
-                    file.parent_id,
-                    file.name,
-                    file.full_path,
-                    file.is_directory,
-                    i64::try_from(file.size).unwrap_or(i64::MAX),
-                    file.created_time.map(system_time_to_unix),
-                    file.modified_time.map(system_time_to_unix),
-                    file.mft_reference.map(|reference| i64::try_from(reference).unwrap_or(i64::MAX)),
-                ])
-            })
-            .context("Failed to insert file")?;
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin file insert transaction")?;
+        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
+        let assigned_id = {
+            let volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+            if volumes_table.get(file.volume_id)?.is_none() {
+                anyhow::bail!(
+                    "FOREIGN KEY constraint failed: volume {} does not exist",
+                    file.volume_id
+                );
+            }
+            drop(volumes_table);
 
-        Ok(self.connection.last_insert_rowid())
+            let mut meta_table = write_transaction.open_table(META_TABLE)?;
+            let mut next_file_id = meta_table.get(META_NEXT_FILE_ID)?.map_or(1, |guard| guard.value());
+            let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+
+            let previous = files_table.get(file.full_path.as_str())?.map(|guard| guard.value());
+            let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
+
+            let stored = StoredFile::from_entry(entry_id, file);
+            files_table.insert(file.full_path.as_str(), stored)?;
+            drop(files_table);
+
+            if secondary_active {
+                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+                if let Some(old_entry) = previous
+                    && let Some(old_ref) = old_entry.mft_reference
+                    && (old_entry.volume_id != file.volume_id || old_entry.mft_reference != file.mft_reference)
+                {
+                    mft_table.remove((old_entry.volume_id, old_ref), file.full_path.as_str())?;
+                }
+                if let Some(new_ref) = file.mft_reference {
+                    mft_table.insert((file.volume_id, new_ref), file.full_path.as_str())?;
+                }
+            }
+
+            meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
+            entry_id
+        };
+        write_transaction.commit().context("Failed to commit file insert")?;
+        Ok(assigned_id)
     }
 
     /// Insert file entries one at a time in a single transaction, stopping at the first failed insert.
@@ -333,78 +320,212 @@ impl Database {
     /// Returns a [`BatchInsertError`] naming the entry that failed,
     /// or without a path when the transaction cannot begin or commit.
     pub fn insert_files_until_error(&self, files: &[FileEntry]) -> std::result::Result<usize, BatchInsertError> {
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .map_err(|error| BatchInsertError {
-                failed_path: None,
-                error: anyhow::Error::new(error).context("Failed to begin the insert transaction"),
-            })?;
+        if files.is_empty() {
+            return Ok(0);
+        }
+
+        let write_transaction = self.database.begin_write().map_err(|error| {
+            batch_tx_error(anyhow::Error::new(error).context("Failed to begin the insert transaction"))
+        })?;
+
+        let secondary_active = secondary_indexes_active_in_write(&write_transaction).map_err(batch_tx_error)?;
+        let valid_volumes = read_volume_id_set(&write_transaction).map_err(batch_tx_error)?;
+
+        let (inserted, failure) =
+            insert_files_until_error_in_tx(&write_transaction, files, &valid_volumes, secondary_active)?;
+
+        if let Some(err) = failure {
+            if let Err(commit_error) = write_transaction.commit() {
+                debug!(
+                    "Failed to commit the entries inserted before {:?}: {commit_error}",
+                    err.failed_path
+                );
+            }
+            return Err(err);
+        }
+
+        write_transaction.commit().map_err(|error| {
+            batch_tx_error(anyhow::Error::new(error).context("Failed to commit the inserted files"))
+        })?;
+        Ok(inserted)
+    }
+
+    /// Insert multiple file entries in a single transaction, sorted by path for sequential B+tree writes.
+    ///
+    /// # Errors
+    /// Returns an error if any volume ID does not exist or the database operation fails.
+    pub fn insert_files_batch(&mut self, files: &[FileEntry]) -> Result<usize> {
+        if files.is_empty() {
+            return Ok(0);
+        }
+
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin batch insert transaction")?;
+        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
+        let valid_volumes = read_volume_id_set(&write_transaction)?;
 
         for file in files {
-            if let Err(error) = self.insert_file(file) {
-                if let Err(commit_error) = transaction.commit() {
-                    debug!(
-                        "Failed to commit the entries inserted before {}: {commit_error}",
-                        file.full_path
-                    );
-                }
-                return Err(BatchInsertError {
-                    failed_path: Some(file.full_path.clone()),
-                    error,
-                });
+            if !valid_volumes.contains(&file.volume_id) {
+                anyhow::bail!(
+                    "FOREIGN KEY constraint failed: volume {} does not exist",
+                    file.volume_id
+                );
             }
         }
 
-        transaction.commit().map_err(|error| BatchInsertError {
-            failed_path: None,
-            error: anyhow::Error::new(error).context("Failed to commit the inserted files"),
-        })?;
+        // Stable sort of references by `full_path` keeps sequential B+tree inserts while preserving last-write-wins order.
+        let mut ordered: Vec<&FileEntry> = files.iter().collect();
+        if ordered.len() > 1 && !ordered.is_sorted_by(|left, right| left.full_path <= right.full_path) {
+            ordered.sort_by(|left, right| left.full_path.cmp(&right.full_path));
+        }
+
+        let mut mft_removals: Vec<((i64, u64), &str)> = Vec::new();
+        let mut mft_insertions: Vec<((i64, u64), &str)> = Vec::new();
+
+        {
+            let mut meta_table = write_transaction.open_table(META_TABLE)?;
+            let mut next_file_id = meta_table.get(META_NEXT_FILE_ID)?.map_or(1, |guard| guard.value());
+            let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+
+            for file in ordered {
+                let previous = files_table.get(file.full_path.as_str())?.map(|guard| guard.value());
+                let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
+
+                files_table.insert(file.full_path.as_str(), StoredFile::from_entry(entry_id, file))?;
+
+                if secondary_active {
+                    if let Some(old_entry) = previous
+                        && let Some(old_ref) = old_entry.mft_reference
+                        && (old_entry.volume_id != file.volume_id || old_entry.mft_reference != file.mft_reference)
+                    {
+                        mft_removals.push(((old_entry.volume_id, old_ref), file.full_path.as_str()));
+                    }
+                    if let Some(new_ref) = file.mft_reference {
+                        mft_insertions.push(((file.volume_id, new_ref), file.full_path.as_str()));
+                    }
+                }
+            }
+
+            meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
+        }
+
+        if secondary_active && (!mft_removals.is_empty() || !mft_insertions.is_empty()) {
+            mft_insertions.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+            let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            for (key, full_path) in mft_removals {
+                mft_table.remove(key, full_path)?;
+            }
+            for (key, full_path) in mft_insertions {
+                mft_table.insert(key, full_path)?;
+            }
+        }
+
+        write_transaction
+            .commit()
+            .context("Failed to commit batch file insert")?;
+        debug!("Inserted {} files to database", files.len());
         Ok(files.len())
     }
 
-    /// Insert multiple file entries in a single transaction.
+    /// Read every indexed file and directory in ascending `full_path` order.
     ///
     /// # Errors
-    /// Returns an error if the database operation fails.
-    pub fn insert_files_batch(&mut self, files: &[FileEntry]) -> Result<usize> {
-        let transaction = self.connection.transaction()?;
-        {
-            let mut statement = transaction.prepare(
-                r"
-                INSERT INTO files (volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(full_path) DO UPDATE SET
-                    volume_id = excluded.volume_id,
-                    parent_id = excluded.parent_id,
-                    name = excluded.name,
-                    is_directory = excluded.is_directory,
-                    size = excluded.size,
-                    created_time = excluded.created_time,
-                    modified_time = excluded.modified_time,
-                    mft_reference = excluded.mft_reference
-                ",
-            )?;
+    /// Returns an error if the database read fails.
+    pub fn get_all_files(&self) -> Result<Vec<FileEntry>> {
+        let read_transaction = self.database.begin_read().context("Failed to begin files read")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut entries = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            entries.push(file_guard.value().into_entry(path_guard.value().to_string()));
+        }
+        Ok(entries)
+    }
 
-            for file in files {
-                statement.execute(rusqlite::params![
-                    file.volume_id,
-                    file.parent_id,
-                    file.name,
-                    file.full_path,
-                    file.is_directory,
-                    i64::try_from(file.size).unwrap_or(i64::MAX),
-                    file.created_time.map(system_time_to_unix),
-                    file.modified_time.map(system_time_to_unix),
-                    file.mft_reference
-                        .map(|reference| i64::try_from(reference).unwrap_or(i64::MAX)),
-                ])?;
-            }
+    /// Return all indexed directories that have an MFT reference, paired with their volume mount point.
+    ///
+    /// # Errors
+    /// Returns an error if the database read fails.
+    pub fn get_directory_mft_paths(&self) -> Result<Vec<DirectoryMftEntry>> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin directory MFT read")?;
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        let mut mount_points: HashMap<i64, String> = HashMap::new();
+        for row in volumes_table.iter()? {
+            let (id_guard, vol_guard) = row?;
+            mount_points.insert(id_guard.value(), vol_guard.value().mount_point);
         }
 
-        transaction.commit()?;
-        debug!("Inserted {} files to database", files.len());
-        Ok(files.len())
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut directories = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if stored.is_directory
+                && let Some(mft_reference) = stored.mft_reference
+                && let Some(mount_point) = mount_points.get(&stored.volume_id)
+            {
+                directories.push(DirectoryMftEntry {
+                    mount_point: mount_point.clone(),
+                    mft_reference,
+                    full_path: path_guard.value().to_string(),
+                });
+            }
+        }
+        Ok(directories)
+    }
+
+    /// Return lightweight summaries for all entries, optionally filtered by `volume_id` and `id <= max_id`.
+    ///
+    /// # Errors
+    /// Returns an error if the database read fails.
+    pub fn get_file_summaries(&self, volume_id: Option<i64>, max_id: Option<i64>) -> Result<Vec<FileSummary>> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin file summaries read")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut summaries = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if volume_id.is_some_and(|target| stored.volume_id != target) {
+                continue;
+            }
+            if max_id.is_some_and(|limit| stored.id > limit) {
+                continue;
+            }
+            summaries.push(FileSummary {
+                id: stored.id,
+                volume_id: stored.volume_id,
+                full_path: path_guard.value().to_string(),
+                is_directory: stored.is_directory,
+            });
+        }
+        Ok(summaries)
+    }
+
+    /// Delete multiple file entries by their stored full paths in one transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the write transaction fails.
+    pub fn delete_files_by_paths(&self, paths: &[String]) -> Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let session = self.begin_write_session()?;
+        let mut deleted = 0usize;
+        for path in paths {
+            if session.delete_file_by_path(path)? {
+                deleted += 1;
+            }
+        }
+        session.commit()?;
+        Ok(deleted)
     }
 
     /// Get the indexed entry stored at exactly `path`.
@@ -412,44 +533,38 @@ impl Database {
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn get_file_by_path(&self, path: &str) -> Result<Option<FileEntry>> {
-        self.connection
-            .prepare_cached(
-                r"
-                SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-                FROM files
-                WHERE full_path = ?1
-                ",
-            )
-            .and_then(|mut statement| statement.query_row(rusqlite::params![path], row_to_file_entry))
-            .optional()
-            .context("Failed to look up file by path")
+        let read_transaction = self.database.begin_read().context("Failed to begin file lookup")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        Ok(files_table
+            .get(path)?
+            .map(|guard| guard.value().into_entry(path.to_string())))
     }
 
     /// Get the one entry whose path matches `path` when ASCII letter case is ignored.
     ///
     /// Windows paths are case-insensitive, so a tool can report a path spelled differently from the index.
-    /// The lookup goes through the case-insensitive name index,
-    /// and returns nothing when several entries differ only by case.
+    /// Returns nothing when several entries differ only by case.
     ///
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn get_file_by_path_ignoring_case(&self, path: &str) -> Result<Option<FileEntry>> {
-        let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
-            return Ok(None);
-        };
-        let mut statement = self.connection.prepare_cached(
-            r"
-            SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference
-            FROM files
-            WHERE name = ?1 COLLATE NOCASE AND full_path = ?2 COLLATE NOCASE
-            LIMIT 2
-            ",
-        )?;
-        let mut entries = statement
-            .query_map(rusqlite::params![name, path], row_to_file_entry)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("Failed to look up file by path ignoring case")?;
-        Ok(if entries.len() == 1 { entries.pop() } else { None })
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin case-insensitive file lookup")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut matched: Option<(String, StoredFile)> = None;
+        for row in files_table.iter()? {
+            let (key_guard, value_guard) = row?;
+            let key = key_guard.value();
+            if key.eq_ignore_ascii_case(path) {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some((key.to_string(), value_guard.value()));
+            }
+        }
+        Ok(matched.map(|(full_path, stored)| stored.into_entry(full_path)))
     }
 
     /// Delete a file entry by its path.
@@ -457,13 +572,10 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn delete_file_by_path(&self, path: &str) -> Result<bool> {
-        let rows_affected = self
-            .connection
-            .prepare_cached("DELETE FROM files WHERE full_path = ?1")
-            .and_then(|mut statement| statement.execute(rusqlite::params![path]))
-            .context("Failed to delete file")?;
-
-        Ok(rows_affected > 0)
+        let session = self.begin_write_session()?;
+        let deleted = session.delete_file_by_path(path)?;
+        session.commit()?;
+        Ok(deleted)
     }
 
     /// Delete all files for a specific volume.
@@ -471,25 +583,58 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn delete_files_for_volume(&self, volume_id: i64) -> Result<usize> {
-        let rows_affected = self
-            .connection
-            .execute("DELETE FROM files WHERE volume_id = ?1", rusqlite::params![volume_id])
-            .context("Failed to delete files for volume")?;
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin volume file deletion")?;
+        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
+        let to_delete: Vec<(String, Option<u64>)> = {
+            let files_table = write_transaction.open_table(FILES_TABLE)?;
+            let mut entries = Vec::new();
+            for row in files_table.iter()? {
+                let (path_guard, file_guard) = row?;
+                let stored = file_guard.value();
+                if stored.volume_id == volume_id {
+                    entries.push((path_guard.value().to_string(), stored.mft_reference));
+                }
+            }
+            entries
+        };
 
-        debug!("Deleted {} files for volume {}", rows_affected, volume_id);
-        Ok(rows_affected)
+        let count = to_delete.len();
+        if count > 0 {
+            {
+                let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+                for (full_path, _) in &to_delete {
+                    let _ = files_table.remove(full_path.as_str())?;
+                }
+            }
+            if secondary_active {
+                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+                for (full_path, mft_reference) in &to_delete {
+                    if let Some(reference) = mft_reference {
+                        mft_table.remove((volume_id, *reference), full_path.as_str())?;
+                    }
+                }
+            }
+        }
+        write_transaction
+            .commit()
+            .context("Failed to commit volume file deletion")?;
+
+        debug!("Deleted {} files for volume {}", count, volume_id);
+        Ok(count)
     }
 
     /// Drop the secondary indexes of the files table before rewriting whole volumes.
     ///
-    /// Searches by name stay correct but slow until [`Self::create_secondary_file_indexes`] runs.
-    /// The unique path index stays, so upserts keep working.
+    /// The primary `full_path` table stays active, so upserts keep working.
     /// Opening the database recreates missing indexes, so a crash never leaves them dropped for good.
     ///
     /// # Errors
     /// Returns an error if an index cannot be dropped.
     pub fn drop_secondary_file_indexes(&self) -> Result<()> {
-        schema::drop_secondary_file_indexes(&self.connection)
+        schema::drop_secondary_file_indexes(&self.database)
     }
 
     /// Create the secondary indexes of the files table that do not exist.
@@ -497,7 +642,7 @@ impl Database {
     /// # Errors
     /// Returns an error if an index cannot be created.
     pub fn create_secondary_file_indexes(&self) -> Result<()> {
-        schema::create_secondary_file_indexes(&self.connection)
+        schema::create_secondary_file_indexes(&self.database)
     }
 
     /// Names of the secondary indexes of the files table that do not exist.
@@ -505,7 +650,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the schema cannot be read.
     pub fn missing_secondary_file_indexes(&self) -> Result<Vec<&'static str>> {
-        schema::missing_secondary_file_indexes(&self.connection)
+        schema::missing_secondary_file_indexes(&self.database)
     }
 
     /// Return whether any entry is indexed at `path` or strictly beneath it.
@@ -513,25 +658,12 @@ impl Database {
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn has_entries_under_path(&self, path: &str) -> Result<bool> {
-        let exists: bool = if is_unix_path_key(path) {
-            self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1 \
-                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/')",
-                rusqlite::params![path],
-                |row| row.get(0),
-            )
-        } else {
-            let backslash_path = windows_backslash_spelling(path);
-            self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE full_path IN (?1, ?2) \
-                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
-                 OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/'))",
-                rusqlite::params![path, backslash_path],
-                |row| row.get(0),
-            )
-        }
-        .context("Failed to check indexed entries under path")?;
-        Ok(exists)
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin subtree existence check")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        write_scope::has_subtree_entries(&files_table, path)
     }
 
     /// Delete a directory and all files under it by path prefix.
@@ -543,25 +675,11 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn delete_files_under_path(&self, path: &str) -> Result<usize> {
-        let rows_affected = if is_unix_path_key(path) {
-            self.connection.execute(
-                "DELETE FROM files WHERE full_path = ?1 \
-                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-                rusqlite::params![path],
-            )
-        } else {
-            let backslash_path = windows_backslash_spelling(path);
-            self.connection.execute(
-                "DELETE FROM files WHERE full_path IN (?1, ?2) \
-                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
-                 OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/')",
-                rusqlite::params![path, backslash_path],
-            )
-        }
-        .context("Failed to delete files under path")?;
-
-        debug!("Deleted {} entries under path {}", rows_affected, path);
-        Ok(rows_affected)
+        let session = self.begin_write_session()?;
+        let deleted = session.delete_files_under_path(path)?;
+        session.commit()?;
+        debug!("Deleted {} entries under path {}", deleted, path);
+        Ok(deleted)
     }
 
     /// Set the MFT reference of a directory and every entry under it to the reference `reference_of` returns.
@@ -577,36 +695,10 @@ impl Database {
         path: &str,
         reference_of: impl Fn(&str) -> Option<u64>,
     ) -> Result<usize> {
-        let paths: Vec<String> = if is_unix_path_key(path) {
-            let mut statement = self.connection.prepare(
-                "SELECT full_path FROM files WHERE full_path = ?1 \
-                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-            )?;
-            statement
-                .query_map(rusqlite::params![path], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            let backslash_path = windows_backslash_spelling(path);
-            let mut statement = self.connection.prepare(
-                "SELECT full_path FROM files WHERE full_path IN (?1, ?2) \
-                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
-                 OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/')",
-            )?;
-            statement
-                .query_map(rusqlite::params![path, backslash_path], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-
-        let transaction = WriteScope::begin(&self.connection)?;
-        for full_path in &paths {
-            let reference = reference_of(full_path).and_then(|reference| i64::try_from(reference).ok());
-            transaction.execute(
-                "UPDATE files SET mft_reference = ?1 WHERE full_path = ?2",
-                rusqlite::params![reference, full_path],
-            )?;
-        }
-        transaction.commit().context("Failed to refresh MFT references")?;
-        Ok(paths.len())
+        let session = self.begin_write_session()?;
+        let updated = session.refresh_mft_references_under_path(path, reference_of)?;
+        session.commit()?;
+        Ok(updated)
     }
 
     /// Move the indexed directory and its descendants to a new path.
@@ -614,24 +706,9 @@ impl Database {
     /// # Errors
     /// Returns an error if the update conflicts with another indexed path.
     pub fn rebase_files_under_path(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize> {
-        let transaction = WriteScope::begin(&self.connection)?;
-        let updated = if is_unix_path_key(old_path) {
-            transaction.execute(
-                "UPDATE files SET full_path = ?2 || substr(full_path, length(?1) + 1), \
-                 name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END \
-                 WHERE full_path = ?1 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-                rusqlite::params![old_path, new_path, new_name],
-            )?
-        } else {
-            transaction.execute(
-                "UPDATE files SET full_path = ?2 || substr(full_path, length(?1) + 1), \
-                 name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END \
-                 WHERE full_path = ?1 OR substr(full_path, 1, length(?1) + 1) = ?1 || '\\' \
-                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-                rusqlite::params![old_path, new_path, new_name],
-            )?
-        };
-        transaction.commit()?;
+        let session = self.begin_write_session()?;
+        let updated = session.rebase_files_under_path(old_path, new_path, new_name)?;
+        session.commit()?;
         Ok(updated)
     }
 
@@ -645,78 +722,9 @@ impl Database {
     /// Returns an error if the destination is not inside an indexed volume
     /// or if the database transaction cannot be committed.
     pub fn reconcile_moved_directory(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize> {
-        if old_path == new_path {
-            return Ok(0);
-        }
-
-        let destination_volume = self.get_volume_id_for_path(new_path)?;
-        let transaction = WriteScope::begin(&self.connection)?;
-
-        let source_exists: bool = if is_unix_path_key(old_path) {
-            transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1 \
-                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/')",
-                rusqlite::params![old_path],
-                |row| row.get(0),
-            )?
-        } else {
-            transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1 \
-                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/'))",
-                rusqlite::params![old_path],
-                |row| row.get(0),
-            )?
-        };
-
-        if !source_exists {
-            return Ok(0);
-        }
-
-        let Some(target_volume_id) = destination_volume else {
-            anyhow::bail!("Destination volume is not indexed: {new_path}");
-        };
-
-        // Clear any stale entries occupying the destination subtree inside the same transaction.
-        if is_unix_path_key(new_path) {
-            transaction.execute(
-                "DELETE FROM files WHERE full_path = ?1 \
-                 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-                rusqlite::params![new_path],
-            )?;
-        } else {
-            let backslash_new = windows_backslash_spelling(new_path);
-            transaction.execute(
-                "DELETE FROM files WHERE full_path IN (?1, ?2) \
-                 OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
-                 OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/')",
-                rusqlite::params![new_path, backslash_new],
-            )?;
-        }
-
-        let updated = if is_unix_path_key(old_path) {
-            transaction.execute(
-                "UPDATE files \
-                 SET full_path = ?2 || substr(full_path, length(?1) + 1), \
-                     name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END, \
-                     mft_reference = CASE WHEN volume_id = ?4 THEN mft_reference ELSE NULL END, \
-                     volume_id = ?4 \
-                 WHERE full_path = ?1 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-                rusqlite::params![old_path, new_path, new_name, target_volume_id],
-            )?
-        } else {
-            transaction.execute(
-                "UPDATE files \
-                 SET full_path = ?2 || substr(full_path, length(?1) + 1), \
-                     name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END, \
-                     mft_reference = CASE WHEN volume_id = ?4 THEN mft_reference ELSE NULL END, \
-                     volume_id = ?4 \
-                 WHERE full_path = ?1 \
-                    OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/')",
-                rusqlite::params![old_path, new_path, new_name, target_volume_id],
-            )?
-        };
-
-        transaction.commit()?;
+        let session = self.begin_write_session()?;
+        let updated = session.reconcile_moved_directory(old_path, new_path, new_name)?;
+        session.commit()?;
         Ok(updated)
     }
 
@@ -733,43 +741,9 @@ impl Database {
         new_name: &str,
         scope: &crate::IndexScope,
     ) -> Result<DirectoryMoveOutcome> {
-        if old_path == new_path {
-            return Ok(DirectoryMoveOutcome::default());
-        }
-
-        let destination_volume = self.get_volume_for_path(new_path)?;
-        let transaction = WriteScope::begin(&self.connection)?;
-
-        let source_rows = query_subtree_rows(&transaction, old_path)?;
-        if source_rows.is_empty() {
-            return Ok(DirectoryMoveOutcome::default());
-        }
-
-        let Some(target_volume) = destination_volume else {
-            anyhow::bail!("Destination volume is not indexed: {new_path}");
-        };
-
-        delete_subtree_rows(&transaction, new_path)?;
-        rebase_subtree_rows(&transaction, old_path, new_path, new_name, target_volume.volume_id)?;
-
-        let mut outcome = DirectoryMoveOutcome::default();
-        let mut delete_row = transaction.prepare("DELETE FROM files WHERE id = ?1")?;
-        for (row_id, old_full_path, is_directory) in source_rows {
-            let suffix = old_full_path.get(old_path.len()..).unwrap_or_default();
-            let rebased_path = format!("{new_path}{suffix}");
-            if scope.is_subtree_entry_included(&rebased_path, new_path, Some(&target_volume.mount_point)) {
-                outcome.moved += 1;
-            } else {
-                delete_row.execute(rusqlite::params![row_id])?;
-                outcome.pruned += 1;
-                if is_directory {
-                    outcome.pruned_directories.push(rebased_path);
-                }
-            }
-        }
-        drop(delete_row);
-
-        transaction.commit()?;
+        let session = self.begin_write_session()?;
+        let outcome = session.reconcile_moved_directory_in_scope(old_path, new_path, new_name, scope)?;
+        session.commit()?;
         Ok(outcome)
     }
 
@@ -785,34 +759,58 @@ impl Database {
             return Ok(0);
         }
 
-        let transaction = WriteScope::begin(&self.connection)?;
-        let mut total_deleted = 0usize;
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin MFT delete transaction")?;
+        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
+        let mut to_delete: Vec<(String, u64)> = Vec::new();
 
-        // Process in batches to avoid SQL statement size limits
-        for chunk in mft_references.chunks(MFT_DELETE_BATCH_SIZE) {
-            let placeholders: Vec<&str> = chunk.iter().map(|_| "?").collect();
-            let query = format!(
-                "DELETE FROM files WHERE volume_id = ?1 AND mft_reference IN ({})",
-                placeholders.join(", ")
-            );
-
-            let mut statement = transaction.prepare(&query)?;
-
-            // Bind volume_id as first parameter
-            statement.raw_bind_parameter(1, volume_id)?;
-
-            // Bind all the MFT references
-            for (index, mft_ref) in chunk.iter().enumerate() {
-                // Convert u64 to i64 for SQLite (same conversion used in insert)
-                let mft_ref_i64 = i64::try_from(*mft_ref).unwrap_or(i64::MAX);
-                statement.raw_bind_parameter(index + 2, mft_ref_i64)?;
+        if secondary_active {
+            let mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            let mut seen = HashSet::new();
+            for &reference in mft_references {
+                for value in mft_table.get((volume_id, reference))? {
+                    let full_path = value?.value().to_string();
+                    if seen.insert(full_path.clone()) {
+                        to_delete.push((full_path, reference));
+                    }
+                }
             }
-
-            let rows = statement.raw_execute()?;
-            total_deleted += rows;
+        } else {
+            let target_refs: HashSet<u64> = mft_references.iter().copied().collect();
+            let files_table = write_transaction.open_table(FILES_TABLE)?;
+            for row in files_table.iter()? {
+                let (path_guard, file_guard) = row?;
+                let stored = file_guard.value();
+                if stored.volume_id == volume_id
+                    && let Some(reference) = stored.mft_reference
+                    && target_refs.contains(&reference)
+                {
+                    to_delete.push((path_guard.value().to_string(), reference));
+                }
+            }
         }
 
-        transaction.commit()?;
+        let total_deleted = to_delete.len();
+        if total_deleted > 0 {
+            {
+                let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+                for (full_path, _) in &to_delete {
+                    let _ = files_table.remove(full_path.as_str())?;
+                }
+            }
+            if secondary_active {
+                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+                for (full_path, reference) in &to_delete {
+                    mft_table.remove((volume_id, *reference), full_path.as_str())?;
+                }
+            }
+        }
+
+        write_transaction
+            .commit()
+            .context("Failed to commit MFT delete transaction")?;
 
         if total_deleted > 0 {
             debug!(
@@ -832,20 +830,74 @@ impl Database {
     /// # Errors
     /// Returns an error if the database transaction fails.
     pub fn delete_stale_mft_paths(&self, volume_id: i64, entries: &[FileEntry]) -> Result<usize> {
-        let transaction = WriteScope::begin(&self.connection)?;
-        let mut total_deleted = 0usize;
-        {
-            let mut statement = transaction
-                .prepare("DELETE FROM files WHERE volume_id = ?1 AND mft_reference = ?2 AND full_path != ?3")?;
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin stale MFT cleanup transaction")?;
+        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
+        let mut stale: Vec<(String, u64)> = Vec::new();
+        let mut seen = HashSet::new();
+
+        if secondary_active {
+            let mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
             for entry in entries {
                 let Some(reference) = entry.mft_reference else {
                     continue;
                 };
-                let reference_i64 = i64::try_from(reference).unwrap_or(i64::MAX);
-                total_deleted += statement.execute(rusqlite::params![volume_id, reference_i64, entry.full_path])?;
+                for value in mft_table.get((volume_id, reference))? {
+                    let guard = value?;
+                    let existing_path = guard.value();
+                    if existing_path != entry.full_path && seen.insert(existing_path.to_string()) {
+                        stale.push((existing_path.to_string(), reference));
+                    }
+                }
+            }
+        } else {
+            let expected: HashMap<u64, &str> = entries
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .mft_reference
+                        .map(|reference| (reference, entry.full_path.as_str()))
+                })
+                .collect();
+            if !expected.is_empty() {
+                let files_table = write_transaction.open_table(FILES_TABLE)?;
+                for row in files_table.iter()? {
+                    let (path_guard, file_guard) = row?;
+                    let stored = file_guard.value();
+                    if stored.volume_id == volume_id
+                        && let Some(reference) = stored.mft_reference
+                        && let Some(&expected_path) = expected.get(&reference)
+                    {
+                        let existing_path = path_guard.value();
+                        if existing_path != expected_path {
+                            stale.push((existing_path.to_string(), reference));
+                        }
+                    }
+                }
             }
         }
-        transaction.commit()?;
+
+        let total_deleted = stale.len();
+        if total_deleted > 0 {
+            {
+                let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+                for (full_path, _) in &stale {
+                    let _ = files_table.remove(full_path.as_str())?;
+                }
+            }
+            if secondary_active {
+                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+                for (full_path, reference) in &stale {
+                    mft_table.remove((volume_id, *reference), full_path.as_str())?;
+                }
+            }
+        }
+
+        write_transaction
+            .commit()
+            .context("Failed to commit stale MFT cleanup")?;
         Ok(total_deleted)
     }
 
@@ -854,12 +906,23 @@ impl Database {
     /// # Errors
     /// Returns an error if the query fails.
     pub fn get_path_by_mft_reference(&self, volume_id: i64, reference: u64) -> Result<Option<String>> {
-        let reference = i64::try_from(reference).context("MFT reference exceeds SQLite integer range")?;
-        self.connection
-            .prepare_cached("SELECT full_path FROM files WHERE volume_id = ?1 AND mft_reference = ?2 LIMIT 1")
-            .and_then(|mut statement| statement.query_row(rusqlite::params![volume_id, reference], |row| row.get(0)))
-            .optional()
-            .context("Failed to look up MFT reference")
+        let read_transaction = self.database.begin_read().context("Failed to begin MFT lookup")?;
+        if let Ok(mft_table) = read_transaction.open_multimap_table(FILES_BY_MFT_TABLE) {
+            if let Some(first) = mft_table.get((volume_id, reference))?.next() {
+                return Ok(Some(first?.value().to_string()));
+            }
+            return Ok(None);
+        }
+
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if stored.volume_id == volume_id && stored.mft_reference == Some(reference) {
+                return Ok(Some(path_guard.value().to_string()));
+            }
+        }
+        Ok(None)
     }
 
     /// Get database statistics.
@@ -867,27 +930,31 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_stats(&self) -> Result<DatabaseStats> {
-        let (total_files, total_directories, total_size): (i64, i64, i64) = self.connection.query_row(
-            r"
-            SELECT
-                COUNT(CASE WHEN is_directory = 0 THEN 1 END),
-                COUNT(CASE WHEN is_directory = 1 THEN 1 END),
-                COALESCE(SUM(CASE WHEN is_directory = 0 THEN size END), 0)
-            FROM files
-            ",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        let read_transaction = self.database.begin_read().context("Failed to begin stats read")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut total_files = 0_u64;
+        let mut total_directories = 0_u64;
+        let mut total_size = 0_u64;
 
-        let volume_count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM volumes", [], |row| row.get(0))?;
+        for row in files_table.iter()? {
+            let (_, file_guard) = row?;
+            let stored = file_guard.value();
+            if stored.is_directory {
+                total_directories += 1;
+            } else {
+                total_files += 1;
+                total_size = total_size.saturating_add(stored.size);
+            }
+        }
+
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        let volume_count = volumes_table.len()?;
 
         Ok(DatabaseStats {
-            total_files: u64::try_from(total_files).unwrap_or(0),
-            total_directories: u64::try_from(total_directories).unwrap_or(0),
-            volume_count: u64::try_from(volume_count).unwrap_or(0),
-            total_size: u64::try_from(total_size).unwrap_or(0),
+            total_files,
+            total_directories,
+            volume_count,
+            total_size,
         })
     }
 
@@ -896,23 +963,32 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_volume_stats(&self, volume_id: i64) -> Result<VolumeStats> {
-        let (file_count, directory_count, total_size): (i64, i64, i64) = self.connection.query_row(
-            r"
-            SELECT
-                COUNT(CASE WHEN is_directory = 0 THEN 1 END),
-                COUNT(CASE WHEN is_directory = 1 THEN 1 END),
-                COALESCE(SUM(CASE WHEN is_directory = 0 THEN size END), 0)
-            FROM files
-            WHERE volume_id = ?1
-            ",
-            rusqlite::params![volume_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin volume stats read")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut file_count = 0_u64;
+        let mut directory_count = 0_u64;
+        let mut total_size = 0_u64;
+
+        for row in files_table.iter()? {
+            let (_, file_guard) = row?;
+            let stored = file_guard.value();
+            if stored.volume_id == volume_id {
+                if stored.is_directory {
+                    directory_count += 1;
+                } else {
+                    file_count += 1;
+                    total_size = total_size.saturating_add(stored.size);
+                }
+            }
+        }
 
         Ok(VolumeStats {
-            file_count: u64::try_from(file_count).unwrap_or(0),
-            directory_count: u64::try_from(directory_count).unwrap_or(0),
-            total_size: u64::try_from(total_size).unwrap_or(0),
+            file_count,
+            directory_count,
+            total_size,
         })
     }
 
@@ -921,13 +997,22 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn update_volume_usn(&self, volume_id: i64, usn: i64) -> Result<()> {
-        self.connection
-            .execute(
-                "UPDATE volumes SET last_usn = ?1, last_scan_time = ?2 WHERE id = ?3",
-                rusqlite::params![usn, system_time_to_unix(SystemTime::now()), volume_id],
-            )
-            .context("Failed to update volume USN")?;
-
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin volume USN update")?;
+        {
+            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+            let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
+            if let Some(mut stored) = existing {
+                stored.last_usn = Some(usn);
+                stored.last_scan_time = Some(system_time_to_unix(SystemTime::now()));
+                volumes_table.insert(volume_id, stored)?;
+            }
+        }
+        write_transaction
+            .commit()
+            .context("Failed to commit volume USN update")?;
         Ok(())
     }
 
@@ -938,19 +1023,31 @@ impl Database {
     pub fn update_volume_usn_by_drive(&self, drive_letter: char, usn: i64) -> Result<()> {
         let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
         let mount_point_with_slash = format!("{mount_point}\\");
+        let now_unix = system_time_to_unix(SystemTime::now());
 
-        self.connection
-            .execute(
-                "UPDATE volumes SET last_usn = ?1, last_scan_time = ?2 WHERE mount_point = ?3 OR mount_point = ?4",
-                rusqlite::params![
-                    usn,
-                    system_time_to_unix(SystemTime::now()),
-                    mount_point,
-                    mount_point_with_slash
-                ],
-            )
-            .context("Failed to update volume USN")?;
-
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin drive USN update")?;
+        {
+            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+            let mut matching: Vec<(i64, StoredVolume)> = Vec::new();
+            for row in volumes_table.iter()? {
+                let (id_guard, vol_guard) = row?;
+                let stored = vol_guard.value();
+                if stored.mount_point == mount_point || stored.mount_point == mount_point_with_slash {
+                    matching.push((id_guard.value(), stored));
+                }
+            }
+            for (id, mut stored) in matching {
+                stored.last_usn = Some(usn);
+                stored.last_scan_time = Some(now_unix);
+                volumes_table.insert(id, stored)?;
+            }
+        }
+        write_transaction
+            .commit()
+            .context("Failed to commit drive USN update")?;
         Ok(())
     }
 
@@ -960,23 +1057,18 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn get_volume_last_usn(&self, drive_letter: char) -> Result<Option<i64>> {
         let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
-
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT last_usn
-            FROM volumes
-            WHERE mount_point = ?1 OR mount_point = ?2
-            ",
-        )?;
-
         let mount_point_with_slash = format!("{mount_point}\\");
 
-        let usn = statement
-            .query_row(rusqlite::params![mount_point, mount_point_with_slash], |row| row.get(0))
-            .optional()
-            .context("Failed to query volume USN")?;
-
-        Ok(usn.flatten())
+        let read_transaction = self.database.begin_read().context("Failed to begin volume USN query")?;
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        for row in volumes_table.iter()? {
+            let (_, vol_guard) = row?;
+            let stored = vol_guard.value();
+            if stored.mount_point == mount_point || stored.mount_point == mount_point_with_slash {
+                return Ok(stored.last_usn);
+            }
+        }
+        Ok(None)
     }
 
     /// Mark a volume as online or offline.
@@ -984,13 +1076,21 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn set_volume_online(&self, volume_id: i64, is_online: bool) -> Result<()> {
-        self.connection
-            .execute(
-                "UPDATE volumes SET is_online = ?1 WHERE id = ?2",
-                rusqlite::params![is_online, volume_id],
-            )
-            .context("Failed to update volume online status")?;
-
+        let write_transaction = self
+            .database
+            .begin_write()
+            .context("Failed to begin volume online status update")?;
+        {
+            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+            let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
+            if let Some(mut stored) = existing {
+                stored.is_online = is_online;
+                volumes_table.insert(volume_id, stored)?;
+            }
+        }
+        write_transaction
+            .commit()
+            .context("Failed to commit volume online status update")?;
         Ok(())
     }
 
@@ -1003,11 +1103,13 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_max_file_id(&self) -> Result<i64> {
-        let max_id: i64 = self
-            .connection
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM files", [], |row| row.get(0))
-            .context("Failed to get max file ID")?;
-
+        let read_transaction = self.database.begin_read().context("Failed to begin max ID query")?;
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let mut max_id = 0_i64;
+        for row in files_table.iter()? {
+            let (_, file_guard) = row?;
+            max_id = max_id.max(file_guard.value().id);
+        }
         Ok(max_id)
     }
 
@@ -1020,19 +1122,10 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn update_file_path(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<bool> {
-        let rows_affected = self
-            .connection
-            .execute(
-                r"
-                UPDATE files
-                SET full_path = ?1, name = ?2, mft_reference = NULL
-                WHERE full_path = ?3
-                ",
-                rusqlite::params![new_path, new_name, old_path],
-            )
-            .context("Failed to update file path")?;
-
-        Ok(rows_affected > 0)
+        let session = self.begin_write_session()?;
+        let updated = session.update_file_path(old_path, new_path, new_name)?;
+        session.commit()?;
+        Ok(updated)
     }
 
     /// Reconcile a moved file and optionally replace the indexed destination in one transaction.
@@ -1053,47 +1146,10 @@ impl Database {
         overwrite: bool,
         mft_reference: Option<u64>,
     ) -> Result<bool> {
-        let indexed_volume = self.get_volume_id_for_path(new_path)?;
-        let transaction = WriteScope::begin(&self.connection)?;
-        let source_exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1)",
-            rusqlite::params![old_path],
-            |row| row.get(0),
-        )?;
-        if !source_exists {
-            return Ok(false);
-        }
-
-        let destination_volume_id: Option<i64> = transaction
-            .query_row(
-                "SELECT volume_id FROM files WHERE full_path = ?1",
-                rusqlite::params![new_path],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(target_volume_id) = destination_volume_id.or(indexed_volume) else {
-            anyhow::bail!("Destination volume is not indexed: {new_path}");
-        };
-        if overwrite || old_path != new_path {
-            transaction.execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![new_path])?;
-        }
-
-        let rows_affected = transaction.execute(
-            "UPDATE files SET full_path = ?1, name = ?2, mft_reference = ?5, \
-             volume_id = ?4 WHERE full_path = ?3",
-            rusqlite::params![
-                new_path,
-                new_name,
-                old_path,
-                target_volume_id,
-                mft_reference.and_then(|reference| i64::try_from(reference).ok()),
-            ],
-        )?;
-        if rows_affected != 1 {
-            return Ok(false);
-        }
-        transaction.commit()?;
-        Ok(true)
+        let session = self.begin_write_session()?;
+        let updated = session.reconcile_moved_file(old_path, new_path, new_name, overwrite, mft_reference)?;
+        session.commit()?;
+        Ok(updated)
     }
 
     /// Reconcile a simultaneous batch of file moves in one transaction, snapshotting every indexed source row
@@ -1106,115 +1162,9 @@ impl Database {
     /// Returns an error if duplicate resolved source or destination paths appear in `moves`,
     /// if an in-scope destination does not belong to an indexed volume, or if the transaction fails.
     pub fn reconcile_simultaneous_file_moves(&self, moves: &[SimultaneousFileMove]) -> Result<SimultaneousMoveCounts> {
-        if moves.is_empty() {
-            return Ok(SimultaneousMoveCounts::default());
-        }
-
-        let mut seen_sources = std::collections::HashSet::with_capacity(moves.len());
-        let mut seen_destinations = std::collections::HashSet::with_capacity(moves.len());
-        let mut destination_volumes = Vec::with_capacity(moves.len());
-
-        for item in moves {
-            if !seen_sources.insert(item.old_path.as_str()) {
-                anyhow::bail!(
-                    "Duplicate source path in simultaneous file move batch: {}",
-                    item.old_path
-                );
-            }
-            if let Some(ref dest) = item.new_path {
-                if !seen_destinations.insert(dest.as_str()) {
-                    anyhow::bail!("Duplicate destination path in simultaneous file move batch: {dest}");
-                }
-                destination_volumes.push(self.get_volume_id_for_path(dest)?);
-            } else {
-                destination_volumes.push(None);
-            }
-        }
-
-        let transaction = WriteScope::begin(&self.connection)?;
-
-        // Phase 1: Snapshot every indexed source row and validate destination volume ownership before mutating.
-        let mut snapshots = Vec::new();
-        let mut destinations_to_clear = Vec::new();
-        let mut counts = SimultaneousMoveCounts::default();
-
-        for (item, indexed_volume) in moves.iter().zip(destination_volumes) {
-            if item.new_path.as_deref() == Some(item.old_path.as_str()) {
-                continue;
-            }
-            let source_row: Option<FileEntry> = transaction
-                .query_row(
-                    "SELECT id, volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference \
-                     FROM files WHERE full_path = ?1",
-                    rusqlite::params![item.old_path],
-                    row_to_file_entry,
-                )
-                .optional()?;
-
-            if let Some(ref dest) = item.new_path {
-                destinations_to_clear.push(dest.as_str());
-            }
-
-            let Some(entry) = source_row else {
-                counts.not_indexed += 1;
-                continue;
-            };
-
-            let target_volume_id = if let Some(ref dest) = item.new_path {
-                let existing_dest_volume: Option<i64> = transaction
-                    .query_row(
-                        "SELECT volume_id FROM files WHERE full_path = ?1",
-                        rusqlite::params![dest],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let Some(volume_id) = existing_dest_volume.or(indexed_volume) else {
-                    anyhow::bail!("Destination volume is not indexed: {dest}");
-                };
-                Some(volume_id)
-            } else {
-                None
-            };
-
-            snapshots.push((entry, item, target_volume_id));
-        }
-
-        // Phase 2: Remove all snapshotted sources and clear any replaced destination rows before reinserting.
-        for (entry, _, _) in &snapshots {
-            transaction.execute(
-                "DELETE FROM files WHERE full_path = ?1",
-                rusqlite::params![entry.full_path],
-            )?;
-        }
-        for dest in destinations_to_clear {
-            transaction.execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![dest])?;
-        }
-
-        // Phase 3: Insert every snapshotted in-scope source at its new destination with its original metadata.
-        for (entry, item, target_volume_id) in snapshots {
-            let (Some(dest), Some(volume_id)) = (&item.new_path, target_volume_id) else {
-                counts.removed += 1;
-                continue;
-            };
-            transaction.execute(
-                "INSERT INTO files (volume_id, parent_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                rusqlite::params![
-                    volume_id,
-                    entry.parent_id,
-                    item.new_name,
-                    dest,
-                    entry.is_directory,
-                    i64::try_from(entry.size).unwrap_or(i64::MAX),
-                    entry.created_time.map(system_time_to_unix),
-                    entry.modified_time.map(system_time_to_unix),
-                    item.mft_reference.and_then(|reference| i64::try_from(reference).ok()),
-                ],
-            )?;
-            counts.moved += 1;
-        }
-
-        transaction.commit()?;
+        let session = self.begin_write_session()?;
+        let counts = session.reconcile_simultaneous_file_moves(moves)?;
+        session.commit()?;
         Ok(counts)
     }
 
@@ -1223,235 +1173,204 @@ impl Database {
     /// # Errors
     /// Returns an error if the database transaction fails or the destination volume is not indexed.
     pub fn reconcile_identical_file(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<bool> {
-        let destination_volume = self.get_volume_id_for_path(new_path)?;
-        let transaction = WriteScope::begin(&self.connection)?;
-        let destination_exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE full_path = ?1)",
-            rusqlite::params![new_path],
-            |row| row.get(0),
-        )?;
-        let updated = if destination_exists {
-            transaction.execute("DELETE FROM files WHERE full_path = ?1", rusqlite::params![old_path])?
-        } else {
-            let Some(target_volume_id) = destination_volume else {
-                anyhow::bail!("Destination volume is not indexed: {new_path}");
-            };
-            transaction.execute(
-                "UPDATE files SET full_path = ?1, name = ?2, mft_reference = NULL, \
-                 volume_id = ?4 WHERE full_path = ?3",
-                rusqlite::params![new_path, new_name, old_path, target_volume_id],
-            )?
-        };
-        if updated != 1 {
-            return Ok(false);
-        }
-        transaction.commit()?;
-        Ok(true)
+        let session = self.begin_write_session()?;
+        let updated = session.reconcile_identical_file(old_path, new_path, new_name)?;
+        session.commit()?;
+        Ok(updated)
     }
 
-    /// Get the underlying connection for advanced operations.
-    #[must_use]
-    pub const fn connection(&self) -> &Connection {
-        &self.connection
+    /// Begin a scoped write session for batching multiple mutations in one transaction.
+    pub(crate) fn begin_write_session(&self) -> Result<DatabaseWriteSession> {
+        DatabaseWriteSession::begin(&self.database)
     }
 
-    fn initialize(&mut self) -> Result<()> {
-        self.register_regexp_function()?;
-        schema::initialize_schema(&mut self.connection)?;
-        debug!("Database schema initialized");
-        Ok(())
-    }
-
-    /// Register the REGEXP function for regex searches.
+    /// Append one batch of pending path changes to the queue in one atomic transaction.
     ///
-    /// This enables SQL queries like: `SELECT * FROM files WHERE name REGEXP 'pattern'`
-    fn register_regexp_function(&self) -> Result<()> {
-        self.connection.create_scalar_function(
-            "regexp",
-            2,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| {
-                // Get the pattern and compile/cache it
-                let pattern: Arc<Regex> = ctx.get_or_create_aux(0, |vr| {
-                    let pattern_str = vr
-                        .as_str()
-                        .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
-                    Regex::new(pattern_str).map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
-                })?;
+    /// # Errors
+    /// Returns an error if the queue transaction fails.
+    pub(crate) fn enqueue_pending_batch(&self, batch: StoredPendingBatch) -> Result<u64> {
+        let write_transaction = self.database.begin_write().context("Failed to begin queuing changes")?;
+        let batch_id = {
+            let mut meta_table = write_transaction.open_table(META_TABLE)?;
+            let next_raw = meta_table
+                .get(META_NEXT_BATCH_ID)?
+                .map_or(1, |guard| guard.value().max(1));
+            meta_table.insert(META_NEXT_BATCH_ID, next_raw + 1)?;
+            u64::try_from(next_raw).unwrap_or(1)
+        };
+        {
+            let mut pending_table = write_transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
+            pending_table.insert(batch_id, batch)?;
+        }
+        write_transaction
+            .commit()
+            .context("Failed to commit the queued changes")?;
+        Ok(batch_id)
+    }
 
-                // Get the text to match against
-                let text = ctx
-                    .get_raw(1)
-                    .as_str()
-                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+    /// Return whether the pending change queue contains any batch.
+    ///
+    /// # Errors
+    /// Returns an error if the queue table cannot be read.
+    pub(crate) fn has_pending_batches(&self) -> Result<bool> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to check the pending index changes")?;
+        let pending_table = read_transaction
+            .open_table(PENDING_PATH_CHANGES_TABLE)
+            .context("Failed to check the pending index changes")?;
+        Ok(!pending_table.is_empty()?)
+    }
 
-                Ok(pattern.is_match(text))
-            },
-        )?;
+    /// Return the total number of individual changes across all queued batches.
+    ///
+    /// # Errors
+    /// Returns an error if the queue table cannot be read.
+    pub(crate) fn pending_change_count(&self) -> Result<usize> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to count the pending index changes")?;
+        let pending_table = read_transaction
+            .open_table(PENDING_PATH_CHANGES_TABLE)
+            .context("Failed to count the pending index changes")?;
+        let mut total = 0usize;
+        for row in pending_table.iter()? {
+            let (_, value_guard) = row?;
+            total += value_guard.value().changes.len();
+        }
+        Ok(total)
+    }
 
-        trace!("Registered REGEXP function");
-        Ok(())
+    /// Access the underlying `redb` database handle for internal crate modules.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn inner(&self) -> &RedbDatabase {
+        &self.database
     }
 }
 
-/// Return whether `path` is a Unix path key whose only directory separator is `/`.
-fn is_unix_path_key(path: &str) -> bool {
-    path.starts_with('/') && !crate::scope::is_windows_style_path(path)
+/// Reuse the existing file identifier when replacing a path, or allocate a fresh one.
+fn allocate_entry_id(previous: Option<&StoredFile>, next_file_id: &mut i64) -> i64 {
+    previous.map_or_else(
+        || {
+            let id = *next_file_id;
+            *next_file_id = next_file_id.saturating_add(1);
+            id
+        },
+        |existing| existing.id,
+    )
 }
 
-/// Return the backslash spelling of a Windows path, avoiding allocation when already using backslashes.
-fn windows_backslash_spelling(path: &str) -> Cow<'_, str> {
-    if path.contains('/') {
-        Cow::Owned(path.replace('/', "\\"))
-    } else {
-        Cow::Borrowed(path)
+/// Build a transaction-level [`BatchInsertError`] not tied to a single path.
+const fn batch_tx_error(error: anyhow::Error) -> BatchInsertError {
+    BatchInsertError {
+        failed_path: None,
+        error,
     }
 }
 
-/// Query `(id, full_path, is_directory)` for a directory and every descendant under `root_path`.
-fn query_subtree_rows(transaction: &Connection, root_path: &str) -> Result<Vec<(i64, String, bool)>> {
-    let sql = if is_unix_path_key(root_path) {
-        "SELECT id, full_path, is_directory FROM files WHERE full_path = ?1 \
-         OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'"
-    } else {
-        "SELECT id, full_path, is_directory FROM files WHERE full_path = ?1 \
-         OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/')"
-    };
-    let mut statement = transaction.prepare(sql)?;
-    let rows = statement
-        .query_map(rusqlite::params![root_path], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? != 0,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-/// Delete any existing entries occupying `target_path` or its descendants inside `transaction`.
-fn delete_subtree_rows(transaction: &Connection, target_path: &str) -> Result<usize> {
-    let deleted = if is_unix_path_key(target_path) {
-        transaction.execute(
-            "DELETE FROM files WHERE full_path = ?1 \
-             OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-            rusqlite::params![target_path],
-        )?
-    } else {
-        let backslash_new = windows_backslash_spelling(target_path);
-        transaction.execute(
-            "DELETE FROM files WHERE full_path IN (?1, ?2) \
-             OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/') \
-             OR substr(full_path, 1, length(?2) + 1) IN (?2 || '\\', ?2 || '/')",
-            rusqlite::params![target_path, backslash_new],
-        )?
-    };
-    Ok(deleted)
-}
-
-/// Rebase `old_path` and every descendant row to `new_path` under `target_volume_id` inside `transaction`.
-fn rebase_subtree_rows(
-    transaction: &Connection,
-    old_path: &str,
-    new_path: &str,
-    new_name: &str,
-    target_volume_id: i64,
-) -> Result<usize> {
-    let updated = if is_unix_path_key(old_path) {
-        transaction.execute(
-            "UPDATE files \
-             SET full_path = ?2 || substr(full_path, length(?1) + 1), \
-                 name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END, \
-                 mft_reference = CASE WHEN volume_id = ?4 THEN mft_reference ELSE NULL END, \
-                 volume_id = ?4 \
-             WHERE full_path = ?1 OR substr(full_path, 1, length(?1) + 1) = ?1 || '/'",
-            rusqlite::params![old_path, new_path, new_name, target_volume_id],
-        )?
-    } else {
-        transaction.execute(
-            "UPDATE files \
-             SET full_path = ?2 || substr(full_path, length(?1) + 1), \
-                 name = CASE WHEN full_path = ?1 THEN ?3 ELSE name END, \
-                 mft_reference = CASE WHEN volume_id = ?4 THEN mft_reference ELSE NULL END, \
-                 volume_id = ?4 \
-             WHERE full_path = ?1 \
-                OR substr(full_path, 1, length(?1) + 1) IN (?1 || '\\', ?1 || '/')",
-            rusqlite::params![old_path, new_path, new_name, target_volume_id],
-        )?
-    };
-    Ok(updated)
-}
-
-/// Convert a database row to a `FileEntry`.
-fn row_to_file_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
-    // Size is stored as INTEGER (i64) in SQLite, convert safely to u64
-    let size_i64: i64 = row.get(6)?;
-    let size = u64::try_from(size_i64).unwrap_or(0);
-
-    // MFT reference is stored as INTEGER (i64) in SQLite, convert safely to u64
-    let mft_reference: Option<i64> = row.get(9)?;
-    let mft_reference = mft_reference.and_then(|reference| u64::try_from(reference).ok());
-
-    Ok(FileEntry {
-        id: Some(row.get(0)?),
-        volume_id: row.get(1)?,
-        parent_id: row.get(2)?,
-        name: row.get(3)?,
-        full_path: row.get(4)?,
-        is_directory: row.get(5)?,
-        size,
-        created_time: row.get::<_, Option<i64>>(7)?.and_then(unix_to_system_time),
-        modified_time: row.get::<_, Option<i64>>(8)?.and_then(unix_to_system_time),
-        mft_reference,
-    })
-}
-
-/// Convert a `SystemTime` to a Unix timestamp.
-#[expect(
-    clippy::cast_possible_wrap,
-    reason = "Unix timestamps in seconds stay far below i64::MAX"
-)]
-fn system_time_to_unix(time: SystemTime) -> i64 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
-}
-
-/// Convert a Unix timestamp to a `SystemTime`.
-///
-/// Returns `None` if the timestamp is negative (before Unix epoch).
-fn unix_to_system_time(timestamp: i64) -> Option<SystemTime> {
-    if timestamp >= 0 {
-        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(timestamp as u64))
+/// Insert `files` one by one inside an open write transaction, returning the inserted count and first failure.
+fn insert_files_until_error_in_tx(
+    write_transaction: &redb::WriteTransaction,
+    files: &[FileEntry],
+    valid_volumes: &HashSet<i64>,
+    secondary_active: bool,
+) -> std::result::Result<(usize, Option<BatchInsertError>), BatchInsertError> {
+    let mut meta_table = write_transaction
+        .open_table(META_TABLE)
+        .map_err(|error| batch_tx_error(anyhow::Error::new(error)))?;
+    let mut next_file_id = meta_table
+        .get(META_NEXT_FILE_ID)
+        .map_err(|error| batch_tx_error(anyhow::Error::new(error)))?
+        .map_or(1, |guard| guard.value());
+    let mut files_table = write_transaction
+        .open_table(FILES_TABLE)
+        .map_err(|error| batch_tx_error(anyhow::Error::new(error)))?;
+    let mut mft_table = if secondary_active {
+        Some(
+            write_transaction
+                .open_multimap_table(FILES_BY_MFT_TABLE)
+                .map_err(|error| batch_tx_error(anyhow::Error::new(error)))?,
+        )
     } else {
         None
+    };
+
+    let mut inserted = 0usize;
+    let mut failure: Option<BatchInsertError> = None;
+
+    for file in files {
+        if !valid_volumes.contains(&file.volume_id) {
+            failure = Some(BatchInsertError {
+                failed_path: Some(file.full_path.clone()),
+                error: anyhow::anyhow!(
+                    "FOREIGN KEY constraint failed: volume {} does not exist",
+                    file.volume_id
+                ),
+            });
+            break;
+        }
+
+        let previous = match files_table.get(file.full_path.as_str()) {
+            Ok(option) => option.map(|guard| guard.value()),
+            Err(error) => {
+                failure = Some(BatchInsertError {
+                    failed_path: Some(file.full_path.clone()),
+                    error: anyhow::Error::new(error),
+                });
+                break;
+            }
+        };
+        let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
+
+        if let Err(error) = files_table.insert(file.full_path.as_str(), StoredFile::from_entry(entry_id, file)) {
+            failure = Some(BatchInsertError {
+                failed_path: Some(file.full_path.clone()),
+                error: anyhow::Error::new(error),
+            });
+            break;
+        }
+
+        if let Some(ref mut mft) = mft_table {
+            if let Some(old_entry) = previous
+                && let Some(old_ref) = old_entry.mft_reference
+                && (old_entry.volume_id != file.volume_id || old_entry.mft_reference != file.mft_reference)
+            {
+                let _ = mft.remove((old_entry.volume_id, old_ref), file.full_path.as_str());
+            }
+            if let Some(new_ref) = file.mft_reference
+                && let Err(error) = mft.insert((file.volume_id, new_ref), file.full_path.as_str())
+            {
+                failure = Some(BatchInsertError {
+                    failed_path: Some(file.full_path.clone()),
+                    error: anyhow::Error::new(error),
+                });
+                break;
+            }
+        }
+        inserted += 1;
     }
+
+    if let Err(error) = meta_table.insert(META_NEXT_FILE_ID, next_file_id)
+        && failure.is_none()
+    {
+        failure = Some(batch_tx_error(anyhow::Error::new(error)));
+    }
+
+    Ok((inserted, failure))
 }
 
-/// Convert a glob pattern to a SQL LIKE pattern.
-///
-/// Returns `Cow::Borrowed` when the pattern contains no special characters,
-/// avoiding an allocation.
-fn glob_to_sql_like(pattern: &str) -> Cow<'_, str> {
-    // Fast path: if no special chars, return the original string
-    if !pattern.contains(['*', '?', '%', '_', '\\']) {
-        return Cow::Borrowed(pattern);
+/// Collect the set of existing volume identifiers inside an open write transaction.
+fn read_volume_id_set(write_transaction: &redb::WriteTransaction) -> Result<HashSet<i64>> {
+    let volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+    let mut ids = HashSet::new();
+    for row in volumes_table.iter()? {
+        let (id_guard, _) = row?;
+        ids.insert(id_guard.value());
     }
-
-    let mut result = String::with_capacity(pattern.len() * 2);
-
-    for character in pattern.chars() {
-        match character {
-            '*' => result.push('%'),
-            '?' => result.push('_'),
-            '%' => result.push_str("\\%"),
-            '_' => result.push_str("\\_"),
-            '\\' => result.push_str("\\\\"),
-            _ => result.push(character),
-        }
-    }
-
-    Cow::Owned(result)
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -1546,32 +1465,16 @@ mod tests {
     }
 
     #[test]
-    fn test_glob_to_sql_like() {
-        assert_eq!(glob_to_sql_like("*.txt"), "%.txt");
-        assert_eq!(glob_to_sql_like("file?.txt"), "file_.txt");
-        assert_eq!(glob_to_sql_like("test%file"), "test\\%file");
-        assert_eq!(glob_to_sql_like("test_file"), "test\\_file");
-        assert_eq!(glob_to_sql_like("\\path\\to\\file"), "\\\\path\\\\to\\\\file");
-        assert_eq!(glob_to_sql_like("*.*"), "%.%");
-        assert_eq!(glob_to_sql_like("???"), "___");
-        assert_eq!(glob_to_sql_like("file"), "file");
-        assert_eq!(glob_to_sql_like(""), "");
-    }
-
-    #[test]
-    fn test_glob_to_sql_like_cow_variants() {
-        // Plain strings without special chars should return Cow::Borrowed (no allocation)
-        assert!(matches!(glob_to_sql_like("file"), Cow::Borrowed(_)));
-        assert!(matches!(glob_to_sql_like(""), Cow::Borrowed(_)));
-        assert!(matches!(glob_to_sql_like("report.txt"), Cow::Borrowed(_)));
-        assert!(matches!(glob_to_sql_like("hello world"), Cow::Borrowed(_)));
-
-        // Strings with glob/special chars should return Cow::Owned (allocation needed)
-        assert!(matches!(glob_to_sql_like("*.txt"), Cow::Owned(_)));
-        assert!(matches!(glob_to_sql_like("file?.txt"), Cow::Owned(_)));
-        assert!(matches!(glob_to_sql_like("test%file"), Cow::Owned(_)));
-        assert!(matches!(glob_to_sql_like("test_file"), Cow::Owned(_)));
-        assert!(matches!(glob_to_sql_like("\\path"), Cow::Owned(_)));
+    fn test_glob_matches_wildcards_and_literals() {
+        assert!(search::glob_matches("report.txt", "*.txt"));
+        assert!(search::glob_matches("file1.txt", "file?.txt"));
+        assert!(!search::glob_matches("file10.txt", "file?.txt"));
+        assert!(search::glob_matches("test%file", "test%file"));
+        assert!(search::glob_matches("test_file", "test_file"));
+        assert!(search::glob_matches("Movie [1080p].mkv", "Movie *[1080p]*.mkv"));
+        assert!(search::glob_matches("abc", "???"));
+        assert!(search::glob_matches("file", "file"));
+        assert!(search::glob_matches("", ""));
     }
 
     #[test]
@@ -1597,7 +1500,7 @@ mod tests {
         assert_eq!(deleted, 3);
 
         let results = database.search_by_name("Docs", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -1717,7 +1620,7 @@ mod tests {
 
         // Search for pattern that won't match
         let results = database.search_by_regex(r"^xyz\d+\.pdf$", false, 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -1990,7 +1893,7 @@ mod tests {
 
         // Start empty
         let volumes = database.get_all_volumes().unwrap();
-        assert!(volumes.is_empty());
+        assert_eq!(volumes, []);
 
         // Add some volumes
         database.upsert_volume(&create_test_volume("VOL_A", "A:")).unwrap();
@@ -2062,7 +1965,7 @@ mod tests {
 
         // Verify file is gone
         let results = database.search_by_name("to_delete", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -2161,9 +2064,9 @@ mod tests {
 
         // file1 and file3 should be gone
         let results = database.search_by_name("file1", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
         let results = database.search_by_name("file3", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -2237,11 +2140,11 @@ mod tests {
 
         // Verify the folder and its contents are gone
         let results = database.search_by_name("MyFolder", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
         let results = database.search_by_name("file1", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
         let results = database.search_by_name("nested", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // The other file should still exist
         let results = database.search_by_name("other", 10).unwrap();
@@ -2275,7 +2178,7 @@ mod tests {
 
         // Verify it's gone
         let results = database.search_by_name("EmptyFolder", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -2418,7 +2321,7 @@ mod tests {
 
         // Should not match partial names
         let results = database.search_by_exact_name("readme", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -2679,13 +2582,13 @@ mod tests {
             .unwrap();
 
         let results = database.search_by_name("nonexistent_xyz", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         let results = database.search_by_glob("*.xyz", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         let results = database.search_by_exact_name("nothere.txt", 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -2772,15 +2675,42 @@ mod tests {
     }
 
     #[test]
-    fn test_connection_accessor() {
+    fn test_directory_mft_paths_and_file_summaries() {
         let database = Database::open_in_memory().unwrap();
-        let connection = database.connection();
+        let volume_id = database.upsert_volume(&create_test_volume("DIR_MFT", "C:")).unwrap();
 
-        // Verify we can use the connection for raw queries
-        let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM volumes", [], |row| row.get(0))
+        let mut directory = create_test_directory(volume_id, "Docs", "C:\\Docs");
+        directory.mft_reference = Some(77);
+        let dir_id = database.insert_file(&directory).unwrap();
+        let file_id = database
+            .insert_file(&create_test_file(volume_id, "a.txt", "C:\\Docs\\a.txt", 10))
             .unwrap();
-        assert_eq!(count, 0);
+
+        let directories = database.get_directory_mft_paths().unwrap();
+        assert_eq!(
+            directories,
+            vec![DirectoryMftEntry {
+                mount_point: "C:".to_string(),
+                mft_reference: 77,
+                full_path: "C:\\Docs".to_string(),
+            }]
+        );
+
+        let all = database.get_file_summaries(None, None).unwrap();
+        assert_eq!(all.len(), 2);
+
+        let capped = database.get_file_summaries(Some(volume_id), Some(dir_id)).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].id, dir_id);
+
+        assert_eq!(
+            database
+                .delete_files_by_paths(&["C:\\Docs\\a.txt".to_string()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(database.get_file_summaries(None, None).unwrap().len(), 1);
+        assert!(file_id > dir_id);
     }
 
     #[test]
@@ -2837,195 +2767,47 @@ mod tests {
     }
 
     #[test]
-    fn test_file_with_negative_timestamps_in_database() {
+    fn test_file_with_epoch_and_large_u64_fields() {
         let database = Database::open_in_memory().unwrap();
 
-        let volume = create_test_volume("NEG_TIME_VOL", "C:");
+        let volume = create_test_volume("EDGE_VOL", "C:");
         let volume_id = database.upsert_volume(&volume).unwrap();
 
-        // Insert a file with valid timestamps
-        let file = FileEntry {
+        let mut file = FileEntry {
             id: None,
             volume_id,
             parent_id: None,
-            name: "old_file.txt".to_string(),
-            full_path: "C:\\old_file.txt".to_string(),
+            name: "edge.bin".to_string(),
+            full_path: "C:\\edge.bin".to_string(),
             is_directory: false,
-            size: 100,
+            size: u64::MAX,
             created_time: Some(SystemTime::UNIX_EPOCH),
-            modified_time: Some(SystemTime::UNIX_EPOCH),
-            mft_reference: None,
+            modified_time: None,
+            mft_reference: Some(u64::MAX),
         };
         database.insert_file(&file).unwrap();
 
-        // Manually insert a file with negative timestamps using raw SQL
-        database
-            .connection
-            .execute(
-                "INSERT INTO files (volume_id, name, full_path, is_directory, size, created_time, modified_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
-                    volume_id,
-                    "negative_time.txt",
-                    "C:\\negative_time.txt",
-                    false,
-                    200,
-                    -1000i64,
-                    -500i64
-                ],
-            )
-            .unwrap();
+        let retrieved = database.get_file_by_path("C:\\edge.bin").unwrap().unwrap();
+        assert_eq!(retrieved.size, u64::MAX);
+        assert_eq!(retrieved.created_time, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(retrieved.modified_time, None);
+        assert_eq!(retrieved.mft_reference, Some(u64::MAX));
+        assert_eq!(
+            database
+                .get_path_by_mft_reference(volume_id, u64::MAX)
+                .unwrap()
+                .as_deref(),
+            Some("C:\\edge.bin")
+        );
 
-        // Search should succeed and return the file with None timestamps
-        let results = database.search_by_exact_name("negative_time.txt", 10).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].name, "negative_time.txt");
-        assert_eq!(results[0].size, 200);
-        assert!(results[0].created_time.is_none());
-        assert!(results[0].modified_time.is_none());
-    }
-
-    #[test]
-    fn test_file_with_max_u64_size() {
-        let database = Database::open_in_memory().unwrap();
-
-        let volume = create_test_volume("MAX_SIZE_VOL", "C:");
-        let volume_id = database.upsert_volume(&volume).unwrap();
-
-        // SQLite stores integers as i64, so the max safe positive value is i64::MAX
-        let max_safe_size = i64::MAX as u64;
-        let file = create_test_file(volume_id, "max_size.bin", "C:\\max_size.bin", max_safe_size);
-        database.insert_file(&file).unwrap();
-
-        let results = database.search_by_exact_name("max_size.bin", 10).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].size, max_safe_size);
-    }
-
-    #[test]
-    fn test_file_with_negative_size_in_database() {
-        let database = Database::open_in_memory().unwrap();
-
-        let volume = create_test_volume("NEG_SIZE_VOL", "C:");
-        let volume_id = database.upsert_volume(&volume).unwrap();
-
-        // Manually insert a file with negative size using raw SQL (simulating corrupted data)
-        database
-            .connection
-            .execute(
-                "INSERT INTO files (volume_id, name, full_path, is_directory, size)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![volume_id, "negative_size.txt", "C:\\negative_size.txt", false, -100i64],
-            )
-            .unwrap();
-
-        // Search should succeed and return the file with size defaulting to 0
-        let results = database.search_by_exact_name("negative_size.txt", 10).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].name, "negative_size.txt");
-        assert_eq!(results[0].size, 0); // Negative size should default to 0
-    }
-
-    #[test]
-    fn test_file_with_mft_reference_edge_cases() {
-        let database = Database::open_in_memory().unwrap();
-
-        let volume = create_test_volume("MFT_REF_VOL", "C:");
-        let volume_id = database.upsert_volume(&volume).unwrap();
-
-        // Test with valid MFT reference
-        let mut file = create_test_file(volume_id, "valid_mft.txt", "C:\\valid_mft.txt", 100);
+        file.size = 123;
         file.mft_reference = Some(12345);
         database.insert_file(&file).unwrap();
-
-        let results = database.search_by_exact_name("valid_mft.txt", 10).unwrap();
-        assert_eq!(results[0].mft_reference, Some(12345));
-
-        // Test with large MFT reference (max i64 as u64)
-        let mut file2 = create_test_file(volume_id, "large_mft.txt", "C:\\large_mft.txt", 100);
-        file2.mft_reference = Some(i64::MAX as u64);
-        database.insert_file(&file2).unwrap();
-
-        let results = database.search_by_exact_name("large_mft.txt", 10).unwrap();
-        assert_eq!(results[0].mft_reference, Some(i64::MAX as u64));
-
-        // Manually insert a file with negative MFT reference (simulating corrupted data)
-        database
-            .connection
-            .execute(
-                "INSERT INTO files (volume_id, name, full_path, is_directory, size, mft_reference)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![volume_id, "neg_mft.txt", "C:\\neg_mft.txt", false, 100, -1i64],
-            )
-            .unwrap();
-
-        // Search should succeed and return the file with mft_reference as None
-        let results = database.search_by_exact_name("neg_mft.txt", 10).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].mft_reference, None); // Negative MFT reference should become None
-    }
-
-    #[test]
-    fn test_volume_with_negative_last_scan_time() {
-        let database = Database::open_in_memory().unwrap();
-
-        // Manually insert a volume with negative last_scan_time
-        database
-            .connection
-            .execute(
-                "INSERT INTO volumes (serial_number, label, mount_point, volume_type, last_scan_time, is_online)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params!["NEG_SCAN_VOL", "Test", "C:", "ntfs", -1000i64, true],
-            )
-            .unwrap();
-
-        let volume = database.get_volume_by_serial("NEG_SCAN_VOL").unwrap();
-        assert!(volume.is_some());
-        let volume = volume.unwrap();
-        assert!(volume.last_scan_time.is_none()); // Negative timestamp should become None
-    }
-
-    #[test]
-    fn test_search_with_corrupted_integer_data() {
-        let database = Database::open_in_memory().unwrap();
-
-        let volume = create_test_volume("CORRUPT_VOL", "C:");
-        let volume_id = database.upsert_volume(&volume).unwrap();
-
-        // Insert multiple files with various edge case values
-        database
-            .connection
-            .execute_batch(&format!(
-                "INSERT INTO files (volume_id, name, full_path, is_directory, size, created_time, modified_time, mft_reference)
-                 VALUES
-                 ({volume_id}, 'normal.txt', 'C:\\normal.txt', 0, 100, 1700000000, 1700000000, 12345),
-                 ({volume_id}, 'neg_size.txt', 'C:\\neg_size.txt', 0, -999, 1700000000, 1700000000, NULL),
-                 ({volume_id}, 'neg_time.txt', 'C:\\neg_time.txt', 0, 500, -1, -1, 67890),
-                 ({volume_id}, 'neg_mft.txt', 'C:\\neg_mft.txt', 0, 750, 1700000000, 1700000000, -42),
-                 ({volume_id}, 'all_neg.txt', 'C:\\all_neg.txt', 0, -1, -1000, -2000, -3000)"
-            ))
-            .unwrap();
-
-        // Search should return all files without errors
-        let results = database.search_by_glob("*.txt", 100).unwrap();
-        assert_eq!(results.len(), 5);
-
-        // Verify the corrupted values are handled correctly
-        let neg_size = results.iter().find(|file| file.name == "neg_size.txt").unwrap();
-        assert_eq!(neg_size.size, 0);
-
-        let neg_time = results.iter().find(|file| file.name == "neg_time.txt").unwrap();
-        assert!(neg_time.created_time.is_none());
-        assert!(neg_time.modified_time.is_none());
-
-        let neg_mft = results.iter().find(|file| file.name == "neg_mft.txt").unwrap();
-        assert!(neg_mft.mft_reference.is_none());
-
-        let all_neg = results.iter().find(|file| file.name == "all_neg.txt").unwrap();
-        assert_eq!(all_neg.size, 0);
-        assert!(all_neg.created_time.is_none());
-        assert!(all_neg.modified_time.is_none());
-        assert!(all_neg.mft_reference.is_none());
+        assert_eq!(
+            database.get_path_by_mft_reference(volume_id, 12345).unwrap().as_deref(),
+            Some("C:\\edge.bin")
+        );
+        assert_eq!(database.get_path_by_mft_reference(volume_id, u64::MAX).unwrap(), None);
     }
 
     #[test]
@@ -3109,17 +2891,17 @@ mod tests {
         // Test 6: No matches - "config" AND "pdf"
         let patterns = vec!["config".to_string(), "pdf".to_string()];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 7: No matches - "backup" AND "png"
         let patterns = vec!["backup".to_string(), "png".to_string()];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 8: Empty patterns should return empty results
         let patterns: Vec<String> = vec![];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 9: Four patterns - very restrictive
         let patterns = vec![
@@ -3129,7 +2911,7 @@ mod tests {
             "xyz".to_string(),
         ];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty()); // No file has all four terms
+        assert_eq!(results, []); // No file has all four terms
     }
 
     #[test]
@@ -3223,12 +3005,12 @@ mod tests {
         // Test 7: No matches - "report*" AND "*2025*"
         let patterns = vec!["report*".to_string(), "*2025*".to_string()];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 8: No matches - "summary*" AND "*.xlsx"
         let patterns = vec!["summary*".to_string(), "*.xlsx".to_string()];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 9: Single character wildcard - "report_202?_final.pdf"
         let patterns = vec!["report_202?_final.pdf".to_string()];
@@ -3238,7 +3020,7 @@ mod tests {
         // Test 10: Empty patterns
         let patterns: Vec<String> = vec![];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3342,17 +3124,17 @@ mod tests {
         // Test 9: No matches - "^IMG_" AND "\.pdf$"
         let patterns = vec![r"^IMG_".to_string(), r"\.pdf$".to_string()];
         let results = database.search_by_regexes_all(&patterns, false, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 10: No matches - "^photo_" AND "\d{4}" AND "\.tiff$"
         let patterns = vec![r"^photo_".to_string(), r"\d{4}".to_string(), r"\.tiff$".to_string()];
         let results = database.search_by_regexes_all(&patterns, false, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 11: Empty patterns
         let patterns: Vec<String> = vec![];
         let results = database.search_by_regexes_all(&patterns, false, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 12: Invalid regex should return error
         let patterns = vec![r"[invalid".to_string()];
@@ -3508,7 +3290,7 @@ mod tests {
             "xyz".to_string(),
         ];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3524,7 +3306,7 @@ mod tests {
         // Patterns that can't all match
         let patterns = vec!["document".to_string(), "xyz".to_string()];
         let results = database.search_by_names_all(&patterns, 10).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3668,7 +3450,7 @@ mod tests {
         // Test 7: No matches - "^invoice" AND "2023"
         let patterns = vec![r"^invoice".to_string(), r"2023".to_string()];
         let results = database.search_by_regexes_all(&patterns, false, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3722,7 +3504,7 @@ mod tests {
         // Test 4: "config" AND "test" - no file has both
         let patterns = vec!["config".to_string(), "test".to_string()];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3770,22 +3552,22 @@ mod tests {
         // Test 1: Impossible - same file can't have two different extensions
         let patterns = vec!["*.pdf".to_string(), "*.txt".to_string()];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 2: Impossible - "report*" AND "*.txt" (report files are PDFs)
         let patterns = vec!["report*".to_string(), "*.txt".to_string()];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 3: Impossible - "data*" AND "*.pdf"
         let patterns = vec!["data*".to_string(), "*.pdf".to_string()];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
 
         // Test 4: Pattern that matches nothing at all
         let patterns = vec!["xyz*".to_string(), "*.abc".to_string()];
         let results = database.search_by_globs_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3857,7 +3639,7 @@ mod tests {
         // Test 6: No matches - Japanese AND Chinese without config
         let patterns = vec!["日本語".to_string(), "中文".to_string()];
         let results = database.search_by_names_all(&patterns, 100).unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, []);
     }
 
     #[test]
@@ -3932,7 +3714,7 @@ mod tests {
 
         // Old path should no longer be found
         let old_results = database.search_by_path("C:\\docs\\report.txt", 10).unwrap();
-        assert!(old_results.is_empty());
+        assert_eq!(old_results, []);
 
         // New path should be found
         let new_results = database.search_by_path("M:\\Data\\report.txt", 10).unwrap();
@@ -3981,11 +3763,9 @@ mod tests {
                 .len(),
             1
         );
-        assert!(
-            database
-                .search_by_path("C:\\old\\child.txt", 10)
-                .expect("search old")
-                .is_empty()
+        assert_eq!(
+            database.search_by_path("C:\\old\\child.txt", 10).expect("search old"),
+            []
         );
     }
 
@@ -4010,12 +3790,7 @@ mod tests {
                 .reconcile_moved_file("C:\\data.txt", "D:\\data.txt", "data.txt", true, None)
                 .expect("reconcile")
         );
-        assert!(
-            database
-                .search_by_path("C:\\data.txt", 10)
-                .expect("search source")
-                .is_empty()
-        );
+        assert_eq!(database.search_by_path("C:\\data.txt", 10).expect("search source"), []);
         let destination = database.search_by_path("D:\\data.txt", 10).expect("search dest");
         assert_eq!(destination.len(), 1);
         assert_eq!(destination[0].size, 12);
@@ -4063,11 +3838,9 @@ mod tests {
             database.search_by_path("C:\\data.txt", 1).expect("search source").len(),
             1
         );
-        assert!(
-            database
-                .search_by_path("D:\\data.txt", 1)
-                .expect("search destination")
-                .is_empty()
+        assert_eq!(
+            database.search_by_path("D:\\data.txt", 1).expect("search destination"),
+            []
         );
     }
 
@@ -4116,11 +3889,11 @@ mod tests {
                 .reconcile_moved_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt", false, None)
                 .expect("reconcile")
         );
-        assert!(
+        assert_eq!(
             database
                 .search_by_path("C:\\source\\data.txt", 10)
-                .expect("search source")
-                .is_empty()
+                .expect("search source"),
+            []
         );
         let destination = database.search_by_path("C:\\dest\\data.txt", 10).expect("search dest");
         assert_eq!(destination.len(), 1);
@@ -4145,11 +3918,11 @@ mod tests {
                 .reconcile_identical_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt")
                 .expect("reconcile")
         );
-        assert!(
+        assert_eq!(
             database
                 .search_by_path("C:\\source\\data.txt", 1)
-                .expect("search source")
-                .is_empty()
+                .expect("search source"),
+            []
         );
         assert_eq!(
             database
@@ -4199,11 +3972,11 @@ mod tests {
                 .reconcile_moved_file("C:\\source\\data.txt", "C:\\dest\\data.txt", "data.txt", false, None)
                 .expect("reconcile")
         );
-        assert!(
+        assert_eq!(
             database
                 .search_by_path("C:\\source\\data.txt", 10)
-                .expect("search source")
-                .is_empty()
+                .expect("search source"),
+            []
         );
         assert_eq!(
             database.search_by_path("C:\\dest\\data.txt", 10).expect("search dest")[0].size,
@@ -4266,7 +4039,7 @@ mod tests {
     fn test_find_duplicates_empty_database() {
         let database = Database::open_in_memory().unwrap();
         let groups = database.find_duplicates().unwrap();
-        assert!(groups.is_empty());
+        assert_eq!(groups, []);
     }
 
     #[test]
@@ -4286,7 +4059,7 @@ mod tests {
             .unwrap();
 
         let groups = database.find_duplicates().unwrap();
-        assert!(groups.is_empty());
+        assert_eq!(groups, []);
     }
 
     #[test]
@@ -4356,7 +4129,7 @@ mod tests {
 
         let groups = database.find_duplicates().unwrap();
         // Only one file with stem "src", directory excluded, so no duplicates
-        assert!(groups.is_empty());
+        assert_eq!(groups, []);
     }
 
     #[test]
@@ -4612,7 +4385,7 @@ mod tests {
             .unwrap();
 
         let groups = database.find_duplicates().unwrap();
-        assert!(groups.is_empty());
+        assert_eq!(groups, []);
     }
 
     #[test]
@@ -4643,8 +4416,7 @@ mod tests {
 
 #[cfg(test)]
 mod test_schema_version {
-    use cli_tools_db::sqlite::current_component_version;
-    use rusqlite::params;
+    use cli_tools_db::store::current_component_version;
     use tempfile::TempDir;
 
     use super::*;
@@ -4652,10 +4424,10 @@ mod test_schema_version {
     #[test]
     fn new_database_records_the_index_schema_version() {
         let temp = TempDir::new().unwrap();
-        let database = Database::open(&temp.path().join("filefind.db")).unwrap();
+        let database = Database::open(&temp.path().join("filefind.redb")).unwrap();
 
         assert_eq!(
-            current_component_version(database.connection(), INDEX_SCHEMA_COMPONENT).unwrap(),
+            current_component_version(database.inner(), INDEX_SCHEMA_COMPONENT).unwrap(),
             INDEX_SCHEMA_VERSION
         );
     }
@@ -4665,107 +4437,15 @@ mod test_schema_version {
         let database = Database::open_in_memory().unwrap();
 
         assert_eq!(
-            current_component_version(database.connection(), INDEX_SCHEMA_COMPONENT).unwrap(),
+            current_component_version(database.inner(), INDEX_SCHEMA_COMPONENT).unwrap(),
             INDEX_SCHEMA_VERSION
         );
-    }
-
-    #[test]
-    fn unversioned_database_keeps_its_entries_and_gets_a_version() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("filefind.db");
-        let connection = Connection::open(&path).unwrap();
-        connection
-            .execute_batch(
-                r"
-                CREATE TABLE volumes (
-                    id INTEGER PRIMARY KEY,
-                    serial_number TEXT NOT NULL UNIQUE,
-                    label TEXT,
-                    mount_point TEXT NOT NULL,
-                    volume_type TEXT NOT NULL,
-                    last_scan_time INTEGER,
-                    last_usn INTEGER,
-                    is_online INTEGER NOT NULL DEFAULT 1
-                );
-                CREATE TABLE files (
-                    id INTEGER PRIMARY KEY,
-                    volume_id INTEGER NOT NULL,
-                    parent_id INTEGER,
-                    name TEXT NOT NULL,
-                    full_path TEXT NOT NULL,
-                    is_directory INTEGER NOT NULL,
-                    size INTEGER NOT NULL DEFAULT 0,
-                    created_time INTEGER,
-                    modified_time INTEGER,
-                    mft_reference INTEGER,
-                    FOREIGN KEY (volume_id) REFERENCES volumes(id) ON DELETE CASCADE
-                );
-                CREATE UNIQUE INDEX idx_files_path ON files(full_path);
-                ",
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO volumes (id, serial_number, mount_point, volume_type) VALUES (1, ?1, ?2, ?3)",
-                params!["OLD-VOLUME", "C:", "ntfs"],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO files (volume_id, name, full_path, is_directory, size) VALUES (1, ?1, ?2, 0, 42)",
-                params!["kept.txt", r"C:\data\kept.txt"],
-            )
-            .unwrap();
-        drop(connection);
-
-        let database = Database::open(&path).unwrap();
-
-        assert_eq!(
-            current_component_version(database.connection(), INDEX_SCHEMA_COMPONENT).unwrap(),
-            INDEX_SCHEMA_VERSION
-        );
-        let found = database.search_by_name("kept", 10).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].full_path, r"C:\data\kept.txt");
-        assert_eq!(found[0].size, 42);
-    }
-
-    #[test]
-    fn version_1_database_gains_the_pending_change_queue_and_keeps_its_entries() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("filefind.db");
-        let database = Database::open(&path).unwrap();
-        database
-            .upsert_volume(&IndexedVolume::new("V1".into(), "C:".into(), VolumeType::Ntfs))
-            .unwrap();
-        database
-            .connection()
-            .execute_batch(
-                "DROP TABLE pending_path_changes; \
-                 UPDATE schema_migrations SET version = 1 WHERE component = 'filefind_index';",
-            )
-            .unwrap();
-        drop(database);
-
-        let reopened = Database::open(&path).unwrap();
-
-        assert_eq!(
-            current_component_version(reopened.connection(), INDEX_SCHEMA_COMPONENT).unwrap(),
-            INDEX_SCHEMA_VERSION
-        );
-        let queued: i64 = reopened
-            .connection()
-            .query_row("SELECT COUNT(*) FROM pending_path_changes", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(queued, 0);
-        assert_eq!(reopened.get_stats().unwrap().volume_count, 1);
     }
 
     #[test]
     fn reopening_a_current_database_keeps_the_version_and_entries() {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("filefind.db");
+        let path = temp.path().join("filefind.redb");
         let database = Database::open(&path).unwrap();
         database
             .upsert_volume(&IndexedVolume {
@@ -4784,7 +4464,7 @@ mod test_schema_version {
         let reopened = Database::open(&path).unwrap();
 
         assert_eq!(
-            current_component_version(reopened.connection(), INDEX_SCHEMA_COMPONENT).unwrap(),
+            current_component_version(reopened.inner(), INDEX_SCHEMA_COMPONENT).unwrap(),
             INDEX_SCHEMA_VERSION
         );
         assert_eq!(reopened.get_stats().unwrap().volume_count, 1);

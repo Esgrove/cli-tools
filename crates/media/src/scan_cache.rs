@@ -1,22 +1,24 @@
-//! Shared `SQLite`-backed cache for video analysis results and file content hashes.
+//! Shared `redb`-backed cache for video analysis results and file content hashes.
 //!
 //! All media tools (`vconvert`, `dupefind`, `vstats`, `vres`, `thumbs`) share the `scanned_files`
-//! and `file_hashes` tables inside the unified `cli-tools.db` database.
+//! and `file_hashes` tables inside the unified `cli-tools.redb` database.
 //! Files already probed or hashed by one tool are reused immediately by every other tool
 //! as long as their file size and modification timestamp remain unchanged.
-
-#![expect(
-    clippy::cast_possible_wrap,
-    reason = "SQLite stores sizes and timestamps as i64, which they fit"
-)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use cli_tools_db::sqlite;
-use rusqlite::{Connection, Transaction, params};
+#[cfg(feature = "legacy-sqlite-import")]
+use cli_tools_db::legacy_sqlite;
+use cli_tools_db::store;
+use cli_tools_db::{PostcardValue, StoredValue};
+use redb::{
+    Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition, TableHandle, WriteTransaction,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::Resolution;
 use crate::file_hash::{FileFingerprint, fingerprint_file};
@@ -24,56 +26,26 @@ use crate::video_info::VideoInfo;
 
 /// Schema migration component name for the media scan and hash cache.
 const COMPONENT_NAME: &str = "media_cache";
-/// Current schema version for `scanned_files` and `file_hashes`.
-const SCHEMA_VERSION: i64 = 2;
-/// Legacy database filename imported on first migration into `cli-tools.db`.
+/// Current schema version for `scanned_files` and `file_hashes` in `redb`.
+const SCHEMA_VERSION: u64 = 1;
+/// Legacy `vconvert` database filename checked during one-time migration.
+#[cfg(feature = "legacy-sqlite-import")]
 const LEGACY_VCONVERT_DB: &str = "vconvert.db";
-/// Upsert of one scanned file row.
-///
-/// Keeps the cached frame rate and bit depth when the new probe has none and the file is unchanged.
-const UPSERT_SCANNED_FILE_SQL: &str = r"
-    INSERT INTO scanned_files (
-        full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-        coded_width, coded_height, rotation, frames_per_second, bit_depth,
-        scanned_time, modified_time_ns
-    )
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-    ON CONFLICT(full_path) DO UPDATE SET
-        frames_per_second = CASE
-            WHEN excluded.frames_per_second > 0 THEN excluded.frames_per_second
-            WHEN scanned_files.size_bytes = excluded.size_bytes
-                AND scanned_files.modified_time_ns != 0
-                AND scanned_files.modified_time_ns = excluded.modified_time_ns
-            THEN scanned_files.frames_per_second
-            ELSE 0
-        END,
-        bit_depth = CASE
-            WHEN excluded.bit_depth > 0 THEN excluded.bit_depth
-            WHEN scanned_files.size_bytes = excluded.size_bytes
-                AND scanned_files.modified_time_ns != 0
-                AND scanned_files.modified_time_ns = excluded.modified_time_ns
-            THEN scanned_files.bit_depth
-            ELSE 0
-        END,
-        size_bytes = excluded.size_bytes,
-        codec = excluded.codec,
-        bitrate_kbps = excluded.bitrate_kbps,
-        duration = excluded.duration,
-        width = excluded.width,
-        height = excluded.height,
-        coded_width = excluded.coded_width,
-        coded_height = excluded.coded_height,
-        rotation = excluded.rotation,
-        scanned_time = excluded.scanned_time,
-        modified_time_ns = excluded.modified_time_ns
-";
+
+/// Shared `redb` table mapping file path strings to cached video probe metadata.
+pub const SCANNED_FILES_TABLE: TableDefinition<&str, PostcardValue<ScannedFileRecord>> =
+    TableDefinition::new("scanned_files");
+/// Shared `redb` table mapping file path strings to cached BLAKE3 hashes.
+pub const FILE_HASHES_TABLE: TableDefinition<&str, PostcardValue<FileHashRecord>> = TableDefinition::new("file_hashes");
+/// Shared `redb` table keyspace for `vconvert`'s pending queue, kept in sync on moves and removals.
+pub const PENDING_FILES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_files");
 
 /// Summary counts and disk size of the shared media cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
-    /// Number of rows currently in `scanned_files`.
+    /// Number of entries currently in `scanned_files`.
     pub scanned_files_count: u64,
-    /// Number of rows currently in `file_hashes`.
+    /// Number of entries currently in `file_hashes`.
     pub file_hashes_count: u64,
     /// Database file size in bytes (zero for in-memory databases).
     pub database_size_bytes: u64,
@@ -90,7 +62,7 @@ pub struct CachedFileHash {
     pub blake3_hash: String,
 }
 
-/// A row from the `scanned_files` cache with non-optional fields matching the database schema.
+/// An entry from the `scanned_files` cache with non-optional fields matching the database record.
 #[derive(Debug, Clone, Default)]
 pub struct CachedVideoInfo {
     /// File size in bytes (used with `modified_time_ns` to detect file changes).
@@ -119,10 +91,60 @@ pub struct CachedVideoInfo {
     pub modified_time_ns: i64,
 }
 
-/// Read/write handle to the shared `scanned_files` and `file_hashes` tables in `cli-tools.db`.
+/// Persisted `redb` value stored under `scanned_files`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScannedFileRecord {
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Video codec name.
+    pub codec: String,
+    /// Video bitrate in kbps.
+    pub bitrate_kbps: u64,
+    /// Duration in seconds.
+    pub duration: f64,
+    /// Displayed video width in pixels.
+    pub width: u32,
+    /// Displayed video height in pixels.
+    pub height: u32,
+    /// Raw coded video width before rotation.
+    pub coded_width: u32,
+    /// Raw coded video height before rotation.
+    pub coded_height: u32,
+    /// Stream rotation in degrees.
+    pub rotation: i32,
+    /// Video frames per second.
+    pub frames_per_second: f64,
+    /// Per-channel video bit depth.
+    pub bit_depth: u8,
+    /// Unix timestamp (seconds) when the file was scanned.
+    pub scanned_time: i64,
+    /// File modification time as nanoseconds since the Unix epoch.
+    pub modified_time_ns: i64,
+}
+
+/// Persisted `redb` value stored under `file_hashes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHashRecord {
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// File modification time as nanoseconds since the Unix epoch.
+    pub modified_time_ns: i64,
+    /// Lowercase hexadecimal BLAKE3 hash.
+    pub blake3_hash: String,
+    /// Unix timestamp (seconds) when the hash was computed.
+    pub hashed_time: i64,
+}
+
+/// Read/write or read-only handle to the shared `scanned_files` and `file_hashes` tables in `cli-tools.redb`.
 pub struct ScanCache {
-    connection: Connection,
+    backend: CacheBackend,
     db_path: Option<PathBuf>,
+}
+
+/// Backing `redb` handle supporting both read-write and read-only opens.
+enum CacheBackend {
+    ReadWrite(Database),
+    ReadOnly(ReadOnlyDatabase),
 }
 
 impl CachedFileHash {
@@ -184,16 +206,56 @@ impl CachedVideoInfo {
     }
 }
 
+impl StoredValue for ScannedFileRecord {
+    const TYPE_NAME: &'static str = "cli_tools_media::ScannedFileRecord";
+}
+
+impl ScannedFileRecord {
+    /// Convert a persisted record into [`CachedVideoInfo`], defaulting zero coded dimensions to display size.
+    #[must_use]
+    pub fn into_cached_video_info(self) -> CachedVideoInfo {
+        let coded_width = if self.coded_width > 0 {
+            self.coded_width
+        } else {
+            self.width
+        };
+        let coded_height = if self.coded_height > 0 {
+            self.coded_height
+        } else {
+            self.height
+        };
+        CachedVideoInfo {
+            size_bytes: self.size_bytes,
+            codec: self.codec,
+            bitrate_kbps: self.bitrate_kbps,
+            duration: self.duration,
+            width: self.width,
+            height: self.height,
+            coded_width,
+            coded_height,
+            rotation: self.rotation,
+            frames_per_second: self.frames_per_second,
+            bit_depth: self.bit_depth,
+            modified_time_ns: self.modified_time_ns,
+        }
+    }
+}
+
+impl StoredValue for FileHashRecord {
+    const TYPE_NAME: &'static str = "cli_tools_media::FileHashRecord";
+}
+
 impl ScanCache {
-    /// Open (or create) the shared cache inside the default `cli-tools.db`.
+    /// Open (or create) the shared cache inside the default `cli-tools.redb`.
     ///
     /// On first initialization, imports any existing `scanned_files`
-    /// and `file_hashes` rows from a sibling legacy `vconvert.db` without modifying the legacy file.
+    /// and `file_hashes` rows from sibling legacy `cli-tools.db` or `vconvert.db`
+    /// without modifying the legacy files.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open() -> Result<Self> {
-        let path = sqlite::database_path()?;
+        let path = store::database_path()?;
         Self::open_at(&path)
     }
 
@@ -202,15 +264,11 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let mut connection = sqlite::open_at(path)?;
-        let legacy = if path.file_name().and_then(|name| name.to_str()) == Some(sqlite::DATABASE_FILENAME) {
-            sqlite::legacy_database_path(path, LEGACY_VCONVERT_DB)
-        } else {
-            None
-        };
-        ensure_schema(&mut connection, legacy.as_deref())?;
+        let database = store::open_at(path)?;
+        let legacy_paths = legacy_import_paths(path);
+        ensure_schema(&database, &legacy_paths)?;
         Ok(Self {
-            connection,
+            backend: CacheBackend::ReadWrite(database),
             db_path: Some(path.to_path_buf()),
         })
     }
@@ -220,20 +278,20 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the in-memory database cannot be created.
     pub fn open_in_memory() -> Result<Self> {
-        let mut connection = sqlite::open_in_memory()?;
-        ensure_schema(&mut connection, None)?;
+        let database = store::open_in_memory()?;
+        ensure_schema(&database, &[])?;
         Ok(Self {
-            connection,
+            backend: CacheBackend::ReadWrite(database),
             db_path: None,
         })
     }
 
-    /// Open the default `cli-tools.db` in read-only mode, returning `Ok(None)` if it does not exist yet.
+    /// Open the default `cli-tools.redb` in read-only mode, returning `Ok(None)` if it does not exist yet.
     ///
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only() -> Result<Option<Self>> {
-        let path = sqlite::database_path()?;
+        let path = store::database_path()?;
         Self::open_read_only_at(&path)
     }
 
@@ -242,11 +300,11 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(connection) = sqlite::open_read_only_at(path)? else {
+        let Some(database) = store::open_read_only_at(path)? else {
             return Ok(None);
         };
         Ok(Some(Self {
-            connection,
+            backend: CacheBackend::ReadOnly(database),
             db_path: Some(path.to_path_buf()),
         }))
     }
@@ -256,50 +314,15 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn get_all(&self) -> Result<HashMap<String, CachedVideoInfo>> {
-        if !sqlite::table_exists(&self.connection, "main", "scanned_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(HashMap::new());
-        }
-        let has_coded_columns = sqlite::column_exists(&self.connection, "main", "scanned_files", "coded_width")?;
-        let query = if has_coded_columns {
-            r"
-            SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                   coded_width, coded_height, rotation, frames_per_second, bit_depth, modified_time_ns
-            FROM scanned_files
-            "
-        } else {
-            r"
-            SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                   0, 0, 0, frames_per_second, bit_depth, modified_time_ns
-            FROM scanned_files
-            "
         };
-
-        let mut statement = self.connection.prepare(query)?;
-        let mut rows = statement.query([])?;
-        let mut entries = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let width = row.get::<_, i64>(5)? as u32;
-            let height = row.get::<_, i64>(6)? as u32;
-            let coded_width = row.get::<_, i64>(7)? as u32;
-            let coded_height = row.get::<_, i64>(8)? as u32;
-            let entry = CachedVideoInfo {
-                size_bytes: row.get::<_, i64>(1)? as u64,
-                codec: row.get(2)?,
-                bitrate_kbps: row.get::<_, i64>(3)? as u64,
-                duration: row.get(4)?,
-                width,
-                height,
-                coded_width: if coded_width > 0 { coded_width } else { width },
-                coded_height: if coded_height > 0 { coded_height } else { height },
-                rotation: row.get::<_, i64>(9)? as i32,
-                frames_per_second: row.get(10)?,
-                bit_depth: row.get::<_, i64>(11)? as u8,
-                modified_time_ns: row.get(12)?,
-            };
-            entries.insert(path, entry);
+        let mut entries = HashMap::with_capacity(usize::try_from(table.len().unwrap_or(0)).unwrap_or(0));
+        for entry in table.iter().context("Failed to iterate scanned_files")? {
+            let (key, value) = entry.context("Failed to read scanned_files entry")?;
+            entries.insert(key.value().to_string(), value.value().into_cached_video_info());
         }
-
         Ok(entries)
     }
 
@@ -308,32 +331,27 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn get_all_hashes(&self) -> Result<HashMap<String, CachedFileHash>> {
-        if !sqlite::table_exists(&self.connection, "main", "file_hashes")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
             return Ok(HashMap::new());
+        };
+        let mut entries = HashMap::with_capacity(usize::try_from(table.len().unwrap_or(0)).unwrap_or(0));
+        for entry in table.iter().context("Failed to iterate file_hashes")? {
+            let (key, value) = entry.context("Failed to read file_hashes entry")?;
+            let record = value.value();
+            entries.insert(
+                key.value().to_string(),
+                CachedFileHash {
+                    size_bytes: record.size_bytes,
+                    modified_time_ns: record.modified_time_ns,
+                    blake3_hash: record.blake3_hash,
+                },
+            );
         }
-        let mut statement = self.connection.prepare(
-            r"
-            SELECT full_path, size_bytes, modified_time_ns, blake3_hash
-            FROM file_hashes
-            ",
-        )?;
-
-        let mut rows = statement.query([])?;
-        let mut entries = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let entry = CachedFileHash {
-                size_bytes: row.get::<_, i64>(1)? as u64,
-                modified_time_ns: row.get(2)?,
-                blake3_hash: row.get(3)?,
-            };
-            entries.insert(path, entry);
-        }
-
         Ok(entries)
     }
 
-    /// Insert or update multiple cached BLAKE3 hashes in a single `IMMEDIATE` transaction.
+    /// Insert or update multiple cached BLAKE3 hashes in a single write transaction.
     ///
     /// Returns the number of entries written.
     ///
@@ -345,47 +363,37 @@ impl ScanCache {
         }
 
         let now = unix_now_secs();
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin file_hashes write transaction")?;
         let mut count = 0;
         {
-            let mut upsert = transaction
-                .prepare(
-                    r"
-                    INSERT INTO file_hashes (full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time)
-                    VALUES (?1, ?2, ?3, ?4, ?5)
-                    ON CONFLICT(full_path) DO UPDATE SET
-                        size_bytes = excluded.size_bytes,
-                        modified_time_ns = excluded.modified_time_ns,
-                        blake3_hash = excluded.blake3_hash,
-                        hashed_time = excluded.hashed_time
-                    ",
-                )
-                .context("Failed to upsert file hash")?;
-            for (path, hash) in entries {
+            let mut table = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+            for &(path, hash) in entries {
                 let Some(path_str) = path.to_str() else {
                     continue;
                 };
-                upsert
-                    .execute(params![
-                        path_str,
-                        hash.size_bytes as i64,
-                        hash.modified_time_ns,
-                        hash.blake3_hash,
-                        now,
-                    ])
-                    .context("Failed to upsert file hash")?;
+                let record = FileHashRecord {
+                    size_bytes: hash.size_bytes,
+                    modified_time_ns: hash.modified_time_ns,
+                    blake3_hash: hash.blake3_hash.clone(),
+                    hashed_time: now,
+                };
+                table.insert(path_str, &record).context("Failed to upsert file hash")?;
                 count += 1;
             }
         }
-
-        transaction.commit()?;
+        write_txn.commit().context("Failed to commit file_hashes transaction")?;
         Ok(count)
     }
 
-    /// Insert or update multiple scanned file entries in a single `IMMEDIATE` transaction.
+    /// Insert or update multiple scanned file entries in a single write transaction.
     ///
     /// All filesystem `fingerprint_file` calls happen before opening the write transaction
-    /// so slow or network drives never hold the `SQLite` write lock.
+    /// so slow or network drives never hold the database write lock.
     ///
     /// # Errors
     /// Returns an error if the transaction cannot be started or committed.
@@ -393,7 +401,6 @@ impl ScanCache {
         if entries.is_empty() {
             return Ok(0);
         }
-        // Perform all filesystem metadata reads before acquiring the SQLite write lock.
         let prepared: Vec<(&Path, &VideoInfo, i64)> = entries
             .iter()
             .filter_map(|(path, info)| {
@@ -456,26 +463,73 @@ impl ScanCache {
         if valid_moves.is_empty() {
             return Ok(());
         }
-        let has_pending = sqlite::table_exists(&self.connection, "main", "pending_files")?;
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        let tables: &[&str] = if has_pending {
-            &["scanned_files", "file_hashes", "pending_files"]
-        } else {
-            &["scanned_files", "file_hashes"]
-        };
-        for (old_str, new_str) in valid_moves {
-            for table in tables {
-                tx.prepare_cached(&format!("DELETE FROM {table} WHERE full_path = ?1"))?
-                    .execute(params![new_str])?;
-                tx.prepare_cached(&format!("UPDATE {table} SET full_path = ?1 WHERE full_path = ?2"))?
-                    .execute(params![new_str, old_str])?;
+
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin move_cached_paths transaction")?;
+        let has_pending = write_table_exists(&write_txn, PENDING_FILES_TABLE.name())?;
+
+        {
+            let mut scanned = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            let mut hashes = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+
+            for &(old_str, new_str) in &valid_moves {
+                let _ = scanned
+                    .remove(new_str)
+                    .context("Failed to clear target scanned entry")?;
+                let moved_scanned = scanned
+                    .remove(old_str)
+                    .context("Failed to remove source scanned entry")?
+                    .map(|guard| guard.value());
+                if let Some(existing) = moved_scanned {
+                    scanned
+                        .insert(new_str, &existing)
+                        .context("Failed to insert moved scanned entry")?;
+                }
+
+                let _ = hashes.remove(new_str).context("Failed to clear target hash entry")?;
+                let moved_hash = hashes
+                    .remove(old_str)
+                    .context("Failed to remove source hash entry")?
+                    .map(|guard| guard.value());
+                if let Some(existing) = moved_hash {
+                    hashes
+                        .insert(new_str, &existing)
+                        .context("Failed to insert moved hash entry")?;
+                }
             }
         }
-        tx.commit()?;
+
+        if has_pending {
+            let mut pending = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            for &(old_str, new_str) in &valid_moves {
+                let _ = pending
+                    .remove(new_str)
+                    .context("Failed to clear target pending entry")?;
+                let moved_pending = pending
+                    .remove(old_str)
+                    .context("Failed to remove source pending entry")?
+                    .map(|guard| guard.value().to_vec());
+                if let Some(bytes) = moved_pending {
+                    pending
+                        .insert(new_str, bytes.as_slice())
+                        .context("Failed to insert moved pending entry")?;
+                }
+            }
+        }
+
+        write_txn.commit().context("Failed to commit move_cached_paths")?;
         Ok(())
     }
 
-    /// Remove cached scan, hash, and pending rows for a deleted file path.
+    /// Remove cached scan, hash, and pending entries for a deleted file path.
     ///
     /// # Errors
     /// Returns an error if the delete transaction fails.
@@ -483,30 +537,47 @@ impl ScanCache {
         self.remove_cached_paths(&[path.to_path_buf()])
     }
 
-    /// Remove cached scan, hash, and pending rows for several deleted file paths in one transaction.
+    /// Remove cached scan, hash, and pending entries for several deleted file paths in one transaction.
     ///
     /// Non-UTF-8 paths are skipped, since the cache never stores them.
     ///
     /// # Errors
-    /// Returns an error if the delete transaction fails. No row is removed then.
+    /// Returns an error if the delete transaction fails. No entry is removed then.
     pub fn remove_cached_paths(&mut self, paths: &[PathBuf]) -> Result<()> {
         let path_strings: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
         if path_strings.is_empty() {
             return Ok(());
         }
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        let tables: &[&str] = if sqlite::table_exists(&tx, "main", "pending_files")? {
-            &["scanned_files", "file_hashes", "pending_files"]
-        } else {
-            &["scanned_files", "file_hashes"]
-        };
-        for path_str in path_strings {
-            for table in tables {
-                tx.prepare_cached(&format!("DELETE FROM {table} WHERE full_path = ?1"))?
-                    .execute(params![path_str])?;
+
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin remove_cached_paths transaction")?;
+        let has_pending = write_table_exists(&write_txn, PENDING_FILES_TABLE.name())?;
+
+        {
+            let mut scanned = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            let mut hashes = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+            for &path_str in &path_strings {
+                let _ = scanned.remove(path_str).context("Failed to delete scanned entry")?;
+                let _ = hashes.remove(path_str).context("Failed to delete hash entry")?;
             }
         }
-        tx.commit()?;
+
+        if has_pending {
+            let mut pending = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            for &path_str in &path_strings {
+                let _ = pending.remove(path_str).context("Failed to delete pending entry")?;
+            }
+        }
+
+        write_txn.commit().context("Failed to commit remove_cached_paths")?;
         Ok(())
     }
 
@@ -518,7 +589,44 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if querying or deleting fails.
     pub fn remove_missing_scanned_files(&mut self) -> Result<usize> {
-        self.remove_missing_from_table("scanned_files")
+        let paths = {
+            let read_txn = self.begin_read()?;
+            let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
+                return Ok(0);
+            };
+            collect_table_keys(&table)?
+        };
+        let missing: Vec<String> = paths
+            .into_iter()
+            .filter(|path_str| is_definitively_missing(Path::new(path_str)))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin remove_missing_scanned_files transaction")?;
+        let mut removed = 0;
+        {
+            let mut table = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            for path_str in &missing {
+                if table
+                    .remove(path_str.as_str())
+                    .context("Failed to delete missing scanned entry")?
+                    .is_some()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit remove_missing_scanned_files")?;
+        Ok(removed)
     }
 
     /// Remove entries from `file_hashes` whose files no longer exist on mounted volumes.
@@ -526,41 +634,74 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if querying or deleting fails.
     pub fn remove_missing_file_hashes(&mut self) -> Result<usize> {
-        self.remove_missing_from_table("file_hashes")
+        let paths = {
+            let read_txn = self.begin_read()?;
+            let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
+                return Ok(0);
+            };
+            collect_table_keys(&table)?
+        };
+        let missing: Vec<String> = paths
+            .into_iter()
+            .filter(|path_str| is_definitively_missing(Path::new(path_str)))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin remove_missing_file_hashes transaction")?;
+        let mut removed = 0;
+        {
+            let mut table = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+            for path_str in &missing {
+                if table
+                    .remove(path_str.as_str())
+                    .context("Failed to delete missing hash entry")?
+                    .is_some()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit remove_missing_file_hashes")?;
+        Ok(removed)
     }
 
-    /// Return the total number of rows in `scanned_files`.
+    /// Return the total number of entries in `scanned_files`.
     ///
     /// # Errors
     /// Returns an error if the count query fails.
     pub fn scanned_file_count(&self) -> Result<u64> {
-        if !sqlite::table_exists(&self.connection, "main", "scanned_files")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(0);
-        }
-        let count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM scanned_files", [], |row| row.get(0))?;
-        Ok(u64::try_from(count).unwrap_or(0))
+        };
+        table.len().context("Failed to count scanned_files")
     }
 
-    /// Return the total number of rows in `file_hashes`.
+    /// Return the total number of entries in `file_hashes`.
     ///
     /// # Errors
     /// Returns an error if the count query fails.
     pub fn file_hash_count(&self) -> Result<u64> {
-        if !sqlite::table_exists(&self.connection, "main", "file_hashes")? {
+        let read_txn = self.begin_read()?;
+        let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
             return Ok(0);
-        }
-        let count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM file_hashes", [], |row| row.get(0))?;
-        Ok(u64::try_from(count).unwrap_or(0))
+        };
+        table.len().context("Failed to count file_hashes")
     }
 
     /// Return summary statistics for the shared cache tables and database file size.
     ///
     /// # Errors
-    /// Returns an error if counting rows fails.
+    /// Returns an error if counting entries fails.
     pub fn cache_stats(&self) -> Result<CacheStats> {
         let database_size_bytes = self
             .db_path
@@ -574,200 +715,162 @@ impl ScanCache {
         })
     }
 
-    /// Write pre-fingerprinted video rows inside one `IMMEDIATE` transaction.
-    fn write_scanned_entries(&mut self, prepared: &[(&Path, &VideoInfo, i64)]) -> Result<usize> {
+    /// Open a read transaction against the underlying database.
+    fn begin_read(&self) -> Result<ReadTransaction> {
+        match &self.backend {
+            CacheBackend::ReadWrite(database) => database.begin_read(),
+            CacheBackend::ReadOnly(database) => database.begin_read(),
+        }
+        .context("Failed to begin read transaction on scan cache")
+    }
+
+    /// Return a writable database reference or an error if opened read-only.
+    fn require_writable(&self) -> Result<&Database> {
+        match &self.backend {
+            CacheBackend::ReadWrite(database) => Ok(database),
+            CacheBackend::ReadOnly(_) => anyhow::bail!("ScanCache was opened read-only"),
+        }
+    }
+
+    /// Write pre-fingerprinted video entries inside one write transaction.
+    fn write_scanned_entries(&self, prepared: &[(&Path, &VideoInfo, i64)]) -> Result<usize> {
         if prepared.is_empty() {
             return Ok(0);
         }
         let now = unix_now_secs();
-        let transaction = sqlite::immediate_transaction(&mut self.connection)?;
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin scanned_files write transaction")?;
         let mut count = 0;
-        let mut upsert = transaction
-            .prepare(UPSERT_SCANNED_FILE_SQL)
-            .context("Failed to upsert scanned file")?;
 
-        for &(path, info, modified_time_ns) in prepared {
-            let Some(path_str) = path.to_str() else {
-                continue;
-            };
-            let Some(size_bytes) = info.size_bytes else {
-                continue;
-            };
+        {
+            let mut table = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
 
-            let codec = info.codec.as_deref().unwrap_or("");
-            let bitrate_kbps = info.bitrate_kbps.unwrap_or(0);
-            let duration = info.duration.unwrap_or(0.0);
-            let (width, height) = info.resolution.map_or((0u32, 0u32), |res| (res.width, res.height));
-            let (coded_width, coded_height) = info
-                .coded_resolution
-                .map_or((width, height), |res| (res.width, res.height));
-            let rotation = info.rotation.unwrap_or(0);
-            let frames_per_second = info.frames_per_second.unwrap_or(0.0);
-            let bit_depth = i64::from(info.bit_depth.unwrap_or(0));
+            for &(path, info, modified_time_ns) in prepared {
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                let Some(size_bytes) = info.size_bytes else {
+                    continue;
+                };
 
-            upsert
-                .execute(params![
-                    path_str,
-                    size_bytes as i64,
-                    codec,
-                    bitrate_kbps as i64,
-                    duration,
-                    width,
-                    height,
-                    coded_width,
-                    coded_height,
-                    rotation,
-                    frames_per_second,
-                    bit_depth,
-                    now,
-                    modified_time_ns,
-                ])
-                .context("Failed to upsert scanned file")?;
-            count += 1;
-        }
-        drop(upsert);
+                let existing = table
+                    .get(path_str)
+                    .context("Failed to read existing scanned file")?
+                    .map(|guard| guard.value());
+                let record = build_scanned_record(existing.as_ref(), info, size_bytes, modified_time_ns, now);
 
-        transaction.commit()?;
-        Ok(count)
-    }
-
-    /// Remove rows with missing files from `table_name` without holding a write lock during filesystem checks.
-    fn remove_missing_from_table(&mut self, table_name: &str) -> Result<usize> {
-        if !sqlite::table_exists(&self.connection, "main", table_name)? {
-            return Ok(0);
-        }
-
-        let paths: Vec<String> = {
-            let mut statement = self
-                .connection
-                .prepare(&format!("SELECT full_path FROM {table_name}"))?;
-            let mut rows = statement.query([])?;
-            let mut collected = Vec::new();
-            while let Some(row) = rows.next()? {
-                collected.push(row.get(0)?);
+                table
+                    .insert(path_str, &record)
+                    .context("Failed to upsert scanned file")?;
+                count += 1;
             }
-            collected
-        };
-
-        let missing: Vec<String> = paths
-            .into_iter()
-            .filter(|path_str| is_definitively_missing(Path::new(path_str)))
-            .collect();
-
-        if missing.is_empty() {
-            return Ok(0);
         }
 
-        let tx = sqlite::immediate_transaction(&mut self.connection)?;
-        let mut removed = 0usize;
-        let delete_sql = format!("DELETE FROM {table_name} WHERE full_path = ?1");
-        let mut delete = tx.prepare(&delete_sql)?;
-        for path_str in &missing {
-            removed += delete.execute(params![path_str])?;
-        }
-        drop(delete);
-        tx.commit()?;
-        Ok(removed)
+        write_txn
+            .commit()
+            .context("Failed to commit scanned_files transaction")?;
+        Ok(count)
     }
 }
 
-/// Ensure the `scanned_files` and `file_hashes` tables exist and migrate from legacy `vconvert.db` once.
+/// Build a [`ScannedFileRecord`] preserving cached frame rate and bit depth when the file is unchanged.
+#[must_use]
+pub fn build_scanned_record(
+    existing: Option<&ScannedFileRecord>,
+    info: &VideoInfo,
+    size_bytes: u64,
+    modified_time_ns: i64,
+    now: i64,
+) -> ScannedFileRecord {
+    let same_file = existing.is_some_and(|prev| {
+        prev.size_bytes == size_bytes && prev.modified_time_ns != 0 && prev.modified_time_ns == modified_time_ns
+    });
+
+    let new_fps = info.frames_per_second.unwrap_or(0.0);
+    let frames_per_second = if new_fps > 0.0 {
+        new_fps
+    } else if same_file {
+        existing.map_or(0.0, |prev| prev.frames_per_second)
+    } else {
+        0.0
+    };
+
+    let new_bit_depth = info.bit_depth.unwrap_or(0);
+    let bit_depth = if new_bit_depth > 0 {
+        new_bit_depth
+    } else if same_file {
+        existing.map_or(0, |prev| prev.bit_depth)
+    } else {
+        0
+    };
+
+    let (width, height) = info.resolution.map_or((0u32, 0u32), |res| (res.width, res.height));
+    let (coded_width, coded_height) = info
+        .coded_resolution
+        .map_or((width, height), |res| (res.width, res.height));
+
+    ScannedFileRecord {
+        size_bytes,
+        codec: info.codec.clone().unwrap_or_default(),
+        bitrate_kbps: info.bitrate_kbps.unwrap_or(0),
+        duration: info.duration.unwrap_or(0.0),
+        width,
+        height,
+        coded_width,
+        coded_height,
+        rotation: info.rotation.unwrap_or(0),
+        frames_per_second,
+        bit_depth,
+        scanned_time: now,
+        modified_time_ns,
+    }
+}
+
+/// Ensure the `scanned_files` and `file_hashes` tables exist and import legacy `SQLite` rows once.
 ///
-/// Legacy rows are imported inside the initial migration transaction before the v2 frame-rate cleanup runs,
-/// so invalid legacy frame rates are pruned and a failed import rolls back cleanly instead of marking v2 complete.
+/// Legacy rows are imported inside the initial migration transaction so invalid legacy frame rates are skipped
+/// and a failed import rolls back cleanly without marking the schema initialized.
 ///
 /// # Errors
 /// Returns an error if schema migration or legacy data import fails.
-pub fn ensure_schema(connection: &mut Connection, legacy_vconvert_db: Option<&Path>) -> Result<()> {
-    let initial_version = sqlite::current_component_version(connection, COMPONENT_NAME)?;
-    if initial_version >= SCHEMA_VERSION {
-        return Ok(());
-    }
-
-    let attached_legacy = if initial_version == 0
-        && let Some(legacy_path) = legacy_vconvert_db
-        && let Some(legacy_str) = legacy_path.to_str()
-    {
-        connection
-            .execute("ATTACH DATABASE ?1 AS legacy", params![legacy_str])
-            .with_context(|| format!("Failed to attach legacy database {}", legacy_path.display()))?;
-        true
-    } else {
-        false
-    };
-
-    let migration_result = sqlite::migrate_component(
-        connection,
+pub fn ensure_schema(database: &Database, legacy_db_paths: &[PathBuf]) -> Result<()> {
+    store::migrate_component(
+        database,
         COMPONENT_NAME,
         SCHEMA_VERSION,
-        |tx, current_version| {
+        |write_txn, current_version| {
             if current_version < 1 {
-                tx.execute_batch(
-                    r"
-                CREATE TABLE IF NOT EXISTS scanned_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    coded_width INTEGER NOT NULL DEFAULT 0,
-                    coded_height INTEGER NOT NULL DEFAULT 0,
-                    rotation INTEGER NOT NULL DEFAULT 0,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 0,
-                    scanned_time INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 0
-                );
+                #[cfg(feature = "legacy-sqlite-import")]
+                {
+                    let mut scanned = write_txn
+                        .open_table(SCANNED_FILES_TABLE)
+                        .context("Failed to create scanned_files table")?;
+                    let mut hashes = write_txn
+                        .open_table(FILE_HASHES_TABLE)
+                        .context("Failed to create file_hashes table")?;
 
-                CREATE TABLE IF NOT EXISTS file_hashes (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL,
-                    blake3_hash TEXT NOT NULL,
-                    hashed_time INTEGER NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_file_hashes_hash ON file_hashes(blake3_hash);
-                ",
-                )
-                .context("Failed to create scanned_files and file_hashes tables")?;
-
-                if attached_legacy {
-                    import_legacy_media_tables(tx)?;
+                    for legacy_path in legacy_db_paths {
+                        import_legacy_sqlite_file(legacy_path, &mut scanned, &mut hashes)?;
+                    }
                 }
-            }
-
-            if current_version < 2 {
-                sqlite::add_column_if_missing(tx, "scanned_files", "bit_depth", "INTEGER NOT NULL DEFAULT 0")?;
-                sqlite::add_column_if_missing(tx, "scanned_files", "modified_time_ns", "INTEGER NOT NULL DEFAULT 0")?;
-                sqlite::add_column_if_missing(tx, "scanned_files", "coded_width", "INTEGER NOT NULL DEFAULT 0")?;
-                sqlite::add_column_if_missing(tx, "scanned_files", "coded_height", "INTEGER NOT NULL DEFAULT 0")?;
-                sqlite::add_column_if_missing(tx, "scanned_files", "rotation", "INTEGER NOT NULL DEFAULT 0")?;
-                tx.execute_batch(
-                r"
-                DROP INDEX IF EXISTS idx_scanned_path;
-                DROP INDEX IF EXISTS idx_file_hashes_path;
-                DELETE FROM scanned_files WHERE (frames_per_second != 0.0 AND frames_per_second < 1.0) OR frames_per_second > 240.0;
-                ",
-            )
-            .context("Failed to finalize media_cache v2 migration")?;
+                #[cfg(not(feature = "legacy-sqlite-import"))]
+                {
+                    let _ = legacy_db_paths;
+                    let _ = write_txn
+                        .open_table(SCANNED_FILES_TABLE)
+                        .context("Failed to create scanned_files table")?;
+                    let _ = write_txn
+                        .open_table(FILE_HASHES_TABLE)
+                        .context("Failed to create file_hashes table")?;
+                }
             }
             Ok(())
         },
-    );
-
-    if attached_legacy {
-        let detach_result = connection.execute("DETACH DATABASE legacy", []);
-        migration_result?;
-        detach_result.context("Failed to detach legacy database")?;
-        return Ok(());
-    }
-
-    migration_result
+    )
 }
 
 /// Return whether `path` is confirmed missing on a currently mounted volume.
@@ -790,6 +893,137 @@ pub fn mount_root_is_available(path: &Path) -> bool {
         return true;
     };
     matches!(mount_root.try_exists(), Ok(true))
+}
+
+/// Return legacy `SQLite` database paths to import from when opening `path`.
+#[cfg(feature = "legacy-sqlite-import")]
+fn legacy_import_paths(path: &Path) -> Vec<PathBuf> {
+    if path.file_name().and_then(|name| name.to_str()) == Some(store::DATABASE_FILENAME) {
+        legacy_sqlite::legacy_candidates(path, &[LEGACY_VCONVERT_DB])
+    } else {
+        Vec::new()
+    }
+}
+
+/// Return no legacy paths when `legacy-sqlite-import` is disabled.
+#[cfg(not(feature = "legacy-sqlite-import"))]
+const fn legacy_import_paths(_path: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Import `scanned_files` and `file_hashes` rows from a legacy `SQLite` file read-only.
+#[cfg(feature = "legacy-sqlite-import")]
+fn import_legacy_sqlite_file(
+    legacy_path: &Path,
+    scanned_table: &mut redb::Table<'_, &str, PostcardValue<ScannedFileRecord>>,
+    hashes_table: &mut redb::Table<'_, &str, PostcardValue<FileHashRecord>>,
+) -> Result<()> {
+    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
+        return Ok(());
+    };
+
+    if legacy_sqlite::table_exists(&connection, "scanned_files")? {
+        let has_bit_depth = legacy_sqlite::column_exists(&connection, "scanned_files", "bit_depth")?;
+        let has_mtime_ns = legacy_sqlite::column_exists(&connection, "scanned_files", "modified_time_ns")?;
+        let has_coded = legacy_sqlite::column_exists(&connection, "scanned_files", "coded_width")?;
+        let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
+        let mtime_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
+        let coded_expr = if has_coded {
+            "coded_width, coded_height, rotation"
+        } else {
+            "width, height, 0"
+        };
+
+        let query = format!(
+            "SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height, \
+             {coded_expr}, frames_per_second, {bit_depth_expr}, scanned_time, {mtime_expr} \
+             FROM scanned_files"
+        );
+        let mut statement = connection.prepare(&query).with_context(|| {
+            format!(
+                "Failed to prepare legacy scanned_files query on {}",
+                legacy_path.display()
+            )
+        })?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let full_path: String = row.get(0)?;
+            let frames_per_second: f64 = row.get(10)?;
+            if (frames_per_second != 0.0 && frames_per_second < 1.0) || frames_per_second > 240.0 {
+                continue;
+            }
+            if scanned_table.get(full_path.as_str())?.is_some() {
+                continue;
+            }
+            let width = u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+            let height = u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+            let coded_width = u32::try_from(row.get::<_, i64>(7)?).unwrap_or(width);
+            let coded_height = u32::try_from(row.get::<_, i64>(8)?).unwrap_or(height);
+            let record = ScannedFileRecord {
+                size_bytes: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                codec: row.get(2)?,
+                bitrate_kbps: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                duration: row.get(4)?,
+                width,
+                height,
+                coded_width: if coded_width > 0 { coded_width } else { width },
+                coded_height: if coded_height > 0 { coded_height } else { height },
+                rotation: i32::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                frames_per_second,
+                bit_depth: u8::try_from(row.get::<_, i64>(11)?).unwrap_or(0),
+                scanned_time: row.get(12)?,
+                modified_time_ns: row.get(13)?,
+            };
+            scanned_table
+                .insert(full_path.as_str(), &record)
+                .context("Failed to import legacy scanned_files entry")?;
+        }
+    }
+
+    if legacy_sqlite::table_exists(&connection, "file_hashes")? {
+        let mut statement = connection
+            .prepare("SELECT full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time FROM file_hashes")
+            .with_context(|| {
+                format!(
+                    "Failed to prepare legacy file_hashes query on {}",
+                    legacy_path.display()
+                )
+            })?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let full_path: String = row.get(0)?;
+            if hashes_table.get(full_path.as_str())?.is_some() {
+                continue;
+            }
+            let record = FileHashRecord {
+                size_bytes: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                modified_time_ns: row.get(2)?,
+                blake3_hash: row.get(3)?,
+                hashed_time: row.get(4)?,
+            };
+            hashes_table
+                .insert(full_path.as_str(), &record)
+                .context("Failed to import legacy file_hashes entry")?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Return whether a table named `table_name` already exists inside `write_txn`.
+fn write_table_exists(write_txn: &WriteTransaction, table_name: &str) -> Result<bool> {
+    let tables = write_txn.list_tables().context("Failed to list redb tables")?;
+    Ok(tables.into_iter().any(|handle| handle.name() == table_name))
+}
+
+/// Collect all string keys from a read-only table.
+fn collect_table_keys<V: redb::Value + 'static>(table: &redb::ReadOnlyTable<&str, V>) -> Result<Vec<String>> {
+    let mut keys = Vec::with_capacity(usize::try_from(table.len().unwrap_or(0)).unwrap_or(0));
+    for entry in table.iter().context("Failed to iterate cache table")? {
+        let (key, _value) = entry.context("Failed to read cache entry")?;
+        keys.push(key.value().to_string());
+    }
+    Ok(keys)
 }
 
 /// Extract the mount root for removable/network volumes so offline mounts can be detected.
@@ -842,52 +1076,11 @@ fn volume_mount_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Copy `scanned_files` and `file_hashes` rows from an attached `legacy` database into `main`.
-fn import_legacy_media_tables(tx: &Transaction<'_>) -> Result<()> {
-    if sqlite::table_exists(tx, "legacy", "scanned_files")? {
-        let has_bit_depth = sqlite::column_exists(tx, "legacy", "scanned_files", "bit_depth")?;
-        let has_mtime_ns = sqlite::column_exists(tx, "legacy", "scanned_files", "modified_time_ns")?;
-        let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
-        let mtime_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
-        tx.execute(
-            &format!(
-                r"
-                INSERT OR IGNORE INTO main.scanned_files (
-                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                    coded_width, coded_height, rotation, frames_per_second, bit_depth,
-                    scanned_time, modified_time_ns
-                )
-                SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                       width, height, 0, frames_per_second, {bit_depth_expr},
-                       scanned_time, {mtime_expr}
-                FROM legacy.scanned_files
-                "
-            ),
-            [],
-        )
-        .context("Failed to import legacy scanned_files rows")?;
-    }
-    if sqlite::table_exists(tx, "legacy", "file_hashes")? {
-        tx.execute(
-            r"
-            INSERT OR IGNORE INTO main.file_hashes (
-                full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time
-            )
-            SELECT full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time
-            FROM legacy.file_hashes
-            ",
-            [],
-        )
-        .context("Failed to import legacy file_hashes rows")?;
-    }
-    Ok(())
-}
-
 /// Current Unix timestamp in seconds.
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -902,7 +1095,7 @@ mod test_scan_cache_open {
     #[test]
     fn open_read_only_returns_none_when_database_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing.db");
+        let path = dir.path().join("missing.redb");
         assert!(ScanCache::open_read_only_at(&path).unwrap().is_none());
         assert!(!path.exists());
     }
@@ -1083,13 +1276,15 @@ mod test_scan_cache_upsert {
         cache.remove_cached_paths(&[]).unwrap();
     }
 
+    #[cfg(feature = "legacy-sqlite-import")]
     #[test]
-    fn migrates_legacy_vconvert_db_into_cli_tools_db() {
+    fn migrates_legacy_sqlite_dbs_into_cli_tools_redb() {
         let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.db");
+        let legacy_unified = dir.path().join("cli-tools.db");
+        let legacy_vconvert = dir.path().join("vconvert.db");
+        let unified_redb = dir.path().join("cli-tools.redb");
 
-        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_vconvert).unwrap();
         legacy_conn
             .execute_batch(
                 r"
@@ -1126,16 +1321,54 @@ mod test_scan_cache_upsert {
             .unwrap();
         drop(legacy_conn);
 
-        let cache = ScanCache::open_at(&unified_path).unwrap();
+        let unified_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_unified).unwrap();
+        unified_conn
+            .execute_batch(
+                r"
+                CREATE TABLE scanned_files (
+                    id INTEGER PRIMARY KEY,
+                    full_path TEXT NOT NULL UNIQUE,
+                    size_bytes INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    bitrate_kbps INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    coded_width INTEGER NOT NULL DEFAULT 0,
+                    coded_height INTEGER NOT NULL DEFAULT 0,
+                    rotation INTEGER NOT NULL DEFAULT 0,
+                    frames_per_second REAL NOT NULL,
+                    bit_depth INTEGER NOT NULL DEFAULT 8,
+                    scanned_time INTEGER NOT NULL,
+                    modified_time_ns INTEGER NOT NULL DEFAULT 777
+                );
+                INSERT INTO scanned_files (
+                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
+                    coded_width, coded_height, rotation, frames_per_second, bit_depth, scanned_time, modified_time_ns
+                ) VALUES ('/videos/unified.mkv', 9000, 'av1', 3000, 90.0, 1080, 1920, 1920, 1080, 90, 30.0, 10, 200, 777);
+                ",
+            )
+            .unwrap();
+        drop(unified_conn);
+
+        let cache = ScanCache::open_at(&unified_redb).unwrap();
         let videos = cache.get_all().unwrap();
-        let entry = videos.get("/videos/legacy.mkv").expect("legacy scanned row imported");
-        assert_eq!(entry.codec, "hevc");
-        assert_eq!(entry.bit_depth, 10);
-        assert_eq!(entry.modified_time_ns, 555);
+        let legacy_entry = videos.get("/videos/legacy.mkv").expect("legacy scanned row imported");
+        assert_eq!(legacy_entry.codec, "hevc");
+        assert_eq!(legacy_entry.bit_depth, 10);
+        assert_eq!(legacy_entry.modified_time_ns, 555);
+
+        let unified_entry = videos
+            .get("/videos/unified.mkv")
+            .expect("unified cli-tools.db row imported");
+        assert_eq!(unified_entry.codec, "av1");
+        assert_eq!(unified_entry.rotation, 90);
+        assert_eq!((unified_entry.coded_width, unified_entry.coded_height), (1920, 1080));
 
         let hashes = cache.get_all_hashes().unwrap();
         assert_eq!(hashes.get("/videos/legacy.mkv").unwrap().blake3_hash, "deadbeef");
-        assert!(legacy_path.is_file());
+        assert!(legacy_vconvert.is_file());
+        assert!(legacy_unified.is_file());
     }
 
     #[test]
@@ -1254,9 +1487,9 @@ mod test_scan_cache_bugfixes {
     use super::*;
 
     #[test]
-    fn remove_cached_path_also_deletes_matching_pending_files_row() {
+    fn remove_cached_path_also_deletes_matching_pending_files_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("cli-tools.db");
+        let db_path = dir.path().join("cli-tools.redb");
         let deleted = Path::new("/videos/deleted.mkv");
         let kept = Path::new("/videos/kept.mkv");
 
@@ -1284,49 +1517,32 @@ mod test_scan_cache_bugfixes {
         // Removing when pending_files table does not exist yet must succeed cleanly.
         cache.remove_cached_path(Path::new("/videos/nonexistent.mkv")).unwrap();
 
-        cache
-            .connection
-            .execute_batch(
-                r"
-                CREATE TABLE pending_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE
-                );
-                INSERT INTO pending_files (full_path) VALUES ('/videos/deleted.mkv'), ('/videos/kept.mkv');
-                ",
-            )
-            .unwrap();
+        let database = cache.require_writable().unwrap();
+        let write_txn = database.begin_write().unwrap();
+        {
+            let mut pending = write_txn.open_table(PENDING_FILES_TABLE).unwrap();
+            pending.insert("/videos/deleted.mkv", b"row-1".as_slice()).unwrap();
+            pending.insert("/videos/kept.mkv", b"row-2".as_slice()).unwrap();
+        }
+        write_txn.commit().unwrap();
 
         cache.remove_cached_path(deleted).unwrap();
 
         assert!(!cache.get_all().unwrap().contains_key("/videos/deleted.mkv"));
         assert!(!cache.get_all_hashes().unwrap().contains_key("/videos/deleted.mkv"));
 
-        let deleted_pending: i64 = cache
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM pending_files WHERE full_path = '/videos/deleted.mkv'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let kept_pending: i64 = cache
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM pending_files WHERE full_path = '/videos/kept.mkv'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(deleted_pending, 0);
-        assert_eq!(kept_pending, 1);
+        let read_txn = cache.begin_read().unwrap();
+        let pending = read_txn.open_table(PENDING_FILES_TABLE).unwrap();
+        assert!(pending.get("/videos/deleted.mkv").unwrap().is_none());
+        assert!(pending.get("/videos/kept.mkv").unwrap().is_some());
     }
 
+    #[cfg(feature = "legacy-sqlite-import")]
     #[test]
     fn legacy_import_prunes_invalid_fps_and_retries_after_failed_import() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.db");
+        let unified_path = dir.path().join("cli-tools.redb");
 
         // Write a corrupt legacy database so the initial open fails during legacy import.
         std::fs::write(&legacy_path, b"not a valid sqlite database").unwrap();
@@ -1335,9 +1551,9 @@ mod test_scan_cache_bugfixes {
             "corrupt legacy vconvert.db should fail schema initialization"
         );
 
-        // Also verify rollback when ATTACH succeeds and the in-transaction SELECT fails.
+        // Also verify rollback when legacy table is missing required columns.
         std::fs::remove_file(&legacy_path).unwrap();
-        let broken_schema_conn = sqlite::open_at(&legacy_path).unwrap();
+        let broken_schema_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
         broken_schema_conn
             .execute_batch("CREATE TABLE scanned_files (id INTEGER PRIMARY KEY, full_path TEXT NOT NULL);")
             .unwrap();
@@ -1349,7 +1565,7 @@ mod test_scan_cache_bugfixes {
 
         // Replace with a valid legacy database containing both valid and out-of-range FPS rows.
         std::fs::remove_file(&legacy_path).unwrap();
-        let legacy_conn = sqlite::open_at(&legacy_path).unwrap();
+        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
         legacy_conn
             .execute_batch(
                 r"
@@ -1392,11 +1608,11 @@ mod test_scan_cache_bugfixes {
         );
         assert!(
             !videos.contains_key("/videos/too_slow.mkv"),
-            "imported sub-1fps legacy rows must be pruned by v2 cleanup"
+            "imported sub-1fps legacy rows must be pruned"
         );
         assert!(
             !videos.contains_key("/videos/too_fast.mkv"),
-            "imported >240fps legacy rows must be pruned by v2 cleanup"
+            "imported >240fps legacy rows must be pruned"
         );
     }
 }
@@ -1526,7 +1742,7 @@ mod test_scan_cache_mutation_gaps {
     #[test]
     fn open_read_only_at_and_cache_stats_and_time_helpers_work() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("scan.db");
+        let db_path = dir.path().join("scan.redb");
         let mut cache = ScanCache::open_at(&db_path).unwrap();
         let entry = sample_cached_video().to_video_info();
         cache.batch_upsert(&[(Path::new("/videos/a.mp4"), &entry)]).unwrap();

@@ -1531,7 +1531,7 @@ mod tests {
 
         let result = filter_files(&files, &destination, false);
 
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(result.already_at_destination, 0);
         assert!(result.skipped_files.is_empty());
     }
@@ -1578,7 +1578,7 @@ mod tests {
         // Even with force=true, files already at destination are counted, not skipped
         let result = filter_files(&files, &destination, true);
 
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(result.already_at_destination, 1);
         assert!(result.skipped_files.is_empty());
     }
@@ -1615,7 +1615,7 @@ mod tests {
 
         let result = filter_files(&files, &destination, false);
 
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(result.already_at_destination, 2);
         assert!(result.skipped_files.is_empty());
     }
@@ -1675,7 +1675,7 @@ mod tests {
 
         // Without force: file is skipped because it exists at destination
         let result = filter_files(&files, &destination, false);
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(result.skipped_files.len(), 1);
         assert!(matches!(
             result.skipped_files[0].reason,
@@ -1796,7 +1796,7 @@ mod tests {
 
         let result = filter_files(&files, &destination, false);
         assert_eq!(result.already_at_destination, 1);
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(result.skipped_files.len(), 1);
         assert!(matches!(
             result.skipped_files[0].reason,
@@ -2402,7 +2402,7 @@ mod tests {
             result.already_at_destination, 1,
             "same file via different path form should be 'already at destination'"
         );
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert!(
             result.skipped_files.is_empty(),
             "same file should NOT appear in skipped list"
@@ -2431,7 +2431,7 @@ mod tests {
             result.already_at_destination, 0,
             "different file with same name should NOT be 'already at destination'"
         );
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(
             result.skipped_files.len(),
             1,
@@ -2780,11 +2780,11 @@ mod tests {
             fs::read_to_string(&destination).expect("read destination"),
             "new contents"
         );
-        assert!(
+        assert_eq!(
             database
                 .search_by_path(&source.to_string_lossy(), 10)
-                .expect("search source")
-                .is_empty()
+                .expect("search source"),
+            [] as [filefind_common::FileEntry; 0]
         );
         assert_eq!(
             database
@@ -2846,11 +2846,9 @@ mod tests {
                 .size,
             42
         );
-        assert!(
-            database
-                .search_by_path(&source.to_string_lossy(), 1)
-                .expect("lookup")
-                .is_empty()
+        assert_eq!(
+            database.search_by_path(&source.to_string_lossy(), 1).expect("lookup"),
+            [] as [filefind_common::FileEntry; 0]
         );
     }
 
@@ -3188,7 +3186,7 @@ mod test_safe_moves_unix {
         let source_entry = make_entry(volume_id, &source, 12);
 
         let filtered = filter_files(std::slice::from_ref(&source_entry), &dest_dir, false);
-        assert!(filtered.files_to_move.is_empty());
+        assert_eq!(filtered.files_to_move, [] as [&filefind_common::FileEntry; 0]);
         assert_eq!(filtered.skipped_files.len(), 1);
         assert!(matches!(
             filtered.skipped_files[0].reason,

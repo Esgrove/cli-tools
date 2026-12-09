@@ -32,7 +32,7 @@ pub struct VisaParseConfig {
     /// Also generate an interactive offline HTML report in default mode.
     #[serde(default)]
     pub html: bool,
-    /// Skip syncing parsed statements into `cli-tools.db`.
+    /// Skip syncing parsed statements into `cli-tools.redb`.
     #[serde(default)]
     pub no_db: bool,
     /// Disable Unicode bar charts and sparklines in terminal output.
@@ -70,7 +70,7 @@ pub struct Config {
     pub verbose: bool,
     /// Also generate an interactive offline HTML report.
     pub html: bool,
-    /// Skip syncing parsed statements into `cli-tools.db`.
+    /// Skip syncing parsed statements into `cli-tools.redb`.
     pub no_db: bool,
     /// Disable Unicode bar charts and sparklines in terminal output.
     pub no_charts: bool,

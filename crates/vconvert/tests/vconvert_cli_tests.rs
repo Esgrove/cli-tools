@@ -138,7 +138,7 @@ impl Sandbox {
             // Skip the user config, since Windows resolves the home directory without HOME.
             .env("CLI_TOOLS_CONFIG", "")
             // Windows resolves the data directory from the known folder API and ignores HOME.
-            .env("CLI_TOOLS_DB", self.root.path().join("home/cli-tools.db"))
+            .env("CLI_TOOLS_DB", self.root.path().join("home/cli-tools.redb"))
             .env("FILEFIND_DB", self.root.path().join("home/filefind.db"))
             .env("FILEFIND_CONFIG", self.root.path().join("home/filefind.toml"))
             .env("VCONVERT_LOG_DIR", self.root.path().join("home/logs"))

@@ -114,14 +114,14 @@ impl DirMove {
     /// Existing maintenance steps run first, then whole-directory merge offers are made
     /// before normal file-to-directory matching.
     /// Create mode runs last and uses the first output root for newly-created directories.
-    pub fn run(&mut self) -> anyhow::Result<()> {
+    pub fn run(&self) -> anyhow::Result<()> {
         let result = self.run_passes();
         self.update_filefind_index();
         result
     }
 
     /// Run every pass, stopping at the first failing one.
-    fn run_passes(&mut self) -> anyhow::Result<()> {
+    fn run_passes(&self) -> anyhow::Result<()> {
         // Unwanted directories are deleted and unpack directories unpacked in a single directory walk.
         self.unpack_directories()?;
         self.merge_prefixed_directories()?;
@@ -312,7 +312,7 @@ impl DirMove {
     ///
     /// Uses one batch transaction to update display casing when directories change on disk.
     /// Dry-run mode does not write to the database.
-    fn update_database_with_directories(&mut self, directories: &[DirectoryInfo]) {
+    fn update_database_with_directories(&self, directories: &[DirectoryInfo]) {
         if self.config.dryrun {
             return;
         }
@@ -322,7 +322,7 @@ impl DirMove {
             .map(|directory_info| path_to_filename_string(&directory_info.path))
             .filter(|directory_name| grouper.accepts_group_name(directory_name))
             .collect();
-        let Some(ref mut database) = self.database else {
+        let Some(ref database) = self.database else {
             return;
         };
 

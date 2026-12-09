@@ -18,7 +18,9 @@ path = "src/bin/vconvert/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli"]
+default = ["cli", "legacy-sqlite-import"]
+# Import existing pending and scan cache rows from legacy `SQLite` files once on first open.
+legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import", "cli-tools-media/legacy-sqlite-import"]
 # Dependencies of the vconvert binary, left out by library users with `default-features = false`.
 cli = [
     "cli-tools-common/completion",
@@ -40,12 +42,13 @@ cli = [
 [dependencies]
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true }
-cli-tools-db = { workspace = true }
-cli-tools-media = { workspace = true, features = ["scan-cache"] }
+cli-tools-db = { workspace = true, default-features = false }
+cli-tools-media = { workspace = true, default-features = false, features = ["scan-cache"] }
 cli-tools-version = { workspace = true, optional = true }
+postcard = { workspace = true }
 rayon = { workspace = true }
+redb = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
 walkdir = { workspace = true }

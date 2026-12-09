@@ -707,7 +707,7 @@ mod test_process_files_with_db_cleanup {
     #[test]
     fn skips_file_locked_by_another_concurrent_worker() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let db_path = directory.path().join("cli-tools.db");
+        let db_path = directory.path().join("cli-tools.redb");
         let mut database = Database::open_at(&db_path).expect("open db");
         let files = pending_files(directory.path(), &database, &["busy.mkv", "free.mkv"]);
 

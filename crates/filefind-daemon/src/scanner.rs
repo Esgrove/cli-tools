@@ -2181,7 +2181,7 @@ mod tests {
                 current_usn, entries, ..
             } => {
                 assert!(current_usn.is_none());
-                assert!(entries.is_empty());
+                assert_eq!(entries, [] as [filefind_common::FileEntry; 0]);
             }
             ScanResult::Failed { .. } => panic!("Expected Success variant"),
         }

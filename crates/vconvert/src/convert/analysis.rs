@@ -430,7 +430,7 @@ mod test_duplicate_deletion_locks {
     #[test]
     fn duplicate_deletion_skips_file_locked_by_another_tool() {
         let tree = TempTree::new();
-        let db_path = tree.join("cli-tools.db");
+        let db_path = tree.join("cli-tools.redb");
         let source = tree.file_with("Movie.mkv", b"h264 source bytes");
         let output = tree.file_with("Movie.x265.mp4", b"hevc output bytes");
         let mut database = Database::open_at(&db_path).expect("open db");
