@@ -15,14 +15,7 @@ import {
   renderWeekdayChart,
   resolveCategoryColor,
 } from "./charts";
-import {
-  buildFilteredCsv,
-  computeMetrics,
-  filterItems,
-  formatDelta,
-  formatEuro,
-  sortItems,
-} from "./metrics";
+import { buildFilteredCsv, computeMetrics, filterItems, formatDelta, formatEuro, sortItems } from "./metrics";
 import type { ComputedMetrics, ReportItem, ReportPayload, ReportState, SortField } from "./types";
 
 const THEME_STORAGE_KEY = "visaparse-theme";
@@ -74,15 +67,11 @@ function renderYearlyTable(metrics: ComputedMetrics): void {
     tr.appendChild(createHtmlElement("td", { style: "font-weight:700" }, String(row.year)));
     tr.appendChild(createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(row.net)));
     tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(row.gross)));
-    tr.appendChild(
-      createHtmlElement("td", { class: "num tone-positive" }, formatEuro(row.refunds)),
-    );
+    tr.appendChild(createHtmlElement("td", { class: "num tone-positive" }, formatEuro(row.refunds)));
     tr.appendChild(createHtmlElement("td", { class: "num" }, String(row.count)));
     tr.appendChild(createHtmlElement("td", { class: "num" }, String(row.activeMonths)));
     tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(row.monthlyAvg)));
-    const delta = previous
-      ? formatDelta(previous.net, row.net)
-      : { text: "—", className: "tone-muted" };
+    const delta = previous ? formatDelta(previous.net, row.net) : { text: "—", className: "tone-muted" };
     tr.appendChild(createHtmlElement("td", { class: `num ${delta.className}` }, delta.text));
     tbody.appendChild(tr);
   }
@@ -270,9 +259,7 @@ function initReport(): void {
     for (const tile of tiles) {
       const box = createHtmlElement("div", { class: "kpi-tile" });
       box.appendChild(createHtmlElement("div", { class: "kpi-label" }, tile.label));
-      box.appendChild(
-        createHtmlElement("div", { class: `kpi-value ${tile.toneClass}`.trim() }, tile.value),
-      );
+      box.appendChild(createHtmlElement("div", { class: `kpi-value ${tile.toneClass}`.trim() }, tile.value));
       box.appendChild(createHtmlElement("div", { class: "kpi-sub" }, tile.sub));
       kpiGrid.appendChild(box);
     }
@@ -308,20 +295,11 @@ function initReport(): void {
         );
       } else if (warning.kind === "duplicate_statement") {
         row.appendChild(createHtmlElement("span", { class: "pill pill-warning" }, "DUPLICATE"));
-        row.appendChild(
-          createHtmlElement(
-            "span",
-            {},
-            `${warning.source_path} duplicates ${warning.existing_path}`,
-          ),
-        );
+        row.appendChild(createHtmlElement("span", {}, `${warning.source_path} duplicates ${warning.existing_path}`));
       } else if (warning.kind === "missing_months") {
         row.appendChild(createHtmlElement("span", { class: "pill pill-warning" }, "GAP"));
         const labels = warning.missing
-          .map(
-            (entry) =>
-              `${entry.year}-${entry.month < 10 ? `0${entry.month}` : String(entry.month)}`,
-          )
+          .map((entry) => `${entry.year}-${entry.month < 10 ? `0${entry.month}` : String(entry.month)}`)
           .join(", ");
         row.appendChild(createHtmlElement("span", {}, `Missing statement month(s): ${labels}`));
       }
@@ -360,22 +338,12 @@ function initReport(): void {
           tr.appendChild(nameCell);
           tr.appendChild(createHtmlElement("td", {}, entry.category));
           tr.appendChild(createHtmlElement("td", { class: "num" }, String(entry.distinct_months)));
+          tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(entry.typical_amount_cents)));
           tr.appendChild(
-            createHtmlElement("td", { class: "num" }, formatEuro(entry.typical_amount_cents)),
+            createHtmlElement("td", { class: "num tone-teal" }, formatEuro(entry.estimated_monthly_cents)),
           );
           tr.appendChild(
-            createHtmlElement(
-              "td",
-              { class: "num tone-teal" },
-              formatEuro(entry.estimated_monthly_cents),
-            ),
-          );
-          tr.appendChild(
-            createHtmlElement(
-              "td",
-              { class: "num tone-highlight" },
-              formatEuro(entry.estimated_annual_cents),
-            ),
+            createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(entry.estimated_annual_cents)),
           );
           recurringBody.appendChild(tr);
         }
@@ -408,12 +376,7 @@ function initReport(): void {
       title.textContent = "YoY Merchant Movers";
       readout.textContent = `${firstMover.current_year} vs ${firstMover.previous_year}`;
       const headerRow = createHtmlElement("tr");
-      const headers = [
-        "Merchant",
-        String(firstMover.previous_year),
-        String(firstMover.current_year),
-        "Change",
-      ];
+      const headers = ["Merchant", String(firstMover.previous_year), String(firstMover.current_year), "Change"];
       headers.forEach((heading, idx) => {
         headerRow.appendChild(createHtmlElement("th", { class: idx > 0 ? "num" : "" }, heading));
       });
@@ -421,18 +384,12 @@ function initReport(): void {
       for (const mover of movers.slice(0, 15)) {
         const tr = createHtmlElement("tr");
         tr.appendChild(createHtmlElement("td", {}, mover.name));
-        tr.appendChild(
-          createHtmlElement("td", { class: "num tone-muted" }, formatEuro(mover.previous_cents)),
-        );
+        tr.appendChild(createHtmlElement("td", { class: "num tone-muted" }, formatEuro(mover.previous_cents)));
         tr.appendChild(createHtmlElement("td", { class: "num" }, formatEuro(mover.current_cents)));
         const deltaClass = mover.delta_cents > 0 ? "tone-danger" : "tone-positive";
         const prefix = mover.delta_cents > 0 ? "+" : "";
         tr.appendChild(
-          createHtmlElement(
-            "td",
-            { class: `num ${deltaClass}` },
-            `${prefix}${formatEuro(mover.delta_cents)}`,
-          ),
+          createHtmlElement("td", { class: `num ${deltaClass}` }, `${prefix}${formatEuro(mover.delta_cents)}`),
         );
         body.appendChild(tr);
       }
@@ -450,11 +407,7 @@ function initReport(): void {
     if (metrics.largest.length === 0) {
       const emptyRow = createHtmlElement("tr");
       emptyRow.appendChild(
-        createHtmlElement(
-          "td",
-          { colspan: "4", class: "empty-state" },
-          "No positive purchases match the filter.",
-        ),
+        createHtmlElement("td", { colspan: "4", class: "empty-state" }, "No positive purchases match the filter."),
       );
       body.appendChild(emptyRow);
       return;
@@ -465,9 +418,7 @@ function initReport(): void {
       tr.appendChild(createHtmlElement("td", { class: "tone-muted" }, item.date));
       tr.appendChild(createHtmlElement("td", {}, item.name));
       tr.appendChild(createHtmlElement("td", {}, item.category));
-      tr.appendChild(
-        createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(item.sum_cents)),
-      );
+      tr.appendChild(createHtmlElement("td", { class: "num tone-highlight" }, formatEuro(item.sum_cents)));
       body.appendChild(tr);
     }
   }
@@ -478,9 +429,7 @@ function initReport(): void {
     if (state.page >= totalPages) {
       state.page = totalPages - 1;
     }
-    const pageSlice = state.showAllRows
-      ? sorted
-      : sorted.slice(state.page * PAGE_SIZE, (state.page + 1) * PAGE_SIZE);
+    const pageSlice = state.showAllRows ? sorted : sorted.slice(state.page * PAGE_SIZE, (state.page + 1) * PAGE_SIZE);
 
     const tbody = document.querySelector("#transactions-table tbody");
     if (tbody) {
@@ -488,11 +437,7 @@ function initReport(): void {
       if (pageSlice.length === 0) {
         const emptyRow = createHtmlElement("tr");
         emptyRow.appendChild(
-          createHtmlElement(
-            "td",
-            { colspan: "4", class: "empty-state" },
-            "No transactions match the active filters.",
-          ),
+          createHtmlElement("td", { colspan: "4", class: "empty-state" }, "No transactions match the active filters."),
         );
         tbody.appendChild(emptyRow);
       } else {
@@ -501,11 +446,7 @@ function initReport(): void {
           tr.appendChild(createHtmlElement("td", { class: "tone-muted" }, item.date));
 
           const nameCell = createHtmlElement("td");
-          const link = createHtmlElement(
-            "span",
-            { class: "merchant-link", title: item.raw_name },
-            item.name,
-          );
+          const link = createHtmlElement("span", { class: "merchant-link", title: item.raw_name }, item.name);
           link.addEventListener("click", () => {
             chartContext.onSelectMerchant(item.name);
           });
@@ -525,9 +466,7 @@ function initReport(): void {
           tr.appendChild(categoryCell);
 
           const amountClass = item.sum_cents < 0 ? "num tone-positive" : "num";
-          tr.appendChild(
-            createHtmlElement("td", { class: amountClass }, formatEuro(item.sum_cents)),
-          );
+          tr.appendChild(createHtmlElement("td", { class: amountClass }, formatEuro(item.sum_cents)));
           tbody.appendChild(tr);
         }
       }
@@ -557,26 +496,16 @@ function initReport(): void {
       toggleAllButton.textContent = state.showAllRows ? "Paginate" : "Show All";
     }
 
-    const headers = document.querySelectorAll<HTMLTableCellElement>(
-      "#transactions-table th[data-sort]",
-    );
+    const headers = document.querySelectorAll<HTMLTableCellElement>("#transactions-table th[data-sort]");
     for (const header of headers) {
       const field = header.getAttribute("data-sort") as SortField | null;
       if (!field) {
         continue;
       }
       const baseLabel =
-        field === "date"
-          ? "Date"
-          : field === "name"
-            ? "Merchant"
-            : field === "category"
-              ? "Category"
-              : "Amount";
+        field === "date" ? "Date" : field === "name" ? "Merchant" : field === "category" ? "Category" : "Amount";
       header.textContent =
-        field === state.sortField
-          ? `${baseLabel}${state.sortDir === "asc" ? " ↑" : " ↓"}`
-          : baseLabel;
+        field === state.sortField ? `${baseLabel}${state.sortDir === "asc" ? " ↑" : " ↓"}` : baseLabel;
     }
   }
 
@@ -700,9 +629,7 @@ function initReport(): void {
     renderTransactionsTable(filterItems(allItems, state));
   });
 
-  const sortableHeaders = document.querySelectorAll<HTMLTableCellElement>(
-    "#transactions-table th[data-sort]",
-  );
+  const sortableHeaders = document.querySelectorAll<HTMLTableCellElement>("#transactions-table th[data-sort]");
   for (const header of sortableHeaders) {
     header.addEventListener("click", () => {
       const field = header.getAttribute("data-sort") as SortField | null;

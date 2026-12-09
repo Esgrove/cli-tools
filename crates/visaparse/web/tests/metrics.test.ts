@@ -141,8 +141,6 @@ describe("filtering, sorting, metrics, and CSV export", () => {
         is_dj: false,
       },
     ]);
-    expect(csv).toBe(
-      'Date,Name,Category,Sum\n2024-06-01,"CAFE, ""HELSINKI""",Dining & Delivery,12.50\n',
-    );
+    expect(csv).toBe('Date,Name,Category,Sum\n2024-06-01,"CAFE, ""HELSINKI""",Dining & Delivery,12.50\n');
   });
 });
