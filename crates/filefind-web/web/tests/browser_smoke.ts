@@ -2,8 +2,8 @@
  * Real headless browser smoke test against a live Rust `filefind-web` HTTP server.
  *
  * Launches Chrome/Chromium with DevTools Protocol (CDP), loads the server URL,
- * verifies zero startup/runtime exceptions, exercises Overview, Search (1 and 101 matches
- * at page size 100 with first/next/previous paging), Explorer navigation, and Metrics.
+ * verifies zero startup/runtime exceptions, exercises Overview, Search
+ * (1 and 101 matches at page size 100 with first/next/previous paging), Explorer navigation, and Metrics.
  *
  * Usage: bun run crates/filefind-web/web/tests/browser_smoke.ts <http://127.0.0.1:PORT>
  */
