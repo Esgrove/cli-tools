@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__REPORT_TITLE__</title>
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("visaparse-theme"); } catch (e) {}
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      if (saved === "dark" || (!saved && prefersDark)) {
+        document.documentElement.classList.add("dark");
+      }
+    })();
+  </script>
+  <style>
+__REPORT_CSS__
+  </style>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="app-bar-group">
+      <div class="brand">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <span class="brand-title">VISAPARSE</span>
+      </div>
+      <span class="pill" id="header-range-pill">—</span>
+      <span class="pill" id="header-count-pill">0 items</span>
+      <span class="pill hidden" id="header-recon-pill"></span>
+    </div>
+    <div class="app-bar-group no-print">
+      <button type="button" class="btn" id="btn-export-csv">Export CSV</button>
+      <button type="button" class="btn" id="btn-print">Print / PDF</button>
+      <button type="button" class="btn" id="btn-theme" data-theme-toggle>Theme</button>
+    </div>
+  </header>
+
+  <section class="control-strip no-print" aria-label="Report filters">
+    <div class="control-group" id="year-filters">
+      <span class="control-label">Years</span>
+    </div>
+    <div class="control-group">
+      <label class="control-label" for="category-filter">Category</label>
+      <select id="category-filter" class="select">
+        <option value="">All categories</option>
+      </select>
+      <label class="control-label" for="merchant-search">Search</label>
+      <input id="merchant-search" class="input" type="search" placeholder="Filter merchant or raw text…">
+      <button type="button" class="btn" id="btn-dj-only">DJ Only</button>
+      <button type="button" class="btn" id="btn-reset-filters">Reset</button>
+    </div>
+  </section>
+
+  <main class="main-layout">
+    <section class="kpi-grid" id="kpi-grid" aria-label="Key metrics"></section>
+
+    <section class="alert-panel hidden" id="reconciliation-panel" aria-label="Reconciliation warnings">
+      <div class="panel-head" style="margin-bottom:0">
+        <h2 class="panel-title tone-warn">Reconciliation Notices</h2>
+        <span class="chart-readout" id="reconciliation-summary"></span>
+      </div>
+      <div class="alert-list" id="reconciliation-list"></div>
+    </section>
+
+    <section class="panel hidden" id="yearly-panel" aria-label="Yearly comparison">
+      <div class="panel-head">
+        <h2 class="panel-title">Yearly Comparison (YoY)</h2>
+        <span class="chart-readout" id="yearly-readout"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="yearly-table">
+          <thead>
+            <tr>
+              <th>Year</th>
+              <th class="num">Net Total</th>
+              <th class="num">Purchases</th>
+              <th class="num">Refunds</th>
+              <th class="num">Items</th>
+              <th class="num">Months</th>
+              <th class="num">Avg / Month</th>
+              <th class="num">YoY Change</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <article class="panel" data-chart-root="monthly">
+        <div class="panel-head">
+          <h2 class="panel-title">Monthly Spending</h2>
+          <div class="control-group">
+            <button type="button" class="btn is-active hidden no-print" id="btn-monthly-timeline">Timeline</button>
+            <button type="button" class="btn hidden no-print" id="btn-monthly-yoy">YoY Overlay</button>
+            <span class="chart-readout" id="monthly-readout" data-chart-readout>Hover a bar for details</span>
+          </div>
+        </div>
+        <div class="chart-wrap" id="monthly-chart"></div>
+        <div class="chart-legend" id="monthly-legend"></div>
+      </article>
+
+      <article class="panel" data-chart-root="cumulative">
+        <div class="panel-head">
+          <h2 class="panel-title">Cumulative Spending</h2>
+          <span class="chart-readout" id="cumulative-readout" data-chart-readout>Cumulative net spend over time</span>
+        </div>
+        <div class="chart-wrap" id="cumulative-chart"></div>
+        <div class="chart-legend" id="cumulative-legend"></div>
+      </article>
+    </section>
+
+    <section class="grid-2">
+      <article class="panel" data-chart-root="categories">
+        <div class="panel-head">
+          <h2 class="panel-title">Spending by Category</h2>
+          <span class="chart-readout" id="category-readout" data-chart-readout>Click a category to filter</span>
+        </div>
+        <div class="category-layout">
+          <div id="category-donut"></div>
+          <div class="cat-list" id="category-list"></div>
+        </div>
+      </article>
+
+      <article class="panel" data-chart-root="weekdays">
+        <div class="panel-head">
+          <h2 class="panel-title">Weekday Distribution</h2>
+          <span class="chart-readout" id="weekday-readout" data-chart-readout>Monday through Sunday</span>
+        </div>
+        <div class="chart-wrap" id="weekday-chart"></div>
+      </article>
+    </section>
+
+    <section class="panel" data-chart-root="merchants">
+      <div class="panel-head">
+        <h2 class="panel-title">Top Merchants</h2>
+        <div class="control-group">
+          <button type="button" class="btn is-active no-print" id="btn-merchants-spend">By Spend</button>
+          <button type="button" class="btn no-print" id="btn-merchants-freq">By Frequency</button>
+          <span class="chart-readout" id="merchant-readout" data-chart-readout>Click a merchant to filter transactions</span>
+        </div>
+      </div>
+      <div class="chart-wrap" id="merchant-chart"></div>
+    </section>
+
+    <section class="grid-2">
+      <article class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Recurring Subscriptions</h2>
+          <span class="chart-readout" id="recurring-readout"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="recurring-table">
+            <thead>
+              <tr>
+                <th>Merchant</th>
+                <th>Category</th>
+                <th class="num">Months</th>
+                <th class="num">Typical</th>
+                <th class="num">Est. / Mo</th>
+                <th class="num">Est. / Yr</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title" id="right-insight-title">Largest Purchases</h2>
+          <div class="control-group">
+            <button type="button" class="btn is-active no-print" id="btn-insight-largest">Largest</button>
+            <button type="button" class="btn hidden no-print" id="btn-insight-movers">YoY Movers</button>
+            <span class="chart-readout" id="insight-readout"></span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="insight-table">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <section class="panel" aria-label="Transactions explorer">
+      <div class="panel-head">
+        <h2 class="panel-title">Transactions</h2>
+        <span class="chart-readout" id="transactions-readout"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="transactions-table">
+          <thead>
+            <tr>
+              <th class="is-sortable" data-sort="date">Date</th>
+              <th class="is-sortable" data-sort="name">Merchant</th>
+              <th class="is-sortable" data-sort="category">Category</th>
+              <th class="num is-sortable" data-sort="sum_cents">Amount</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="table-footer no-print">
+        <span id="transactions-page-info"></span>
+        <div class="control-group">
+          <button type="button" class="btn" id="btn-prev-page">Prev</button>
+          <button type="button" class="btn" id="btn-next-page">Next</button>
+          <button type="button" class="btn" id="btn-toggle-all">Show All</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="report-footer">
+    <span>Generated offline by visaparse</span>
+    <span id="footer-generated-at"></span>
+  </footer>
+
+  <div class="floating-tooltip" id="floating-tooltip" role="tooltip"></div>
+
+  <script id="visaparse-data" type="application/json">__REPORT_JSON__</script>
+  <script>
+__REPORT_JS__
+  </script>
+</body>
+</html>

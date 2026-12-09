@@ -4,6 +4,7 @@
 
 pub mod database;
 pub mod export;
+pub mod html_report;
 pub mod parse;
 pub mod rules;
 pub mod stats;
@@ -12,6 +13,7 @@ pub mod xml;
 
 pub use database::{DatabaseStatus, SyncSummary, VisaDatabase};
 pub use export::{ReportPaths, report_paths, resolve_report_paths, write_to_csv, write_to_excel};
+pub use html_report::{render_html_report, write_html_report};
 pub use parse::{
     calculate_totals_for_each_name, check_reconciliation, discover_xml_files, dj_items, get_xml_files,
     parse_statement_file, parse_statement_files,

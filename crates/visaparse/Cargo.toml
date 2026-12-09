@@ -42,6 +42,7 @@ roxmltree = { workspace = true }
 rusqlite = { workspace = true }
 rust_xlsxwriter = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 walkdir = { workspace = true }
 
 clap = { workspace = true, optional = true }
@@ -52,7 +53,6 @@ console = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [[test]]
