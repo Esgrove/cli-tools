@@ -28,6 +28,8 @@ use crate::charts::{
 use crate::source::{DaemonAction, DaemonStatusSnapshot, DataSourceKind, VolumeOverviewRow};
 use crate::state::{ApiError, AppState, api_error};
 
+/// Service marker returned by `GET /api/health` to distinguish `filefind-web` from unrelated listeners.
+pub const WEB_SERVICE_NAME: &str = "filefind-web";
 /// Compiled application stylesheet embedded directly into the binary.
 const APP_CSS: &str = include_str!("../assets/app.css");
 /// Compiled application TypeScript bundle embedded directly into the binary.
@@ -37,6 +39,23 @@ const THEME_STORAGE_KEY: &str = "filefind-web-theme";
 /// Polling interval for the SSE live daemon status stream.
 const SSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Structured health and capability payload returned by `GET /api/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebHealthResponse {
+    /// Service marker identifying `filefind-web`.
+    pub service: String,
+    /// Health status string (`"ok"`).
+    pub status: String,
+    /// Active backend data source mode.
+    pub source: DataSourceKind,
+    /// Monotonic index generation currently served.
+    pub generation: u64,
+    /// Whether file move and trash mutations are enabled.
+    pub allow_mutations: bool,
+    /// Canonical database identity string, when known.
+    pub database_id: Option<String>,
+}
+
 /// Askama template for the main web UI shell (`GET /`).
 #[derive(Template)]
 #[template(path = "index.html")]
@@ -45,15 +64,6 @@ struct IndexTemplate<'a> {
     allow_mutations: bool,
     default_page_size: usize,
     theme_bootstrap_js: String,
-}
-
-/// Response returned by `GET /api/health`.
-#[derive(Debug, Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    source: DataSourceKind,
-    generation: u64,
-    allow_mutations: bool,
 }
 
 /// Combined payload returned by `GET /api/overview`.
@@ -324,17 +334,19 @@ async fn app_js_handler() -> Response {
         .into_response()
 }
 
-/// Lightweight health endpoint used by the CLI/tray to detect an already-running server.
-async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+/// Lightweight health endpoint used by the CLI, daemon, and tray to inspect a running server.
+async fn health_handler(State(state): State<AppState>) -> Json<WebHealthResponse> {
     let source = state.source.clone();
     let generation = tokio::task::spawn_blocking(move || source.daemon_status().index_generation)
         .await
         .unwrap_or(0);
-    Json(HealthResponse {
-        status: "ok",
+    Json(WebHealthResponse {
+        service: WEB_SERVICE_NAME.to_string(),
+        status: "ok".to_string(),
         source: state.source.source_kind(),
         generation,
         allow_mutations: state.allow_mutations,
+        database_id: state.source.database_identity(),
     })
 }
 

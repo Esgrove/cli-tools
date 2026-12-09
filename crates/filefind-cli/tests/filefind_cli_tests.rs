@@ -565,3 +565,195 @@ fn offline_search_reports_pending_legacy_migration_without_creating_redb() {
         "read-only offline search must not create filefind.redb"
     );
 }
+
+#[test]
+fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let temp_a = tempfile::tempdir().unwrap();
+    let temp_b = tempfile::tempdir().unwrap();
+    let db_a = temp_a.path().join("filefind.redb");
+    let db_b = temp_b.path().join("filefind.redb");
+    let cfg_a = temp_a.path().join("filefind.toml");
+    let cfg_b = temp_b.path().join("filefind.toml");
+    std::fs::write(&cfg_a, "").unwrap();
+    std::fs::write(&cfg_b, "").unwrap();
+
+    // Seed both databases so offline opens succeed cleanly.
+    let _ = filefind_common::Database::open(&db_a).unwrap();
+    let _ = filefind_common::Database::open(&db_b).unwrap();
+    let db_id_a = filefind_common::database_identity(&db_a);
+
+    // Mock a running write-enabled filefind-web server serving db_a.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop_mock = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_mock);
+    let escaped_db_id = db_id_a.replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!(
+        "{{\"service\":\"filefind-web\",\"status\":\"ok\",\"source\":\"offline_database\",\
+         \"generation\":1,\"allow_mutations\":true,\"database_id\":\"{escaped_db_id}\"}}"
+    );
+    let mock_thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut discard = [0u8; 512];
+                let _ = stream.read(&mut discard);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+
+    // 1. Compatible reuse (matching DB + allow_mutations=true) succeeds and exits 0.
+    let ok_reuse = Command::new(env!("CARGO_BIN_EXE_filefind"))
+        .args(["web", "--no-open", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .env("FILEFIND_DB", &db_a)
+        .env("FILEFIND_CONFIG", &cfg_a)
+        .env("FILEFIND_IPC_PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        ok_reuse.status.success(),
+        "compatible reuse failed: {}",
+        String::from_utf8_lossy(&ok_reuse.stderr)
+    );
+
+    // 2. --read-only must REFUSE to attach to a write-enabled server.
+    let read_only_refused = Command::new(env!("CARGO_BIN_EXE_filefind"))
+        .args([
+            "web",
+            "--no-open",
+            "--read-only",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .env("FILEFIND_DB", &db_a)
+        .env("FILEFIND_CONFIG", &cfg_a)
+        .env("FILEFIND_IPC_PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        !read_only_refused.status.success(),
+        "read-only request must never attach to write-enabled server"
+    );
+
+    // 3. Different database path must REFUSE to attach.
+    let diff_db_refused = Command::new(env!("CARGO_BIN_EXE_filefind"))
+        .args(["web", "--no-open", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .env("FILEFIND_DB", &db_b)
+        .env("FILEFIND_CONFIG", &cfg_b)
+        .env("FILEFIND_IPC_PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        !diff_db_refused.status.success(),
+        "different database must never attach to another index's server"
+    );
+
+    stop_mock.store(true, Ordering::Relaxed);
+    mock_thread.join().unwrap();
+}
+
+#[test]
+fn web_subcommand_refuses_unrelated_listener() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let temp_a = tempfile::tempdir().unwrap();
+    let db_a = temp_a.path().join("filefind.redb");
+    let cfg_a = temp_a.path().join("filefind.toml");
+    std::fs::write(&cfg_a, "").unwrap();
+    let _ = filefind_common::Database::open(&db_a).unwrap();
+
+    // Unrelated listener returning {"status":"ok"} must be REFUSED.
+    let unrelated = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unrelated_port = unrelated.local_addr().unwrap().port();
+    let unrelated_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = unrelated.accept() {
+            let mut discard = [0u8; 512];
+            let _ = stream.read(&mut discard);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let unrelated_refused = Command::new(env!("CARGO_BIN_EXE_filefind"))
+        .args([
+            "web",
+            "--no-open",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &unrelated_port.to_string(),
+        ])
+        .env("FILEFIND_DB", &db_a)
+        .env("FILEFIND_CONFIG", &cfg_a)
+        .env("FILEFIND_IPC_PATH", "")
+        .output()
+        .unwrap();
+    unrelated_thread.join().unwrap();
+    assert!(
+        !unrelated_refused.status.success(),
+        "unrelated listener must not be reused as filefind-web"
+    );
+}
+
+#[test]
+fn web_subcommand_binds_ephemeral_port_when_port_zero_requested() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("filefind.redb");
+    let cfg = temp.path().join("filefind.toml");
+    std::fs::write(&cfg, "").unwrap();
+    let _ = filefind_common::Database::open(&db).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filefind"))
+        .args(["web", "--no-open", "--read-only", "--host", "127.0.0.1", "--port", "0"])
+        .env("FILEFIND_DB", &db)
+        .env("FILEFIND_CONFIG", &cfg)
+        .env("FILEFIND_IPC_PATH", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+
+    let (_, after_prefix) = first_line
+        .split_once("http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("expected listening URL in stdout, got: {first_line:?}"));
+    let port_text: String = after_prefix.chars().take_while(char::is_ascii_digit).collect();
+    let port: u16 = port_text.parse().expect("parse ephemeral port");
+    assert_ne!(port, 0);
+
+    let probe = filefind_web::probe_existing_server("127.0.0.1", port);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let filefind_web::ServerProbe::FilefindWeb(health) = probe else {
+        panic!("expected FilefindWeb on ephemeral port {port}, got {probe:?}");
+    };
+    assert!(!health.allow_mutations);
+    assert_eq!(
+        health.database_id.as_deref(),
+        Some(filefind_common::database_identity(&db).as_str())
+    );
+}

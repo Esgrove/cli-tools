@@ -557,3 +557,105 @@ fn verify_restored_root_recovery(missing_root: &Path, database_path: &Path, clie
         "restored root did not receive live watcher updates after recovery"
     );
 }
+
+#[test]
+fn embedded_web_bind_contention_keeps_daemon_scanning_and_does_not_kill_listener() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Occupy a local port with an unrelated HTTP listener before starting `filefindd -w`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unrelated listener");
+    let occupied_port = listener.local_addr().expect("listener addr").port();
+    listener.set_nonblocking(true).expect("set listener nonblocking");
+    let stop_listener = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_listener);
+    let listener_thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut discard = [0u8; 512];
+                let _ = stream.read(&mut discard);
+                let body = r#"{"status":"ok"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("ffw-")
+        .tempdir_in("/tmp")
+        .expect("create runtime dir");
+    let root = TempTree::new();
+    root.file("scanned_under_contention.txt");
+    let root_path = dunce::canonicalize(root.path()).expect("canonicalize root");
+    let home_dir = runtime_dir.path().join("h");
+    fs::create_dir_all(&home_dir).expect("create home dir");
+    let config_path = runtime_dir.path().join("filefind.toml");
+    let database_path = runtime_dir.path().join("filefind.redb");
+    let socket_path = runtime_dir.path().join("d.sock");
+
+    let config_toml = format!(
+        "[daemon]\n\
+         paths = [{:?}]\n\
+         scan_interval_seconds = 3600\n\
+         database_path = {:?}\n\
+         [web]\n\
+         enabled = true\n\
+         host = \"127.0.0.1\"\n\
+         port = {occupied_port}\n",
+        root_path.to_string_lossy(),
+        database_path.to_string_lossy(),
+    );
+    fs::write(&config_path, config_toml).expect("write config");
+
+    let mut daemon = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_filefindd"))
+            .args(["start", "--foreground", "--web"])
+            .env("HOME", &home_dir)
+            .env("FILEFIND_CONFIG", &config_path)
+            .env("FILEFIND_DB", &database_path)
+            .env("FILEFIND_IPC_PATH", &socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn filefindd"),
+    );
+
+    let client = IpcClient::with_timeout(Duration::from_secs(2)).with_pipe_path(socket_path.clone());
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            client
+                .get_status()
+                .is_ok_and(|status| status.state == DaemonStateInfo::Running && status.indexed_files >= 1)
+        }),
+        "filefindd -w should stay alive, scan, and answer IPC despite embedded web port contention"
+    );
+
+    // The pre-existing unrelated listener must still be alive and unaffected.
+    assert_eq!(
+        filefind_web::probe_existing_server("127.0.0.1", occupied_port),
+        filefind_web::ServerProbe::OtherListener
+    );
+
+    let stop_output = Command::new(env!("CARGO_BIN_EXE_filefindd"))
+        .args(["stop"])
+        .env("HOME", &home_dir)
+        .env("FILEFIND_CONFIG", &config_path)
+        .env("FILEFIND_DB", &database_path)
+        .env("FILEFIND_IPC_PATH", &socket_path)
+        .output()
+        .expect("stop filefindd");
+    assert_ok(&stop_output, "filefindd stop");
+    assert!(daemon.wait_until_exit(Duration::from_secs(10)));
+
+    stop_listener.store(true, Ordering::Relaxed);
+    listener_thread.join().unwrap();
+}

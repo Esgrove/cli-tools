@@ -22,14 +22,16 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-pub use crate::routes::build_router;
+pub use crate::routes::{WEB_SERVICE_NAME, WebHealthResponse, build_router};
 pub use crate::source::{
-    DaemonControl, DaemonStatusSnapshot, InProcessSource, IpcSource, VolumeOverviewRow, WebDataSource,
+    DaemonControl, DaemonStatusSnapshot, DataSourceKind, InProcessSource, IpcSource, VolumeOverviewRow, WebDataSource,
 };
 pub use crate::state::{AppState, CSRF_HEADER_NAME, TrustedAuthority};
 
 /// Timeout used when probing whether a `filefind-web` server is already listening.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Maximum number of bytes read from a health probe HTTP response.
+const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// Configuration options for starting the `filefind-web` HTTP server.
 #[derive(Debug, Clone)]
@@ -56,6 +58,32 @@ pub struct RunningWebServer {
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Background Tokio task running `axum::serve`.
     join_handle: Option<JoinHandle<Result<()>>>,
+}
+
+/// Outcome of probing `http://<host>:<port>/api/health`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerProbe {
+    /// No listener accepted a TCP connection on the target address.
+    NotRunning,
+    /// A `filefind-web` dashboard returned structured health metadata.
+    FilefindWeb(WebHealthResponse),
+    /// Another process is bound to the port and is not a compatible `filefind-web` endpoint.
+    OtherListener,
+}
+
+/// Reuse decision for launching or attaching to a `filefind-web` dashboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReuseDecision {
+    /// No server is bound.
+    /// Start a new `filefind-web` listener.
+    StartNew,
+    /// An already running `filefind-web` server satisfies all policy and identity requirements.
+    ReuseExisting(WebHealthResponse),
+    /// The target port is occupied by an incompatible dashboard or unrelated listener.
+    Incompatible {
+        /// Human-readable reason explaining why reuse was refused.
+        reason: String,
+    },
 }
 
 impl Default for WebServerOptions {
@@ -188,48 +216,123 @@ where
         .context("filefind-web HTTP server exited with an error")
 }
 
-/// Probe `http://<host>:<port>/api/health` to check whether a `filefind-web` instance is already running.
+/// Probe `http://<host>:<port>/api/health` and parse structured `filefind-web` capabilities.
 #[must_use]
-pub fn check_existing_server(host: &str, port: u16) -> bool {
-    let connect_host = if host.eq_ignore_ascii_case("localhost") {
-        "127.0.0.1"
-    } else {
-        host.trim_start_matches('[').trim_end_matches(']')
+pub fn probe_existing_server(host: &str, port: u16) -> ServerProbe {
+    if port == 0 {
+        return ServerProbe::NotRunning;
+    }
+    let connect_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(addrs) = (connect_host, port).to_socket_addrs() else {
+        return ServerProbe::NotRunning;
     };
-    let Ok(mut addrs) = (connect_host, port).to_socket_addrs() else {
-        return false;
+
+    let mut connected_stream = None;
+    for addr in addrs {
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, HEALTH_PROBE_TIMEOUT) {
+            connected_stream = Some(stream);
+            break;
+        }
+    }
+    let Some(mut stream) = connected_stream else {
+        return ServerProbe::NotRunning;
     };
-    let Some(addr) = addrs.next() else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, HEALTH_PROBE_TIMEOUT) else {
-        return false;
-    };
+
     let _ = stream.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HEALTH_PROBE_TIMEOUT));
     let host_header = format_socket_target(host, port);
     let request = format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
-        return false;
+        return ServerProbe::OtherListener;
     }
+
     let mut buffer = [0u8; 2048];
     let mut received = Vec::new();
-    while received.len() < buffer.len() {
+    while received.len() < MAX_HEALTH_RESPONSE_BYTES {
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(bytes_read) => {
-                if let Some(chunk) = buffer.get(..bytes_read) {
+                let remaining = MAX_HEALTH_RESPONSE_BYTES.saturating_sub(received.len());
+                let take = bytes_read.min(remaining);
+                if let Some(chunk) = buffer.get(..take) {
                     received.extend_from_slice(chunk);
-                }
-                let text = String::from_utf8_lossy(&received);
-                if text.starts_with("HTTP/1.1 200") && text.contains("\"status\":\"ok\"") {
-                    return true;
                 }
             }
         }
     }
-    let response = String::from_utf8_lossy(&received);
-    response.starts_with("HTTP/1.1 200") && response.contains("\"status\":\"ok\"")
+
+    parse_health_http_response(&received).map_or(ServerProbe::OtherListener, ServerProbe::FilefindWeb)
+}
+
+/// Evaluate whether an existing listener on `url` can be safely reused for the caller's policy.
+#[must_use]
+pub fn evaluate_server_reuse(
+    probe: ServerProbe,
+    expected_database_id: &str,
+    desired_allow_mutations: bool,
+    daemon_is_live: bool,
+    url: &str,
+) -> ReuseDecision {
+    match probe {
+        ServerProbe::NotRunning => ReuseDecision::StartNew,
+        ServerProbe::OtherListener => ReuseDecision::Incompatible {
+            reason: format!(
+                "Another listener is already bound at {url} and is not a filefind-web dashboard; \
+                 stop it or pass a different --port (or --port 0)"
+            ),
+        },
+        ServerProbe::FilefindWeb(health) => {
+            if health.database_id.as_deref() != Some(expected_database_id) {
+                return ReuseDecision::Incompatible {
+                    reason: format!(
+                        "The filefind-web server at {url} serves a different index database; \
+                         pass a different --port (or --port 0)"
+                    ),
+                };
+            }
+            if !desired_allow_mutations && health.allow_mutations {
+                return ReuseDecision::Incompatible {
+                    reason: format!(
+                        "Refusing to attach a read-only request to the write-enabled filefind-web server at {url}; \
+                         pass a different --port (or --port 0)"
+                    ),
+                };
+            }
+            if desired_allow_mutations && !health.allow_mutations {
+                return ReuseDecision::Incompatible {
+                    reason: format!(
+                        "The filefind-web server at {url} is read-only (mutations disabled); \
+                         pass --read-only to attach or use a different --port (or --port 0)"
+                    ),
+                };
+            }
+            if daemon_is_live && health.source == DataSourceKind::OfflineDatabase {
+                return ReuseDecision::Incompatible {
+                    reason: format!(
+                        "The filefind-web server at {url} is serving an offline database snapshot while filefindd is live; \
+                         stop it or pass a different --port (or --port 0)"
+                    ),
+                };
+            }
+            ReuseDecision::ReuseExisting(health)
+        }
+    }
+}
+
+/// Probe `http://<host>:<port>/api/health` to check whether a `filefind-web` instance is already running.
+#[must_use]
+pub fn check_existing_server(host: &str, port: u16) -> bool {
+    matches!(probe_existing_server(host, port), ServerProbe::FilefindWeb(_))
+}
+
+/// Return whether an error chain contains an `io::ErrorKind::AddrInUse` bind failure.
+#[must_use]
+pub fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 /// Format the clickable HTTP URL for a host/port pair.
@@ -281,6 +384,22 @@ pub fn open_in_browser(url: &str) -> Result<()> {
             .spawn()
             .with_context(|| format!("Failed to launch browser for {url}"))?;
         Ok(())
+    }
+}
+
+/// Parse an HTTP/1.x `200 OK` response body from `GET /api/health` into [`WebHealthResponse`].
+fn parse_health_http_response(raw_response: &[u8]) -> Option<WebHealthResponse> {
+    let text = std::str::from_utf8(raw_response).ok()?;
+    let (headers, body) = text.split_once("\r\n\r\n")?;
+    let status_line = headers.lines().next()?;
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    let health: WebHealthResponse = serde_json::from_str(body.trim()).ok()?;
+    if health.service == WEB_SERVICE_NAME && health.status == "ok" {
+        Some(health)
+    } else {
+        None
     }
 }
 
