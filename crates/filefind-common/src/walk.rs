@@ -614,7 +614,6 @@ mod test_unreadable_child_directory {
     use tempfile::tempdir;
 
     use super::test_helpers::walk;
-    use super::*;
 
     #[test]
     fn unreadable_subdirectory_does_not_discard_readable_siblings() {
