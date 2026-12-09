@@ -1,12 +1,14 @@
-//! Shared Axum application state, CSRF/Origin guards, and path display mapping.
+//! Shared Axum application state, bound-authority validation, CSRF/Origin guards, and path display mapping.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use filefind_common::{PathMapping, build_path_mappings, resolve_unc_to_mapped_path};
 use serde::Serialize;
 
@@ -15,8 +17,17 @@ use crate::source::WebDataSource;
 /// HTTP header name carrying the per-process CSRF token on `POST` requests.
 pub const CSRF_HEADER_NAME: &str = "x-filefind-token";
 
-/// Monotonic salt mixed into generated CSRF tokens so concurrent test servers never collide.
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Fallback counter mixed in only if the OS CSPRNG ever returns an error.
+static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Trusted HTTP authority (`Host` and `Origin`) derived from the actual bound socket address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedAuthority {
+    /// Allowed lowercase hostnames without brackets or port (e.g. `127.0.0.1`, `::1`, `localhost`).
+    allowed_hosts: Vec<String>,
+    /// Exact bound TCP port (including resolved ephemeral ports).
+    port: u16,
+}
 
 /// Shared state passed to every Axum route handler.
 #[derive(Clone)]
@@ -31,6 +42,8 @@ pub struct AppState {
     pub default_page_size: usize,
     /// UNC-to-mapped-drive prefix mappings used to format paths for display.
     pub path_mappings: Arc<HashMap<String, String>>,
+    /// Trusted bound authority enforced on every incoming HTTP request.
+    pub trusted_authority: Arc<TrustedAuthority>,
 }
 
 /// Standard JSON error payload returned by API routes.
@@ -40,14 +53,116 @@ pub struct ApiError {
     pub error: String,
 }
 
+impl TrustedAuthority {
+    /// Build a trusted authority from the actual bound [`SocketAddr`] and configured host string.
+    #[must_use]
+    pub fn from_bound_addr(bound_addr: SocketAddr, configured_host: &str) -> Self {
+        let mut allowed_hosts = Vec::new();
+        let ip = bound_addr.ip();
+        let ip_text = ip.to_string().to_ascii_lowercase();
+        if !ip.is_unspecified() {
+            push_unique_host(&mut allowed_hosts, &ip_text);
+        }
+        if ip.is_loopback() {
+            push_unique_host(&mut allowed_hosts, "localhost");
+        }
+        let trimmed_config = configured_host.trim().trim_start_matches('[').trim_end_matches(']');
+        if !trimmed_config.is_empty() {
+            let is_wildcard = trimmed_config
+                .parse::<IpAddr>()
+                .is_ok_and(|parsed| parsed.is_unspecified());
+            if !is_wildcard {
+                push_unique_host(&mut allowed_hosts, &trimmed_config.to_ascii_lowercase());
+            }
+        }
+        if allowed_hosts.is_empty() {
+            push_unique_host(&mut allowed_hosts, "127.0.0.1");
+            push_unique_host(&mut allowed_hosts, "localhost");
+        }
+        Self {
+            allowed_hosts,
+            port: bound_addr.port(),
+        }
+    }
+
+    /// Build a trusted authority directly from a host string and TCP port.
+    #[must_use]
+    pub fn from_host_port(host: &str, port: u16) -> Self {
+        let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Self::from_bound_addr(SocketAddr::new(ip, port), trimmed);
+        }
+        let mut allowed_hosts = Vec::new();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+            push_unique_host(&mut allowed_hosts, "127.0.0.1");
+            push_unique_host(&mut allowed_hosts, "localhost");
+        } else {
+            push_unique_host(&mut allowed_hosts, &trimmed.to_ascii_lowercase());
+        }
+        Self { allowed_hosts, port }
+    }
+
+    /// Return the exact bound TCP port accepted by this authority.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Return whether a `Host` header (or HTTP/2 `:authority`) matches this bound server authority.
+    #[must_use]
+    pub fn is_trusted_host(&self, authority: &str) -> bool {
+        let Some((host, port)) = parse_authority(authority, Some(80)) else {
+            return false;
+        };
+        port == self.port && self.allowed_hosts.iter().any(|allowed| allowed == &host)
+    }
+
+    /// Return whether an `Origin` header matches this bound server authority.
+    #[must_use]
+    pub fn is_trusted_origin(&self, origin: &str) -> bool {
+        let (rest, default_port) = if let Some(rest) = origin.strip_prefix("http://") {
+            (rest, 80_u16)
+        } else if let Some(rest) = origin.strip_prefix("https://") {
+            (rest, 443_u16)
+        } else {
+            return false;
+        };
+        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+            return false;
+        }
+        let Some((host, port)) = parse_authority(rest, Some(default_port)) else {
+            return false;
+        };
+        port == self.port && self.allowed_hosts.iter().any(|allowed| allowed == &host)
+    }
+}
+
 impl AppState {
-    /// Create a new [`AppState`] with a fresh per-process CSRF token.
+    /// Create a new [`AppState`] with a default `127.0.0.1:7878` trusted authority and fresh CSPRNG CSRF token.
     #[must_use]
     pub fn new(
         source: Arc<WebDataSource>,
         allow_mutations: bool,
         default_page_size: usize,
         manual_mappings: &[PathMapping],
+    ) -> Self {
+        Self::with_authority(
+            source,
+            allow_mutations,
+            default_page_size,
+            manual_mappings,
+            TrustedAuthority::from_bound_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7878), "127.0.0.1"),
+        )
+    }
+
+    /// Create a new [`AppState`] bound to an explicit [`TrustedAuthority`].
+    #[must_use]
+    pub fn with_authority(
+        source: Arc<WebDataSource>,
+        allow_mutations: bool,
+        default_page_size: usize,
+        manual_mappings: &[PathMapping],
+        trusted_authority: TrustedAuthority,
     ) -> Self {
         let mappings = build_path_mappings(&[], manual_mappings);
         Self {
@@ -56,6 +171,7 @@ impl AppState {
             allow_mutations,
             default_page_size: default_page_size.clamp(1, 500),
             path_mappings: Arc::new(mappings),
+            trusted_authority: Arc::new(trusted_authority),
         }
     }
 
@@ -66,11 +182,46 @@ impl AppState {
         resolve_unc_to_mapped_path(raw_path, &self.path_mappings).unwrap_or_else(|| raw_path.to_string())
     }
 
+    /// Validate that the request's `Host` (or URI authority) and optional `Origin` match the bound server authority.
+    ///
+    /// # Errors
+    /// Returns `403 Forbidden` if the `Host` header is missing/untrusted
+    /// or if `Origin` does not match the bound server.
+    pub fn validate_request_authority(
+        &self,
+        headers: &HeaderMap,
+        uri_authority: Option<&str>,
+    ) -> Result<(), (StatusCode, Json<ApiError>)> {
+        let host_value = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .or(uri_authority)
+            .unwrap_or("");
+        if !self.trusted_authority.is_trusted_host(host_value) {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                format!("Rejected request for untrusted Host authority '{host_value}'"),
+            ));
+        }
+
+        if let Some(origin_header) = headers.get(header::ORIGIN) {
+            let origin = origin_header.to_str().unwrap_or("");
+            if !self.trusted_authority.is_trusted_origin(origin) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    format!("Rejected cross-origin request from '{origin}'"),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Validate the `X-Filefind-Token` header and optional `Origin` header on state-changing requests.
     ///
     /// # Errors
     /// Returns a `403 Forbidden` JSON error response if the CSRF token is missing/invalid
-    /// or if the request carries a non-loopback cross-origin `Origin` header.
+    /// or if the request carries an `Origin` header that does not match the trusted bound authority.
     pub fn validate_post_request(&self, headers: &HeaderMap) -> Result<(), (StatusCode, Json<ApiError>)> {
         let provided = headers
             .get(CSRF_HEADER_NAME)
@@ -83,15 +234,12 @@ impl AppState {
             ));
         }
 
-        if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let host = headers
-                .get(axum::http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !is_allowed_origin(origin, host) {
+        if let Some(origin_header) = headers.get(header::ORIGIN) {
+            let origin = origin_header.to_str().unwrap_or("");
+            if !self.trusted_authority.is_trusted_origin(origin) {
                 return Err(api_error(
                     StatusCode::FORBIDDEN,
-                    format!("Rejected cross-origin request from {origin}"),
+                    format!("Rejected cross-origin request from '{origin}'"),
                 ));
             }
         }
@@ -120,21 +268,76 @@ pub fn api_error(status: StatusCode, message: impl Into<String>) -> (StatusCode,
     (status, Json(ApiError { error: message.into() }))
 }
 
-/// Generate a 32-character hex CSRF token derived from high-resolution time, PID, and a monotonic counter.
-fn generate_csrf_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |duration| duration.as_nanos());
-    let pid = std::process::id();
-    let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+/// Append `host` to `hosts` when not already present.
+fn push_unique_host(hosts: &mut Vec<String>, host: &str) {
+    if !hosts.iter().any(|existing| existing == host) {
+        hosts.push(host.to_string());
+    }
+}
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&nanos.to_le_bytes());
-    hasher.update(&pid.to_le_bytes());
-    hasher.update(&seq.to_le_bytes());
-    let hash = hasher.finalize();
-    let hex = hash.to_hex();
-    hex.as_str().get(..32).unwrap_or(hex.as_str()).to_string()
+/// Parse an HTTP authority (`host[:port]` or `[ipv6][:port]`) into `(lowercase_host, port)`.
+fn parse_authority(raw: &str, default_port: Option<u16>) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let close_index = after_open.find(']')?;
+        let host = after_open.get(..close_index)?;
+        if host.is_empty() || host.parse::<IpAddr>().is_err() {
+            return None;
+        }
+        let remainder = after_open.get(close_index + 1..)?;
+        let port = if remainder.is_empty() {
+            default_port?
+        } else {
+            let port_str = remainder.strip_prefix(':')?;
+            if port_str.is_empty() {
+                return None;
+            }
+            port_str.parse::<u16>().ok()?
+        };
+        return Some((host.to_ascii_lowercase(), port));
+    }
+
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') || port_str.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_ascii_lowercase(), port))
+    } else {
+        let port = default_port?;
+        Some((trimmed.to_ascii_lowercase(), port))
+    }
+}
+
+/// Generate a 64-character hex CSRF token backed by 256 bits of OS cryptographic randomness.
+fn generate_csrf_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |duration| duration.as_nanos());
+        let pid = std::process::id();
+        let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&nanos.to_le_bytes());
+        hasher.update(&pid.to_le_bytes());
+        hasher.update(&seq.to_le_bytes());
+        bytes.copy_from_slice(hasher.finalize().as_bytes());
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Compare two byte slices in constant time with respect to their contents.
@@ -149,34 +352,15 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-/// Return whether an HTTP `Origin` header matches the `Host` header or a loopback origin.
-fn is_allowed_origin(origin: &str, host: &str) -> bool {
-    let Some(authority) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let authority = authority.split('/').next().unwrap_or("");
-    if !host.is_empty() && authority.eq_ignore_ascii_case(host) {
-        return true;
-    }
-    let hostname = authority.strip_prefix('[').map_or_else(
-        || authority.split(':').next().unwrap_or(""),
-        |bracketed| bracketed.split(']').next().unwrap_or(""),
-    );
-    matches!(
-        hostname.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
-}
-
 #[cfg(test)]
 mod test_csrf_and_origin {
+    use std::net::Ipv6Addr;
+    use std::sync::RwLock;
+
+    use filefind_common::MemoryIndex;
+
     use super::*;
     use crate::source::InProcessSource;
-    use filefind_common::MemoryIndex;
-    use std::sync::RwLock;
 
     fn test_state(allow_mutations: bool) -> AppState {
         let source = Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
@@ -188,8 +372,33 @@ mod test_csrf_and_origin {
     }
 
     #[test]
-    fn rejects_missing_or_wrong_csrf_token_and_accepts_valid_loopback_request() {
+    fn validates_bound_authority_for_ipv4_ipv6_ephemeral_ports_and_rejects_untrusted_hosts() {
+        let ipv4_auth =
+            TrustedAuthority::from_bound_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_234), "127.0.0.1");
+        assert!(ipv4_auth.is_trusted_host("127.0.0.1:41234"));
+        assert!(ipv4_auth.is_trusted_host("localhost:41234"));
+        assert!(!ipv4_auth.is_trusted_host("127.0.0.1:7878"));
+        assert!(!ipv4_auth.is_trusted_host("evil.example:41234"));
+        assert!(!ipv4_auth.is_trusted_host(""));
+        assert!(ipv4_auth.is_trusted_origin("http://127.0.0.1:41234"));
+        assert!(ipv4_auth.is_trusted_origin("http://localhost:41234"));
+        assert!(!ipv4_auth.is_trusted_origin("http://127.0.0.1:9999"));
+        assert!(!ipv4_auth.is_trusted_origin("https://evil.example"));
+
+        let ipv6_auth =
+            TrustedAuthority::from_bound_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 52_000), "::1");
+        assert!(ipv6_auth.is_trusted_host("[::1]:52000"));
+        assert!(ipv6_auth.is_trusted_host("localhost:52000"));
+        assert!(!ipv6_auth.is_trusted_host("[::1]:7878"));
+        assert!(ipv6_auth.is_trusted_origin("http://[::1]:52000"));
+        assert!(!ipv6_auth.is_trusted_origin("http://[::1]:52001"));
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_csrf_token_and_untrusted_origins_independent_of_host() {
         let state = test_state(true);
+        assert_eq!(state.csrf_token.len(), 64);
+
         let empty_headers = HeaderMap::new();
         assert_eq!(
             state.validate_post_request(&empty_headers).unwrap_err().0,
@@ -205,16 +414,26 @@ mod test_csrf_and_origin {
 
         let mut valid_headers = HeaderMap::new();
         valid_headers.insert(CSRF_HEADER_NAME, state.csrf_token.parse().unwrap());
-        valid_headers.insert(axum::http::header::ORIGIN, "http://127.0.0.1:7878".parse().unwrap());
-        valid_headers.insert(axum::http::header::HOST, "127.0.0.1:7878".parse().unwrap());
+        valid_headers.insert(header::ORIGIN, "http://127.0.0.1:7878".parse().unwrap());
+        valid_headers.insert(header::HOST, "127.0.0.1:7878".parse().unwrap());
         assert!(state.validate_post_request(&valid_headers).is_ok());
 
-        let mut cross_origin = HeaderMap::new();
-        cross_origin.insert(CSRF_HEADER_NAME, state.csrf_token.parse().unwrap());
-        cross_origin.insert(axum::http::header::ORIGIN, "https://evil.example".parse().unwrap());
-        cross_origin.insert(axum::http::header::HOST, "127.0.0.1:7878".parse().unwrap());
+        // Even if Host were spoofed to match evil.example, Origin is checked against TrustedAuthority, not Host!
+        let mut spoofed_host_origin = HeaderMap::new();
+        spoofed_host_origin.insert(CSRF_HEADER_NAME, state.csrf_token.parse().unwrap());
+        spoofed_host_origin.insert(header::ORIGIN, "http://evil.example:7878".parse().unwrap());
+        spoofed_host_origin.insert(header::HOST, "evil.example:7878".parse().unwrap());
         assert_eq!(
-            state.validate_post_request(&cross_origin).unwrap_err().0,
+            state.validate_post_request(&spoofed_host_origin).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Wrong port on loopback Origin must also be rejected!
+        let mut wrong_port_origin = HeaderMap::new();
+        wrong_port_origin.insert(CSRF_HEADER_NAME, state.csrf_token.parse().unwrap());
+        wrong_port_origin.insert(header::ORIGIN, "http://127.0.0.1:9999".parse().unwrap());
+        assert_eq!(
+            state.validate_post_request(&wrong_port_origin).unwrap_err().0,
             StatusCode::FORBIDDEN
         );
     }

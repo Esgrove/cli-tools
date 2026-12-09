@@ -4,8 +4,9 @@ use std::convert::Infallible;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use askama::Template;
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -277,7 +278,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/reveal", post(reveal_file_handler))
         .route("/api/files/trash", post(trash_files_handler))
         .route("/api/files/move", post(move_files_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), enforce_trusted_authority))
         .with_state(state)
+}
+
+/// Reject any request whose `Host` (or URI authority) or `Origin` does not match the bound server authority.
+async fn enforce_trusted_authority(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let uri_authority = request.uri().authority().map(axum::http::uri::Authority::as_str);
+    if let Err(error_response) = state.validate_request_authority(request.headers(), uri_authority) {
+        return error_response.into_response();
+    }
+    next.run(request).await
 }
 
 /// Render the main HTML shell with the per-process CSRF token and theme bootstrap script.

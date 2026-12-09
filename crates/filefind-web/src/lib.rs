@@ -26,7 +26,7 @@ pub use crate::routes::build_router;
 pub use crate::source::{
     DaemonControl, DaemonStatusSnapshot, InProcessSource, IpcSource, VolumeOverviewRow, WebDataSource,
 };
-pub use crate::state::{AppState, CSRF_HEADER_NAME};
+pub use crate::state::{AppState, CSRF_HEADER_NAME, TrustedAuthority};
 
 /// Timeout used when probing whether a `filefind-web` server is already listening.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -125,11 +125,13 @@ impl Drop for RunningWebServer {
 pub async fn start_web_server(source: Arc<WebDataSource>, options: WebServerOptions) -> Result<RunningWebServer> {
     let listener = bind_listener(&options).await?;
     let bound_addr = listener.local_addr().context("Failed to read bound socket address")?;
-    let state = AppState::new(
+    let authority = TrustedAuthority::from_bound_addr(bound_addr, &options.host);
+    let state = AppState::with_authority(
         source,
         options.allow_mutations,
         options.default_page_size,
         &options.path_mappings,
+        authority,
     );
     let router = build_router(state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -169,11 +171,13 @@ where
     let listener = bind_listener(&options).await?;
     let bound_addr = listener.local_addr().context("Failed to read bound socket address")?;
     let url = format_server_url(bound_addr);
-    let state = AppState::new(
+    let authority = TrustedAuthority::from_bound_addr(bound_addr, &options.host);
+    let state = AppState::with_authority(
         source,
         options.allow_mutations,
         options.default_page_size,
         &options.path_mappings,
+        authority,
     );
     let router = build_router(state);
     on_ready(&url);
@@ -190,7 +194,7 @@ pub fn check_existing_server(host: &str, port: u16) -> bool {
     let connect_host = if host.eq_ignore_ascii_case("localhost") {
         "127.0.0.1"
     } else {
-        host
+        host.trim_start_matches('[').trim_end_matches(']')
     };
     let Ok(mut addrs) = (connect_host, port).to_socket_addrs() else {
         return false;
@@ -203,7 +207,8 @@ pub fn check_existing_server(host: &str, port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HEALTH_PROBE_TIMEOUT));
-    let request = format!("GET /api/health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let host_header = format_socket_target(host, port);
+    let request = format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }

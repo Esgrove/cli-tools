@@ -321,3 +321,155 @@ async fn rejects_non_loopback_bind_by_default() {
     .await;
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn enforces_bound_authority_on_every_route_including_ephemeral_and_ipv6() {
+    let temp = TempDir::new().unwrap();
+    let source = build_seeded_source(&temp);
+
+    // Ephemeral IPv4 server
+    let server = start_web_server(
+        Arc::clone(&source),
+        WebServerOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allow_mutations: false,
+            default_page_size: 50,
+            path_mappings: Vec::new(),
+            allow_non_loopback: false,
+        },
+    )
+    .await
+    .unwrap();
+    let url = server.url();
+    let port = server.bound_addr().port();
+    let client = reqwest::Client::new();
+
+    // Valid bound authority succeeds on GET / and GET /api/health.
+    assert_eq!(
+        client.get(format!("{url}/api/health")).send().await.unwrap().status(),
+        200
+    );
+    let html_resp = client
+        .get(format!("{url}/"))
+        .header("host", format!("localhost:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), 200);
+    let csrf = extract_csrf_token(&html_resp.text().await.unwrap());
+
+    // Unrelated Host header (DNS rebinding) is rejected on EVERY route, including GET / and GET /api/health.
+    for path in ["/", "/api/health"] {
+        let status = client
+            .get(format!("{url}{path}"))
+            .header("host", format!("evil.example:{port}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 403, "expected 403 for untrusted host on {path}");
+    }
+
+    // Wrong port on Host header and untrusted Origin are rejected on both GET and POST.
+    let wrong_port = if port == 65_535 { 65_534 } else { port + 1 };
+    let wrong_host = client
+        .get(format!("{url}/api/health"))
+        .header("host", format!("127.0.0.1:{wrong_port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_host.status(), 403);
+
+    let bad_origin = client
+        .get(format!("{url}/api/overview"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), 403);
+
+    let bad_port_post = client
+        .post(format!("{url}/api/index/refresh"))
+        .header(CSRF_HEADER_NAME, &csrf)
+        .header("origin", format!("http://127.0.0.1:{wrong_port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_port_post.status(), 403);
+
+    // Valid authority + missing CSRF -> 403; valid CSRF -> 200 on refresh, 403 on disabled mutation.
+    let missing_csrf = client.post(format!("{url}/api/index/refresh")).send().await.unwrap();
+    assert_eq!(missing_csrf.status(), 403);
+
+    let ok_refresh = client
+        .post(format!("{url}/api/index/refresh"))
+        .header(CSRF_HEADER_NAME, &csrf)
+        .header("origin", format!("http://127.0.0.1:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_refresh.status(), 200);
+
+    let disabled_trash = client
+        .post(format!("{url}/api/files/trash"))
+        .header(CSRF_HEADER_NAME, &csrf)
+        .header("origin", format!("http://127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "paths": ["anything"] }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_trash.status(), 403);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn enforces_bound_authority_on_ipv6_loopback() {
+    let temp = TempDir::new().unwrap();
+    let source = build_seeded_source(&temp);
+    let client = reqwest::Client::new();
+
+    // IPv6 loopback server (skipped only if host has no IPv6 loopback)
+    if let Ok(v6_server) = start_web_server(
+        source,
+        WebServerOptions {
+            host: "::1".to_string(),
+            port: 0,
+            allow_mutations: true,
+            default_page_size: 50,
+            path_mappings: Vec::new(),
+            allow_non_loopback: false,
+        },
+    )
+    .await
+    {
+        let v6_url = v6_server.url();
+        let v6_port = v6_server.bound_addr().port();
+        assert!(
+            tokio::task::spawn_blocking(move || check_existing_server("::1", v6_port))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            client
+                .get(format!("{v6_url}/api/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{v6_url}/api/health"))
+                .header("host", format!("evil.example:{v6_port}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        v6_server.shutdown().await;
+    }
+}
