@@ -34,7 +34,7 @@ export class ExplorerController {
   async navigate(path: string, volumeId: number | null = null): Promise<void> {
     this.currentPath = path;
     this.currentVolumeId = volumeId;
-    const volumeSelect = document.getElementById("explorer-volume-select") as HTMLSelectElement | null;
+    const volumeSelect = document.getElementById("explorer-volume") as HTMLSelectElement | null;
     if (volumeSelect) {
       volumeSelect.value = volumeId === null ? "" : String(volumeId);
     }
@@ -43,12 +43,12 @@ export class ExplorerController {
 
   /** Synchronizes the volume dropdown options when the overview reloads volume metadata. */
   updateVolumes(volumes: VolumeOverviewRow[]): void {
-    const select = document.getElementById("explorer-volume-select") as HTMLSelectElement | null;
+    const select = document.getElementById("explorer-volume") as HTMLSelectElement | null;
     if (!select) {
       return;
     }
     const previous = select.value;
-    select.innerHTML = `<option value="">All Volumes</option>${volumes
+    select.innerHTML = `<option value="">All volumes</option>${volumes
       .map((vol) => {
         const label = vol.label ? `${vol.mount_point} (${vol.label})` : vol.mount_point;
         return `<option value="${vol.id}">${escapeHtml(label)}</option>`;
@@ -81,11 +81,6 @@ export class ExplorerController {
         .join("");
     }
 
-    const upButton = document.getElementById("explorer-up-btn") as HTMLButtonElement | null;
-    if (upButton) {
-      upButton.disabled = data.parent_path === null;
-    }
-
     const summary = document.getElementById("explorer-summary");
     if (summary) {
       summary.innerHTML = `
@@ -96,7 +91,7 @@ export class ExplorerController {
       `;
     }
 
-    const tbody = document.getElementById("explorer-table-body");
+    const tbody = document.querySelector<HTMLTableSectionElement>("#explorer-table tbody");
     if (!tbody) {
       return;
     }
@@ -120,6 +115,7 @@ export class ExplorerController {
         return `
           <tr>
             <td><span class="badge-pill">${kindBadge}</span> ${nameCell}</td>
+            <td class="num">${escapeHtml(filesLabel)}</td>
             <td class="num">${escapeHtml(formatBytes(child.size))}</td>
             <td>
               <div class="share-cell">
@@ -127,7 +123,6 @@ export class ExplorerController {
                 <span class="num">${formatShareBps(child.share_bps)}</span>
               </div>
             </td>
-            <td class="num">${escapeHtml(filesLabel)}</td>
             <td class="num">${escapeHtml(formatTimestamp(child.modified_time))}</td>
             <td class="num">
               <div class="row-actions">
@@ -147,7 +142,7 @@ export class ExplorerController {
       return;
     }
 
-    const volumeSelect = document.getElementById("explorer-volume-select") as HTMLSelectElement | null;
+    const volumeSelect = document.getElementById("explorer-volume") as HTMLSelectElement | null;
     volumeSelect?.addEventListener("change", () => {
       const value = volumeSelect.value;
       this.currentVolumeId = value.length > 0 ? Number.parseInt(value, 10) : null;
@@ -155,21 +150,13 @@ export class ExplorerController {
       void this.refresh();
     });
 
-    const sortSelect = document.getElementById("explorer-sort-select") as HTMLSelectElement | null;
+    const sortSelect = document.getElementById("explorer-sort") as HTMLSelectElement | null;
     sortSelect?.addEventListener("change", () => {
       this.currentSort = sortSelect.value || "size";
       void this.refresh();
     });
 
-    const upButton = document.getElementById("explorer-up-btn");
-    upButton?.addEventListener("click", () => {
-      if (this.latestResponse && this.latestResponse.parent_path !== null) {
-        this.currentPath = this.latestResponse.parent_path;
-        void this.refresh();
-      }
-    });
-
-    const searchHereBtn = document.getElementById("explorer-search-here-btn");
+    const searchHereBtn = document.getElementById("btn-explorer-search-here");
     searchHereBtn?.addEventListener("click", () => {
       const prefix = this.latestResponse?.current_path ?? this.currentPath;
       this.nav.navigateToSearch({
@@ -221,6 +208,8 @@ export class ExplorerController {
       if (report.failed > 0) {
         const reason = report.results.find((item) => !item.ok)?.message ?? "Trash failed";
         this.nav.notify(reason, "danger");
+      } else if (report.warnings.length > 0) {
+        this.nav.notify(report.warnings[0] ?? "Trashed with index warning.", "warning");
       } else {
         this.nav.notify("Moved item to Trash.", "positive");
       }

@@ -1,6 +1,6 @@
 /**
  * Interactive Search view controller: debounced live search, multi-facet filters,
- * column sorting, pagination, bulk selection, Reveal/Move/Trash actions, and CSV export.
+ * column sorting, 0-based API pagination with 1-based labels, bulk selection, and file actions.
  */
 
 import { copyToClipboard, formatBytes } from "@cli-tools/web-theme";
@@ -19,53 +19,86 @@ import {
 import { confirmTrashModal, promptMoveModal } from "../modal";
 import type { AppNavigator, SearchPreset, SearchResponse, SearchResultDto, VolumeOverviewRow } from "../types";
 
+export interface PaginationState {
+  /** Zero-based page index sent to `GET /api/search`. */
+  zeroBasedPage: number;
+  /** One-based page number displayed to the user. */
+  displayPage: number;
+  /** Total page count (always at least 1). */
+  totalPages: number;
+  /** Whether the Previous button should be enabled. */
+  canPrev: boolean;
+  /** Whether the Next button should be enabled. */
+  canNext: boolean;
+}
+
+/** Computes pagination metadata from a 0-based Rust API page index, page size, and total matches. */
+export function computePaginationState(zeroBasedPage: number, pageSize: number, totalMatches: number): PaginationState {
+  const safePageSize = Math.max(1, pageSize);
+  const totalPages = Math.max(1, Math.ceil(Math.max(0, totalMatches) / safePageSize));
+  const clampedPage = Math.max(0, Math.min(zeroBasedPage, totalPages - 1));
+  return {
+    zeroBasedPage: clampedPage,
+    displayPage: clampedPage + 1,
+    totalPages,
+    canPrev: clampedPage > 0,
+    canNext: clampedPage + 1 < totalPages,
+  };
+}
+
 export class SearchController {
   private readonly nav: AppNavigator;
-  private page = 1;
-  private sortBy = "relevance";
-  private sortDirection: "asc" | "desc" = "desc";
+  /** Zero-based page index sent to `GET /api/search`. */
+  private page = 0;
+  private sortBy = "name";
+  private sortDirection: "asc" | "desc" = "asc";
   private debounceTimer: number | null = null;
   private abortController: AbortController | null = null;
   private latestItems: SearchResultDto[] = [];
   private latestTotalMatches = 0;
+  private latestPageSize: number;
   private readonly selectedPaths = new Set<string>();
 
   constructor(nav: AppNavigator) {
     this.nav = nav;
+    this.latestPageSize = nav.config.defaultPageSize;
     this.bindControls();
   }
 
   /** Applies a filter preset (for example when jumping from Overview/Metrics/Explorer) and runs search. */
   async applyPreset(preset: SearchPreset): Promise<void> {
-    this.setInputValue("search-query-input", preset.query ?? "");
-    this.setSelectValue("search-mode-select", preset.mode ?? "auto");
-    this.setSelectValue("search-kind-select", preset.kind ?? "all");
-    this.setSelectValue("search-volume-select", preset.volumeId ?? "");
-    this.setSelectValue("search-category-select", preset.category ?? "");
-    this.setInputValue("search-ext-input", preset.extensions ?? "");
-    this.setInputValue("search-prefix-input", preset.pathPrefix ?? "");
-    this.setInputValue("search-min-size-input", preset.minSize ?? "");
-    this.setInputValue("search-max-size-input", preset.maxSize ?? "");
-    this.page = 1;
+    this.setInputValue("search-query", preset.query ?? "");
+    this.setSelectValue("search-mode", preset.mode ?? "auto");
+    this.setSelectValue("search-kind", preset.kind ?? "all");
+    this.setSelectValue("search-volume", preset.volumeId ?? "");
+    this.setSelectValue("search-category", preset.category ?? "");
+    this.setInputValue("search-extensions", preset.extensions ?? "");
+    this.setInputValue("search-path-prefix", preset.pathPrefix ?? "");
+    this.setInputValue("search-min-size", preset.minSize ?? "");
+    this.setInputValue("search-max-size", preset.maxSize ?? "");
+    this.setCheckboxValue("search-or", false);
+    this.setCheckboxValue("search-case", false);
+    this.setCheckboxValue("search-dots", true);
+    this.page = 0;
     this.selectedPaths.clear();
     await this.refresh();
   }
 
   /** Focuses the search input field. */
   focusQuery(): void {
-    const input = document.getElementById("search-query-input") as HTMLInputElement | null;
+    const input = document.getElementById("search-query") as HTMLInputElement | null;
     input?.focus();
     input?.select();
   }
 
   /** Updates the volume filter dropdown when overview metadata refreshes. */
   updateVolumes(volumes: VolumeOverviewRow[]): void {
-    const select = document.getElementById("search-volume-select") as HTMLSelectElement | null;
+    const select = document.getElementById("search-volume") as HTMLSelectElement | null;
     if (!select) {
       return;
     }
     const previous = select.value;
-    select.innerHTML = `<option value="">All</option>${volumes
+    select.innerHTML = `<option value="">All volumes</option>${volumes
       .map((vol) => {
         const label = vol.label ? `${vol.mount_point} (${vol.label})` : vol.mount_point;
         return `<option value="${vol.id}">${escapeHtml(label)}</option>`;
@@ -82,17 +115,18 @@ export class SearchController {
     const controller = new AbortController();
     this.abortController = controller;
 
-    const queryText = this.getInputValue("search-query-input");
-    const mode = this.getSelectValue("search-mode-select") || "auto";
-    const kind = this.getSelectValue("search-kind-select") || "all";
-    const volumeId = this.getSelectValue("search-volume-select");
-    const category = this.getSelectValue("search-category-select");
-    const extensions = this.getInputValue("search-ext-input");
-    const pathPrefix = this.getInputValue("search-prefix-input");
-    const minSize = parseSizeInput(this.getInputValue("search-min-size-input"));
-    const maxSize = parseSizeInput(this.getInputValue("search-max-size-input"));
-    const caseSensitive = this.getCheckboxValue("search-case-checkbox");
-    const dotPatterns = this.getCheckboxValue("search-dots-checkbox");
+    const queryText = this.getInputValue("search-query");
+    const mode = this.getSelectValue("search-mode") || "auto";
+    const kind = this.getSelectValue("search-kind") || "all";
+    const volumeId = this.getSelectValue("search-volume");
+    const category = this.getSelectValue("search-category");
+    const extensions = this.getInputValue("search-extensions");
+    const pathPrefix = this.getInputValue("search-path-prefix");
+    const minSize = parseSizeInput(this.getInputValue("search-min-size"));
+    const maxSize = parseSizeInput(this.getInputValue("search-max-size"));
+    const orTerms = this.getCheckboxValue("search-or");
+    const caseSensitive = this.getCheckboxValue("search-case");
+    const expandDots = this.getCheckboxValue("search-dots");
 
     const queryString = buildQueryString({
       q: queryText,
@@ -104,20 +138,24 @@ export class SearchController {
       path_prefix: pathPrefix,
       min_size: minSize,
       max_size: maxSize,
+      or: orTerms ? "true" : undefined,
       case_sensitive: caseSensitive ? "true" : undefined,
-      dot_patterns: dotPatterns ? "true" : undefined,
+      expand_dots: expandDots ? "true" : "false",
       sort: this.sortBy,
       dir: this.sortDirection,
       page: this.page,
-      page_size: this.nav.config.defaultPageSize,
+      limit: this.nav.config.defaultPageSize,
     });
 
     try {
       const response = await apiGet<SearchResponse>(`/api/search${queryString}`, controller.signal);
       this.latestItems = response.items;
       this.latestTotalMatches = response.total_matches;
+      this.latestPageSize = Math.max(1, response.page_size);
+      const paging = computePaginationState(response.page, response.page_size, response.total_matches);
+      this.page = paging.zeroBasedPage;
       this.pruneSelection();
-      this.render(response);
+      this.render(response, paging);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;
@@ -127,31 +165,35 @@ export class SearchController {
     }
   }
 
-  private render(data: SearchResponse): void {
-    const summary = document.getElementById("search-summary-text");
+  private render(data: SearchResponse, paging: PaginationState): void {
+    const summary = document.getElementById("search-status-readout");
     if (summary) {
       summary.textContent = `${formatCount(data.total_matches)} matches · ${formatBytes(data.total_bytes)} · ${data.elapsed_ms.toFixed(1)} ms`;
     }
 
-    const totalPages = Math.max(1, Math.ceil(data.total_matches / Math.max(1, data.page_size)));
     const pageInfo = document.getElementById("search-page-info");
     if (pageInfo) {
-      pageInfo.textContent = `Page ${data.page} of ${totalPages}`;
+      const rangeStart = data.total_matches === 0 ? 0 : data.offset + 1;
+      const rangeEnd = data.offset + data.items.length;
+      pageInfo.textContent =
+        data.total_matches === 0
+          ? "0 results · Page 1 of 1"
+          : `Showing ${formatCount(rangeStart)}–${formatCount(rangeEnd)} of ${formatCount(data.total_matches)} · Page ${paging.displayPage} of ${paging.totalPages}`;
     }
 
-    const prevButton = document.getElementById("search-prev-btn") as HTMLButtonElement | null;
-    const nextButton = document.getElementById("search-next-btn") as HTMLButtonElement | null;
+    const prevButton = document.getElementById("btn-search-prev") as HTMLButtonElement | null;
+    const nextButton = document.getElementById("btn-search-next") as HTMLButtonElement | null;
     if (prevButton) {
-      prevButton.disabled = data.page <= 1;
+      prevButton.disabled = !paging.canPrev;
     }
     if (nextButton) {
-      nextButton.disabled = data.page >= totalPages;
+      nextButton.disabled = !paging.canNext;
     }
 
     this.updateSortHeaders();
     this.updateBulkBar();
 
-    const tbody = document.getElementById("search-results-body");
+    const tbody = document.querySelector<HTMLTableSectionElement>("#search-results-table tbody");
     if (!tbody) {
       return;
     }
@@ -202,8 +244,15 @@ export class SearchController {
       return;
     }
 
+    const form = document.getElementById("search-form") as HTMLFormElement | null;
+    form?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.page = 0;
+      void this.refresh();
+    });
+
     const scheduleSearch = (): void => {
-      this.page = 1;
+      this.page = 0;
       if (this.debounceTimer !== null) {
         window.clearTimeout(this.debounceTimer);
       }
@@ -214,43 +263,44 @@ export class SearchController {
     };
 
     for (const inputId of [
-      "search-query-input",
-      "search-ext-input",
-      "search-prefix-input",
-      "search-min-size-input",
-      "search-max-size-input",
+      "search-query",
+      "search-extensions",
+      "search-path-prefix",
+      "search-min-size",
+      "search-max-size",
     ]) {
       document.getElementById(inputId)?.addEventListener("input", scheduleSearch);
     }
 
     for (const changeId of [
-      "search-mode-select",
-      "search-kind-select",
-      "search-volume-select",
-      "search-category-select",
-      "search-case-checkbox",
-      "search-dots-checkbox",
+      "search-mode",
+      "search-kind",
+      "search-volume",
+      "search-category",
+      "search-or",
+      "search-case",
+      "search-dots",
     ]) {
       document.getElementById(changeId)?.addEventListener("change", () => {
-        this.page = 1;
+        this.page = 0;
         void this.refresh();
       });
     }
 
-    document.getElementById("search-clear-btn")?.addEventListener("click", () => {
+    document.getElementById("btn-search-reset")?.addEventListener("click", () => {
       void this.applyPreset({});
     });
 
-    document.getElementById("search-prev-btn")?.addEventListener("click", () => {
-      if (this.page > 1) {
+    document.getElementById("btn-search-prev")?.addEventListener("click", () => {
+      if (this.page > 0) {
         this.page -= 1;
         void this.refresh();
       }
     });
 
-    document.getElementById("search-next-btn")?.addEventListener("click", () => {
-      const totalPages = Math.max(1, Math.ceil(this.latestTotalMatches / Math.max(1, this.nav.config.defaultPageSize)));
-      if (this.page < totalPages) {
+    document.getElementById("btn-search-next")?.addEventListener("click", () => {
+      const paging = computePaginationState(this.page, this.latestPageSize, this.latestTotalMatches);
+      if (paging.canNext) {
         this.page += 1;
         void this.refresh();
       }
@@ -269,23 +319,25 @@ export class SearchController {
       this.updateBulkBar();
     });
 
-    document.getElementById("bulk-reveal-btn")?.addEventListener("click", () => {
-      const first = this.selectedPaths.values().next().value;
-      if (first) {
-        void this.handleReveal(first);
+    document.getElementById("btn-bulk-copy")?.addEventListener("click", () => {
+      const paths = Array.from(this.selectedPaths);
+      if (paths.length > 0) {
+        void this.copyPath(paths.join("\n"));
       }
     });
 
-    document.getElementById("bulk-move-btn")?.addEventListener("click", () => {
+    document.getElementById("btn-bulk-move")?.addEventListener("click", () => {
       void this.handleMove(Array.from(this.selectedPaths));
     });
 
-    document.getElementById("bulk-trash-btn")?.addEventListener("click", () => {
+    document.getElementById("btn-bulk-trash")?.addEventListener("click", () => {
       void this.handleTrash(Array.from(this.selectedPaths));
     });
 
-    document.getElementById("search-export-csv-btn")?.addEventListener("click", () => {
-      this.exportCurrentPageCsv();
+    document.getElementById("btn-bulk-clear")?.addEventListener("click", () => {
+      this.selectedPaths.clear();
+      this.syncCheckboxes();
+      this.updateBulkBar();
     });
 
     view.addEventListener("change", (event) => {
@@ -308,14 +360,14 @@ export class SearchController {
     view.addEventListener("click", (event) => {
       const sortHeader = (event.target as HTMLElement | null)?.closest<HTMLElement>("th[data-sort]");
       if (sortHeader) {
-        const key = sortHeader.dataset["sort"] ?? "relevance";
+        const key = sortHeader.dataset["sort"] ?? "name";
         if (this.sortBy === key) {
           this.sortDirection = this.sortDirection === "asc" ? "desc" : "asc";
         } else {
           this.sortBy = key;
           this.sortDirection = key === "name" || key === "path" ? "asc" : "desc";
         }
-        this.page = 1;
+        this.page = 0;
         void this.refresh();
         return;
       }
@@ -380,6 +432,8 @@ export class SearchController {
           `Trashed ${report.succeeded}, failed ${report.failed}.`,
           report.succeeded > 0 ? "warning" : "danger",
         );
+      } else if (report.warnings.length > 0) {
+        this.nav.notify(report.warnings[0] ?? "Trashed with index warning.", "warning");
       } else {
         this.nav.notify(`Moved ${report.succeeded} item(s) to Trash.`, "positive");
       }
@@ -409,6 +463,8 @@ export class SearchController {
           `Moved ${report.succeeded}, failed ${report.failed}.`,
           report.succeeded > 0 ? "warning" : "danger",
         );
+      } else if (report.warnings.length > 0) {
+        this.nav.notify(report.warnings[0] ?? "Moved with index warning.", "warning");
       } else {
         this.nav.notify(`Moved ${report.succeeded} item(s).`, "positive");
       }
@@ -416,36 +472,6 @@ export class SearchController {
     } catch (error) {
       this.nav.notify(error instanceof Error ? error.message : String(error), "danger");
     }
-  }
-
-  private exportCurrentPageCsv(): void {
-    if (this.latestItems.length === 0) {
-      this.nav.notify("No rows to export.", "warning");
-      return;
-    }
-    const header = ["name", "path", "type", "size_bytes", "modified_unix", "category", "extension"];
-    const rows = this.latestItems.map((item) =>
-      [
-        item.name,
-        item.display_path,
-        item.is_directory ? "directory" : "file",
-        String(item.size),
-        item.modified_time === null ? "" : String(item.modified_time),
-        item.category,
-        item.extension,
-      ]
-        .map(csvEscape)
-        .join(","),
-    );
-    const blob = new Blob([[header.join(","), ...rows].join("\n")], {
-      type: "text/csv;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "filefind-search-results.csv";
-    link.click();
-    URL.revokeObjectURL(url);
   }
 
   private updateSortHeaders(): void {
@@ -490,8 +516,8 @@ export class SearchController {
       selectAll.checked = count > 0 && count === this.latestItems.length;
     }
     const allowMutations = this.nav.config.allowMutations;
-    document.getElementById("bulk-move-btn")?.classList.toggle("hidden", !allowMutations);
-    document.getElementById("bulk-trash-btn")?.classList.toggle("hidden", !allowMutations);
+    document.getElementById("btn-bulk-move")?.classList.toggle("hidden", !allowMutations);
+    document.getElementById("btn-bulk-trash")?.classList.toggle("hidden", !allowMutations);
   }
 
   private getInputValue(id: string): string {
@@ -518,6 +544,13 @@ export class SearchController {
 
   private getCheckboxValue(id: string): boolean {
     return (document.getElementById(id) as HTMLInputElement | null)?.checked ?? false;
+  }
+
+  private setCheckboxValue(id: string, checked: boolean): void {
+    const element = document.getElementById(id) as HTMLInputElement | null;
+    if (element) {
+      element.checked = checked;
+    }
   }
 }
 

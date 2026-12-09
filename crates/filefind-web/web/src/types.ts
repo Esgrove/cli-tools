@@ -202,6 +202,7 @@ export interface FileActionItemResult {
 export interface FileActionReport {
   succeeded: number;
   failed: number;
+  index_status?: "up_to_date" | "pending" | "failed";
   results: FileActionItemResult[];
   warnings: string[];
 }

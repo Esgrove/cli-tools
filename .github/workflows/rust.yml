@@ -9,12 +9,26 @@ on:
       - "**.rs"
       - "Cargo.lock"
       - "**/Cargo.toml"
+      - "crates/web/**"
+      - "crates/filefind-web/web/**"
+      - "crates/filefind-web/templates/**"
+      - "crates/filefind-web/assets/**"
+      - "crates/visaparse/web/**"
+      - "crates/visaparse/templates/**"
+      - "crates/visaparse/src/html_report/**"
   pull_request:
     paths:
       - ".github/workflows/rust.yml"
       - "**.rs"
       - "Cargo.lock"
       - "**/Cargo.toml"
+      - "crates/web/**"
+      - "crates/filefind-web/web/**"
+      - "crates/filefind-web/templates/**"
+      - "crates/filefind-web/assets/**"
+      - "crates/visaparse/web/**"
+      - "crates/visaparse/templates/**"
+      - "crates/visaparse/src/html_report/**"
 
 # Cancel previous runs for PRs but not pushes to main
 concurrency:
@@ -118,3 +132,23 @@ jobs:
         # Exit non-zero if there are any warnings
         # https://doc.rust-lang.org/stable/clippy/usage.html
         run: cargo clippy --workspace --all-targets -- -Dwarnings
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install frozen web dependencies
+        run: bun install --cwd crates/web --frozen-lockfile
+
+      - name: Verify web formatting, linting, types, and tests
+        run: bun run --cwd crates/web verify
+
+      - name: Rebuild bundles and reject stale checked-in assets
+        run: |
+          bun run --cwd crates/web build
+          git diff --exit-code crates/web/assets crates/filefind-web/assets crates/visaparse/src/html_report

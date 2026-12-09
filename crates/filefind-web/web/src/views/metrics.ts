@@ -5,7 +5,7 @@
 
 import { formatBytes } from "@cli-tools/web-theme";
 
-import { apiGet, buildQueryString, escapeHtml, formatCount, formatShareBps } from "../api";
+import { apiGet, buildQueryString, escapeHtml, formatCount, formatShareBps, revealPath } from "../api";
 import type { AppNavigator, DistributionsMetricsResponse, FiletypesMetricsResponse, VolumeOverviewRow } from "../types";
 
 export class MetricsController {
@@ -20,12 +20,12 @@ export class MetricsController {
 
   /** Synchronizes the volume selector dropdown options. */
   updateVolumes(volumes: VolumeOverviewRow[]): void {
-    const select = document.getElementById("metrics-volume-select") as HTMLSelectElement | null;
+    const select = document.getElementById("metrics-volume") as HTMLSelectElement | null;
     if (!select) {
       return;
     }
     const previous = select.value;
-    select.innerHTML = `<option value="">All Volumes</option>${volumes
+    select.innerHTML = `<option value="">All volumes</option>${volumes
       .map((vol) => {
         const label = vol.label ? `${vol.mount_point} (${vol.label})` : vol.mount_point;
         return `<option value="${vol.id}">${escapeHtml(label)}</option>`;
@@ -36,22 +36,14 @@ export class MetricsController {
 
   /** Fetches both `/api/metrics/filetypes` and `/api/metrics/distributions` in parallel. */
   async refresh(): Promise<void> {
-    const byCount = this.metricMode === "count";
-    const byBytes = this.metricMode === "bytes";
-    const filetypesQuery = buildQueryString({
+    const query = buildQueryString({
       volume_id: this.selectedVolumeId,
-      by_count: byCount ? "true" : "false",
-      limit: 20,
-    });
-    const distQuery = buildQueryString({
-      volume_id: this.selectedVolumeId,
-      by_bytes: byBytes ? "true" : "false",
-      limit: 30,
+      metric: this.metricMode,
     });
 
     const [filetypes, distributions] = await Promise.all([
-      apiGet<FiletypesMetricsResponse>(`/api/metrics/filetypes${filetypesQuery}`),
-      apiGet<DistributionsMetricsResponse>(`/api/metrics/distributions${distQuery}`),
+      apiGet<FiletypesMetricsResponse>(`/api/metrics/filetypes${query}`),
+      apiGet<DistributionsMetricsResponse>(`/api/metrics/distributions${query}`),
     ]);
 
     this.renderFiletypes(filetypes);
@@ -59,6 +51,11 @@ export class MetricsController {
   }
 
   private renderFiletypes(data: FiletypesMetricsResponse): void {
+    const scopeSummary = document.getElementById("metrics-scope-summary");
+    if (scopeSummary) {
+      scopeSummary.textContent = `${formatCount(data.total_files)} files · ${formatBytes(data.total_bytes)} · gen #${formatCount(data.generation)}`;
+    }
+
     const extChart = document.getElementById("metrics-extensions-chart");
     if (extChart) {
       extChart.innerHTML = data.extensions_chart_svg;
@@ -71,38 +68,44 @@ export class MetricsController {
       this.nav.rebindCharts(catDonut);
     }
 
-    const catLegend = document.getElementById("metrics-category-legend");
-    if (catLegend) {
-      catLegend.innerHTML = data.categories
-        .map(
-          (cat) => `
-          <button type="button" class="legend-item" data-action="filter-category" data-category="${escapeHtml(cat.category)}">
-            <span class="name">${escapeHtml(cat.label)}</span>
-            <span class="val">${escapeHtml(formatBytes(cat.total_bytes))} · ${escapeHtml(formatCount(cat.file_count))} files</span>
-          </button>
-        `,
-        )
-        .join("");
+    const catBody = document.querySelector<HTMLTableSectionElement>("#metrics-categories-table tbody");
+    if (catBody) {
+      if (data.categories.length === 0) {
+        catBody.innerHTML = `<tr><td colspan="4" class="empty-state">No categories available.</td></tr>`;
+      } else {
+        catBody.innerHTML = data.categories
+          .map(
+            (cat) => `
+            <tr>
+              <td><button type="button" class="link-btn" data-action="filter-category" data-category="${escapeHtml(cat.category)}">${escapeHtml(cat.label)}</button></td>
+              <td class="num">${escapeHtml(formatCount(cat.file_count))}</td>
+              <td class="num">${escapeHtml(formatBytes(cat.total_bytes))}</td>
+              <td class="num">${formatShareBps(cat.share_bps)}</td>
+            </tr>
+          `,
+          )
+          .join("");
+      }
     }
   }
 
   private renderDistributions(data: DistributionsMetricsResponse): void {
-    const sizeChart = document.getElementById("metrics-size-histogram");
+    const sizeChart = document.getElementById("metrics-size-chart");
     if (sizeChart) {
       sizeChart.innerHTML = data.size_histogram_svg;
       this.nav.rebindCharts(sizeChart);
     }
 
-    const ageChart = document.getElementById("metrics-age-histogram");
+    const ageChart = document.getElementById("metrics-age-chart");
     if (ageChart) {
       ageChart.innerHTML = data.age_histogram_svg;
       this.nav.rebindCharts(ageChart);
     }
 
-    const largestBody = document.getElementById("metrics-largest-files-body");
+    const largestBody = document.querySelector<HTMLTableSectionElement>("#metrics-largest-files-table tbody");
     if (largestBody) {
       if (data.largest_files.length === 0) {
-        largestBody.innerHTML = `<tr><td colspan="3" class="empty-state">No indexed files.</td></tr>`;
+        largestBody.innerHTML = `<tr><td colspan="4" class="empty-state">No indexed files.</td></tr>`;
       } else {
         largestBody.innerHTML = data.largest_files
           .map(
@@ -111,6 +114,7 @@ export class MetricsController {
               <td><button type="button" class="link-btn" data-action="search-file" data-name="${escapeHtml(file.name)}">${escapeHtml(file.name)}</button></td>
               <td class="path-cell" title="${escapeHtml(file.display_path)}">${escapeHtml(file.display_path)}</td>
               <td class="num">${escapeHtml(formatBytes(file.size))}</td>
+              <td><button type="button" class="btn btn-sm" data-action="reveal-file" data-path="${escapeHtml(file.full_path)}">Reveal</button></td>
             </tr>
           `,
           )
@@ -123,7 +127,7 @@ export class MetricsController {
       dupesSummary.textContent = `${formatCount(data.duplicates.group_count)} groups · ${formatBytes(data.duplicates.reclaimable_bytes)} reclaimable`;
     }
 
-    const dupesBody = document.getElementById("metrics-dupes-body");
+    const dupesBody = document.querySelector<HTMLTableSectionElement>("#metrics-duplicates-table tbody");
     if (dupesBody) {
       if (data.duplicates.top_groups.length === 0) {
         dupesBody.innerHTML = `<tr><td colspan="4" class="empty-state">No duplicate filename stems detected.</td></tr>`;
@@ -134,8 +138,8 @@ export class MetricsController {
             <tr>
               <td><button type="button" class="link-btn mono" data-action="search-dupe" data-stem="${escapeHtml(group.stem)}">${escapeHtml(group.stem)}</button></td>
               <td class="num">${escapeHtml(formatCount(group.file_count))}</td>
-              <td class="num">${escapeHtml(formatBytes(group.total_bytes))}</td>
               <td class="num">${escapeHtml(formatBytes(group.reclaimable_bytes))}</td>
+              <td><button type="button" class="btn btn-sm" data-action="search-dupe" data-stem="${escapeHtml(group.stem)}">Search</button></td>
             </tr>
           `,
           )
@@ -150,26 +154,26 @@ export class MetricsController {
       return;
     }
 
-    const volumeSelect = document.getElementById("metrics-volume-select") as HTMLSelectElement | null;
+    const volumeSelect = document.getElementById("metrics-volume") as HTMLSelectElement | null;
     volumeSelect?.addEventListener("change", () => {
       const value = volumeSelect.value;
       this.selectedVolumeId = value.length > 0 ? Number.parseInt(value, 10) : null;
       void this.refresh();
     });
 
-    const toggleGroup = document.getElementById("metrics-mode-toggle");
+    const toggleGroup = document.getElementById("metrics-metric-toggle");
     toggleGroup?.addEventListener("click", (event) => {
-      const button = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-mode]");
+      const button = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-metric]");
       if (!button) {
         return;
       }
-      const mode = button.dataset["mode"];
+      const mode = button.dataset["metric"];
       if (mode !== "bytes" && mode !== "count") {
         return;
       }
       this.metricMode = mode;
-      for (const candidate of toggleGroup.querySelectorAll<HTMLButtonElement>("button[data-mode]")) {
-        candidate.classList.toggle("active", candidate.dataset["mode"] === mode);
+      for (const candidate of toggleGroup.querySelectorAll<HTMLButtonElement>("button[data-metric]")) {
+        candidate.classList.toggle("is-active", candidate.dataset["metric"] === mode);
       }
       void this.refresh();
     });
@@ -196,6 +200,15 @@ export class MetricsController {
           this.nav.navigateToSearch({
             query: target.dataset["stem"] ?? "",
           });
+          return;
+        }
+        if (action === "reveal-file") {
+          const path = target.dataset["path"] ?? "";
+          if (path.length > 0) {
+            void revealPath(this.nav.config.csrfToken, path)
+              .then((response) => this.nav.notify(response.message || "Revealed in file manager.", "positive"))
+              .catch((error) => this.nav.notify(error instanceof Error ? error.message : String(error), "danger"));
+          }
           return;
         }
       }

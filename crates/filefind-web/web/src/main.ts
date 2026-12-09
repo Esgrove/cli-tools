@@ -4,9 +4,9 @@
  * and keyboard shortcuts across the Overview, Search, Explorer, and Metrics views.
  */
 
-import { initChartHoverInteractions, initThemeToggle, positionTooltip } from "@cli-tools/web-theme";
+import { formatBytes, initChartHoverInteractions, initThemeToggle, positionTooltip } from "@cli-tools/web-theme";
 
-import { formatCount, readRuntimeConfig } from "./api";
+import { apiPost, formatCount, readRuntimeConfig } from "./api";
 import { showToast } from "./modal";
 import type { AppNavigator, DaemonStatusSnapshot, SearchPreset, TabName, VolumeOverviewRow } from "./types";
 import { ExplorerController } from "./views/explorer";
@@ -28,6 +28,7 @@ export function parseTabFromHash(hash: string): TabName {
 class FilefindApp {
   private activeTab: TabName = "overview";
   private lastKnownGeneration = -1;
+  private isPaused = false;
   private sseRefreshTimer: number | null = null;
   private readonly tooltip: HTMLElement;
   private readonly overview: OverviewController;
@@ -56,9 +57,17 @@ class FilefindApp {
       },
       refreshActiveView: () => this.refreshActiveView(),
       rebindCharts: (root?: ParentNode) => {
-        const scope = root ?? document;
-        initChartHoverInteractions(this.tooltip, scope);
-        bindDataTooltips(this.tooltip, scope);
+        const element = root instanceof Element ? root : null;
+        const chartRoot = element?.closest<HTMLElement>("[data-chart-root]") ?? null;
+        if (chartRoot) {
+          delete chartRoot.dataset.chartHoverBound;
+          initChartHoverInteractions(this.tooltip, chartRoot.parentElement ?? document);
+          bindDataTooltips(this.tooltip, chartRoot);
+        } else {
+          const scope = root ?? document;
+          initChartHoverInteractions(this.tooltip, scope);
+          bindDataTooltips(this.tooltip, scope);
+        }
       },
       updateVolumesList: (volumes: VolumeOverviewRow[]) => {
         this.search.updateVolumes(volumes);
@@ -75,15 +84,24 @@ class FilefindApp {
 
   /** Boots the dashboard UI, initial tab data, SSE stream, and keyboard shortcuts. */
   async start(): Promise<void> {
-    initThemeToggle("filefind-theme", "theme-toggle");
+    initThemeToggle("filefind-web-theme", "btn-theme");
     this.bindTabs();
+    this.bindHeaderActions();
     this.bindKeyboardShortcuts();
 
     const initialTab = parseTabFromHash(window.location.hash);
-    // Load overview metadata first so volume selectors are populated on every tab.
-    await this.overview.refresh(true).catch((error) => {
-      showToast(error instanceof Error ? error.message : String(error), "danger");
-    });
+    // Load overview metadata first so volume selectors and header totals are populated on every tab.
+    await this.overview
+      .refresh(true)
+      .then((overview) => {
+        if (overview) {
+          this.applyOverviewTotals(overview.total_files, overview.total_bytes);
+          this.applyStatusSnapshot(overview.status, false);
+        }
+      })
+      .catch((error) => {
+        showToast(error instanceof Error ? error.message : String(error), "danger");
+      });
 
     this.switchTab(initialTab, initialTab !== "overview");
     this.connectEventStream();
@@ -100,7 +118,7 @@ class FilefindApp {
       panel?.classList.toggle("hidden", candidate !== tab);
       const button = document.querySelector<HTMLButtonElement>(`.tab-btn[data-tab="${candidate}"]`);
       if (button) {
-        button.classList.toggle("active", candidate === tab);
+        button.classList.toggle("is-active", candidate === tab);
         button.setAttribute("aria-selected", candidate === tab ? "true" : "false");
       }
     }
@@ -113,7 +131,11 @@ class FilefindApp {
   private async refreshActiveView(): Promise<void> {
     try {
       if (this.activeTab === "overview") {
-        await this.overview.refresh(true);
+        const overview = await this.overview.refresh(true);
+        if (overview) {
+          this.applyOverviewTotals(overview.total_files, overview.total_bytes);
+          this.applyStatusSnapshot(overview.status, false);
+        }
       } else if (this.activeTab === "search") {
         await this.search.refresh();
       } else if (this.activeTab === "explorer") {
@@ -127,7 +149,7 @@ class FilefindApp {
   }
 
   private bindTabs(): void {
-    const navBar = document.querySelector(".tab-nav");
+    const navBar = document.getElementById("nav-tabs") ?? document.querySelector(".tab-bar");
     navBar?.addEventListener("click", (event) => {
       const button = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>(".tab-btn");
       const tab = button?.dataset["tab"] as TabName | undefined;
@@ -142,6 +164,37 @@ class FilefindApp {
         this.switchTab(next, true);
       }
     });
+  }
+
+  private bindHeaderActions(): void {
+    const refreshButton = document.getElementById("btn-refresh") as HTMLButtonElement | null;
+    refreshButton?.addEventListener("click", () => {
+      void this.runHeaderAction(refreshButton, "/api/index/refresh");
+    });
+
+    const rescanButton = document.getElementById("btn-rescan") as HTMLButtonElement | null;
+    rescanButton?.addEventListener("click", () => {
+      void this.runHeaderAction(rescanButton, "/api/daemon/rescan");
+    });
+
+    const pauseButton = document.getElementById("btn-pause-resume") as HTMLButtonElement | null;
+    pauseButton?.addEventListener("click", () => {
+      const endpoint = this.isPaused ? "/api/daemon/resume" : "/api/daemon/pause";
+      void this.runHeaderAction(pauseButton, endpoint);
+    });
+  }
+
+  private async runHeaderAction(button: HTMLButtonElement, endpoint: string): Promise<void> {
+    button.disabled = true;
+    try {
+      const response = await apiPost<{ ok: boolean; message: string }>(endpoint, this.nav.config.csrfToken);
+      showToast(response.message || "Action completed.", "positive");
+      await this.refreshActiveView();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "danger");
+    } finally {
+      button.disabled = false;
+    }
   }
 
   private bindKeyboardShortcuts(): void {
@@ -164,7 +217,7 @@ class FilefindApp {
     source.addEventListener("status", (event) => {
       try {
         const snapshot = JSON.parse((event as MessageEvent<string>).data) as DaemonStatusSnapshot;
-        this.applyStatusSnapshot(snapshot);
+        this.applyStatusSnapshot(snapshot, true);
       } catch {
         // Ignore malformed event payloads.
       }
@@ -174,23 +227,55 @@ class FilefindApp {
     });
   }
 
-  private applyStatusSnapshot(status: DaemonStatusSnapshot): void {
+  private applyOverviewTotals(totalFiles: number, totalBytes: number): void {
+    const filesPill = document.getElementById("header-files-pill");
+    if (filesPill) {
+      filesPill.textContent = `${formatCount(totalFiles)} files`;
+    }
+    const sizePill = document.getElementById("header-size-pill");
+    if (sizePill) {
+      sizePill.textContent = formatBytes(totalBytes);
+    }
+  }
+
+  private applyStatusSnapshot(status: DaemonStatusSnapshot, scheduleRefresh: boolean): void {
+    this.isPaused = status.is_paused;
     this.overview.renderStatus(status);
 
     let mode: "online" | "paused" | "offline" = "offline";
-    let label = `Offline (${formatCount(status.indexed_files)} files)`;
+    let label = "Offline";
     if (status.daemon_connected) {
       if (status.is_paused) {
         mode = "paused";
-        label = `Paused · ${formatCount(status.indexed_files)} files`;
+        label = "Paused";
       } else {
         mode = "online";
-        label = `${status.state} · ${formatCount(status.indexed_files)} files`;
+        label = status.state.charAt(0).toUpperCase() + status.state.slice(1);
       }
     }
     this.setHeaderStatus(label, mode);
 
-    if (this.lastKnownGeneration >= 0 && status.index_generation !== this.lastKnownGeneration) {
+    const filesPill = document.getElementById("header-files-pill");
+    if (filesPill) {
+      filesPill.textContent = `${formatCount(status.indexed_files)} files`;
+    }
+
+    const pendingPill = document.getElementById("header-pending-pill");
+    if (pendingPill) {
+      pendingPill.classList.toggle("hidden", status.pending_changes <= 0);
+      pendingPill.textContent = `${formatCount(status.pending_changes)} queued`;
+    }
+
+    const rescanButton = document.getElementById("btn-rescan");
+    rescanButton?.classList.toggle("hidden", !status.daemon_connected);
+
+    const pauseButton = document.getElementById("btn-pause-resume");
+    if (pauseButton) {
+      pauseButton.classList.toggle("hidden", !status.daemon_connected);
+      pauseButton.textContent = status.is_paused ? "Resume" : "Pause";
+    }
+
+    if (scheduleRefresh && this.lastKnownGeneration >= 0 && status.index_generation !== this.lastKnownGeneration) {
       if (this.sseRefreshTimer !== null) {
         window.clearTimeout(this.sseRefreshTimer);
       }
@@ -203,14 +288,18 @@ class FilefindApp {
   }
 
   private setHeaderStatus(text: string, mode: "online" | "paused" | "offline"): void {
-    const labelElement = document.getElementById("daemon-status-label");
-    if (labelElement) {
-      labelElement.textContent = text;
+    const pill = document.getElementById("daemon-state-pill");
+    if (pill) {
+      pill.textContent = text;
     }
-    const dot = document.getElementById("daemon-status-dot");
+    const dot = document.getElementById("daemon-pulse-dot");
     if (dot) {
-      dot.classList.remove("online", "paused", "offline");
-      dot.classList.add(mode);
+      dot.classList.remove("is-warning", "is-danger", "is-muted");
+      if (mode === "paused") {
+        dot.classList.add("is-warning");
+      } else if (mode === "offline") {
+        dot.classList.add("is-muted");
+      }
     }
   }
 }
