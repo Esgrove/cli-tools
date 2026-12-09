@@ -64,6 +64,15 @@ uv run --frozen ruff check --fix
 uv run --frozen ty check
 ```
 
+After changing the `visaparse` HTML report TypeScript or CSS sources under `crates/visaparse/web/`,
+run the Bun formatter, linter, typechecker, tests, and bundle build:
+
+```shell
+bun run --cwd crates/visaparse/web format
+bun run --cwd crates/visaparse/web verify
+bun run --cwd crates/visaparse/web build
+```
+
 ### Other commands
 
 ```shell
@@ -393,7 +402,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `stats.rs` - Multi-year statistics engine
       (purchases vs refunds, percentiles, monthly/yearly/weekday, merchants, categories, recurring)
     - `export.rs` - CSV and five-sheet Excel workbook writers with native charts
-    - `html_report.rs` - Self-contained offline interactive HTML report generator with embedded CSS and JavaScript
+    - `html_report.rs` - Self-contained offline interactive HTML report generator embedding assets
+      built from `crates/visaparse/web/` (TypeScript + CSS checked with Bun, `oxfmt`, and `oxlint`)
 - filefind, a Windows first file indexer with fast search, in four crates.
   Each crate has its own `AGENTS.md` with its architecture notes.
 - `crates/filefind-common/` → `filefind-common` - Library shared by the filefind crates

@@ -12,4 +12,6 @@ See the [`visaparse` section](../../README.md#visaparse) of the main README for 
 cargo run --bin visaparse -- -h
 cargo test -p cli-tools-visaparse
 cargo install --locked --path crates/visaparse
+bun run --cwd crates/visaparse/web verify
+bun run --cwd crates/visaparse/web build
 ```

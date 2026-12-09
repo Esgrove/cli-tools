@@ -31,5 +31,8 @@
 /.venv
 __pycache__/
 
+# Bun / Node dependencies for embedded web assets
+node_modules/
+
 # Raw NTFS captures hold real file names, only the sanitized fixtures are committed
 /crates/filefind-daemon/tests/fixtures/capture/captures/
