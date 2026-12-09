@@ -923,6 +923,7 @@ dependencies = [
  "cli-tools-common",
  "cli-tools-version",
  "console",
+ "dirs",
  "dunce",
  "indicatif",
  "jiff",

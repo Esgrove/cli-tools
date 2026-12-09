@@ -26,6 +26,8 @@
 
 #![cfg_attr(test, allow(clippy::panic_in_result_fn))]
 
+pub mod clean;
+
 mod builtin;
 mod cli;
 mod condition;

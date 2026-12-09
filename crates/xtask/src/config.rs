@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::clean::RepoCleanConfig;
 use crate::condition::{BUILTIN_CONDITIONS, Condition};
 
 /// Default task file name searched for in the current directory and its parents.
@@ -39,7 +40,7 @@ pub const RESERVED_LONG_FLAGS: &[&str] = &[
 const PLATFORMS: &[&str] = &["macos", "linux", "windows", "unix"];
 
 /// Names of the subcommands, which cannot be used as task IDs or group names.
-const SUBCOMMANDS: &[&str] = &["completion", "list"];
+const SUBCOMMANDS: &[&str] = &["clean", "completion", "list"];
 
 /// Root structure deserialized from `xtask.toml`.
 #[derive(Debug, Default, Deserialize)]
@@ -70,6 +71,9 @@ pub struct TaskFile {
     /// Settings of the built-in Rust tasks merged into the task file of a Rust project.
     #[serde(default)]
     pub rust_preset: RustPresetConfig,
+    /// Settings of the built-in cache checking and cleanup tasks and `xtask clean`.
+    #[serde(default)]
+    pub clean: RepoCleanConfig,
 }
 
 /// The `[settings]` table.
@@ -328,6 +332,7 @@ impl TaskFile {
         }
         self.validate_task_graph()?;
         self.validate_groups()?;
+        self.clean.validate()?;
         Ok(())
     }
 
