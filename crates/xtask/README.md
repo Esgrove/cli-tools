@@ -177,6 +177,65 @@ commit_message = "build: bump version to {version}"
 update_commit_message = "cargo update"
 ```
 
+## Build artifact and cache cleaning
+
+`xtask clean` inspects and removes stale build artifacts and caches across projects and global toolchains.
+It works inside any repository, inside a Cargo workspace without a task file, or outside any repository.
+Every task file also receives the built-in `cache-check` and `cache-clean` groups unless `[clean].enabled = false`,
+and tasks can invoke the `cache-check` and `cache-clean` builtins directly (for example inside an `install` group).
+
+```shell
+# Check and report cache sizes and threshold warnings without deleting anything
+xtask clean -d
+xtask clean --dryrun --quiet
+
+# Delete caches older than 7 days that are at least 100 MB (prompts on TTY unless -f/--force is given)
+xtask clean -a 7 -s 100MB
+xtask clean -f -p ~/Developer
+
+# Run the built-in repository check or clean tasks
+xtask cache-check
+xtask cache-clean
+```
+
+`xtask clean` discovers Rust `target/` directories (including nested workspaces and redirected Cargo targets)
+and out-of-source CMake build directories (`CMakeCache.txt` without `CMakeLists.txt` or `.git` in the same folder),
+and inspects platform-specific global caches when they exist on disk:
+
+- Cross-platform: `go-build` (`$GOCACHE` or OS cache dir), `ccache` (`$CCACHE_DIR` or OS cache dir),
+  and `cargo-registry` (`${CARGO_HOME:-~/.cargo}/registry/cache` and `registry/src`).
+- macOS: `xcode-derived-data`, `xcode-caches`, and `homebrew`.
+- Windows: `scoop` and `winget` (`%LOCALAPPDATA%\Temp\WinGet`, `%TEMP%\WinGet`, and DesktopAppInstaller `LocalCache`).
+- Linux: `homebrew`.
+
+Options layer with precedence `CLI > xtask.toml [clean] > ~/.config/cli-tools.toml [xtask.clean] > defaults`:
+
+```toml
+[clean]
+enabled = true
+days = 7
+min_size = "100MB"
+warn_size = "25GB"
+warn_target_size = "10GB"
+include_global = false
+disable_defaults = ["ccache"]
+skip = ["vendor/sub"]
+# Policy for preserving compiled Rust executables: "none", "extract", or "same_dir"
+keep_executables = "none"
+keep_empty_dir = false
+
+[[clean.paths]]
+name = "Local build cache"
+path = "build/cache"
+days = 3
+# Granularity for age checks and deletion: "whole", "children", or "files"
+granularity = "whole"
+platforms = ["unix"]
+```
+
+User-wide defaults, `scan_roots`, `max_depth`, and custom global
+`[[xtask.clean.paths]]` live under `[xtask.clean]` in `~/.config/cli-tools.toml`.
+
 ## Task file
 
 ```toml
@@ -449,7 +508,10 @@ so plain `xtask` works in the project as well.
 ## Library layout
 
 - `lib.rs` - The `Runner` builder and the public API
-- `preset/mod.rs` - Finding the Rust project and merging the built-in tasks into the task file
+- `clean/` - Build artifact and cache cleaning
+  (`config.rs`, `defaults.rs`, `detectors.rs`, `scanner.rs`, `report.rs`, and `executor.rs`)
+- `preset/mod.rs` - Finding the Rust project and merging the built-in Rust and clean tasks into the task file
+- `preset/clean.rs` - The universal `cache-check` and `cache-clean` groups and builtins
 - `preset/rust.rs` - The built-in Rust task groups, flags, and tasks, each run by a builtin of the same name
 - `preset/rust_actions.rs` - What the built-in Rust tasks run,
   from the cargo steps to the version bump, the dependency upgrade, and their commits

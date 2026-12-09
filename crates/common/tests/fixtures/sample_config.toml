@@ -159,3 +159,23 @@ color = "auto"
 jobs = 4
 tail_lines = 3
 fail_fast = false
+
+[xtask.clean]
+days = 7
+min_size = "100MB"
+warn_size = "25GB"
+warn_target_size = "10GB"
+scope = "all"
+scan_roots = ["~/Developer"]
+max_depth = 6
+skip = ["~/Downloads"]
+disable_defaults = ["ccache"]
+keep_executables = "none"
+keep_empty_dir = false
+
+[[xtask.clean.paths]]
+name = "npm cache"
+path = "~/.npm"
+days = 14
+granularity = "files"
+platforms = ["unix"]
