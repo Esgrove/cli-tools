@@ -25,7 +25,7 @@ tasks = ["cargo-fmt", "rsorder", "python-checks", "cargo-clippy", "cargo-nextest
 
 [groups.install]
 help = "Build every binary in one release build and copy them to the Cargo bin directory"
-tasks = ["cargo-build-release", "copy-binaries", "shell-completions"]
+tasks = ["cargo-build-release", "copy-binaries", "shell-completions", "cache-check"]
 
 # The built-in bump group, extended with the fuzz lock file, which records the versions of the workspace crates.
 [groups.bump]
@@ -151,8 +151,17 @@ label = "Shell completions"
 deps = ["copy-binaries"]
 command = ["bash", "completions.sh", "--silent"]
 
+[tasks.cache-check]
+label = "Check build cache sizes"
+after = ["cargo-build-release"]
+builtin = "cache-check"
+
 [rust_preset]
 commit_message = "build: bump version to {version}"
+
+[clean]
+warn_size = "25GB"
+warn_target_size = "15GB"
 
 # The fuzz crate is its own workspace, so the built-in bump leaves its lock file alone.
 # Updating only the workspace packages refreshes their versions and keeps every other dependency locked.
