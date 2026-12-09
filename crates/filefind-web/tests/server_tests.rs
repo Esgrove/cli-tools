@@ -1,7 +1,9 @@
 //! End-to-end HTTP integration tests for the `filefind-web` server.
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use filefind_common::{FileEntry, IndexedVolume, MemoryIndex, VolumeType};
 use filefind_web::{
@@ -10,10 +12,56 @@ use filefind_web::{
 };
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+struct CountingToggleControl {
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    poll_count: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 struct PausedControl {
     database: Arc<filefind_common::Database>,
     memory_index: Arc<RwLock<MemoryIndex>>,
+}
+
+impl filefind_web::DaemonControl for CountingToggleControl {
+    fn get_status(&self) -> filefind_common::DaemonStatus {
+        self.poll_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        filefind_common::DaemonStatus {
+            state: filefind_common::DaemonStateInfo::Running,
+            indexed_files: 1,
+            indexed_directories: 0,
+            monitored_volumes: 1,
+            uptime_seconds: 10,
+            is_paused: self.paused.load(std::sync::atomic::Ordering::SeqCst),
+            index_generation: 1,
+            pending_changes: 0,
+        }
+    }
+
+    fn trigger_rescan(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn pause(&self) -> anyhow::Result<()> {
+        self.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn resume(&self) -> anyhow::Result<()> {
+        self.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn trigger_prune(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn drain_pending_queue(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl filefind_web::DaemonControl for PausedControl {
@@ -939,4 +987,112 @@ async fn real_browser_smoke_tests_overview_search_pagination_explorer_and_metric
         String::from_utf8_lossy(&output.stdout),
         stderr
     );
+}
+
+/// Read the next `data:` JSON payload from an open SSE stream.
+async fn next_sse_status_event(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Value {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for SSE event")
+            .expect("failed reading SSE line");
+        assert!(bytes > 0, "SSE stream closed unexpectedly");
+        if let Some(payload) = line.strip_prefix("data:") {
+            return serde_json::from_str(payload.trim()).expect("invalid SSE JSON payload");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sse_publishes_idle_pause_changes_and_stops_polling_after_disconnect() {
+    let paused = Arc::new(AtomicBool::new(false));
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let control = Arc::new(CountingToggleControl {
+        paused: Arc::clone(&paused),
+        poll_count: Arc::clone(&poll_count),
+    });
+
+    let index = Arc::new(RwLock::new(MemoryIndex::new()));
+    let source = Arc::new(WebDataSource::InProcess(InProcessSource::embedded_daemon(
+        index, None, None, control,
+    )));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authority = filefind_web::TrustedAuthority::from_bound_addr(addr, "127.0.0.1");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = filefind_web::AppState::with_authority(source, true, 100, &[], authority)
+        .with_sse_poll_interval(Duration::from_millis(20))
+        .with_shutdown(shutdown_rx);
+    let router = filefind_web::build_router(state);
+
+    let mut shutdown_for_server = shutdown_tx.subscribe();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_for_server.borrow() {
+                    if shutdown_for_server.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+    });
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /api/daemon/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Read HTTP response headers.
+    let mut header_line = String::new();
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(status_line.contains("200 OK"), "unexpected SSE status: {status_line}");
+    loop {
+        header_line.clear();
+        reader.read_line(&mut header_line).await.unwrap();
+        if header_line == "\r\n" || header_line.is_empty() {
+            break;
+        }
+    }
+
+    // 1. Initial event has is_paused = false.
+    let first = next_sse_status_event(&mut reader).await;
+    assert_eq!(first["is_paused"], false);
+
+    // 2. Flip is_paused -> true while state, generation, file count, and pending count remain idle.
+    paused.store(true, Ordering::SeqCst);
+    let second = next_sse_status_event(&mut reader).await;
+    assert_eq!(second["is_paused"], true);
+
+    // 3. Flip is_paused -> false and confirm resume event is also published.
+    paused.store(false, Ordering::SeqCst);
+    let third = next_sse_status_event(&mut reader).await;
+    assert_eq!(third["is_paused"], false);
+
+    // 4. Disconnect the client while the daemon remains completely idle (no further state changes).
+    drop(reader);
+    drop(write_half);
+
+    // Give the SSE task a couple of intervals to detect disconnect and exit cleanly.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let polls_after_disconnect = poll_count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let polls_later = poll_count.load(Ordering::SeqCst);
+    assert_eq!(
+        polls_later, polls_after_disconnect,
+        "SSE task must stop polling promptly once an idle subscriber disconnects"
+    );
+
+    let _ = shutdown_tx.send(true);
+    server_task.await.unwrap();
 }

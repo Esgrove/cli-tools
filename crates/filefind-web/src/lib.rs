@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use filefind_common::{PathMapping, WebConfig};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub use crate::actions::{FileActionItemResult, FileActionReport, IndexSyncStatus};
@@ -156,20 +156,23 @@ pub async fn start_web_server(source: Arc<WebDataSource>, options: WebServerOpti
     let listener = bind_listener(&options).await?;
     let bound_addr = listener.local_addr().context("Failed to read bound socket address")?;
     let authority = TrustedAuthority::from_bound_addr(bound_addr, &options.host);
+    let (sse_shutdown_tx, sse_shutdown_rx) = watch::channel(false);
     let state = AppState::with_authority(
         source,
         options.allow_mutations,
         options.default_page_size,
         &options.path_mappings,
         authority,
-    );
+    )
+    .with_shutdown(sse_shutdown_rx);
     let router = build_router(state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let join_handle = tokio::spawn(async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(async {
+            .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
+                let _ = sse_shutdown_tx.send(true);
             })
             .await
             .context("filefind-web HTTP server exited with an error")
@@ -202,18 +205,23 @@ where
     let bound_addr = listener.local_addr().context("Failed to read bound socket address")?;
     let url = format_server_url(bound_addr);
     let authority = TrustedAuthority::from_bound_addr(bound_addr, &options.host);
+    let (sse_shutdown_tx, sse_shutdown_rx) = watch::channel(false);
     let state = AppState::with_authority(
         source,
         options.allow_mutations,
         options.default_page_size,
         &options.path_mappings,
         authority,
-    );
+    )
+    .with_shutdown(sse_shutdown_rx);
     let router = build_router(state);
     on_ready(&url);
 
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = sse_shutdown_tx.send(true);
+        })
         .await
         .context("filefind-web HTTP server exited with an error")
 }
