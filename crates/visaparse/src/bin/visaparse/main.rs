@@ -14,9 +14,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 use cli_tools_visaparse::{
-    ReconciliationWarning, VisaDatabase, VisaItem, compute_statistics, discover_xml_files, format_cents_finnish,
-    format_cents_grouped_euro, parse_statement_file, resolve_report_paths, write_html_report, write_to_csv,
-    write_to_excel,
+    ReconciliationWarning, VisaDatabase, VisaItem, compute_statistics, deduplicate_statements, discover_xml_files,
+    format_cents_finnish, format_cents_grouped_euro, parse_statement_file, parse_statement_files, resolve_report_paths,
+    write_html_report, write_to_csv, write_to_excel,
 };
 use colored::Colorize;
 
@@ -257,8 +257,7 @@ fn run_default_parse(config: &Config) -> Result<()> {
 
     let num_files = files.len();
     let digits = num_files.checked_ilog10().map_or(1, |magnitude| magnitude as usize + 1);
-    let mut items: Vec<VisaItem> = Vec::new();
-    let mut statements_meta = Vec::with_capacity(num_files);
+    let mut parsed_statements = Vec::with_capacity(num_files);
 
     for (index, file) in files.iter().enumerate() {
         print!(
@@ -281,8 +280,15 @@ fn run_default_parse(config: &Config) -> Result<()> {
                     println!("  {item}");
                 }
             }
-            items.extend(statement.items);
         }
+        parsed_statements.push(statement);
+    }
+
+    let deduplicated = deduplicate_statements(parsed_statements);
+    let mut items: Vec<VisaItem> = Vec::new();
+    let mut statements_meta = Vec::with_capacity(deduplicated.statements.len());
+    for statement in deduplicated.statements {
+        items.extend(statement.items);
         statements_meta.push(statement.metadata);
     }
 
@@ -290,18 +296,22 @@ fn run_default_parse(config: &Config) -> Result<()> {
     println!(
         "Found {} items from {}",
         items.len(),
-        if num_files > 1 {
-            format!("{num_files} files")
-        } else {
+        if statements_meta.len() == 1 {
             "1 file".to_string()
+        } else {
+            format!("{} files", statements_meta.len())
         }
     );
 
-    let extra_warnings = if config.no_db {
-        Vec::new()
-    } else {
-        sync_statements_to_default_db(&files, &config.rules, config.verbose)?
-    };
+    let mut extra_warnings = deduplicated.duplicate_warnings;
+    if !config.no_db && !config.print {
+        let sync_warnings = sync_statements_to_default_db(&files, &config.rules, config.verbose)?;
+        for warning in sync_warnings {
+            if !extra_warnings.contains(&warning) {
+                extra_warnings.push(warning);
+            }
+        }
+    }
 
     let stats = compute_statistics(&items, &statements_meta, &config.rules, &extra_warnings);
     let render_options = TerminalRenderOptions {
@@ -313,31 +323,41 @@ fn run_default_parse(config: &Config) -> Result<()> {
     render_statistics(&mut io::stdout().lock(), &stats, render_options)?;
 
     if !config.print {
-        let paths = resolve_report_paths(&config.output_path);
-        let output_is_html = config
-            .output_path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
-        let write_html = config.html || output_is_html;
-
-        println!("{}", format!("Writing data to CSV:   {}", paths.csv.display()).green());
-        write_to_csv(&items, &paths.csv)?;
-        if items.is_empty() {
-            remove_if_exists(&paths.excel)?;
-        } else {
-            println!(
-                "{}",
-                format!("Writing data to Excel: {}", paths.excel.display()).green()
-            );
-            write_to_excel(&items, &stats, &config.rules.filter_prefixes, &paths.excel)?;
-        }
-        if write_html {
-            let title = report_title(&stats);
-            println!("{}", format!("Writing HTML report:   {}", paths.html.display()).green());
-            write_html_report(&items, &stats, &config.rules, &title, &paths.html)?;
-        }
+        write_default_reports(config, &items, &stats)?;
     }
 
+    Ok(())
+}
+
+/// Write CSV, Excel, and optional HTML reports for the default parse workflow.
+fn write_default_reports(
+    config: &Config,
+    items: &[VisaItem],
+    stats: &cli_tools_visaparse::VisaStatistics,
+) -> Result<()> {
+    let paths = resolve_report_paths(&config.output_path);
+    let output_is_html = config
+        .output_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    let write_html = config.html || output_is_html;
+
+    println!("{}", format!("Writing data to CSV:   {}", paths.csv.display()).green());
+    write_to_csv(items, &paths.csv)?;
+    if items.is_empty() {
+        remove_if_exists(&paths.excel)?;
+    } else {
+        println!(
+            "{}",
+            format!("Writing data to Excel: {}", paths.excel.display()).green()
+        );
+        write_to_excel(items, stats, &config.rules.filter_prefixes, &paths.excel)?;
+    }
+    if write_html {
+        let title = report_title(stats);
+        println!("{}", format!("Writing HTML report:   {}", paths.html.display()).green());
+        write_html_report(items, stats, &config.rules, &title, &paths.html)?;
+    }
     Ok(())
 }
 
@@ -459,16 +479,17 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         args.filter.merchant.as_deref(),
     )?;
 
-    let (items, statements) = if let Some(ref input_arg) = args.path {
+    let (items, statements, extra_warnings) = if let Some(ref input_arg) = args.path {
         let input_path = cli_tools_common::resolve_input_path(Some(input_arg.as_path()))?;
         let (_root, files) = discover_xml_files(&input_path)?;
         if files.is_empty() {
             bail!("{}", "No XML files to parse".red());
         }
+        let parsed = parse_statement_files(&files, &rules)?;
+        let deduplicated = deduplicate_statements(parsed);
         let mut parsed_items = Vec::new();
-        let mut parsed_statements = Vec::with_capacity(files.len());
-        for file in &files {
-            let statement = parse_statement_file(file, &rules)?;
+        let mut parsed_statements = Vec::with_capacity(deduplicated.statements.len());
+        for statement in deduplicated.statements {
             parsed_items.extend(statement.items.into_iter().filter(|item| filter.matches_item(item)));
             if filter.matches_year_month(
                 statement.metadata.statement_month.year,
@@ -478,7 +499,7 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
             }
         }
         parsed_items.sort_unstable();
-        (parsed_items, parsed_statements)
+        (parsed_items, parsed_statements, deduplicated.duplicate_warnings)
     } else {
         if let Some(pending) = VisaDatabase::pending_migration_default()? {
             bail!("{}", pending.format_message("visaparse", "visaparse migrate"));
@@ -489,10 +510,11 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         (
             database.query_items(&filter, &rules)?,
             database.query_statements(&filter)?,
+            Vec::new(),
         )
     };
 
-    let stats = compute_statistics(&items, &statements, &rules, &[]);
+    let stats = compute_statistics(&items, &statements, &rules, &extra_warnings);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&stats)?);
         return Ok(());

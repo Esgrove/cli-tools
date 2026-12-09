@@ -27,6 +27,15 @@ static RE_TRAILING_SUM: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Failed to create regex pattern for trailing sum")
 });
 
+/// Result of deduplicating parsed statements by their BLAKE3 `content_hash`.
+#[derive(Debug, Clone, Default)]
+pub struct DeduplicatedStatements {
+    /// Unique statements kept in first-seen order.
+    pub statements: Vec<ParsedStatement>,
+    /// Duplicate statement diagnostics for skipped files whose `content_hash` matched an earlier file.
+    pub duplicate_warnings: Vec<ReconciliationWarning>,
+}
+
 /// Intermediate parsed transaction before its calendar year is resolved.
 #[derive(Debug)]
 struct RawParsedItem {
@@ -127,6 +136,37 @@ pub fn parse_statement_file(file: &Path, rules: &ProcessingRules) -> Result<Pars
 /// Returns an error if any file fails to parse.
 pub fn parse_statement_files(files: &[PathBuf], rules: &ProcessingRules) -> Result<Vec<ParsedStatement>> {
     files.iter().map(|file| parse_statement_file(file, rules)).collect()
+}
+
+/// Deduplicate parsed statements by `content_hash`, preserving first-seen order and duplicate diagnostics.
+///
+/// Legitimate repeated transactions within a single statement remain intact.
+/// Only duplicate statement files sharing an identical `content_hash` are skipped.
+#[must_use]
+pub fn deduplicate_statements(parsed: Vec<ParsedStatement>) -> DeduplicatedStatements {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut unique = Vec::with_capacity(parsed.len());
+    let mut duplicate_warnings = Vec::new();
+
+    for statement in parsed {
+        let hash = statement.metadata.content_hash.clone();
+        let source_path = statement.metadata.source_path.to_string_lossy().into_owned();
+        if let Some(existing_path) = seen.get(&hash) {
+            duplicate_warnings.push(ReconciliationWarning::DuplicateStatement {
+                source_path,
+                existing_path: existing_path.clone(),
+                content_hash: hash,
+            });
+        } else {
+            seen.insert(hash, source_path);
+            unique.push(statement);
+        }
+    }
+
+    DeduplicatedStatements {
+        statements: unique,
+        duplicate_warnings,
+    }
 }
 
 /// Convert raw statement transaction lines into `VisaItem` records using the statement month and rules.
@@ -582,5 +622,46 @@ mod test_reconciliation_and_parsing {
         let prefixes = vec!["WOLT".to_string()];
         let names: Vec<&str> = dj_items(&items, &prefixes).map(|item| item.name.as_str()).collect();
         assert_eq!(names, vec!["BEATPORT", "PAYPAL WOLT"]);
+    }
+
+    #[test]
+    fn deduplicates_identical_statement_files_while_preserving_repeated_items_within_one_statement() {
+        let tree = TempTree::new();
+        let sample_bytes = std::fs::read(fixture_directory().join("visa_sample.xml")).unwrap();
+        let copy_one = tree.file_with("a/sample.xml", &sample_bytes);
+        let copy_two = tree.file_with("b/sample_copy.xml", &sample_bytes);
+
+        let repeated_within_one = tree.file_with(
+            "c/repeated_rows.xml",
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<Finvoice>\n",
+                "  <InvoiceDetails>\n",
+                "    <InvoicingPeriodEndDate Format=\"CCYYMMDD\">20240331</InvoicingPeriodEndDate>\n",
+                "    <InvoiceTotalVatIncludedAmount AmountCurrencyIdentifier=\"EUR\">10,00</InvoiceTotalVatIncludedAmount>\n",
+                "  </InvoiceDetails>\n",
+                "  <SpecificationDetails>\n",
+                "    <SpecificationFreeText>05.03. Osto COFFEE SHOP  5,00</SpecificationFreeText>\n",
+                "    <SpecificationFreeText>05.03. Osto COFFEE SHOP  5,00</SpecificationFreeText>\n",
+                "  </SpecificationDetails>\n",
+                "</Finvoice>\n",
+            ),
+        );
+
+        let rules = ProcessingRules::default();
+        let parsed = parse_statement_files(&[copy_one, copy_two, repeated_within_one], &rules).unwrap();
+        let dedup = deduplicate_statements(parsed);
+
+        assert_eq!(dedup.statements.len(), 2);
+        assert_eq!(dedup.duplicate_warnings.len(), 1);
+        assert!(matches!(
+            dedup.duplicate_warnings[0],
+            ReconciliationWarning::DuplicateStatement { .. }
+        ));
+        assert_eq!(dedup.statements[0].items.len(), 8);
+        assert_eq!(dedup.statements[0].metadata.parsed_total_cents, 26_183);
+        // Legitimate duplicate rows within one statement are both preserved.
+        assert_eq!(dedup.statements[1].items.len(), 2);
+        assert_eq!(dedup.statements[1].metadata.parsed_total_cents, 1_000);
     }
 }
