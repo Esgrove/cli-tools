@@ -531,7 +531,12 @@ fn ensure_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
                         .open_table(VISA_HASH_INDEX_TABLE)
                         .context("Failed to create visa_hash_index table")?;
 
-                    for legacy_path in legacy_paths {
+                    let authoritative = cli_tools_db::legacy_sqlite::select_authoritative_legacy_sources(
+                        legacy_paths,
+                        COMPONENT_NAME,
+                        &["visa_statements", "visa_items"],
+                    )?;
+                    for legacy_path in &authoritative {
                         import_legacy_sqlite_file(legacy_path, &mut statements, &mut hash_index)?;
                     }
                 }
