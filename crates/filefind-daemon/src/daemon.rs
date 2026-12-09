@@ -235,7 +235,7 @@ impl Daemon {
         }
 
         debug!("Opening database: {}", database_path.display());
-        let database = Database::open(&database_path).context("Failed to open database")?;
+        let database = Database::open_as_daemon_owner(&database_path).context("Failed to open database")?;
 
         self.database = Some(database);
 

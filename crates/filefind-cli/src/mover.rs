@@ -284,8 +284,7 @@ pub fn move_files(
     })
     .context("Failed to set Ctrl+C handler (it may already be registered)")?;
 
-    // Without the shared lock database, moves still work, just without coordinating with other tools.
-    let lock_store = ActiveLockStore::open_default("filefind").ok();
+    let lock_store = ActiveLockStore::open_default_optional("filefind")?;
     let context = MoveContext {
         destination: &destination,
         force_overwrite,

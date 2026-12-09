@@ -264,6 +264,9 @@ impl ScanCache {
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
         let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
+        if !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+            cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
+        }
         let database = store::open_at(&resolved.destination)?;
         #[cfg(feature = "legacy-sqlite-import")]
         let legacy_paths = resolved.legacy_sources;
@@ -850,6 +853,7 @@ pub fn ensure_schema(database: &Database, legacy_db_paths: &[PathBuf]) -> Result
             if current_version < 1 {
                 #[cfg(feature = "legacy-sqlite-import")]
                 {
+                    cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_db_paths)?;
                     let mut scanned = write_txn
                         .open_table(SCANNED_FILES_TABLE)
                         .context("Failed to create scanned_files table")?;

@@ -134,14 +134,18 @@ impl Database {
     /// Open or create a database at the specified path.
     ///
     /// # Errors
-    /// Returns an error if the database cannot be opened or initialized.
+    /// Returns an error if the database cannot be opened or initialized,
+    /// or if migrating a legacy `SQLite` index while a legacy daemon is running.
     pub fn open(path: &Path) -> Result<Self> {
-        let resolved = Self::resolve_paths(path)?;
-        let database = store::open_at(&resolved.destination)
-            .with_context(|| format!("Failed to open database: {}", resolved.destination.display()))?;
-        schema::initialize_schema(&database, &resolved.legacy_sources)?;
-        debug!("Database schema initialized");
-        Ok(Self { database })
+        Self::open_internal(path, true)
+    }
+
+    /// Open or create a database at the specified path after the caller has already claimed the daemon IPC endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened or initialized.
+    pub fn open_as_daemon_owner(path: &Path) -> Result<Self> {
+        Self::open_internal(path, false)
     }
 
     /// Open an in-memory database (useful for testing).
@@ -152,6 +156,25 @@ impl Database {
         let database = store::open_in_memory().context("Failed to open in-memory database")?;
         schema::initialize_schema(&database, &[])?;
         debug!("In-memory database schema initialized");
+        Ok(Self { database })
+    }
+
+    /// Open or create a database at `path`, optionally checking for a running legacy daemon before migration.
+    fn open_internal(path: &Path, check_running_legacy_daemon: bool) -> Result<Self> {
+        let resolved = Self::resolve_paths(path)?;
+        if check_running_legacy_daemon && !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+            schema::ensure_no_running_legacy_daemon(&resolved.destination, &resolved.legacy_sources)?;
+        }
+        let database = store::open_at(&resolved.destination)
+            .with_context(|| format!("Failed to open database: {}", resolved.destination.display()))?;
+        if check_running_legacy_daemon
+            && !resolved.legacy_sources.is_empty()
+            && store::current_component_version(&database, INDEX_SCHEMA_COMPONENT)? < 1
+        {
+            schema::ensure_no_running_legacy_daemon(&resolved.destination, &resolved.legacy_sources)?;
+        }
+        schema::initialize_schema(&database, &resolved.legacy_sources)?;
+        debug!("Database schema initialized");
         Ok(Self { database })
     }
 

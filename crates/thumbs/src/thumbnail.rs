@@ -150,6 +150,11 @@ impl ThumbnailCreator {
             .bold()
         );
 
+        let lock_store = if self.config.dryrun {
+            None
+        } else {
+            ActiveLockStore::open_default_optional("thumbs")?
+        };
         let mut cache = if self.config.no_cache {
             None
         } else {
@@ -159,11 +164,6 @@ impl ThumbnailCreator {
             .as_ref()
             .and_then(|scan_cache| scan_cache.get_all().ok())
             .unwrap_or_default();
-        let lock_store = if self.config.dryrun {
-            None
-        } else {
-            ActiveLockStore::open_default("thumbs").ok()
-        };
 
         let total_count = video_files.len();
         let progress_width = total_count.to_string().len();

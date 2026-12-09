@@ -652,7 +652,7 @@ fn apply_actions_with(
     let lock_store = if cfg!(test) {
         None
     } else {
-        ActiveLockStore::open_default("dupefind").ok()
+        ActiveLockStore::open_default_optional("dupefind")?
     };
     let mut scan_cache = if cfg!(test) {
         None

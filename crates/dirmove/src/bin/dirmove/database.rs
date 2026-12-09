@@ -63,6 +63,9 @@ impl Database {
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
         let resolved = store::resolve_unified_database_paths(path, &[LEGACY_DIRMOVE_DB])?;
+        if !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+            cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
+        }
         let database = store::open_at(&resolved.destination)?;
         ensure_schema(&database, &resolved.legacy_sources)?;
         Ok(Self {
@@ -396,6 +399,7 @@ fn ensure_schema(database: &RedbDatabase, legacy_paths: &[PathBuf]) -> Result<()
         SCHEMA_VERSION,
         |write_txn, current_version| {
             if current_version < 1 {
+                cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_paths)?;
                 let mut table = write_txn
                     .open_table(DIRECTORY_NAMES_TABLE)
                     .context("Failed to create directory_names table")?;

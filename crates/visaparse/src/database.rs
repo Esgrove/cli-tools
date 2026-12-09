@@ -128,6 +128,9 @@ impl VisaDatabase {
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(path: &Path) -> Result<Self> {
         let resolved = store::resolve_unified_database_paths(path, &[])?;
+        if !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+            cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
+        }
         let database = store::open_at(&resolved.destination)?;
         #[cfg(feature = "legacy-sqlite-import")]
         let legacy_paths = resolved.legacy_sources;
@@ -520,6 +523,7 @@ fn ensure_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
             if current_version < 1 {
                 #[cfg(feature = "legacy-sqlite-import")]
                 {
+                    cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_paths)?;
                     let mut statements = write_txn
                         .open_table(VISA_STATEMENTS_TABLE)
                         .context("Failed to create visa_statements table")?;
