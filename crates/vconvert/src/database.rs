@@ -9,39 +9,27 @@ use std::cmp::Reverse;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-#[cfg(feature = "legacy-sqlite-import")]
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-#[cfg(feature = "legacy-sqlite-import")]
+#[cfg(all(test, feature = "legacy-sqlite-import"))]
 use cli_tools_db::legacy_sqlite;
 use cli_tools_db::store;
+#[cfg(test)]
+use cli_tools_media::scan_cache::PENDING_SCHEMA_VERSION;
+pub use cli_tools_media::scan_cache::PendingAction;
 use cli_tools_media::scan_cache::{
-    PENDING_FILES_TABLE, ensure_schema as ensure_media_cache_schema, mount_root_is_available,
+    LEGACY_VCONVERT_DB, PENDING_COMPONENT, PENDING_FILES_TABLE, PENDING_META_TABLE, StoredPendingFile,
+    allocate_next_id, decode_pending, encode_pending, ensure_pending_files_schema,
+    ensure_schema as ensure_media_cache_schema, mount_root_is_available,
 };
 use rayon::prelude::*;
-use redb::{
-    Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
-};
-use serde::{Deserialize, Serialize};
+use redb::{Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable};
 
 use crate::bitrate_limit::{MinimumBitrate, equivalent_height};
 use crate::options::SortOrder;
 use crate::types::VideoInfo;
-
-/// Schema migration component name for `pending_files`.
-const PENDING_COMPONENT: &str = "vconvert_pending";
-/// Current schema version for `pending_files`.
-const PENDING_SCHEMA_VERSION: u64 = 1;
-/// Legacy database filename imported on first migration into `cli-tools.redb`.
-const LEGACY_VCONVERT_DB: &str = "vconvert.db";
-
-/// Metadata table storing monotonic counters for `pending_files`.
-const PENDING_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("vconvert_pending_meta");
-/// Metadata key for the next generated pending file ID.
-const NEXT_ID_KEY: &str = "next_id";
 
 /// Database wrapper for pending file and shared scan cache operations on `cli-tools.redb`.
 pub struct Database {
@@ -166,40 +154,6 @@ struct PreparedPendingEntry<'a> {
     modified_time: Option<i64>,
     modified_time_ns: i64,
     disk_size_bytes: Option<u64>,
-}
-
-/// Persisted `postcard` representation of one `pending_files` entry (keyed by `full_path`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredPendingFile {
-    id: i64,
-    extension: String,
-    codec: String,
-    bitrate_kbps: u64,
-    size_bytes: u64,
-    duration: f64,
-    width: u32,
-    height: u32,
-    frames_per_second: f64,
-    bit_depth: u8,
-    action: PendingAction,
-    movie_mode: bool,
-    claimed_by: Option<String>,
-    claimed_at: Option<i64>,
-    created_time: i64,
-    modified_time: Option<i64>,
-    modified_time_ns: i64,
-    disk_size_bytes: Option<u64>,
-}
-
-/// Action type for a pending file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PendingAction {
-    /// File needs full conversion to HEVC.
-    Convert,
-    /// File is already HEVC but needs remuxing to MP4 container.
-    Remux,
-    /// File needs external subtitle sidecars muxed into the movie container.
-    SubtitleMux,
 }
 
 /// State of a pending file on disk compared with the size and modification time recorded at its scan.
@@ -920,45 +874,7 @@ impl Database {
     fn initialize_with_legacy(&self, legacy_paths: &[PathBuf]) -> Result<()> {
         let database = self.require_writable()?;
         ensure_media_cache_schema(database, legacy_paths)?;
-
-        store::migrate_component(
-            database,
-            PENDING_COMPONENT,
-            PENDING_SCHEMA_VERSION,
-            |write_txn, current_version| {
-                if current_version < 1 {
-                    #[cfg(feature = "legacy-sqlite-import")]
-                    {
-                        cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_paths)?;
-                        let mut pending = write_txn
-                            .open_table(PENDING_FILES_TABLE)
-                            .context("Failed to create pending_files table")?;
-                        let mut meta = write_txn
-                            .open_table(PENDING_META_TABLE)
-                            .context("Failed to create vconvert_pending_meta table")?;
-                        let authoritative = legacy_sqlite::select_authoritative_legacy_sources(
-                            legacy_paths,
-                            PENDING_COMPONENT,
-                            &["pending_files"],
-                        )?;
-                        for legacy_path in &authoritative {
-                            import_legacy_pending_files(legacy_path, &mut pending, &mut meta)?;
-                        }
-                    }
-                    #[cfg(not(feature = "legacy-sqlite-import"))]
-                    {
-                        let _ = legacy_paths;
-                        let _ = write_txn
-                            .open_table(PENDING_FILES_TABLE)
-                            .context("Failed to create pending_files table")?;
-                        let _ = write_txn
-                            .open_table(PENDING_META_TABLE)
-                            .context("Failed to create vconvert_pending_meta table")?;
-                    }
-                }
-                Ok(())
-            },
-        )
+        ensure_pending_files_schema(database, legacy_paths)
     }
 
     #[cfg(test)]
@@ -1061,61 +977,12 @@ impl std::fmt::Display for ExtensionStats {
     }
 }
 
-impl PendingAction {
-    /// Parse action from string.
-    #[cfg(any(feature = "legacy-sqlite-import", test))]
-    fn from_str(value: &str) -> Self {
-        match value {
-            "remux" => Self::Remux,
-            "subtitle_mux" => Self::SubtitleMux,
-            // Default to Convert for unknown values
-            _ => Self::Convert,
-        }
-    }
-
-    /// Convert action to string for database storage.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Convert => "convert",
-            Self::Remux => "remux",
-            Self::SubtitleMux => "subtitle_mux",
-        }
-    }
-}
-
-impl std::fmt::Display for PendingAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
-
 /// File modification time in signed nanoseconds relative to the Unix epoch, or `0` if unavailable.
 pub(crate) fn file_modified_time_ns(path: &Path) -> i64 {
     std::fs::metadata(path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .map_or(0, system_time_to_unix_nanos)
-}
-
-/// Encode a [`StoredPendingFile`] with `postcard`.
-fn encode_pending(record: &StoredPendingFile) -> Result<Vec<u8>> {
-    postcard::to_stdvec(record).context("Failed to serialize pending file record")
-}
-
-/// Decode a [`StoredPendingFile`] from `postcard` bytes.
-fn decode_pending(bytes: &[u8]) -> Result<StoredPendingFile> {
-    postcard::from_bytes(bytes).context("Failed to deserialize pending file record")
-}
-
-/// Allocate the next monotonic ID from `vconvert_pending_meta`.
-fn allocate_next_id(meta: &mut redb::Table<'_, &str, u64>) -> Result<i64> {
-    let next = meta
-        .get(NEXT_ID_KEY)
-        .context("Failed to read next pending ID")?
-        .map_or(1u64, |guard| guard.value());
-    meta.insert(NEXT_ID_KEY, next.saturating_add(1))
-        .context("Failed to advance next pending ID")?;
-    Ok(i64::try_from(next).unwrap_or(i64::MAX))
 }
 
 /// Insert or update a single pending file inside open write tables, preserving its ID and claim if present.
@@ -1325,98 +1192,6 @@ fn sort_pending_files(files: &mut [PendingFile], sort: Option<SortOrder>) {
             files.sort_by(|left, right| left.full_path.to_string_lossy().cmp(&right.full_path.to_string_lossy()));
         }
     }
-}
-
-/// Copy `pending_files` rows from a legacy `SQLite` database file into `redb` during initial migration.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_pending_files(
-    legacy_path: &Path,
-    pending_table: &mut redb::Table<'_, &str, &[u8]>,
-    meta_table: &mut redb::Table<'_, &str, u64>,
-) -> Result<()> {
-    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
-        return Ok(());
-    };
-    if !legacy_sqlite::table_exists(&connection, "pending_files")? {
-        return Ok(());
-    }
-
-    let has_bit_depth = legacy_sqlite::column_exists(&connection, "pending_files", "bit_depth")?;
-    let has_mtime_ns = legacy_sqlite::column_exists(&connection, "pending_files", "modified_time_ns")?;
-    let has_disk_size = legacy_sqlite::column_exists(&connection, "pending_files", "disk_size_bytes")?;
-    let has_movie_mode = legacy_sqlite::column_exists(&connection, "pending_files", "movie_mode")?;
-    let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
-    let mtime_ns_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
-    let disk_size_expr = if has_disk_size { "disk_size_bytes" } else { "NULL" };
-    let movie_mode_expr = if has_movie_mode {
-        "movie_mode"
-    } else {
-        "CASE WHEN action = 'subtitle_mux' THEN 1 ELSE 0 END"
-    };
-
-    let sql = format!(
-        "SELECT full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                frames_per_second, {bit_depth_expr}, action, {movie_mode_expr},
-                created_time, modified_time, {mtime_ns_expr}, {disk_size_expr}
-         FROM pending_files
-         WHERE frames_per_second >= 1.0 AND frames_per_second <= 240.0"
-    );
-    let mut statement = connection.prepare(&sql).with_context(|| {
-        format!(
-            "Failed to prepare legacy pending_files query on {}",
-            legacy_path.display()
-        )
-    })?;
-    let rows = statement
-        .query_map([], |row| {
-            let action_str: String = row.get(10)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                StoredPendingFile {
-                    id: 0,
-                    extension: row.get(1)?,
-                    codec: row.get(2)?,
-                    bitrate_kbps: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    size_bytes: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    duration: row.get(5)?,
-                    width: u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-                    height: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                    frames_per_second: row.get(8)?,
-                    bit_depth: u8::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
-                    action: PendingAction::from_str(&action_str),
-                    movie_mode: row.get::<_, i64>(11)? != 0,
-                    claimed_by: None,
-                    claimed_at: None,
-                    created_time: row.get(12)?,
-                    modified_time: row.get(13)?,
-                    modified_time_ns: row.get(14)?,
-                    disk_size_bytes: row.get::<_, Option<i64>>(15)?.and_then(|size| u64::try_from(size).ok()),
-                },
-            ))
-        })
-        .with_context(|| format!("Failed to read legacy pending_files from {}", legacy_path.display()))?;
-
-    let mut seen_paths = HashSet::new();
-    for row in rows {
-        let (full_path, mut record) = row.context("Failed to decode legacy pending_files row")?;
-        if !seen_paths.insert(full_path.clone()) {
-            continue;
-        }
-        if pending_table
-            .get(full_path.as_str())
-            .context("Failed to check existing pending file during legacy import")?
-            .is_some()
-        {
-            continue;
-        }
-        record.id = allocate_next_id(meta_table)?;
-        let encoded = encode_pending(&record)?;
-        pending_table
-            .insert(full_path.as_str(), encoded.as_slice())
-            .context("Failed to insert legacy pending file")?;
-    }
-
-    Ok(())
 }
 
 /// Read modified time (seconds and nanoseconds) and disk size in a single `stat()` call.
@@ -1932,10 +1707,10 @@ mod test_database {
 
     #[test]
     fn test_pending_action_from_str() {
-        assert_eq!(PendingAction::from_str("convert"), PendingAction::Convert);
-        assert_eq!(PendingAction::from_str("remux"), PendingAction::Remux);
-        assert_eq!(PendingAction::from_str("subtitle_mux"), PendingAction::SubtitleMux);
-        assert_eq!(PendingAction::from_str("unknown"), PendingAction::Convert);
+        assert_eq!(PendingAction::from_label("convert"), PendingAction::Convert);
+        assert_eq!(PendingAction::from_label("remux"), PendingAction::Remux);
+        assert_eq!(PendingAction::from_label("subtitle_mux"), PendingAction::SubtitleMux);
+        assert_eq!(PendingAction::from_label("unknown"), PendingAction::Convert);
     }
 
     #[test]

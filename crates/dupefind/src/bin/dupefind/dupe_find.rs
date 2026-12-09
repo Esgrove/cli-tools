@@ -313,10 +313,10 @@ impl DupeFind {
         } else {
             ActiveLockStore::open_default_optional("dupefind")?
         };
-        let mut scan_cache = if self.config.dryrun || self.config.no_cache || cfg!(test) {
+        let mut scan_cache = if self.config.dryrun || cfg!(test) {
             None
         } else {
-            ScanCache::open().ok()
+            ScanCache::open_default_optional()?
         };
 
         let mut reservations = TargetReservations::new();

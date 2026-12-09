@@ -5,11 +5,14 @@
 //! Files already probed or hashed by one tool are reused immediately by every other tool
 //! as long as their file size and modification timestamp remain unchanged.
 
+pub mod pending_files;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cli_tools_common::PathChange;
 #[cfg(feature = "legacy-sqlite-import")]
 use cli_tools_db::legacy_sqlite;
 use cli_tools_db::store;
@@ -24,12 +27,15 @@ use crate::Resolution;
 use crate::file_hash::{FileFingerprint, fingerprint_file};
 use crate::video_info::VideoInfo;
 
+pub use self::pending_files::{
+    LEGACY_VCONVERT_DB, NEXT_ID_KEY, PENDING_COMPONENT, PENDING_META_TABLE, PENDING_SCHEMA_VERSION, PendingAction,
+    StoredPendingFile, allocate_next_id, decode_pending, encode_pending, ensure_pending_files_schema,
+};
+
 /// Schema migration component name for the media scan and hash cache.
 const COMPONENT_NAME: &str = "media_cache";
 /// Current schema version for `scanned_files` and `file_hashes` in `redb`.
 const SCHEMA_VERSION: u64 = 1;
-/// Legacy `vconvert` database filename checked during one-time migration.
-const LEGACY_VCONVERT_DB: &str = "vconvert.db";
 
 /// Shared `redb` table mapping file path strings to cached video probe metadata.
 pub const SCANNED_FILES_TABLE: TableDefinition<&str, PostcardValue<ScannedFileRecord>> =
@@ -247,8 +253,8 @@ impl StoredValue for FileHashRecord {
 impl ScanCache {
     /// Open (or create) the shared cache inside the default `cli-tools.redb`.
     ///
-    /// On first initialization, imports any existing `scanned_files`
-    /// and `file_hashes` rows from sibling legacy `cli-tools.db` or `vconvert.db`
+    /// On first initialization, imports any existing `scanned_files`, `file_hashes`,
+    /// and `pending_files` rows from sibling legacy `cli-tools.db` or `vconvert.db`
     /// without modifying the legacy files.
     ///
     /// # Errors
@@ -258,7 +264,24 @@ impl ScanCache {
         Self::open_at(&path)
     }
 
+    /// Open (or create) the shared cache inside the default `cli-tools.redb`,
+    /// returning `Ok(None)` only when the unified database is explicitly disabled.
+    ///
+    /// Propagates real open, format, and quiescent cutover errors instead of hiding them.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened, migrated, or verified.
+    pub fn open_default_optional() -> Result<Option<Self>> {
+        match store::optional_database_path()? {
+            store::OptionalDatabasePath::Path(path) => Self::open_at(&path).map(Some),
+            store::OptionalDatabasePath::Disabled => Ok(None),
+        }
+    }
+
     /// Open (or create) the cache database at a specific path.
+    ///
+    /// Ensures both the shared media cache and `vconvert`'s `pending_files` table are initialized
+    /// and migrated from authoritative legacy `SQLite` sources before returning.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
@@ -273,6 +296,7 @@ impl ScanCache {
         #[cfg(not(feature = "legacy-sqlite-import"))]
         let legacy_paths: Vec<PathBuf> = Vec::new();
         ensure_schema(&database, &legacy_paths)?;
+        ensure_pending_files_schema(&database, &legacy_paths)?;
         Ok(Self {
             backend: CacheBackend::ReadWrite(database),
             db_path: Some(resolved.destination),
@@ -286,6 +310,7 @@ impl ScanCache {
     pub fn open_in_memory() -> Result<Self> {
         let database = store::open_in_memory()?;
         ensure_schema(&database, &[])?;
+        ensure_pending_files_schema(&database, &[])?;
         Ok(Self {
             backend: CacheBackend::ReadWrite(database),
             db_path: None,
@@ -585,6 +610,103 @@ impl ScanCache {
         }
 
         write_txn.commit().context("Failed to commit remove_cached_paths")?;
+        Ok(())
+    }
+
+    /// Reconcile completed file and directory moves and removals across `scanned_files`,
+    /// `file_hashes`, and `pending_files` in a single atomic transaction.
+    ///
+    /// Directory moves rebase all matching descendant keys on component boundaries,
+    /// and directory removals delete all matching descendant keys.
+    ///
+    /// # Errors
+    /// Returns an error if the database is read-only or the transaction fails.
+    pub fn reconcile_path_changes(&mut self, changes: &[PathChange]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+
+        let database = self.require_writable()?;
+        let write_txn = database
+            .begin_write()
+            .context("Failed to begin reconcile_path_changes transaction")?;
+        let has_pending = write_table_exists(&write_txn, PENDING_FILES_TABLE.name())?;
+
+        {
+            let mut scanned = write_txn
+                .open_table(SCANNED_FILES_TABLE)
+                .context("Failed to open scanned_files table")?;
+            let mut hashes = write_txn
+                .open_table(FILE_HASHES_TABLE)
+                .context("Failed to open file_hashes table")?;
+
+            for change in changes {
+                match change {
+                    PathChange::Moved { from, to, is_directory } => {
+                        let (Some(old_str), Some(new_str)) = (from.to_str(), to.to_str()) else {
+                            continue;
+                        };
+                        if old_str == new_str {
+                            continue;
+                        }
+                        if *is_directory {
+                            move_directory_keys_in_table(&mut scanned, old_str, new_str)?;
+                            move_directory_keys_in_table(&mut hashes, old_str, new_str)?;
+                        } else {
+                            move_single_key_in_table(&mut scanned, old_str, new_str)?;
+                            move_single_key_in_table(&mut hashes, old_str, new_str)?;
+                        }
+                    }
+                    PathChange::Removed { path, is_directory } => {
+                        let Some(path_str) = path.to_str() else {
+                            continue;
+                        };
+                        if *is_directory {
+                            remove_directory_keys_in_table(&mut scanned, path_str)?;
+                            remove_directory_keys_in_table(&mut hashes, path_str)?;
+                        } else {
+                            let _ = scanned.remove(path_str).context("Failed to remove scanned entry")?;
+                            let _ = hashes.remove(path_str).context("Failed to remove hash entry")?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_pending {
+            let mut pending = write_txn
+                .open_table(PENDING_FILES_TABLE)
+                .context("Failed to open pending_files table")?;
+            for change in changes {
+                match change {
+                    PathChange::Moved { from, to, is_directory } => {
+                        let (Some(old_str), Some(new_str)) = (from.to_str(), to.to_str()) else {
+                            continue;
+                        };
+                        if old_str == new_str {
+                            continue;
+                        }
+                        if *is_directory {
+                            move_directory_pending_keys(&mut pending, old_str, new_str)?;
+                        } else {
+                            move_single_pending_key(&mut pending, old_str, new_str)?;
+                        }
+                    }
+                    PathChange::Removed { path, is_directory } => {
+                        let Some(path_str) = path.to_str() else {
+                            continue;
+                        };
+                        if *is_directory {
+                            remove_directory_pending_keys(&mut pending, path_str)?;
+                        } else {
+                            let _ = pending.remove(path_str).context("Failed to remove pending entry")?;
+                        }
+                    }
+                }
+            }
+        }
+
+        write_txn.commit().context("Failed to commit reconcile_path_changes")?;
         Ok(())
     }
 
@@ -1011,6 +1133,157 @@ fn import_legacy_sqlite_file(
 fn write_table_exists(write_txn: &WriteTransaction, table_name: &str) -> Result<bool> {
     let tables = write_txn.list_tables().context("Failed to list redb tables")?;
     Ok(tables.into_iter().any(|handle| handle.name() == table_name))
+}
+
+/// Move one key from `old_str` to `new_str` inside a typed `PostcardValue` table.
+fn move_single_key_in_table<T>(
+    table: &mut redb::Table<'_, &str, PostcardValue<T>>,
+    old_str: &str,
+    new_str: &str,
+) -> Result<()>
+where
+    T: StoredValue + Serialize + for<'de> Deserialize<'de>,
+{
+    let _ = table.remove(new_str).context("Failed to clear target cache entry")?;
+    let moved = table
+        .remove(old_str)
+        .context("Failed to remove source cache entry")?
+        .map(|guard| guard.value());
+    if let Some(existing) = moved {
+        table
+            .insert(new_str, &existing)
+            .context("Failed to insert moved cache entry")?;
+    }
+    Ok(())
+}
+
+/// Rebase all descendant keys under `old_dir` to `new_dir` inside a typed `PostcardValue` table.
+fn move_directory_keys_in_table<T>(
+    table: &mut redb::Table<'_, &str, PostcardValue<T>>,
+    old_dir: &str,
+    new_dir: &str,
+) -> Result<()>
+where
+    T: StoredValue + Serialize + for<'de> Deserialize<'de>,
+{
+    let mut moved_entries = Vec::new();
+    for entry in table.iter().context("Failed to iterate cache table")? {
+        let (key, value) = entry.context("Failed to read cache entry")?;
+        if let Some(rebased) = rebase_directory_prefix(key.value(), old_dir, new_dir) {
+            moved_entries.push((key.value().to_owned(), rebased, value.value()));
+        }
+    }
+    for (old_key, _, _) in &moved_entries {
+        let _ = table
+            .remove(old_key.as_str())
+            .context("Failed to remove moved directory cache entry")?;
+    }
+    for (_, new_key, value) in moved_entries {
+        table
+            .insert(new_key.as_str(), &value)
+            .context("Failed to insert rebased directory cache entry")?;
+    }
+    Ok(())
+}
+
+/// Remove all keys at or beneath `directory` inside a typed `PostcardValue` table.
+fn remove_directory_keys_in_table<T>(table: &mut redb::Table<'_, &str, PostcardValue<T>>, directory: &str) -> Result<()>
+where
+    T: StoredValue + Serialize + for<'de> Deserialize<'de>,
+{
+    let mut keys_to_remove = Vec::new();
+    for entry in table.iter().context("Failed to iterate cache table")? {
+        let (key, _) = entry.context("Failed to read cache entry")?;
+        if is_under_directory(key.value(), directory) {
+            keys_to_remove.push(key.value().to_owned());
+        }
+    }
+    for key in keys_to_remove {
+        let _ = table
+            .remove(key.as_str())
+            .context("Failed to remove directory cache entry")?;
+    }
+    Ok(())
+}
+
+/// Move one key from `old_str` to `new_str` inside `pending_files`.
+fn move_single_pending_key(table: &mut redb::Table<'_, &str, &[u8]>, old_str: &str, new_str: &str) -> Result<()> {
+    let _ = table.remove(new_str).context("Failed to clear target pending entry")?;
+    let moved = table
+        .remove(old_str)
+        .context("Failed to remove source pending entry")?
+        .map(|guard| guard.value().to_vec());
+    if let Some(bytes) = moved {
+        table
+            .insert(new_str, bytes.as_slice())
+            .context("Failed to insert moved pending entry")?;
+    }
+    Ok(())
+}
+
+/// Rebase all descendant keys under `old_dir` to `new_dir` inside `pending_files`.
+fn move_directory_pending_keys(table: &mut redb::Table<'_, &str, &[u8]>, old_dir: &str, new_dir: &str) -> Result<()> {
+    let mut moved_entries = Vec::new();
+    for entry in table.iter().context("Failed to iterate pending_files table")? {
+        let (key, value) = entry.context("Failed to read pending_files entry")?;
+        if let Some(rebased) = rebase_directory_prefix(key.value(), old_dir, new_dir) {
+            moved_entries.push((key.value().to_owned(), rebased, value.value().to_vec()));
+        }
+    }
+    for (old_key, _, _) in &moved_entries {
+        let _ = table
+            .remove(old_key.as_str())
+            .context("Failed to remove moved directory pending entry")?;
+    }
+    for (_, new_key, bytes) in moved_entries {
+        table
+            .insert(new_key.as_str(), bytes.as_slice())
+            .context("Failed to insert rebased directory pending entry")?;
+    }
+    Ok(())
+}
+
+/// Remove all keys at or beneath `directory` inside `pending_files`.
+fn remove_directory_pending_keys(table: &mut redb::Table<'_, &str, &[u8]>, directory: &str) -> Result<()> {
+    let mut keys_to_remove = Vec::new();
+    for entry in table.iter().context("Failed to iterate pending_files table")? {
+        let (key, _) = entry.context("Failed to read pending_files entry")?;
+        if is_under_directory(key.value(), directory) {
+            keys_to_remove.push(key.value().to_owned());
+        }
+    }
+    for key in keys_to_remove {
+        let _ = table
+            .remove(key.as_str())
+            .context("Failed to remove directory pending entry")?;
+    }
+    Ok(())
+}
+
+/// Rebase `path_str` from `old_dir` to `new_dir` when it lies beneath `old_dir` on a component boundary.
+fn rebase_directory_prefix(path_str: &str, old_dir: &str, new_dir: &str) -> Option<String> {
+    let old_trimmed = old_dir.trim_end_matches(['/', '\\']);
+    let new_trimmed = new_dir.trim_end_matches(['/', '\\']);
+    if old_trimmed.is_empty() || old_trimmed == new_trimmed {
+        return None;
+    }
+    let rest = path_str.strip_prefix(old_trimmed)?;
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        Some(format!("{new_trimmed}{rest}"))
+    } else {
+        None
+    }
+}
+
+/// Return whether `path_str` equals `directory` or lies beneath it on a component boundary.
+fn is_under_directory(path_str: &str, directory: &str) -> bool {
+    let trimmed = directory.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    path_str
+        .strip_prefix(trimmed)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
 }
 
 /// Collect all string keys from a read-only table.
@@ -1750,5 +2023,93 @@ mod test_scan_cache_mutation_gaps {
         let ro = ScanCache::open_read_only_at(&db_path).unwrap().unwrap();
         assert_eq!(ro.cache_stats().unwrap().scanned_files_count, 1);
         assert!(unix_now_secs() > 1_700_000_000);
+    }
+}
+
+#[cfg(all(test, feature = "legacy-sqlite-import"))]
+mod test_pending_files_reconciliation {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn read_pending_paths(cache: &ScanCache) -> Vec<String> {
+        let read_txn = cache.begin_read().expect("begin read");
+        let table = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)
+            .expect("open pending_files")
+            .expect("pending_files table should exist");
+        let mut keys = Vec::new();
+        for entry in table.iter().expect("iterate pending_files") {
+            let (key, _) = entry.expect("read pending entry");
+            keys.push(key.value().to_owned());
+        }
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn preserves_and_reconciles_legacy_pending_jobs_before_vconvert_runs() {
+        let directory = TempDir::new().unwrap();
+        let legacy_path = directory.path().join(store::LEGACY_DATABASE_FILENAME);
+        let redb_path = directory.path().join(store::DATABASE_FILENAME);
+
+        let connection = Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES ('vconvert_pending', 1);
+                 CREATE TABLE pending_files (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     full_path TEXT NOT NULL UNIQUE,
+                     extension TEXT NOT NULL,
+                     codec TEXT NOT NULL,
+                     bitrate_kbps INTEGER NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     duration REAL NOT NULL,
+                     width INTEGER NOT NULL,
+                     height INTEGER NOT NULL,
+                     frames_per_second REAL NOT NULL,
+                     action TEXT NOT NULL,
+                     created_time INTEGER NOT NULL DEFAULT 0,
+                     modified_time INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO pending_files (
+                     full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, action
+                 ) VALUES
+                     ('/inbox/move_me.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
+                     ('/inbox/delete_me.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
+                     ('/inbox/Show/ep1.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
+                     ('/inbox/Show2/ep2.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
+                     ('/inbox/Trash/bad.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert');",
+            )
+            .unwrap();
+        drop(connection);
+
+        // Opening ScanCache before vconvert runs imports pending_files and reconciles moves & removals.
+        let mut cache = ScanCache::open_at(&redb_path).unwrap();
+        assert_eq!(
+            read_pending_paths(&cache),
+            vec![
+                "/inbox/Show/ep1.mkv",
+                "/inbox/Show2/ep2.mkv",
+                "/inbox/Trash/bad.mkv",
+                "/inbox/delete_me.mkv",
+                "/inbox/move_me.mkv",
+            ]
+        );
+
+        cache
+            .reconcile_path_changes(&[
+                PathChange::moved_file("/inbox/move_me.mkv", "/library/move_me.mkv"),
+                PathChange::removed_file("/inbox/delete_me.mkv"),
+                PathChange::moved_directory("/inbox/Show", "/library/Show"),
+                PathChange::removed_directory("/inbox/Trash"),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            read_pending_paths(&cache),
+            vec!["/inbox/Show2/ep2.mkv", "/library/Show/ep1.mkv", "/library/move_me.mkv",]
+        );
     }
 }
