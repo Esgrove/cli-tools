@@ -7,6 +7,8 @@
 pub mod config;
 pub mod defaults;
 pub mod detectors;
+pub mod executor;
+pub mod report;
 pub mod scanner;
 
 pub use config::{
@@ -15,4 +17,6 @@ pub use config::{
 };
 pub use defaults::{PlatformEnv, default_global_targets, default_global_targets_for};
 pub use detectors::{DiscoveryResult, SkipReason, SkippedTarget, discover_targets, discover_targets_with_env};
+pub use executor::{CleanError, CleanSummary, execute_clean, execute_clean_with};
+pub use report::{format_builtin_check_summary, format_skip_reason, write_execution_summary, write_scan_report};
 pub use scanner::{CacheWarning, ReclaimableEntry, ScanReport, ScannedTarget, scan_targets};
