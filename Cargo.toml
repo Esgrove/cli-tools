@@ -20,6 +20,7 @@ cli-tools-version = { path = "crates/version" }
 filefind-common = { path = "crates/filefind-common" }
 
 anyhow = "1.0.105"
+askama = "0.16.1"
 blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
 jiff = "1.1.1"
 clap = { version = "4.6.10", features = ["derive"] }
