@@ -22,6 +22,45 @@ pub const INDEX_SCHEMA_VERSION: i64 = 2;
 /// The daemon, the CLI, and tools that queue changes all write to the index, so writers wait their turn.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Names and definitions of the indexes on `files` besides the unique `full_path` index.
+///
+/// A clean scan drops them while it rewrites the volumes and recreates them once afterwards,
+/// which is several times faster than updating every index for each inserted row.
+const SECONDARY_FILE_INDEXES: [SecondaryIndex; 6] = [
+    SecondaryIndex {
+        name: "idx_files_name",
+        columns: "name COLLATE NOCASE",
+    },
+    SecondaryIndex {
+        name: "idx_files_volume",
+        columns: "volume_id",
+    },
+    SecondaryIndex {
+        name: "idx_files_parent",
+        columns: "parent_id",
+    },
+    SecondaryIndex {
+        name: "idx_files_is_directory",
+        columns: "is_directory",
+    },
+    SecondaryIndex {
+        name: "idx_files_modified",
+        columns: "modified_time",
+    },
+    SecondaryIndex {
+        name: "idx_files_volume_mft",
+        columns: "volume_id, mft_reference",
+    },
+];
+
+/// One secondary index on the `files` table.
+struct SecondaryIndex {
+    /// Index name in the schema.
+    name: &'static str,
+    /// Indexed columns as written inside `ON files(...)`.
+    columns: &'static str,
+}
+
 /// Apply the connection settings and migrate the index schema to the current version.
 ///
 /// # Errors
@@ -59,7 +98,54 @@ pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
             }
             Ok(())
         },
-    )
+    )?;
+
+    // A scan that stopped while its secondary indexes were dropped leaves them missing, so every open restores them.
+    create_secondary_file_indexes(connection)
+}
+
+/// Create every secondary index on `files` that does not exist.
+///
+/// # Errors
+/// Returns an error if an index cannot be created.
+pub(super) fn create_secondary_file_indexes(connection: &Connection) -> Result<()> {
+    for index in &SECONDARY_FILE_INDEXES {
+        connection
+            .execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS {} ON files({});",
+                index.name, index.columns
+            ))
+            .with_context(|| format!("Failed to create the index {}", index.name))?;
+    }
+    Ok(())
+}
+
+/// Drop every secondary index on `files`, keeping the unique `full_path` index that upserts rely on.
+///
+/// # Errors
+/// Returns an error if an index cannot be dropped.
+pub(super) fn drop_secondary_file_indexes(connection: &Connection) -> Result<()> {
+    for index in &SECONDARY_FILE_INDEXES {
+        connection
+            .execute_batch(&format!("DROP INDEX IF EXISTS {};", index.name))
+            .with_context(|| format!("Failed to drop the index {}", index.name))?;
+    }
+    Ok(())
+}
+
+/// Names of the secondary indexes on `files` that do not exist.
+///
+/// # Errors
+/// Returns an error if the schema cannot be read.
+pub(super) fn missing_secondary_file_indexes(connection: &Connection) -> Result<Vec<&'static str>> {
+    let mut statement = connection.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1")?;
+    let mut missing = Vec::new();
+    for index in &SECONDARY_FILE_INDEXES {
+        if !statement.exists([index.name])? {
+            missing.push(index.name);
+        }
+    }
+    Ok(missing)
 }
 
 /// Create the volumes and files tables with their indexes.
@@ -98,15 +184,10 @@ fn create_version_1(transaction: &Transaction<'_>) -> Result<()> {
 
             -- Indexes for fast searching
             CREATE UNIQUE INDEX IF NOT EXISTS idx_files_path ON files(full_path);
-            CREATE INDEX IF NOT EXISTS idx_files_name ON files(name COLLATE NOCASE);
-            CREATE INDEX IF NOT EXISTS idx_files_volume ON files(volume_id);
-            CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_id);
-            CREATE INDEX IF NOT EXISTS idx_files_is_directory ON files(is_directory);
-            CREATE INDEX IF NOT EXISTS idx_files_modified ON files(modified_time);
-            CREATE INDEX IF NOT EXISTS idx_files_volume_mft ON files(volume_id, mft_reference);
             ",
         )
-        .context("Failed to create the index schema")
+        .context("Failed to create the index schema")?;
+    create_secondary_file_indexes(transaction)
 }
 
 /// Create the queue of path changes that tools record for the daemon and the CLI to apply.
@@ -147,5 +228,58 @@ mod test_connection_settings {
 
         assert_eq!(cache_size, -524_288);
         assert_eq!(temp_store, 2, "2 means MEMORY");
+    }
+}
+
+#[cfg(test)]
+mod test_secondary_file_indexes {
+    use tempfile::tempdir;
+
+    use crate::Database;
+
+    #[test]
+    fn new_database_has_every_secondary_index() {
+        let database = Database::open_in_memory().unwrap();
+
+        assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn dropped_indexes_are_missing_until_created_again() {
+        let database = Database::open_in_memory().unwrap();
+
+        database.drop_secondary_file_indexes().unwrap();
+        assert_eq!(database.missing_secondary_file_indexes().unwrap().len(), 6);
+
+        database.create_secondary_file_indexes().unwrap();
+        assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn reopening_restores_indexes_a_stopped_scan_left_dropped() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("filefind.db");
+        Database::open(&path).unwrap().drop_secondary_file_indexes().unwrap();
+
+        let reopened = Database::open(&path).unwrap();
+
+        assert_eq!(reopened.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn dropping_keeps_the_unique_path_index() {
+        let database = Database::open_in_memory().unwrap();
+
+        database.drop_secondary_file_indexes().unwrap();
+
+        let exists: bool = database
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_path')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists);
     }
 }

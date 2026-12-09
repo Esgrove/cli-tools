@@ -461,13 +461,9 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
 
     // Capture the maximum file ID before processing any results.
     // This allows the pruner to skip entries that are inserted during this scan.
-    let max_id_before_scan = database.get_max_file_id().unwrap_or_else(|error| {
-        warn!("Failed to get max file ID, pruner will check all entries: {}", error);
-        0
-    });
-    if max_id_before_scan > 0 {
-        debug!("Max file ID before scan: {}", max_id_before_scan);
-    }
+    let max_id_before_scan = max_file_id_before_scan(database);
+
+    let rebuild_indexes = clean_scan && drop_indexes_for_clean_scan(database);
 
     // Process results as they complete using FuturesUnordered
     let mut futures: FuturesUnordered<_> = tasks.into_iter().collect();
@@ -519,6 +515,10 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
                 failed_tasks += 1;
             }
         }
+    }
+
+    if rebuild_indexes {
+        rebuild_secondary_indexes(database);
     }
 
     // For incremental scan, prune non-NTFS volumes that don't have USN support
@@ -1224,6 +1224,46 @@ fn process_scan_result_with_coverage(
         ScanResult::Failed { label, error } => {
             anyhow::bail!("{label} - Scan failed: {error}")
         }
+    }
+}
+
+/// Largest file row ID before a scan writes, or 0 when it cannot be read so the pruner checks every entry.
+fn max_file_id_before_scan(database: &Database) -> i64 {
+    let max_id = database.get_max_file_id().unwrap_or_else(|error| {
+        warn!("Failed to get max file ID, pruner will check all entries: {}", error);
+        0
+    });
+    if max_id > 0 {
+        debug!("Max file ID before scan: {}", max_id);
+    }
+    max_id
+}
+
+/// Drop the secondary file indexes so a clean scan writes its rows
+/// without updating them, returning whether they were dropped.
+///
+/// When dropping fails, the indexes are restored and the scan writes with them in place.
+fn drop_indexes_for_clean_scan(database: &Database) -> bool {
+    match database.drop_secondary_file_indexes() {
+        Ok(()) => true,
+        Err(error) => {
+            warn!("Writing the clean scan with the search indexes in place, dropping them failed: {error:#}");
+            if let Err(error) = database.create_secondary_file_indexes() {
+                warn!("Could not restore the search indexes: {error:#}");
+            }
+            false
+        }
+    }
+}
+
+/// Recreate the secondary file indexes after a clean scan has written its rows.
+///
+/// A failure leaves searches correct but slower until the next database open creates the missing indexes.
+fn rebuild_secondary_indexes(database: &Database) {
+    let start = Instant::now();
+    match database.create_secondary_file_indexes() {
+        Ok(()) => info!("Rebuilt search indexes in {:.2}s", start.elapsed().as_secs_f64()),
+        Err(error) => warn!("Could not rebuild the search indexes, they are created on the next start: {error:#}"),
     }
 }
 
@@ -3733,5 +3773,33 @@ mod test_progress_message {
             progress_message(r"Z:\DATA", INDEXED, 0, Duration::ZERO),
             r"Z:\DATA Indexed 0 entries in 0.00s"
         );
+    }
+}
+
+#[cfg(test)]
+mod test_clean_scan_indexes {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn clean_scan_rebuilds_every_index_and_finds_the_scanned_files() {
+        let tree = TempTree::new();
+        tree.file_with("docs/report.txt", "hello");
+        let report = tree.path().join("docs").join("report.txt");
+        tree.file_with("photos/holiday.jpg", "jpeg");
+        let mut config = Config::default();
+        config.daemon.paths = vec![tree.path().to_string_lossy().into_owned()];
+        config.daemon.force_clean_scan = true;
+        let mut database = Database::open_in_memory().unwrap();
+
+        let outcome = scan_configured_paths_outcome(&mut database, &config).await.unwrap();
+
+        assert!(!outcome.has_failures(), "{outcome:?}");
+        assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+        let indexed = database.get_file_by_path(&report.to_string_lossy()).unwrap();
+        assert!(indexed.is_some(), "report.txt should be indexed");
+        let found = database.search_by_name("holiday", 10).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 }
