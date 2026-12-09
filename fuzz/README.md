@@ -10,6 +10,8 @@ The crate is its own workspace, so the stable workspace builds never compile it.
 | `dots_format_name` | Name formatting never panics and never produces repeated, leading, or trailing dots                  |
 | `common_date`      | Date reordering never panics, and separator collapsing matches a plain loop and is idempotent        |
 | `common_simd`      | Every SIMD byte scanning kernel returns what the plain iterator code returns                         |
+| `visaparse_amounts`| Signed currency extraction, integer-cent parsing, and formatting round trips agree and never panic   |
+| `filefind_index_parity` | In-memory `redb` database and `MemoryIndex` stay identical across upserts, moves, deletes, and searches |
 
 The proptest suites in each crate check the same properties on every `cargo test`.
 Fuzzing explores much further from the same starting point.
