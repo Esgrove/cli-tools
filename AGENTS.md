@@ -5,8 +5,9 @@
 This is a Rust workspace containing multiple CLI utility tools.
 Each tool is its own crate under `crates/` with a package name prefixed by `cli-tools-`.
 The filefind file indexer is the exception,
-with its four `filefind-*` crates keeping their own names and binaries.
-Shared helpers live in the `cli-tools-common`, `cli-tools-db`, `cli-tools-media`, and `cli-tools-version` library crates.
+with its five `filefind-*` crates keeping their own names and binaries.
+Shared helpers live in the `cli-tools-common`, `cli-tools-db`, `cli-tools-media`, `cli-tools-version`,
+and `cli-tools-web` library crates.
 Tools with reusable logic expose it as a library from the same crate,
 so other projects can depend on just that crate and extend it.
 Such a crate puts the dependencies only its binary uses behind a default `cli` feature,
@@ -64,13 +65,13 @@ uv run --frozen ruff check --fix
 uv run --frozen ty check
 ```
 
-After changing the `visaparse` HTML report TypeScript or CSS sources under `crates/visaparse/web/`,
-run the Bun formatter, linter, typechecker, tests, and bundle build:
+After changing web TypeScript or CSS sources under `crates/web/`, `crates/visaparse/web/`, or `crates/filefind-web/web/`,
+run the Bun formatter, linter, typechecker, tests, and bundle build from the shared workspace root:
 
 ```shell
-bun run --cwd crates/visaparse/web format
-bun run --cwd crates/visaparse/web verify
-bun run --cwd crates/visaparse/web build
+bun run --cwd crates/web format
+bun run --cwd crates/web verify
+bun run --cwd crates/web build
 ```
 
 ### Other commands
@@ -214,6 +215,8 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/filefind-common/benches/walk.rs` - Directory walks of generated trees,
   locally and with a per-directory delay that models a network share,
   including a tree with one slow directory at every depth
+- `crates/filefind-web/benches/analytics.rs` - Single-pass `MemoryIndex` analytics aggregation,
+  directory rollup drilldown, and filtered paginated search on 100 000 generated entries
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/rsorder/benches/rsorder.rs` - Checking every Rust source of this repository,
   and fixing a generated file with its items in reverse order
@@ -282,6 +285,13 @@ A binary only crate keeps its binary in `src/main.rs`.
       and `build_details()`, the multi-line form for user interfaces such as the filefind tray About window.
       Only binaries depend on it, behind the `cli` feature in crates that also have a library, except xtask,
       whose clap types live in its library.
+- `crates/web/` → `cli-tools-web` - Shared zero-dependency web theme, SVG chart helpers, and Bun workspace root:
+    - `lib.rs` - Embedded `THEME_CSS` (`assets/theme.css`) and `theme_bootstrap_script()` for zero-flash light/dark mode
+    - `charts.rs` - Shared SVG chart primitives
+      (`SERIES_COLORS`, XML escaping, horizontal/vertical bar charts, and donut charts)
+      used by `visaparse` and `filefind-web`
+    - `theme/` - `@cli-tools/web-theme` CSS tokens and TypeScript helpers shared by `crates/visaparse/web/`
+      and `crates/filefind-web/web/`
 - `crates/dirmove/` → `dirmove` - Move files to matching directories.
   The binary holds the CLI arguments and subcommands, the run config, prompts, printing, progress bars,
   and the directory name database.
@@ -409,15 +419,17 @@ A binary only crate keeps its binary in `src/main.rs`.
       (`templates/report.html`) and inline SVG chart builders (`html_report/charts.rs`),
       paired with a lightweight TypeScript interaction island in `crates/visaparse/web/`
       (checked with Bun, `oxfmt`, and `oxlint`)
-- filefind, a Windows first file indexer with fast search, in four crates.
+- filefind, a Windows first file indexer with fast search, in five crates.
   Each crate has its own `AGENTS.md` with its architecture notes.
 - `crates/filefind-common/` → `filefind-common` - Library shared by the filefind crates
   and by the tools that update the index:
-  - `config.rs` - The `filefind.toml` user config with the daemon and CLI sections,
+  - `config.rs` - The `filefind.toml` user config with the daemon, CLI, and web sections,
     plus optional `clap` and `logging` adapters
   - `database.rs` - `redb` index database with volumes,
     files keyed by full path, MFT secondary index, and atomic `reconcile_moved_directory`
-  - `memory_index.rs` - Compact arena-backed in-memory file index with Rayon and SIMD parallel search
+  - `memory_index.rs` - Compact arena-backed in-memory file index with monotonic generation tracking,
+    Rayon and SIMD parallel search, filtered paginated search, directory rollups, and single-pass analytics
+  - `web_query.rs` - Shared web filter, analytics, histogram, and directory explorer types
   - `scope.rs` - Shared component-aware root ownership,
     `exclude` and `exclude_patterns` rules, hidden checks, and UTF-8 validation
   - `index_updates.rs` - `IndexUpdater` applying the moves
@@ -425,16 +437,20 @@ A binary only crate keeps its binary in `src/main.rs`.
     resolving aliased roots only on the drives a change touches
   - `index_queue.rs` - The pending change queue in the index database,
     which tools fill and the daemon and the CLI drain
-  - `ipc.rs` - Daemon IPC client and 4-byte framed protocol (control and index queries),
+  - `ipc.rs` - Daemon IPC client and 4-byte framed protocol (control and index/web queries),
     behind the `ipc` feature (overridable with `FILEFIND_IPC_PATH`)
   - `types.rs` - File entries, volumes, and file change events
   - `walk.rs` - Parallel directory walker for roots without a readable MFT, behind the `walk` feature
-    - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, and move matching files
+    - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, move matching files,
+      and launch the local web dashboard (`filefind web`)
     - `crates/filefind-daemon/` → `filefindd` - Background indexer using NTFS MFT reads, the USN journal,
-      and a file system watcher for other drives.
+      a file system watcher for other drives, and optional embedded `filefind-web` hosting (`-w` / `[web].enabled`).
       Its tests replay sanitized real NTFS data from `tests/fixtures`,
       which the uv managed Python scripts in `tests/fixtures/capture` capture read-only and build
     - `crates/filefind-tray/` → `filefind-tray` - System tray application that controls the daemon
+      and opens the local web UI
+    - `crates/filefind-web/` → `filefind-web` - Local Axum HTTP/SSE web dashboard library for index overview,
+      filtered search, directory exploration, filetype analytics, and CSRF-protected daemon and file actions
 - Binary only crates:
     - `crates/div/` → `div` - Print divider comments
     - `crates/flipdate/` → `flipdate` - Flip dates in filenames

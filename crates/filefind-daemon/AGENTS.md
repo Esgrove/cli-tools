@@ -92,10 +92,14 @@ and the root `AGENTS.md` for the general workspace rules.
 - A queued directory rename on the same drive keeps its MFT references, so the cached subtree is rebased.
   A directory moved to another drive or removed leaves the cache, and the journal reports the new copies.
 
-## IPC server
+## IPC server and embedded web dashboard
 
 The server runs in a dedicated thread and talks to the main daemon loop through tokio channels.
-The shared `IpcServerState` uses atomic types for daemon status
-and an `RwLock<MemoryIndex>` kept synchronized with `filefind.redb`
-so concurrent IPC search, duplicate, volume, and statistics queries from `filefind` run in parallel
+The shared `IpcServerState` uses atomic types for daemon status,
+an `RwLock<MemoryIndex>` kept synchronized with `filefind.redb`,
+and a generation-keyed `AnalyticsCache`
+so concurrent IPC search, duplicate, volume, statistics, analytics, and directory explorer queries run in parallel
 without blocking the daemon event loop.
+When started with `--web` or `[web].enabled = true`,
+`filefindd` also hosts `filefind-web` in-process over the same `Arc<RwLock<MemoryIndex>>`
+and shuts it down on daemon stop.
