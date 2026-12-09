@@ -224,3 +224,98 @@ fn read_only_commands_report_pending_migration_and_migrate_command_imports_witho
     assert_eq!(status_json["statement_count"], 1);
     assert_eq!(status_json["item_count"], 1);
 }
+
+#[test]
+fn print_only_mode_never_creates_outputs_or_database_and_leaves_existing_db_unchanged() {
+    let tree = TempTree::with_entries(&["reports/", "statements/"]);
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let sample_path = fixtures_dir.join("visa_sample.xml");
+    let transition_path = fixtures_dir.join("visa_year_transition.xml");
+    let db_path = tree.join("home/cli-tools.redb");
+
+    // 1. With no existing database, `--print` must not create cli-tools.redb or report files.
+    let print_fresh = run_visaparse(
+        &tree,
+        &[
+            sample_path.to_str().expect("utf8 path"),
+            "-p",
+            "-H",
+            "-o",
+            "reports/out",
+        ],
+    );
+    assert!(
+        print_fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&print_fresh.stderr)
+    );
+    assert!(!db_path.exists(), "--print must not create cli-tools.redb");
+    assert!(!tree.join("reports/out/VISA.csv").exists());
+    assert!(!tree.join("reports/out/VISA.xlsx").exists());
+    assert!(!tree.join("reports/out/VISA.html").exists());
+
+    // 2. Seed an existing database with one statement, then run `--print` on a different XML.
+    let import_output = run_visaparse(&tree, &["import", transition_path.to_str().expect("utf8 path")]);
+    assert!(import_output.status.success());
+    let before_status = run_visaparse(&tree, &["status", "-j"]);
+    let before_json: serde_json::Value = serde_json::from_slice(&before_status.stdout).expect("valid json");
+    assert_eq!(before_json["statement_count"], 1);
+    assert_eq!(before_json["item_count"], 6);
+
+    let print_with_existing = run_visaparse(&tree, &[sample_path.to_str().expect("utf8 path"), "-p"]);
+    assert!(print_with_existing.status.success());
+
+    let after_status = run_visaparse(&tree, &["status", "-j"]);
+    let after_json: serde_json::Value = serde_json::from_slice(&after_status.stdout).expect("valid json");
+    assert_eq!(after_json["statement_count"], before_json["statement_count"]);
+    assert_eq!(after_json["item_count"], before_json["item_count"]);
+    assert_eq!(after_json["net_total_cents"], before_json["net_total_cents"]);
+}
+
+#[test]
+fn duplicate_sample_copies_produce_8_rows_and_261_83_eur_in_both_direct_and_db_modes() {
+    let tree = TempTree::with_entries(&["reports/", "statements/"]);
+    let sample_bytes =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visa_sample.xml")).unwrap();
+    tree.file_with("statements/copy_one.xml", &sample_bytes);
+    tree.file_with("statements/copy_two.xml", &sample_bytes);
+
+    // Direct report export (CSV + Excel + HTML) must deduplicate the two copies.
+    let direct_export = run_visaparse(&tree, &["statements", "-o", "reports", "-H", "-D"]);
+    assert!(
+        direct_export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct_export.stderr)
+    );
+    let csv = tree.read("reports/VISA.csv");
+    assert_eq!(
+        csv.lines().count(),
+        9,
+        "expected header + 8 deduplicated rows, got:\n{csv}"
+    );
+
+    // Direct stats --json must match DB stats --json: 8 rows, 26183 cents (€261.83), 1 statement.
+    let direct_stats = run_visaparse(&tree, &["stats", "statements", "-j"]);
+    assert!(direct_stats.status.success());
+    let direct_json: serde_json::Value = serde_json::from_slice(&direct_stats.stdout).expect("valid direct json");
+    assert_eq!(direct_json["summary"]["total_count"], 8);
+    assert_eq!(direct_json["summary"]["net_total_cents"], 26_183);
+    assert_eq!(direct_json["reconciliation"]["statement_count"], 1);
+    assert_eq!(
+        direct_json["reconciliation"]["warnings"]
+            .as_array()
+            .expect("warnings array")
+            .len(),
+        1
+    );
+
+    // Import into DB and query stats --json for parity.
+    let import_output = run_visaparse(&tree, &["import", "statements"]);
+    assert!(import_output.status.success());
+    let db_stats = run_visaparse(&tree, &["stats", "-a", "-j"]);
+    assert!(db_stats.status.success());
+    let db_json: serde_json::Value = serde_json::from_slice(&db_stats.stdout).expect("valid db json");
+    assert_eq!(db_json["summary"]["total_count"], 8);
+    assert_eq!(db_json["summary"]["net_total_cents"], 26_183);
+    assert_eq!(db_json["reconciliation"]["statement_count"], 1);
+}
