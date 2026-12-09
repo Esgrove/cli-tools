@@ -837,6 +837,7 @@ name = "cli-tools-visaparse"
 version = "14.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "clap_complete",
  "cli-tools-common",
