@@ -1,10 +1,10 @@
 //! Platform-specific default global cache targets for `xtask clean`.
 //!
 //! Resolves well-known toolchain and package manager caches on macOS, Linux, and Windows,
-//! respecting standard environment variable overrides (`GOCACHE`, `CCACHE_DIR`, `CARGO_HOME`,
-//! `HOMEBREW_CACHE`, `SCOOP`, `XDG_CACHE_HOME`, `LOCALAPPDATA`, and `TEMP`).
-//! Absent directories are skipped later during scanning, and individual defaults can be disabled
-//! through `disable_defaults`.
+//! respecting standard environment variable overrides
+//! (`GOCACHE`, `CCACHE_DIR`, `CARGO_HOME`, `HOMEBREW_CACHE`, `SCOOP`, `XDG_CACHE_HOME`, `LOCALAPPDATA`, and `TEMP`).
+//! Absent directories are skipped later during scanning,
+//! and individual defaults can be disabled through `disable_defaults`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

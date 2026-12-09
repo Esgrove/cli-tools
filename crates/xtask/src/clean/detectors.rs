@@ -1,10 +1,11 @@
 //! Recursive Rust and `CMake` project detection, target collection, and overlap deduplication.
 //!
-//! Walks project roots, configured `scan_roots`, and explicit command line paths in a single pass
-//! bounded by `max_depth` while skipping version control, dependency, virtual environment, system,
-//! and read-only directories. Combines discovered project build directories with repository custom
-//! paths and platform-specific global cache targets, then deduplicates canonical paths and removes
-//! nested overlaps so no bytes are double-counted or deleted twice.
+//! Walks project roots, configured `scan_roots`,
+//! and explicit command line paths in a single pass bounded by `max_depth`
+//! while skipping version control, dependency, virtual environment, system, and read-only directories.
+//! Combines discovered project build directories with repository custom paths
+//! and platform-specific global cache targets, then deduplicates canonical paths
+//! and removes nested overlaps so no bytes are double-counted or deleted twice.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
