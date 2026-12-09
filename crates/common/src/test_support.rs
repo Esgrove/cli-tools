@@ -164,7 +164,7 @@ impl TempTree {
     /// Relative paths of every directory in the tree, sorted, using "/" as the separator.
     #[must_use]
     pub fn dirs(&self) -> Vec<String> {
-        self.collect(fs::FileType::is_dir)
+        self.collect(walkdir::FileType::is_dir)
     }
 
     /// Every entry in the tree, sorted.
@@ -208,7 +208,7 @@ impl TempTree {
     }
 
     /// Sorted relative paths of the entries whose type passes the filter.
-    fn collect(&self, keep: impl Fn(&fs::FileType) -> bool) -> Vec<String> {
+    fn collect(&self, keep: impl Fn(&walkdir::FileType) -> bool) -> Vec<String> {
         let mut paths: Vec<String> = self
             .entries()
             .filter(|entry| keep(&entry.file_type()))
