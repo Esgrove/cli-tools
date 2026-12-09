@@ -1,13 +1,12 @@
 /**
  * Stylesheet for the self-contained offline visaparse HTML report.
  *
- * Adapts the Refined Onyx Laser (dark) and Titanium-Quartz (light) HSL token
- * palette, derived semantic tone triplets, hairline KPI grid, compact app bar,
- * and interactive SVG chart hover accents for offline financial reporting.
+ * Implements light and dark HSL color tokens, derived semantic tone triplets,
+ * hairline KPI grid, compact app bar, and interactive SVG chart hover accents.
  */
 
 :root {
-  /* Base surfaces and neutrals — Titanium-Quartz Light */
+  /* Base surfaces and neutrals (light theme) */
   --background: 40 10% 96%;
   --subtle: 40 8% 94%;
   --card: 0 0% 100%;
@@ -20,50 +19,49 @@
   --foreground: 240 8% 7%;
   --muted-foreground: 240 5% 38%;
 
-  /* Critical semantic highlights */
-  --go: 154 72% 26%;
-  --ready: 86 74% 24%;
-  --warn: 32 88% 30%;
-  --bad: 350 78% 38%;
-
-  /* Composed informational & chart series accents */
+  /* Semantic status and emphasis colors */
+  --positive: 154 72% 26%;
+  --warning: 32 88% 30%;
+  --danger: 350 78% 38%;
+  --highlight: 39 72% 28%;
   --accent: 212 72% 36%;
-  --verify: 178 68% 25%;
-  --merged: 264 60% 44%;
-  --violet: 314 58% 37%;
-  --cost: 39 72% 28%;
-  --tier-budget: 38 34% 36%;
-  --tier-balanced: 26 56% 34%;
-  --tier-thorough: 13 70% 36%;
+  --teal: 178 68% 25%;
+  --purple: 264 60% 44%;
+
+  /* Additional chart series hues */
+  --series-magenta: 314 58% 37%;
+  --series-amber: 26 56% 34%;
+  --series-lime: 86 74% 24%;
+  --series-coral: 13 70% 36%;
 
   /* Derived semantic tone triplets */
-  --tone-go-fg: hsl(var(--go));
-  --tone-go-bg: hsl(var(--go) / 0.1);
-  --tone-go-border: hsl(var(--go) / 0.34);
+  --tone-positive-fg: hsl(var(--positive));
+  --tone-positive-bg: hsl(var(--positive) / 0.1);
+  --tone-positive-border: hsl(var(--positive) / 0.34);
 
-  --tone-warn-fg: hsl(var(--warn));
-  --tone-warn-bg: hsl(var(--warn) / 0.1);
-  --tone-warn-border: hsl(var(--warn) / 0.38);
+  --tone-warning-fg: hsl(var(--warning));
+  --tone-warning-bg: hsl(var(--warning) / 0.1);
+  --tone-warning-border: hsl(var(--warning) / 0.38);
 
-  --tone-bad-fg: hsl(var(--bad));
-  --tone-bad-bg: hsl(var(--bad) / 0.1);
-  --tone-bad-border: hsl(var(--bad) / 0.38);
+  --tone-danger-fg: hsl(var(--danger));
+  --tone-danger-bg: hsl(var(--danger) / 0.1);
+  --tone-danger-border: hsl(var(--danger) / 0.38);
 
   --tone-accent-fg: hsl(var(--accent));
   --tone-accent-bg: hsl(var(--accent) / 0.08);
   --tone-accent-border: hsl(var(--accent) / 0.28);
 
-  --tone-verify-fg: hsl(var(--verify));
-  --tone-verify-bg: hsl(var(--verify) / 0.08);
-  --tone-verify-border: hsl(var(--verify) / 0.28);
+  --tone-teal-fg: hsl(var(--teal));
+  --tone-teal-bg: hsl(var(--teal) / 0.08);
+  --tone-teal-border: hsl(var(--teal) / 0.28);
 
-  --tone-merged-fg: hsl(var(--merged));
-  --tone-merged-bg: hsl(var(--merged) / 0.08);
-  --tone-merged-border: hsl(var(--merged) / 0.28);
+  --tone-purple-fg: hsl(var(--purple));
+  --tone-purple-bg: hsl(var(--purple) / 0.08);
+  --tone-purple-border: hsl(var(--purple) / 0.28);
 
-  --tone-cost-fg: hsl(var(--cost));
-  --tone-cost-bg: hsl(var(--cost) / 0.09);
-  --tone-cost-border: hsl(var(--cost) / 0.3);
+  --tone-highlight-fg: hsl(var(--highlight));
+  --tone-highlight-bg: hsl(var(--highlight) / 0.09);
+  --tone-highlight-border: hsl(var(--highlight) / 0.3);
 
   --tone-muted-fg: hsl(var(--muted-foreground));
   --tone-muted-bg: hsl(var(--secondary) / 0.55);
@@ -79,8 +77,8 @@
   --border-subtle: hsl(var(--border) / 0.65);
   --border-strong: hsl(var(--foreground) / 0.42);
   --ambient-glow-1: hsl(var(--accent) / 0.04);
-  --ambient-glow-2: hsl(var(--go) / 0.03);
-  --pulse-glow: 0 0 8px hsl(var(--go) / 0.45);
+  --ambient-glow-2: hsl(var(--positive) / 0.03);
+  --pulse-glow: 0 0 8px hsl(var(--positive) / 0.45);
   --focus-ring: 0 0 0 2px hsl(var(--ring) / 0.18);
   --shadow-card: 0 10px 24px hsl(var(--foreground) / 0.09);
   --shadow-float: 0 4px 14px hsl(var(--foreground) / 0.12);
@@ -95,7 +93,7 @@
 }
 
 .dark {
-  /* Base surfaces and neutrals — Refined Onyx Laser Dark */
+  /* Base surfaces and neutrals (dark theme) */
   --background: 240 6% 3.5%;
   --subtle: 240 6% 5%;
   --card: 240 6% 6.8%;
@@ -108,50 +106,49 @@
   --foreground: 60 5% 93%;
   --muted-foreground: 240 4% 56%;
 
-  /* Critical semantic highlights */
-  --go: 152 68% 52%;
-  --ready: 84 72% 53%;
-  --warn: 38 86% 56%;
-  --bad: 350 84% 65%;
-
-  /* Composed informational & chart series accents */
+  /* Semantic status and emphasis colors */
+  --positive: 152 68% 52%;
+  --warning: 38 86% 56%;
+  --danger: 350 84% 65%;
+  --highlight: 42 56% 59%;
   --accent: 210 66% 63%;
-  --verify: 176 56% 50%;
-  --merged: 264 58% 69%;
-  --violet: 312 50% 66%;
-  --cost: 42 56% 59%;
-  --tier-budget: 38 34% 58%;
-  --tier-balanced: 26 58% 62%;
-  --tier-thorough: 13 72% 66%;
+  --teal: 176 56% 50%;
+  --purple: 264 58% 69%;
+
+  /* Additional chart series hues */
+  --series-magenta: 312 50% 66%;
+  --series-amber: 26 58% 62%;
+  --series-lime: 84 72% 53%;
+  --series-coral: 13 72% 66%;
 
   /* Derived semantic tone triplets */
-  --tone-go-fg: hsl(var(--go));
-  --tone-go-bg: hsl(var(--go) / 0.1);
-  --tone-go-border: hsl(var(--go) / 0.34);
+  --tone-positive-fg: hsl(var(--positive));
+  --tone-positive-bg: hsl(var(--positive) / 0.1);
+  --tone-positive-border: hsl(var(--positive) / 0.34);
 
-  --tone-warn-fg: hsl(var(--warn));
-  --tone-warn-bg: hsl(var(--warn) / 0.11);
-  --tone-warn-border: hsl(var(--warn) / 0.38);
+  --tone-warning-fg: hsl(var(--warning));
+  --tone-warning-bg: hsl(var(--warning) / 0.11);
+  --tone-warning-border: hsl(var(--warning) / 0.38);
 
-  --tone-bad-fg: hsl(var(--bad));
-  --tone-bad-bg: hsl(var(--bad) / 0.11);
-  --tone-bad-border: hsl(var(--bad) / 0.38);
+  --tone-danger-fg: hsl(var(--danger));
+  --tone-danger-bg: hsl(var(--danger) / 0.11);
+  --tone-danger-border: hsl(var(--danger) / 0.38);
 
   --tone-accent-fg: hsl(var(--accent));
   --tone-accent-bg: hsl(var(--accent) / 0.08);
   --tone-accent-border: hsl(var(--accent) / 0.24);
 
-  --tone-verify-fg: hsl(var(--verify));
-  --tone-verify-bg: hsl(var(--verify) / 0.08);
-  --tone-verify-border: hsl(var(--verify) / 0.24);
+  --tone-teal-fg: hsl(var(--teal));
+  --tone-teal-bg: hsl(var(--teal) / 0.08);
+  --tone-teal-border: hsl(var(--teal) / 0.24);
 
-  --tone-merged-fg: hsl(var(--merged));
-  --tone-merged-bg: hsl(var(--merged) / 0.08);
-  --tone-merged-border: hsl(var(--merged) / 0.24);
+  --tone-purple-fg: hsl(var(--purple));
+  --tone-purple-bg: hsl(var(--purple) / 0.08);
+  --tone-purple-border: hsl(var(--purple) / 0.24);
 
-  --tone-cost-fg: hsl(var(--cost));
-  --tone-cost-bg: hsl(var(--cost) / 0.08);
-  --tone-cost-border: hsl(var(--cost) / 0.25);
+  --tone-highlight-fg: hsl(var(--highlight));
+  --tone-highlight-bg: hsl(var(--highlight) / 0.08);
+  --tone-highlight-border: hsl(var(--highlight) / 0.25);
 
   --tone-muted-fg: hsl(var(--muted-foreground));
   --tone-muted-bg: hsl(var(--secondary) / 0.55);
@@ -167,8 +164,8 @@
   --border-subtle: hsl(var(--border) / 0.7);
   --border-strong: hsl(var(--foreground) / 0.36);
   --ambient-glow-1: hsl(var(--accent) / 0.04);
-  --ambient-glow-2: hsl(var(--go) / 0.028);
-  --pulse-glow: 0 0 8px hsl(var(--go) / 0.65);
+  --ambient-glow-2: hsl(var(--positive) / 0.028);
+  --pulse-glow: 0 0 8px hsl(var(--positive) / 0.65);
   --focus-ring: 0 0 0 2px hsl(var(--ring) / 0.22);
   --shadow-card: 0 12px 28px hsl(0 0% 0% / 0.55);
   --shadow-float: 0 4px 16px hsl(0 0% 0% / 0.45);
@@ -244,7 +241,7 @@ h1, h2, h3 {
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: var(--tone-go-fg);
+  background: var(--tone-positive-fg);
   box-shadow: var(--pulse-glow);
 }
 
@@ -272,22 +269,22 @@ h1, h2, h3 {
   white-space: nowrap;
 }
 
-.pill-warn {
-  border-color: var(--tone-warn-border);
-  background: var(--tone-warn-bg);
-  color: var(--tone-warn-fg);
+.pill-warning {
+  border-color: var(--tone-warning-border);
+  background: var(--tone-warning-bg);
+  color: var(--tone-warning-fg);
 }
 
-.pill-bad {
-  border-color: var(--tone-bad-border);
-  background: var(--tone-bad-bg);
-  color: var(--tone-bad-fg);
+.pill-danger {
+  border-color: var(--tone-danger-border);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger-fg);
 }
 
-.pill-go {
-  border-color: var(--tone-go-border);
-  background: var(--tone-go-bg);
-  color: var(--tone-go-fg);
+.pill-positive {
+  border-color: var(--tone-positive-border);
+  background: var(--tone-positive-bg);
+  color: var(--tone-positive-fg);
 }
 
 .control-strip {
@@ -356,9 +353,9 @@ h1, h2, h3 {
 }
 
 .btn.is-dj-active {
-  border-color: var(--tone-merged-border);
-  background: var(--tone-merged-bg);
-  color: var(--tone-merged-fg);
+  border-color: var(--tone-purple-border);
+  background: var(--tone-purple-bg);
+  color: var(--tone-purple-fg);
   font-weight: 600;
 }
 
@@ -417,13 +414,13 @@ h1, h2, h3 {
   color: var(--tone-muted-fg);
 }
 
-.tone-cost { color: var(--tone-cost-fg); }
-.tone-go { color: var(--tone-go-fg); }
-.tone-bad { color: var(--tone-bad-fg); }
-.tone-warn { color: var(--tone-warn-fg); }
+.tone-highlight { color: var(--tone-highlight-fg); }
+.tone-positive { color: var(--tone-positive-fg); }
+.tone-danger { color: var(--tone-danger-fg); }
+.tone-warning { color: var(--tone-warning-fg); }
 .tone-accent { color: var(--tone-accent-fg); }
-.tone-verify { color: var(--tone-verify-fg); }
-.tone-merged { color: var(--tone-merged-fg); }
+.tone-teal { color: var(--tone-teal-fg); }
+.tone-purple { color: var(--tone-purple-fg); }
 .tone-muted { color: var(--tone-muted-fg); }
 
 .main-layout {
@@ -434,7 +431,7 @@ h1, h2, h3 {
 .alert-panel {
   padding: 10px 18px;
   border-bottom: 1px solid hsl(var(--border));
-  background: var(--tone-warn-bg);
+  background: var(--tone-warning-bg);
 }
 
 .alert-list {

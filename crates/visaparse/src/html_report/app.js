@@ -8,14 +8,14 @@
   var WEEKDAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   var SERIES_TOKENS = [
     "hsl(var(--accent))",
-    "hsl(var(--verify))",
-    "hsl(var(--cost))",
-    "hsl(var(--merged))",
-    "hsl(var(--go))",
-    "hsl(var(--violet))",
-    "hsl(var(--tier-balanced))",
-    "hsl(var(--ready))",
-    "hsl(var(--tier-thorough))",
+    "hsl(var(--teal))",
+    "hsl(var(--highlight))",
+    "hsl(var(--purple))",
+    "hsl(var(--positive))",
+    "hsl(var(--series-magenta))",
+    "hsl(var(--series-amber))",
+    "hsl(var(--series-lime))",
+    "hsl(var(--series-coral))",
     "hsl(var(--muted-foreground))"
   ];
 
@@ -64,7 +64,7 @@
     if (prev === 0) return { text: "—", cls: "tone-muted" };
     var pct = ((curr - prev) / Math.abs(prev)) * 100;
     var text = (pct >= 0 ? "+" : "") + pct.toFixed(1) + "%";
-    var cls = pct < -1 ? "tone-go" : pct > 15 ? "tone-bad" : pct > 1 ? "tone-warn" : "tone-muted";
+    var cls = pct < -1 ? "tone-positive" : pct > 15 ? "tone-danger" : pct > 1 ? "tone-warning" : "tone-muted";
     return { text: text, cls: cls };
   }
 
@@ -339,12 +339,12 @@
     var recon = PAYLOAD.reconciliation || { warnings: [], statement_count: 0, matched_statements: 0, mismatched_statements: 0 };
     var reconPill = document.getElementById("header-recon-pill");
     if (recon.warnings && recon.warnings.length > 0) {
-      reconPill.classList.remove("hidden", "pill-go");
-      reconPill.classList.add(recon.mismatched_statements > 0 ? "pill-bad" : "pill-warn");
+      reconPill.classList.remove("hidden", "pill-positive");
+      reconPill.classList.add(recon.mismatched_statements > 0 ? "pill-danger" : "pill-warning");
       reconPill.textContent = recon.warnings.length + " notice" + (recon.warnings.length === 1 ? "" : "s");
     } else if (recon.statement_count > 0) {
-      reconPill.classList.remove("hidden", "pill-warn", "pill-bad");
-      reconPill.classList.add("pill-go");
+      reconPill.classList.remove("hidden", "pill-warning", "pill-danger");
+      reconPill.classList.add("pill-positive");
       reconPill.textContent = recon.statement_count + " statements ok";
     } else {
       reconPill.classList.add("hidden");
@@ -357,7 +357,7 @@
         label: "Net Spending",
         value: formatEuro(metrics.net),
         sub: metrics.totalCount + " transactions · " + metrics.uniqueMerchants + " merchants",
-        cls: "tone-cost"
+        cls: "tone-highlight"
       },
       {
         label: "Gross Purchases",
@@ -369,13 +369,13 @@
         label: "Refunds & Credits",
         value: formatEuro(metrics.refunds),
         sub: metrics.refundCount + " refund" + (metrics.refundCount === 1 ? "" : "s"),
-        cls: "tone-go"
+        cls: "tone-positive"
       },
       {
         label: "Monthly Average",
         value: formatEuro(metrics.monthlyAvg),
         sub: "across " + metrics.activeMonths + " active month" + (metrics.activeMonths === 1 ? "" : "s"),
-        cls: "tone-verify"
+        cls: "tone-teal"
       },
       {
         label: "Median / P90 Ticket",
@@ -387,7 +387,7 @@
         label: "DJ Sheet Share",
         value: formatEuro(metrics.djNet),
         sub: metrics.djShare.toFixed(1) + "% · " + metrics.djCount + " items",
-        cls: "tone-merged"
+        cls: "tone-purple"
       }
     ];
 
@@ -416,14 +416,14 @@
     recon.warnings.forEach(function (w) {
       var row = el("div", { class: "alert-item" });
       if (w.kind === "total_mismatch") {
-        row.appendChild(el("span", { class: "pill pill-bad" }, "MISMATCH"));
+        row.appendChild(el("span", { class: "pill pill-danger" }, "MISMATCH"));
         row.appendChild(el("span", {}, w.source_path + ": declared " + formatEuro(w.declared_cents) +
           " vs parsed " + formatEuro(w.parsed_cents) + " (diff " + formatEuro(w.difference_cents) + ")"));
       } else if (w.kind === "duplicate_statement") {
-        row.appendChild(el("span", { class: "pill pill-warn" }, "DUPLICATE"));
+        row.appendChild(el("span", { class: "pill pill-warning" }, "DUPLICATE"));
         row.appendChild(el("span", {}, w.source_path + " duplicates " + w.existing_path));
       } else if (w.kind === "missing_months") {
-        row.appendChild(el("span", { class: "pill pill-warn" }, "GAP"));
+        row.appendChild(el("span", { class: "pill pill-warning" }, "GAP"));
         var labels = (w.missing || []).map(function (m) {
           return m.year + "-" + (m.month < 10 ? "0" + m.month : String(m.month));
         }).join(", ");
@@ -448,9 +448,9 @@
     metrics.yearly.forEach(function (row, idx) {
       var tr = el("tr");
       tr.appendChild(el("td", { style: "font-weight:700" }, String(row.year)));
-      tr.appendChild(el("td", { class: "num tone-cost" }, formatEuro(row.net)));
+      tr.appendChild(el("td", { class: "num tone-highlight" }, formatEuro(row.net)));
       tr.appendChild(el("td", { class: "num" }, formatEuro(row.gross)));
-      tr.appendChild(el("td", { class: "num tone-go" }, formatEuro(row.refunds)));
+      tr.appendChild(el("td", { class: "num tone-positive" }, formatEuro(row.refunds)));
       tr.appendChild(el("td", { class: "num" }, String(row.count)));
       tr.appendChild(el("td", { class: "num" }, String(row.activeMonths)));
       tr.appendChild(el("td", { class: "num" }, formatEuro(row.monthlyAvg)));
@@ -598,7 +598,7 @@
         width: barW,
         height: Math.max(0, bh),
         rx: 2,
-        fill: "hsl(var(--verify))",
+        fill: "hsl(var(--teal))",
         class: "chart-bar"
       }));
       col.appendChild(svgEl("rect", { x: padL + idx * colW, y: padT, width: colW, height: plotH, class: "chart-hit" }));
@@ -618,19 +618,19 @@
       svg.appendChild(svgEl("polyline", {
         points: linePoints.join(" "),
         fill: "none",
-        stroke: "hsl(var(--cost))",
+        stroke: "hsl(var(--highlight))",
         "stroke-width": 2,
         "pointer-events": "none"
       }));
     }
 
     var barLegend = el("span", { class: "legend-item" });
-    barLegend.appendChild(el("span", { class: "legend-swatch", style: "background:hsl(var(--verify))" }));
+    barLegend.appendChild(el("span", { class: "legend-swatch", style: "background:hsl(var(--teal))" }));
     barLegend.appendChild(el("span", {}, "Monthly Net"));
     legend.appendChild(barLegend);
 
     var avgLegend = el("span", { class: "legend-item" });
-    avgLegend.appendChild(el("span", { class: "legend-swatch", style: "background:hsl(var(--cost))" }));
+    avgLegend.appendChild(el("span", { class: "legend-swatch", style: "background:hsl(var(--highlight))" }));
     avgLegend.appendChild(el("span", {}, "3-Month Rolling Avg"));
     legend.appendChild(avgLegend);
 
@@ -897,7 +897,7 @@
         width: barW,
         height: Math.max(0, bh),
         rx: 2,
-        fill: isWeekend ? "hsl(var(--merged))" : "hsl(var(--accent))",
+        fill: isWeekend ? "hsl(var(--purple))" : "hsl(var(--accent))",
         class: "chart-bar"
       }));
       col.appendChild(svgEl("rect", { x: padL + idx * colW, y: padT, width: colW, height: plotH, class: "chart-hit" }));
@@ -1005,8 +1005,8 @@
         tr.appendChild(el("td", {}, r.category));
         tr.appendChild(el("td", { class: "num" }, String(r.distinct_months)));
         tr.appendChild(el("td", { class: "num" }, formatEuro(r.typical_amount_cents)));
-        tr.appendChild(el("td", { class: "num tone-verify" }, formatEuro(r.estimated_monthly_cents)));
-        tr.appendChild(el("td", { class: "num tone-cost" }, formatEuro(r.estimated_annual_cents)));
+        tr.appendChild(el("td", { class: "num tone-teal" }, formatEuro(r.estimated_monthly_cents)));
+        tr.appendChild(el("td", { class: "num tone-highlight" }, formatEuro(r.estimated_annual_cents)));
         recBody.appendChild(tr);
       });
     }
@@ -1039,7 +1039,7 @@
         tr.appendChild(el("td", {}, m.name));
         tr.appendChild(el("td", { class: "num tone-muted" }, formatEuro(m.previous_cents)));
         tr.appendChild(el("td", { class: "num" }, formatEuro(m.current_cents)));
-        var cls = m.delta_cents > 0 ? "tone-bad" : "tone-go";
+        var cls = m.delta_cents > 0 ? "tone-danger" : "tone-positive";
         var prefix = m.delta_cents > 0 ? "+" : "";
         tr.appendChild(el("td", { class: "num " + cls }, prefix + formatEuro(m.delta_cents)));
         body.appendChild(tr);
@@ -1062,7 +1062,7 @@
           tr.appendChild(el("td", { class: "tone-muted" }, it.date));
           tr.appendChild(el("td", {}, it.name));
           tr.appendChild(el("td", {}, it.category));
-          tr.appendChild(el("td", { class: "num tone-cost" }, formatEuro(it.sum_cents)));
+          tr.appendChild(el("td", { class: "num tone-highlight" }, formatEuro(it.sum_cents)));
           body.appendChild(tr);
         });
       }
@@ -1113,7 +1113,7 @@
         catCell.appendChild(badge);
         tr.appendChild(catCell);
 
-        var amtCls = item.sum_cents < 0 ? "num tone-go" : "num";
+        var amtCls = item.sum_cents < 0 ? "num tone-positive" : "num";
         tr.appendChild(el("td", { class: amtCls }, formatEuro(item.sum_cents)));
         tbody.appendChild(tr);
       });
