@@ -28,6 +28,6 @@ pub use stats::{
 };
 pub use types::{
     DateFilter, MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth,
-    UNCATEGORIZED, VisaItem, cents_to_euros, format_cents_dot, format_cents_finnish, format_cents_grouped_euro,
-    parse_sum_cents,
+    UNCATEGORIZED, VisaItem, cents_to_euros, extract_trailing_signed_amount, format_cents_dot, format_cents_finnish,
+    format_cents_grouped_euro, parse_sum_cents,
 };

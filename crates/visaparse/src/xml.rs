@@ -13,7 +13,7 @@ use regex::Regex as StrRegex;
 use regex::bytes::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
 
-use crate::types::{StatementMonth, parse_sum_cents};
+use crate::types::{StatementMonth, extract_trailing_signed_amount, parse_sum_cents};
 
 static RE_XML_ENCODING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^<\?xml[ \t\r\n]+[^?]*[ \t\r\n]encoding[ \t\r\n]*=[ \t\r\n]*["']([A-Za-z0-9._-]+)["']"#)
@@ -22,11 +22,6 @@ static RE_XML_ENCODING: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_ITEM_DATE: LazyLock<StrRegex> =
     LazyLock::new(|| StrRegex::new(r"^[0-9]{2}\.[0-9]{2}\.").expect("Failed to create regex pattern for item date"));
-
-static RE_SUMMARY_TOTAL: LazyLock<StrRegex> = LazyLock::new(|| {
-    StrRegex::new(r"(-?(?:\d{1,3}(?:[ \u{00a0}\u{202f}]\d{3})+|\d+),\d+)\s*$")
-        .expect("valid statement summary total pattern")
-});
 
 /// Raw decoded content extracted from one Finvoice XML statement file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,8 +221,7 @@ fn default_statement_month() -> StatementMonth {
 
 /// Extract a trailing Finnish currency sum in cents from a specification summary line.
 fn extract_trailing_total_cents(line: &str) -> Option<i64> {
-    let captures = RE_SUMMARY_TOTAL.captures(line)?;
-    let amount = captures.get(1)?.as_str();
+    let (_before, amount) = extract_trailing_signed_amount(line)?;
     parse_sum_cents(amount).ok()
 }
 
