@@ -263,15 +263,18 @@ A binary only crate keeps its binary in `src/main.rs`.
     - The `diff` feature adds `diff.rs`, so crates that do not render diffs avoid the `difference` dependency
     - The `test-support` feature adds `test_support.rs` with `TempTree`,
       which builds nested temporary trees and snapshots them for tests
-- `crates/db/` → `cli-tools-db` - Shared `SQLite` database and concurrency primitives:
-    - `sqlite.rs` - Unified `cli-tools.db` opener, WAL pragmas, per-component migrations, and legacy DB import
+- `crates/db/` → `cli-tools-db` - Shared `redb` database and concurrency primitives:
+    - `store.rs` - Unified `cli-tools.redb` opener (`ConcurrencyMode::MultiWriter`),
+      per-component schema versions, and `PostcardValue` typed table wrapper
+    - `legacy_sqlite.rs` - Read-only one-time import helpers for legacy `SQLite` `.db` files,
+      behind the default `legacy-sqlite-import` feature
     - `locks.rs` - Cross-tool `active_locks` lease store with background heartbeats and PID liveness checks,
       and batch acquisition of independent lock groups in one transaction
 - `crates/media/` → `cli-tools-media` - Media helpers:
     - `resolution.rs` - Video resolution parsing and labelling
     - `video_info.rs` - Video metadata from ffprobe
     - `file_hash.rs` - File hashing
-    - `scan_cache.rs` - `SQLite` cache for directory scan results, behind the `scan-cache` feature
+    - `scan_cache.rs` - `redb` cache for directory scan results, behind the `scan-cache` feature
 - `crates/version/` → `cli-tools-version` - Build metadata of the binaries:
     - `build.rs` - Records the git commit and branch, the UTC build time, and the rustc version,
       rerunning only when the checked out commit changes. Values that cannot be read are empty strings.
@@ -382,13 +385,13 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `convert/file_disposal.rs` - Deleting or trashing replaced files and removing partial outputs
     - `classification.rs` - Deciding whether a file is skipped, renamed, remuxed, muxed, or converted
     - `ffmpeg.rs` - Building and running ffmpeg and ffprobe commands, and validating outputs
-    - `database.rs` - `SQLite` storage for pending files, with the scan cache in `database/scanned_files.rs`
+    - `database.rs` - `redb` storage for pending files, with the scan cache in `database/scanned_files.rs`
     - `bitrate_limit.rs` - Minimum bitrate tiers by resolution and framerate
     - `types.rs` - Video metadata, processable files, skip reasons, and processing results
     - `stats.rs` - Analysis and run statistics
     - `helpers.rs` - Output path, duration, and disk space helpers
 - `crates/visaparse/` → `visaparse` - Parse Finvoice XML credit card statements,
-  store them incrementally in `cli-tools.db`, compute multi-year spending statistics,
+  store them incrementally in `cli-tools.redb`, compute multi-year spending statistics,
   and export CSV, Excel workbooks with embedded charts, and offline interactive HTML reports.
   The binary holds the CLI arguments, user config loading, subcommands (`import`, `report`, `stats`, `status`),
   and `terminal.rs` for hairline Unicode tables, sparklines, and horizontal bar charts.
@@ -398,7 +401,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `rules.rs` - Built-in and configurable merchant normalization, DJ prefixes, and spending category rules
     - `xml.rs` - Finvoice XML decoding and extraction of transaction lines and statement metadata
     - `parse.rs` - XML file discovery, transaction parsing, year-transition resolution, and reconciliation checks
-    - `database.rs` - Incremental `SQLite` statement and item persistence in `cli-tools.db` with BLAKE3 deduplication
+    - `database.rs` - Incremental `redb` statement and item persistence in `cli-tools.redb` with BLAKE3 deduplication
     - `stats.rs` - Multi-year statistics engine
       (purchases vs refunds, percentiles, monthly/yearly/weekday, merchants, categories, recurring)
     - `export.rs` - CSV and five-sheet Excel workbook writers with native charts
@@ -412,8 +415,9 @@ A binary only crate keeps its binary in `src/main.rs`.
   and by the tools that update the index:
   - `config.rs` - The `filefind.toml` user config with the daemon and CLI sections,
     plus optional `clap` and `logging` adapters
-  - `database.rs` - `SQLite` index database with volumes,
-    files keyed by full path, and atomic `reconcile_moved_directory`
+  - `database.rs` - `redb` index database with volumes,
+    files keyed by full path, MFT secondary index, and atomic `reconcile_moved_directory`
+  - `memory_index.rs` - Compact arena-backed in-memory file index with Rayon and SIMD parallel search
   - `scope.rs` - Shared component-aware root ownership,
     `exclude` and `exclude_patterns` rules, hidden checks, and UTF-8 validation
   - `index_updates.rs` - `IndexUpdater` applying the moves
@@ -421,7 +425,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     resolving aliased roots only on the drives a change touches
   - `index_queue.rs` - The pending change queue in the index database,
     which tools fill and the daemon and the CLI drain
-  - `ipc.rs` - Daemon IPC client and protocol, behind the `ipc` feature (overridable with `FILEFIND_IPC_PATH`)
+  - `ipc.rs` - Daemon IPC client and 4-byte framed protocol (control and index queries),
+    behind the `ipc` feature (overridable with `FILEFIND_IPC_PATH`)
   - `types.rs` - File entries, volumes, and file change events
   - `walk.rs` - Parallel directory walker for roots without a readable MFT, behind the `walk` feature
     - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, and move matching files

@@ -80,11 +80,11 @@ Do not invoke specialized Bugbot or security-review agents unless the user expli
 - **Prose tooling**: `slb` formatting is idempotent, never alters code, string literals, or fenced blocks,
   and keeps its check and fix pipelines in agreement.
 - **External processes and data**: `ffprobe`/`ffmpeg` invocations avoid shell interpolation,
-  and the `SQLite` scan cache stays consistent when files change.
+  and the `redb` scan cache stays consistent when files change.
   Config parsing for `~/.config/cli-tools.toml` has defaults for every option.
 - **Index updates and concurrency**: tools that change files record each completed change as a `PathChange`
   and queue them once per run with `filefind_common::enqueue_default`, never blocking on the index.
-  Libraries only report changes, and the shared `SQLite` database
+  Libraries only report changes, and the shared `redb` database
   and `active_locks` leases stay consistent under concurrent tool runs.
 - **Tests and isolation**: tests use temporary trees, set `FILEFIND_DB` and `FILEFIND_CONFIG` for binary runs,
   and never touch the user's config, index, or files.

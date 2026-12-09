@@ -62,7 +62,7 @@ cli-tools-dirmove = { git = "https://github.com/Esgrove/cli-tools", default-feat
 | Crate                                     | Binary     | Library contents                                           |
 | ----------------------------------------- | ---------- | ---------------------------------------------------------- |
 | [`cli-tools-common`](./crates/common)     |            | Path, formatting, printing, config, and completion helpers |
-| [`cli-tools-db`](./crates/db)             |            | Shared SQLite database, migrations, and active file locks  |
+| [`cli-tools-db`](./crates/db)             |            | Shared `redb` database, schema versions, and active locks  |
 | [`cli-tools-media`](./crates/media)       |            | Resolution parsing, video metadata, hashing, scan cache    |
 | [`cli-tools-version`](./crates/version)   |            | Version, git commit, branch, build time, and rustc version |
 | [`cli-tools-dirmove`](./crates/dirmove)   | `dirmove`  | Scanning, matching, prefix grouping, unpacking, merging    |
@@ -383,7 +383,7 @@ Options:
 
 Convert video files to HEVC (H.265) format using ffmpeg hardware acceleration
 (`hevc_videotoolbox` on Apple Silicon, `hevc_nvenc` elsewhere).
-Tracks files needing conversion in the shared local SQLite database (`cli-tools.db`) for safe concurrent processing.
+Tracks files needing conversion in the shared local `redb` database (`cli-tools.redb`) for safe concurrent processing.
 Accepts multiple file and directory paths in one run, for example `vconvert clip.mkv movies series -r`.
 Overlapping inputs are processed only once.
 Without paths, scans the current directory.
@@ -595,7 +595,7 @@ Options:
 
 ## Visaparse
 
-Parse Finvoice credit card statements, store them incrementally in `cli-tools.db`,
+Parse Finvoice credit card statements, store them incrementally in `cli-tools.redb`,
 print terminal statistics with Unicode charts,
 and export CSV, multi-sheet Excel workbooks with embedded charts,
 and self-contained offline interactive HTML reports across one or more years.
@@ -610,10 +610,10 @@ Parse Finvoice XML credit card statement files
 Usage: visaparse [OPTIONS] [PATH] [COMMAND]
 
 Commands:
-  import      Incrementally import XML statements into `cli-tools.db`
-  report      Generate HTML, Excel, or CSV reports from stored `cli-tools.db` data
-  stats       Print terminal statistics and charts from `cli-tools.db` or an XML path
-  status      Inspect or maintain stored statement data in `cli-tools.db`
+  import      Incrementally import XML statements into `cli-tools.redb`
+  report      Generate HTML, Excel, or CSV reports from stored `cli-tools.redb` data
+  stats       Print terminal statistics and charts from `cli-tools.redb` or an XML path
+  status      Inspect or maintain stored statement data in `cli-tools.redb`
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 
@@ -625,7 +625,7 @@ Options:
   -p, --print                 Only print information without writing to file
   -n, --number <NUMBER>       How many top merchant totals to print in terminal output
   -H, --html                  Also generate an interactive offline HTML report
-  -D, --no-db                 Skip syncing parsed statements into `cli-tools.db`
+  -D, --no-db                 Skip syncing parsed statements into `cli-tools.redb`
   -G, --no-charts             Disable Unicode bar charts and sparklines in terminal output
   -v, --verbose               Print verbose output
   -h, --help                  Print help

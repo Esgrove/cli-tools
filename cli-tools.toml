@@ -490,7 +490,7 @@ replace = [
 # Also generate an interactive offline HTML report in default mode
 # html = false
 
-# Skip syncing parsed statements into cli-tools.db
+# Skip syncing parsed statements into cli-tools.redb
 # no_db = false
 
 # Disable Unicode bar charts and sparklines in terminal output

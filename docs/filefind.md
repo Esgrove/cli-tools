@@ -12,7 +12,8 @@ On macOS and Linux, `filefindd` walks explicit configured directories and monito
 - **Fast NTFS scanning on Windows**: Reads the MFT directly, bypassing Windows file APIs
 - **Real-time updates**: Monitors the USN Journal on Windows NTFS drives
   and uses native watchers (FSEvents, inotify, ReadDirectoryChangesW) elsewhere
-- **Instant search**: Queries millions of indexed files in `SQLite`
+- **Instant search**: Queries the daemon's in-memory `MemoryIndex` over IPC with Rayon and SIMD matching,
+  falling back directly to `filefind.redb` when the daemon is not running
 - **Flexible search**: Supports substring, glob patterns (`*` and `?`), and regular expressions
 - **Smart pattern expansion**: Automatically searches for "some.name", "some name", and "somename"
 - **Background daemon**: Runs quietly and keeps the index up to date across live changes and restarts
@@ -232,7 +233,7 @@ On Linux, `filefind-tray` runs the GTK event loop required by AppIndicator and r
 | Item | Windows | macOS | Linux | Override |
 | --- | --- | --- | --- | --- |
 | Config file | `~/.config/filefind.toml` | `~/.config/filefind.toml` | `~/.config/filefind.toml` | `FILEFIND_CONFIG` |
-| Database | `%LOCALAPPDATA%\filefind\filefind.db` | `~/Library/Application Support/filefind/filefind.db` | `${XDG_DATA_HOME:-~/.local/share}/filefind/filefind.db` | `FILEFIND_DB` or `[daemon].database_path` |
+| Database | `%LOCALAPPDATA%\filefind\filefind.redb` | `~/Library/Application Support/filefind/filefind.redb` | `${XDG_DATA_HOME:-~/.local/share}/filefind/filefind.redb` | `FILEFIND_DB` or `[daemon].database_path` |
 | IPC endpoint | `\\.\pipe\filefind-daemon` | `~/Library/Caches/filefind/filefind-daemon.sock` | `${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-~/.cache}}/filefind/filefind-daemon.sock` | `FILEFIND_IPC_PATH` |
 | Daemon logs | `~/logs/filefind/` | `~/logs/filefind/` | `~/logs/filefind/` | Only written when running detached |
 
