@@ -432,6 +432,9 @@ impl CleanOptions {
         if cli.project_only && cli.global_only {
             bail!("Choose either --project or --global, not both");
         }
+        if cli.global_only && !cli.paths.is_empty() {
+            bail!("Cannot combine --global with explicit project paths");
+        }
         user.validate()?;
         if let Some(repo) = repo {
             repo.validate()?;
@@ -491,8 +494,10 @@ impl CleanOptions {
                 .filter(|path| path.is_absolute())
                 .collect()
         };
-        let custom_repo_targets = resolve_custom_repo_targets(repo, project_root, current_os, days, keep_empty_dir)?;
-        let custom_user_targets = resolve_custom_user_targets(user, project_root, current_os, days, keep_empty_dir)?;
+        let custom_repo_targets =
+            resolve_custom_repo_targets(repo, project_root, current_os, cli.days, days, keep_empty_dir)?;
+        let custom_user_targets =
+            resolve_custom_user_targets(user, project_root, current_os, cli.days, days, keep_empty_dir)?;
 
         Ok(Self {
             dry_run: cli.dry_run,
@@ -597,7 +602,7 @@ pub fn expand_path_with(
     Some(PathBuf::from(expanded_vars))
 }
 
-/// Verify that `path` is not a dangerous root, system directory, user home directory, or `project_root`.
+/// Verify that `path` is not a dangerous root, system directory, `project_root` ancestor, or user home ancestor.
 ///
 /// # Errors
 ///
@@ -613,15 +618,20 @@ pub fn validate_safe_target_path(path: &Path, project_root: Option<&Path>) -> Re
     }
 
     if let Some(root) = project_root
-        && normalize_for_safety(root) == normalized
+        && normalize_for_safety(root).starts_with(&normalized)
     {
-        bail!("Refusing to clean project root directory '{}'", path.display());
+        bail!(
+            "Refusing to clean project root or ancestor directory '{}'",
+            path.display()
+        );
     }
 
     if let Some(home) = dirs::home_dir() {
         let home_norm = normalize_for_safety(&home);
+        if home_norm.starts_with(&normalized) {
+            bail!("Refusing to clean user home or ancestor directory '{}'", path.display());
+        }
         let protected_home_dirs = [
-            home_norm.clone(),
             home_norm.join("Library"),
             home_norm.join("Library").join("Caches"),
             home_norm.join("Library").join("Developer"),
@@ -681,7 +691,13 @@ pub(crate) fn normalize_for_safety(path: &Path) -> PathBuf {
     {
         return canonical;
     }
-    lexical_normalize(path)
+    let lexical = lexical_normalize(path);
+    if lexical.exists()
+        && let Ok(canonical) = dunce::canonicalize(&lexical)
+    {
+        return canonical;
+    }
+    lexical
 }
 
 /// Collapse `.` and `..` components without touching the filesystem.
@@ -852,6 +868,7 @@ fn resolve_custom_repo_targets(
     repo: Option<&RepoCleanConfig>,
     project_root: Option<&Path>,
     current_os: &str,
+    cli_days: Option<u64>,
     default_days: u64,
     default_keep_empty_dir: bool,
 ) -> Result<Vec<CleanTarget>> {
@@ -880,7 +897,7 @@ fn resolve_custom_repo_targets(
                 path: resolved,
                 project_root: Some(root.to_path_buf()),
                 granularity: entry.granularity.unwrap_or(CleanGranularity::Whole),
-                days: entry.days.unwrap_or(default_days),
+                days: cli_days.or(entry.days).unwrap_or(default_days),
                 keep_empty_dir: entry.keep_empty_dir.unwrap_or(default_keep_empty_dir),
             });
         }
@@ -893,6 +910,7 @@ fn resolve_custom_user_targets(
     user: &UserCleanConfig,
     project_root: Option<&Path>,
     current_os: &str,
+    cli_days: Option<u64>,
     default_days: u64,
     default_keep_empty_dir: bool,
 ) -> Result<Vec<CleanTarget>> {
@@ -918,7 +936,7 @@ fn resolve_custom_user_targets(
             path: expanded,
             project_root: None,
             granularity: entry.granularity.unwrap_or(CleanGranularity::Whole),
-            days: entry.days.unwrap_or(default_days),
+            days: cli_days.or(entry.days).unwrap_or(default_days),
             keep_empty_dir: entry.keep_empty_dir.unwrap_or(default_keep_empty_dir),
         });
     }
@@ -1098,6 +1116,85 @@ mod test_clean_config {
         };
         assert!(CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), None, "macos", false).is_err());
     }
+
+    #[test]
+    fn rejects_global_flag_with_explicit_paths() {
+        let cli = CliCleanOverrides {
+            global_only: true,
+            paths: vec![PathBuf::from("subdir")],
+            ..CliCleanOverrides::default()
+        };
+        assert!(CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), None, "macos", false).is_err());
+    }
+
+    #[test]
+    fn cli_days_overrides_per_target_days_on_custom_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        let user_cache = temp.path().join("user-cache");
+        let user_default = temp.path().join("user-default");
+        std::fs::create_dir_all(&project_root).unwrap();
+
+        let user: UserCleanConfig = toml::from_str(&format!(
+            r#"
+            days = 30
+            [[paths]]
+            name = "User Custom"
+            path = '{}'
+            days = 5
+            [[paths]]
+            name = "User Inherited"
+            path = '{}'
+            "#,
+            user_cache.display(),
+            user_default.display()
+        ))
+        .unwrap();
+        let repo: RepoCleanConfig = toml::from_str(
+            r#"
+            days = 14
+            [[paths]]
+            name = "Repo Custom"
+            path = "build/custom"
+            days = 3
+            [[paths]]
+            name = "Repo Inherited"
+            path = "build/inherited"
+            "#,
+        )
+        .unwrap();
+
+        let without_cli_days = CleanOptions::resolve(
+            &CliCleanOverrides::default(),
+            Some(&repo),
+            &user,
+            Some(&project_root),
+            "macos",
+            false,
+        )
+        .unwrap();
+        assert_eq!(without_cli_days.custom_repo_targets[0].days, 3);
+        assert_eq!(without_cli_days.custom_repo_targets[1].days, 14);
+        assert_eq!(without_cli_days.custom_user_targets[0].days, 5);
+        assert_eq!(without_cli_days.custom_user_targets[1].days, 14);
+
+        let with_cli_days = CleanOptions::resolve(
+            &CliCleanOverrides {
+                days: Some(21),
+                ..CliCleanOverrides::default()
+            },
+            Some(&repo),
+            &user,
+            Some(&project_root),
+            "macos",
+            false,
+        )
+        .unwrap();
+        assert_eq!(with_cli_days.custom_repo_targets[0].days, 21);
+        assert_eq!(with_cli_days.custom_repo_targets[1].days, 21);
+        assert_eq!(with_cli_days.custom_user_targets[0].days, 21);
+        assert_eq!(with_cli_days.custom_user_targets[1].days, 21);
+    }
 }
 
 #[cfg(test)]
@@ -1145,5 +1242,29 @@ mod test_path_expansion_and_safety {
             assert!(validate_safe_target_path(&home.join("Library/Caches"), None).is_err());
         }
         assert!(validate_safe_target_path(&project.join("target"), Some(&project)).is_ok());
+    }
+
+    #[test]
+    fn refuses_ancestors_of_project_root_and_home_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let project = workspace.join("nested/repo");
+        std::fs::create_dir_all(project.join("target")).unwrap();
+
+        assert!(validate_safe_target_path(&project.join(".."), Some(&project)).is_err());
+        assert!(validate_safe_target_path(&project.join("../.."), Some(&project)).is_err());
+        assert!(validate_safe_target_path(&workspace, Some(&project)).is_err());
+        assert!(validate_safe_target_path(&project.join("sub/../.."), Some(&project)).is_err());
+        assert!(validate_safe_target_path(&workspace.join("sibling-cache"), Some(&project)).is_ok());
+
+        if let Some(home) = dirs::home_dir() {
+            for ancestor in home.ancestors() {
+                assert!(
+                    validate_safe_target_path(ancestor, None).is_err(),
+                    "expected ancestor '{}' of home directory to be rejected",
+                    ancestor.display()
+                );
+            }
+        }
     }
 }
