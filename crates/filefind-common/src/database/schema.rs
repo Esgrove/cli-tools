@@ -269,6 +269,9 @@ pub(super) const fn ensure_no_running_legacy_daemon(
 
 /// Initialize the index schema, run any one-time legacy import, and restore missing secondary indexes.
 ///
+/// Any pre-migration batches already staged in [`PENDING_PATH_CHANGES_TABLE`] are preserved
+/// and re-appended after legacy `SQLite` pending batches so they replay in chronological order.
+///
 /// # Errors
 /// Returns an error if the schema migration, legacy import, or secondary index rebuild fails.
 pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathBuf]) -> Result<()> {
@@ -278,6 +281,7 @@ pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathB
         INDEX_SCHEMA_VERSION,
         |write_transaction, from_version| {
             if from_version < 1 {
+                let staged_batches = drain_staged_pre_migration_batches(write_transaction)?;
                 create_version_1(write_transaction)?;
                 #[cfg(feature = "legacy-sqlite-import")]
                 if let Some(legacy_path) = legacy_sources.first() {
@@ -285,6 +289,7 @@ pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathB
                 }
                 #[cfg(not(feature = "legacy-sqlite-import"))]
                 let _ = legacy_sources;
+                reappend_staged_batches(write_transaction, staged_batches)?;
             }
             Ok(())
         },
@@ -296,6 +301,41 @@ pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathB
     }
 
     Ok(())
+}
+
+/// Durably append a [`StoredPendingBatch`] into [`PENDING_PATH_CHANGES_TABLE`]
+/// without marking `filefind_index` as migrated in `schema_versions`.
+///
+/// Used when a tool finishes file moves or removals while only a legacy `filefind.db` exists,
+/// so those changes are preserved and replayed automatically once `filefindd` migrates the index.
+///
+/// # Errors
+/// Returns an error if the staging transaction cannot be written or committed.
+pub(super) fn stage_pending_batch(database: &RedbDatabase, batch: StoredPendingBatch) -> Result<u64> {
+    let write_transaction = database
+        .begin_write()
+        .context("Failed to begin pre-migration pending batch transaction")?;
+    let batch_id = {
+        let mut meta_table = write_transaction
+            .open_table(META_TABLE)
+            .context("Failed to open metadata table for pre-migration staging")?;
+        let next_batch_id = meta_table
+            .get(META_NEXT_BATCH_ID)?
+            .map_or(1_i64, |guard| guard.value())
+            .max(1);
+        let batch_id = u64::try_from(next_batch_id).unwrap_or(1);
+        meta_table.insert(META_NEXT_BATCH_ID, next_batch_id.saturating_add(1))?;
+
+        let mut pending_table = write_transaction
+            .open_table(PENDING_PATH_CHANGES_TABLE)
+            .context("Failed to open pending path changes table for pre-migration staging")?;
+        pending_table.insert(batch_id, batch)?;
+        batch_id
+    };
+    write_transaction
+        .commit()
+        .context("Failed to commit staged pre-migration pending batch")?;
+    Ok(batch_id)
 }
 
 /// Rebuild the secondary MFT lookup table from `FILES_TABLE` and mark secondary indexes active.
@@ -411,6 +451,44 @@ pub fn unix_to_system_time(timestamp: i64) -> Option<SystemTime> {
     u64::try_from(timestamp)
         .ok()
         .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Read and remove any pre-migration batches already staged in [`PENDING_PATH_CHANGES_TABLE`].
+fn drain_staged_pre_migration_batches(write_transaction: &WriteTransaction) -> Result<Vec<StoredPendingBatch>> {
+    let mut table = write_transaction
+        .open_table(PENDING_PATH_CHANGES_TABLE)
+        .context("Failed to inspect staged pending path changes")?;
+    let mut staged = Vec::new();
+    let mut keys = Vec::new();
+    for entry in table.iter().context("Failed to iterate staged pending path changes")? {
+        let (key, value) = entry.context("Failed to read staged pending path change")?;
+        keys.push(key.value());
+        staged.push(value.value());
+    }
+    for key in keys {
+        let _ = table.remove(key)?;
+    }
+    Ok(staged)
+}
+
+/// Append staged pre-migration batches after any imported legacy pending batches.
+fn reappend_staged_batches(write_transaction: &WriteTransaction, staged: Vec<StoredPendingBatch>) -> Result<()> {
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let mut meta_table = write_transaction.open_table(META_TABLE)?;
+    let mut next_batch_id = meta_table
+        .get(META_NEXT_BATCH_ID)?
+        .map_or(1_i64, |guard| guard.value())
+        .max(1);
+    let mut pending_table = write_transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
+    for batch in staged {
+        let batch_id = u64::try_from(next_batch_id).unwrap_or(1);
+        pending_table.insert(batch_id, batch)?;
+        next_batch_id = next_batch_id.saturating_add(1);
+    }
+    meta_table.insert(META_NEXT_BATCH_ID, next_batch_id)?;
+    Ok(())
 }
 
 /// Create all version 1 `redb` tables and initialize metadata counters.

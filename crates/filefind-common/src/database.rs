@@ -3,7 +3,7 @@
 //! Handles storing and querying the file index using `ConcurrencyMode::MultiWriter`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -130,6 +130,26 @@ pub struct SimultaneousMoveCounts {
     pub not_indexed: usize,
 }
 
+/// Outcome of resetting a filefind index database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResetOutcome {
+    /// Neither the `redb` database, sidecars, nor any sibling legacy `SQLite` backup existed.
+    NotFound,
+    /// The `redb` database file (and any orphaned sidecars) was deleted with no legacy backup present.
+    Deleted {
+        /// Path of the deleted database file.
+        path: PathBuf,
+    },
+    /// The `redb` database was replaced with an empty initialized v15 index
+    /// so sibling legacy `SQLite` backups remain intact and will not be re-imported on future opens.
+    ResetEmpty {
+        /// Path of the freshly initialized empty `redb` database.
+        path: PathBuf,
+        /// Legacy `SQLite` backup files that were preserved untouched.
+        legacy_preserved: Vec<PathBuf>,
+    },
+}
+
 impl Database {
     /// Open or create a database at the specified path.
     ///
@@ -175,6 +195,17 @@ impl Database {
         }
         schema::initialize_schema(&database, &resolved.legacy_sources)?;
         debug!("Database schema initialized");
+        Ok(Self { database })
+    }
+
+    /// Open (or create) an empty initialized v15 `redb` index at `path` without importing any legacy `SQLite` file.
+    ///
+    /// # Errors
+    /// Returns an error if `path` cannot be opened or initialized as an empty `redb` index.
+    pub fn open_empty_without_legacy_import(path: &Path) -> Result<Self> {
+        let database =
+            store::open_at(path).with_context(|| format!("Failed to open empty database: {}", path.display()))?;
+        schema::initialize_schema(&database, &[])?;
         Ok(Self { database })
     }
 
@@ -1299,6 +1330,87 @@ impl Database {
             &["volumes", "files", "pending_path_changes"],
         )
     }
+
+    /// Stage a [`StoredPendingBatch`] into `destination` without marking `filefind_index` as migrated.
+    ///
+    /// Used before first migration when only a legacy `SQLite` index exists so completed tool moves
+    /// and removals are preserved and replayed automatically after legacy import runs.
+    ///
+    /// # Errors
+    /// Returns an error if `destination` cannot be opened or the batch cannot be committed.
+    pub fn stage_pre_migration_batch(destination: &Path, batch: StoredPendingBatch) -> Result<u64> {
+        let database = store::open_at(destination).with_context(|| {
+            format!(
+                "Failed to open database for pre-migration staging: {}",
+                destination.display()
+            )
+        })?;
+        schema::stage_pending_batch(&database, batch)
+    }
+
+    /// Reset the filefind index at `path`, refusing to delete a path that points directly at a legacy `SQLite` backup
+    /// and persisting an empty initialized `redb` index whenever a sibling legacy backup exists.
+    ///
+    /// # Errors
+    /// Returns an error if `path` points directly to a legacy `SQLite` file,
+    /// or if deleting or re-initializing the `redb` file fails.
+    pub fn reset_at(path: &Path) -> Result<ResetOutcome> {
+        let format = store::inspect_database_file(path)?;
+        if format == store::DatabaseFileFormat::Sqlite {
+            anyhow::bail!(
+                "Refusing to reset '{}' because it points directly to a legacy SQLite backup. \
+                 Leave the SQLite backup intact and point FILEFIND_DB at a redb destination instead.",
+                path.display()
+            );
+        }
+
+        let (destination, legacy_sources) = match format {
+            store::DatabaseFileFormat::Missing | store::DatabaseFileFormat::Empty | store::DatabaseFileFormat::Redb => {
+                let resolved = Self::resolve_paths(path)?;
+                (resolved.destination, resolved.legacy_sources)
+            }
+            store::DatabaseFileFormat::Unknown => (path.to_path_buf(), Vec::new()),
+            store::DatabaseFileFormat::Sqlite => unreachable!("handled above"),
+        };
+
+        let sidecars = sqlite_sidecar_paths(&destination);
+        let has_target_files = destination.exists() || sidecars.iter().any(|sidecar| sidecar.exists());
+        if !has_target_files && legacy_sources.is_empty() {
+            return Ok(ResetOutcome::NotFound);
+        }
+
+        if let Err(error) = std::fs::remove_file(&destination)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).context("Failed to delete database");
+        }
+        for sidecar in sidecars {
+            if let Err(error) = std::fs::remove_file(&sidecar)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error).with_context(|| format!("Failed to delete database sidecar: {}", sidecar.display()));
+            }
+        }
+
+        if !legacy_sources.is_empty() {
+            let _ = Self::open_empty_without_legacy_import(&destination)?;
+            return Ok(ResetOutcome::ResetEmpty {
+                path: destination,
+                legacy_preserved: legacy_sources,
+            });
+        }
+
+        Ok(ResetOutcome::Deleted { path: destination })
+    }
+}
+
+/// Return the `-wal` and `-shm` sidecar paths associated with `database_path`.
+fn sqlite_sidecar_paths(database_path: &Path) -> [PathBuf; 2] {
+    let mut wal_path = database_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let mut shm_path = database_path.as_os_str().to_os_string();
+    shm_path.push("-shm");
+    [PathBuf::from(wal_path), PathBuf::from(shm_path)]
 }
 
 /// Reuse the existing file identifier when replacing a path, or allocate a fresh one.

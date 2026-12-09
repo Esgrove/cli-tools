@@ -37,7 +37,7 @@ pub use config::{
     CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config, WebConfig,
 };
 pub use database::{
-    Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, FileSummary, SimultaneousFileMove,
+    Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, FileSummary, ResetOutcome, SimultaneousFileMove,
     SimultaneousMoveCounts, VolumeStats,
 };
 pub use index_queue::{
