@@ -1390,7 +1390,8 @@ impl Daemon {
             self.database.clone(),
             Some(database_path.to_path_buf()),
             control,
-        );
+        )
+        .with_scope(self.scope.clone());
         let web_options =
             filefind_web::WebServerOptions::from_config(&self.config.web, self.config.daemon.path_mappings.clone());
 

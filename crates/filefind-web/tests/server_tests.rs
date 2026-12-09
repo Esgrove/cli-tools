@@ -11,6 +11,47 @@ use filefind_web::{
 use serde_json::Value;
 use tempfile::TempDir;
 
+struct PausedControl {
+    database: Arc<filefind_common::Database>,
+    memory_index: Arc<RwLock<MemoryIndex>>,
+}
+
+impl filefind_web::DaemonControl for PausedControl {
+    fn get_status(&self) -> filefind_common::DaemonStatus {
+        let stats = self.memory_index.read().expect("memory index read lock").get_stats();
+        filefind_common::DaemonStatus {
+            state: filefind_common::DaemonStateInfo::Running,
+            indexed_files: stats.total_files,
+            indexed_directories: stats.total_directories,
+            monitored_volumes: u32::try_from(stats.volume_count).unwrap_or(0),
+            uptime_seconds: 10,
+            is_paused: true,
+            index_generation: self.memory_index.read().expect("memory index read lock").generation(),
+            pending_changes: 0,
+        }
+    }
+    fn trigger_rescan(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn pause(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn resume(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn trigger_prune(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn drain_pending_queue(&self) -> anyhow::Result<()> {
+        self.sync_before_read();
+        Ok(())
+    }
+    fn sync_before_read(&self) {
+        let mut guard = self.memory_index.write().expect("memory index write lock");
+        let _ = guard.reload_from_database(&self.database);
+    }
+}
+
 /// Extract the CSRF token embedded in `<meta name="filefind-csrf" content="...">`.
 fn extract_csrf_token(html: &str) -> String {
     let marker = r#"name="filefind-csrf" content=""#;
@@ -561,4 +602,258 @@ async fn structured_health_probe_distinguishes_policy_database_and_unrelated_lis
         ReuseDecision::Incompatible { .. }
     ));
     assert_eq!(probe_existing_server("127.0.0.1", 0), ServerProbe::NotRunning);
+}
+
+#[test]
+fn overwrite_move_with_two_indexed_rows_persists_to_nondefault_db_and_independent_reader() {
+    use filefind_common::{Database, IndexScope};
+    use filefind_web::actions::move_indexed_paths;
+    use filefind_web::{AppState, IndexSyncStatus};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    let src_file = src_dir.join("report.txt");
+    let dst_file = dst_dir.join("report.txt");
+    fs::write(&src_file, "new-content").unwrap();
+    fs::write(&dst_file, "old-content").unwrap();
+
+    // Explicit non-default database path.
+    let db_path = root.join("custom_nondefault_index.redb");
+    let db = Database::open(&db_path).unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    let vol_id = db
+        .upsert_volume(&IndexedVolume::new(
+            format!("path:{root_str}"),
+            root_str.clone(),
+            VolumeType::Local,
+        ))
+        .unwrap();
+    db.insert_file(&make_file(vol_id, "report.txt", &src_file, 11)).unwrap();
+    db.insert_file(&make_file(vol_id, "report.txt", &dst_file, 11)).unwrap();
+    drop(db);
+
+    let scope = IndexScope::new(vec![root_str], Vec::new(), Vec::new());
+    let source = Arc::new(WebDataSource::InProcess(
+        InProcessSource::open_offline_with_scope(db_path.clone(), scope).unwrap(),
+    ));
+    let state = AppState::new(source, true, 50, &[]);
+
+    let report = move_indexed_paths(
+        &state,
+        &[src_file.to_string_lossy().into_owned()],
+        &dst_dir.to_string_lossy(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.index_status, IndexSyncStatus::UpToDate);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(!src_file.exists());
+    assert_eq!(fs::read_to_string(&dst_file).unwrap(), "new-content");
+
+    // In-memory index has only dst_file (no stale src_file or duplicate).
+    assert!(!state.source.contains_path(&src_file.to_string_lossy()).unwrap());
+    assert!(state.source.contains_path(&dst_file.to_string_lossy()).unwrap());
+
+    // Independent DB reader after reopen agrees with live memory index.
+    let reader = Database::open(&db_path).unwrap();
+    assert!(reader.get_file_by_path(&src_file.to_string_lossy()).unwrap().is_none());
+    assert!(reader.get_file_by_path(&dst_file.to_string_lossy()).unwrap().is_some());
+}
+
+#[test]
+fn embedded_mode_reconciles_while_paused_and_mixed_batch_preserves_earlier_successes() {
+    use filefind_common::{Database, IndexScope};
+    use filefind_web::actions::trash_indexed_paths_with;
+    use filefind_web::{AppState, IndexSyncStatus};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let keep_one = root.join("one.txt");
+    let keep_two = root.join("two.txt");
+    let unindexed = root.join("unindexed.txt");
+    fs::write(&keep_one, "1").unwrap();
+    fs::write(&keep_two, "2").unwrap();
+    fs::write(&unindexed, "x").unwrap();
+
+    let db_path = root.join("embedded.redb");
+    let db = Arc::new(Database::open(&db_path).unwrap());
+    let root_str = root.to_string_lossy().into_owned();
+    let vol_id = db
+        .upsert_volume(&IndexedVolume::new(
+            format!("path:{root_str}"),
+            root_str.clone(),
+            VolumeType::Local,
+        ))
+        .unwrap();
+    db.insert_file(&make_file(vol_id, "one.txt", &keep_one, 1)).unwrap();
+    db.insert_file(&make_file(vol_id, "two.txt", &keep_two, 1)).unwrap();
+
+    let memory_index = Arc::new(RwLock::new(MemoryIndex::load_from_database(&db).unwrap()));
+    let control = Arc::new(PausedControl {
+        database: Arc::clone(&db),
+        memory_index: Arc::clone(&memory_index),
+    });
+    let scope = IndexScope::new(vec![root_str], Vec::new(), Vec::new());
+    let source = Arc::new(WebDataSource::InProcess(
+        InProcessSource::embedded_daemon(memory_index, Some(Arc::clone(&db)), Some(db_path.clone()), control)
+            .with_scope(scope),
+    ));
+    let state = AppState::new(source, true, 50, &[]);
+
+    // Mixed batch: [indexed, unindexed, indexed] with test trash adapter.
+    let report = trash_indexed_paths_with(
+        &state,
+        &[
+            keep_one.to_string_lossy().into_owned(),
+            unindexed.to_string_lossy().into_owned(),
+            keep_two.to_string_lossy().into_owned(),
+        ],
+        |path| {
+            fs::remove_file(path)?;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.succeeded, 2);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.index_status, IndexSyncStatus::UpToDate);
+    assert!(!keep_one.exists());
+    assert!(!keep_two.exists());
+    assert!(unindexed.exists());
+
+    // Reconciled immediately even while paused, and persisted on disk across reopen.
+    assert!(!state.source.contains_path(&keep_one.to_string_lossy()).unwrap());
+    assert!(!state.source.contains_path(&keep_two.to_string_lossy()).unwrap());
+    let reopened = Database::open(&db_path).unwrap();
+    assert!(
+        reopened
+            .get_file_by_path(&keep_one.to_string_lossy())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .get_file_by_path(&keep_two.to_string_lossy())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_exact_path_lookup_handles_reports_with_20_children_pending_drain_and_fails_closed() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use filefind_common::{DaemonCommand, DaemonResponse, Database, pending_count};
+    use filefind_web::actions::trash_indexed_paths_with;
+    use filefind_web::{AppState, IndexSyncStatus, IpcSource};
+
+    let runtime_dir = tempfile::Builder::new().prefix("ffw-ipc-").tempdir_in("/tmp").unwrap();
+    let root = runtime_dir.path().join("root");
+    let reports_dir = root.join("Reports");
+    fs::create_dir_all(&reports_dir).unwrap();
+    let target_file = reports_dir.join("z_target.txt");
+    fs::write(&target_file, "data").unwrap();
+
+    // Seed an index containing Reports + 25 earlier-sorting children so a 20-row substring query would miss Reports.
+    let db_path = runtime_dir.path().join("ipc_test.redb");
+    let db = Database::open(&db_path).unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    let vol_id = db
+        .upsert_volume(&IndexedVolume::new(
+            format!("path:{root_str}"),
+            root_str,
+            VolumeType::Local,
+        ))
+        .unwrap();
+    db.insert_file(&make_dir(vol_id, "Reports", &reports_dir)).unwrap();
+    for idx in 1..=25u32 {
+        let child = reports_dir.join(format!("a_{idx:02}.txt"));
+        db.insert_file(&make_file(vol_id, &format!("a_{idx:02}.txt"), &child, 10))
+            .unwrap();
+    }
+    db.insert_file(&make_file(vol_id, "z_target.txt", &target_file, 4))
+        .unwrap();
+    let memory_index = MemoryIndex::load_from_database(&db).unwrap();
+    drop(db);
+
+    let socket_path = runtime_dir.path().join("mock.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reject_lookup = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop_flag);
+    let reject_thread = Arc::clone(&reject_lookup);
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if let Ok(command) = DaemonCommand::read_from(&mut stream) {
+                    let response = match command {
+                        DaemonCommand::GetFileByPath(path) => {
+                            if reject_thread.load(Ordering::Relaxed) {
+                                DaemonResponse::Error("unsupported command".to_string())
+                            } else {
+                                DaemonResponse::FileEntry(memory_index.get_file_by_path(&path))
+                            }
+                        }
+                        DaemonCommand::DrainPendingQueue => DaemonResponse::Error("daemon busy".to_string()),
+                        _ => DaemonResponse::Ok,
+                    };
+                    let _ = response.write_to(&mut stream);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let source = Arc::new(WebDataSource::Ipc(IpcSource::new(db_path.clone(), Some(socket_path))));
+    let state = AppState::new(source, true, 50, &[]);
+
+    // 1. Exact lookup finds `Reports` even with 25 earlier-sorting children.
+    assert!(state.source.contains_path(&reports_dir.to_string_lossy()).unwrap());
+    assert!(
+        !state
+            .source
+            .contains_path(&reports_dir.join("absent.txt").to_string_lossy())
+            .unwrap()
+    );
+
+    // 2. When enqueue succeeds but DrainPendingQueue fails, report distinguishes Pending from filesystem failure.
+    let report = trash_indexed_paths_with(&state, &[target_file.to_string_lossy().into_owned()], |path| {
+        fs::remove_file(path)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.index_status, IndexSyncStatus::Pending);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(!target_file.exists());
+    let db_check = Database::open(&db_path).unwrap();
+    assert_eq!(pending_count(&db_check).unwrap(), 1);
+
+    // 3. When daemon rejects GetFileByPath (unsupported), file actions fail closed without mutating disk.
+    let untouched = reports_dir.join("a_01.txt");
+    fs::write(&untouched, "keep").unwrap();
+    reject_lookup.store(true, Ordering::Relaxed);
+    let err = trash_indexed_paths_with(&state, &[untouched.to_string_lossy().into_owned()], |path| {
+        fs::remove_file(path)?;
+        Ok(())
+    });
+    assert!(err.is_err(), "unsupported exact path lookup must fail closed");
+    assert!(untouched.exists(), "failed-closed action must not mutate disk");
+
+    stop_flag.store(true, Ordering::Relaxed);
+    server_thread.join().unwrap();
 }

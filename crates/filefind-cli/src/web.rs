@@ -9,7 +9,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use cli_tools_common::{print_cyan, print_green, print_yellow};
 use filefind_common::config::UserConfig;
-use filefind_common::{CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IpcClient, database_identity};
+use filefind_common::{
+    CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IndexScope, IpcClient, database_identity,
+};
 use filefind_web::{
     InProcessSource, IpcSource, ReuseDecision, WebDataSource, WebServerOptions, evaluate_server_reuse,
     format_host_port_url, open_in_browser, probe_existing_server, run_web_server,
@@ -74,7 +76,11 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         }
     }
 
-    let (source, mode_label) = build_data_source(database_path, daemon_is_live)?;
+    let (source, mode_label) = build_data_source(
+        database_path,
+        IndexScope::from_daemon_config(&user_config.daemon),
+        daemon_is_live,
+    )?;
     let no_open = args.no_open;
     let read_only = !options.allow_mutations;
 
@@ -122,7 +128,11 @@ fn is_live_daemon_reachable() -> bool {
 
 /// Select IPC mode when `filefindd` is reachable (and not bypassed by isolated test env vars),
 /// falling back to a direct offline `filefind.redb` snapshot otherwise.
-fn build_data_source(database_path: PathBuf, daemon_is_live: bool) -> Result<(WebDataSource, &'static str)> {
+fn build_data_source(
+    database_path: PathBuf,
+    scope: IndexScope,
+    daemon_is_live: bool,
+) -> Result<(WebDataSource, &'static str)> {
     if daemon_is_live {
         let custom_ipc_path = std::env::var_os(IPC_PATH_ENV)
             .filter(|value| !value.is_empty())
@@ -133,6 +143,6 @@ fn build_data_source(database_path: PathBuf, daemon_is_live: bool) -> Result<(We
         ));
     }
 
-    let offline = InProcessSource::open_offline(database_path)?;
+    let offline = InProcessSource::open_offline_with_scope(database_path, scope)?;
     Ok((WebDataSource::InProcess(offline), "offline database mode"))
 }

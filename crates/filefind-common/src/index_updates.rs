@@ -12,6 +12,7 @@ mod root_resolver;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, file_reference};
@@ -25,7 +26,7 @@ use root_resolver::RootResolver;
 /// Applies completed file system changes to the filefind index database.
 pub struct IndexUpdater {
     /// The opened index database.
-    database: Database,
+    database: Arc<Database>,
     /// Shared root and exclusion policy from `[daemon]`.
     scope: IndexScope,
 }
@@ -89,14 +90,33 @@ impl IndexUpdater {
         let database = Database::open(&database_path)
             .with_context(|| format!("Failed to open the filefind index: {}", database_path.display()))?;
         Ok(Some(Self {
-            database,
+            database: Arc::new(database),
             scope: IndexScope::from_daemon_config(&config.daemon),
         }))
     }
 
+    /// Create an updater backed by an already open shared [`Database`] handle and [`IndexScope`].
+    #[must_use]
+    pub const fn from_shared_database(database: Arc<Database>, scope: IndexScope) -> Self {
+        Self { database, scope }
+    }
+
+    /// Open an updater targeting an explicit `database_path` and [`IndexScope`].
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened.
+    pub fn open_at(database_path: &Path, scope: IndexScope) -> Result<Self> {
+        let database = Database::open(database_path)
+            .with_context(|| format!("Failed to open the filefind index: {}", database_path.display()))?;
+        Ok(Self {
+            database: Arc::new(database),
+            scope,
+        })
+    }
+
     /// The opened index database.
     #[must_use]
-    pub const fn database(&self) -> &Database {
+    pub fn database(&self) -> &Database {
         &self.database
     }
 
@@ -1620,7 +1640,7 @@ mod test_moved_directory_exclusions {
             Vec::new(),
             vec!["*/Published/private.txt".to_string(), "*/Published/secret".to_string()],
         );
-        let updater = IndexUpdater { database, scope };
+        let updater = IndexUpdater::from_shared_database(Arc::new(database), scope);
 
         let report = updater.apply(&[PathChange::moved_directory(root.join("Draft"), root.join("Published"))]);
         assert_eq!(report.errors, Vec::<String>::new());
@@ -1669,7 +1689,7 @@ mod test_moved_directory_exclusions {
         }
 
         let scope = IndexScope::new(vec![root_str], Vec::new(), vec!["*/Published/private.txt".to_string()]);
-        let updater = IndexUpdater { database, scope };
+        let updater = IndexUpdater::from_shared_database(Arc::new(database), scope);
 
         let report = updater.apply(&[PathChange::moved_directory(root.join("Draft"), root.join("Published"))]);
         assert_eq!(report.errors, Vec::<String>::new());
@@ -1732,7 +1752,7 @@ mod test_index_updates_mutation_gaps {
             .unwrap();
 
         let updater = IndexUpdater {
-            database,
+            database: Arc::new(database),
             scope: IndexScope::new(vec![root_str], Vec::new(), Vec::new()),
         };
         let report = updater.apply_simultaneous_file_moves(&[
@@ -1762,7 +1782,7 @@ mod test_index_updates_mutation_gaps {
             .unwrap();
 
         let updater = IndexUpdater {
-            database,
+            database: Arc::new(database),
             scope: IndexScope::new(
                 vec![String::new(), "/media/two".to_string(), "/media/one".to_string()],
                 Vec::new(),
@@ -1810,7 +1830,7 @@ mod test_index_updates_mutation_gaps {
             .unwrap();
 
         let updater = IndexUpdater {
-            database,
+            database: Arc::new(database),
             scope: IndexScope::new(vec![root_str], Vec::new(), vec!["*/Pruned/*".to_string()]),
         };
 
@@ -1908,7 +1928,7 @@ mod test_index_updates_mutation_gaps {
                     .unwrap();
             }
             let updater = IndexUpdater {
-                database,
+                database: Arc::new(database),
                 scope: IndexScope::new(
                     vec![alias_one_str.clone(), alias_two_str.clone()],
                     Vec::new(),

@@ -22,9 +22,11 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+pub use crate::actions::{FileActionItemResult, FileActionReport, IndexSyncStatus};
 pub use crate::routes::{WEB_SERVICE_NAME, WebHealthResponse, build_router};
 pub use crate::source::{
-    DaemonControl, DaemonStatusSnapshot, DataSourceKind, InProcessSource, IpcSource, VolumeOverviewRow, WebDataSource,
+    DaemonControl, DaemonStatusSnapshot, DataSourceKind, InProcessSource, IpcSource, ReconcileOutcome,
+    VolumeOverviewRow, WebDataSource,
 };
 pub use crate::state::{AppState, CSRF_HEADER_NAME, TrustedAuthority};
 
