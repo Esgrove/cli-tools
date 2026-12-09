@@ -110,3 +110,32 @@ repos:
         files: '\.py$|^pyproject\.toml$|^uv\.lock$'
         language: system
         priority: 3
+
+      - id: oxfmt-format
+        name: oxfmt format
+        description: Format TypeScript and CSS files in crates/visaparse/web with oxfmt.
+        entry: bun run --cwd crates/visaparse/web format
+        pass_filenames: false
+        files: '^crates/visaparse/web/(src|tests|scripts)/'
+        language: system
+        priority: 1
+
+      # After oxfmt, so oxlint inspects the formatted TypeScript sources.
+      - id: oxlint-check
+        name: oxlint lint
+        description: Lint TypeScript files in crates/visaparse/web with oxlint.
+        entry: bun run --cwd crates/visaparse/web lint
+        pass_filenames: false
+        files: '^crates/visaparse/web/'
+        language: system
+        priority: 2
+
+      # After oxlint, verify TypeScript types and unit tests with Bun.
+      - id: bun-web-verify
+        name: bun web typecheck and tests
+        description: Run bun check and bun test for crates/visaparse/web.
+        entry: bun run --cwd crates/visaparse/web verify
+        pass_filenames: false
+        files: '^crates/visaparse/web/'
+        language: system
+        priority: 3

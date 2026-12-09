@@ -1,0 +1,22 @@
+{
+  "name": "visaparse-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript frontend bundle for the self-contained offline visaparse HTML report.",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "dev": "bun run scripts/build.ts --watch",
+    "typecheck": "bun check",
+    "lint": "bun --bun oxlint --config .oxlintrc.json src tests scripts",
+    "format": "bun --bun oxfmt --config .oxfmtrc.json src tests scripts",
+    "format:check": "bun --bun oxfmt --config .oxfmtrc.json --check src tests scripts",
+    "test": "bun test tests/*.test.ts",
+    "verify": "bun run format:check && bun run lint && bun run typecheck && bun test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0"
+  }
+}

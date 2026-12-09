@@ -110,6 +110,7 @@ jobs:
           cargo check -p cli-tools-rsorder --no-default-features
           cargo check -p cli-tools-slb --no-default-features
           cargo check -p cli-tools-vconvert --no-default-features
+          cargo check -p cli-tools-visaparse --no-default-features
           cargo test -p cli-tools-slb --no-default-features
           cargo test -p cli-tools-dupefind --no-default-features
 
