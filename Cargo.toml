@@ -17,10 +17,13 @@ cli-tools-db = { path = "crates/db" }
 cli-tools-dots = { path = "crates/dots" }
 cli-tools-media = { path = "crates/media" }
 cli-tools-version = { path = "crates/version" }
+cli-tools-web = { path = "crates/web" }
 filefind-common = { path = "crates/filefind-common" }
+filefind-web = { path = "crates/filefind-web" }
 
 anyhow = "1.0.105"
 askama = "0.16.1"
+axum = "0.8"
 blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
 jiff = "1.1.1"
 clap = { version = "4.6.10", features = ["derive"] }

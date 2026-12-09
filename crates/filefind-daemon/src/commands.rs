@@ -53,7 +53,7 @@ pub fn start_daemon(options: &DaemonOptions, config: &Config) -> Result<()> {
         })
     } else {
         // Spawn a detached background process
-        spawn_background_daemon(options.rescan)?;
+        spawn_background_daemon(options.rescan, options.web)?;
         Ok(())
     }
 }
@@ -295,7 +295,7 @@ pub fn list_volumes(database_path: &Path, detailed: bool) -> Result<()> {
 ///
 /// - **Windows**: Uses `DETACHED_PROCESS` and `CREATE_NO_WINDOW` creation flags
 /// - **Unix**: Uses a new process group with detached standard streams
-fn spawn_background_daemon(rescan: bool) -> Result<()> {
+fn spawn_background_daemon(rescan: bool, web: bool) -> Result<()> {
     let client = IpcClient::new();
     if client.is_daemon_running() {
         anyhow::bail!("Daemon is already running");
@@ -309,6 +309,9 @@ fn spawn_background_daemon(rescan: bool) -> Result<()> {
 
     if rescan {
         command.arg("--rescan");
+    }
+    if web {
+        command.arg("--web");
     }
 
     // Detach from console and create without a window

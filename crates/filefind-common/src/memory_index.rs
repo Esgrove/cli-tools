@@ -18,9 +18,13 @@ use crate::database::{
     Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, VolumeStats,
 };
 #[cfg(feature = "ipc")]
-use crate::ipc::{DuplicateGroup, DuplicatesQuery, SearchMode, SearchQuery};
+use crate::ipc::{DuplicateGroup, DuplicatesQuery, SearchQuery};
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume};
+#[cfg(feature = "ipc")]
+use crate::web_query::SearchMode;
+
+mod web;
 
 /// Minimum number of tombstoned entries before automatic arena compaction triggers.
 const COMPACT_MIN_DEAD_ENTRIES: usize = 8_192;
@@ -52,6 +56,8 @@ pub struct MemoryIndex {
     live_directories: u64,
     /// Cached sum of byte sizes across live non-directory files.
     total_size: u64,
+    /// Monotonic counter incremented on every logical index mutation.
+    generation: u64,
 }
 
 /// Contiguous byte range stored inside one of the UTF-8 arenas.
@@ -144,7 +150,16 @@ impl MemoryIndex {
         for entry in &files {
             self.append_entry(entry);
         }
+        self.bump_generation();
         Ok(())
+    }
+
+    /// Return the monotonic mutation counter incremented on every logical index change.
+    ///
+    /// Caches key derived snapshots (such as analytics and directory rollups) by this counter.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Remove all entries and volumes from this index.
@@ -161,6 +176,7 @@ impl MemoryIndex {
         self.live_files = 0;
         self.live_directories = 0;
         self.total_size = 0;
+        self.bump_generation();
     }
 
     /// Return the total number of live files and directories currently held in memory.
@@ -179,6 +195,7 @@ impl MemoryIndex {
     pub fn upsert_volume(&mut self, volume: IndexedVolume) {
         if let Some(volume_id) = volume.id {
             self.volumes.insert(volume_id, volume);
+            self.bump_generation();
         }
     }
 
@@ -190,6 +207,7 @@ impl MemoryIndex {
                 self.volumes.insert(volume_id, volume);
             }
         }
+        self.bump_generation();
     }
 
     /// Insert or replace a single [`FileEntry`] keyed by its `full_path`.
@@ -199,10 +217,14 @@ impl MemoryIndex {
         }
         self.append_entry(entry);
         self.maybe_compact();
+        self.bump_generation();
     }
 
     /// Insert or replace a batch of [`FileEntry`] values.
     pub fn upsert_files(&mut self, entries: &[FileEntry]) {
+        if entries.is_empty() {
+            return;
+        }
         for entry in entries {
             if let Some(existing_slot) = self.by_path.remove(&entry.full_path) {
                 self.tombstone_slot(existing_slot);
@@ -210,6 +232,7 @@ impl MemoryIndex {
             self.append_entry(entry);
         }
         self.maybe_compact();
+        self.bump_generation();
     }
 
     /// Remove the entry at exact `full_path`, returning whether an entry existed.
@@ -219,6 +242,7 @@ impl MemoryIndex {
         };
         self.tombstone_slot(slot);
         self.maybe_compact();
+        self.bump_generation();
         true
     }
 
@@ -233,6 +257,7 @@ impl MemoryIndex {
         }
         if removed > 0 {
             self.maybe_compact();
+            self.bump_generation();
         }
         removed
     }
@@ -255,6 +280,7 @@ impl MemoryIndex {
         }
         if removed > 0 {
             self.maybe_compact();
+            self.bump_generation();
         }
         removed
     }
@@ -284,6 +310,7 @@ impl MemoryIndex {
         }
         if removed > 0 {
             self.maybe_compact();
+            self.bump_generation();
         }
         removed
     }
@@ -518,6 +545,15 @@ impl MemoryIndex {
         let &slot = self.by_path.get(full_path)?;
         let entry = self.entries.get(slot)?;
         entry.alive.then(|| self.materialize_entry(entry))
+    }
+
+    /// Return whether a live entry exists at exact `full_path`.
+    #[must_use]
+    pub fn contains_path(&self, full_path: &str) -> bool {
+        let Some(&slot) = self.by_path.get(full_path) else {
+            return false;
+        };
+        self.entries.get(slot).is_some_and(|entry| entry.alive)
     }
 
     /// Return all indexed volumes sorted by mount point.
@@ -946,6 +982,11 @@ impl MemoryIndex {
         if self.dead_entries >= COMPACT_MIN_DEAD_ENTRIES && self.dead_entries.saturating_mul(4) > self.entries.len() {
             self.compact();
         }
+    }
+
+    /// Increment the logical mutation counter.
+    const fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Collect all live `full_path` keys equal to or strictly nested under `path_prefix`.

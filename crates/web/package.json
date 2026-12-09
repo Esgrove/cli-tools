@@ -1,0 +1,26 @@
+{
+  "name": "cli-tools-web-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared Bun workspace for cli-tools web themes and embedded browser bundles.",
+  "workspaces": [
+    "theme",
+    "../visaparse/web",
+    "../filefind-web/web"
+  ],
+  "scripts": {
+    "build": "bun run scripts/run.ts build",
+    "format": "bun run scripts/run.ts format",
+    "format:check": "bun run scripts/run.ts format:check",
+    "lint": "bun run scripts/run.ts lint",
+    "typecheck": "bun run scripts/run.ts typecheck",
+    "test": "bun run scripts/run.ts test",
+    "verify": "bun run format:check && bun run lint && bun run typecheck && bun run test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0"
+  }
+}

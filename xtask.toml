@@ -124,13 +124,13 @@ commands = [
     { argv = ["uv", "run", "--frozen", "ty", "check"] },
 ]
 
-# The visaparse HTML report frontend uses Bun, oxfmt, and oxlint locked in crates/visaparse/web/bun.lock.
+# The shared Bun web workspace (cli-tools-web, visaparse, and filefind-web) uses oxfmt and oxlint locked in crates/web/bun.lock.
 [tasks.web-checks]
 label = "Web formatting, lints, types, and tests"
 when = "!no-lint"
 priority = 1
-skip_if_missing = { name = "bun", hint = "Install it from https://bun.sh to check the visaparse web assets" }
-command = ["bun", "run", "--cwd", "crates/visaparse/web", "verify"]
+skip_if_missing = { name = "bun", hint = "Install it from https://bun.sh to check the workspace web assets" }
+command = ["bun", "run", "--cwd", "crates/web", "verify"]
 
 # The fuzz crate is its own workspace with its own target directory, so it runs next to the cargo tasks.
 # FUZZ_SECONDS and FUZZ_REQUIRED from the environment set the time per target and whether a missing toolchain fails.

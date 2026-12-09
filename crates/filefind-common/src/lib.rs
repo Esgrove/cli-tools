@@ -31,25 +31,36 @@ pub mod test_support;
 pub mod types;
 #[cfg(feature = "walk")]
 pub mod walk;
+pub mod web_query;
 
-pub use config::{CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config};
+pub use config::{
+    CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config, WebConfig,
+};
 pub use database::{
     Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, FileSummary, SimultaneousFileMove,
     SimultaneousMoveCounts, VolumeStats,
 };
-pub use index_queue::{DrainReport, drain_pending, enqueue_default, enqueue_default_simultaneous_file_moves};
+pub use index_queue::{
+    DrainReport, drain_pending, enqueue, enqueue_default, enqueue_default_simultaneous_file_moves, pending_count,
+};
 pub use index_updates::{
     IndexUpdateReport, IndexUpdater, update_default_index, update_default_index_simultaneous_file_moves,
 };
 #[cfg(feature = "ipc")]
 pub use ipc::{
     DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, DuplicateGroup, DuplicatesQuery, IPC_QUERY_TIMEOUT,
-    IpcClient, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, SearchMode, SearchQuery, VolumeStatsEntry, get_ipc_path,
-    read_message, read_message_with_limit, write_message,
+    IpcClient, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, SearchQuery, VolumeStatsEntry, get_ipc_path, read_message,
+    read_message_with_limit, write_message,
 };
 pub use memory_index::MemoryIndex;
 pub use scope::{IndexScope, VolumeMount};
 pub use types::{FileChangeEvent, FileEntry, IndexedVolume, VolumeType};
+pub use web_query::{
+    AnalyticsQuery, BreadcrumbSegment, CategoryBreakdown, DirectoryListQuery, DirectoryListing, DirectoryNode,
+    DirectoryRollup, DirectorySummary, DuplicateGroupSummary, DuplicateSummary, EntryKindFilter, ExtensionBreakdown,
+    FileCategory, HistogramBucket, IndexAnalytics, SearchMode, WebSearchFilter, WebSearchPage, WebSortDirection,
+    WebSortField, classify_extension, compute_share_bps, expand_dot_patterns, extract_extension_lower,
+};
 
 /// Project name constant.
 pub const PROJECT_NAME: &str = "filefind";

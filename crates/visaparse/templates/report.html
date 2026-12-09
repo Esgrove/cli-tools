@@ -5,16 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ title }}</title>
   <script>
-    (function () {
-      var saved = null;
-      try { saved = localStorage.getItem("visaparse-theme"); } catch (e) {}
-      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      if (saved === "dark" || (!saved && prefersDark)) {
-        document.documentElement.classList.add("dark");
-      }
-    })();
+{{ theme_bootstrap_js|safe }}
   </script>
   <style>
+{{ theme_css|safe }}
 {{ css|safe }}
   </style>
 </head>

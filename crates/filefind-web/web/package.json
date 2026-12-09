@@ -1,0 +1,16 @@
+{
+  "name": "filefind-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript frontend bundle for the filefind local web dashboard.",
+  "dependencies": {
+    "@cli-tools/web-theme": "workspace:*"
+  },
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "dev": "bun run scripts/build.ts --watch",
+    "typecheck": "bun check",
+    "test": "bun test tests/*.test.ts"
+  }
+}

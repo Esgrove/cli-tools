@@ -51,6 +51,9 @@ pub struct UserConfig {
     /// CLI search tool configuration.
     #[serde(default)]
     pub cli: CliConfig,
+    /// Web UI server configuration.
+    #[serde(default)]
+    pub web: WebConfig,
 }
 
 /// Configuration for the daemon process.
@@ -145,6 +148,34 @@ pub struct CliConfig {
     /// which allows routing clicks to a custom protocol handler.
     #[serde(default = "default_hyperlink_scheme")]
     pub hyperlink_scheme: String,
+}
+
+/// Configuration for the embedded and standalone web dashboard server.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct WebConfig {
+    /// Whether `filefindd` starts the embedded web dashboard automatically.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Host address to bind the HTTP server to (loopback by default).
+    #[serde(default = "default_web_host")]
+    pub host: String,
+
+    /// TCP port to listen on for the web dashboard.
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+
+    /// Whether `filefind web` opens the browser automatically unless `--no-open` is passed.
+    #[serde(default = "default_true")]
+    pub open_browser: bool,
+
+    /// Default number of results per page in the web search view (clamped to 1..=500).
+    #[serde(default = "default_web_page_size")]
+    pub page_size: usize,
+
+    /// Whether destructive file actions (trash and move) are allowed from the web UI.
+    #[serde(default = "default_true")]
+    pub allow_mutations: bool,
 }
 
 /// A manual mapping from a UNC path prefix to a mapped drive letter.
@@ -314,6 +345,46 @@ impl Default for CliConfig {
     }
 }
 
+impl WebConfig {
+    /// Return `page_size` clamped into the supported range `1..=500`.
+    #[must_use]
+    pub fn normalized_page_size(&self) -> usize {
+        self.page_size.clamp(1, 500)
+    }
+
+    /// Format the configured host and port as a bind address string.
+    ///
+    /// Wraps bare IPv6 hosts containing `:` in brackets so `SocketAddr` parsing succeeds.
+    #[must_use]
+    pub fn bind_address(&self) -> String {
+        let host = self.host.trim();
+        if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    /// Format the local HTTP URL for opening the dashboard in a browser.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("http://{}", self.bind_address())
+    }
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: default_web_host(),
+            port: default_web_port(),
+            open_browser: true,
+            page_size: default_web_page_size(),
+            allow_mutations: true,
+        }
+    }
+}
+
 impl fmt::Display for PathMapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} -> {}", self.unc, self.drive)
@@ -456,6 +527,21 @@ const fn default_true() -> bool {
 /// Default URI scheme for terminal hyperlinks.
 fn default_hyperlink_scheme() -> String {
     String::from("file")
+}
+
+/// Default loopback host address for the web dashboard server.
+fn default_web_host() -> String {
+    String::from("127.0.0.1")
+}
+
+/// Default TCP port for the web dashboard server.
+const fn default_web_port() -> u16 {
+    7878
+}
+
+/// Default results per page in the web search interface.
+const fn default_web_page_size() -> usize {
+    100
 }
 
 /// Resolve the index database path from the `FILEFIND_DB` value and the configured path.
@@ -1180,5 +1266,60 @@ color = false
         assert_eq!("grouped".parse::<OutputFormat>(), Ok(OutputFormat::Grouped));
         assert_eq!("info".parse::<OutputFormat>(), Ok(OutputFormat::Info));
         assert!("unknown".parse::<OutputFormat>().is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_web_config {
+    use super::*;
+
+    #[test]
+    fn default_web_config_values() {
+        let config = UserConfig::default();
+        assert!(!config.web.enabled);
+        assert_eq!(config.web.host, "127.0.0.1");
+        assert_eq!(config.web.port, 7878);
+        assert!(config.web.open_browser);
+        assert_eq!(config.web.page_size, 100);
+        assert_eq!(config.web.bind_address(), "127.0.0.1:7878");
+        assert_eq!(config.web.url(), "http://127.0.0.1:7878");
+    }
+
+    #[test]
+    fn parses_web_section_from_toml() {
+        let config: UserConfig = toml::from_str(
+            r#"
+[web]
+enabled = true
+host = "::1"
+port = 9090
+open_browser = false
+page_size = 250
+"#,
+        )
+        .unwrap();
+
+        assert!(config.web.enabled);
+        assert_eq!(config.web.host, "::1");
+        assert_eq!(config.web.port, 9090);
+        assert!(!config.web.open_browser);
+        assert_eq!(config.web.page_size, 250);
+        assert_eq!(config.web.bind_address(), "[::1]:9090");
+        assert_eq!(config.web.url(), "http://[::1]:9090");
+    }
+
+    #[test]
+    fn clamps_page_size_into_supported_range() {
+        let low = WebConfig {
+            page_size: 0,
+            ..WebConfig::default()
+        };
+        assert_eq!(low.normalized_page_size(), 1);
+
+        let high = WebConfig {
+            page_size: 9_999,
+            ..WebConfig::default()
+        };
+        assert_eq!(high.normalized_page_size(), 500);
     }
 }

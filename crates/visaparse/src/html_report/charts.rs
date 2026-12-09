@@ -1,41 +1,25 @@
 //! Server-side SVG chart builders rendered directly from `VisaStatistics`.
 //!
-//! Emits theme-token-styled inline `<svg>` markup with `data-chart-col`,
-//! `data-chart-readout`, and `data-tooltip` attributes for lightweight hover interactions.
+//! Delegates shared primitives (palette, XML escaping, Y-axis grids, donut, vertical bars, and horizontal bars)
+//! to `cli_tools_web::charts`, adding visaparse-specific multi-year timeline,
+//! year-over-year overlay, and cumulative curves.
 
 use std::collections::HashMap;
-use std::f64::consts::PI;
 use std::fmt::Write as _;
+
+use cli_tools_web::charts::{
+    DonutOptions, DonutSlice, HorizontalBarItem, HorizontalBarOptions, VerticalBarItem, VerticalBarOptions,
+    empty_chart_markup, escape_xml, render_donut_chart_svg, render_horizontal_bar_chart_svg,
+    render_vertical_bar_chart_svg, scale_y, series_color_at, write_y_grid,
+};
 
 use crate::stats::{CategoryStats, MerchantStats, MonthlyStats, WeekdayStats, YearlyStats};
 use crate::types::format_cents_grouped_euro;
-
-/// Ordered chart series CSS color tokens shared between SVG charts and HTML legend badges.
-pub(super) const SERIES_COLORS: [&str; 10] = [
-    "hsl(var(--accent))",
-    "hsl(var(--teal))",
-    "hsl(var(--highlight))",
-    "hsl(var(--purple))",
-    "hsl(var(--positive))",
-    "hsl(var(--series-magenta))",
-    "hsl(var(--series-amber))",
-    "hsl(var(--series-lime))",
-    "hsl(var(--series-coral))",
-    "hsl(var(--muted-foreground))",
-];
 
 /// Abbreviated month labels used on grouped multi-year axes.
 const MONTH_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-
-/// Return the series color at `index` modulo the palette length without panicking.
-pub(super) fn series_color_at(index: usize) -> &'static str {
-    SERIES_COLORS
-        .get(index % SERIES_COLORS.len())
-        .copied()
-        .unwrap_or("hsl(var(--accent))")
-}
 
 /// Build a deterministic category-name to CSS color map.
 pub(super) fn build_category_color_map(categories: &[CategoryStats]) -> HashMap<String, &'static str> {
@@ -85,7 +69,15 @@ pub(super) fn render_monthly_timeline_svg(monthly: &[MonthlyStats]) -> String {
 
     let mut svg = String::with_capacity(4096);
     let _ = write!(svg, r#"<svg viewBox="0 0 {width} {height}" class="chart-svg">"#);
-    write_y_grid(&mut svg, pad_left, pad_top, width - pad_right, plot_height, max_net);
+    write_y_grid(
+        &mut svg,
+        pad_left,
+        pad_top,
+        width - pad_right,
+        plot_height,
+        max_net,
+        |val| format_compact_euro(val.round() as i64),
+    );
 
     let col_width = plot_width / monthly.len() as f64;
     let bar_width = (col_width * 0.68).clamp(4.0, 34.0);
@@ -187,6 +179,7 @@ pub(super) fn render_monthly_yoy_svg(monthly: &[MonthlyStats], yearly: &[YearlyS
         width - pad_right,
         plot_height,
         max_net as f64,
+        |val| format_compact_euro(val.round() as i64),
     );
 
     let group_width = plot_width / 12.0;
@@ -249,137 +242,116 @@ pub(super) fn render_cumulative_svg(monthly: &[MonthlyStats], yearly: &[YearlySt
     }
 }
 
-/// Render the clickable category donut SVG chart.
+/// Render the clickable category donut SVG chart via `cli_tools_web::charts`.
 pub(super) fn render_category_donut_svg(
     categories: &[CategoryStats],
     net_total_cents: i64,
     category_colors: &HashMap<String, &'static str>,
 ) -> String {
-    let positives: Vec<&CategoryStats> = categories.iter().filter(|entry| entry.net_cents > 0).collect();
-    if positives.is_empty() {
-        return empty_chart_markup("No category data.");
-    }
+    let entries: Vec<(&CategoryStats, String, String, &'static str)> = categories
+        .iter()
+        .filter(|entry| entry.net_cents > 0)
+        .map(|entry| {
+            let color = category_colors
+                .get(&entry.name)
+                .copied()
+                .unwrap_or_else(|| series_color_at(0));
+            let readout = format!(
+                "{} · {} ({:.1}%)",
+                entry.name,
+                format_cents_grouped_euro(entry.net_cents),
+                entry.share_percent
+            );
+            let tooltip = format!(
+                "{}\n{} ({:.1}%)\n{} items",
+                entry.name,
+                format_cents_grouped_euro(entry.net_cents),
+                entry.share_percent,
+                entry.count
+            );
+            (entry, readout, tooltip, color)
+        })
+        .collect();
 
-    let total_positive: i64 = positives.iter().map(|entry| entry.net_cents).sum();
-    let size = 196.0_f64;
-    let radius = 68.0_f64;
-    let center = size / 2.0;
-    let circumference = 2.0 * PI * radius;
-    let mut offset = 0.0_f64;
+    let slices: Vec<DonutSlice<'_>> = entries
+        .iter()
+        .map(|(entry, readout, tooltip, color)| DonutSlice {
+            value: entry.net_cents as f64,
+            fill: color,
+            readout,
+            tooltip,
+            data_attribute: Some(("data-filter-category", entry.name.as_str())),
+        })
+        .collect();
 
-    let mut svg = String::with_capacity(2048);
-    let _ = write!(
-        svg,
-        r#"<svg viewBox="0 0 {size} {size}" class="chart-svg" style="max-width:196px;margin:0 auto">"#
-    );
-
-    for entry in positives {
-        let fraction = entry.net_cents as f64 / total_positive as f64;
-        let dash = fraction * circumference;
-        let color = category_colors
-            .get(&entry.name)
-            .copied()
-            .unwrap_or_else(|| series_color_at(0));
-        let readout = format!(
-            "{} · {} ({:.1}%)",
-            entry.name,
-            format_cents_grouped_euro(entry.net_cents),
-            entry.share_percent
-        );
-        let tooltip = format!(
-            "{}\n{} ({:.1}%)\n{} items",
-            entry.name,
-            format_cents_grouped_euro(entry.net_cents),
-            entry.share_percent,
-            entry.count
-        );
-        let _ = write!(
-            svg,
-            r#"<g data-chart-col="1" data-filter-category="{}" data-chart-readout="{}" data-tooltip="{}"><circle cx="{center}" cy="{center}" r="{radius}" fill="none" stroke="{color}" stroke-width="24" stroke-dasharray="{dash:.2} {:.2}" stroke-dashoffset="{:.2}" transform="rotate(-90 {center} {center})" class="chart-bar"/></g>"#,
-            escape_xml(&entry.name),
-            escape_xml(&readout),
-            escape_xml(&tooltip),
-            circumference - dash,
-            -offset,
-        );
-        offset += dash;
-    }
-
-    let _ = write!(
-        svg,
-        r#"<text x="{center}" y="{:.1}" text-anchor="middle" class="chart-axis-label">TOTAL</text>"#,
-        center - 3.0,
-    );
-    let _ = write!(
-        svg,
-        r#"<text x="{center}" y="{:.1}" text-anchor="middle" fill="hsl(var(--foreground))" style="font-family:var(--font-display);font-size:13px;font-weight:700">{}</text>"#,
-        center + 14.0,
-        escape_xml(&format_compact_euro(net_total_cents)),
-    );
-    svg.push_str("</svg>");
-    svg
+    let total_label = format_compact_euro(net_total_cents);
+    render_donut_chart_svg(
+        &slices,
+        &DonutOptions {
+            center_label: "TOTAL",
+            center_value: &total_label,
+            empty_message: "No category data.",
+            ..DonutOptions::default()
+        },
+    )
 }
 
-/// Render the Monday through Sunday weekday spending vertical bar chart.
+/// Render the Monday through Sunday weekday spending vertical bar chart via `cli_tools_web::charts`.
 pub(super) fn render_weekday_svg(weekdays: &[WeekdayStats; 7]) -> String {
-    let max_day = weekdays.iter().map(|day| day.net_cents).max().unwrap_or(100).max(100) as f64;
+    let prepared: Vec<(&WeekdayStats, &'static str, String, String)> = weekdays
+        .iter()
+        .enumerate()
+        .map(|(index, day)| {
+            let fill = if index >= 5 {
+                "hsl(var(--purple))"
+            } else {
+                "hsl(var(--accent))"
+            };
+            let readout = format!(
+                "{} · {} ({:.1}%, {}x)",
+                day.short_name,
+                format_cents_grouped_euro(day.net_cents),
+                day.share_percent,
+                day.count,
+            );
+            let tooltip = format!(
+                "{}\n{} ({:.1}%)\n{} transactions",
+                day.name,
+                format_cents_grouped_euro(day.net_cents),
+                day.share_percent,
+                day.count,
+            );
+            (day, fill, readout, tooltip)
+        })
+        .collect();
 
-    let width = 520.0_f64;
-    let height = 210.0_f64;
-    let pad_left = 52.0_f64;
-    let pad_right = 14.0_f64;
-    let pad_top = 16.0_f64;
-    let pad_bottom = 30.0_f64;
-    let plot_width = width - pad_left - pad_right;
-    let plot_height = height - pad_top - pad_bottom;
+    let items: Vec<VerticalBarItem<'_>> = prepared
+        .iter()
+        .map(|(day, fill, readout, tooltip)| VerticalBarItem {
+            label: &day.short_name,
+            value: day.net_cents.max(0) as f64,
+            fill,
+            readout,
+            tooltip,
+            data_attribute: None,
+        })
+        .collect();
 
-    let mut svg = String::with_capacity(2048);
-    let _ = write!(svg, r#"<svg viewBox="0 0 {width} {height}" class="chart-svg">"#);
-    write_y_grid(&mut svg, pad_left, pad_top, width - pad_right, plot_height, max_day);
-
-    let col_width = plot_width / 7.0;
-    let bar_width = col_width * 0.56;
-    for (index, day) in weekdays.iter().enumerate() {
-        let col_x = (index as f64).mul_add(col_width, pad_left);
-        let center_x = col_x + col_width / 2.0;
-        let bar_height = (day.net_cents.max(0) as f64 / max_day) * plot_height;
-        let fill = if index >= 5 {
-            "hsl(var(--purple))"
-        } else {
-            "hsl(var(--accent))"
-        };
-        let readout = format!(
-            "{} · {} ({:.1}%, {}x)",
-            day.short_name,
-            format_cents_grouped_euro(day.net_cents),
-            day.share_percent,
-            day.count,
-        );
-        let tooltip = format!(
-            "{}\n{} ({:.1}%)\n{} transactions",
-            day.name,
-            format_cents_grouped_euro(day.net_cents),
-            day.share_percent,
-            day.count,
-        );
-        let _ = write!(
-            svg,
-            r#"<g data-chart-col="1" data-chart-readout="{}" data-tooltip="{}"><rect x="{:.1}" y="{:.1}" width="{bar_width:.1}" height="{bar_height:.1}" rx="2" fill="{fill}" class="chart-bar"/><rect x="{col_x:.1}" y="{pad_top:.1}" width="{col_width:.1}" height="{plot_height:.1}" class="chart-hit"/></g>"#,
-            escape_xml(&readout),
-            escape_xml(&tooltip),
-            center_x - bar_width / 2.0,
-            pad_top + plot_height - bar_height,
-        );
-        let _ = write!(
-            svg,
-            r#"<text x="{center_x:.1}" y="{:.1}" text-anchor="middle" class="chart-axis-label">{}</text>"#,
-            height - 10.0,
-            escape_xml(&day.short_name),
-        );
-    }
-
-    svg.push_str("</svg>");
-    svg
+    render_vertical_bar_chart_svg(
+        &items,
+        &VerticalBarOptions {
+            width: 520.0,
+            height: 210.0,
+            pad_left: 52.0,
+            pad_right: 14.0,
+            pad_top: 16.0,
+            pad_bottom: 30.0,
+            bar_width_ratio: 0.56,
+            min_max_value: 100.0,
+            empty_message: "No weekday data.",
+        },
+        |val| format_compact_euro(val.round() as i64),
+    )
 }
 
 /// Render clickable top-15 horizontal merchant bars ranked by spend or frequency.
@@ -389,87 +361,69 @@ pub(super) fn render_merchants_svg(
     category_colors: &HashMap<String, &'static str>,
 ) -> String {
     let slice = merchants.get(..15).unwrap_or(merchants);
-    if slice.is_empty() {
-        return empty_chart_markup("No merchant data available.");
-    }
-
-    let row_height = 24.0_f64;
-    let width = 960.0_f64;
-    let height = (slice.len() as f64).mul_add(row_height, 12.0);
-    let label_width = 240.0_f64;
-    let value_width = 135.0_f64;
-    let bar_area = width - label_width - value_width - 16.0;
-    let max_metric = slice
+    let prepared: Vec<(&MerchantStats, f64, &'static str, String, String, String)> = slice
         .iter()
         .map(|entry| {
-            if by_frequency {
+            let metric_val = if by_frequency {
                 entry.count as f64
             } else {
                 entry.net_cents.max(0) as f64
-            }
-        })
-        .fold(1.0_f64, f64::max);
-
-    let mut svg = String::with_capacity(4096);
-    let _ = write!(svg, r#"<svg viewBox="0 0 {width} {height}" class="chart-svg">"#);
-
-    for (index, entry) in slice.iter().enumerate() {
-        let row_y = (index as f64).mul_add(row_height, 6.0);
-        let metric_val = if by_frequency {
-            entry.count as f64
-        } else {
-            entry.net_cents.max(0) as f64
-        };
-        let bar_width = ((metric_val / max_metric) * bar_area).max(2.0);
-        let label = truncate_chars(&entry.name, 30);
-        let color = category_colors
-            .get(&entry.category)
-            .copied()
-            .unwrap_or_else(|| series_color_at(0));
-        let readout = format!(
-            "{} · {} ({}x, avg {})",
-            entry.name,
-            format_cents_grouped_euro(entry.net_cents),
-            entry.count,
-            format_cents_grouped_euro(entry.average_cents),
-        );
-        let tooltip = format!(
-            "{} [{}]\nTotal: {} ({:.1}%)\nCount: {} · Avg: {}",
-            entry.name,
-            entry.category,
-            format_cents_grouped_euro(entry.net_cents),
-            entry.share_percent,
-            entry.count,
-            format_cents_grouped_euro(entry.average_cents),
-        );
-        let right_text = if by_frequency {
-            format!("{}x · {}", entry.count, format_cents_grouped_euro(entry.net_cents))
-        } else {
-            format!(
-                "{} ({:.1}%)",
+            };
+            let color = category_colors
+                .get(&entry.category)
+                .copied()
+                .unwrap_or_else(|| series_color_at(0));
+            let readout = format!(
+                "{} · {} ({}x, avg {})",
+                entry.name,
                 format_cents_grouped_euro(entry.net_cents),
-                entry.share_percent
-            )
-        };
+                entry.count,
+                format_cents_grouped_euro(entry.average_cents),
+            );
+            let tooltip = format!(
+                "{} [{}]\nTotal: {} ({:.1}%)\nCount: {} · Avg: {}",
+                entry.name,
+                entry.category,
+                format_cents_grouped_euro(entry.net_cents),
+                entry.share_percent,
+                entry.count,
+                format_cents_grouped_euro(entry.average_cents),
+            );
+            let right_text = if by_frequency {
+                format!("{}x · {}", entry.count, format_cents_grouped_euro(entry.net_cents))
+            } else {
+                format!(
+                    "{} ({:.1}%)",
+                    format_cents_grouped_euro(entry.net_cents),
+                    entry.share_percent
+                )
+            };
+            (entry, metric_val, color, right_text, readout, tooltip)
+        })
+        .collect();
 
-        let _ = write!(
-            svg,
-            r#"<g data-chart-col="1" data-filter-merchant="{}" data-chart-readout="{}" data-tooltip="{}"><rect x="0" y="{:.1}" width="{width}" height="{row_height}" class="chart-hit"/><text x="4" y="{:.1}" class="chart-axis-label" fill="hsl(var(--foreground))">{}</text><rect x="{label_width}" y="{:.1}" width="{bar_width:.1}" height="13" rx="2" fill="{color}" class="chart-bar"/><text x="{:.1}" y="{:.1}" text-anchor="end" class="chart-axis-label">{}</text></g>"#,
-            escape_xml(&entry.name),
-            escape_xml(&readout),
-            escape_xml(&tooltip),
-            row_y - 2.0,
-            row_y + 13.0,
-            escape_xml(&label),
-            row_y + 3.0,
-            width - 4.0,
-            row_y + 13.0,
-            escape_xml(&right_text),
-        );
-    }
+    let items: Vec<HorizontalBarItem<'_>> = prepared
+        .iter()
+        .map(
+            |(entry, value, color, right_text, readout, tooltip)| HorizontalBarItem {
+                label: &entry.name,
+                value: *value,
+                fill: color,
+                right_text,
+                readout,
+                tooltip,
+                data_attribute: Some(("data-filter-merchant", entry.name.as_str())),
+            },
+        )
+        .collect();
 
-    svg.push_str("</svg>");
-    svg
+    render_horizontal_bar_chart_svg(
+        &items,
+        &HorizontalBarOptions {
+            empty_message: "No merchant data available.",
+            ..HorizontalBarOptions::default()
+        },
+    )
 }
 
 /// Render overlaid per-year cumulative trajectories across Jan–Dec.
@@ -512,6 +466,7 @@ fn render_cumulative_multi_year_svg(monthly: &[MonthlyStats], yearly: &[YearlySt
         width - pad_right,
         plot_height,
         max_cum as f64,
+        |val| format_compact_euro(val.round() as i64),
     );
 
     for &year in &years {
@@ -589,7 +544,15 @@ fn render_cumulative_single_year_svg(monthly: &[MonthlyStats]) -> String {
 
     let mut svg = String::with_capacity(4096);
     let _ = write!(svg, r#"<svg viewBox="0 0 {width} {height}" class="chart-svg">"#);
-    write_y_grid(&mut svg, pad_left, pad_top, width - pad_right, plot_height, max_val);
+    write_y_grid(
+        &mut svg,
+        pad_left,
+        pad_top,
+        width - pad_right,
+        plot_height,
+        max_val,
+        |val| format_compact_euro(val.round() as i64),
+    );
 
     let coords: Vec<(f64, f64, &str, i64, i64)> = points
         .iter()
@@ -655,59 +618,4 @@ fn render_cumulative_single_year_svg(monthly: &[MonthlyStats]) -> String {
 
     svg.push_str("</svg>");
     svg
-}
-
-/// Convert a non-negative data value into its SVG Y coordinate inside `[pad_top, pad_top + plot_height]`.
-fn scale_y(value: f64, max_value: f64, pad_top: f64, plot_height: f64) -> f64 {
-    (value / max_value).mul_add(-plot_height, pad_top + plot_height)
-}
-
-/// Write horizontal grid lines and left Y-axis tick labels onto `svg`.
-fn write_y_grid(svg: &mut String, pad_left: f64, pad_top: f64, x_end: f64, plot_height: f64, max_value: f64) {
-    for step in 0..=4 {
-        let value = (max_value / 4.0) * f64::from(step);
-        let y_pos = scale_y(value, max_value, pad_top, plot_height);
-        let _ = write!(
-            svg,
-            r#"<line x1="{pad_left:.1}" y1="{y_pos:.1}" x2="{x_end:.1}" y2="{y_pos:.1}" class="chart-grid-line"/>"#
-        );
-        let _ = write!(
-            svg,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="end" class="chart-axis-label">{}</text>"#,
-            pad_left - 6.0,
-            y_pos + 3.0,
-            escape_xml(&format_compact_euro(value.round() as i64)),
-        );
-    }
-}
-
-/// Render an empty-state placeholder block when a chart has no series data.
-fn empty_chart_markup(message: &str) -> String {
-    format!(r#"<div class="empty-state">{}</div>"#, escape_xml(message))
-}
-
-/// Truncate a label cleanly by character count, appending an ellipsis when shortened.
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{prefix}…")
-}
-
-/// Escape XML special characters for safe SVG text and attribute values.
-fn escape_xml(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            '\n' => escaped.push_str("&#10;"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }

@@ -39,6 +39,7 @@ askama = { workspace = true }
 blake3 = { workspace = true }
 cli-tools-common = { workspace = true }
 cli-tools-db = { workspace = true, default-features = false }
+cli-tools-web = { workspace = true }
 encoding_rs = { workspace = true }
 jiff = { workspace = true }
 redb = { workspace = true }

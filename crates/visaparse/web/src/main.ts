@@ -2,9 +2,11 @@
  * Lightweight browser interaction island for the Askama-rendered visaparse HTML report.
  *
  * All statistics, KPIs, SVG charts, and tables are rendered in Rust.
- * This script binds theme persistence, SVG hover readouts and tooltips,
- * panel view toggles, and client-side filtering/sorting/pagination on transaction rows.
+ * This script wires shared @cli-tools/web-theme helpers (theme persistence, SVG hover readouts,
+ * panel view toggles) together with client-side filtering, sorting, and pagination on transaction rows.
  */
+
+import { initChartHoverInteractions, initPanelToggles, initThemeToggle } from "@cli-tools/web-theme";
 
 import {
   type SortDirection,
@@ -22,88 +24,6 @@ const PAGE_SIZE = 100;
 interface BoundTransactionRow {
   element: HTMLTableRowElement;
   data: TransactionRowData;
-}
-
-/** Updates theme toggle button text and aria-label to reflect the active theme. */
-function syncThemeButtonLabel(): void {
-  const button = document.getElementById("btn-theme");
-  if (!button) {
-    return;
-  }
-  const isDark = document.documentElement.classList.contains("dark");
-  button.textContent = isDark ? "Light Theme" : "Dark Theme";
-  button.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
-}
-
-/** Positions the floating tooltip near the pointer without clipping viewport bounds. */
-function positionTooltip(tooltip: HTMLElement, event: MouseEvent): void {
-  const padding = 12;
-  let left = event.clientX + padding;
-  let top = event.clientY + padding;
-  const rect = tooltip.getBoundingClientRect();
-  if (left + rect.width > window.innerWidth - 8) {
-    left = Math.max(8, event.clientX - rect.width - padding);
-  }
-  if (top + rect.height > window.innerHeight - 8) {
-    top = Math.max(8, event.clientY - rect.height - padding);
-  }
-  tooltip.style.left = `${left}px`;
-  tooltip.style.top = `${top}px`;
-}
-
-/** Binds hover column highlights, live focus readouts, and floating tooltips on Rust-rendered SVGs. */
-function initChartHoverInteractions(tooltip: HTMLElement): void {
-  const panels = document.querySelectorAll<HTMLElement>("[data-chart-root]");
-  for (const panel of panels) {
-    const readout = panel.querySelector<HTMLElement>("[data-chart-readout]");
-    const defaultReadout = readout?.dataset.defaultReadout ?? readout?.textContent ?? "";
-    const columns = Array.from(panel.querySelectorAll<SVGElement>("[data-chart-col]"));
-
-    for (const column of columns) {
-      column.addEventListener("mouseenter", (event: MouseEvent) => {
-        for (const other of columns) {
-          other.classList.toggle("is-active", other === column);
-        }
-        const info = column.getAttribute("data-chart-readout") ?? defaultReadout;
-        if (readout) {
-          readout.textContent = info;
-        }
-        tooltip.textContent = column.getAttribute("data-tooltip") ?? info;
-        tooltip.classList.add("is-visible");
-        positionTooltip(tooltip, event);
-      });
-      column.addEventListener("mousemove", (event: MouseEvent) => {
-        positionTooltip(tooltip, event);
-      });
-      column.addEventListener("mouseleave", () => {
-        column.classList.remove("is-active");
-        if (readout) {
-          readout.textContent = defaultReadout;
-        }
-        tooltip.classList.remove("is-visible");
-      });
-    }
-  }
-}
-
-/** Binds view-switching buttons for pre-rendered panel tabs (Timeline/YoY, Spend/Freq, Largest/Movers). */
-function initPanelToggles(): void {
-  const buttons = document.querySelectorAll<HTMLButtonElement>("[data-panel-toggle]");
-  for (const button of buttons) {
-    button.addEventListener("click", () => {
-      const group = button.dataset.panelToggle;
-      const target = button.dataset.panelTarget;
-      if (!group || !target) {
-        return;
-      }
-      for (const sibling of document.querySelectorAll<HTMLButtonElement>(`[data-panel-toggle="${group}"]`)) {
-        sibling.classList.toggle("is-active", sibling.dataset.panelTarget === target);
-      }
-      for (const view of document.querySelectorAll<HTMLElement>(`[data-panel-view="${group}"]`)) {
-        view.classList.toggle("hidden", view.dataset.panelName !== target);
-      }
-    });
-  }
 }
 
 /** Extracts typed row metadata from Rust-rendered `<tr data-tx-row="1">` elements. */
@@ -128,17 +48,7 @@ function readTransactionRows(tbody: HTMLElement): BoundTransactionRow[] {
 
 /** Bootstraps all lightweight report interactions inside the current document. */
 function initReport(): void {
-  document.getElementById("btn-theme")?.addEventListener("click", () => {
-    const nextDark = !document.documentElement.classList.contains("dark");
-    document.documentElement.classList.toggle("dark", nextDark);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, nextDark ? "dark" : "light");
-    } catch {
-      // Ignore storage errors in restricted offline browser contexts.
-    }
-    syncThemeButtonLabel();
-  });
-  syncThemeButtonLabel();
+  initThemeToggle(THEME_STORAGE_KEY);
 
   document.getElementById("btn-print")?.addEventListener("click", () => {
     window.print();

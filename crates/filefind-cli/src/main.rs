@@ -8,6 +8,7 @@ mod query;
 #[cfg(test)]
 mod test_utils;
 mod utils;
+mod web;
 
 use std::path::PathBuf;
 
@@ -130,6 +131,25 @@ pub enum Command {
         limit: Option<usize>,
     },
 
+    /// Launch the local web dashboard
+    Web {
+        /// Interface to bind to (defaults to [web].host or 127.0.0.1)
+        #[arg(short = 'H', long)]
+        host: Option<String>,
+
+        /// TCP port to listen on (defaults to [web].port or 7878)
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+
+        /// Do not open the dashboard automatically in the default browser
+        #[arg(short = 'n', long)]
+        no_open: bool,
+
+        /// Disable file move and trash endpoints for this session
+        #[arg(short = 'R', long)]
+        read_only: bool,
+    },
+
     /// Generate shell completion scripts
     Completion {
         /// Shell to generate completion for
@@ -198,6 +218,22 @@ fn main() -> Result<()> {
         colored::control::set_override(false);
     }
 
+    if let Some(Command::Web {
+        host,
+        port,
+        no_open,
+        read_only,
+    }) = &config.command
+    {
+        let launch_args = web::WebLaunchArgs {
+            host: host.clone(),
+            port: *port,
+            no_open: *no_open,
+            read_only: *read_only,
+        };
+        return web::run_web(&user_config, config.database_path.clone(), &launch_args);
+    }
+
     let backend = QueryBackend::from_config(user_config, &config);
 
     // Handle subcommands
@@ -207,7 +243,7 @@ fn main() -> Result<()> {
         Some(Command::Duplicates { drive, limit }) => {
             cli::show_duplicates(&backend, drive, *limit, config.verbose, &config.hyperlinks)
         }
-        Some(Command::Completion { .. }) => unreachable!("Handled above"),
+        Some(Command::Web { .. } | Command::Completion { .. }) => unreachable!("Handled above"),
         None => cli::run_search(&config, &backend),
     }
 }
@@ -727,6 +763,68 @@ mod tests {
                 assert!(limit.is_none());
             }
             other => panic!("Expected Duplicates command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_web_subcommand_defaults() {
+        let cli = parse(&["web"]);
+        match &cli.command {
+            Some(Command::Web {
+                host,
+                port,
+                no_open,
+                read_only,
+            }) => {
+                assert!(host.is_none());
+                assert!(port.is_none());
+                assert!(!no_open);
+                assert!(!read_only);
+            }
+            other => panic!("Expected Web command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_web_subcommand_short_and_long_flags() {
+        let cli = parse(&["web", "-H", "127.0.0.1", "-p", "8080", "-n", "-R"]);
+        match &cli.command {
+            Some(Command::Web {
+                host,
+                port,
+                no_open,
+                read_only,
+            }) => {
+                assert_eq!(host.as_deref(), Some("127.0.0.1"));
+                assert_eq!(*port, Some(8080));
+                assert!(*no_open);
+                assert!(*read_only);
+            }
+            other => panic!("Expected Web command, got {other:?}"),
+        }
+
+        let cli_long = parse(&[
+            "web",
+            "--host",
+            "localhost",
+            "--port",
+            "9090",
+            "--no-open",
+            "--read-only",
+        ]);
+        match &cli_long.command {
+            Some(Command::Web {
+                host,
+                port,
+                no_open,
+                read_only,
+            }) => {
+                assert_eq!(host.as_deref(), Some("localhost"));
+                assert_eq!(*port, Some(9090));
+                assert!(*no_open);
+                assert!(*read_only);
+            }
+            other => panic!("Expected Web command, got {other:?}"),
         }
     }
 

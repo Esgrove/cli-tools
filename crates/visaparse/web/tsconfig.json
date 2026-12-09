@@ -1,15 +1,10 @@
 {
+  "extends": "../../web/tsconfig.json",
   "compilerOptions": {
-    "target": "ESNext",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "lib": ["ESNext", "DOM", "DOM.Iterable"],
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "noEmit": true,
-    "skipLibCheck": true,
-    "isolatedModules": true,
-    "types": ["bun"]
+    "typeRoots": ["../../web/node_modules/@types"],
+    "paths": {
+      "@cli-tools/web-theme": ["../../web/theme/src/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
 }

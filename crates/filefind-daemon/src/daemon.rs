@@ -21,7 +21,7 @@ use filefind_common::{
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
-use crate::ipc_server::{IpcServerState, IpcToDaemon, spawn_ipc_server};
+use crate::ipc_server::{EmbeddedDaemonControl, IpcServerState, IpcToDaemon, spawn_ipc_server_with_control};
 use crate::mft::detect_ntfs_volumes;
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
@@ -83,6 +83,9 @@ pub struct Daemon {
     /// Receiver for IPC commands.
     ipc_receiver: Option<mpsc::Receiver<IpcToDaemon>>,
 
+    /// Optional embedded `filefind-web` HTTP/SSE server sharing `ipc_state.memory_index`.
+    web_server: Option<filefind_web::RunningWebServer>,
+
     /// Whether indexing is currently paused.
     is_paused: bool,
 
@@ -107,6 +110,9 @@ pub struct DaemonOptions {
 
     /// Force a full rescan on startup.
     pub rescan: bool,
+
+    /// Host the embedded local web dashboard in-process.
+    pub web: bool,
 
     /// USN Journal poll interval in milliseconds.
     /// Controls how often the daemon checks for NTFS file system changes.
@@ -167,6 +173,7 @@ impl Daemon {
             volume_mounts: Vec::new(),
             ipc_state: Arc::new(IpcServerState::new()),
             ipc_receiver: None,
+            web_server: None,
             is_paused: false,
             recovery_pending: false,
             unavailable_roots_pending: false,
@@ -217,7 +224,8 @@ impl Daemon {
         self.shutdown.store(false, Ordering::Relaxed);
 
         // Start IPC server and fail immediately if another instance owns the control endpoint.
-        let ipc_receiver = spawn_ipc_server(Arc::clone(&self.ipc_state), Arc::clone(&self.shutdown))?;
+        let (ipc_sender, ipc_receiver) =
+            spawn_ipc_server_with_control(Arc::clone(&self.ipc_state), Arc::clone(&self.shutdown))?;
         self.ipc_receiver = Some(ipc_receiver);
 
         // Initialize database
@@ -231,8 +239,30 @@ impl Daemon {
 
         self.database = Some(database);
 
-        // Load the persisted index into RAM right away so IPC queries work during startup scans.
+        // Load the persisted index into RAM right away so IPC and embedded web queries work during startup scans.
         self.reload_memory_index()?;
+
+        // Optionally start the embedded local web dashboard sharing the live MemoryIndex.
+        if self.options.web || self.config.web.enabled {
+            let control = Arc::new(EmbeddedDaemonControl::new(Arc::clone(&self.ipc_state), ipc_sender));
+            let source = filefind_web::InProcessSource::embedded_daemon(
+                Arc::clone(&self.ipc_state.memory_index),
+                None,
+                Some(database_path.clone()),
+                control,
+            );
+            let web_options =
+                filefind_web::WebServerOptions::from_config(&self.config.web, self.config.daemon.path_mappings.clone());
+            let server =
+                filefind_web::start_web_server(Arc::new(filefind_web::WebDataSource::InProcess(source)), web_options)
+                    .await
+                    .context("Failed to start embedded filefind-web dashboard")?;
+            info!("Embedded filefind-web dashboard listening at {}", server.url());
+            if self.verbose() {
+                print_green!("Web dashboard listening at {}", server.url());
+            }
+            self.web_server = Some(server);
+        }
 
         // Arm the file watcher before walking so changes during startup scans are buffered and replayed.
         // Drives that get a USN monitor after the scan are left to their journal.
@@ -302,6 +332,11 @@ impl Daemon {
         self.state = DaemonState::Stopping;
         self.ipc_state.state.store(DaemonStateInfo::Stopping);
         self.shutdown.store(true, Ordering::Relaxed);
+
+        // Shut down the embedded web dashboard if running.
+        if self.web_server.take().is_some() {
+            info!("Stopping embedded filefind-web dashboard");
+        }
 
         // Stop all USN monitors
         for (drive_letter, monitor) in &self.volume_monitors {
@@ -452,6 +487,10 @@ impl Daemon {
                         self.ipc_state.update_from_memory_index();
                     }
                     self.ipc_state.state.store(DaemonStateInfo::Running);
+                }
+                IpcToDaemon::DrainPendingQueue => {
+                    info!("Received drain-pending-queue command via IPC");
+                    self.apply_queued_path_changes();
                 }
             }
         }
@@ -1351,9 +1390,14 @@ impl Daemon {
         let Some(ref database) = self.database else {
             return;
         };
-        match index_queue::has_pending(database) {
-            Ok(true) => {}
-            Ok(false) => return,
+        match index_queue::pending_count(database) {
+            Ok(0) => {
+                self.ipc_state.pending_changes.store(0, Ordering::Relaxed);
+                return;
+            }
+            Ok(count) => {
+                self.ipc_state.pending_changes.store(count, Ordering::Relaxed);
+            }
             Err(error) => {
                 warn!("Failed to check queued index changes: {error:#}");
                 return;
@@ -1386,6 +1430,11 @@ impl Daemon {
             if let Some(ref database) = self.database {
                 self.ipc_state.update_from_database(database);
             }
+        }
+        if let Some(ref database) = self.database
+            && let Ok(remaining) = index_queue::pending_count(database)
+        {
+            self.ipc_state.pending_changes.store(remaining, Ordering::Relaxed);
         }
     }
 
@@ -1511,6 +1560,7 @@ impl Default for DaemonOptions {
         Self {
             foreground: false,
             rescan: false,
+            web: false,
             usn_poll_interval_ms: DEFAULT_USN_POLL_INTERVAL_MS,
             watcher_debounce_ms: DEFAULT_WATCHER_DEBOUNCE_MS,
         }
@@ -1838,12 +1888,14 @@ mod tests {
         let options = DaemonOptions {
             foreground: true,
             rescan: true,
+            web: true,
             usn_poll_interval_ms: 500,
             watcher_debounce_ms: 200,
         };
 
         assert!(options.foreground);
         assert!(options.rescan);
+        assert!(options.web);
         assert_eq!(options.usn_poll_interval_ms, 500);
         assert_eq!(options.watcher_debounce_ms, 200);
     }
@@ -3360,6 +3412,7 @@ mod tests {
         let options = DaemonOptions {
             foreground: true,
             rescan: true,
+            web: false,
             usn_poll_interval_ms: 250,
             watcher_debounce_ms: 500,
         };

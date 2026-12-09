@@ -1,0 +1,17 @@
+{
+  "name": "@cli-tools/web-theme",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared light/dark color tokens, component styles, and browser UI helpers for cli-tools web views.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tokens.css": "./src/tokens.css",
+    "./components.css": "./src/components.css"
+  },
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "bun check",
+    "test": "bun test tests/*.test.ts"
+  }
+}

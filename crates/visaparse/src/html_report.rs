@@ -11,6 +11,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use askama::Template;
+use cli_tools_web::charts::series_color_at;
 use jiff::ZonedDateTime;
 
 use crate::rules::ProcessingRules;
@@ -18,10 +19,10 @@ use crate::stats::VisaStatistics;
 use crate::types::{ReconciliationWarning, VisaItem, format_cents_grouped_euro};
 use charts::{
     build_category_color_map, render_category_donut_svg, render_cumulative_svg, render_merchants_svg,
-    render_monthly_timeline_svg, render_monthly_yoy_svg, render_weekday_svg, series_color_at, year_color,
+    render_monthly_timeline_svg, render_monthly_yoy_svg, render_weekday_svg, year_color,
 };
 
-/// Offline stylesheet with light and dark theme tokens.
+/// Visaparse-specific stylesheet overrides layered on top of `cli_tools_web::THEME_CSS`.
 const REPORT_CSS: &str = include_str!("html_report/style.css");
 
 /// Lightweight browser interaction script bundled from `crates/visaparse/web/`.
@@ -32,6 +33,8 @@ const REPORT_JS: &str = include_str!("html_report/app.js");
 #[template(path = "report.html")]
 struct ReportTemplate<'a> {
     title: &'a str,
+    theme_bootstrap_js: String,
+    theme_css: &'static str,
     css: &'static str,
     js: &'static str,
     generated_at: String,
@@ -178,6 +181,8 @@ pub fn render_html_report(
 
     let template = ReportTemplate {
         title,
+        theme_bootstrap_js: cli_tools_web::theme_bootstrap_script("visaparse-theme"),
+        theme_css: cli_tools_web::THEME_CSS,
         css: REPORT_CSS,
         js: REPORT_JS,
         generated_at: ZonedDateTime::now().strftime("%Y-%m-%d %H:%M").to_string(),
@@ -574,6 +579,9 @@ mod test_html_report {
         assert!(html.contains("data-tx-row=\"1\""));
         assert!(html.contains("K-MARKET"));
         assert!(html.contains("44,40€"));
+        assert!(html.contains("--tone-accent-fg:"));
+        assert!(html.contains(r#"localStorage.getItem("visaparse-theme")"#));
+        assert!(html.contains(".btn.is-dj-active"));
 
         // Verify zero external network assets (HTTP/HTTPS references).
         assert!(!html.contains("https://"));
