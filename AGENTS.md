@@ -197,9 +197,14 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/dupefind/benches/dupe_find.rs` - Stem normalization, duplicate grouping, regex matching,
   and the full matcher on 1000 and 10000 generated files
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
+- `crates/filefind-common/benches/database.rs` - Index inserts, searches, and duplicate grouping in memory,
+  and clean and incremental scan writes of 100 000 entries to a file-backed index
 - `crates/filefind-common/benches/index_updates.rs` - Applying 1000 generated renames of unindexed
   and indexed files inside one of ten configured roots, some of them missing like offline drives
 - `crates/filefind-common/benches/scope.rs` - Index scope root, exclusion, and glob checks on generated paths
+- `crates/filefind-common/benches/walk.rs` - Directory walks of generated trees,
+  locally and with a per-directory delay that models a network share,
+  including a tree with one slow directory at every depth
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/rsorder/benches/rsorder.rs` - Checking every Rust source of this repository,
   and fixing a generated file with its items in reverse order
@@ -390,6 +395,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     which tools fill and the daemon and the CLI drain
   - `ipc.rs` - Daemon IPC client and protocol, behind the `ipc` feature (overridable with `FILEFIND_IPC_PATH`)
   - `types.rs` - File entries, volumes, and file change events
+  - `walk.rs` - Parallel directory walker for roots without a readable MFT, behind the `walk` feature
     - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, and move matching files
     - `crates/filefind-daemon/` → `filefindd` - Background indexer using NTFS MFT reads, the USN journal,
       and a file system watcher for other drives.

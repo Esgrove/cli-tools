@@ -52,8 +52,12 @@ and the root `AGENTS.md` for the general workspace rules.
   Non-NTFS volumes run the volume pruner after the scan.
 - **Clean mode**, from `--force` or `force_clean_scan`,
   deletes all existing entries of a volume before inserting new ones.
+  The secondary file indexes are dropped while the volumes are written and rebuilt once at the end.
   Use it for complete rebuilds.
   Clean mode is used automatically when the database is empty.
+- The roots scan concurrently, and the database writes their results one at a time as they finish.
+  Each root logs a "Scanned" line with its scan time when its scan finishes,
+  and an "Indexed" line with its write time once its entries are in the index.
 
 ## File watcher on non-NTFS and network drives
 
@@ -65,7 +69,7 @@ and the root `AGENTS.md` for the general workspace rules.
   reports one watcher error, and its changes reach the index only through the periodic scan.
 - An elevated daemon runs in its own logon session and may not reach a UNC path the user's session reaches,
   while a mapped drive letter works when `EnableLinkedConnections` is set.
-- Walks the directories for the initial scan.
+- Walks the directories for the initial scan with `filefind_common::walk` on the blocking pool.
 - Receives change notifications in real time, debounced before they reach the daemon.
 - Renames become a single rename change when both the old and the new name are known.
   An old name without a new one within the debounce period is a delete, and a new name without an old one is a create.
