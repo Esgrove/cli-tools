@@ -857,3 +857,86 @@ fn ipc_exact_path_lookup_handles_reports_with_20_children_pending_drain_and_fail
     stop_flag.store(true, Ordering::Relaxed);
     server_thread.join().unwrap();
 }
+
+#[tokio::test]
+async fn real_browser_smoke_tests_overview_search_pagination_explorer_and_metrics() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let reports_dir = root.join("Reports");
+    let media_dir = root.join("Media");
+    fs::create_dir_all(&reports_dir).unwrap();
+    fs::create_dir_all(&media_dir).unwrap();
+
+    let mut index = MemoryIndex::new();
+    let root_str = root.to_string_lossy().into_owned();
+    index.upsert_volume(IndexedVolume {
+        id: Some(1),
+        serial_number: "SMOKE-1".to_string(),
+        label: Some("Smoke".to_string()),
+        mount_point: root_str,
+        volume_type: VolumeType::Local,
+        is_online: true,
+        last_scan_time: None,
+        last_usn: None,
+    });
+
+    let mut entries = vec![make_dir(1, "Reports", &reports_dir), make_dir(1, "Media", &media_dir)];
+    let solo_path = media_dir.join("solo_needle.pdf");
+    fs::write(&solo_path, "needle").unwrap();
+    entries.push(make_file(1, "solo_needle.pdf", &solo_path, 2048));
+    for idx in 1..=101u32 {
+        let name = format!("batch_{idx:03}.txt");
+        let file_path = reports_dir.join(&name);
+        entries.push(make_file(1, &name, &file_path, u64::from(idx) * 100));
+    }
+    index.upsert_files(&entries);
+
+    let source = Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
+        Arc::new(RwLock::new(index)),
+        None,
+        Some(root.join("filefind.redb")),
+    )));
+
+    let server = start_web_server(
+        source,
+        WebServerOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allow_mutations: true,
+            default_page_size: 100,
+            path_mappings: Vec::new(),
+            allow_non_loopback: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let url = server.url();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/tests/browser_smoke.ts");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("bun")
+            .arg("run")
+            .arg(&script)
+            .arg(&url)
+            .output()
+    })
+    .await
+    .unwrap();
+    server.shutdown().await;
+
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("failed to invoke bun browser smoke test: {error}"),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stderr.contains("No Chrome/Chromium binary found") {
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "Browser smoke test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr
+    );
+}

@@ -23,6 +23,7 @@ async function buildOnce(): Promise<boolean> {
     outdir: outputDirectory,
     naming: "app.js",
     target: "browser",
+    format: "iife",
     minify: true,
     sourcemap: "none",
   });

@@ -10,7 +10,6 @@ import type { AppNavigator, DaemonStatusSnapshot, OverviewResponse } from "../ty
 
 export class OverviewController {
   private readonly nav: AppNavigator;
-  private isPaused = false;
   private latestGeneration = -1;
 
   constructor(nav: AppNavigator) {
@@ -19,46 +18,47 @@ export class OverviewController {
   }
 
   /** Fetches and renders the overview snapshot. */
-  async refresh(force = false): Promise<void> {
+  async refresh(force = false): Promise<OverviewResponse | null> {
     const data = await apiGet<OverviewResponse>("/api/overview");
     if (!force && data.generation === this.latestGeneration) {
       this.renderStatus(data.status);
-      return;
+      return data;
     }
     this.latestGeneration = data.generation;
     this.nav.updateVolumesList(data.volumes);
     this.render(data);
+    return data;
   }
 
-  /** Updates the daemon health card and pause/resume label from an SSE status snapshot. */
+  /** Updates the daemon health card and control states from a status snapshot. */
   renderStatus(status: DaemonStatusSnapshot): void {
-    this.isPaused = status.is_paused;
-
-    const pauseButton = document.getElementById("btn-daemon-pause");
-    if (pauseButton) {
-      pauseButton.textContent = status.is_paused ? "Resume" : "Pause";
-      pauseButton.toggleAttribute("disabled", !status.daemon_connected);
-    }
-    for (const buttonId of ["btn-daemon-rescan", "btn-daemon-prune"]) {
+    for (const buttonId of ["btn-health-rescan", "btn-health-prune"]) {
       const button = document.getElementById(buttonId);
       button?.toggleAttribute("disabled", !status.daemon_connected);
     }
 
+    const sourceLabel =
+      status.source === "embedded_daemon"
+        ? "Embedded Daemon"
+        : status.source === "daemon_ipc"
+          ? "Daemon IPC"
+          : "Offline redb Snapshot";
+
+    const badge = document.getElementById("health-source-badge");
+    if (badge) {
+      badge.textContent = sourceLabel;
+    }
+
     const healthGrid = document.getElementById("overview-health-grid");
     if (healthGrid) {
-      const sourceLabel =
-        status.source === "embedded_daemon"
-          ? "Embedded Daemon (in-process)"
-          : status.source === "daemon_ipc"
-            ? "Daemon IPC"
-            : "Offline redb Snapshot";
+      const stateText = status.is_paused ? `${status.state} (paused)` : status.state;
       healthGrid.innerHTML = `
-        <div class="health-kv"><span class="k">Source</span><span class="v">${escapeHtml(sourceLabel)}</span></div>
-        <div class="health-kv"><span class="k">State</span><span class="v">${escapeHtml(status.state)}</span></div>
-        <div class="health-kv"><span class="k">Uptime</span><span class="v">${escapeHtml(formatUptime(status.uptime_seconds))}</span></div>
-        <div class="health-kv"><span class="k">Pending Queue</span><span class="v">${escapeHtml(formatCount(status.pending_changes))}</span></div>
-        <div class="health-kv"><span class="k">Index Gen</span><span class="v">#${escapeHtml(formatCount(status.index_generation))}</span></div>
-        <div class="health-kv"><span class="k">DB Size</span><span class="v">${escapeHtml(formatBytes(status.database_bytes))}</span></div>
+        <div class="health-cell"><dt>Source</dt><dd>${escapeHtml(sourceLabel)}</dd></div>
+        <div class="health-cell"><dt>State</dt><dd>${escapeHtml(stateText)}</dd></div>
+        <div class="health-cell"><dt>Uptime</dt><dd>${escapeHtml(formatUptime(status.uptime_seconds))}</dd></div>
+        <div class="health-cell"><dt>Pending Queue</dt><dd>${escapeHtml(formatCount(status.pending_changes))}</dd></div>
+        <div class="health-cell"><dt>Index Gen</dt><dd>#${escapeHtml(formatCount(status.index_generation))}</dd></div>
+        <div class="health-cell"><dt>DB Size</dt><dd>${escapeHtml(formatBytes(status.database_bytes))}</dd></div>
       `;
     }
   }
@@ -99,23 +99,26 @@ export class OverviewController {
       this.nav.rebindCharts(volumeChart);
     }
 
-    const volumesBody = document.getElementById("overview-volumes-body");
+    const volumesBody = document.querySelector<HTMLTableSectionElement>("#overview-volumes-table tbody");
     if (volumesBody) {
       if (data.volumes.length === 0) {
-        volumesBody.innerHTML = `<tr><td colspan="5" class="empty-state">No volumes indexed yet.</td></tr>`;
+        volumesBody.innerHTML = `<tr><td colspan="8" class="empty-state">No volumes indexed yet.</td></tr>`;
       } else {
         volumesBody.innerHTML = data.volumes
           .map((volume) => {
-            const name = volume.label ? `${volume.mount_point} (${volume.label})` : volume.mount_point;
+            const label = volume.label ?? volume.mount_point;
             const statusClass = volume.is_online ? "badge-online" : "badge-offline";
             const statusText = volume.is_online ? "Online" : "Offline";
             return `
               <tr data-volume-id="${volume.id}" data-mount="${escapeHtml(volume.mount_point)}">
-                <td><button type="button" class="link-btn" data-action="explore-volume" data-path="${escapeHtml(volume.mount_point)}" data-volume="${volume.id}">${escapeHtml(name)}</button></td>
+                <td><button type="button" class="link-btn" data-action="explore-volume" data-path="${escapeHtml(volume.mount_point)}" data-volume="${volume.id}">${escapeHtml(label)}</button></td>
+                <td class="mono">${escapeHtml(volume.mount_point)}</td>
                 <td><span class="badge-pill">${escapeHtml(volume.volume_type)}</span></td>
                 <td><span class="badge-pill ${statusClass}">${statusText}</span></td>
                 <td class="num">${escapeHtml(formatCount(volume.file_count))}</td>
+                <td class="num">${escapeHtml(formatCount(volume.directory_count))}</td>
                 <td class="num">${escapeHtml(formatBytes(volume.total_size))} <span class="muted">(${formatShareBps(volume.share_bps)})</span></td>
+                <td><button type="button" class="btn btn-sm" data-action="explore-volume" data-path="${escapeHtml(volume.mount_point)}" data-volume="${volume.id}">Browse</button></td>
               </tr>
             `;
           })
@@ -123,10 +126,10 @@ export class OverviewController {
       }
     }
 
-    const categoryDonut = document.getElementById("overview-category-donut");
-    if (categoryDonut) {
-      categoryDonut.innerHTML = data.category_donut_svg;
-      this.nav.rebindCharts(categoryDonut);
+    const categoryChart = document.getElementById("overview-category-chart");
+    if (categoryChart) {
+      categoryChart.innerHTML = data.category_donut_svg;
+      this.nav.rebindCharts(categoryChart);
     }
 
     const categoryLegend = document.getElementById("overview-category-legend");
@@ -143,10 +146,10 @@ export class OverviewController {
         .join("");
     }
 
-    const topDirsBody = document.getElementById("overview-top-dirs-body");
+    const topDirsBody = document.querySelector<HTMLTableSectionElement>("#overview-top-dirs-table tbody");
     if (topDirsBody) {
       if (data.top_directories.length === 0) {
-        topDirsBody.innerHTML = `<tr><td colspan="4" class="empty-state">No directories indexed.</td></tr>`;
+        topDirsBody.innerHTML = `<tr><td colspan="3" class="empty-state">No directories indexed.</td></tr>`;
       } else {
         topDirsBody.innerHTML = data.top_directories
           .map(
@@ -155,7 +158,6 @@ export class OverviewController {
               <td><button type="button" class="link-btn mono" data-action="explore-dir" data-path="${escapeHtml(dir.full_path)}" data-volume="${dir.volume_id}" title="${escapeHtml(dir.display_path)}">${escapeHtml(dir.display_path)}</button></td>
               <td class="num">${escapeHtml(formatCount(dir.file_count))}</td>
               <td class="num">${escapeHtml(formatBytes(dir.size))}</td>
-              <td class="num">${formatShareBps(dir.share_bps)}</td>
             </tr>
           `,
           )
@@ -172,26 +174,33 @@ export class OverviewController {
 
     view.addEventListener("click", (event) => {
       const target = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-action]");
-      if (!target) {
+      if (target) {
+        const action = target.dataset["action"];
+        if (action === "explore-volume" || action === "explore-dir") {
+          const path = target.dataset["path"] ?? "";
+          const volumeId = target.dataset["volume"] ? Number.parseInt(target.dataset["volume"], 10) : null;
+          this.nav.navigateToExplorer(path, Number.isFinite(volumeId) ? volumeId : null);
+        } else if (action === "search-category") {
+          const category = target.dataset["category"] ?? "";
+          if (category.length > 0) {
+            this.nav.navigateToSearch({ category });
+          }
+        }
         return;
       }
-      const action = target.dataset["action"];
-      if (action === "explore-volume" || action === "explore-dir") {
-        const path = target.dataset["path"] ?? "";
-        const volumeId = target.dataset["volume"] ? Number.parseInt(target.dataset["volume"], 10) : null;
-        this.nav.navigateToExplorer(path, Number.isFinite(volumeId) ? volumeId : null);
-      } else if (action === "search-category") {
-        const category = target.dataset["category"] ?? "";
-        if (category.length > 0) {
-          this.nav.navigateToSearch({ category });
+
+      const chartTarget = (event.target as HTMLElement | null)?.closest<SVGElement>("[data-key]");
+      if (chartTarget) {
+        const key = chartTarget.dataset["key"] ?? "";
+        if (key.length > 0 && chartTarget.closest("#overview-category-chart") !== null) {
+          this.nav.navigateToSearch({ category: key });
         }
       }
     });
 
-    this.bindDaemonButton("btn-daemon-rescan", () => "/api/daemon/rescan");
-    this.bindDaemonButton("btn-daemon-pause", () => (this.isPaused ? "/api/daemon/resume" : "/api/daemon/pause"));
-    this.bindDaemonButton("btn-daemon-prune", () => "/api/daemon/prune");
-    this.bindDaemonButton("btn-index-refresh", () => "/api/index/refresh");
+    this.bindDaemonButton("btn-health-rescan", () => "/api/daemon/rescan");
+    this.bindDaemonButton("btn-health-prune", () => "/api/daemon/prune");
+    this.bindDaemonButton("btn-health-refresh", () => "/api/index/refresh");
   }
 
   private bindDaemonButton(buttonId: string, endpointResolver: () => string): void {
