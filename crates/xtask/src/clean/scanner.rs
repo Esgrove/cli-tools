@@ -45,7 +45,8 @@ pub struct ScannedTarget {
     pub reclaimable_files: u64,
     /// Newest modification time observed inside the target directory.
     pub newest_modified: Option<SystemTime>,
-    /// Concrete entries to remove for `Children` and `Files` granularities; empty for `Whole`.
+    /// Concrete entries to remove for `Children` and `Files` granularities.
+    /// Empty for `Whole`.
     pub reclaimable_entries: Vec<ReclaimableEntry>,
     /// Whether this target passed all filters and can be cleaned.
     pub actionable: bool,

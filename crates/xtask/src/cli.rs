@@ -124,8 +124,12 @@ pub struct CleanArgs {
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
-    /// Directories to scan for Rust and `CMake` build artifacts
-    #[arg(value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
+    /// Directories to scan for Rust and `CMake` build artifacts.
+    #[arg(
+        value_name = "PATH",
+        value_hint = clap::ValueHint::DirPath,
+        help = "Directories to scan for Rust and CMake build artifacts"
+    )]
     pub paths: Vec<PathBuf>,
 }
 

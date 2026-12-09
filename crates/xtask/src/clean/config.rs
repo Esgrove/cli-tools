@@ -1,9 +1,9 @@
 //! Configuration types, path expansion, safety checks, and layered option resolution for `xtask clean`.
 //!
 //! Options layer with precedence `CLI > xtask.toml [clean] > ~/.config/cli-tools.toml [xtask.clean] > defaults`.
-//! Custom user paths must resolve to absolute locations, while custom repository paths resolve relative to
-//! the repository root. Every target path is checked against dangerous system and home roots before scanning
-//! or deletion.
+//! Custom user paths must resolve to absolute locations,
+//! while custom repository paths resolve relative to the repository root.
+//! Every target path is checked against dangerous system and home roots before scanning or deletion.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -59,7 +59,8 @@ pub struct RepoCleanConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserCleanConfig {
-    /// Default age threshold in days; caches newer than this are kept.
+    /// Default age threshold in days.
+    /// Caches newer than this are kept.
     pub days: Option<u64>,
     /// Default minimum target size threshold, for example `"100MB"`.
     pub min_size: Option<String>,
@@ -93,9 +94,11 @@ pub struct UserCleanConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomCleanPath {
-    /// Optional target name and identifier; defaults to the path's final component.
+    /// Optional target name and identifier.
+    /// Defaults to the path's final component.
     pub name: Option<String>,
-    /// Path to the cache or build directory; supports `~` and `${ENV}` / `%ENV%` expansion.
+    /// Path to the cache or build directory.
+    /// Supports `~` and `${ENV}` / `%ENV%` expansion.
     pub path: String,
     /// Optional per-target age override in days.
     pub days: Option<u64>,
