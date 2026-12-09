@@ -480,6 +480,34 @@ impl Database {
         Ok(rows_affected)
     }
 
+    /// Drop the secondary indexes of the files table before rewriting whole volumes.
+    ///
+    /// Searches by name stay correct but slow until [`Self::create_secondary_file_indexes`] runs.
+    /// The unique path index stays, so upserts keep working.
+    /// Opening the database recreates missing indexes, so a crash never leaves them dropped for good.
+    ///
+    /// # Errors
+    /// Returns an error if an index cannot be dropped.
+    pub fn drop_secondary_file_indexes(&self) -> Result<()> {
+        schema::drop_secondary_file_indexes(&self.connection)
+    }
+
+    /// Create the secondary indexes of the files table that do not exist.
+    ///
+    /// # Errors
+    /// Returns an error if an index cannot be created.
+    pub fn create_secondary_file_indexes(&self) -> Result<()> {
+        schema::create_secondary_file_indexes(&self.connection)
+    }
+
+    /// Names of the secondary indexes of the files table that do not exist.
+    ///
+    /// # Errors
+    /// Returns an error if the schema cannot be read.
+    pub fn missing_secondary_file_indexes(&self) -> Result<Vec<&'static str>> {
+        schema::missing_secondary_file_indexes(&self.connection)
+    }
+
     /// Return whether any entry is indexed at `path` or strictly beneath it.
     ///
     /// # Errors

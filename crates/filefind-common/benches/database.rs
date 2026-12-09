@@ -196,6 +196,24 @@ fn bench_scan_write(c: &mut Criterion) {
             BatchSize::PerIteration,
         );
     });
+    group.bench_function(
+        BenchmarkId::new("clean_rebuilding_indexes", SCAN_WRITE_ENTRIES),
+        |bench| {
+            bench.iter_batched(
+                previously_scanned_index,
+                |(_directory, mut database, volume_id, entries)| {
+                    database.drop_secondary_file_indexes().expect("drop indexes");
+                    database
+                        .delete_files_for_volume(volume_id)
+                        .expect("delete volume entries");
+                    black_box(database.insert_files_batch(&entries).expect("insert files"));
+                    database.create_secondary_file_indexes().expect("create indexes");
+                    database
+                },
+                BatchSize::PerIteration,
+            );
+        },
+    );
     group.bench_function(BenchmarkId::new("incremental", SCAN_WRITE_ENTRIES), |bench| {
         bench.iter_batched(
             previously_scanned_index,
