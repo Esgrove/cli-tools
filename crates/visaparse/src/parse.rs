@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use crate::rules::ProcessingRules;
 use crate::types::{
-    MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem,
+    DateFilter, MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem,
     extract_trailing_signed_amount, parse_sum_cents,
 };
 use crate::xml::read_xml_file;
@@ -30,6 +30,19 @@ pub struct DeduplicatedStatements {
     pub statements: Vec<ParsedStatement>,
     /// Duplicate statement diagnostics for skipped files whose `content_hash` matched an earlier file.
     pub duplicate_warnings: Vec<ReconciliationWarning>,
+}
+
+/// Filtered transactions and the unique statements that contributed to them.
+#[derive(Debug, Clone, Default)]
+pub struct FilteredStatementData {
+    /// Matching transactions sorted chronologically.
+    pub items: Vec<VisaItem>,
+    /// Metadata for every unique statement that contributed at least one matched item
+    /// (or all statements when the filter is empty).
+    ///
+    /// Each statement retains its full unfiltered `parsed_total_cents` and `declared_total_cents`
+    /// so reconciliation checks the full statement rather than a filtered subtotal.
+    pub statements: Vec<StatementMetadata>,
 }
 
 /// Intermediate parsed transaction before its calendar year is resolved.
@@ -162,6 +175,37 @@ pub fn deduplicate_statements(parsed: Vec<ParsedStatement>) -> DeduplicatedState
     DeduplicatedStatements {
         statements: unique,
         duplicate_warnings,
+    }
+}
+
+/// Filter deduplicated statements, selecting every unique statement
+/// that contributed at least one matching transaction (or all statements when `filter` is empty).
+#[must_use]
+pub fn filter_statements(statements: &[ParsedStatement], filter: &DateFilter) -> FilteredStatementData {
+    let unfiltered = filter.is_empty();
+    let mut items = Vec::new();
+    let mut contributing = Vec::new();
+
+    for statement in statements {
+        let before_len = items.len();
+        items.extend(statement.items.iter().filter(|item| filter.matches_item(item)).cloned());
+        if unfiltered || items.len() > before_len {
+            contributing.push(statement.metadata.clone());
+        }
+    }
+
+    items.sort_unstable();
+    contributing.sort_by(|left, right| {
+        (left.statement_month.year, left.statement_month.month, &left.source_path).cmp(&(
+            right.statement_month.year,
+            right.statement_month.month,
+            &right.source_path,
+        ))
+    });
+
+    FilteredStatementData {
+        items,
+        statements: contributing,
     }
 }
 

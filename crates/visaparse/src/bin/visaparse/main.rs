@@ -15,8 +15,8 @@ use clap::{Args, Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 use cli_tools_visaparse::{
     ReconciliationWarning, VisaDatabase, VisaItem, compute_statistics, deduplicate_statements, discover_xml_files,
-    format_cents_finnish, format_cents_grouped_euro, parse_statement_file, parse_statement_files, resolve_report_paths,
-    write_html_report, write_to_csv, write_to_excel,
+    filter_statements, format_cents_finnish, format_cents_grouped_euro, parse_statement_file, parse_statement_files,
+    resolve_report_paths, write_html_report, write_to_csv, write_to_excel,
 };
 use colored::Colorize;
 
@@ -422,13 +422,12 @@ fn run_report(args: &ReportArgs, verbose: bool) -> Result<()> {
     let Some(database) = VisaDatabase::open_read_only_default()? else {
         bail!("No stored visaparse data found in cli-tools.redb. Run `visaparse import <path>` first.");
     };
-    let items = database.query_items(&filter, &rules)?;
-    let statements = database.query_statements(&filter)?;
-    if items.is_empty() {
+    let filtered = database.query_filtered(&filter, &rules)?;
+    if filtered.items.is_empty() {
         bail!("No stored transactions match the selected filter.");
     }
 
-    let stats = compute_statistics(&items, &statements, &rules, &[]);
+    let stats = compute_statistics(&filtered.items, &filtered.statements, &rules, &[]);
     let render_options = TerminalRenderOptions {
         width: detect_terminal_width(),
         show_charts: !(args.no_charts || user_config.no_charts),
@@ -449,18 +448,18 @@ fn run_report(args: &ReportArgs, verbose: bool) -> Result<()> {
     if write_html {
         let title = report_title(&stats);
         println!("{}", format!("Writing HTML report:   {}", paths.html.display()).green());
-        write_html_report(&items, &stats, &rules, &title, &paths.html)?;
+        write_html_report(&filtered.items, &stats, &rules, &title, &paths.html)?;
     }
     if write_excel {
         println!(
             "{}",
             format!("Writing data to Excel: {}", paths.excel.display()).green()
         );
-        write_to_excel(&items, &stats, &rules.filter_prefixes, &paths.excel)?;
+        write_to_excel(&filtered.items, &stats, &rules.filter_prefixes, &paths.excel)?;
     }
     if write_csv {
         println!("{}", format!("Writing data to CSV:   {}", paths.csv.display()).green());
-        write_to_csv(&items, &paths.csv)?;
+        write_to_csv(&filtered.items, &paths.csv)?;
     }
 
     Ok(())
@@ -479,7 +478,7 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         args.filter.merchant.as_deref(),
     )?;
 
-    let (items, statements, extra_warnings) = if let Some(ref input_arg) = args.path {
+    let (filtered, extra_warnings) = if let Some(ref input_arg) = args.path {
         let input_path = cli_tools_common::resolve_input_path(Some(input_arg.as_path()))?;
         let (_root, files) = discover_xml_files(&input_path)?;
         if files.is_empty() {
@@ -487,19 +486,8 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         }
         let parsed = parse_statement_files(&files, &rules)?;
         let deduplicated = deduplicate_statements(parsed);
-        let mut parsed_items = Vec::new();
-        let mut parsed_statements = Vec::with_capacity(deduplicated.statements.len());
-        for statement in deduplicated.statements {
-            parsed_items.extend(statement.items.into_iter().filter(|item| filter.matches_item(item)));
-            if filter.matches_year_month(
-                statement.metadata.statement_month.year,
-                statement.metadata.statement_month.month,
-            ) {
-                parsed_statements.push(statement.metadata);
-            }
-        }
-        parsed_items.sort_unstable();
-        (parsed_items, parsed_statements, deduplicated.duplicate_warnings)
+        let filtered = filter_statements(&deduplicated.statements, &filter);
+        (filtered, deduplicated.duplicate_warnings)
     } else {
         if let Some(pending) = VisaDatabase::pending_migration_default()? {
             bail!("{}", pending.format_message("visaparse", "visaparse migrate"));
@@ -507,14 +495,10 @@ fn run_stats(args: &StatsArgs, verbose: bool) -> Result<()> {
         let Some(database) = VisaDatabase::open_read_only_default()? else {
             bail!("No stored visaparse data found in cli-tools.redb. Pass a path or run `visaparse import <path>`.");
         };
-        (
-            database.query_items(&filter, &rules)?,
-            database.query_statements(&filter)?,
-            Vec::new(),
-        )
+        (database.query_filtered(&filter, &rules)?, Vec::new())
     };
 
-    let stats = compute_statistics(&items, &statements, &rules, &extra_warnings);
+    let stats = compute_statistics(&filtered.items, &filtered.statements, &rules, &extra_warnings);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&stats)?);
         return Ok(());
