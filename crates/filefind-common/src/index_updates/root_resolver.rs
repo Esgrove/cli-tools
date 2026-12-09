@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::scope::is_path_within_root;
+use crate::scope::{is_path_within_root, is_windows_style_path};
 
 /// File system queries the resolver makes, replaceable in tests to record which paths get touched.
 pub(super) trait RootProbe {
@@ -62,8 +62,10 @@ pub(super) struct RootResolver<P: RootProbe = FileSystemProbe> {
 
 /// One directory of a changed path that may be identical to a stored root.
 struct DirectoryCandidate<'path> {
-    /// The directory, which is the changed path itself or one of its ancestors.
-    directory: &'path Path,
+    /// Relative remainder of the changed path after this directory, without outer separators.
+    relative: &'path str,
+    /// Number of path components in `relative`.
+    relative_depth: usize,
     /// Canonical comparison key of the directory, or `None` when it does not exist.
     canonical_key: Option<String>,
 }
@@ -169,13 +171,12 @@ impl<P: RootProbe> RootResolver<P> {
 
     /// Match a path that is not textually inside any root through the canonical spellings of its directories.
     fn alias_matches(&self, path_str: &str) -> Vec<RootMatch> {
-        let path = Path::new(path_str);
-        let candidates = self.directory_candidates(path);
+        let candidates = self.directory_candidates(path_str);
         if candidates.iter().all(|candidate| candidate.canonical_key.is_none()) {
             return Vec::new();
         }
 
-        let by_spelling = self.match_directories(path, &candidates, |root_index| {
+        let by_spelling = self.match_directories(&candidates, |root_index| {
             self.root_spelling_keys.get(root_index).cloned()
         });
         if !by_spelling.is_empty() {
@@ -183,7 +184,7 @@ impl<P: RootProbe> RootResolver<P> {
         }
 
         let path_volumes = self.path_volumes(path_str, &candidates);
-        self.match_directories(path, &candidates, |root_index| {
+        self.match_directories(&candidates, |root_index| {
             self.is_eligible_root(root_index, &path_volumes)
                 .then(|| self.canonical_root_key(root_index))
                 .flatten()
@@ -193,14 +194,44 @@ impl<P: RootProbe> RootResolver<P> {
     /// Return the changed path itself when it is a real directory, followed by its ancestors, deepest first.
     ///
     /// A final component that is a link is never followed into a root, so it only counts through its parent.
-    fn directory_candidates<'path>(&self, path: &'path Path) -> Vec<DirectoryCandidate<'path>> {
+    fn directory_candidates<'path>(&self, path_str: &'path str) -> Vec<DirectoryCandidate<'path>> {
+        let path = Path::new(path_str);
         let include_self = self.probe.is_real_directory(path);
+        #[cfg(not(windows))]
+        if is_windows_style_path(path_str) {
+            return windows_ancestors(path_str)
+                .into_iter()
+                .skip(usize::from(!include_self))
+                .map(|directory| {
+                    let relative = path_str
+                        .strip_prefix(directory)
+                        .unwrap_or_default()
+                        .trim_matches(['\\', '/']);
+                    let relative_depth = if relative.is_empty() {
+                        0
+                    } else {
+                        relative.split(['\\', '/']).filter(|part| !part.is_empty()).count()
+                    };
+                    DirectoryCandidate {
+                        relative,
+                        relative_depth,
+                        canonical_key: self.canonical_directory_key(Path::new(directory)),
+                    }
+                })
+                .collect();
+        }
+
         path.ancestors()
             .skip(usize::from(!include_self))
             .filter(|directory| !directory.as_os_str().is_empty())
-            .map(|directory| DirectoryCandidate {
-                directory,
-                canonical_key: self.canonical_directory_key(directory),
+            .filter_map(|directory| {
+                let relative_path = path.strip_prefix(directory).ok()?;
+                let relative = relative_path.to_str()?;
+                Some(DirectoryCandidate {
+                    relative,
+                    relative_depth: relative_path.components().count(),
+                    canonical_key: self.canonical_directory_key(directory),
+                })
             })
             .collect()
     }
@@ -208,7 +239,6 @@ impl<P: RootProbe> RootResolver<P> {
     /// Match each root to the deepest directory candidate whose canonical key equals the key `root_key` gives.
     fn match_directories(
         &self,
-        path: &Path,
         candidates: &[DirectoryCandidate<'_>],
         root_key: impl Fn(usize) -> Option<String>,
     ) -> Vec<RootMatch> {
@@ -223,12 +253,9 @@ impl<P: RootProbe> RootResolver<P> {
             else {
                 continue;
             };
-            let Ok(relative) = path.strip_prefix(matching_candidate.directory) else {
-                continue;
-            };
             matches.push(RootMatch {
-                mapped_path: join_stored_root(root, relative),
-                relative_depth: relative.components().count(),
+                mapped_path: join_stored_root(root, matching_candidate.relative),
+                relative_depth: matching_candidate.relative_depth,
                 exact_textual: false,
             });
         }
@@ -308,9 +335,10 @@ impl<P: RootProbe> RootResolver<P> {
 
 /// Count the path components in `path` after a textual `root` prefix.
 pub(super) fn textual_relative_depth(path: &str, root: &str) -> usize {
-    let separator = if cfg!(windows) { '\\' } else { '/' };
+    let is_windows = cfg!(windows) || is_windows_style_path(path) || is_windows_style_path(root);
+    let separator = if is_windows { '\\' } else { '/' };
     let normalize = |value: &str| {
-        if cfg!(windows) {
+        if is_windows {
             value.replace('/', "\\").to_lowercase()
         } else {
             value.to_string()
@@ -335,8 +363,7 @@ pub(super) fn textual_relative_depth(path: &str, root: &str) -> usize {
 /// Windows spellings lose their verbatim prefix, use backslashes, compare in lowercase,
 /// and drop trailing separators. Unix spellings only drop trailing slashes.
 fn comparison_key(path: &str) -> String {
-    let is_windows_style =
-        cfg!(windows) || path.starts_with(r"\\") || crate::extract_drive_letter_from_str(path).is_some();
+    let is_windows_style = cfg!(windows) || is_windows_style_path(path);
     if !is_windows_style {
         let trimmed = path.trim_end_matches('/');
         return if trimmed.is_empty() && path.starts_with('/') {
@@ -366,10 +393,107 @@ fn strip_prefix_ignore_ascii_case<'text>(text: &'text str, prefix: &str) -> Opti
         .flatten()
 }
 
-/// Join `relative` onto `stored_root`, expanding a bare Windows drive root before joining.
-fn join_stored_root(stored_root: &str, relative: &Path) -> String {
-    if relative.as_os_str().is_empty() {
+/// Return `path` followed by each parent directory up to its Windows drive or UNC root.
+#[cfg(not(windows))]
+fn windows_ancestors(path: &str) -> Vec<&str> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let root_len = windows_root_len(path);
+    let mut ancestors = vec![path];
+    let mut current = path.trim_end_matches(['\\', '/']);
+    while current.len() > root_len {
+        let Some(tail) = current.get(root_len..) else {
+            break;
+        };
+        let parent_end = tail.rfind(['\\', '/']).map_or(root_len, |offset| root_len + offset);
+        let Some(parent) = current.get(..parent_end) else {
+            break;
+        };
+        let trimmed_parent = if parent.len() > root_len {
+            parent.trim_end_matches(['\\', '/'])
+        } else {
+            parent
+        };
+        if trimmed_parent.is_empty() {
+            break;
+        }
+        let next = if trimmed_parent.len() < root_len {
+            path.get(..root_len).unwrap_or(trimmed_parent)
+        } else {
+            trimmed_parent
+        };
+        if ancestors.last() != Some(&next) {
+            ancestors.push(next);
+        }
+        current = next;
+    }
+    ancestors
+}
+
+/// Return the byte length of the root prefix of a Windows-style path.
+///
+/// Ancestor walks stop at this prefix so a drive root stays `C:\` and a UNC share stays `\\server\share`.
+#[cfg(not(windows))]
+fn windows_root_len(path: &str) -> usize {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(path, r"\\?\UNC\") {
+        return r"\\?\UNC\".len() + unc_server_share_len(rest);
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix(r"\\.\")) {
+        return rest.find(['\\', '/']).map_or(path.len(), |separator| 4 + separator + 1);
+    }
+    if let Some(rest) = path.strip_prefix(r"\\") {
+        return 2 + unc_server_share_len(rest);
+    }
+    if crate::extract_drive_letter_from_str(path).is_some() {
+        return if matches!(path.as_bytes().get(2), Some(b'\\' | b'/')) {
+            3
+        } else {
+            2
+        };
+    }
+    0
+}
+
+/// Return the byte length of `server\share` at the start of `after_unc_prefix`.
+#[cfg(not(windows))]
+fn unc_server_share_len(after_unc_prefix: &str) -> usize {
+    let Some(first_separator) = after_unc_prefix.find(['\\', '/']) else {
+        return after_unc_prefix.len();
+    };
+    let after_server = after_unc_prefix.get(first_separator + 1..).unwrap_or_default();
+    after_server
+        .find(['\\', '/'])
+        .map_or(after_unc_prefix.len(), |second_separator| {
+            first_separator + 1 + second_separator
+        })
+}
+
+/// Join `relative` onto a Windows-style `stored_root` on non-Windows platforms.
+#[cfg(not(windows))]
+fn join_windows_stored_root(stored_root: &str, relative: &str) -> String {
+    let base = crate::normalize_drive_root(Path::new(stored_root));
+    let base_str = base.to_string_lossy();
+    let normalized_relative = relative.replace('/', "\\");
+    let trimmed_relative = normalized_relative.trim_start_matches('\\');
+    if trimmed_relative.is_empty() {
         return stored_root.to_string();
+    }
+    if base_str.ends_with(['\\', '/']) {
+        format!("{base_str}{trimmed_relative}")
+    } else {
+        format!("{base_str}\\{trimmed_relative}")
+    }
+}
+
+/// Join `relative` onto `stored_root`, expanding a bare Windows drive root before joining.
+fn join_stored_root(stored_root: &str, relative: &str) -> String {
+    if relative.is_empty() {
+        return stored_root.to_string();
+    }
+    #[cfg(not(windows))]
+    if is_windows_style_path(stored_root) {
+        return join_windows_stored_root(stored_root, relative);
     }
     let base = crate::normalize_drive_root(Path::new(stored_root));
     base.join(relative).to_string_lossy().into_owned()
@@ -564,6 +688,7 @@ mod test_root_resolver_touches_only_the_changed_drives {
 
         resolver.resolve_destination(r"C:\Media\one.mkv");
         let after_first = probe.canonicalized().len();
+        assert!(after_first > 0);
         resolver.resolve_destination(r"C:\Media\two.mkv");
         resolver.alias_candidates(r"C:\Media\three.mkv");
 
@@ -614,5 +739,70 @@ mod test_root_resolver_touches_only_the_changed_drives {
 
         let destination = r"C:\outside\link-to-root";
         assert_eq!(resolver.resolve_destination(destination), destination);
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(windows))]
+mod test_windows_path_helpers {
+    use super::*;
+
+    #[test]
+    fn windows_ancestors_walk_drives_unc_and_verbatim_paths() {
+        assert_eq!(
+            windows_ancestors(r"C:\Users\me\clip.mp4"),
+            vec![r"C:\Users\me\clip.mp4", r"C:\Users\me", r"C:\Users", r"C:\"]
+        );
+        assert_eq!(
+            windows_ancestors("C:/Users/me/clip.mp4"),
+            vec!["C:/Users/me/clip.mp4", "C:/Users/me", "C:/Users", "C:/"]
+        );
+        assert_eq!(windows_ancestors(r"C:\"), vec![r"C:\"]);
+        assert_eq!(windows_ancestors("C:"), vec!["C:"]);
+        assert_eq!(windows_ancestors(r"C:foo\bar"), vec![r"C:foo\bar", "C:foo", "C:"]);
+        assert_eq!(
+            windows_ancestors(r"\\192.168.1.107\NAS\DATA\Show\clip.mkv"),
+            vec![
+                r"\\192.168.1.107\NAS\DATA\Show\clip.mkv",
+                r"\\192.168.1.107\NAS\DATA\Show",
+                r"\\192.168.1.107\NAS\DATA",
+                r"\\192.168.1.107\NAS",
+            ]
+        );
+        assert_eq!(
+            windows_ancestors(r"\\?\UNC\server\share\dir\file.mkv"),
+            vec![
+                r"\\?\UNC\server\share\dir\file.mkv",
+                r"\\?\UNC\server\share\dir",
+                r"\\?\UNC\server\share",
+            ]
+        );
+        assert_eq!(
+            windows_ancestors(r"\\?\C:\dir\file.mkv"),
+            vec![r"\\?\C:\dir\file.mkv", r"\\?\C:\dir", r"\\?\C:\"]
+        );
+    }
+
+    #[test]
+    fn join_stored_root_preserves_windows_and_unix_separators() {
+        assert_eq!(join_stored_root("B:", r"Show\clip.mkv"), r"B:\Show\clip.mkv");
+        assert_eq!(join_stored_root(r"B:\", r"Show\clip.mkv"), r"B:\Show\clip.mkv");
+        assert_eq!(join_stored_root(r"G:\Data", r"Show\clip.mkv"), r"G:\Data\Show\clip.mkv");
+        assert_eq!(join_stored_root(r"G:\Data\", "Show/clip.mkv"), r"G:\Data\Show\clip.mkv");
+        assert_eq!(
+            join_stored_root(r"\\nas\share", r"Show\clip.mkv"),
+            r"\\nas\share\Show\clip.mkv"
+        );
+        assert_eq!(join_stored_root(r"G:\Data", ""), r"G:\Data");
+        assert_eq!(join_stored_root("/data", "Show/clip.mkv"), "/data/Show/clip.mkv");
+    }
+
+    #[test]
+    fn textual_relative_depth_handles_windows_paths_on_unix() {
+        assert_eq!(textual_relative_depth(r"G:\Data\Show\clip.mkv", r"G:\Data"), 2);
+        assert_eq!(textual_relative_depth(r"g:\data\show\clip.mkv", r"G:\Data"), 2);
+        assert_eq!(textual_relative_depth("G:/Data/Show/clip.mkv", r"G:\Data\"), 2);
+        assert_eq!(textual_relative_depth(r"G:\Data", r"G:\Data"), 0);
+        assert_eq!(textual_relative_depth(r"\\nas\share\a\b", r"\\NAS\SHARE"), 2);
     }
 }
