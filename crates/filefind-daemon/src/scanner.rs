@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cli_tools_common::format_number;
@@ -35,6 +35,12 @@ use crate::mft::{MftScanner, detect_ntfs_volumes};
 use crate::pruner::prune_multiple_volumes;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::scan_directory_with_scope;
+
+/// Progress stage logged when a root's scan finishes.
+const SCANNED: &str = "Scanned";
+
+/// Progress stage logged when a root's entries are written to the index.
+const INDEXED: &str = "Indexed";
 
 /// Outcome of scanning all configured roots, distinguishing unavailable roots from failed scan tasks.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -103,7 +109,7 @@ enum ScanResult {
         label: String,
         volume_info: IndexedVolume,
         entries: Vec<FileEntry>,
-        elapsed: std::time::Duration,
+        elapsed: Duration,
         /// Current USN for NTFS volumes (to store after scan).
         current_usn: Option<i64>,
     },
@@ -580,7 +586,12 @@ async fn scan_local_directories(drive_letter: char, paths: Vec<String>, scope: A
     let start = Instant::now();
 
     // Try MFT scan first
-    match scan_ntfs_volume_sync(drive_letter, &paths) {
+    let mft_paths = paths.clone();
+    let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &mft_paths))
+        .await
+        .map_err(|error| anyhow::anyhow!("MFT scan task failed: {error}"))
+        .and_then(|result| result);
+    match mft_result {
         Ok(output) => {
             let volume_mount = output.volume_info.mount_point.clone();
             vec![ScanResult::Success {
@@ -712,6 +723,7 @@ fn apply_mft_scan_output_with_coverage(
         elapsed,
         current_usn: output.current_usn,
     };
+    log_finished_scan(&result);
     process_scan_result_with_coverage(database, result, clean_scan, coverage, read_stale_references)
 }
 
@@ -967,15 +979,15 @@ fn spawn_scan_tasks(
 
     for drive_letter in categorized.ntfs_drive_roots {
         let scope = Arc::clone(scope);
-        tasks.push(tokio::spawn(
-            async move { vec![scan_drive_root(drive_letter, scope).await] },
-        ));
+        tasks.push(tokio::spawn(async move {
+            log_finished_scans(vec![scan_drive_root(drive_letter, scope).await])
+        }));
     }
 
     for (drive_letter, paths) in categorized.local_paths_by_drive {
         let scope = Arc::clone(scope);
         tasks.push(tokio::spawn(async move {
-            scan_local_directories(drive_letter, paths, scope).await
+            log_finished_scans(scan_local_directories(drive_letter, paths, scope).await)
         }));
     }
 
@@ -988,7 +1000,7 @@ fn spawn_scan_tasks(
         let label = scan_path.to_string_lossy().into_owned();
         let scope = Arc::clone(scope);
         tasks.push(tokio::spawn(async move {
-            vec![scan_path_directory(scan_path, label, scope).await]
+            log_finished_scans(vec![scan_path_directory(scan_path, label, scope).await])
         }));
     }
 
@@ -998,22 +1010,25 @@ fn spawn_scan_tasks(
 /// Scan a configured drive root through the MFT, falling back to directory walking for non-NTFS volumes.
 async fn scan_drive_root(drive_letter: char, scope: Arc<IndexScope>) -> ScanResult {
     let walk_path = filefind_common::normalize_drive_root(Path::new(&format!("{drive_letter}:")));
+    let start = Instant::now();
     let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &[]))
         .await
         .map_err(|error| anyhow::anyhow!("MFT scan task failed: {error}"))
         .and_then(|result| result);
-    scan_drive_root_with(drive_letter, walk_path, scope, |_| mft_result).await
+    scan_drive_root_with(drive_letter, walk_path, scope, start, |_| mft_result).await
 }
 
 /// Scan a drive root through the MFT, falling back to walking `walk_path` if the volume is not NTFS.
+///
+/// `start` is when the scan began, which may be before `mft_scan` runs when the MFT was read in advance.
 async fn scan_drive_root_with(
     drive_letter: char,
     walk_path: PathBuf,
     scope: Arc<IndexScope>,
+    start: Instant,
     mft_scan: impl FnOnce(char) -> Result<NtfsScanOutput>,
 ) -> ScanResult {
     let label = format!("{drive_letter}:");
-    let start = Instant::now();
     match mft_scan(drive_letter) {
         Ok(output) => {
             let volume_mount = output.volume_info.mount_point.clone();
@@ -1122,9 +1137,10 @@ fn process_scan_result_with_coverage(
             label,
             volume_info,
             mut entries,
-            elapsed,
+            elapsed: _,
             current_usn,
         } => {
+            let write_start = Instant::now();
             // Read the previous USN by volume serial before upserting volume metadata.
             let previous_usn = database
                 .get_volume_by_serial(&volume_info.serial_number)?
@@ -1148,12 +1164,7 @@ fn process_scan_result_with_coverage(
                     }
                 }
                 database.insert_files_batch(&entries)?;
-                info!(
-                    "{} Scanned {} entries in {:.2}s",
-                    label,
-                    format_number(count as u64),
-                    elapsed.as_secs_f64()
-                );
+                info!("{}", progress_message(&label, INDEXED, count, write_start.elapsed()));
                 return Ok(count);
             }
 
@@ -1207,18 +1218,43 @@ fn process_scan_result_with_coverage(
                 debug!("{} - Stored USN {} for future updates", label, usn);
             }
 
-            info!(
-                "{} Scanned {} entries in {:.2}s",
-                label,
-                format_number(count as u64),
-                elapsed.as_secs_f64()
-            );
+            info!("{}", progress_message(&label, INDEXED, count, write_start.elapsed()));
             Ok(count)
         }
         ScanResult::Failed { label, error } => {
             anyhow::bail!("{label} - Scan failed: {error}")
         }
     }
+}
+
+/// Log every successful scan in `results` as soon as its task finishes, before it waits for the database write.
+fn log_finished_scans(results: Vec<ScanResult>) -> Vec<ScanResult> {
+    for result in &results {
+        log_finished_scan(result);
+    }
+    results
+}
+
+/// Log a successful scan with its entry count and scan time. Failures are reported when the result is processed.
+fn log_finished_scan(result: &ScanResult) {
+    if let ScanResult::Success {
+        label,
+        entries,
+        elapsed,
+        ..
+    } = result
+    {
+        info!("{}", progress_message(label, SCANNED, entries.len(), *elapsed));
+    }
+}
+
+/// Format a per-root progress line such as "C: Scanned 1,234 entries in 0.52s".
+fn progress_message(label: &str, stage: &str, count: usize, elapsed: Duration) -> String {
+    format!(
+        "{label} {stage} {} entries in {:.2}s",
+        format_number(count as u64),
+        elapsed.as_secs_f64()
+    )
 }
 
 /// Strip trailing path separators from a subtree root without truncating bare filesystem roots.
@@ -3590,7 +3626,7 @@ mod test_drive_root_fallback {
             vec!["*.tmp".to_string()],
         ));
 
-        let result = scan_drive_root_with('E', tree.path().to_path_buf(), scope, |drive| {
+        let result = scan_drive_root_with('E', tree.path().to_path_buf(), scope, Instant::now(), |drive| {
             anyhow::bail!("Volume {drive}:\\ is not a local NTFS volume")
         })
         .await;
@@ -3620,7 +3656,7 @@ mod test_drive_root_fallback {
             Vec::new(),
             vec!["*.tmp".to_string()],
         ));
-        let result = scan_drive_root_with('E', PathBuf::from("E:\\"), scope, |_| {
+        let result = scan_drive_root_with('E', PathBuf::from("E:\\"), scope, Instant::now(), |_| {
             let mut kept = FileEntry::new(0, "keep.txt".to_string(), "E:\\keep.txt".to_string(), false);
             kept.mft_reference = Some(7);
             let ignored = FileEntry::new(0, "skip.tmp".to_string(), "E:\\skip.tmp".to_string(), false);
@@ -3644,6 +3680,30 @@ mod test_drive_root_fallback {
         }
     }
 
+    #[tokio::test]
+    async fn drive_root_elapsed_includes_the_mft_read_before_the_call() {
+        let scope = Arc::new(IndexScope::new(vec!["E:".to_string()], Vec::new(), Vec::new()));
+        let mft_read_time = Duration::from_millis(200);
+        let start = Instant::now().checked_sub(mft_read_time).unwrap();
+
+        let result = scan_drive_root_with('E', PathBuf::from("E:\\"), scope, start, |_| {
+            Ok(NtfsScanOutput {
+                volume_info: IndexedVolume::new("NTFS-E".to_string(), "E:".to_string(), VolumeType::Ntfs),
+                entries: Vec::new(),
+                current_usn: Some(1),
+            })
+        })
+        .await;
+
+        match result {
+            ScanResult::Success { elapsed, .. } => assert!(
+                elapsed >= mft_read_time,
+                "elapsed {elapsed:?} must include the MFT read of {mft_read_time:?}"
+            ),
+            ScanResult::Failed { error, .. } => panic!("expected MFT success: {error}"),
+        }
+    }
+
     #[test]
     fn categorize_paths_deduplicates_same_drive_root_and_drops_overlapping_child_roots() {
         let categorized = categorize_paths_with(
@@ -3652,5 +3712,26 @@ mod test_drive_root_fallback {
         );
         assert_eq!(categorized.ntfs_drive_roots, vec!['E']);
         assert!(categorized.local_paths_by_drive.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_progress_message {
+    use super::*;
+
+    #[test]
+    fn formats_label_stage_grouped_count_and_seconds() {
+        assert_eq!(
+            progress_message("C:", SCANNED, 1_234_567, Duration::from_millis(1_520)),
+            "C: Scanned 1,234,567 entries in 1.52s"
+        );
+    }
+
+    #[test]
+    fn keeps_a_directory_label_as_written() {
+        assert_eq!(
+            progress_message(r"Z:\DATA", INDEXED, 0, Duration::ZERO),
+            r"Z:\DATA Indexed 0 entries in 0.00s"
+        );
     }
 }
