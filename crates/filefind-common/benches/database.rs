@@ -1,12 +1,22 @@
 //! Criterion benchmarks for indexed file database operations.
 //!
-//! Uses deterministic in-memory SQLite fixtures and never touches a live index.
+//! Uses deterministic SQLite fixtures, in memory or in a temporary directory, and never touches a live index.
+//! The scan write benchmarks use a file-backed WAL database like the daemon,
+//! with entries in scrambled path order like an MFT read returns them.
 
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use filefind_common::database::Database;
 use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+use tempfile::TempDir;
+
+/// Number of entries written by each scan write benchmark, about one large drive of the user's setup.
+const SCAN_WRITE_ENTRIES: usize = 100_000;
+
+/// Multiplier that scrambles entry order, coprime with `SCAN_WRITE_ENTRIES`.
+const SCRAMBLE_STEP: usize = 7_919;
 
 fn database_with_volume() -> (Database, i64) {
     let database = Database::open_in_memory().expect("open benchmark database");
@@ -123,6 +133,82 @@ fn bench_search(c: &mut Criterion) {
     group.finish();
 }
 
+/// Volume of the scan write benchmarks.
+fn scan_volume() -> IndexedVolume {
+    IndexedVolume {
+        id: None,
+        serial_number: "scan-benchmark".into(),
+        label: None,
+        mount_point: "D:".into(),
+        volume_type: VolumeType::Ntfs,
+        is_online: true,
+        last_scan_time: None,
+        last_usn: None,
+    }
+}
+
+/// Entries of a scanned drive in the scrambled order an MFT read returns them.
+fn scanned_entries(volume_id: i64) -> Vec<FileEntry> {
+    (0..SCAN_WRITE_ENTRIES)
+        .map(|position| {
+            let index = position * SCRAMBLE_STEP % SCAN_WRITE_ENTRIES;
+            let name = format!("file_{index:08}.mkv");
+            let mut entry = FileEntry::new(
+                volume_id,
+                name.clone(),
+                format!(r"D:\library_{:03}\season_{:02}\{name}", index % 500, index % 7),
+                false,
+            );
+            entry.size = index as u64 * 1_024;
+            entry.mft_reference = Some(index as u64 + 1_000);
+            entry
+        })
+        .collect()
+}
+
+/// File-backed index holding one previous scan of the benchmark volume, with the volume id and the new scan.
+fn previously_scanned_index() -> (TempDir, Database, i64, Vec<FileEntry>) {
+    let directory = TempDir::new().expect("create benchmark directory");
+    let mut database = Database::open(&directory.path().join("filefind.db")).expect("open benchmark database");
+    let volume_id = database.upsert_volume(&scan_volume()).expect("insert volume");
+    let entries = scanned_entries(volume_id);
+    database
+        .insert_files_batch(&entries)
+        .expect("populate benchmark database");
+    (directory, database, volume_id, entries)
+}
+
+fn bench_scan_write(c: &mut Criterion) {
+    let mut group = c.benchmark_group("database/scan_write");
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(30));
+    group.throughput(Throughput::Elements(SCAN_WRITE_ENTRIES as u64));
+    group.bench_function(BenchmarkId::new("clean", SCAN_WRITE_ENTRIES), |bench| {
+        bench.iter_batched(
+            previously_scanned_index,
+            |(_directory, mut database, volume_id, entries)| {
+                database
+                    .delete_files_for_volume(volume_id)
+                    .expect("delete volume entries");
+                black_box(database.insert_files_batch(&entries).expect("insert files"));
+                database
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.bench_function(BenchmarkId::new("incremental", SCAN_WRITE_ENTRIES), |bench| {
+        bench.iter_batched(
+            previously_scanned_index,
+            |(_directory, mut database, _volume_id, entries)| {
+                black_box(database.insert_files_batch(&entries).expect("upsert files"));
+                database
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
 fn bench_duplicates(c: &mut Criterion) {
     let mut group = c.benchmark_group("database/duplicates");
     for count in sizes() {
@@ -140,5 +226,5 @@ fn bench_duplicates(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_insert, bench_search, bench_duplicates);
+criterion_group!(benches, bench_insert, bench_search, bench_duplicates, bench_scan_write);
 criterion_main!(benches);
