@@ -1,0 +1,609 @@
+//! Parallel directory walking for roots that have no readable MFT, such as network shares and non-NTFS drives.
+//!
+//! [`walk_directory`] lists a directory tree on a dedicated thread pool,
+//! applying the [`IndexScope`] exclusion rules before an entry is kept,
+//! and returns the entries as [`ScanEntry`] values sorted by path.
+//! The [`DirectoryReader`] trait lets tests and benchmarks replace the file system,
+//! for example to model the latency of a network share.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use tracing::{debug, warn};
+
+use crate::normalize_drive_root;
+use crate::scope::{IndexScope, path_to_utf8};
+use crate::types::FileEntry;
+
+/// Default number of directories read at the same time.
+///
+/// Directory reads mostly wait on the disk or the network,
+/// so more threads than cores hide HDD seek and network round trip latency.
+pub const DEFAULT_WALK_THREADS: usize = 32;
+
+/// Entry from a directory walk.
+#[derive(Debug, Clone)]
+pub struct ScanEntry {
+    /// Full path to the file or directory.
+    pub path: PathBuf,
+
+    /// File or directory name.
+    pub name: String,
+
+    /// Whether this is a directory.
+    pub is_directory: bool,
+
+    /// File size in bytes (0 for directories).
+    pub size: u64,
+
+    /// Last modified time.
+    pub modified: Option<SystemTime>,
+
+    /// Creation time.
+    pub created: Option<SystemTime>,
+}
+
+/// One entry a [`DirectoryReader`] listed, with the metadata the walk keeps.
+#[derive(Debug, Clone)]
+pub struct DirectoryItem {
+    /// Full path to the entry.
+    pub path: PathBuf,
+
+    /// Whether the entry is a directory, which the walk then descends into.
+    pub is_directory: bool,
+
+    /// Size in bytes of a regular file, 0 for anything else.
+    pub size: u64,
+
+    /// Last modified time.
+    pub modified: Option<SystemTime>,
+
+    /// Creation time.
+    pub created: Option<SystemTime>,
+}
+
+/// Reader of [`std::fs`] directories, taking entry metadata from the directory listing where the platform provides it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileSystemReader;
+
+/// Lists the entries of one directory for [`walk_directory_with`].
+pub trait DirectoryReader: Sync {
+    /// List the entries of `directory` for which `include` returns true.
+    ///
+    /// # Errors
+    /// The outer error means the directory could not be read.
+    /// An inner error means one entry could not be read.
+    fn read_directory(
+        &self,
+        directory: &Path,
+        include: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> io::Result<Vec<io::Result<DirectoryItem>>>;
+}
+
+/// Entries and subdirectories of one listed directory.
+struct DirectoryListing {
+    /// Entries kept from the directory.
+    entries: Vec<ScanEntry>,
+    /// Subdirectories to read next.
+    subdirectories: Vec<PathBuf>,
+}
+
+impl ScanEntry {
+    /// Convert to a `FileEntry` for database storage, consuming self.
+    #[must_use]
+    pub fn into_file_entry(self, volume_id: i64) -> FileEntry {
+        FileEntry {
+            id: None,
+            volume_id,
+            parent_id: None,
+            name: self.name,
+            full_path: self
+                .path
+                .into_os_string()
+                .into_string()
+                .unwrap_or_else(|os_string| os_string.to_string_lossy().into_owned()),
+            is_directory: self.is_directory,
+            size: self.size,
+            created_time: self.created,
+            modified_time: self.modified,
+            mft_reference: None,
+        }
+    }
+}
+
+impl DirectoryReader for FileSystemReader {
+    fn read_directory(
+        &self,
+        directory: &Path,
+        include: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> io::Result<Vec<io::Result<DirectoryItem>>> {
+        let mut items = Vec::new();
+        for entry in std::fs::read_dir(directory)? {
+            let item = entry.and_then(|entry| {
+                let path = entry.path();
+                if !include(&path) {
+                    return Ok(None);
+                }
+                let metadata = entry.metadata()?;
+                Ok(Some(DirectoryItem {
+                    path,
+                    is_directory: metadata.is_dir(),
+                    size: if metadata.is_file() { metadata.len() } else { 0 },
+                    modified: metadata.modified().ok(),
+                    created: metadata.created().ok(),
+                }))
+            });
+            match item {
+                Ok(Some(item)) => items.push(Ok(item)),
+                Ok(None) => {}
+                Err(error) => items.push(Err(error)),
+            }
+        }
+        Ok(items)
+    }
+}
+
+/// Walk `root` with the default thread count and the file system reader.
+///
+/// The root itself is the first entry, and entries excluded by `scope` are left out.
+/// Subdirectories that cannot be read are skipped with a warning.
+///
+/// # Errors
+/// Returns an error if `root` is not valid UTF-8 or cannot be read.
+pub fn walk_directory(root: &Path, scope: &IndexScope) -> Result<Vec<ScanEntry>> {
+    walk_directory_with(root, scope, &FileSystemReader, DEFAULT_WALK_THREADS)
+}
+
+/// Walk `root` reading directories through `reader` on a pool of `threads` threads.
+///
+/// # Errors
+/// Returns an error if `root` is not valid UTF-8, cannot be read, or the thread pool cannot start.
+pub fn walk_directory_with(
+    root: &Path,
+    scope: &IndexScope,
+    reader: &impl DirectoryReader,
+    threads: usize,
+) -> Result<Vec<ScanEntry>> {
+    debug!("{} Starting file scan", root.display());
+
+    let root = normalize_drive_root(root);
+    let root_str = path_to_utf8(&root)?;
+    let include = |path: &Path| {
+        path.to_str().map_or_else(
+            || {
+                warn!("Skipping non-UTF-8 path during scan: {}", path.display());
+                false
+            },
+            |path_str| !scope.is_excluded(path_str, Some(root_str)),
+        )
+    };
+
+    let root_items = reader
+        .read_directory(&root, &include)
+        .with_context(|| format!("Cannot scan directory root {}", root.display()))?;
+
+    let mut entries = Vec::new();
+    if let Ok(metadata) = std::fs::metadata(&root) {
+        entries.push(ScanEntry {
+            path: root.clone(),
+            name: root
+                .file_name()
+                .map_or_else(|| root_str.to_string(), |name| name.to_string_lossy().into_owned()),
+            is_directory: metadata.is_dir(),
+            size: 0,
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+        });
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(|index| format!("filefind-walk-{index}"))
+        .build()
+        .context("Failed to start the directory walk thread pool")?;
+
+    let mut failed_directories = 0usize;
+    let mut directories_to_process = match collect_directory(&root, root_items) {
+        Ok(listing) => {
+            entries.extend(listing.entries);
+            listing.subdirectories
+        }
+        Err(error) => {
+            warn!("Directory scan failed: {error:#}");
+            failed_directories += 1;
+            Vec::new()
+        }
+    };
+
+    while !directories_to_process.is_empty() {
+        let batch = std::mem::take(&mut directories_to_process);
+        let listings: Vec<Result<DirectoryListing>> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|directory| {
+                    let items = reader
+                        .read_directory(directory, &include)
+                        .with_context(|| format!("Error reading directory {}", directory.display()))?;
+                    collect_directory(directory, items)
+                })
+                .collect()
+        });
+        for listing in listings {
+            match listing {
+                Ok(listing) => {
+                    entries.extend(listing.entries);
+                    directories_to_process.extend(listing.subdirectories);
+                }
+                Err(error) => {
+                    warn!("Directory scan failed: {error:#}");
+                    failed_directories += 1;
+                }
+            }
+        }
+    }
+
+    if failed_directories > 0 {
+        warn!(
+            "Skipped {} unreadable subdirectories under {}, remaining readable entries were indexed",
+            failed_directories,
+            root.display()
+        );
+    }
+
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
+}
+
+/// Turn the items read from `directory` into scan entries, failing the directory when one entry cannot be read.
+fn collect_directory(directory: &Path, items: Vec<io::Result<DirectoryItem>>) -> Result<DirectoryListing> {
+    let mut entries = Vec::with_capacity(items.len());
+    let mut subdirectories = Vec::new();
+    for item in items {
+        let item = item.with_context(|| format!("Error listing {}", directory.display()))?;
+        let Some(name) = item
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToString::to_string)
+        else {
+            warn!("Skipping non-UTF-8 entry name during scan: {}", item.path.display());
+            continue;
+        };
+        if item.is_directory {
+            subdirectories.push(item.path.clone());
+        }
+        entries.push(ScanEntry {
+            path: item.path,
+            name,
+            is_directory: item.is_directory,
+            size: item.size,
+            modified: item.modified,
+            created: item.created,
+        });
+    }
+    Ok(DirectoryListing {
+        entries,
+        subdirectories,
+    })
+}
+
+#[cfg(test)]
+mod test_helpers {
+    use std::path::Path;
+
+    use anyhow::Result;
+
+    use super::{ScanEntry, walk_directory};
+    use crate::scope::IndexScope;
+
+    /// Walk `root` as the only configured root with `exclude_patterns`.
+    pub fn walk(root: &Path, exclude_patterns: &[String]) -> Result<Vec<ScanEntry>> {
+        let scope = IndexScope::new(
+            vec![root.to_string_lossy().into_owned()],
+            exclude_patterns.to_vec(),
+            Vec::new(),
+        );
+        walk_directory(root, &scope)
+    }
+}
+
+#[cfg(test)]
+mod test_scan_entry {
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    use super::*;
+
+    #[test]
+    fn test_scan_entry_to_file_entry() {
+        let entry = ScanEntry {
+            path: PathBuf::from("C:\\test\\document.pdf"),
+            name: "document.pdf".to_string(),
+            is_directory: false,
+            size: 1024,
+            modified: None,
+            created: None,
+        };
+
+        let file_entry = entry.into_file_entry(1);
+        assert_eq!(file_entry.name, "document.pdf");
+        assert_eq!(file_entry.volume_id, 1);
+        assert!(!file_entry.is_directory);
+        assert_eq!(file_entry.size, 1024);
+    }
+
+    #[test]
+    fn test_scan_entry_to_file_entry_with_timestamps() {
+        let now = SystemTime::now();
+        let created = now;
+        let modified = now;
+
+        let entry = ScanEntry {
+            path: PathBuf::from("C:\\folder\\file.txt"),
+            name: "file.txt".to_string(),
+            is_directory: false,
+            size: 500,
+            modified: Some(modified),
+            created: Some(created),
+        };
+
+        let file_entry = entry.into_file_entry(42);
+        assert_eq!(file_entry.volume_id, 42);
+        assert!(file_entry.created_time.is_some());
+        assert!(file_entry.modified_time.is_some());
+        assert_eq!(file_entry.size, 500);
+    }
+
+    #[test]
+    fn test_scan_entry_to_file_entry_directory() {
+        let entry = ScanEntry {
+            path: PathBuf::from("C:\\folder"),
+            name: "folder".to_string(),
+            is_directory: true,
+            size: 0,
+            modified: None,
+            created: None,
+        };
+
+        let file_entry = entry.into_file_entry(1);
+        assert!(file_entry.is_directory);
+        assert_eq!(file_entry.size, 0);
+        assert_eq!(file_entry.full_path, "C:\\folder");
+    }
+
+    #[test]
+    fn test_scan_entry_clone() {
+        let entry = ScanEntry {
+            path: PathBuf::from("C:\\test.txt"),
+            name: "test.txt".to_string(),
+            is_directory: false,
+            size: 100,
+            modified: Some(SystemTime::now()),
+            created: None,
+        };
+
+        let cloned = entry.clone();
+        assert_eq!(entry.name, cloned.name);
+        assert_eq!(entry.path, cloned.path);
+        assert_eq!(entry.size, cloned.size);
+        assert_eq!(entry.is_directory, cloned.is_directory);
+    }
+
+    #[test]
+    fn test_scan_entry_debug() {
+        let entry = ScanEntry {
+            path: PathBuf::from("C:\\debug.txt"),
+            name: "debug.txt".to_string(),
+            is_directory: false,
+            size: 0,
+            modified: None,
+            created: None,
+        };
+
+        let debug_str = format!("{entry:?}");
+        assert!(debug_str.contains("ScanEntry"));
+        assert!(debug_str.contains("debug.txt"));
+    }
+
+    #[test]
+    fn test_scan_entry_with_unicode_name() {
+        let entry = ScanEntry {
+            path: PathBuf::from("C:\\文档\\文件.txt"),
+            name: "文件.txt".to_string(),
+            is_directory: false,
+            size: 100,
+            modified: None,
+            created: None,
+        };
+
+        let file_entry = entry.into_file_entry(1);
+        assert_eq!(file_entry.name, "文件.txt");
+        assert!(file_entry.full_path.contains("文档"));
+    }
+
+    #[test]
+    fn test_scan_entry_with_long_path() {
+        let long_name = "a".repeat(200);
+        let long_path = format!("C:\\{long_name}");
+
+        let entry = ScanEntry {
+            path: PathBuf::from(&long_path),
+            name: long_name,
+            is_directory: false,
+            size: 0,
+            modified: None,
+            created: None,
+        };
+
+        let file_entry = entry.into_file_entry(1);
+        assert_eq!(file_entry.name.len(), 200);
+        assert_eq!(file_entry.full_path, long_path);
+    }
+}
+
+#[cfg(test)]
+mod test_walk_directory {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::test_helpers::walk;
+    use super::*;
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let temp = tempdir().expect("create temp directory");
+        let missing = temp.path().join("missing");
+
+        assert!(walk(&missing, &[]).is_err());
+    }
+
+    #[test]
+    fn missing_directory_read_is_an_error() {
+        let temp = tempdir().expect("create temp directory");
+        let missing = temp.path().join("missing");
+
+        assert!(FileSystemReader.read_directory(&missing, &|_| true).is_err());
+    }
+
+    #[test]
+    fn test_walk() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+
+        // Create some test files
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        fs::write(root.join("file1.txt"), "content").unwrap();
+        fs::write(root.join("subdir").join("file2.txt"), "content").unwrap();
+
+        let entries = walk(root, &[]).unwrap();
+
+        // Debug output
+        eprintln!("Scanned {} entries from {}", entries.len(), root.display());
+        for entry in &entries {
+            eprintln!("  - {} (dir={})", entry.name, entry.is_directory);
+        }
+
+        // Check that we found the expected files
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"file1.txt"), "Should find file1.txt, got: {names:?}");
+        assert!(names.contains(&"file2.txt"), "Should find file2.txt, got: {names:?}");
+        assert!(names.contains(&"subdir"), "Should find subdir, got: {names:?}");
+
+        // Verify file entry properties
+        let file1 = entries.iter().find(|entry| entry.name == "file1.txt").unwrap();
+        assert!(!file1.is_directory);
+        assert_eq!(file1.size, 7); // "content" is 7 bytes
+
+        let subdir = entries.iter().find(|entry| entry.name == "subdir").unwrap();
+        assert!(subdir.is_directory);
+    }
+
+    #[test]
+    fn test_scan_directory_empty() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+
+        // Empty directory - but the root itself is included
+        let entries = walk(root, &[]).unwrap();
+
+        // Should include the root directory itself
+        assert!(!entries.is_empty());
+    }
+
+    #[test]
+    fn test_scan_directory_with_exclusions() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+
+        // Create files
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        fs::write(root.join("skip.tmp"), "skip").unwrap();
+        fs::write(root.join("another.txt"), "another").unwrap();
+
+        let entries = walk(root, &["*.tmp".to_string()]).unwrap();
+
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"keep.txt"));
+        assert!(names.contains(&"another.txt"));
+        assert!(!names.contains(&"skip.tmp"));
+    }
+
+    #[test]
+    fn test_scan_directory_nested_structure() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+
+        // Create nested structure
+        fs::create_dir_all(root.join("a").join("b").join("c")).unwrap();
+        fs::write(root.join("a").join("file_a.txt"), "a").unwrap();
+        fs::write(root.join("a").join("b").join("file_b.txt"), "b").unwrap();
+        fs::write(root.join("a").join("b").join("c").join("file_c.txt"), "c").unwrap();
+
+        let entries = walk(root, &[]).unwrap();
+
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"a"));
+        assert!(names.contains(&"b"));
+        assert!(names.contains(&"c"));
+        assert!(names.contains(&"file_a.txt"));
+        assert!(names.contains(&"file_b.txt"));
+        assert!(names.contains(&"file_c.txt"));
+    }
+
+    #[test]
+    fn test_scan_directory_file_sizes() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+
+        fs::write(root.join("small.txt"), "x").unwrap();
+        fs::write(root.join("medium.txt"), "x".repeat(1000)).unwrap();
+        fs::write(root.join("empty.txt"), "").unwrap();
+
+        let entries = walk(root, &[]).unwrap();
+
+        let small = entries.iter().find(|entry| entry.name == "small.txt").unwrap();
+        assert_eq!(small.size, 1);
+
+        let medium = entries.iter().find(|entry| entry.name == "medium.txt").unwrap();
+        assert_eq!(medium.size, 1000);
+
+        let empty = entries.iter().find(|entry| entry.name == "empty.txt").unwrap();
+        assert_eq!(empty.size, 0);
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod test_unreadable_child_directory {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::tempdir;
+
+    use super::test_helpers::walk;
+    use super::*;
+
+    #[test]
+    fn unreadable_subdirectory_does_not_discard_readable_siblings() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("root");
+        let blocked = root.join("blocked");
+        let readable = root.join("readable");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::create_dir_all(&readable).unwrap();
+        fs::write(blocked.join("secret.txt"), "secret").unwrap();
+        fs::write(readable.join("visible.txt"), "visible").unwrap();
+
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = walk(&root, &[]);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let entries = result.expect("unreadable child directory should not fail entire root scan");
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"visible.txt"), "{names:?}");
+    }
+}

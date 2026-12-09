@@ -19,6 +19,7 @@ cli-tools-db = { workspace = true }
 clap = { workspace = true, optional = true }
 dirs = { workspace = true }
 postcard = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 regex = { workspace = true }
 rusqlite = { workspace = true, features = ["functions"] }
 serde = { workspace = true }
@@ -35,6 +36,8 @@ ipc = ["dep:postcard"]
 logging = ["dep:tracing-subscriber"]
 # The index fixture for tests of tools that update the index.
 test-support = []
+# The parallel directory walker the daemon uses for roots without a readable MFT.
+walk = ["dep:rayon"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -62,6 +65,11 @@ harness = false
 [[bench]]
 name = "scope"
 harness = false
+
+[[bench]]
+name = "walk"
+harness = false
+required-features = ["walk"]
 
 [lints]
 workspace = true

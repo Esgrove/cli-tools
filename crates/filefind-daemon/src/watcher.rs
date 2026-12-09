@@ -23,8 +23,8 @@ use tracing::{debug, error, info, warn};
 use filefind_common::IndexScope;
 #[cfg(test)]
 use filefind_common::scope::matches_exclude_rules;
-use filefind_common::scope::path_to_utf8;
 use filefind_common::types::FileChangeEvent;
+use filefind_common::walk::{ScanEntry, walk_directory};
 use filefind_common::{extract_drive_letter, get_persistent_drive_mapping, is_unc_path, normalize_drive_root};
 
 mod pending_events;
@@ -33,10 +33,6 @@ use pending_events::PendingEvents;
 
 /// Default debounce duration to coalesce rapid file changes.
 const DEFAULT_DEBOUNCE_MS: u64 = 1000;
-
-/// Default number of concurrent directory scan tasks.
-/// Optimized for HDDs (NCQ depth) and network shares (latency hiding).
-const DEFAULT_SCAN_CONCURRENCY: usize = 32;
 
 /// File system watcher for monitoring directories.
 pub struct FileWatcher {
@@ -69,28 +65,6 @@ pub struct FileWatcher {
 
     /// Normalized paths already registered with `watcher`.
     registered_paths: Arc<Mutex<HashSet<PathBuf>>>,
-}
-
-/// Entry from a directory scan.
-#[derive(Debug, Clone)]
-pub struct ScanEntry {
-    /// Full path to the file or directory.
-    pub path: PathBuf,
-
-    /// File or directory name.
-    pub name: String,
-
-    /// Whether this is a directory.
-    pub is_directory: bool,
-
-    /// File size in bytes (0 for directories).
-    pub size: u64,
-
-    /// Last modified time.
-    pub modified: Option<std::time::SystemTime>,
-
-    /// Creation time.
-    pub created: Option<std::time::SystemTime>,
 }
 
 impl FileWatcher {
@@ -457,43 +431,6 @@ impl Default for FileWatcher {
     }
 }
 
-impl ScanEntry {
-    /// Convert to a `FileEntry` for database storage, consuming self.
-    #[must_use]
-    pub fn into_file_entry(self, volume_id: i64) -> filefind_common::types::FileEntry {
-        filefind_common::types::FileEntry {
-            id: None,
-            volume_id,
-            parent_id: None,
-            name: self.name,
-            full_path: self
-                .path
-                .into_os_string()
-                .into_string()
-                .unwrap_or_else(|os_string| os_string.to_string_lossy().into_owned()),
-            is_directory: self.is_directory,
-            size: self.size,
-            created_time: self.created,
-            modified_time: self.modified,
-            mft_reference: None,
-        }
-    }
-}
-
-/// Perform an initial directory scan to populate the index.
-///
-/// This walks the directory tree and returns all files and directories found.
-/// Uses parallel scanning with tokio for better performance.
-#[cfg(test)]
-pub async fn scan_directory(root: &Path, exclude_patterns: &[String]) -> Result<Vec<ScanEntry>> {
-    let scope = IndexScope::new(
-        vec![root.to_string_lossy().into_owned()],
-        exclude_patterns.to_vec(),
-        Vec::new(),
-    );
-    scan_directory_with_scope_and_concurrency(root, &scope, DEFAULT_SCAN_CONCURRENCY).await
-}
-
 /// Replay captured watcher events through the debouncer the watcher uses, at their captured times.
 ///
 /// `rebase_path` maps each captured path to the path to replay, such as a temporary directory standing in for a share.
@@ -533,9 +470,13 @@ pub fn replay_captured_events(
     changes
 }
 
-/// Perform an initial directory scan using the shared [`IndexScope`].
+/// Walk `root` with the shared [`IndexScope`] on the blocking pool, so the walk never stalls a runtime worker.
 pub async fn scan_directory_with_scope(root: &Path, scope: &IndexScope) -> Result<Vec<ScanEntry>> {
-    scan_directory_with_scope_and_concurrency(root, scope, DEFAULT_SCAN_CONCURRENCY).await
+    let root = root.to_path_buf();
+    let scope = scope.clone();
+    tokio::task::spawn_blocking(move || walk_directory(&root, &scope))
+        .await
+        .context("Directory walk task failed")?
 }
 
 /// Check if a path matches any of the exclusion patterns.
@@ -544,167 +485,9 @@ pub fn matches_exclude_patterns(path_str: &str, exclude_patterns: &[String]) -> 
     matches_exclude_rules(path_str, exclude_patterns)
 }
 
-/// Perform an initial directory scan with the shared [`IndexScope`] and configurable concurrency.
-async fn scan_directory_with_scope_and_concurrency(
-    root: &Path,
-    scope: &IndexScope,
-    max_concurrency: usize,
-) -> Result<Vec<ScanEntry>> {
-    debug!("{} Starting file scan", root.display());
-
-    let root = normalize_drive_root(root);
-    let root_str: Arc<str> = Arc::from(path_to_utf8(&root)?);
-    let _root_directory = tokio::fs::read_dir(&root)
-        .await
-        .with_context(|| format!("Cannot scan directory root {}", root.display()))?;
-    let scope = Arc::new(scope.clone());
-    let entries: Arc<tokio::sync::Mutex<Vec<ScanEntry>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
-
-    // Add the root directory itself
-    if let Ok(metadata) = tokio::fs::metadata(&root).await {
-        let root_entry = ScanEntry {
-            path: root.clone(),
-            name: root
-                .file_name()
-                .map_or_else(|| root_str.to_string(), |name| name.to_string_lossy().into_owned()),
-            is_directory: metadata.is_dir(),
-            size: 0,
-            modified: metadata.modified().ok(),
-            created: metadata.created().ok(),
-        };
-        entries.lock().await.push(root_entry);
-    }
-
-    // Process directories with bounded concurrency using a semaphore
-    let mut dirs_to_process = vec![root.clone()];
-    let mut failed_directories = 0usize;
-
-    while !dirs_to_process.is_empty() {
-        // Process current batch with concurrency limit
-        let batch: Vec<_> = std::mem::take(&mut dirs_to_process);
-        let mut tasks = Vec::with_capacity(batch.len());
-
-        for dir in batch {
-            let entries = entries.clone();
-            let scope = scope.clone();
-            let root_str = root_str.clone();
-            let semaphore = semaphore.clone();
-
-            tasks.push(tokio::spawn(async move {
-                // Acquire permit before scanning (limits concurrent I/O)
-                let permit = semaphore.acquire().await.context("Directory scan semaphore closed")?;
-                let result = scan_single_directory(dir, root_str, scope, entries).await;
-                drop(permit);
-                result
-            }));
-        }
-
-        // Collect results (subdirectories to process next)
-        for task in tasks {
-            match task.await {
-                Ok(Ok(subdirectories)) => dirs_to_process.extend(subdirectories),
-                Ok(Err(error)) => {
-                    warn!("Directory scan failed: {error:#}");
-                    failed_directories += 1;
-                }
-                Err(error) => {
-                    warn!("Directory scan task failed: {error}");
-                    failed_directories += 1;
-                }
-            }
-        }
-    }
-
-    if failed_directories > 0 {
-        warn!(
-            "Skipped {} unreadable subdirectories under {}; remaining readable entries were indexed",
-            failed_directories,
-            root.display()
-        );
-    }
-
-    let mut result = match Arc::try_unwrap(entries) {
-        Ok(entries) => entries.into_inner(),
-        Err(entries) => entries.lock().await.clone(),
-    };
-
-    // Sort by path for consistent ordering
-    result.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(result)
-}
-
-/// Scan a single directory and return its subdirectories.
-async fn scan_single_directory(
-    dir: PathBuf,
-    root_str: Arc<str>,
-    scope: Arc<IndexScope>,
-    entries: Arc<tokio::sync::Mutex<Vec<ScanEntry>>>,
-) -> Result<Vec<PathBuf>> {
-    let mut read_dir = tokio::fs::read_dir(&dir)
-        .await
-        .with_context(|| format!("Error reading directory {}", dir.display()))?;
-
-    let mut subdirs = Vec::new();
-    let mut local_entries = Vec::new();
-
-    while let Some(entry) = read_dir
-        .next_entry()
-        .await
-        .with_context(|| format!("Error listing {}", dir.display()))?
-    {
-        let path = entry.path();
-        let Ok(path_str) = path_to_utf8(&path) else {
-            warn!("Skipping non-UTF-8 path during scan: {}", path.display());
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
-            warn!("Skipping non-UTF-8 entry name during scan: {}", path.display());
-            continue;
-        };
-
-        if scope.is_excluded(path_str, Some(&root_str)) {
-            continue;
-        }
-
-        let metadata = entry
-            .metadata()
-            .await
-            .with_context(|| format!("Error reading metadata for {}", path.display()))?;
-
-        let is_directory = metadata.is_dir();
-
-        let scan_entry = ScanEntry {
-            path: path.clone(),
-            name,
-            is_directory,
-            size: if metadata.is_file() { metadata.len() } else { 0 },
-            modified: metadata.modified().ok(),
-            created: metadata.created().ok(),
-        };
-
-        local_entries.push(scan_entry);
-
-        if is_directory {
-            subdirs.push(path);
-        }
-    }
-
-    // Add local entries to the shared collection
-    {
-        let mut guard = entries.lock().await;
-        guard.extend(local_entries);
-    }
-
-    Ok(subdirs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::time::SystemTime;
-    use tempfile::tempdir;
 
     #[test]
     fn test_rename_event_becomes_a_rename_change() {
@@ -744,19 +527,6 @@ mod tests {
         watcher.rescan_needed.store(true, Ordering::Release);
         assert!(watcher.take_rescan_request());
         assert!(!watcher.take_rescan_request());
-    }
-
-    #[tokio::test]
-    async fn test_scan_single_directory_reports_missing_directory() {
-        let temp = tempdir().expect("create temp directory");
-        let missing = temp.path().join("missing");
-        let entries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        assert!(
-            scan_single_directory(missing, Arc::from(""), Arc::new(IndexScope::default()), entries)
-                .await
-                .is_err()
-        );
     }
 
     #[test]
@@ -910,203 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_entry_to_file_entry() {
-        let entry = ScanEntry {
-            path: PathBuf::from("C:\\test\\document.pdf"),
-            name: "document.pdf".to_string(),
-            is_directory: false,
-            size: 1024,
-            modified: None,
-            created: None,
-        };
-
-        let file_entry = entry.into_file_entry(1);
-        assert_eq!(file_entry.name, "document.pdf");
-        assert_eq!(file_entry.volume_id, 1);
-        assert!(!file_entry.is_directory);
-        assert_eq!(file_entry.size, 1024);
-    }
-
-    #[test]
-    fn test_scan_entry_to_file_entry_with_timestamps() {
-        let now = SystemTime::now();
-        let created = now;
-        let modified = now;
-
-        let entry = ScanEntry {
-            path: PathBuf::from("C:\\folder\\file.txt"),
-            name: "file.txt".to_string(),
-            is_directory: false,
-            size: 500,
-            modified: Some(modified),
-            created: Some(created),
-        };
-
-        let file_entry = entry.into_file_entry(42);
-        assert_eq!(file_entry.volume_id, 42);
-        assert!(file_entry.created_time.is_some());
-        assert!(file_entry.modified_time.is_some());
-        assert_eq!(file_entry.size, 500);
-    }
-
-    #[test]
-    fn test_scan_entry_to_file_entry_directory() {
-        let entry = ScanEntry {
-            path: PathBuf::from("C:\\folder"),
-            name: "folder".to_string(),
-            is_directory: true,
-            size: 0,
-            modified: None,
-            created: None,
-        };
-
-        let file_entry = entry.into_file_entry(1);
-        assert!(file_entry.is_directory);
-        assert_eq!(file_entry.size, 0);
-        assert_eq!(file_entry.full_path, "C:\\folder");
-    }
-
-    #[test]
-    fn test_scan_entry_clone() {
-        let entry = ScanEntry {
-            path: PathBuf::from("C:\\test.txt"),
-            name: "test.txt".to_string(),
-            is_directory: false,
-            size: 100,
-            modified: Some(SystemTime::now()),
-            created: None,
-        };
-
-        let cloned = entry.clone();
-        assert_eq!(entry.name, cloned.name);
-        assert_eq!(entry.path, cloned.path);
-        assert_eq!(entry.size, cloned.size);
-        assert_eq!(entry.is_directory, cloned.is_directory);
-    }
-
-    #[test]
-    fn test_scan_entry_debug() {
-        let entry = ScanEntry {
-            path: PathBuf::from("C:\\debug.txt"),
-            name: "debug.txt".to_string(),
-            is_directory: false,
-            size: 0,
-            modified: None,
-            created: None,
-        };
-
-        let debug_str = format!("{entry:?}");
-        assert!(debug_str.contains("ScanEntry"));
-        assert!(debug_str.contains("debug.txt"));
-    }
-
-    #[tokio::test]
-    async fn test_scan_directory() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        // Create some test files
-        fs::create_dir_all(root.join("subdir")).unwrap();
-        fs::write(root.join("file1.txt"), "content").unwrap();
-        fs::write(root.join("subdir").join("file2.txt"), "content").unwrap();
-
-        let entries = scan_directory(root, &[]).await.unwrap();
-
-        // Debug output
-        eprintln!("Scanned {} entries from {}", entries.len(), root.display());
-        for entry in &entries {
-            eprintln!("  - {} (dir={})", entry.name, entry.is_directory);
-        }
-
-        // Check that we found the expected files
-        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert!(names.contains(&"file1.txt"), "Should find file1.txt, got: {names:?}");
-        assert!(names.contains(&"file2.txt"), "Should find file2.txt, got: {names:?}");
-        assert!(names.contains(&"subdir"), "Should find subdir, got: {names:?}");
-
-        // Verify file entry properties
-        let file1 = entries.iter().find(|entry| entry.name == "file1.txt").unwrap();
-        assert!(!file1.is_directory);
-        assert_eq!(file1.size, 7); // "content" is 7 bytes
-
-        let subdir = entries.iter().find(|entry| entry.name == "subdir").unwrap();
-        assert!(subdir.is_directory);
-    }
-
-    #[tokio::test]
-    async fn test_scan_directory_empty() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        // Empty directory - but the root itself is included
-        let entries = scan_directory(root, &[]).await.unwrap();
-
-        // Should include the root directory itself
-        assert!(!entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_scan_directory_with_exclusions() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        // Create files
-        fs::write(root.join("keep.txt"), "keep").unwrap();
-        fs::write(root.join("skip.tmp"), "skip").unwrap();
-        fs::write(root.join("another.txt"), "another").unwrap();
-
-        let entries = scan_directory(root, &["*.tmp".to_string()]).await.unwrap();
-
-        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert!(names.contains(&"keep.txt"));
-        assert!(names.contains(&"another.txt"));
-        assert!(!names.contains(&"skip.tmp"));
-    }
-
-    #[tokio::test]
-    async fn test_scan_directory_nested_structure() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        // Create nested structure
-        fs::create_dir_all(root.join("a").join("b").join("c")).unwrap();
-        fs::write(root.join("a").join("file_a.txt"), "a").unwrap();
-        fs::write(root.join("a").join("b").join("file_b.txt"), "b").unwrap();
-        fs::write(root.join("a").join("b").join("c").join("file_c.txt"), "c").unwrap();
-
-        let entries = scan_directory(root, &[]).await.unwrap();
-
-        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert!(names.contains(&"a"));
-        assert!(names.contains(&"b"));
-        assert!(names.contains(&"c"));
-        assert!(names.contains(&"file_a.txt"));
-        assert!(names.contains(&"file_b.txt"));
-        assert!(names.contains(&"file_c.txt"));
-    }
-
-    #[tokio::test]
-    async fn test_scan_directory_file_sizes() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        fs::write(root.join("small.txt"), "x").unwrap();
-        fs::write(root.join("medium.txt"), "x".repeat(1000)).unwrap();
-        fs::write(root.join("empty.txt"), "").unwrap();
-
-        let entries = scan_directory(root, &[]).await.unwrap();
-
-        let small = entries.iter().find(|entry| entry.name == "small.txt").unwrap();
-        assert_eq!(small.size, 1);
-
-        let medium = entries.iter().find(|entry| entry.name == "medium.txt").unwrap();
-        assert_eq!(medium.size, 1000);
-
-        let empty = entries.iter().find(|entry| entry.name == "empty.txt").unwrap();
-        assert_eq!(empty.size, 0);
-    }
-
-    #[test]
     fn test_file_watcher_new() {
         let watcher = FileWatcher::new(
             vec![PathBuf::from("C:\\Test1"), PathBuf::from("D:\\Test2")],
@@ -1184,41 +757,6 @@ mod tests {
         watcher.stop();
 
         assert!(watcher.shutdown.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn test_scan_entry_with_unicode_name() {
-        let entry = ScanEntry {
-            path: PathBuf::from("C:\\文档\\文件.txt"),
-            name: "文件.txt".to_string(),
-            is_directory: false,
-            size: 100,
-            modified: None,
-            created: None,
-        };
-
-        let file_entry = entry.into_file_entry(1);
-        assert_eq!(file_entry.name, "文件.txt");
-        assert!(file_entry.full_path.contains("文档"));
-    }
-
-    #[test]
-    fn test_scan_entry_with_long_path() {
-        let long_name = "a".repeat(200);
-        let long_path = format!("C:\\{long_name}");
-
-        let entry = ScanEntry {
-            path: PathBuf::from(&long_path),
-            name: long_name,
-            is_directory: false,
-            size: 0,
-            modified: None,
-            created: None,
-        };
-
-        let file_entry = entry.into_file_entry(1);
-        assert_eq!(file_entry.name.len(), 200);
-        assert_eq!(file_entry.full_path, long_path);
     }
 
     #[test]
@@ -1444,36 +982,5 @@ mod test_watcher_renames {
                 "{from} -> {to} was not reported as a rename: {described:?}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-mod test_unreadable_child_directory {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn unreadable_subdirectory_does_not_discard_readable_siblings() {
-        let temp = tempdir().unwrap();
-        let root = temp.path().join("root");
-        let blocked = root.join("blocked");
-        let readable = root.join("readable");
-        fs::create_dir_all(&blocked).unwrap();
-        fs::create_dir_all(&readable).unwrap();
-        fs::write(blocked.join("secret.txt"), "secret").unwrap();
-        fs::write(readable.join("visible.txt"), "visible").unwrap();
-
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = scan_directory(&root, &[]).await;
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let entries = result.expect("unreadable child directory should not fail entire root scan");
-        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert!(names.contains(&"visible.txt"), "{names:?}");
     }
 }
