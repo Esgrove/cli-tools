@@ -6,9 +6,13 @@
 
 pub mod config;
 pub mod defaults;
+pub mod detectors;
+pub mod scanner;
 
 pub use config::{
     CleanGranularity, CleanOptions, CleanScope, CleanTarget, CleanTargetCategory, CleanTargetScope, CliCleanOverrides,
     CustomCleanPath, KeepExecutables, RepoCleanConfig, UserCleanConfig, expand_path, validate_safe_target_path,
 };
 pub use defaults::{PlatformEnv, default_global_targets, default_global_targets_for};
+pub use detectors::{DiscoveryResult, SkipReason, SkippedTarget, discover_targets, discover_targets_with_env};
+pub use scanner::{CacheWarning, ReclaimableEntry, ScanReport, ScannedTarget, scan_targets};

@@ -479,12 +479,15 @@ impl CleanOptions {
         );
         let target_filters = merge_lowercase_sets(&cli.targets, &[]);
         let skip = resolve_skip_paths(cli, repo, user, project_root);
-        let scan_roots: Vec<PathBuf> = user
-            .scan_roots
-            .iter()
-            .filter_map(|raw| expand_path(raw))
-            .filter(|path| path.is_absolute())
-            .collect();
+        let scan_roots: Vec<PathBuf> = if builtin_mode {
+            Vec::new()
+        } else {
+            user.scan_roots
+                .iter()
+                .filter_map(|raw| expand_path(raw))
+                .filter(|path| path.is_absolute())
+                .collect()
+        };
         let custom_repo_targets = resolve_custom_repo_targets(repo, project_root, current_os, days, keep_empty_dir)?;
         let custom_user_targets = resolve_custom_user_targets(user, project_root, current_os, days, keep_empty_dir)?;
 
