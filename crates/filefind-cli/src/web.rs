@@ -14,7 +14,7 @@ use filefind_common::{
 };
 use filefind_web::{
     InProcessSource, IpcSource, ReuseDecision, WebDataSource, WebServerOptions, evaluate_server_reuse,
-    format_host_port_url, open_in_browser, probe_existing_server, run_web_server,
+    format_host_port_url, open_in_browser, probe_existing_server, run_web_server, shutdown_signal,
 };
 
 /// Environment variable overriding the IPC socket or named pipe path.
@@ -89,23 +89,25 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         .build()
         .context("Failed to create async runtime for web server")?;
 
-    runtime.block_on(run_web_server(
-        Arc::new(source),
-        options,
-        move |url| {
-            print_green!("Filefind web dashboard listening at {url} ({mode_label})");
-            if read_only {
-                print_cyan!("Read-only mode active: file move and trash endpoints are disabled");
-            }
-            print_cyan!("Press Ctrl+C to stop");
-            if !no_open && let Err(error) = open_in_browser(url) {
-                print_yellow!("Could not open browser automatically: {error}");
-            }
-        },
-        async {
-            let _ = tokio::signal::ctrl_c().await;
-        },
-    ))
+    runtime.block_on(async {
+        let shutdown = shutdown_signal()?;
+        run_web_server(
+            Arc::new(source),
+            options,
+            move |url| {
+                print_green!("Filefind web dashboard listening at {url} ({mode_label})");
+                if read_only {
+                    print_cyan!("Read-only mode active: file move and trash endpoints are disabled");
+                }
+                print_cyan!("Press Ctrl+C to stop");
+                if !no_open && let Err(error) = open_in_browser(url) {
+                    print_yellow!("Could not open browser automatically: {error}");
+                }
+            },
+            shutdown,
+        )
+        .await
+    })
 }
 
 /// Return whether a live `filefindd` daemon is reachable via IPC for this CLI invocation.
