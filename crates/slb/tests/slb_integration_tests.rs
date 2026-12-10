@@ -5,6 +5,7 @@
 //! The expected output is formatted again to verify that formatting is idempotent.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use cli_tools_slb::{FileKind, FormatOptions, RuleSet, format};
@@ -399,6 +400,70 @@ fn trailing_comment_inside_a_c_macro_is_kept() {
         "#define FOO(a) \\\n    do_x(a); \\\n    do_y(a) // trailing in macro\n",
         FileKind::CLike,
     );
+}
+
+#[test]
+fn line_spliced_c_trailing_comment_is_kept_while_later_ordinary_comment_moves() {
+    let options = FormatOptions {
+        rules: RuleSet::ALL,
+        ..FormatOptions::default()
+    };
+
+    let spliced_only = "int a = 1; // note \\\nint b = 2;\n";
+    let spliced_result = format(spliced_only, FileKind::CLike, &options);
+    assert_eq!(
+        spliced_result.fixed_text, None,
+        "a line-spliced trailing comment must not be moved"
+    );
+    assert_eq!(spliced_result.violations.len(), 1);
+    assert!(!spliced_result.violations[0].fixable);
+
+    let with_following_comment = "int a = 1; // note \\\nint b = 2;\nint c = 3; // ordinary note\n";
+    let mixed_result = format(with_following_comment, FileKind::CLike, &options);
+    let fixed = mixed_result
+        .fixed_text
+        .as_deref()
+        .expect("the ordinary trailing comment should still move");
+    assert_eq!(
+        fixed,
+        "int a = 1; // note \\\nint b = 2;\n// ordinary note\nint c = 3;\n"
+    );
+
+    // When a C preprocessor is available, confirm the formatted code emits the same declarations.
+    if let Ok(before) = std::process::Command::new("clang")
+        .args(["-E", "-P", "-x", "c", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(with_following_comment.as_bytes())?;
+            }
+            child.wait_with_output()
+        })
+        && before.status.success()
+    {
+        let after = std::process::Command::new("clang")
+            .args(["-E", "-P", "-x", "c", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(fixed.as_bytes())?;
+                }
+                child.wait_with_output()
+            })
+            .expect("clang should preprocess formatted source");
+        assert!(after.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&before.stdout).trim(),
+            String::from_utf8_lossy(&after.stdout).trim(),
+            "preprocessor output must match before and after formatting"
+        );
+    }
 }
 
 #[test]

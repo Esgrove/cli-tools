@@ -307,9 +307,9 @@ pub fn fix_trailing_comments_scanned(
         if is_directive(&trailing.text, options) {
             continue;
         }
-        // A line that continues the one above with a backslash has no room for a comment line in between.
-        // Moving the comment there would end the continuation and change what the code does.
-        if continues_previous_line(lines, index) {
+        // A line that continues the one above, or continues onto the next line with a backslash,
+        // has no safe way to move its trailing comment above the code without changing line splicing.
+        if continues_previous_line(lines, index) || continues_onto_next_line(line) {
             violations.push(Violation {
                 line: index + 1,
                 column: Some(trailing.column),
@@ -385,7 +385,12 @@ fn continues_previous_line(lines: &[&str], index: usize) -> bool {
     index
         .checked_sub(1)
         .and_then(|previous| lines.get(previous))
-        .is_some_and(|line| line.trim_end().ends_with('\\'))
+        .is_some_and(|line| continues_onto_next_line(line))
+}
+
+/// Whether `line` ends with a trailing backslash line continuation.
+fn continues_onto_next_line(line: &str) -> bool {
+    line.trim_end().ends_with('\\')
 }
 
 /// Whether a line comment already sits directly above the given line.
