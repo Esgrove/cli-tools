@@ -52,6 +52,22 @@ struct IndexedEntryMatch {
     entry: crate::types::FileEntry,
 }
 
+/// The result of applying one change to the index.
+struct AppliedChange {
+    /// What the change did to the index.
+    outcome: ChangeOutcome,
+    /// The change spelled with the stored paths, when it moved or removed an indexed directory.
+    stored_directory_change: Option<PathChange>,
+}
+
+/// A path split at its last separator.
+struct SeparatorSplit<'path> {
+    /// The path before the last separator.
+    directory: &'path str,
+    /// The last separator and the name after it.
+    remainder: &'path str,
+}
+
 /// What applying one change did to the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChangeOutcome {
@@ -148,14 +164,46 @@ impl IndexUpdater {
     /// Apply `changes` in order inside an existing [`DatabaseWriteSession`].
     #[must_use]
     pub(crate) fn apply_in_session(&self, session: &DatabaseWriteSession, changes: &[PathChange]) -> IndexUpdateReport {
+        self.apply_in_session_reporting_directories(session, changes, &mut Vec::new())
+    }
+
+    /// Apply `changes` in order inside an existing [`DatabaseWriteSession`],
+    /// appending every directory change to `directory_changes` for callers that cache directory paths.
+    ///
+    /// A change that moved or removed an indexed directory is appended with the paths the index stores,
+    /// which can differ from the reported paths in letter case, trailing separators, and aliased roots.
+    /// Any other change reported as a directory change is appended as it was reported.
+    #[must_use]
+    pub(crate) fn apply_in_session_reporting_directories(
+        &self,
+        session: &DatabaseWriteSession,
+        changes: &[PathChange],
+        directory_changes: &mut Vec<PathChange>,
+    ) -> IndexUpdateReport {
         let mut report = IndexUpdateReport::default();
         let resolver = self.root_resolver(session);
         for change in changes {
-            match self.apply_change(session, change, &resolver) {
-                Ok(ChangeOutcome::Moved) => report.moved += 1,
-                Ok(ChangeOutcome::Removed) => report.removed += 1,
-                Ok(ChangeOutcome::NotIndexed) => report.not_indexed += 1,
-                Err(error) => report.errors.push(format!("{}: {error:#}", change.source().display())),
+            let stored_directory_change = match self.apply_change(session, change, &resolver) {
+                Ok(applied) => {
+                    match applied.outcome {
+                        ChangeOutcome::Moved => report.moved += 1,
+                        ChangeOutcome::Removed => report.removed += 1,
+                        ChangeOutcome::NotIndexed => report.not_indexed += 1,
+                    }
+                    applied.stored_directory_change
+                }
+                Err(error) => {
+                    report.errors.push(format!("{}: {error:#}", change.source().display()));
+                    None
+                }
+            };
+            if let Some(directory_change) = stored_directory_change {
+                directory_changes.push(directory_change);
+            } else if matches!(
+                change,
+                PathChange::Moved { is_directory: true, .. } | PathChange::Removed { is_directory: true, .. }
+            ) {
+                directory_changes.push(change.clone());
             }
         }
         report
@@ -240,8 +288,19 @@ impl IndexUpdater {
                     return report;
                 }
             };
-            let resolved_to = resolver.resolve_destination(&to_abs);
-            let in_scope = self.is_indexed_location(session, &resolved_to);
+            let destination = resolver.resolve_destination(&to_abs);
+            let in_scope = self.is_indexed_location(session, &destination);
+            let resolved_to = if in_scope {
+                match Self::stored_destination_spelling(session, &from_abs, &resolved_from, &to_abs, destination) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        report.errors.push(format!("{}: {error:#}", to.display()));
+                        return report;
+                    }
+                }
+            } else {
+                destination
+            };
             let new_name = crate::scope::extract_entry_name(&resolved_to).to_string();
             let (new_path, mft_reference) = if in_scope {
                 let reference = if session.is_on_ntfs_volume(&resolved_to) {
@@ -309,7 +368,7 @@ impl IndexUpdater {
         session: &DatabaseWriteSession,
         change: &PathChange,
         resolver: &RootResolver,
-    ) -> Result<ChangeOutcome> {
+    ) -> Result<AppliedChange> {
         match change {
             PathChange::Moved { from, to, is_directory } => self.apply_move(
                 session,
@@ -332,24 +391,28 @@ impl IndexUpdater {
         to: &str,
         is_directory_hint: bool,
         resolver: &RootResolver,
-    ) -> Result<ChangeOutcome> {
+    ) -> Result<AppliedChange> {
         let (resolved_from, is_directory) = if let Some(matched) = Self::find_indexed_entry(session, from, resolver)? {
             (matched.stored_path, is_directory_hint || matched.entry.is_directory)
         } else if is_directory_hint && let Some(path) = Self::find_indexed_subtree(session, from, resolver)? {
             (path, true)
         } else {
-            return Ok(ChangeOutcome::NotIndexed);
+            return Ok(ChangeOutcome::NotIndexed.into());
         };
 
-        let resolved_to = resolver.resolve_destination(to);
-        if !self.is_indexed_location(session, &resolved_to) {
+        let destination = resolver.resolve_destination(to);
+        if !self.is_indexed_location(session, &destination) {
             if is_directory {
                 session.delete_files_under_path(&resolved_from)?;
-            } else {
-                session.delete_file_by_path(&resolved_from)?;
+                return Ok(AppliedChange {
+                    outcome: ChangeOutcome::Removed,
+                    stored_directory_change: Some(PathChange::moved_directory(resolved_from, destination)),
+                });
             }
-            return Ok(ChangeOutcome::Removed);
+            session.delete_file_by_path(&resolved_from)?;
+            return Ok(ChangeOutcome::Removed.into());
         }
+        let resolved_to = Self::stored_destination_spelling(session, from, &resolved_from, to, destination)?;
 
         let new_name = crate::scope::extract_entry_name(&resolved_to).to_string();
         // A rename keeps the file reference and a copy to the destination gets a new one,
@@ -357,19 +420,23 @@ impl IndexUpdater {
         let reads_references = session.is_on_ntfs_volume(&resolved_to);
         if is_directory {
             if directory_move_already_observed(session, &resolved_from, Path::new(from), &resolved_to, Path::new(to)) {
-                return Ok(ChangeOutcome::NotIndexed);
+                return Ok(ChangeOutcome::NotIndexed.into());
             }
             let outcome =
                 session.reconcile_moved_directory_in_scope(&resolved_from, &resolved_to, &new_name, &self.scope)?;
             if outcome.moved > 0 && reads_references {
                 session.refresh_mft_references_under_path(&resolved_to, |path| file_reference(Path::new(path)))?;
             }
-            return Ok(if outcome.moved > 0 {
-                ChangeOutcome::Moved
-            } else if outcome.pruned > 0 {
-                ChangeOutcome::Removed
-            } else {
-                ChangeOutcome::NotIndexed
+            if outcome.moved == 0 && outcome.pruned == 0 {
+                return Ok(ChangeOutcome::NotIndexed.into());
+            }
+            return Ok(AppliedChange {
+                outcome: if outcome.moved > 0 {
+                    ChangeOutcome::Moved
+                } else {
+                    ChangeOutcome::Removed
+                },
+                stored_directory_change: Some(PathChange::moved_directory(resolved_from, resolved_to)),
             });
         }
         let reference = if reads_references {
@@ -385,12 +452,13 @@ impl IndexUpdater {
             Path::new(to),
             reference,
         ) {
-            return Ok(ChangeOutcome::NotIndexed);
+            return Ok(ChangeOutcome::NotIndexed.into());
         }
+        Self::remove_differently_spelled_destination(session, &resolved_from, &resolved_to)?;
         if session.reconcile_moved_file(&resolved_from, &resolved_to, &new_name, true, reference)? {
-            Ok(ChangeOutcome::Moved)
+            Ok(ChangeOutcome::Moved.into())
         } else {
-            Ok(ChangeOutcome::NotIndexed)
+            Ok(ChangeOutcome::NotIndexed.into())
         }
     }
 
@@ -408,28 +476,26 @@ impl IndexUpdater {
         path: &str,
         is_directory: bool,
         resolver: &RootResolver,
-    ) -> Result<ChangeOutcome> {
+    ) -> Result<AppliedChange> {
         if let Some(matched) = Self::find_indexed_entry(session, path, resolver)? {
-            let removed = if is_directory || matched.entry.is_directory {
-                session.delete_files_under_path(&matched.stored_path)? > 0
-            } else {
-                session.delete_file_by_path(&matched.stored_path)?
-            };
-            return Ok(if removed {
-                ChangeOutcome::Removed
-            } else {
-                ChangeOutcome::NotIndexed
-            });
+            if is_directory || matched.entry.is_directory {
+                if session.delete_files_under_path(&matched.stored_path)? > 0 {
+                    return Ok(AppliedChange::removed_directory(matched.stored_path));
+                }
+            } else if session.delete_file_by_path(&matched.stored_path)? {
+                return Ok(ChangeOutcome::Removed.into());
+            }
+            return Ok(ChangeOutcome::NotIndexed.into());
         }
 
         if is_directory
             && let Some(resolved_path) = Self::find_indexed_subtree(session, path, resolver)?
             && session.delete_files_under_path(&resolved_path)? > 0
         {
-            return Ok(ChangeOutcome::Removed);
+            return Ok(AppliedChange::removed_directory(resolved_path));
         }
 
-        Ok(ChangeOutcome::NotIndexed)
+        Ok(ChangeOutcome::NotIndexed.into())
     }
 
     /// Look up `path` directly in the index, falling back to aliased stored roots when absent.
@@ -483,6 +549,8 @@ impl IndexUpdater {
     }
 
     /// Find `path` or an unambiguous aliased root spelling that has indexed descendants.
+    ///
+    /// On Windows a directory spelled with different letter case also matches the one spelling its descendants share.
     fn find_indexed_subtree(
         session: &DatabaseWriteSession,
         path: &str,
@@ -490,6 +558,11 @@ impl IndexUpdater {
     ) -> Result<Option<String>> {
         if session.has_entries_under_path(path)? {
             return Ok(Some(path.to_string()));
+        }
+        if cfg!(windows)
+            && let Some(stored_path) = session.unique_subtree_spelling_ignoring_case(path)?
+        {
+            return Ok(Some(stored_path));
         }
 
         let candidates = resolver.alias_candidates(path);
@@ -514,6 +587,92 @@ impl IndexUpdater {
         }
 
         Ok(None)
+    }
+
+    /// Spell the directories of `destination` the way the index stores them.
+    ///
+    /// Windows paths ignore letter case, so a tool can report a directory in another case than the index holds.
+    /// An entry stored under the reported spelling would be missed by every later update of its directory,
+    /// which compare the stored paths exactly.
+    /// A move inside one directory keeps the stored directory of the source entry.
+    /// Any other move takes the spelling of the nearest directory above `destination` that the index knows.
+    /// The final name is kept as the tool reported it, and other platforms keep `destination` unchanged.
+    fn stored_destination_spelling(
+        session: &DatabaseWriteSession,
+        from: &str,
+        resolved_from: &str,
+        to: &str,
+        destination: String,
+    ) -> Result<String> {
+        if !cfg!(windows) {
+            return Ok(destination);
+        }
+        if let Some(reported_source) = split_last_separator(from)
+            && let Some(reported_destination) = split_last_separator(to)
+            && reported_source.directory == reported_destination.directory
+            && let Some(stored_source) = split_last_separator(resolved_from)
+        {
+            return Ok(format!("{}{}", stored_source.directory, reported_destination.remainder));
+        }
+
+        let mut ancestor_end = destination.rfind(['\\', '/']);
+        while let Some(end) = ancestor_end {
+            let Some(ancestor) = destination.get(..end) else {
+                break;
+            };
+            if ancestor.trim_matches(['\\', '/']).is_empty() {
+                break;
+            }
+            if let Some(stored_ancestor) = session.stored_directory_spelling(ancestor)? {
+                let remainder = destination.get(end..).unwrap_or_default();
+                return Ok(format!("{stored_ancestor}{remainder}"));
+            }
+            ancestor_end = ancestor.rfind(['\\', '/']);
+        }
+        Ok(destination)
+    }
+
+    /// Remove the entry indexed under another letter case of `destination`, when it names the same file on disk.
+    ///
+    /// A file moved over an existing file takes the place of that file's entry.
+    /// On Windows the existing entry can be spelled differently from the reported destination,
+    /// and it would stay behind as a second entry for the one file.
+    /// The source entry itself is left alone, since a rename that only changes letter case finds it here.
+    fn remove_differently_spelled_destination(
+        session: &DatabaseWriteSession,
+        resolved_from: &str,
+        destination: &str,
+    ) -> Result<()> {
+        if !cfg!(windows) || session.get_file_by_path(destination)?.is_some() {
+            return Ok(());
+        }
+        if let Some(entry) = session.get_file_by_path_ignoring_case(destination)?
+            && entry.full_path != resolved_from
+            && !entry.is_directory
+            && cli_tools_common::paths_refer_to_same_entry(Path::new(&entry.full_path), Path::new(destination))
+        {
+            session.delete_file_by_path(&entry.full_path)?;
+        }
+        Ok(())
+    }
+}
+
+impl AppliedChange {
+    /// The removal of the indexed directory stored at `stored_path`.
+    fn removed_directory(stored_path: String) -> Self {
+        Self {
+            outcome: ChangeOutcome::Removed,
+            stored_directory_change: Some(PathChange::removed_directory(stored_path)),
+        }
+    }
+}
+
+impl From<ChangeOutcome> for AppliedChange {
+    fn from(outcome: ChangeOutcome) -> Self {
+        Self {
+            outcome,
+            stored_directory_change: None,
+        }
     }
 }
 
@@ -545,10 +704,26 @@ pub fn update_default_index_simultaneous_file_moves(changes: &[PathChange]) -> V
 }
 
 /// Resolve `path` against the current directory and return it as a valid UTF-8 index key.
+///
+/// Trailing separators are dropped, since no index key ends in one.
+/// A drive, share, or file system root keeps its separator, which is part of its name.
 pub(crate) fn absolute_path_string(path: &Path) -> Result<String> {
     let absolute: PathBuf = std::path::absolute(path)
         .with_context(|| format!("Failed to resolve the absolute path of {}", path.display()))?;
-    Ok(path_to_utf8(&absolute)?.to_string())
+    let key = path_to_utf8(&absolute)?;
+    if absolute.parent().is_none() {
+        return Ok(key.to_string());
+    }
+    Ok(key.trim_end_matches(std::path::is_separator).to_string())
+}
+
+/// Split `path` at its last separator into the directory before it and the remainder that starts with it.
+fn split_last_separator(path: &str) -> Option<SeparatorSplit<'_>> {
+    let offset = path.rfind(['\\', '/'])?;
+    Some(SeparatorSplit {
+        directory: path.get(..offset)?,
+        remainder: path.get(offset..)?,
+    })
 }
 
 /// Return whether an ordinary queued file move `old_key -> new_key` was already observed in the index
@@ -685,12 +860,42 @@ mod test_absolute_path_string {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn drops_trailing_separators_except_on_a_drive_or_share_root() {
+        assert_eq!(
+            absolute_path_string(Path::new(r"C:\data\show\")).unwrap(),
+            r"C:\data\show"
+        );
+        assert_eq!(
+            absolute_path_string(Path::new("C:/data/show//")).unwrap(),
+            r"C:\data\show"
+        );
+        assert_eq!(absolute_path_string(Path::new(r"C:\")).unwrap(), r"C:\");
+        assert_eq!(absolute_path_string(Path::new("C:/")).unwrap(), r"C:\");
+        assert_eq!(
+            absolute_path_string(Path::new(r"\\server\share\")).unwrap(),
+            r"\\server\share\"
+        );
+        assert_eq!(
+            absolute_path_string(Path::new(r"\\server\share\show\")).unwrap(),
+            r"\\server\share\show"
+        );
+    }
+
+    #[test]
     #[cfg(not(windows))]
     fn keeps_absolute_unix_paths() {
         assert_eq!(
             absolute_path_string(Path::new("/data/file.txt")).unwrap(),
             "/data/file.txt"
         );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn drops_trailing_slashes_except_on_the_root() {
+        assert_eq!(absolute_path_string(Path::new("/data/show/")).unwrap(), "/data/show");
+        assert_eq!(absolute_path_string(Path::new("/")).unwrap(), "/");
     }
 }
 
@@ -880,8 +1085,7 @@ mod test_index_updater {
         )]);
 
         assert_eq!(report.moved, 1, "{report:?}");
-        let indexed: Vec<String> = index.indexed().iter().map(|path| path.to_lowercase()).collect();
-        assert_eq!(indexed, vec!["indexed/y.txt"]);
+        assert_eq!(index.indexed(), vec!["indexed/y.txt"]);
     }
 
     #[test]
@@ -897,8 +1101,158 @@ mod test_index_updater {
         )]);
 
         assert_eq!(report.moved, 1, "{report:?}");
-        let indexed: Vec<String> = index.indexed().iter().map(|path| path.to_lowercase()).collect();
-        assert_eq!(indexed, vec!["indexed/series", "indexed/series/episode.mkv"]);
+        assert_eq!(index.indexed(), vec!["indexed/series", "indexed/series/episode.mkv"]);
+    }
+
+    /// The path of `relative` spelled entirely in lowercase, drive letter and temporary directory included.
+    #[cfg(windows)]
+    fn lowercase_path(index: &TestIndex, relative: &str) -> PathBuf {
+        PathBuf::from(index.path_string(relative).to_lowercase())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_move_to_another_directory_takes_the_stored_spelling_of_its_ancestors() {
+        let index = TestIndex::new();
+        index.index(&["indexed/Shows/", "indexed/Shows/x.txt", "indexed/Films/keep.txt"]);
+        fs::create_dir_all(index.path("indexed/Films")).unwrap();
+        fs::write(index.path("indexed/Films/Y.txt"), "moved").unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            lowercase_path(&index, "indexed/Shows/x.txt"),
+            lowercase_path(&index, "indexed/Films").join("Y.txt"),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(
+            index.indexed(),
+            vec!["indexed/Films/Y.txt", "indexed/Films/keep.txt", "indexed/Shows"]
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_move_into_an_unindexed_directory_takes_the_stored_spelling_above_it() {
+        let index = TestIndex::new();
+        index.index(&["indexed/Shows/x.txt"]);
+        fs::create_dir_all(index.path("indexed/Shows/Season 1")).unwrap();
+        fs::write(index.path("indexed/Shows/Season 1/x.txt"), "moved").unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            lowercase_path(&index, "indexed/Shows/x.txt"),
+            lowercase_path(&index, "indexed/Shows").join("Season 1").join("x.txt"),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/Shows/Season 1/x.txt"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_directory_removed_after_a_differently_spelled_move_takes_the_moved_file() {
+        let index = TestIndex::new();
+        index.index(&["indexed/show/", "indexed/show/x.txt"]);
+        fs::create_dir_all(index.path("indexed/show")).unwrap();
+        fs::write(index.path("indexed/show/y.txt"), "moved").unwrap();
+
+        let report = index.updater().apply(&[
+            PathChange::moved_file(index.path("INDEXED/SHOW/X.TXT"), index.path("INDEXED/SHOW/y.txt")),
+            PathChange::removed_directory(index.path("indexed/show")),
+        ]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert_eq!(index.indexed(), Vec::<String>::new());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_differently_spelled_directory_without_its_own_entry_is_removed_and_moved() {
+        let index = TestIndex::new();
+        index.index(&[
+            "indexed/Show/episode.mkv",
+            "indexed/Show/Extras/clip.mkv",
+            "indexed/Film/film.mkv",
+        ]);
+        fs::create_dir_all(index.path("indexed/Movie")).unwrap();
+
+        let report = index.updater().apply(&[
+            PathChange::removed_directory(index.path("INDEXED/SHOW")),
+            PathChange::moved_directory(index.path("INDEXED/FILM"), index.path("INDEXED/Movie")),
+        ]);
+
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/Movie/film.mkv"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_move_over_a_differently_spelled_entry_replaces_it() {
+        let index = TestIndex::new();
+        index.index(&["indexed/a.mkv", "indexed/B.mkv"]);
+        fs::write(index.path("indexed/b.mkv"), "moved").unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            index.path("indexed/a.mkv"),
+            index.path("indexed/b.mkv"),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/b.mkv"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_case_only_rename_takes_the_new_spelling() {
+        let index = TestIndex::new();
+        index.index(&["indexed/clip.mkv"]);
+        fs::write(index.path("indexed/CLIP.mkv"), "renamed").unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            index.path("indexed/clip.mkv"),
+            index.path("indexed/CLIP.mkv"),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/CLIP.mkv"]);
+    }
+
+    /// `path` with a trailing separator, the way a shell completes a directory name.
+    fn with_trailing_separator(path: &Path) -> PathBuf {
+        let mut spelling = path.as_os_str().to_os_string();
+        spelling.push(std::path::MAIN_SEPARATOR_STR);
+        PathBuf::from(spelling)
+    }
+
+    #[test]
+    fn a_directory_removal_with_a_trailing_separator_removes_the_subtree() {
+        let index = TestIndex::new();
+        index.index(&["indexed/show/", "indexed/show/episode.mkv", "indexed/keep.txt"]);
+
+        let report = index
+            .updater()
+            .apply(&[PathChange::removed_directory(with_trailing_separator(
+                &index.path("indexed/show"),
+            ))]);
+
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/keep.txt"]);
+    }
+
+    #[test]
+    fn a_directory_move_with_trailing_separators_moves_the_subtree() {
+        let index = TestIndex::new();
+        index.index(&["indexed/show/episode.mkv"]);
+        fs::create_dir_all(index.path("indexed/series")).unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_directory(
+            with_trailing_separator(&index.path("indexed/show")),
+            with_trailing_separator(&index.path("indexed/series")),
+        )]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/series/episode.mkv"]);
     }
 
     #[test]

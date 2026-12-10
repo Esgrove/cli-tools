@@ -162,6 +162,13 @@ so a tool finishes without waiting on the index.
   A path that is textually inside a root touches no root on disk.
   Otherwise only local roots and roots on the same network share as the changed path are resolved,
   once per batch, so offline mapped drives are never contacted.
+- Changed paths are made absolute and lose trailing separators, except on a drive, share, or file system root.
+- On Windows a changed path matches the index without regard to letter case.
+  A moved entry keeps the stored spelling of its destination directories and takes only its final name from the tool,
+  since subtree updates compare the stored paths exactly.
+  A directory without its own entry matches through the one spelling its indexed descendants share.
+- `DrainReport::directory_changes` carries applied directory changes in the stored spelling,
+  which the daemon uses to rebase its directory path cache.
 - `update_default_index` still applies changes directly, for library users that need the result at once.
 - `redb` `MultiWriter` coordinates concurrent cross-process writers automatically.
 
