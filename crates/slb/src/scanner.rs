@@ -99,6 +99,8 @@ pub enum ScanState {
     InJsx(Vec<JsxFrame>),
     /// Inside a Ruby percent literal, with its delimiter and nesting depth.
     InRubyPercent(char, char, usize),
+    /// Inside the opaque Ruby `DATA` section after a column-one `__END__` line.
+    InRubyData,
     /// Inside a Go raw string.
     InBacktickRaw,
     /// Inside one or more heredocs, in the order their delimiters appeared.
@@ -141,7 +143,7 @@ pub(super) fn scan_line_buffered(
     expression_depth: &mut usize,
 ) -> ScanResult {
     let mut state = state;
-    if let Some(result) = line_level_state(line, &mut state) {
+    if let Some(result) = line_level_state(line, &mut state, syntax) {
         return result;
     }
     if state == ScanState::Normal && !cli_tools_common::simd::contains_byte_in(line.as_bytes(), &syntax.trigger_set) {
@@ -202,7 +204,9 @@ fn scan_characters(
                 }
                 NormalStep::Uncertain => return uncertain_result(),
             },
-            ScanState::InHeredoc(_) | ScanState::InBlockScalar(_) | ScanState::Uncertain => break,
+            ScanState::InHeredoc(_) | ScanState::InBlockScalar(_) | ScanState::InRubyData | ScanState::Uncertain => {
+                break;
+            }
             ScanState::InTemplateFrames(frames) => {
                 state = continue_template(frames, line, chars, &mut cursor, syntax);
             }
@@ -282,17 +286,28 @@ const fn significant_set<'a>(state: &ScanState, syntax: &'a StringSyntax) -> Opt
         | ScanState::InDelimitedString(_)
         | ScanState::InHeredoc(_)
         | ScanState::InBlockScalar(_)
+        | ScanState::InRubyData
         | ScanState::Uncertain => None,
     }
 }
 
 /// Handle states that apply to whole lines, returning the result when the line needs no scanning.
-fn line_level_state(line: &str, state: &mut ScanState) -> Option<ScanResult> {
+fn line_level_state(line: &str, state: &mut ScanState, syntax: &StringSyntax) -> Option<ScanResult> {
     match state {
         ScanState::Uncertain => Some(ScanResult {
             state: ScanState::Uncertain,
             comment_start: None,
             uncertain: true,
+        }),
+        ScanState::InRubyData => Some(ScanResult {
+            state: ScanState::InRubyData,
+            comment_start: None,
+            uncertain: false,
+        }),
+        ScanState::Normal if syntax.ruby_literals && line == "__END__" => Some(ScanResult {
+            state: ScanState::InRubyData,
+            comment_start: None,
+            uncertain: false,
         }),
         ScanState::InHeredoc(delimiters) => {
             if delimiters.front().is_some_and(|delimiter| delimiter.closes(line)) {
@@ -599,7 +614,7 @@ mod test_trigger_prefilter {
         characters: &mut Vec<(usize, char)>,
     ) -> ScanResult {
         let mut state = state;
-        if let Some(result) = line_level_state(line, &mut state) {
+        if let Some(result) = line_level_state(line, &mut state, syntax) {
             return result;
         }
         scan_characters(line, state, syntax, characters, false, &mut 0)

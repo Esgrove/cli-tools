@@ -723,3 +723,50 @@ fn csharp_raw_string_matches_opening_quote_count_and_resumes_after_close() {
     assert_eq!(second.violations, Vec::new());
     assert_eq!(check(expected, FileKind::CSharp, &options).violations, Vec::new());
 }
+
+#[test]
+fn ruby_data_after_end_marker_is_preserved_verbatim() {
+    let options = FormatOptions {
+        rules: RuleSet::ALL,
+        ..FormatOptions::with_width(80)
+    };
+    let source = concat!(
+        "# Comment before data; should format.\n",
+        "heredoc = <<~TEXT\n",
+        "__END__\n",
+        "TEXT\n",
+        "string = \"line one\n",
+        "__END__\n",
+        "line three\"\n",
+        "# Comment after embedded markers; should still format.\n",
+        "print DATA.read\n",
+        "__END__\n",
+        "# Data line with semicolon; must stay verbatim.\n",
+        "\n",
+        "# Another data line that is long enough to reflow if treated as prose; keep every byte exact.\n",
+    );
+    let expected = concat!(
+        "# Comment before data.\n",
+        "# Should format.\n",
+        "heredoc = <<~TEXT\n",
+        "__END__\n",
+        "TEXT\n",
+        "string = \"line one\n",
+        "__END__\n",
+        "line three\"\n",
+        "# Comment after embedded markers.\n",
+        "# Should still format.\n",
+        "print DATA.read\n",
+        "__END__\n",
+        "# Data line with semicolon; must stay verbatim.\n",
+        "\n",
+        "# Another data line that is long enough to reflow if treated as prose; keep every byte exact.\n",
+    );
+
+    let first = format(source, FileKind::Ruby, &options);
+    assert_eq!(first.fixed_text.as_deref(), Some(expected));
+    let second = format(expected, FileKind::Ruby, &options);
+    assert_eq!(second.fixed_text, None);
+    assert_eq!(second.violations, Vec::new());
+    assert_eq!(check(expected, FileKind::Ruby, &options).violations, Vec::new());
+}
