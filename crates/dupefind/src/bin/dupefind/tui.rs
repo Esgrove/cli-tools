@@ -766,84 +766,107 @@ fn apply_single_group_action(
                 .copied()
                 .context("Selected file to keep is unavailable")?;
             let keep_path = &keep_file.path;
-            let keep_metadata = keep_path
-                .symlink_metadata()
-                .with_context(|| format!("Cannot verify selected file to keep: {}", keep_path.display()))?;
-            anyhow::ensure!(
-                keep_metadata.is_file(),
-                "Selected file to keep is not a regular file: {}",
-                keep_path.display()
-            );
+            let expected_keep_identity = reviewed_identities.get(keep_path).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Selected file to keep could not be verified from review: {}",
+                    keep_path.display()
+                )
+            })?;
+            verify_keeper_identity(keep_path, expected_keep_identity)?;
 
             let mut others: Vec<&DupeFileInfo> = sorted_files
                 .iter()
                 .enumerate()
-                .filter(|(index, file)| *index != *keep_index && !same_location(&file.path, &keep_file.path))
+                .filter(|(index, file)| *index != *keep_index && !same_location(&file.path, keep_path))
                 .map(|(_, file)| *file)
                 .collect();
 
-            if let Some(new_stem) = new_name {
-                let new_path = build_renamed_path(&keep_file.path, new_stem, &keep_file.extension)?;
-                if new_path != keep_file.path {
-                    let occupant_position = others.iter().position(|file| same_location(&file.path, &new_path));
-                    let mut lock_paths = vec![keep_file.path.clone(), new_path.clone()];
-                    if let Some(position) = occupant_position
-                        && let Some(occupant) = others.get(position)
-                    {
-                        lock_paths.push(occupant.path.clone());
+            let rename_target = match new_name {
+                Some(new_stem) => {
+                    let candidate = build_renamed_path(keep_path, new_stem, &keep_file.extension)?;
+                    (candidate != *keep_path).then_some(candidate)
+                }
+                None => None,
+            };
+            let occupant_position = rename_target
+                .as_ref()
+                .and_then(|new_path| others.iter().position(|file| same_location(&file.path, new_path)));
+
+            let mut lock_paths = vec![keep_path.clone()];
+            if let Some(ref new_path) = rename_target {
+                lock_paths.push(new_path.clone());
+                if let Some(position) = occupant_position
+                    && let Some(occupant) = others.get(position)
+                {
+                    lock_paths.push(occupant.path.clone());
+                }
+            }
+            let lock_operation = if rename_target.is_some() { "rename" } else { "keep" };
+            let _keep_guard = match acquire_lock(lock_store, &lock_paths, lock_operation, keep_path) {
+                LockAttempt::Proceed(guard) => guard,
+                LockAttempt::Locked => return Ok(()),
+            };
+
+            verify_keeper_identity(keep_path, expected_keep_identity)?;
+            let mut current_keep_path = keep_path.clone();
+
+            if let Some(new_path) = rename_target {
+                let mut can_rename = true;
+                if let Some(position) = occupant_position {
+                    let occupant = others.remove(position);
+                    // The occupant path is already held by `_keep_guard`, so do not re-acquire here.
+                    if !delete_duplicate(
+                        &occupant.path,
+                        reviewed_identities,
+                        delete_file,
+                        None,
+                        scan_cache.as_deref_mut(),
+                        changes,
+                    ) {
+                        print_yellow!("Keeping original name since {} still exists", new_path.display());
+                        can_rename = false;
                     }
-                    let rename_guard = match acquire_lock(lock_store, &lock_paths, "rename", &keep_file.path) {
-                        LockAttempt::Proceed(guard) => guard,
-                        LockAttempt::Locked => return Ok(()),
-                    };
-                    if let Some(position) = occupant_position {
-                        let occupant = others.remove(position);
-                        // The occupant path is already held by `rename_guard`, so do not re-acquire here.
-                        if !delete_duplicate(
-                            &occupant.path,
-                            reviewed_identities,
-                            delete_file,
-                            None,
-                            scan_cache.as_deref_mut(),
-                            changes,
-                        ) {
-                            print_yellow!("Keeping original name since {} still exists", new_path.display());
-                            drop(rename_guard);
-                            delete_all(
-                                &others,
-                                reviewed_identities,
-                                delete_file,
-                                lock_store,
-                                scan_cache,
-                                changes,
-                            );
-                            return Ok(());
-                        }
-                    }
-                    if rename_file(&keep_file.path, &new_path)? {
-                        changes.push(PathChange::moved_file(&keep_file.path, &new_path));
+                }
+                if can_rename {
+                    verify_keeper_identity(keep_path, expected_keep_identity)?;
+                    if rename_file(keep_path, &new_path)? {
+                        changes.push(PathChange::moved_file(keep_path, &new_path));
                         if let Some(cache) = scan_cache.as_deref_mut() {
-                            let _ = cache.move_cached_path(&keep_file.path, &new_path);
+                            let _ = cache.move_cached_path(keep_path, &new_path);
                         }
+                        current_keep_path = new_path;
                     }
-                    drop(rename_guard);
                 }
             }
 
             delete_all(
                 &others,
+                &current_keep_path,
+                expected_keep_identity,
                 reviewed_identities,
                 delete_file,
                 lock_store,
                 scan_cache,
                 changes,
-            );
+            )?;
         }
         DuplicateAction::RenameOnly { rename_index, new_name } => {
             apply_rename_only_action(sorted_files, *rename_index, new_name, lock_store, scan_cache, changes)?;
         }
         DuplicateAction::Skip | DuplicateAction::Quit => unreachable!(),
     }
+    Ok(())
+}
+
+/// Verify that the selected keeper at `path` is still the exact regular file captured before review.
+fn verify_keeper_identity(path: &Path, expected: RegularFileIdentity) -> anyhow::Result<()> {
+    let current = RegularFileIdentity::capture(path)
+        .with_context(|| format!("Cannot verify selected file to keep: {}", path.display()))?;
+    anyhow::ensure!(
+        current == expected,
+        "Selected file to keep changed since review: {}",
+        path.display()
+    );
     Ok(())
 }
 
@@ -912,16 +935,23 @@ fn rename_file(source: &Path, target: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Delete every given file, reporting failures without stopping.
+/// Delete every given file, revalidating the keeper before each disposal and stopping if it changed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group deletion threads keeper verification, reviewed identities, lock store, cache, and recorded changes"
+)]
 fn delete_all(
     files: &[&DupeFileInfo],
+    keep_path: &Path,
+    expected_keep_identity: RegularFileIdentity,
     reviewed_identities: &HashMap<PathBuf, RegularFileIdentity>,
     delete_file: &dyn Fn(&Path) -> std::io::Result<()>,
     lock_store: Option<&ActiveLockStore>,
     mut scan_cache: Option<&mut cli_tools_media::scan_cache::ScanCache>,
     changes: &mut Vec<PathChange>,
-) {
+) -> anyhow::Result<()> {
     for file in files {
+        verify_keeper_identity(keep_path, expected_keep_identity)?;
         delete_duplicate(
             &file.path,
             reviewed_identities,
@@ -931,6 +961,7 @@ fn delete_all(
             changes,
         );
     }
+    Ok(())
 }
 
 /// Delete one duplicate file after verifying its reviewed regular-file identity under the active lock.
@@ -1459,7 +1490,8 @@ mod test_apply_actions {
             },
         }];
 
-        apply_actions(&[group], &actions, &HashMap::new()).expect("the rename should succeed");
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        apply_actions(&[group], &actions, &identities).expect("the rename should succeed");
 
         assert!(directory.path().join("kept.mp4").is_file());
         assert_eq!(
@@ -1482,7 +1514,8 @@ mod test_apply_actions {
             },
         }];
 
-        apply_actions(&[group], &actions, &HashMap::new()).expect("the action should succeed");
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        apply_actions(&[group], &actions, &identities).expect("the action should succeed");
 
         assert!(directory.path().join("movie.mp4").is_file());
     }
@@ -2010,11 +2043,31 @@ mod test_identity_guarded_disposal {
         assert_eq!(changes, Vec::<PathChange>::new());
         assert!(std::fs::symlink_metadata(&victim).unwrap().file_type().is_symlink());
 
-        // Missing identity must fail closed even when the file is a normal regular file.
+        // Missing victim identity must fail closed even when the keeper is verified and victim is a regular file.
         std::fs::remove_file(&victim).unwrap();
         std::fs::write(&victim, "fresh regular").unwrap();
-        apply_actions_with_identities(&[group], &keep_first_action(), &HashMap::new(), &disposer, &mut changes)
-            .unwrap();
+        let keeper_only: HashMap<PathBuf, RegularFileIdentity> = identities
+            .iter()
+            .filter(|(path, _)| *path != &victim)
+            .map(|(path, identity)| (path.clone(), *identity))
+            .collect();
+        apply_actions_with_identities(
+            std::slice::from_ref(&group),
+            &keep_first_action(),
+            &keeper_only,
+            &disposer,
+            &mut changes,
+        )
+        .unwrap();
+        assert!(!disposer_called.get());
+        assert_eq!(changes, Vec::<PathChange>::new());
+        assert_eq!(tree.read("b.mp4"), "fresh regular");
+
+        // Missing keeper identity must also fail closed and return an error without touching victim.
+        assert!(
+            apply_actions_with_identities(&[group], &keep_first_action(), &HashMap::new(), &disposer, &mut changes)
+                .is_err()
+        );
         assert!(!disposer_called.get());
         assert_eq!(changes, Vec::<PathChange>::new());
         assert_eq!(tree.read("b.mp4"), "fresh regular");
@@ -2106,5 +2159,168 @@ mod test_identity_guarded_disposal {
             changes.is_empty(),
             "no path change may be recorded when lock acquisition fails"
         );
+    }
+
+    #[test]
+    fn keep_skips_when_keeper_is_locked_and_aborts_when_keeper_changes_or_vanishes() {
+        let tree = TempTree::new();
+        let keeper = tree.file_with("a.mp4", "old keeper");
+        let backup = tree.file_with("b.mp4", "backup copy");
+        let extra = tree.file_with("c.mp4", "third copy");
+        let db_path = tree.join("locks.redb");
+
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(keeper.clone(), "mp4".to_string()),
+                DupeFileInfo::new(backup.clone(), "mp4".to_string()),
+                DupeFileInfo::new(extra.clone(), "mp4".to_string()),
+            ],
+        );
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
+
+        // Held keeper lease by another tool skips the entire group without deleting backups.
+        let other_tool = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let keeper_lease = other_tool
+            .try_acquire(std::slice::from_ref(&keeper), "convert")
+            .unwrap();
+        let dupe_store = ActiveLockStore::open_at(db_path, "dupefind").unwrap();
+        let mut changes = Vec::new();
+        apply_single_group_action(
+            &sorted_files,
+            &DuplicateAction::Keep {
+                keep_index: 0,
+                new_name: None,
+            },
+            &identities,
+            &|staged| std::fs::remove_file(staged),
+            Some(&dupe_store),
+            None,
+            &mut changes,
+        )
+        .unwrap();
+        assert!(backup.is_file(), "held keeper lease must protect backup copies");
+        assert!(extra.is_file(), "held keeper lease must protect extra copies");
+        assert_eq!(changes, Vec::<PathChange>::new());
+        drop(keeper_lease);
+
+        // Replacing the keeper with a same-size, same-mtime regular file must abort before deleting backups.
+        let original_mtime = std::fs::metadata(&keeper).unwrap().modified().unwrap();
+        let temp_replacement = tree.file_with("a.mp4.new", "new keeper");
+        std::fs::File::options()
+            .write(true)
+            .open(&temp_replacement)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        std::fs::rename(&temp_replacement, &keeper).unwrap();
+
+        let replaced_err = apply_single_group_action(
+            &sorted_files,
+            &DuplicateAction::Keep {
+                keep_index: 0,
+                new_name: None,
+            },
+            &identities,
+            &|staged| std::fs::remove_file(staged),
+            Some(&dupe_store),
+            None,
+            &mut changes,
+        )
+        .expect_err("replaced keeper must fail closed");
+        assert!(
+            replaced_err.to_string().contains("changed since review"),
+            "{replaced_err:#}"
+        );
+        assert!(backup.is_file(), "backup must survive when keeper was replaced");
+        assert!(extra.is_file(), "extra copy must survive when keeper was replaced");
+        assert_eq!(changes, Vec::<PathChange>::new());
+
+        // Missing keeper must abort without touching backups.
+        std::fs::remove_file(&keeper).unwrap();
+        assert!(
+            apply_single_group_action(
+                &sorted_files,
+                &DuplicateAction::Keep {
+                    keep_index: 0,
+                    new_name: None,
+                },
+                &identities,
+                &|staged| std::fs::remove_file(staged),
+                Some(&dupe_store),
+                None,
+                &mut changes,
+            )
+            .is_err()
+        );
+        assert!(backup.is_file());
+        assert!(extra.is_file());
+    }
+
+    #[test]
+    fn keep_with_rename_rejects_replaced_keeper_and_succeeds_for_unchanged_keeper() {
+        let tree = TempTree::new();
+        let keeper = tree.file_with("a.mp4", "old keeper");
+        let backup = tree.file_with("b.mp4", "backup copy");
+        let extra = tree.file_with("c.mp4", "third copy");
+        let db_path = tree.join("locks.redb");
+
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(keeper.clone(), "mp4".to_string()),
+                DupeFileInfo::new(backup, "mp4".to_string()),
+                DupeFileInfo::new(extra.clone(), "mp4".to_string()),
+            ],
+        );
+        let stale_identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
+        let dupe_store = ActiveLockStore::open_at(db_path, "dupefind").unwrap();
+        let mut changes = Vec::new();
+
+        let temp_replacement = tree.file_with("a.mp4.new", "fresh keeper");
+        std::fs::rename(&temp_replacement, &keeper).unwrap();
+
+        let rename_err = apply_single_group_action(
+            &sorted_files,
+            &DuplicateAction::Keep {
+                keep_index: 0,
+                new_name: Some("b".to_string()),
+            },
+            &stale_identities,
+            &|staged| std::fs::remove_file(staged),
+            Some(&dupe_store),
+            None,
+            &mut changes,
+        )
+        .expect_err("keep-with-rename must fail closed when keeper was replaced");
+        assert!(
+            rename_err.to_string().contains("changed since review"),
+            "{rename_err:#}"
+        );
+        assert_eq!(tree.read("b.mp4"), "backup copy");
+        assert!(extra.is_file());
+        assert_eq!(changes, Vec::<PathChange>::new());
+
+        // Normal success case with an active lock store and rename onto occupant's name.
+        let fresh_identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        apply_single_group_action(
+            &sorted_files,
+            &DuplicateAction::Keep {
+                keep_index: 0,
+                new_name: Some("b".to_string()),
+            },
+            &fresh_identities,
+            &|staged| std::fs::remove_file(staged),
+            Some(&dupe_store),
+            None,
+            &mut changes,
+        )
+        .unwrap();
+        assert!(!keeper.exists());
+        assert_eq!(tree.read("b.mp4"), "fresh keeper");
+        assert!(!extra.exists());
+        assert_eq!(changes.len(), 3);
     }
 }
