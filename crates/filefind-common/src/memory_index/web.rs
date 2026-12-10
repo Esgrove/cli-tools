@@ -1551,4 +1551,29 @@ mod test_memory_index_web {
         assert!(code_listing.children[1].is_directory);
         assert_eq!(code_listing.children[1].size, 10_000);
     }
+
+    #[test]
+    fn prefix_normalization_and_boundary_matching_handle_unix_and_windows_roots() {
+        assert_eq!(normalize_prefix_for_match("/"), "/");
+        assert_eq!(normalize_prefix_for_match("///"), "/");
+        assert_eq!(normalize_prefix_for_match("/Media/Movies/"), "/media/movies");
+        assert_eq!(normalize_prefix_for_match("C:"), r"c:\");
+        assert_eq!(normalize_prefix_for_match(r"C:\Media\"), r"c:\media");
+
+        assert!(path_has_prefix_boundary("/media/a.mkv", "/"));
+        assert!(!path_has_prefix_boundary(r"c:\media\a.mkv", "/"));
+        assert!(path_has_prefix_boundary("/media", "/media"));
+        assert!(path_has_prefix_boundary("/media/sub/a.mkv", "/media"));
+        assert!(!path_has_prefix_boundary("/media2/a.mkv", "/media"));
+        assert!(path_has_prefix_boundary(r"c:\media\a.mkv", r"c:\"));
+        assert!(path_has_prefix_boundary("c:/media/a.mkv", r"c:\"));
+        assert!(path_has_prefix_boundary(r"c:\media\a.mkv", "c:/"));
+        assert!(path_has_prefix_boundary(r"c:\media", r"c:\media"));
+        assert!(!path_has_prefix_boundary(r"c:\media2\a.mkv", r"c:\media"));
+
+        assert_eq!(display_name_for_path("/"), "/");
+        assert_eq!(display_name_for_path("/media/movies"), "movies");
+        assert_eq!(display_name_for_path(r"C:\"), "C:");
+        assert_eq!(display_name_for_path(r"C:\Media"), "Media");
+    }
 }

@@ -473,4 +473,64 @@ mod test_csrf_and_origin {
         let writable = test_state(true);
         assert!(writable.require_mutations_enabled().is_ok());
     }
+
+    #[test]
+    fn trusted_authority_handles_wildcard_hosts_non_loopback_ports_and_origin_variants() {
+        let wildcard_v4 = TrustedAuthority::from_bound_addr("0.0.0.0:8080".parse().unwrap(), "0.0.0.0");
+        assert_eq!(wildcard_v4.port(), 8080);
+        assert!(wildcard_v4.is_trusted_host("127.0.0.1:8080"));
+        assert!(wildcard_v4.is_trusted_host("localhost:8080"));
+        assert!(!wildcard_v4.is_trusted_host("0.0.0.0:8080"));
+
+        let lan = TrustedAuthority::from_bound_addr("192.168.1.25:9090".parse().unwrap(), "mybox.local");
+        assert_eq!(lan.port(), 9090);
+        assert!(lan.is_trusted_host("192.168.1.25:9090"));
+        assert!(lan.is_trusted_host("mybox.local:9090"));
+        assert!(!lan.is_trusted_host("localhost:9090"));
+
+        let empty_host = TrustedAuthority::from_host_port("", 80);
+        assert_eq!(empty_host.port(), 80);
+        assert!(empty_host.is_trusted_host("127.0.0.1"));
+        assert!(empty_host.is_trusted_host("localhost"));
+
+        let named_host = TrustedAuthority::from_host_port("files.local", 443);
+        assert_eq!(named_host.port(), 443);
+        assert!(named_host.is_trusted_origin("https://files.local"));
+        assert!(named_host.is_trusted_origin("https://files.local:443"));
+        assert!(!named_host.is_trusted_origin("http://files.local"));
+        assert!(!named_host.is_trusted_origin("ftp://files.local:443"));
+        assert!(!named_host.is_trusted_origin("https://files.local:443/path"));
+        assert!(!named_host.is_trusted_origin("https://files.local:443?query=1"));
+        assert!(!named_host.is_trusted_origin("https://files.local:443#frag"));
+    }
+
+    #[test]
+    fn parse_authority_rejects_malformed_inputs_and_parses_valid_hosts() {
+        assert_eq!(
+            parse_authority("127.0.0.1:7878", None),
+            Some(("127.0.0.1".to_string(), 7878))
+        );
+        assert_eq!(parse_authority("[::1]:7878", None), Some(("::1".to_string(), 7878)));
+        assert_eq!(parse_authority("[::1]", Some(80)), Some(("::1".to_string(), 80)));
+
+        for invalid in [
+            "",
+            "user@127.0.0.1:7878",
+            "127.0.0.1/path",
+            "127.0.0.1\\path",
+            "127.0.0.1 :7878",
+            "[]:7878",
+            "[not-an-ip]:7878",
+            "[::1]:",
+            ":7878",
+            "a:b:7878",
+            "127.0.0.1:",
+        ] {
+            assert_eq!(
+                parse_authority(invalid, Some(80)),
+                None,
+                "expected None for {invalid:?}"
+            );
+        }
+    }
 }

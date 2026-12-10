@@ -1860,4 +1860,209 @@ mod test_visa_database {
         assert_eq!(status.years, vec![2024]);
         assert!(legacy_path.is_file());
     }
+
+    fn seed_v1_redb_database(db_path: &Path) {
+        let raw = store::open_at(db_path).unwrap();
+        store::migrate_component(&raw, COMPONENT_NAME, 1, |write_txn, _current| {
+            let mut legacy = write_txn.open_table(LEGACY_V1_STATEMENTS_TABLE).unwrap();
+            let mut hash_index = write_txn.open_table(LEGACY_V1_HASH_INDEX_TABLE).unwrap();
+
+            let feb_statement = LegacyStoredStatement {
+                content_hash: "hash-feb".to_string(),
+                file_size: 100,
+                modified_time: Some(10),
+                modified_time_ns: 0,
+                invoice_number: Some("INV-FEB".to_string()),
+                period_start: Some("2024-02-01".to_string()),
+                period_end: Some("2024-02-29".to_string()),
+                statement_year: 2024,
+                statement_month: 2,
+                declared_total_cents: Some(2500),
+                parsed_total_cents: 2500,
+                card_name: None,
+                imported_at: 100,
+                items: vec![
+                    StoredVisaItem {
+                        item_date: "2024-02-15".to_string(),
+                        year: 2024,
+                        month: 2,
+                        raw_name: "K-MARKET".to_string(),
+                        normalized_name: "K-MARKET".to_string(),
+                        sum_cents: 1500,
+                    },
+                    StoredVisaItem {
+                        item_date: "2024-02-03".to_string(),
+                        year: 2024,
+                        month: 2,
+                        raw_name: "PRISMA".to_string(),
+                        normalized_name: "PRISMA".to_string(),
+                        sum_cents: 1000,
+                    },
+                ],
+            };
+            let jan_statement = LegacyStoredStatement {
+                content_hash: "hash-jan".to_string(),
+                file_size: 90,
+                modified_time: Some(10),
+                modified_time_ns: 0,
+                invoice_number: Some("INV-JAN".to_string()),
+                period_start: Some("2024-01-01".to_string()),
+                period_end: Some("2024-01-31".to_string()),
+                statement_year: 2024,
+                statement_month: 1,
+                declared_total_cents: Some(500),
+                parsed_total_cents: 500,
+                card_name: None,
+                imported_at: 100,
+                items: vec![StoredVisaItem {
+                    item_date: "2024-01-20".to_string(),
+                    year: 2024,
+                    month: 1,
+                    raw_name: "ALKO".to_string(),
+                    normalized_name: "ALKO".to_string(),
+                    sum_cents: 500,
+                }],
+            };
+            legacy.insert("/statements/feb.xml", &feb_statement).unwrap();
+            legacy.insert("/statements/jan.xml", &jan_statement).unwrap();
+            hash_index.insert("hash-feb", "/statements/feb.xml").unwrap();
+            hash_index.insert("hash-jan", "/statements/jan.xml").unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn v1_read_only_fallback_and_v2_in_place_upgrade_preserve_queries_and_remove_legacy_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("cli-tools.redb");
+        seed_v1_redb_database(&db_path);
+
+        // Read-only v1 queries filter statements, sort metadata, and look up hashes accurately.
+        let read_only = VisaDatabase::open_read_only_at(&db_path).unwrap().unwrap();
+        let rules = ProcessingRules::default();
+        let feb_filter = DateFilter {
+            from: Some(StatementMonth { year: 2024, month: 2 }),
+            to: Some(StatementMonth { year: 2024, month: 2 }),
+            ..DateFilter::default()
+        };
+        let filtered = read_only.query_filtered(&feb_filter, &rules).unwrap();
+        assert_eq!(filtered.items.len(), 2);
+        assert_eq!(filtered.statements.len(), 1);
+        assert_eq!(filtered.statements[0].statement_month.month, 2);
+
+        let statements = read_only.query_statements(&feb_filter).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].invoice_number.as_deref(), Some("INV-FEB"));
+
+        let all_statements = read_only.query_statements(&DateFilter::default()).unwrap();
+        assert_eq!(all_statements.len(), 2);
+        assert_eq!(all_statements[0].statement_month.month, 1);
+        assert_eq!(all_statements[1].statement_month.month, 2);
+
+        assert_eq!(
+            read_only
+                .hash_for_source_path(Path::new("/statements/feb.xml"))
+                .unwrap()
+                .as_deref(),
+            Some("hash-feb")
+        );
+        assert_eq!(
+            read_only
+                .hash_for_source_path(Path::new("/statements/missing.xml"))
+                .unwrap(),
+            None
+        );
+
+        let status = read_only.status().unwrap();
+        assert_eq!(status.earliest_date.as_deref(), Some("2024-01-20"));
+        assert_eq!(status.latest_date.as_deref(), Some("2024-02-15"));
+        drop(read_only);
+
+        // Opening read-write migrates v1 tables into v2 tables and deletes legacy v1 tables.
+        let upgraded = VisaDatabase::open_at(&db_path).unwrap();
+        assert_eq!(upgraded.status().unwrap().statement_count, 2);
+        drop(upgraded);
+
+        let verify = store::open_at(&db_path).unwrap();
+        let read_txn = verify.begin_read().unwrap();
+        assert!(
+            store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store::open_table_if_exists(&read_txn, LEGACY_V1_STATEMENTS_TABLE)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store::open_table_if_exists(&read_txn, LEGACY_V1_HASH_INDEX_TABLE)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn probe_source_presence_distinguishes_files_directories_missing_and_io_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let regular_file = directory.path().join("statement.xml");
+        std::fs::write(&regular_file, "<Finvoice/>").unwrap();
+        let subdir = directory.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let missing = directory.path().join("does_not_exist.xml");
+        let under_file = regular_file.join("child.xml");
+
+        assert_eq!(probe_source_presence(&regular_file), SourcePresence::Present);
+        assert_eq!(probe_source_presence(&subdir), SourcePresence::ConfirmedMissing);
+        assert_eq!(probe_source_presence(&missing), SourcePresence::ConfirmedMissing);
+        assert_eq!(probe_source_presence(&under_file), SourcePresence::Inaccessible);
+    }
+
+    #[test]
+    fn sync_skips_multiple_unchanged_files_and_keeps_primary_when_secondary_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("cli-tools.redb");
+        let rules = ProcessingRules::default();
+        let xml_a = br#"<?xml version="1.0" encoding="ISO-8859-15"?>
+<Finvoice Version="3.0"><InvoiceDetails><InvoiceDate Format="CCYYMMDD">20240229</InvoiceDate><InvoiceTotalVatIncludedAmount AmountCurrencyIdentifier="EUR">10,00</InvoiceTotalVatIncludedAmount></InvoiceDetails>
+<InvoiceRow><ArticleName>05.02. K-MARKET 10,00</ArticleName></InvoiceRow></Finvoice>"#;
+        let xml_b = br#"<?xml version="1.0" encoding="ISO-8859-15"?>
+<Finvoice Version="3.0"><InvoiceDetails><InvoiceDate Format="CCYYMMDD">20240331</InvoiceDate><InvoiceTotalVatIncludedAmount AmountCurrencyIdentifier="EUR">20,00</InvoiceTotalVatIncludedAmount></InvoiceDetails>
+<InvoiceRow><ArticleName>06.03. PRISMA 20,00</ArticleName></InvoiceRow></Finvoice>"#;
+
+        let path_a = directory.path().join("a.xml");
+        let path_b = directory.path().join("b.xml");
+        let path_a_copy = directory.path().join("a_copy.xml");
+        std::fs::write(&path_a, xml_a).unwrap();
+        std::fs::write(&path_b, xml_b).unwrap();
+        std::fs::write(&path_a_copy, xml_a).unwrap();
+
+        let mut db = VisaDatabase::open_at(&db_path).unwrap();
+        let first = db
+            .sync_files(&[path_a.clone(), path_b.clone(), path_a_copy.clone()], &rules, false)
+            .unwrap();
+        assert_eq!(first.added, 2);
+        assert_eq!(first.duplicates, 1);
+
+        let second = db.sync_files(&[path_a.clone(), path_b], &rules, false).unwrap();
+        assert_eq!(second.skipped, 2);
+
+        // Overwrite the secondary alias with xml_b; primary of xml_a must stay path_a!
+        let hash_a = db.hash_for_source_path(&path_a).unwrap().unwrap();
+        std::fs::write(&path_a_copy, xml_b).unwrap();
+        let _ = db.sync_files(&[path_a_copy], &rules, true).unwrap();
+        let meta_a = db
+            .query_statements(&DateFilter::default())
+            .unwrap()
+            .into_iter()
+            .find(|meta| meta.content_hash == hash_a)
+            .unwrap();
+        assert_eq!(meta_a.source_path, normalize_source_path(&path_a));
+    }
 }

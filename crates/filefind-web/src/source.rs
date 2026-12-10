@@ -853,3 +853,72 @@ fn current_unix_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
+
+#[cfg(test)]
+mod test_in_process_source_refresh_and_sync {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use filefind_common::ipc::DaemonStatus;
+
+    use super::*;
+
+    struct CountingDaemonControl {
+        sync_calls: AtomicUsize,
+        drain_calls: AtomicUsize,
+    }
+
+    impl DaemonControl for CountingDaemonControl {
+        fn get_status(&self) -> DaemonStatus {
+            DaemonStatus::default()
+        }
+
+        fn trigger_rescan(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn trigger_prune(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn drain_pending_queue(&self) -> Result<()> {
+            self.drain_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn sync_before_read(&self) {
+            self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn in_process_source_invokes_sync_before_read_and_returns_refreshed_generation() {
+        let mut index = MemoryIndex::new();
+        index.set_generation(42);
+        let shared = Arc::new(RwLock::new(index));
+        let control = Arc::new(CountingDaemonControl {
+            sync_calls: AtomicUsize::new(0),
+            drain_calls: AtomicUsize::new(0),
+        });
+        let source = WebDataSource::InProcess(InProcessSource::embedded_daemon(
+            Arc::clone(&shared),
+            None,
+            None,
+            Arc::clone(&control) as Arc<dyn DaemonControl>,
+        ));
+
+        let _ = source.contains_path("/missing").unwrap();
+        assert!(control.sync_calls.load(Ordering::SeqCst) >= 1);
+
+        let generation = source.refresh().unwrap();
+        assert_eq!(generation, 42);
+        assert_eq!(control.drain_calls.load(Ordering::SeqCst), 1);
+    }
+}

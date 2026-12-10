@@ -459,3 +459,68 @@ fn format_socket_target(host: &str, port: u16) -> String {
         format!("{host}:{port}")
     }
 }
+
+#[cfg(test)]
+mod test_health_and_bind_helpers {
+    use super::*;
+
+    #[test]
+    fn is_addr_in_use_matches_only_addr_in_use_errors() {
+        let in_use =
+            anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy")).context("bind failed");
+        assert!(is_addr_in_use(&in_use));
+
+        let denied = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            .context("bind failed");
+        assert!(!is_addr_in_use(&denied));
+    }
+
+    #[test]
+    fn parse_health_http_response_validates_status_service_and_framing() {
+        let valid_body = serde_json::to_string(&WebHealthResponse {
+            service: WEB_SERVICE_NAME.to_string(),
+            status: "ok".to_string(),
+            source: DataSourceKind::EmbeddedDaemon,
+            generation: 7,
+            allow_mutations: true,
+            database_id: Some("/tmp/test.redb".to_string()),
+        })
+        .unwrap();
+        let valid_v11 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{valid_body}");
+        let parsed_v11 = parse_health_http_response(valid_v11.as_bytes()).expect("valid HTTP/1.1 health");
+        assert_eq!(parsed_v11.generation, 7);
+        assert!(parsed_v11.allow_mutations);
+
+        let valid_v10 = format!("HTTP/1.0 200 OK\r\n\r\n{valid_body}");
+        assert!(parse_health_http_response(valid_v10.as_bytes()).is_some());
+
+        let non_200 = format!("HTTP/1.1 500 Internal Server Error\r\n\r\n{valid_body}");
+        assert!(parse_health_http_response(non_200.as_bytes()).is_none());
+
+        let wrong_service_body = serde_json::to_string(&WebHealthResponse {
+            service: "other-app".to_string(),
+            status: "ok".to_string(),
+            source: DataSourceKind::EmbeddedDaemon,
+            generation: 7,
+            allow_mutations: false,
+            database_id: None,
+        })
+        .unwrap();
+        let wrong_service = format!("HTTP/1.1 200 OK\r\n\r\n{wrong_service_body}");
+        assert!(parse_health_http_response(wrong_service.as_bytes()).is_none());
+
+        let wrong_status_body = serde_json::to_string(&WebHealthResponse {
+            service: WEB_SERVICE_NAME.to_string(),
+            status: "degraded".to_string(),
+            source: DataSourceKind::EmbeddedDaemon,
+            generation: 7,
+            allow_mutations: false,
+            database_id: None,
+        })
+        .unwrap();
+        let wrong_status = format!("HTTP/1.1 200 OK\r\n\r\n{wrong_status_body}");
+        assert!(parse_health_http_response(wrong_status.as_bytes()).is_none());
+
+        assert!(parse_health_http_response(b"not an http response").is_none());
+    }
+}
