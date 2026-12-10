@@ -290,6 +290,7 @@ fn bench_memory_duplicates(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark rebuilding a full [`MemoryIndex`] snapshot from `filefind.redb`.
 fn bench_memory_reload(c: &mut Criterion) {
     let mut group = c.benchmark_group("memory_index/reload");
     for count in sizes() {

@@ -21,10 +21,11 @@ use std::os::windows::io::{FromRawHandle, IntoRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cli_tools_common::PathChange;
 use filefind_web::DaemonControl;
 use filefind_web::source::AnalyticsCache;
 use tokio::sync::mpsc;
@@ -78,6 +79,8 @@ pub struct IpcServerState {
     published_revision: AtomicU64,
     /// Optional live database context attached once the daemon opens `filefind.redb`.
     sync_context: RwLock<Option<LiveSyncContext>>,
+    /// Directory moves and removals drained during read synchronization awaiting `DirectoryPathCache` updates.
+    drained_directory_changes: Mutex<Vec<PathChange>>,
 }
 
 /// Bridge exposing daemon control actions to an embedded `filefind-web` server.
@@ -211,6 +214,7 @@ impl IpcServerState {
             published_generation: AtomicU64::new(0),
             published_revision: AtomicU64::new(0),
             sync_context: RwLock::new(None),
+            drained_directory_changes: Mutex::new(Vec::new()),
         }
     }
 
@@ -221,6 +225,27 @@ impl IpcServerState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(LiveSyncContext { database, config });
+    }
+
+    /// Take any queued directory changes drained on IPC or web reader threads so the daemon can update its path cache.
+    pub fn take_drained_directory_changes(&self) -> Vec<PathChange> {
+        let mut guard = self
+            .drained_directory_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+
+    /// Record drained directory changes so the daemon loop can apply them to its `DirectoryPathCache`.
+    pub fn record_drained_directory_changes(&self, changes: Vec<PathChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .drained_directory_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.extend(changes);
     }
 
     /// Return the durable database revision currently reflected by the published in-memory index.
@@ -399,7 +424,17 @@ impl IpcServerState {
                     Arc::clone(&context.database),
                     IndexScope::from_daemon_config(&context.config.daemon),
                 );
-                let _ = index_queue::drain_pending(&updater);
+                let drain = index_queue::drain_pending(&updater);
+                self.record_drained_directory_changes(drain.directory_changes);
+                if drain.batches > 0 {
+                    info!(
+                        "Applied {} queued index change batch(es) before read: {} moved, {} removed, {} not indexed",
+                        drain.batches, drain.report.moved, drain.report.removed, drain.report.not_indexed
+                    );
+                }
+                for error in &drain.report.errors {
+                    warn!("Queued index change failed before read: {error}");
+                }
                 if let Ok(remaining) = index_queue::pending_count(&context.database) {
                     self.pending_changes.store(remaining, Ordering::Relaxed);
                 }

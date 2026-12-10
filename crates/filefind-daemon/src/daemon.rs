@@ -716,6 +716,8 @@ impl Daemon {
 
     /// Process any pending file changes from healthy monitors.
     fn process_changes(&mut self) -> bool {
+        self.apply_drained_directory_changes();
+
         // Collect raw USN changes first to avoid borrow issues, skipping drives already awaiting recovery.
         let mut raw_changes: Vec<DriveUsnBatch> = Vec::new();
         let mut read_failed_drives: Vec<char> = Vec::new();
@@ -835,11 +837,21 @@ impl Daemon {
                 && !read_failed
                 && let Some(ref db) = self.database
             {
-                if let Err(error) = db.update_volume_usn_by_drive(drive_letter, batch.next_usn) {
-                    error!("Failed to update USN for drive {drive_letter}: {error}");
-                    drive_failed = true;
-                } else if let Some(monitor) = self.volume_monitors.get_mut(&drive_letter) {
-                    monitor.last_usn = batch.next_usn;
+                match db.update_volume_usn_by_drive(drive_letter, batch.next_usn) {
+                    Ok(updated) => {
+                        if updated {
+                            self.publish_delta(db, |index| {
+                                let _ = index.update_volume_usn_by_drive(drive_letter, batch.next_usn);
+                            });
+                        }
+                        if let Some(monitor) = self.volume_monitors.get_mut(&drive_letter) {
+                            monitor.last_usn = batch.next_usn;
+                        }
+                    }
+                    Err(error) => {
+                        error!("Failed to update USN for drive {drive_letter}: {error}");
+                        drive_failed = true;
+                    }
                 }
             }
 
@@ -876,24 +888,36 @@ impl Daemon {
                     .flatten()
             });
             if let Some(old_path) = old_path {
-                if let Err(error) = database.delete_files_under_path(&old_path) {
-                    warn!("Could not remove directory moved out of the index: {error:#}");
-                    return false;
+                match database.delete_files_under_path(&old_path) {
+                    Ok(deleted) => {
+                        if deleted > 0 {
+                            self.publish_delta(database, |index| {
+                                index.delete_files_under_path(&old_path);
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        warn!("Could not remove directory moved out of the index: {error:#}");
+                        return false;
+                    }
                 }
-                self.publish_delta(database, |index| {
-                    index.delete_files_under_path(&old_path);
-                });
                 debug!("Directory moved out of the index: {old_path}");
                 self.path_cache.remove_subtree(drive_letter, &old_path);
             }
         } else {
-            if let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
-                warn!("Could not remove file moved out of the index: {error:#}");
-                return false;
+            match database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
+                Ok(deleted) => {
+                    if deleted > 0 {
+                        self.publish_delta(database, |index| {
+                            index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
+                        });
+                    }
+                }
+                Err(error) => {
+                    warn!("Could not remove file moved out of the index: {error:#}");
+                    return false;
+                }
             }
-            self.publish_delta(database, |index| {
-                index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
-            });
         }
         true
     }
@@ -908,13 +932,19 @@ impl Daemon {
                 && let Some(old_path) = self.path_cache.get(&key).map(str::to_string)
             {
                 if let Some(ref database) = self.database {
-                    if let Err(error) = database.delete_files_under_path(&old_path) {
-                        warn!("Could not remove directory moved out of scope: {error:#}");
-                        return false;
+                    match database.delete_files_under_path(&old_path) {
+                        Ok(deleted) => {
+                            if deleted > 0 {
+                                self.publish_delta(database, |index| {
+                                    index.delete_files_under_path(&old_path);
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            warn!("Could not remove directory moved out of scope: {error:#}");
+                            return false;
+                        }
                     }
-                    self.publish_delta(database, |index| {
-                        index.delete_files_under_path(&old_path);
-                    });
                 }
                 self.path_cache.rebase_subtree(drive_letter, &old_path, &path);
             }
@@ -923,13 +953,19 @@ impl Daemon {
             && let Some(volume_id) = self.get_volume_id_for_path(Path::new(&path))
             && let Some(ref database) = self.database
         {
-            if let Err(error) = database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
-                warn!("Could not remove file moved out of scope: {error:#}");
-                return false;
+            match database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
+                Ok(deleted) => {
+                    if deleted > 0 {
+                        self.publish_delta(database, |index| {
+                            index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
+                        });
+                    }
+                }
+                Err(error) => {
+                    warn!("Could not remove file moved out of scope: {error:#}");
+                    return false;
+                }
             }
-            self.publish_delta(database, |index| {
-                index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
-            });
         }
         true
     }
@@ -946,13 +982,19 @@ impl Daemon {
                 // A rename over an existing file replaces it,
                 // so the destination row is replaced in the same transaction.
                 let reference = Some(change.file_reference);
-                if let Err(error) = database.reconcile_moved_file(&old_path, path, &change.name, true, reference) {
-                    error!("Failed to move indexed path {}: {}", old_path, error);
-                    return false;
+                match database.reconcile_moved_file(&old_path, path, &change.name, true, reference) {
+                    Ok(moved) => {
+                        if moved {
+                            self.publish_delta(database, |index| {
+                                index.reconcile_moved_file(&old_path, path, &change.name, true, reference);
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        error!("Failed to move indexed path {}: {}", old_path, error);
+                        return false;
+                    }
                 }
-                self.publish_delta(database, |index| {
-                    index.reconcile_moved_file(&old_path, path, &change.name, true, reference);
-                });
             }
             Err(error) => {
                 error!("Failed to find old path for renamed file {}: {}", path, error);
@@ -998,10 +1040,10 @@ impl Daemon {
         };
         match database.delete_files_by_mft_references(volume_id, &[reference]) {
             Ok(deleted) => {
-                self.publish_delta(database, |index| {
-                    index.delete_files_by_mft_references(volume_id, &[reference]);
-                });
                 if deleted > 0 {
+                    self.publish_delta(database, |index| {
+                        index.delete_files_by_mft_references(volume_id, &[reference]);
+                    });
                     debug!("Deleted the entry of MFT reference {reference} from {drive_letter}:");
                 }
                 true
@@ -1050,13 +1092,19 @@ impl Daemon {
         };
         if change.is_delete() {
             if let Some(ref database) = self.database {
-                if let Err(error) = database.delete_files_under_path(path) {
-                    error!("Failed to remove deleted directory subtree {}: {}", path, error);
-                    return false;
+                match database.delete_files_under_path(path) {
+                    Ok(deleted) => {
+                        if deleted > 0 {
+                            self.publish_delta(database, |index| {
+                                index.delete_files_under_path(path);
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        error!("Failed to remove deleted directory subtree {}: {}", path, error);
+                        return false;
+                    }
                 }
-                self.publish_delta(database, |index| {
-                    index.delete_files_under_path(path);
-                });
             }
             self.path_cache.remove_subtree(drive_letter, path);
         } else if change.is_rename_new() {
@@ -1075,9 +1123,16 @@ impl Daemon {
                     match database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope) {
                         Ok(outcome) => {
                             pruned_directories = outcome.pruned_directories;
-                            self.publish_delta(database, |index| {
-                                index.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope);
-                            });
+                            if outcome.moved > 0 || outcome.pruned > 0 {
+                                self.publish_delta(database, |index| {
+                                    index.reconcile_moved_directory_in_scope(
+                                        &old_path,
+                                        path,
+                                        &change.name,
+                                        &self.scope,
+                                    );
+                                });
+                            }
                         }
                         Err(error) => {
                             error!("Failed to rebase renamed directory {}: {}", old_path, error);
@@ -1215,26 +1270,32 @@ impl Daemon {
         if !self.should_index_path(&to_str) {
             let is_directory = previous.is_some_and(|entry| entry.is_directory);
             let result = if is_directory {
-                db.delete_files_under_path(&from_str).map(|_| ())
+                db.delete_files_under_path(&from_str).map(|deleted| deleted > 0)
             } else {
-                db.delete_file_by_path(&from_str).map(|_| ())
+                db.delete_file_by_path(&from_str)
             };
-            if let Err(error) = result {
-                error!(
-                    "Failed to remove out-of-scope renamed path {}: {}",
-                    from.display(),
-                    error
-                );
-                return false;
-            }
-            self.publish_delta(db, |index| {
-                if is_directory {
-                    index.delete_files_under_path(&from_str);
-                } else {
-                    index.delete_file_by_path(&from_str);
+            match result {
+                Ok(changed) => {
+                    if changed {
+                        self.publish_delta(db, |index| {
+                            if is_directory {
+                                index.delete_files_under_path(&from_str);
+                            } else {
+                                index.delete_file_by_path(&from_str);
+                            }
+                        });
+                    }
+                    return true;
                 }
-            });
-            return true;
+                Err(error) => {
+                    error!(
+                        "Failed to remove out-of-scope renamed path {}: {}",
+                        from.display(),
+                        error
+                    );
+                    return false;
+                }
+            }
         }
 
         let to_metadata = std::fs::metadata(to).ok();
@@ -1245,22 +1306,34 @@ impl Daemon {
                 return self.rename_indexed_directory(db, from, to);
             }
             if !from.exists() {
-                if let Err(error) = db.delete_files_under_path(&from_str) {
-                    error!("Failed to delete old directory path {}: {}", from.display(), error);
-                    return false;
+                match db.delete_files_under_path(&from_str) {
+                    Ok(deleted) => {
+                        if deleted > 0 {
+                            self.publish_delta(db, |index| {
+                                index.delete_files_under_path(&from_str);
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        error!("Failed to delete old directory path {}: {}", from.display(), error);
+                        return false;
+                    }
                 }
-                self.publish_delta(db, |index| {
-                    index.delete_files_under_path(&from_str);
-                });
             }
         } else {
-            if let Err(error) = db.delete_file_by_path(&from_str) {
-                error!("Failed to delete old path {}: {}", from.display(), error);
-                return false;
+            match db.delete_file_by_path(&from_str) {
+                Ok(removed) => {
+                    if removed {
+                        self.publish_delta(db, |index| {
+                            index.delete_file_by_path(&from_str);
+                        });
+                    }
+                }
+                Err(error) => {
+                    error!("Failed to delete old path {}: {}", from.display(), error);
+                    return false;
+                }
             }
-            self.publish_delta(db, |index| {
-                index.delete_file_by_path(&from_str);
-            });
         }
 
         let Some(volume_id) = self.get_volume_id_for_path(to) else {
@@ -1341,6 +1414,9 @@ impl Daemon {
             }
         }
 
+        if batch.is_empty() {
+            return ok;
+        }
         if let Err(failure) = db.insert_files_until_error(&batch) {
             if let Some(failed_path) = failure.failed_path {
                 error!(
@@ -1522,14 +1598,24 @@ impl Daemon {
         }
 
         info!("Built path cache with {} directory entries", self.path_cache.len());
+        let _ = self.ipc_state.take_drained_directory_changes();
 
         Ok(())
+    }
+
+    /// Apply any queued directory changes that IPC or web reader threads drained into `path_cache`.
+    fn apply_drained_directory_changes(&mut self) {
+        for change in self.ipc_state.take_drained_directory_changes() {
+            self.update_path_cache_for_queued_change(&change);
+        }
     }
 
     /// Apply the path changes other tools queued, and move or drop the cached directories they changed.
     ///
     /// Checking for queued changes is one cheap query, so this runs on every loop tick.
     fn apply_queued_path_changes(&mut self) {
+        self.apply_drained_directory_changes();
+
         let Some(ref database) = self.database else {
             return;
         };
@@ -1619,9 +1705,11 @@ impl Daemon {
 
         match db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope) {
             Ok(outcome) => {
-                self.publish_delta(db, |index| {
-                    index.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope);
-                });
+                if outcome.moved > 0 || outcome.pruned > 0 {
+                    self.publish_delta(db, |index| {
+                        index.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope);
+                    });
+                }
                 debug!(
                     "Moved {} indexed entries (pruned {}) from {} to {}",
                     outcome.moved,
@@ -1655,22 +1743,28 @@ impl Daemon {
             }
         };
         let result = if is_directory {
-            db.delete_files_under_path(&path_str).map(|_| ())
+            db.delete_files_under_path(&path_str).map(|deleted| deleted > 0)
         } else {
-            db.delete_file_by_path(&path_str).map(|_| ())
+            db.delete_file_by_path(&path_str)
         };
-        if let Err(error) = result {
-            error!("Failed to delete {}: {}", path.display(), error);
-            return false;
-        }
-        self.publish_delta(db, |index| {
-            if is_directory {
-                index.delete_files_under_path(&path_str);
-            } else {
-                index.delete_file_by_path(&path_str);
+        match result {
+            Ok(changed) => {
+                if changed {
+                    self.publish_delta(db, |index| {
+                        if is_directory {
+                            index.delete_files_under_path(&path_str);
+                        } else {
+                            index.delete_file_by_path(&path_str);
+                        }
+                    });
+                }
+                true
             }
-        });
-        true
+            Err(error) => {
+                error!("Failed to delete {}: {}", path.display(), error);
+                false
+            }
+        }
     }
 
     /// Convert a USN change to a file change event.
@@ -4858,5 +4952,239 @@ mod test_embedded_web_bind_contention {
             classify_embedded_bind_contention(ServerProbe::OtherListener, "/db/a.redb", true, url),
             WebDashboardState::PortOccupied { url: url.to_string() }
         );
+    }
+}
+
+#[cfg(test)]
+mod test_daemon_sync_invariants {
+    use cli_tools_common::PathChange;
+    use filefind_common::{IndexedVolume, VolumeType};
+
+    use super::*;
+
+    #[test]
+    fn queued_directory_move_drained_during_ipc_read_still_rebases_path_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("filefind.redb");
+        let work_dir = temp.path().join("work");
+        let old_dir = work_dir.join("OldDir");
+        let new_dir = work_dir.join("NewDir");
+        let mut config = Config::default();
+        config.daemon.database_path = Some(db_path.clone());
+        config.daemon.paths = vec![work_dir.to_string_lossy().to_string()];
+
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "VOL-LOCAL".to_string(),
+                temp.path().to_string_lossy().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let old_sub = old_dir.join("Sub");
+        let old_file = old_sub.join("note.txt");
+        for (path, is_dir) in [(&old_dir, true), (&old_sub, true), (&old_file, false)] {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let entry = FileEntry::new(volume_id, name, path.to_string_lossy().to_string(), is_dir);
+            database.insert_file(&entry).unwrap();
+        }
+
+        let mut daemon = Daemon::new(config.clone(), DaemonOptions::default());
+        daemon.database = Some(Arc::clone(&database));
+        daemon.ipc_state.attach_database(Arc::clone(&database), config);
+        daemon.reload_memory_index().unwrap();
+
+        index_queue::enqueue(
+            &database,
+            &[PathChange::Moved {
+                from: old_dir.clone(),
+                to: new_dir.clone(),
+                is_directory: true,
+            }],
+            false,
+        )
+        .unwrap();
+
+        // Simulate an IPC/web read draining pending_path_changes before the daemon main loop runs.
+        daemon.ipc_state.ensure_published_for_read();
+        assert_eq!(index_queue::pending_count(&database).unwrap(), 0);
+        assert!(
+            daemon
+                .ipc_state
+                .memory_index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_path(&new_dir.join("Sub").join("note.txt").to_string_lossy()),
+            "MemoryIndex should reflect the moved directory immediately after IPC read sync"
+        );
+        let drained = daemon.ipc_state.take_drained_directory_changes();
+        assert_eq!(
+            drained,
+            vec![PathChange::Moved {
+                from: old_dir,
+                to: new_dir,
+                is_directory: true,
+            }],
+            "IPC read drain must preserve directory changes for the daemon path_cache"
+        );
+
+        // Verify Daemon::apply_queued_path_changes applies IPC-drained directory moves to path_cache
+        // even when pending_path_changes is already empty.
+        daemon.path_cache.insert(
+            DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 100,
+            },
+            "C:\\Work\\OldDir".to_string(),
+        );
+        daemon.path_cache.insert(
+            DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 101,
+            },
+            "C:\\Work\\OldDir\\Sub".to_string(),
+        );
+        daemon
+            .ipc_state
+            .record_drained_directory_changes(vec![PathChange::Moved {
+                from: PathBuf::from("C:\\Work\\OldDir"),
+                to: PathBuf::from("C:\\Work\\NewDir"),
+                is_directory: true,
+            }]);
+        daemon.apply_queued_path_changes();
+
+        assert_eq!(
+            daemon.path_cache.get(&DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 100,
+            }),
+            Some("C:\\Work\\NewDir"),
+            "parent directory entry in path_cache must be rebased even when IPC drained the queue"
+        );
+        assert_eq!(
+            daemon.path_cache.get(&DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 101,
+            }),
+            Some("C:\\Work\\NewDir\\Sub"),
+            "child directory entry in path_cache must be rebased even when IPC drained the queue"
+        );
+    }
+
+    #[test]
+    fn noop_daemon_delete_does_not_consume_external_database_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("filefind.redb");
+        let mut config = Config::default();
+        config.daemon.database_path = Some(db_path.clone());
+        config.daemon.paths = vec!["C:\\".to_string()];
+
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "VOL-C".to_string(),
+                "C:".to_string(),
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "initial.txt".to_string(),
+                "C:\\initial.txt".to_string(),
+                false,
+            ))
+            .unwrap();
+
+        let mut daemon = Daemon::new(config.clone(), DaemonOptions::default());
+        daemon.database = Some(Arc::clone(&database));
+        daemon.ipc_state.attach_database(Arc::clone(&database), config);
+        daemon.reload_memory_index().unwrap();
+
+        // External writer commits one new file, advancing index_revision by 1.
+        let external = Database::open(&db_path).unwrap();
+        external
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "external.txt".to_string(),
+                "C:\\external.txt".to_string(),
+                false,
+            ))
+            .unwrap();
+
+        // Daemon processes a no-op delete for an unindexed MFT reference.
+        assert!(daemon.delete_by_reference('C', 999_999));
+
+        // Subsequent stale sync must observe and reload the external commit.
+        daemon.sync_memory_index_if_stale();
+        assert!(
+            daemon
+                .ipc_state
+                .memory_index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_path("C:\\external.txt"),
+            "no-op daemon delete must not swallow an unapplied external commit revision"
+        );
+    }
+
+    #[test]
+    fn usn_checkpoint_updates_memory_index_in_place_without_full_reload() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["C:\\".to_string()];
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "VOL-C".to_string(),
+                "C:".to_string(),
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "doc.txt".to_string(),
+                "C:\\doc.txt".to_string(),
+                false,
+            ))
+            .unwrap();
+
+        let mut daemon = Daemon::new(config.clone(), DaemonOptions::default());
+        daemon.database = Some(Arc::clone(&database));
+        daemon.ipc_state.attach_database(Arc::clone(&database), config);
+        daemon.reload_memory_index().unwrap();
+
+        let batch = DriveUsnBatch {
+            drive_letter: 'C',
+            changes: vec![UsnChange {
+                usn: 500,
+                file_reference: 42,
+                parent_reference: 5,
+                name: "old.tmp".to_string(),
+                reason: 0x0000_1000,
+                attributes: 0,
+                is_directory: false,
+            }],
+            next_usn: 500,
+        };
+        assert!(!daemon.apply_usn_batches(vec![batch], false));
+
+        assert_eq!(
+            daemon.ipc_state.published_revision(),
+            database.index_revision().unwrap(),
+            "USN bookmark update should advance MemoryIndex revision in place"
+        );
+        assert!(
+            !daemon.ipc_state.sync_if_stale(&database).unwrap(),
+            "MemoryIndex should not need a full reload after a USN bookmark update"
+        );
+        let volumes = daemon
+            .ipc_state
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_all_volumes();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].last_usn, Some(500));
     }
 }
