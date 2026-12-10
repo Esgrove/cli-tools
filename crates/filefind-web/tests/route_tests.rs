@@ -132,3 +132,56 @@ async fn json_and_query_rejections_return_structured_json_errors() {
     assert_eq!(bad_query_json["code"], "QueryRejection");
     assert!(bad_query_json["error"].as_str().is_some_and(|msg| !msg.is_empty()));
 }
+
+#[tokio::test]
+async fn every_post_route_rejects_missing_csrf_and_cross_origin_and_read_only_blocks_mutations() {
+    let app = TestApp::with_daemon();
+    let post_paths = [
+        "/api/daemon/rescan",
+        "/api/daemon/pause",
+        "/api/daemon/resume",
+        "/api/daemon/prune",
+        "/api/index/refresh",
+        "/api/files/reveal",
+        "/api/files/trash",
+        "/api/files/move",
+    ];
+
+    for path in post_paths {
+        let missing_csrf = app.post(path).await;
+        assert_eq!(
+            missing_csrf.status,
+            StatusCode::FORBIDDEN,
+            "POST {path} without CSRF token should be 403"
+        );
+        assert_eq!(missing_csrf.json()["code"], "Forbidden");
+
+        let cross_origin = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::HOST, DEFAULT_TEST_HOST)
+            .header(header::ORIGIN, "https://evil.example")
+            .header(CSRF_HEADER_NAME, app.csrf_token())
+            .body(Body::empty())
+            .expect("request builds");
+        let cross_origin_resp = app.send(cross_origin).await;
+        assert_eq!(
+            cross_origin_resp.status,
+            StatusCode::FORBIDDEN,
+            "POST {path} with untrusted Origin should be 403"
+        );
+        assert_eq!(cross_origin_resp.json()["code"], "Forbidden");
+    }
+
+    // Read-only mode must reject trash and move with 403 even before parsing the request body.
+    let read_only_app = TestApp::read_only();
+    for path in ["/api/files/trash", "/api/files/move"] {
+        let response = read_only_app.post_with_csrf(path).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "POST {path} in read-only mode should be 403"
+        );
+        assert_eq!(response.json()["code"], "Forbidden");
+    }
+}

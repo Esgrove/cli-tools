@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use askama::Template;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, header};
+use axum::http::header;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -27,7 +27,7 @@ use crate::charts::{
 };
 use crate::errors::{ApiError, JsonBody, QueryParams};
 use crate::source::{DaemonAction, DaemonStatusSnapshot, DataSourceKind, VolumeOverviewRow};
-use crate::state::AppState;
+use crate::state::{AppState, CsrfGuard, MutationGuard};
 
 /// Service marker returned by `GET /api/health` to distinguish `filefind-web` from unrelated listeners.
 pub const WEB_SERVICE_NAME: &str = "filefind-web";
@@ -471,43 +471,41 @@ async fn daemon_events_handler(State(state): State<AppState>) -> Sse<impl Stream
 /// Trigger a daemon rescan (`POST /api/daemon/rescan`).
 async fn daemon_rescan_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfGuard,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    dispatch_daemon_action(&state, &headers, DaemonAction::Rescan, "Rescan requested").await
+    dispatch_daemon_action(&state, DaemonAction::Rescan, "Rescan requested").await
 }
 
 /// Pause daemon indexing (`POST /api/daemon/pause`).
 async fn daemon_pause_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfGuard,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    dispatch_daemon_action(&state, &headers, DaemonAction::Pause, "Daemon paused").await
+    dispatch_daemon_action(&state, DaemonAction::Pause, "Daemon paused").await
 }
 
 /// Resume daemon indexing (`POST /api/daemon/resume`).
 async fn daemon_resume_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfGuard,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    dispatch_daemon_action(&state, &headers, DaemonAction::Resume, "Daemon resumed").await
+    dispatch_daemon_action(&state, DaemonAction::Resume, "Daemon resumed").await
 }
 
 /// Trigger daemon offline pruning (`POST /api/daemon/prune`).
 async fn daemon_prune_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfGuard,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    dispatch_daemon_action(&state, &headers, DaemonAction::Prune, "Prune requested").await
+    dispatch_daemon_action(&state, DaemonAction::Prune, "Prune requested").await
 }
 
-/// Shared handler helper validating CSRF and invoking a daemon action.
+/// Shared handler helper invoking a daemon action after CSRF validation.
 async fn dispatch_daemon_action(
     state: &AppState,
-    headers: &HeaderMap,
     action: DaemonAction,
     success_message: &str,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    state.validate_post_request(headers)?;
     let source = state.source.clone();
     tokio::task::spawn_blocking(move || source.daemon_action(action))
         .await
@@ -746,9 +744,8 @@ async fn search_handler(
 /// Reload or refresh the index cache and drain queued changes (`POST /api/index/refresh`).
 async fn index_refresh_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfGuard,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    state.validate_post_request(&headers)?;
     let source = state.source.clone();
     let generation = tokio::task::spawn_blocking(move || source.refresh())
         .await
@@ -765,10 +762,9 @@ async fn index_refresh_handler(
 /// Reveal an indexed path in the OS file manager (`POST /api/files/reveal`).
 async fn reveal_file_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfGuard,
     JsonBody(request): JsonBody<RevealRequest>,
 ) -> Result<Json<ActionMessageResponse>, ApiError> {
-    state.validate_post_request(&headers)?;
     let app_state = state.clone();
     let path = request.path;
     tokio::task::spawn_blocking(move || reveal_indexed_path(&app_state, &path))
@@ -786,11 +782,9 @@ async fn reveal_file_handler(
 /// Move one or more indexed paths to the OS trash (`POST /api/files/trash`).
 async fn trash_files_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _mutations: MutationGuard,
     JsonBody(request): JsonBody<TrashRequest>,
 ) -> Result<Json<FileActionReport>, ApiError> {
-    state.validate_post_request(&headers)?;
-    state.require_mutations_enabled()?;
     let app_state = state.clone();
     let report = tokio::task::spawn_blocking(move || trash_indexed_paths(&app_state, &request.paths))
         .await
@@ -802,11 +796,9 @@ async fn trash_files_handler(
 /// Move one or more indexed paths into a destination directory (`POST /api/files/move`).
 async fn move_files_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _mutations: MutationGuard,
     JsonBody(request): JsonBody<MoveRequest>,
 ) -> Result<Json<FileActionReport>, ApiError> {
-    state.validate_post_request(&headers)?;
-    state.require_mutations_enabled()?;
     let app_state = state.clone();
     let report = tokio::task::spawn_blocking(move || {
         move_indexed_paths(&app_state, &request.paths, &request.destination_dir, request.overwrite)
