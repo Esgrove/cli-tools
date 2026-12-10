@@ -170,7 +170,8 @@ pub fn discover_targets_with_env(
 
         if options.explicit_paths.is_empty() {
             if let Some(project_root) = &options.project_root
-                && let Some(redirected) = detect_redirected_cargo_target(project_root, options, platform_env)
+                && let Some(redirected) =
+                    detect_redirected_cargo_target(project_root, current_dir, options, platform_env)
                 && !is_skipped_path(&redirected.path, &normalized_skips)
             {
                 raw_targets.push(redirected);
@@ -483,25 +484,32 @@ fn filter_child_subdirs(
 }
 
 /// Detect `CARGO_TARGET_DIR` or `.cargo/config.toml` `build.target-dir` for the active project root.
+///
+/// Relative `CARGO_TARGET_DIR` values resolve against the invocation directory (`current_dir`),
+/// matching Cargo, whereas relative `build.target-dir` values in `.cargo/config.toml`
+/// resolve against `project_root`.
 fn detect_redirected_cargo_target(
     project_root: &Path,
+    current_dir: &Path,
     options: &CleanOptions,
     platform_env: &PlatformEnv,
 ) -> Option<CleanTarget> {
     if !project_root.join("Cargo.toml").is_file() {
         return None;
     }
-    let env_dir = platform_env
+    let resolved = if let Some(env_dir) = platform_env
         .var("CARGO_TARGET_DIR")
-        .map(ToOwned::to_owned)
-        .or_else(|| std::env::var("CARGO_TARGET_DIR").ok())
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from);
-    let target_dir = env_dir.or_else(|| detect_cargo_config_target_dir(project_root))?;
-    let resolved = if target_dir.is_absolute() {
-        target_dir
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        if env_dir.is_absolute() {
+            env_dir
+        } else {
+            current_dir.join(env_dir)
+        }
     } else {
-        project_root.join(target_dir)
+        detect_cargo_config_target_dir(project_root)?
     };
     is_real_directory(&resolved).then(|| rust_target(project_root, &resolved, options))
 }
@@ -896,5 +904,74 @@ mod test_detectors {
         };
         let with_env_discovery = discover_targets_with_env(&options, tree.path(), "macos", &with_env).unwrap();
         assert_eq!(with_env_discovery.targets, [] as [CleanTarget; 0]);
+    }
+
+    #[test]
+    fn resolves_relative_cargo_target_dir_from_invocation_dir_and_config_from_project_root() {
+        let tree = TempTree::new();
+        tree.file_with("Cargo.toml", "[workspace]\nmembers = ['crates/app']\n");
+        tree.file_with("crates/app/Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\n");
+        tree.file_with("crates/app/src/main.rs", "fn main() {}\n");
+        tree.file_with(".cargo/config.toml", "[build]\ntarget-dir = 'config-target'\n");
+        tree.file_with("config-target/debug/app", "bin");
+        tree.file_with("abs-target/debug/app", "bin");
+
+        let member_dir = tree.join("crates/app");
+        let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
+
+        // Relative CARGO_TARGET_DIR pointing at a nonexistent path under the member
+        // dir must never match the workspace root's `crates/` source directory.
+        let missing_relative_env = PlatformEnv {
+            vars: BTreeMap::from([("CARGO_TARGET_DIR".to_owned(), "crates".to_owned())]),
+            ..PlatformEnv::default()
+        };
+        let missing_discovery =
+            discover_targets_with_env(&options, &member_dir, "macos", &missing_relative_env).unwrap();
+        let missing_paths: BTreeSet<PathBuf> = missing_discovery
+            .targets
+            .iter()
+            .map(|target| dunce::canonicalize(&target.path).unwrap())
+            .collect();
+        assert!(
+            !missing_paths.contains(&dunce::canonicalize(tree.join("crates")).unwrap()),
+            "relative CARGO_TARGET_DIR must not resolve against project_root: {missing_paths:?}"
+        );
+
+        // Once the invocation-relative target exists under the member dir, it is selected instead of root `crates/`.
+        tree.file_with("crates/app/crates/debug/app", "bin");
+        let existing_discovery =
+            discover_targets_with_env(&options, &member_dir, "macos", &missing_relative_env).unwrap();
+        let existing_paths: BTreeSet<PathBuf> = existing_discovery
+            .targets
+            .iter()
+            .map(|target| dunce::canonicalize(&target.path).unwrap())
+            .collect();
+        assert!(existing_paths.contains(&dunce::canonicalize(tree.join("crates/app/crates")).unwrap()));
+        assert!(!existing_paths.contains(&dunce::canonicalize(tree.join("crates")).unwrap()));
+
+        // Absolute CARGO_TARGET_DIR resolves to that exact directory regardless of invocation directory.
+        let abs_env = PlatformEnv {
+            vars: BTreeMap::from([(
+                "CARGO_TARGET_DIR".to_owned(),
+                tree.join("abs-target").to_string_lossy().into_owned(),
+            )]),
+            ..PlatformEnv::default()
+        };
+        let abs_discovery = discover_targets_with_env(&options, &member_dir, "macos", &abs_env).unwrap();
+        let abs_paths: BTreeSet<PathBuf> = abs_discovery
+            .targets
+            .iter()
+            .map(|target| dunce::canonicalize(&target.path).unwrap())
+            .collect();
+        assert!(abs_paths.contains(&dunce::canonicalize(tree.join("abs-target")).unwrap()));
+
+        // Config-only build.target-dir stays anchored to project_root even when invoked from a member directory.
+        let config_only = discover_targets_with_env(&options, &member_dir, "macos", &PlatformEnv::default()).unwrap();
+        let config_paths: BTreeSet<PathBuf> = config_only
+            .targets
+            .iter()
+            .map(|target| dunce::canonicalize(&target.path).unwrap())
+            .collect();
+        assert!(config_paths.contains(&dunce::canonicalize(tree.join("config-target")).unwrap()));
     }
 }

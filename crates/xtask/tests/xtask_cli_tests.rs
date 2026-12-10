@@ -5,7 +5,7 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::TempTree;
@@ -1166,4 +1166,85 @@ fn clean_explicit_path_leaves_cwd_repo_custom_paths_and_redirected_target_intact
     assert!(!tree.join("repo-b/target").exists());
     assert!(tree.join("repo-a/repo-a-cache/data.bin").exists());
     assert!(tree.join("repo-a/repo-a-target/debug/bin").exists());
+}
+
+#[test]
+fn clean_relative_cargo_target_dir_matches_cargo_metadata_and_preserves_workspace_sources() {
+    let tree = TempTree::with_entries(&[".git/"]);
+    tree.file_with("Cargo.toml", "[workspace]\nresolver = '3'\nmembers = ['crates/app']\n");
+    tree.file_with(
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    tree.file_with("crates/app/src/main.rs", "fn main() {}\n");
+    tree.file_with("crates/sentinel.txt", "source-tree-sentinel");
+
+    let member_dir = tree.join("crates/app");
+
+    // Verify what Cargo itself resolves for CARGO_TARGET_DIR=crates from the member directory.
+    let metadata = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&member_dir)
+        .env("CARGO_TARGET_DIR", "crates")
+        .output()
+        .expect("cargo metadata should run");
+    assert!(
+        metadata.status.success(),
+        "{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let metadata_json: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    let cargo_target = PathBuf::from(metadata_json["target_directory"].as_str().unwrap());
+    assert_eq!(
+        dunce::canonicalize(cargo_target.parent().unwrap()).unwrap(),
+        dunce::canonicalize(&member_dir).unwrap()
+    );
+    assert_eq!(cargo_target.file_name().unwrap(), "crates");
+
+    // When the member-relative target directory does not exist yet, preview must not select workspace `crates/`.
+    let preview_missing = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["--color", "never", "clean", "-d", "-p", "-a", "0"])
+        .current_dir(&member_dir)
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CARGO_TARGET_DIR", "crates")
+        .output()
+        .expect("xtask clean preview should run");
+    let preview_missing_text = stdout(&preview_missing);
+    assert!(preview_missing.status.success(), "{preview_missing_text}");
+    assert!(
+        preview_missing_text.contains("No cleanable caches found."),
+        "workspace source directory must not be listed as cleanable:\n{preview_missing_text}"
+    );
+
+    // When the member-relative target exists, preview lists it and force-cleaning deletes only it.
+    tree.file_with("crates/app/crates/debug/app", vec![b'x'; 1024]);
+    let preview_existing = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["--color", "never", "clean", "-d", "-p", "-a", "0"])
+        .current_dir(&member_dir)
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CARGO_TARGET_DIR", "crates")
+        .output()
+        .expect("xtask clean preview should run");
+    let preview_existing_text = stdout(&preview_existing);
+    assert!(preview_existing.status.success(), "{preview_existing_text}");
+    assert!(
+        preview_existing_text.contains("crates/app/crates") || preview_existing_text.contains(r"crates\app\crates"),
+        "expected member-relative target directory in preview:\n{preview_existing_text}"
+    );
+    let cleaned = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["--color", "never", "clean", "-f", "-p", "-a", "0"])
+        .current_dir(&member_dir)
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CARGO_TARGET_DIR", "crates")
+        .output()
+        .expect("xtask clean should run");
+    let cleaned_text = stdout(&cleaned);
+    assert!(
+        cleaned.status.success(),
+        "{cleaned_text}\n{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(!tree.join("crates/app/crates").exists());
+    assert_eq!(tree.read("crates/sentinel.txt"), "source-tree-sentinel");
+    assert!(tree.join("crates/app/src/main.rs").exists());
 }
