@@ -173,15 +173,23 @@ impl IndexScope {
     }
 
     /// Return whether `path` is excluded by hidden-component rules, recycle bin and system folders,
-    /// directory exclusions, or filename globs.
+    /// directory exclusions, or filename globs on `path` or any intermediate ancestor inside `matched_root`.
     #[must_use]
     pub fn is_excluded(&self, path: &str, matched_root: Option<&str>) -> bool {
         if has_hidden_component_within_root(path, matched_root) || has_system_component(path) {
             return true;
         }
         let forms = PathForms::new(path);
-        self.prepared_exclude.iter().any(|rule| rule.matches(&forms))
-            || self.prepared_globs.iter().any(|glob| glob.matches(&forms))
+        if self.prepared_exclude.iter().any(|rule| rule.matches(&forms)) {
+            return true;
+        }
+        if self.prepared_globs.is_empty() {
+            return false;
+        }
+        if self.prepared_globs.iter().any(|glob| glob.matches(&forms)) {
+            return true;
+        }
+        self.any_ancestor_matches_globs(path, matched_root)
     }
 
     /// Return whether `path` is inside configured roots (when non-empty) and not excluded.
@@ -252,6 +260,49 @@ impl IndexScope {
             .filter(|(_, prepared)| prepared.contains(&forms))
             .max_by_key(|(root, prepared)| (prepared.specificity, root.len()))
             .map(|(root, _)| root.as_str())
+    }
+
+    /// Return whether any intermediate ancestor directory strictly beneath `matched_root` matches a configured glob.
+    fn any_ancestor_matches_globs(&self, path: &str, matched_root: Option<&str>) -> bool {
+        let unix_path = path.starts_with('/') && !is_windows_style_path(path);
+        let root_len = matched_root.map_or(0, |root| {
+            let trimmed = if unix_path {
+                root.trim_end_matches('/')
+            } else {
+                root.trim_end_matches(['\\', '/'])
+            };
+            if is_path_within_root(path, root) {
+                trimmed.len()
+            } else {
+                0
+            }
+        });
+        let mut cursor = path;
+        while cursor.len() > root_len {
+            let separator_index = if unix_path {
+                cursor.rfind('/')
+            } else {
+                cursor.rfind(['\\', '/'])
+            };
+            let Some(separator_index) = separator_index else {
+                break;
+            };
+            if separator_index <= root_len {
+                break;
+            }
+            let Some(ancestor) = cursor.get(..separator_index) else {
+                break;
+            };
+            if ancestor.is_empty() {
+                break;
+            }
+            let ancestor_forms = PathForms::new(ancestor);
+            if self.prepared_globs.iter().any(|glob| glob.matches(&ancestor_forms)) {
+                return true;
+            }
+            cursor = ancestor;
+        }
+        false
     }
 }
 
@@ -1262,5 +1313,31 @@ mod test_scope_mutation_gaps {
 
         let trailing_star: Vec<char> = "foo**".chars().collect();
         assert!(glob_matches(&"foo".chars().collect::<Vec<_>>(), &trailing_star));
+    }
+
+    #[test]
+    fn ancestor_directory_globs_apply_consistently_bounded_by_owning_root() {
+        let scope = IndexScope::new(vec![r"C:\Media".to_string()], Vec::new(), vec!["*.tmp".to_string()]);
+        assert!(!scope.is_included(r"C:\Media\cache.tmp", Some("C:")));
+        assert!(
+            !scope.is_included(r"C:\Media\cache.tmp\keep.txt", Some("C:")),
+            "descendant of glob-excluded directory must be excluded by is_included"
+        );
+        assert!(!scope.is_included(r"C:\Media\cache.tmp\deep\keep.txt", Some("C:")));
+        assert!(scope.is_included(r"C:\Media\keep\good.txt", Some("C:")));
+
+        // Overlapping more-specific root inside a glob-matching ancestor stays included.
+        let overlapping = IndexScope::new(
+            vec![r"C:\Media".to_string(), r"C:\Media\cache.tmp\allowed".to_string()],
+            Vec::new(),
+            vec!["*.tmp".to_string()],
+        );
+        assert!(!overlapping.is_included(r"C:\Media\cache.tmp\keep.txt", Some("C:")));
+        assert!(overlapping.is_included(r"C:\Media\cache.tmp\allowed\keep.txt", Some("C:")));
+
+        // Unix paths work identically.
+        let unix_scope = IndexScope::new(vec!["/data".to_string()], Vec::new(), vec!["*.tmp".to_string()]);
+        assert!(!unix_scope.is_included("/data/cache.tmp/keep.txt", Some("/")));
+        assert!(unix_scope.is_included("/data/good/keep.txt", Some("/")));
     }
 }
