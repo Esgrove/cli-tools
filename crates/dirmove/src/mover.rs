@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use cli_tools_common::{TargetReservations, path_to_filename_string, unique_sibling_path};
+use cli_tools_common::{RegularFileIdentity, TargetReservations, path_to_filename_string, unique_sibling_path};
 use cli_tools_media::file_hash::hash_file;
 
 /// Size of chunks used when copying files across devices.
@@ -39,6 +39,15 @@ pub trait MoveObserver {
 
     /// This many more bytes were moved, copied, or skipped.
     fn on_progress(&mut self, _bytes: u64) {}
+}
+
+/// Hash and opened source identity captured while copying a regular file across devices.
+#[derive(Debug)]
+struct CopiedFile {
+    /// BLAKE3 hash of the bytes copied from the opened source handle.
+    hash: blake3::Hash,
+    /// Verified regular-file identity of the opened source handle.
+    source_identity: RegularFileIdentity,
 }
 
 /// One step of moving a batch of files into a directory.
@@ -379,16 +388,27 @@ fn move_single_file(
         return Ok(());
     }
 
+    move_single_file_by_copy(source, destination, expected_size, policy, observer)
+}
+
+/// Copy a regular file to a temporary sibling, verify it, publish it, and dispose only of the copied source identity.
+fn move_single_file_by_copy(
+    source: &Path,
+    destination: &Path,
+    expected_size: u64,
+    policy: cli_tools_common::OverwritePolicy,
+    observer: &mut impl MoveObserver,
+) -> anyhow::Result<()> {
     // Copy to a temporary name first so an existing destination is only replaced by a verified copy.
     let temporary = unique_sibling_path(destination, "dirmove-tmp");
-    let source_hash = copy_file_with_progress(source, &temporary, expected_size, observer)?;
+    let copied = copy_file_with_progress(source, &temporary, expected_size, observer)?;
     observer.on_event(MoveEvent::Copied);
 
-    if let Err(error) = verify_copied_file(source, &temporary, expected_size, &source_hash) {
+    if let Err(error) = verify_copied_file(source, &temporary, expected_size, &copied.hash) {
         let _ = remove_failed_destination(&temporary);
         return Err(error);
     }
-    observer.on_event(MoveEvent::HashVerified(&source_hash));
+    observer.on_event(MoveEvent::HashVerified(&copied.hash));
     if let Err(error) = cli_tools_common::safe_rename(&temporary, destination, policy) {
         let _ = remove_failed_destination(&temporary);
         return Err(anyhow::Error::new(error).context(format!(
@@ -397,9 +417,12 @@ fn move_single_file(
         )));
     }
 
-    fs::remove_file(source).map_err(|error| {
+    cli_tools_common::dispose_verified_regular_file_with(source, copied.source_identity, |staged| {
+        fs::remove_file(staged)
+    })
+    .map_err(|error| {
         anyhow::Error::new(error).context(format!(
-            "File copied successfully but failed to delete original: {}. You may have a duplicate.",
+            "File copied successfully but did not delete original: {}. Original file preserved.",
             source.display()
         ))
     })?;
@@ -453,9 +476,9 @@ fn copy_file_with_progress(
     destination: &Path,
     expected_size: u64,
     observer: &mut impl MoveObserver,
-) -> anyhow::Result<blake3::Hash> {
+) -> anyhow::Result<CopiedFile> {
     match copy_file_inner(source, destination, expected_size, observer) {
-        Ok(hash) => Ok(hash),
+        Ok(copied) => Ok(copied),
         Err(copy_error) => {
             if let Err(cleanup_error) = remove_failed_destination(destination) {
                 anyhow::bail!(
@@ -474,8 +497,9 @@ fn copy_file_inner(
     destination: &Path,
     expected_size: u64,
     observer: &mut impl MoveObserver,
-) -> anyhow::Result<blake3::Hash> {
+) -> anyhow::Result<CopiedFile> {
     let mut source_file = File::open(source)?;
+    let source_identity = RegularFileIdentity::from_open_file(&source_file)?;
     let mut destination_file = File::create(destination)?;
     let mut source_hasher = blake3::Hasher::new();
     let mut buffer = vec![0; COPY_BUFFER_SIZE];
@@ -500,6 +524,13 @@ fn copy_file_inner(
 
     destination_file.flush()?;
 
+    if RegularFileIdentity::from_open_file(&source_file)? != source_identity {
+        anyhow::bail!(
+            "Source file {} changed while copying. Original file preserved.",
+            source.display()
+        );
+    }
+
     // A moved file keeps its modification time and permissions, as a rename on the same device would.
     let source_metadata = source_file.metadata()?;
     destination_file.set_modified(source_metadata.modified()?)?;
@@ -515,7 +546,10 @@ fn copy_file_inner(
         );
     }
 
-    Ok(source_hasher.finalize())
+    Ok(CopiedFile {
+        hash: source_hasher.finalize(),
+        source_identity,
+    })
 }
 
 /// Verify that a copied file has the expected size and BLAKE3 hash.
@@ -1403,5 +1437,47 @@ mod test_mover_mutation_gaps {
 
         assert_eq!(report.failed_files.len(), 1);
         assert_eq!(batch_recorder.progress_bytes, 7);
+    }
+
+    #[test]
+    fn copy_fallback_preserves_source_replaced_during_copy() {
+        struct ReplacingObserver {
+            source: PathBuf,
+            replacement_temp: PathBuf,
+            replaced: bool,
+        }
+
+        impl MoveObserver for ReplacingObserver {
+            fn on_progress(&mut self, _bytes: u64) {
+                if !self.replaced {
+                    self.replaced = true;
+                    fs::write(&self.replacement_temp, b"newer replacement").unwrap();
+                    fs::rename(&self.replacement_temp, &self.source).unwrap();
+                }
+            }
+        }
+
+        let tree = TempTree::new();
+        let original = vec![b'X'; 128 * 1024];
+        let source = tree.file_with("src/episode.mkv", original.clone());
+        let destination = tree.dir("dest").join("episode.mkv");
+        let mut observer = ReplacingObserver {
+            source: source.clone(),
+            replacement_temp: tree.join("src/episode.mkv.new"),
+            replaced: false,
+        };
+
+        let error = move_single_file_by_copy(
+            &source,
+            &destination,
+            original.len() as u64,
+            cli_tools_common::OverwritePolicy::Error,
+            &mut observer,
+        )
+        .expect_err("copy fallback must not delete a source replaced during copying");
+
+        assert!(error.to_string().contains("did not delete original"), "{error:#}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer replacement");
+        assert_eq!(fs::read(&destination).unwrap(), original);
     }
 }

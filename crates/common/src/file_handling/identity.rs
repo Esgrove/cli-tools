@@ -10,6 +10,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -83,6 +85,61 @@ impl RegularFileIdentity {
                     path.display()
                 )));
             };
+            Ok(Self {
+                volume_serial,
+                file_index_high,
+                file_index_low,
+                size,
+                modified,
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (size, modified);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Regular file identity verification is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Capture the identity and change metadata of an already-open regular file handle.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `file` is not a regular file,
+    /// `Unsupported` if platform file identity cannot be verified,
+    /// or any I/O error from reading metadata or handle information.
+    pub fn from_open_file(file: &fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Open handle is not a regular file",
+            ));
+        }
+        let size = metadata.len();
+        let modified = metadata.modified()?;
+
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size,
+                modified,
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            let (id, _) = windows_file_information(file.as_raw_handle())?;
+            if !has_valid_windows_file_id(id) {
+                return Err(io::Error::other(
+                    "Could not establish Windows file identity for open file",
+                ));
+            }
+            let (volume_serial, file_index_high, file_index_low) = id;
             Ok(Self {
                 volume_serial,
                 file_index_high,

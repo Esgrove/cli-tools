@@ -287,7 +287,98 @@ pub(super) fn copy_file_with_times_reporting(
     target: &Path,
     progress: Option<CopyProgress<'_>>,
 ) -> io::Result<u64> {
+    copy_file_with_times_inner(source, target, progress, false).map(|(bytes, _)| bytes)
+}
+
+/// Copy one regular file for a copy-based move and return the verified identity of the opened source.
+///
+/// Fails if the opened source file changes in place while being copied.
+pub(super) fn copy_file_for_move(
+    source: &Path,
+    target: &Path,
+    progress: Option<CopyProgress<'_>>,
+) -> io::Result<super::RegularFileIdentity> {
+    let (_, identity) = copy_file_with_times_inner(source, target, progress, true)?;
+    identity.ok_or_else(|| io::Error::other("Missing source identity after move copy"))
+}
+
+/// Recreate a symbolic link at the target.
+#[cfg(unix)]
+pub(super) fn copy_symlink(source: &Path, target: &Path, _visited: &mut HashSet<PathBuf>) -> io::Result<()> {
+    let link_target = fs::read_link(source)?;
+    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(target)?;
+    }
+    std::os::unix::fs::symlink(link_target, target)
+}
+
+/// Copy the target a symbolic link points to, since creating links needs extra privileges on Windows.
+#[cfg(not(unix))]
+pub(super) fn copy_symlink(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) -> io::Result<()> {
+    if fs::metadata(source)?.is_dir() {
+        let canonical = dunce::canonicalize(source)?;
+        if !visited.insert(canonical.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Detected symlink directory cycle at {}", source.display()),
+            ));
+        }
+        let result = copy_dir_contents(source, target, visited);
+        visited.remove(&canonical);
+        result
+    } else {
+        copy_file_with_times(source, target).map(|_| ())
+    }
+}
+
+/// Rename a completed `.copy-tmp` file over `target` using the rollback-safe overwrite path of [`safe_rename`].
+pub(super) fn replace_target_with_staged_copy(temporary_path: &Path, target: &Path) -> io::Result<()> {
+    safe_rename(temporary_path, target, OverwritePolicy::Overwrite).map(|_| ())
+}
+
+/// Copy directory contents into an already created `target`, failing on any entry collision.
+pub(super) fn copy_dir_contents_exclusive(
+    source: &Path,
+    target: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        let file_type = entry.file_type()?;
+
+        if file_type.is_dir() {
+            fs::create_dir(&target_path)?;
+            copy_dir_contents_exclusive(&source_path, &target_path, visited)?;
+        } else if file_type.is_symlink() {
+            copy_symlink_exclusive(&source_path, &target_path, visited)?;
+        } else if file_type.is_file() {
+            copy_file_exclusive(&source_path, &target_path)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Cannot copy special file: {}", source_path.display()),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Copy one file to `target` with timestamps and permissions, optionally binding the copy to its open source identity.
+fn copy_file_with_times_inner(
+    source: &Path,
+    target: &Path,
+    progress: Option<CopyProgress<'_>>,
+    verify_source_unchanged: bool,
+) -> io::Result<(u64, Option<super::RegularFileIdentity>)> {
     let mut source_file = fs::File::open(source)?;
+    let source_identity = if verify_source_unchanged {
+        Some(super::RegularFileIdentity::from_open_file(&source_file)?)
+    } else {
+        None
+    };
     let metadata = source_file.metadata()?;
     let modified = metadata.modified()?;
     let permissions = metadata.permissions();
@@ -358,6 +449,14 @@ pub(super) fn copy_file_with_times_reporting(
             Some(progress) => progress_copy::copy_with_progress(&mut source_file, &mut written_file, progress)?,
             None => io::copy(&mut source_file, &mut written_file)?,
         };
+        if let Some(expected_identity) = source_identity
+            && super::RegularFileIdentity::from_open_file(&source_file)? != expected_identity
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Source file changed while copying: {}", source.display()),
+            ));
+        }
         written_file.set_modified(modified)?;
         Ok(bytes)
     })();
@@ -368,76 +467,12 @@ pub(super) fn copy_file_with_times_reporting(
         if let Some(temporary_path) = &temporary_path {
             replace_target_with_staged_copy(temporary_path, target)?;
         }
-        Ok(bytes)
+        Ok((bytes, source_identity))
     });
     if published.is_err() {
         remove_staging_path(written_path);
     }
     published
-}
-
-/// Recreate a symbolic link at the target.
-#[cfg(unix)]
-pub(super) fn copy_symlink(source: &Path, target: &Path, _visited: &mut HashSet<PathBuf>) -> io::Result<()> {
-    let link_target = fs::read_link(source)?;
-    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        fs::remove_file(target)?;
-    }
-    std::os::unix::fs::symlink(link_target, target)
-}
-
-/// Copy the target a symbolic link points to, since creating links needs extra privileges on Windows.
-#[cfg(not(unix))]
-pub(super) fn copy_symlink(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) -> io::Result<()> {
-    if fs::metadata(source)?.is_dir() {
-        let canonical = dunce::canonicalize(source)?;
-        if !visited.insert(canonical.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Detected symlink directory cycle at {}", source.display()),
-            ));
-        }
-        let result = copy_dir_contents(source, target, visited);
-        visited.remove(&canonical);
-        result
-    } else {
-        copy_file_with_times(source, target).map(|_| ())
-    }
-}
-
-/// Rename a completed `.copy-tmp` file over `target` using the rollback-safe overwrite path of [`safe_rename`].
-pub(super) fn replace_target_with_staged_copy(temporary_path: &Path, target: &Path) -> io::Result<()> {
-    safe_rename(temporary_path, target, OverwritePolicy::Overwrite).map(|_| ())
-}
-
-/// Copy directory contents into an already created `target`, failing on any entry collision.
-pub(super) fn copy_dir_contents_exclusive(
-    source: &Path,
-    target: &Path,
-    visited: &mut HashSet<PathBuf>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        let file_type = entry.file_type()?;
-
-        if file_type.is_dir() {
-            fs::create_dir(&target_path)?;
-            copy_dir_contents_exclusive(&source_path, &target_path, visited)?;
-        } else if file_type.is_symlink() {
-            copy_symlink_exclusive(&source_path, &target_path, visited)?;
-        } else if file_type.is_file() {
-            copy_file_exclusive(&source_path, &target_path)?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Cannot copy special file: {}", source_path.display()),
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 /// Copy directory contents after the caller has checked that the target is outside the source.

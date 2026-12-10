@@ -26,8 +26,11 @@ mod path_change;
 mod progress_copy;
 
 #[cfg(test)]
-use copy::{copy_dir_contents_exclusive, replace_target_with_staged_copy, resolve_symlink_target};
-use copy::{copy_file_with_times_reporting, copy_symlink, create_unique_sibling_file};
+use copy::{
+    copy_dir_contents_exclusive, copy_file_with_times_reporting, replace_target_with_staged_copy,
+    resolve_symlink_target,
+};
+use copy::{copy_file_for_move, copy_symlink, create_unique_sibling_file};
 use identity::same_entry_metadata_without_following;
 #[cfg(test)]
 use identity::{
@@ -291,7 +294,7 @@ pub fn move_file_by_copy(
         let mut visited = HashSet::new();
         let publish_result = (|| -> io::Result<MoveResult> {
             copy_symlink(source, &temp_path, &mut visited)?;
-            publish_copy(&temp_path, source, destination, policy)
+            publish_copy(&temp_path, source, destination, policy, None)
         })();
         if publish_result.is_err() {
             remove_staging_path(&temp_path);
@@ -302,11 +305,11 @@ pub fn move_file_by_copy(
     let (temp_file, temp_path) = create_unique_sibling_file(destination, "move-tmp", None)?;
     drop(temp_file);
     let copy_result = (|| -> io::Result<MoveResult> {
-        copy_file_with_times_reporting(source, &temp_path, progress)?;
+        let source_identity = copy_file_for_move(source, &temp_path, progress)?;
         if let Some(verify) = verify_copy {
             verify(source, &temp_path)?;
         }
-        publish_copy(&temp_path, source, destination, policy)
+        publish_copy(&temp_path, source, destination, policy, Some(source_identity))
     })();
     if copy_result.is_err() {
         remove_staging_path(&temp_path);
@@ -441,6 +444,8 @@ pub(super) fn remove_staging_path(path: &Path) {
 
 /// Publish a finished copy at `destination` respecting `policy`, and remove `source` once it is published.
 ///
+/// When `expected_source_identity` is provided, `source` is removed only
+/// after staging and verifying that its regular-file identity still matches what was copied.
 /// When a destination appeared since the copy started and `policy` skips it,
 /// the copy is discarded and the source is kept.
 fn publish_copy(
@@ -448,6 +453,7 @@ fn publish_copy(
     source: &Path,
     destination: &Path,
     policy: OverwritePolicy,
+    expected_source_identity: Option<RegularFileIdentity>,
 ) -> io::Result<MoveResult> {
     match safe_rename(temp_path, destination, policy)? {
         RenameOutcome::SkippedExisting => {
@@ -455,7 +461,11 @@ fn publish_copy(
             Ok(MoveResult::SkippedExisting)
         }
         RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => {
-            remove_file_or_symlink(source)?;
+            if let Some(expected_identity) = expected_source_identity {
+                dispose_verified_regular_file_with(source, expected_identity, remove_file_or_symlink)?;
+            } else {
+                remove_file_or_symlink(source)?;
+            }
             Ok(MoveResult::CopiedAndRemoved)
         }
     }
@@ -1229,7 +1239,7 @@ mod test_move_file_by_copy {
         let copy = tree.file_with("target/link.txt.move-tmp", "copy");
         let destination = tree.file_with("target/link.txt", "appeared meanwhile");
 
-        let result = publish_copy(&copy, &source, &destination, OverwritePolicy::Skip).unwrap();
+        let result = publish_copy(&copy, &source, &destination, OverwritePolicy::Skip, None).unwrap();
 
         assert_eq!(result, MoveResult::SkippedExisting);
         assert_eq!(
@@ -1328,7 +1338,7 @@ mod test_move_file_by_copy {
         let staged_dir = tree.join("target/link.move-tmp");
         let destination = tree.file_with("target/link", "appeared meanwhile");
 
-        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Skip).unwrap();
+        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Skip, None).unwrap();
 
         assert_eq!(result, MoveResult::SkippedExisting);
         assert!(!staged_dir.exists(), "staged directory should be removed");
@@ -1343,7 +1353,7 @@ mod test_move_file_by_copy {
         let staged_dir = tree.join("target/link.move-tmp");
         let destination = tree.file_with("target/link", "old file");
 
-        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Overwrite).unwrap();
+        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Overwrite, None).unwrap();
 
         assert_eq!(result, MoveResult::CopiedAndRemoved);
         assert!(!source.exists());
@@ -1359,7 +1369,7 @@ mod test_move_file_by_copy {
         let staged_dir = tree.join("target/link.move-tmp");
         let destination = tree.file_with("target/link", "existing");
 
-        let error = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Error).unwrap_err();
+        let error = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Error, None).unwrap_err();
         remove_staging_path(&staged_dir);
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
@@ -1444,6 +1454,34 @@ mod test_move_file_by_copy {
                 .collect();
             assert!(names.iter().any(|name| name == "photo.jpg"), "{names:?}");
         }
+    }
+
+    #[test]
+    fn replacing_source_during_copy_preserves_the_replacement_and_reports_error() {
+        let tree = TempTree::new();
+        let original = vec![b'A'; 2 * 1024 * 1024];
+        let source = tree.file_with("source/report.bin", original.clone());
+        let destination = tree.dir("target").join("report.bin");
+        let replaced = Cell::new(false);
+
+        let error = move_file_by_copy(
+            &source,
+            &destination,
+            OverwritePolicy::Error,
+            None,
+            Some(&|_| {
+                if !replaced.replace(true) {
+                    let temp = tree.file_with("source/report.bin.new", b"replacement bytes");
+                    fs::rename(&temp, &source).unwrap();
+                }
+                true
+            }),
+        )
+        .expect_err("must not report a completed move when the source was replaced during copy");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&source).unwrap(), b"replacement bytes");
+        assert_eq!(fs::read(&destination).unwrap(), original);
     }
 }
 
