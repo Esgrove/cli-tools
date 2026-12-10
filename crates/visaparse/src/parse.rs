@@ -15,7 +15,7 @@ use crate::types::{
     DateFilter, MerchantTotal, ParsedStatement, ReconciliationWarning, StatementMetadata, StatementMonth, VisaItem,
     extract_trailing_signed_amount, parse_sum_cents,
 };
-use crate::xml::read_xml_file;
+use crate::xml::{StatementDateAnchor, read_xml_file};
 
 static RE_SEPARATORS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\r\n\t]+").expect("Failed to create regex pattern for separators"));
@@ -120,7 +120,7 @@ pub fn get_xml_files<P: AsRef<Path>>(root: P) -> Vec<PathBuf> {
 /// Returns an error if the XML file cannot be read, decoded, or parsed into valid items.
 pub fn parse_statement_file(file: &Path, rules: &ProcessingRules) -> Result<ParsedStatement> {
     let extracted = read_xml_file(file)?;
-    let items = extract_items(&extracted.rows, extracted.statement_month, rules)?;
+    let items = extract_items_with_anchor(&extracted.rows, extracted.date_anchor, rules)?;
     let parsed_total_cents: i64 = items.iter().map(|item| item.sum_cents).sum();
     let metadata = StatementMetadata {
         source_path: file.to_path_buf(),
@@ -214,48 +214,7 @@ pub fn filter_statements(statements: &[ParsedStatement], filter: &DateFilter) ->
 /// # Errors
 /// Returns an error if any line has an invalid date or currency sum.
 pub fn extract_items(rows: &[String], statement: StatementMonth, rules: &ProcessingRules) -> Result<Vec<VisaItem>> {
-    let mut parsed_items: Vec<RawParsedItem> = Vec::with_capacity(rows.len());
-    // The first row for each merchant holds its normalized name and category for the rest of this statement.
-    let mut merchant_rows: HashMap<String, usize> = HashMap::new();
-    for line in rows {
-        let (date_text, raw_name, sum_text) = split_item_text_checked(line)?;
-        let (day_text, month_text) = date_text
-            .split_once('.')
-            .with_context(|| format!("Failed to separate day and month: {date_text}"))?;
-        let month: i32 = month_text.replace('.', "").parse()?;
-        let day: i32 = day_text.parse()?;
-        let first_row = merchant_rows.get(&raw_name).and_then(|&index| parsed_items.get(index));
-        let (name, category) = first_row.map_or_else(
-            || {
-                let name = rules.normalization.normalize(&raw_name);
-                let category = rules.categories.classify(&name);
-                merchant_rows.insert(raw_name.clone(), parsed_items.len());
-                (name, category)
-            },
-            |first| (first.name.clone(), first.category.clone()),
-        );
-        let sum_cents = parse_sum_cents(&sum_text).with_context(|| format!("Failed format sum: {sum_text}"))?;
-        parsed_items.push(RawParsedItem {
-            day,
-            month,
-            raw_name,
-            name,
-            sum_cents,
-            category,
-        });
-    }
-
-    let mut result: Vec<VisaItem> = Vec::with_capacity(parsed_items.len());
-    for item in parsed_items {
-        let item_year = if item.month > statement.month {
-            statement.year - 1
-        } else {
-            statement.year
-        };
-        result.push(item.into_visa_item(item_year)?);
-    }
-
-    Ok(result)
+    extract_items_with_anchor(rows, StatementDateAnchor::Closing(statement), rules)
 }
 
 /// Inspect parsed statement metadata for total mismatches and missing statement months.
@@ -343,6 +302,70 @@ fn is_xml_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
+}
+
+/// Extract normalized [`VisaItem`] entries from specification rows using `anchor` for year assignment.
+fn extract_items_with_anchor(
+    rows: &[String],
+    anchor: StatementDateAnchor,
+    rules: &ProcessingRules,
+) -> Result<Vec<VisaItem>> {
+    let mut parsed_items: Vec<RawParsedItem> = Vec::with_capacity(rows.len());
+    // The first row for each merchant holds its normalized name and category for the rest of this statement.
+    let mut merchant_rows: HashMap<String, usize> = HashMap::new();
+    for line in rows {
+        let (date_text, raw_name, sum_text) = split_item_text_checked(line)?;
+        let (day_text, month_text) = date_text
+            .split_once('.')
+            .with_context(|| format!("Failed to separate day and month: {date_text}"))?;
+        let month: i32 = month_text.replace('.', "").parse()?;
+        let day: i32 = day_text.parse()?;
+        let first_row = merchant_rows.get(&raw_name).and_then(|&index| parsed_items.get(index));
+        let (name, category) = first_row.map_or_else(
+            || {
+                let name = rules.normalization.normalize(&raw_name);
+                let category = rules.categories.classify(&name);
+                merchant_rows.insert(raw_name.clone(), parsed_items.len());
+                (name, category)
+            },
+            |first| (first.name.clone(), first.category.clone()),
+        );
+        let sum_cents = parse_sum_cents(&sum_text).with_context(|| format!("Failed format sum: {sum_text}"))?;
+        parsed_items.push(RawParsedItem {
+            day,
+            month,
+            raw_name,
+            name,
+            sum_cents,
+            category,
+        });
+    }
+
+    let mut result: Vec<VisaItem> = Vec::with_capacity(parsed_items.len());
+    for item in parsed_items {
+        let item_year = match anchor {
+            StatementDateAnchor::Closing(statement) => {
+                if item.month > statement.month {
+                    statement.year - 1
+                } else {
+                    statement.year
+                }
+            }
+            StatementDateAnchor::PeriodStart(start) => {
+                let month_delta = item.month - start.month;
+                if month_delta > 6 {
+                    start.year - 1
+                } else if month_delta < -6 {
+                    start.year + 1
+                } else {
+                    start.year
+                }
+            }
+        };
+        result.push(item.into_visa_item(item_year)?);
+    }
+
+    Ok(result)
 }
 
 /// Remove line breaks, tabs, and repeated spaces.
@@ -941,5 +964,115 @@ mod test_reconciliation_and_parsing {
         assert_eq!(db_stats.summary.refund_count, raw_stats.summary.refund_count);
         assert_eq!(db_stats.summary.net_total_cents, raw_stats.summary.net_total_cents);
         assert_eq!(db_stats.reconciliation.warnings, Vec::new());
+    }
+
+    #[test]
+    fn derives_historical_years_from_period_bounds_and_refreshes_on_reparse() {
+        let tree = TempTree::new();
+        let rules = ProcessingRules::default();
+
+        // 1. Only InvoicingPeriodStartDate in 2023: 12.01. must resolve to 2023-01-12, not the current year.
+        let start_only_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <InvoicingPeriodStartDate Format=\"CCYYMMDD\">20230101</InvoicingPeriodStartDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>12.01. Osto BAKERY  10,00</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let start_only_path = tree.file_with("start_only.xml", start_only_xml);
+        let start_only = parse_statement_file(&start_only_path, &rules).unwrap();
+        assert_eq!(
+            start_only.metadata.statement_month,
+            StatementMonth { year: 2023, month: 1 }
+        );
+        assert_eq!(start_only.items[0].date, jiff::civil::date(2023, 1, 12));
+
+        // 2. EndDate-only statement resolves to that end date's year and month.
+        let end_only_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <EndDate Format=\"CCYYMMDD\">20220331</EndDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>15.03. Osto CAFE  8,50</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let end_only_path = tree.file_with("end_only.xml", end_only_xml);
+        let end_only = parse_statement_file(&end_only_path, &rules).unwrap();
+        assert_eq!(
+            end_only.metadata.statement_month,
+            StatementMonth { year: 2022, month: 3 }
+        );
+        assert_eq!(end_only.items[0].date, jiff::civil::date(2022, 3, 15));
+
+        // 3. Explicit InvoiceDate takes precedence over InvoicingPeriodStartDate when no period end date exists.
+        let invoice_precedence_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <InvoicingPeriodStartDate Format=\"CCYYMMDD\">20231215</InvoicingPeriodStartDate>\n",
+            "    <InvoiceDate Format=\"CCYYMMDD\">20240115</InvoiceDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>20.12. Osto WINTER  20,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>05.01. Osto NEWYEAR  30,00</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let invoice_prec_path = tree.file_with("invoice_prec.xml", invoice_precedence_xml);
+        let invoice_prec = parse_statement_file(&invoice_prec_path, &rules).unwrap();
+        assert_eq!(
+            invoice_prec.metadata.statement_month,
+            StatementMonth { year: 2024, month: 1 }
+        );
+        assert_eq!(invoice_prec.items[0].date, jiff::civil::date(2023, 12, 20));
+        assert_eq!(invoice_prec.items[1].date, jiff::civil::date(2024, 1, 5));
+
+        // 4. Start-only December-January statement assigns January rows to the following year.
+        let start_only_dec_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <InvoicingPeriodStartDate Format=\"CCYYMMDD\">20231215</InvoicingPeriodStartDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>20.12. Osto DECEMBER  11,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>05.01. Osto JANUARY  12,00</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let start_only_dec_path = tree.file_with("start_only_dec.xml", start_only_dec_xml);
+        let start_only_dec = parse_statement_file(&start_only_dec_path, &rules).unwrap();
+        assert_eq!(start_only_dec.items[0].date, jiff::civil::date(2023, 12, 20));
+        assert_eq!(start_only_dec.items[1].date, jiff::civil::date(2024, 1, 5));
+
+        // 5. Reparse updates available XML while preserving deduplication and untouched historical rows.
+        let copy_path = tree.file_with("start_only_copy.xml", start_only_xml);
+        let mut db = crate::database::VisaDatabase::open_in_memory().unwrap();
+        let initial = db
+            .sync_files(&[start_only_path.clone(), end_only_path], &rules, false)
+            .unwrap();
+        assert_eq!(initial.added, 2);
+        let refreshed = db.sync_files(&[start_only_path, copy_path], &rules, true).unwrap();
+        assert_eq!(refreshed.updated, 1);
+        assert_eq!(refreshed.duplicates, 1);
+        let all_stored = db.query_items(&crate::types::DateFilter::default(), &rules).unwrap();
+        assert_eq!(all_stored.len(), 2);
+        assert!(
+            all_stored
+                .iter()
+                .any(|item| item.date == jiff::civil::date(2022, 3, 15))
+        );
+        assert!(
+            all_stored
+                .iter()
+                .any(|item| item.date == jiff::civil::date(2023, 1, 12))
+        );
     }
 }
