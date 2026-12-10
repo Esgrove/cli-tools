@@ -158,14 +158,12 @@ impl DriveCoverageContext {
 
     /// Determine whether a configured scan result covers every configured root on its volume.
     fn coverage_for(&self, result: &ScanResult, partial: bool) -> ScanCoverage {
-        let ScanResult::Success {
-            volume_info,
-            current_usn: Some(_),
-            ..
-        } = result
-        else {
+        let ScanResult::Success { volume_info, .. } = result else {
             return ScanCoverage::VolumeComplete;
         };
+        if volume_info.volume_type != VolumeType::Ntfs {
+            return ScanCoverage::VolumeComplete;
+        }
         let Some(drive_letter) = extract_drive_letter(Path::new(&volume_info.mount_point)) else {
             return ScanCoverage::VolumeComplete;
         };
@@ -486,15 +484,17 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
                     .iter()
                     .any(|result| matches!(result, ScanResult::Failed { .. }));
                 for scan_result in scan_results {
+                    let coverage = coverage_context.coverage_for(&scan_result, partial);
                     let non_ntfs_serial = match &scan_result {
                         ScanResult::Success {
                             volume_info,
                             current_usn: None,
                             ..
-                        } if !clean_scan && !partial => Some(volume_info.serial_number.clone()),
+                        } if !clean_scan && !partial && matches!(coverage, ScanCoverage::VolumeComplete) => {
+                            Some(volume_info.serial_number.clone())
+                        }
                         _ => None,
                     };
-                    let coverage = coverage_context.coverage_for(&scan_result, partial);
                     match process_scan_result_with_coverage(
                         database,
                         scan_result,
@@ -3652,6 +3652,60 @@ mod test_incremental_ntfs_reconciliation {
         };
         assert_eq!(
             complete_context.coverage_for(&result, false),
+            ScanCoverage::VolumeComplete
+        );
+    }
+
+    #[test]
+    fn partial_ntfs_clean_scan_without_usn_cursor_preserves_inaccessible_sibling_root() {
+        let mut database = seed_volume(&[("G:\\Photos\\old.jpg", 1, false), ("G:\\Offline\\keep.mkv", 2, false)]);
+        let result_without_usn = ScanResult::Success {
+            label: "G:".into(),
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: vec![make_entry(0, "G:\\Photos\\fresh.jpg", 3, false)],
+            elapsed: std::time::Duration::from_millis(5),
+            current_usn: None,
+        };
+        let partial_context = DriveCoverageContext {
+            inaccessible_drives: HashSet::from(['G']),
+            full_drive_roots: HashSet::new(),
+            covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
+        };
+
+        let coverage = partial_context.coverage_for(&result_without_usn, false);
+        assert_eq!(coverage, ScanCoverage::Subtrees(vec!["G:\\Photos".to_string()]));
+
+        process_scan_result_with_coverage(&mut database, result_without_usn, true, &coverage, |_, _, _| {
+            Ok(Vec::new())
+        })
+        .unwrap();
+
+        assert_eq!(
+            indexed_paths(&database),
+            vec!["G:\\Offline\\keep.mkv", "G:\\Photos\\fresh.jpg"],
+            "inaccessible sibling root must survive a partial clean scan without a USN cursor"
+        );
+        assert_eq!(
+            database.get_volume_last_usn('G').unwrap(),
+            Some(PREVIOUS_USN),
+            "incomplete scan must not advance or clear the volume-wide USN bookmark"
+        );
+
+        // Full-drive root control still gets VolumeComplete even without a USN cursor.
+        let full_drive_context = DriveCoverageContext {
+            inaccessible_drives: HashSet::from(['G']),
+            full_drive_roots: HashSet::from(['G']),
+            covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
+        };
+        let full_result = ScanResult::Success {
+            label: "G:".into(),
+            volume_info: IndexedVolume::new("NTFS-VOL".into(), "G:".into(), VolumeType::Ntfs),
+            entries: Vec::new(),
+            elapsed: std::time::Duration::from_millis(5),
+            current_usn: None,
+        };
+        assert_eq!(
+            full_drive_context.coverage_for(&full_result, false),
             ScanCoverage::VolumeComplete
         );
     }
