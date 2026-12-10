@@ -54,6 +54,9 @@ The other filefind crates have their own `AGENTS.md`:
 - Files are keyed by their full path in a B+tree (`files`),
   enabling fast lexicographic prefix range scans for subtree deletes, rebases, and `reconcile_moved_directory`.
   A secondary multimap (`files_by_mft`) maps `(volume_id, mft_reference)` to `full_path` for USN lookups.
+  A second multimap (`files_by_folded_path`) maps the Unicode lowercase `full_path` to its stored spellings,
+  so `get_file_by_path_ignoring_case` is one lookup instead of a scan of `files`.
+  Every writer that inserts, deletes, or moves `files` rows updates both multimaps in the same transaction.
   Directories are ordinary entries with `is_directory` set.
 - Volume serial numbers identify drives, so a reconnected drive keeps its entries.
 - The schema version is recorded in `schema_versions` through `cli_tools_db::store`.
@@ -67,9 +70,11 @@ The other filefind crates have their own `AGENTS.md`:
   rebases a directory subtree (even without an indexed parent row), updates volume ownership,
   and preserves valid same-volume MFT references in one transaction.
 - `MultiWriter` lets `filefindd`, `filefind`, and external tools share `filefind.redb` safely across processes.
-- A clean scan drops the secondary MFT index with `drop_secondary_file_indexes()` while it rewrites the volumes,
-  and recreates it once with `create_secondary_file_indexes()`.
-  Every database open rebuilds missing secondary indexes, so an interrupted scan never leaves them dropped.
+- A clean scan drops both secondary indexes with `drop_secondary_file_indexes()` while it rewrites the volumes,
+  and recreates them once with `create_secondary_file_indexes()`.
+  Case-insensitive lookups scan `files` while the indexes are dropped.
+  Every database open rebuilds missing secondary indexes, so an interrupted scan never leaves them dropped,
+  and a database without the folded path table gets it on the next open.
 
 ## In-memory index
 

@@ -5,6 +5,7 @@
 //! When the `legacy-sqlite-import` feature is enabled and a new `filefind.redb` is initialized,
 //! an existing sibling `filefind.db` is read once in read-only mode and left untouched as a backup.
 
+use std::borrow::Cow;
 #[cfg(feature = "legacy-sqlite-import")]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -16,8 +17,8 @@ use cli_tools_db::legacy_sqlite::{open_legacy_read_only, rusqlite::Connection, t
 use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
-    Database as RedbDatabase, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
-    WriteTransaction,
+    Database as RedbDatabase, MultimapTableDefinition, MultimapTableHandle, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "legacy-sqlite-import")]
@@ -49,6 +50,9 @@ pub(super) const META_SECONDARY_INDEXES_DROPPED: &str = "secondary_indexes_dropp
 /// Name reported for the secondary MFT lookup table when dropped.
 pub(super) const SECONDARY_MFT_INDEX_NAME: &str = "filefind_files_by_mft";
 
+/// Name reported for the secondary folded path lookup table when dropped or absent.
+pub(super) const SECONDARY_FOLDED_PATH_INDEX_NAME: &str = "filefind_files_by_folded_path";
+
 /// Default `redb` filefind index filename stored in the local data directory.
 pub const DEFAULT_DATABASE_FILENAME: &str = "filefind.redb";
 
@@ -73,6 +77,13 @@ pub(super) const FILES_TABLE: TableDefinition<'_, &str, PostcardValue<StoredFile
 /// Secondary multimap index from `(volume_id, mft_reference)` to stored `full_path` values.
 pub(super) const FILES_BY_MFT_TABLE: MultimapTableDefinition<'_, (i64, u64), &str> =
     MultimapTableDefinition::new("filefind_files_by_mft");
+
+/// Secondary multimap index from the lowercased `full_path` to the stored `full_path` spellings.
+///
+/// Case-insensitive lookups read it instead of scanning `FILES_TABLE`.
+/// Several spellings share one key only when entries differ by letter case alone.
+pub(super) const FILES_BY_FOLDED_PATH_TABLE: MultimapTableDefinition<'_, &str, &str> =
+    MultimapTableDefinition::new(SECONDARY_FOLDED_PATH_INDEX_NAME);
 
 /// Queued batches of completed path changes keyed by monotonic `batch_id`.
 pub const PENDING_PATH_CHANGES_TABLE: TableDefinition<'_, u64, PostcardValue<StoredPendingBatch>> =
@@ -342,16 +353,17 @@ pub(super) fn stage_pending_batch(database: &RedbDatabase, batch: StoredPendingB
     Ok(batch_id)
 }
 
-/// Rebuild the secondary MFT lookup table from `FILES_TABLE` and mark secondary indexes active.
+/// Rebuild the secondary MFT and folded path lookup tables from `FILES_TABLE` and mark secondary indexes active.
 ///
 /// # Errors
-/// Returns an error if the write transaction cannot rebuild the secondary table.
+/// Returns an error if the write transaction cannot rebuild the secondary tables.
 pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<()> {
     let write_transaction = database
         .begin_write()
         .context("Failed to begin rebuilding secondary file indexes")?;
     {
         let mut mft_entries: Vec<((i64, u64), String)> = Vec::new();
+        let mut folded_entries: Vec<(String, String)> = Vec::new();
         {
             let files_table = write_transaction
                 .open_table(FILES_TABLE)
@@ -359,12 +371,15 @@ pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<(
             for row in files_table.iter()? {
                 let (path_guard, file_guard) = row?;
                 let stored = file_guard.value();
+                let full_path = path_guard.value();
                 if let Some(mft_reference) = stored.mft_reference {
-                    mft_entries.push(((stored.volume_id, mft_reference), path_guard.value().to_string()));
+                    mft_entries.push(((stored.volume_id, mft_reference), full_path.to_string()));
                 }
+                folded_entries.push((fold_path_key(full_path).into_owned(), full_path.to_string()));
             }
         }
         mft_entries.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        folded_entries.sort_unstable();
 
         let _ = write_transaction.delete_multimap_table(FILES_BY_MFT_TABLE)?;
         {
@@ -373,6 +388,16 @@ pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<(
                 .context("Failed to recreate secondary MFT index table")?;
             for ((volume_id, mft_reference), full_path) in &mft_entries {
                 mft_table.insert((*volume_id, *mft_reference), full_path.as_str())?;
+            }
+        }
+
+        let _ = write_transaction.delete_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+        {
+            let mut folded_table = write_transaction
+                .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+                .context("Failed to recreate secondary folded path index table")?;
+            for (folded_path, full_path) in &folded_entries {
+                folded_table.insert(folded_path.as_str(), full_path.as_str())?;
             }
         }
         {
@@ -388,16 +413,17 @@ pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<(
     Ok(())
 }
 
-/// Drop the secondary MFT lookup table so bulk clean scans only write the primary `FILES_TABLE`.
+/// Drop the secondary MFT and folded path lookup tables so bulk clean scans only write the primary `FILES_TABLE`.
 ///
 /// # Errors
-/// Returns an error if the write transaction cannot drop the secondary table.
+/// Returns an error if the write transaction cannot drop the secondary tables.
 pub(super) fn drop_secondary_file_indexes(database: &RedbDatabase) -> Result<()> {
     let write_transaction = database
         .begin_write()
         .context("Failed to begin dropping secondary file indexes")?;
     {
         let _ = write_transaction.delete_multimap_table(FILES_BY_MFT_TABLE)?;
+        let _ = write_transaction.delete_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
         let mut meta_table = write_transaction
             .open_table(META_TABLE)
             .context("Failed to open metadata table")?;
@@ -409,10 +435,12 @@ pub(super) fn drop_secondary_file_indexes(database: &RedbDatabase) -> Result<()>
     Ok(())
 }
 
-/// Return the names of secondary file indexes that are currently dropped.
+/// Return the names of secondary file indexes that are currently dropped or absent.
+///
+/// A database that has no folded path table yet reports it as missing, so opening the database builds it.
 ///
 /// # Errors
-/// Returns an error if the metadata table cannot be read.
+/// Returns an error if the metadata table or the table list cannot be read.
 pub(super) fn missing_secondary_file_indexes(database: &RedbDatabase) -> Result<Vec<&'static str>> {
     let read_transaction = database
         .begin_read()
@@ -424,10 +452,64 @@ pub(super) fn missing_secondary_file_indexes(database: &RedbDatabase) -> Result<
         .get(META_SECONDARY_INDEXES_DROPPED)?
         .is_some_and(|guard| guard.value() != 0);
     if dropped {
-        Ok(vec![SECONDARY_MFT_INDEX_NAME])
-    } else {
-        Ok(Vec::new())
+        return Ok(vec![SECONDARY_MFT_INDEX_NAME, SECONDARY_FOLDED_PATH_INDEX_NAME]);
     }
+    let has_folded_table = read_transaction
+        .list_multimap_tables()
+        .context("Failed to list secondary index tables")?
+        .any(|table| table.name() == SECONDARY_FOLDED_PATH_INDEX_NAME);
+    if has_folded_table {
+        Ok(Vec::new())
+    } else {
+        Ok(vec![SECONDARY_FOLDED_PATH_INDEX_NAME])
+    }
+}
+
+/// Return the key of `path` in the folded path index, the path in Unicode lowercase.
+///
+/// A path with no uppercase letters is returned as is.
+pub(super) fn fold_path_key(path: &str) -> Cow<'_, str> {
+    if path.chars().any(char::is_uppercase) {
+        Cow::Owned(path.to_lowercase())
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// Look up the single stored path whose folded spelling equals the folded spelling of `path`.
+///
+/// Returns `None` when no entry or more than one entry matches.
+///
+/// # Errors
+/// Returns an error if the folded path index cannot be read.
+pub(super) fn unique_stored_path_ignoring_case<T>(folded_table: &T, path: &str) -> Result<Option<String>>
+where
+    T: ReadableMultimapTable<&'static str, &'static str>,
+{
+    let mut spellings = folded_table.get(fold_path_key(path).as_ref())?;
+    let Some(first) = spellings.next() else {
+        return Ok(None);
+    };
+    let stored_path = first?.value().to_string();
+    if spellings.next().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(stored_path))
+}
+
+/// Remove the folded path index entries of deleted `full_paths` inside an open write transaction.
+///
+/// # Errors
+/// Returns an error if the folded path index cannot be updated.
+pub(super) fn remove_folded_paths<'path>(
+    write_transaction: &WriteTransaction,
+    full_paths: impl Iterator<Item = &'path str>,
+) -> Result<()> {
+    let mut folded_table = write_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+    for full_path in full_paths {
+        folded_table.remove(fold_path_key(full_path).as_ref(), full_path)?;
+    }
+    Ok(())
 }
 
 /// Return whether secondary file indexes are currently active inside an open write transaction.
@@ -550,6 +632,9 @@ fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
         .open_multimap_table(FILES_BY_MFT_TABLE)
         .context("Failed to create secondary MFT lookup table")?;
     let _ = write_transaction
+        .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+        .context("Failed to create secondary folded path lookup table")?;
+    let _ = write_transaction
         .open_table(PENDING_PATH_CHANGES_TABLE)
         .context("Failed to create pending path changes table")?;
     Ok(())
@@ -629,6 +714,7 @@ fn import_legacy_files(write_transaction: &WriteTransaction, connection: &Connec
 
     let mut files_table = write_transaction.open_table(FILES_TABLE)?;
     let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+    let mut folded_table = write_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
     let mut statement = connection.prepare(
         "SELECT id, volume_id, parent_id, name, full_path, is_directory, size, \
          created_time, modified_time, mft_reference \
@@ -663,6 +749,7 @@ fn import_legacy_files(write_transaction: &WriteTransaction, connection: &Connec
         if let Some(reference) = mft_u64 {
             mft_table.insert((volume_id, reference), full_path.as_str())?;
         }
+        folded_table.insert(fold_path_key(&full_path).as_ref(), full_path.as_str())?;
         max_file_id = max_file_id.max(id);
     }
     Ok(max_file_id)
@@ -747,7 +834,10 @@ mod test_secondary_file_indexes {
         database.insert_file(&file).unwrap();
 
         database.drop_secondary_file_indexes().unwrap();
-        assert_eq!(database.missing_secondary_file_indexes().unwrap().len(), 1);
+        assert_eq!(
+            database.missing_secondary_file_indexes().unwrap(),
+            vec![super::SECONDARY_MFT_INDEX_NAME, super::SECONDARY_FOLDED_PATH_INDEX_NAME]
+        );
 
         database.create_secondary_file_indexes().unwrap();
         assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
@@ -796,6 +886,312 @@ mod test_secondary_file_indexes {
             .unwrap();
 
         assert_eq!(database.get_stats().unwrap().total_files, 1);
+    }
+}
+
+#[cfg(test)]
+mod test_folded_path_index {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{Database, FileEntry, IndexedVolume, VolumeType};
+
+    /// Open an in-memory index with one NTFS volume mounted at `C:` and return it with the volume id.
+    fn database_with_volume() -> (Database, i64) {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL1".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        (database, volume_id)
+    }
+
+    /// Build an entry for `full_path`, named by its last component, with an optional MFT reference.
+    fn entry(volume_id: i64, full_path: &str, is_directory: bool, mft_reference: Option<u64>) -> FileEntry {
+        let name = full_path.rsplit('\\').next().unwrap().to_string();
+        let mut file = FileEntry::new(volume_id, name, full_path.to_string(), is_directory);
+        file.mft_reference = mft_reference;
+        file
+    }
+
+    /// Return every `(folded path, stored path)` row of the folded path index in table order.
+    fn folded_index_rows(database: &Database) -> Vec<(String, String)> {
+        let read_transaction = database.inner().begin_read().unwrap();
+        let folded_table = read_transaction
+            .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+            .unwrap();
+        let mut rows = Vec::new();
+        for row in folded_table.iter().unwrap() {
+            let (folded_path, stored_paths) = row.unwrap();
+            for stored_path in stored_paths {
+                rows.push((
+                    folded_path.value().to_string(),
+                    stored_path.unwrap().value().to_string(),
+                ));
+            }
+        }
+        rows
+    }
+
+    /// Assert that the folded path index holds exactly one row for every stored file path.
+    fn assert_folded_index_matches_files(database: &Database) {
+        let mut expected: Vec<(String, String)> = database
+            .get_all_files()
+            .unwrap()
+            .into_iter()
+            .map(|file| (file.full_path.to_lowercase(), file.full_path))
+            .collect();
+        expected.sort();
+        assert_eq!(folded_index_rows(database), expected);
+    }
+
+    /// Return the stored path the case-insensitive lookup finds for `path`.
+    fn lookup(database: &Database, path: &str) -> Option<String> {
+        database
+            .get_file_by_path_ignoring_case(path)
+            .unwrap()
+            .map(|file| file.full_path)
+    }
+
+    #[test]
+    fn fold_path_key_borrows_lowercase_paths_and_lowercases_the_rest() {
+        assert!(matches!(fold_path_key(r"c:\media\clip.mkv"), Cow::Borrowed(_)));
+        assert_eq!(fold_path_key(r"C:\Media\Clip.MKV"), r"c:\media\clip.mkv");
+        assert_eq!(fold_path_key(r"C:\Ääni\ÉTÉ.flac"), r"c:\ääni\été.flac");
+        assert_eq!(fold_path_key(""), "");
+    }
+
+    #[test]
+    fn single_and_batch_inserts_are_indexed() {
+        let (mut database, volume_id) = database_with_volume();
+        database
+            .insert_file(&entry(volume_id, r"C:\Media\Show", true, Some(10)))
+            .unwrap();
+        database
+            .insert_files_batch(&[
+                entry(volume_id, r"C:\Media\Show\Episode 01.mkv", false, Some(11)),
+                entry(volume_id, r"C:\Media\Show\episode 02.mkv", false, None),
+            ])
+            .unwrap();
+        database
+            .insert_files_until_error(&[entry(volume_id, r"C:\Media\Show\Specials\Extra.MKV", false, None)])
+            .unwrap();
+
+        assert_folded_index_matches_files(&database);
+        assert_eq!(folded_index_rows(&database).len(), 4);
+        assert_eq!(
+            lookup(&database, r"c:\media\show\EPISODE 01.MKV").as_deref(),
+            Some(r"C:\Media\Show\Episode 01.mkv")
+        );
+        assert_eq!(
+            lookup(&database, r"C:\MEDIA\SHOW\SPECIALS\extra.mkv").as_deref(),
+            Some(r"C:\Media\Show\Specials\Extra.MKV")
+        );
+        assert_eq!(lookup(&database, r"C:\Media\Show\Episode 03.mkv"), None);
+    }
+
+    #[test]
+    fn inserting_the_same_path_again_keeps_one_row() {
+        let (mut database, volume_id) = database_with_volume();
+        let file = entry(volume_id, r"C:\Media\Clip.mkv", false, Some(5));
+        database.insert_file(&file).unwrap();
+        database.insert_file(&file).unwrap();
+        database.insert_files_batch(std::slice::from_ref(&file)).unwrap();
+        database.insert_files_until_error(std::slice::from_ref(&file)).unwrap();
+
+        assert_eq!(
+            folded_index_rows(&database),
+            vec![(r"c:\media\clip.mkv".to_string(), r"C:\Media\Clip.mkv".to_string())]
+        );
+    }
+
+    #[test]
+    fn lookup_folds_non_ascii_letters() {
+        let (database, volume_id) = database_with_volume();
+        database
+            .insert_file(&entry(volume_id, r"C:\Musiikki\Ääni\Été.flac", false, None))
+            .unwrap();
+
+        assert_eq!(
+            lookup(&database, r"c:\musiikki\ääni\ÉTÉ.FLAC").as_deref(),
+            Some(r"C:\Musiikki\Ääni\Été.flac")
+        );
+    }
+
+    #[test]
+    fn lookup_returns_nothing_for_entries_that_differ_only_by_case() {
+        let (database, volume_id) = database_with_volume();
+        database
+            .insert_file(&entry(volume_id, r"C:\Media\Clip.mkv", false, None))
+            .unwrap();
+        database
+            .insert_file(&entry(volume_id, r"C:\Media\clip.mkv", false, None))
+            .unwrap();
+
+        assert_folded_index_matches_files(&database);
+        assert_eq!(lookup(&database, r"C:\MEDIA\CLIP.MKV"), None);
+
+        assert!(database.delete_file_by_path(r"C:\Media\clip.mkv").unwrap());
+        assert_folded_index_matches_files(&database);
+        assert_eq!(
+            lookup(&database, r"C:\MEDIA\CLIP.MKV").as_deref(),
+            Some(r"C:\Media\Clip.mkv")
+        );
+    }
+
+    #[test]
+    fn every_delete_removes_its_rows() {
+        let (mut database, volume_id) = database_with_volume();
+        database
+            .insert_files_batch(&[
+                entry(volume_id, r"C:\Media\Show", true, Some(1)),
+                entry(volume_id, r"C:\Media\Show\One.mkv", false, Some(2)),
+                entry(volume_id, r"C:\Media\Show\Two.mkv", false, Some(3)),
+                entry(volume_id, r"C:\Media\Film.mkv", false, Some(4)),
+                entry(volume_id, r"C:\Media\Stale.mkv", false, Some(5)),
+                entry(volume_id, r"C:\Docs\Notes.TXT", false, Some(6)),
+                entry(volume_id, r"C:\Docs\Plan.txt", false, None),
+            ])
+            .unwrap();
+        assert_folded_index_matches_files(&database);
+
+        assert!(database.delete_file_by_path(r"C:\Docs\Plan.txt").unwrap());
+        assert_folded_index_matches_files(&database);
+
+        assert_eq!(database.delete_files_under_path(r"C:\Media\Show").unwrap(), 3);
+        assert_folded_index_matches_files(&database);
+
+        assert_eq!(database.delete_files_by_mft_references(volume_id, &[4]).unwrap(), 1);
+        assert_folded_index_matches_files(&database);
+
+        let replacement = entry(volume_id, r"C:\Media\Renamed.mkv", false, Some(5));
+        assert_eq!(
+            database
+                .delete_stale_mft_paths(volume_id, std::slice::from_ref(&replacement))
+                .unwrap(),
+            1
+        );
+        assert_folded_index_matches_files(&database);
+        assert_eq!(lookup(&database, r"c:\media\stale.mkv"), None);
+
+        assert_eq!(database.delete_files_for_volume(volume_id).unwrap(), 1);
+        assert_eq!(folded_index_rows(&database), Vec::new());
+    }
+
+    #[test]
+    fn file_and_directory_moves_follow_the_new_paths() {
+        let (mut database, volume_id) = database_with_volume();
+        database
+            .insert_files_batch(&[
+                entry(volume_id, r"C:\Media\Show", true, Some(1)),
+                entry(volume_id, r"C:\Media\Show\One.mkv", false, Some(2)),
+                entry(volume_id, r"C:\Media\Show\Extras\Two.mkv", false, Some(3)),
+                entry(volume_id, r"C:\Media\Film.mkv", false, Some(4)),
+                entry(volume_id, r"C:\Media\Clip.mkv", false, Some(5)),
+            ])
+            .unwrap();
+
+        assert!(
+            database
+                .update_file_path(r"C:\Media\Film.mkv", r"C:\Media\Film.2020.mkv", "Film.2020.mkv")
+                .unwrap()
+        );
+        assert_folded_index_matches_files(&database);
+
+        assert!(
+            database
+                .reconcile_moved_file(r"C:\Media\Clip.mkv", r"C:\Media\CLIP.mkv", "CLIP.mkv", true, Some(5))
+                .unwrap()
+        );
+        assert_folded_index_matches_files(&database);
+        assert_eq!(
+            lookup(&database, r"c:\media\clip.mkv").as_deref(),
+            Some(r"C:\Media\CLIP.mkv")
+        );
+
+        assert_eq!(
+            database
+                .reconcile_moved_directory(r"C:\Media\Show", r"C:\Media\The Show", "The Show")
+                .unwrap(),
+            3
+        );
+        assert_folded_index_matches_files(&database);
+        assert_eq!(
+            lookup(&database, r"c:\media\the show\extras\two.mkv").as_deref(),
+            Some(r"C:\Media\The Show\Extras\Two.mkv")
+        );
+        assert_eq!(lookup(&database, r"c:\media\show\one.mkv"), None);
+
+        assert_eq!(
+            database
+                .rebase_files_under_path(r"C:\Media\The Show", r"C:\Media\SHOW", "SHOW")
+                .unwrap(),
+            3
+        );
+        assert_folded_index_matches_files(&database);
+    }
+
+    #[test]
+    fn lookup_scans_while_the_index_is_dropped_and_recreating_rebuilds_it() {
+        let (mut database, volume_id) = database_with_volume();
+        database
+            .insert_file(&entry(volume_id, r"C:\Media\Before.mkv", false, None))
+            .unwrap();
+        database.drop_secondary_file_indexes().unwrap();
+        database
+            .insert_files_batch(&[entry(volume_id, r"C:\Media\Ääni During.mkv", false, None)])
+            .unwrap();
+        assert!(database.delete_file_by_path(r"C:\Media\Before.mkv").unwrap());
+
+        assert_eq!(
+            lookup(&database, r"c:\media\ÄÄNI DURING.MKV").as_deref(),
+            Some(r"C:\Media\Ääni During.mkv")
+        );
+        assert_eq!(lookup(&database, r"c:\media\before.mkv"), None);
+
+        database.create_secondary_file_indexes().unwrap();
+        assert_folded_index_matches_files(&database);
+        assert_eq!(
+            lookup(&database, r"c:\media\ÄÄNI DURING.MKV").as_deref(),
+            Some(r"C:\Media\Ääni During.mkv")
+        );
+    }
+
+    #[test]
+    fn opening_a_database_without_the_table_builds_it() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("filefind.redb");
+        {
+            let database = Database::open(&path).unwrap();
+            let volume_id = database
+                .upsert_volume(&IndexedVolume::new("VOL1".into(), "C:".into(), VolumeType::Ntfs))
+                .unwrap();
+            database
+                .insert_file(&entry(volume_id, r"C:\Media\Clip.mkv", false, Some(7)))
+                .unwrap();
+            let write_transaction = database.inner().begin_write().unwrap();
+            assert!(
+                write_transaction
+                    .delete_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+                    .unwrap()
+            );
+            write_transaction.commit().unwrap();
+            assert_eq!(
+                database.missing_secondary_file_indexes().unwrap(),
+                vec![SECONDARY_FOLDED_PATH_INDEX_NAME]
+            );
+        }
+
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(reopened.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+        assert_folded_index_matches_files(&reopened);
+        assert_eq!(
+            lookup(&reopened, r"c:\media\clip.mkv").as_deref(),
+            Some(r"C:\Media\Clip.mkv")
+        );
+        assert_eq!(
+            reopened.get_path_by_mft_reference(1, 7).unwrap().as_deref(),
+            Some(r"C:\Media\Clip.mkv")
+        );
     }
 }
 

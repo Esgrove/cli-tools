@@ -2,6 +2,7 @@
 //!
 //! Handles storing and querying the file index using `ConcurrencyMode::MultiWriter`.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,9 +29,11 @@ pub(crate) use write_scope::DatabaseWriteSession;
 #[cfg(test)]
 use schema::unix_to_system_time;
 use schema::{
-    FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_BATCH_ID, META_NEXT_FILE_ID, META_NEXT_VOLUME_ID, META_TABLE,
-    PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE,
-    bump_index_revision_in_write, read_index_revision_in_read, secondary_indexes_active_in_write, system_time_to_unix,
+    FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_BATCH_ID, META_NEXT_FILE_ID,
+    META_NEXT_VOLUME_ID, META_SECONDARY_INDEXES_DROPPED, META_TABLE, PENDING_PATH_CHANGES_TABLE, StoredFile,
+    StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE, bump_index_revision_in_write,
+    fold_path_key, read_index_revision_in_read, remove_folded_paths, secondary_indexes_active_in_write,
+    system_time_to_unix, unique_stored_path_ignoring_case,
 };
 #[cfg(test)]
 use write_scope::is_unix_path_key;
@@ -458,6 +461,9 @@ impl Database {
                 if let Some(new_ref) = file.mft_reference {
                     mft_table.insert((file.volume_id, new_ref), file.full_path.as_str())?;
                 }
+                drop(mft_table);
+                let mut folded_table = write_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+                folded_table.insert(fold_path_key(&file.full_path).as_ref(), file.full_path.as_str())?;
             }
 
             meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
@@ -570,6 +576,7 @@ impl Database {
 
         let mut mft_removals: Vec<((i64, u64), &str)> = Vec::new();
         let mut mft_insertions: Vec<((i64, u64), &str)> = Vec::new();
+        let mut folded_insertions: Vec<(Cow<'_, str>, &str)> = Vec::new();
 
         {
             let mut meta_table = write_transaction.open_table(META_TABLE)?;
@@ -578,6 +585,7 @@ impl Database {
 
             for file in deduplicated {
                 let previous = files_table.get(file.full_path.as_str())?.map(|guard| guard.value());
+                let previous_is_absent = previous.is_none();
                 let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
 
                 files_table.insert(file.full_path.as_str(), StoredFile::from_entry(entry_id, file))?;
@@ -592,10 +600,21 @@ impl Database {
                     if let Some(new_ref) = file.mft_reference {
                         mft_insertions.push(((file.volume_id, new_ref), file.full_path.as_str()));
                     }
+                    if previous_is_absent {
+                        folded_insertions.push((fold_path_key(&file.full_path), file.full_path.as_str()));
+                    }
                 }
             }
 
             meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
+        }
+
+        if !folded_insertions.is_empty() {
+            folded_insertions.sort_unstable();
+            let mut folded_table = write_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+            for (folded_path, full_path) in folded_insertions {
+                folded_table.insert(folded_path.as_ref(), full_path)?;
+            }
         }
 
         if secondary_active && (!mft_removals.is_empty() || !mft_insertions.is_empty()) {
@@ -729,9 +748,10 @@ impl Database {
             .map(|guard| guard.value().into_entry(path.to_string())))
     }
 
-    /// Get the one entry whose path matches `path` when ASCII letter case is ignored.
+    /// Get the one entry whose path matches `path` when letter case is ignored.
     ///
     /// Windows paths are case-insensitive, so a tool can report a path spelled differently from the index.
+    /// The lookup reads the folded path index, and scans the files table only while a clean scan has it dropped.
     /// Returns nothing when several entries differ only by case.
     ///
     /// # Errors
@@ -742,18 +762,20 @@ impl Database {
             .begin_read()
             .context("Failed to begin case-insensitive file lookup")?;
         let files_table = read_transaction.open_table(FILES_TABLE)?;
-        let mut matched: Option<(String, StoredFile)> = None;
-        for row in files_table.iter()? {
-            let (key_guard, value_guard) = row?;
-            let key = key_guard.value();
-            if key.eq_ignore_ascii_case(path) {
-                if matched.is_some() {
-                    return Ok(None);
-                }
-                matched = Some((key.to_string(), value_guard.value()));
-            }
+        let secondary_dropped = read_transaction
+            .open_table(META_TABLE)?
+            .get(META_SECONDARY_INDEXES_DROPPED)?
+            .is_some_and(|guard| guard.value() != 0);
+        if secondary_dropped {
+            return write_scope::scan_for_path_ignoring_case(&files_table, path);
         }
-        Ok(matched.map(|(full_path, stored)| stored.into_entry(full_path)))
+        let folded_table = read_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+        let Some(stored_path) = unique_stored_path_ignoring_case(&folded_table, path)? else {
+            return Ok(None);
+        };
+        Ok(files_table
+            .get(stored_path.as_str())?
+            .map(|guard| guard.value().into_entry(stored_path)))
     }
 
     /// Delete a file entry by its path.
@@ -805,6 +827,11 @@ impl Database {
                         mft_table.remove((volume_id, *reference), full_path.as_str())?;
                     }
                 }
+                drop(mft_table);
+                remove_folded_paths(
+                    &write_transaction,
+                    to_delete.iter().map(|(full_path, _)| full_path.as_str()),
+                )?;
             }
         }
         let committed_revision = if count > 0 {
@@ -1002,6 +1029,11 @@ impl Database {
                 for (full_path, reference) in &to_delete {
                     mft_table.remove((volume_id, *reference), full_path.as_str())?;
                 }
+                drop(mft_table);
+                remove_folded_paths(
+                    &write_transaction,
+                    to_delete.iter().map(|(full_path, _)| full_path.as_str()),
+                )?;
             }
         }
 
@@ -1097,6 +1129,11 @@ impl Database {
                 for (full_path, reference) in &stale {
                     mft_table.remove((volume_id, *reference), full_path.as_str())?;
                 }
+                drop(mft_table);
+                remove_folded_paths(
+                    &write_transaction,
+                    stale.iter().map(|(full_path, _)| full_path.as_str()),
+                )?;
             }
         }
 
@@ -1713,6 +1750,15 @@ fn insert_files_until_error_in_tx(
     } else {
         None
     };
+    let mut folded_table = if secondary_active {
+        Some(
+            write_transaction
+                .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+                .map_err(|error| batch_tx_error(anyhow::Error::new(error)))?,
+        )
+    } else {
+        None
+    };
 
     let mut inserted = 0usize;
     let mut failure: Option<BatchInsertError> = None;
@@ -1765,6 +1811,15 @@ fn insert_files_until_error_in_tx(
                 });
                 break;
             }
+        }
+        if let Some(ref mut folded) = folded_table
+            && let Err(error) = folded.insert(fold_path_key(&file.full_path).as_ref(), file.full_path.as_str())
+        {
+            failure = Some(BatchInsertError {
+                failed_path: Some(file.full_path.clone()),
+                error: anyhow::Error::new(error),
+            });
+            break;
         }
         inserted += 1;
     }
