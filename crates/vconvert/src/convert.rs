@@ -15,11 +15,11 @@ mod subtitles;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cli_tools_common::TargetReservations;
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, DEFAULT_LOCK_TTL_SECS};
+use cli_tools_db::locks::{ActiveLockStore, DEFAULT_LOCK_TTL_SECS, OptionalAcquireOutcome, try_acquire_optional};
 use rayon::prelude::*;
 
 use crate::classification::database_output_conflict_with_mode;
@@ -361,20 +361,30 @@ impl<'a> VideoConvert<'a> {
             }
 
             // Acquire cross-tool active locks on input and output paths before starting work.
-            let _lock_guard = if let Some(store) = lock_store {
-                match store.try_acquire(
-                    &[file.file.path.clone(), file.output_path.clone()],
-                    batch.operation.as_str(),
-                ) {
-                    Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
-                    Ok(AcquireOutcome::AlreadyLocked(holder)) => {
-                        self.observer.file_locked(&file.file.path, &holder.tool, holder.pid);
-                        continue;
-                    }
-                    Err(_) => None,
+            let _lock_guard = match try_acquire_optional(
+                lock_store,
+                &[file.file.path.clone(), file.output_path.clone()],
+                batch.operation.as_str(),
+            ) {
+                Ok(OptionalAcquireOutcome::Disabled) => None,
+                Ok(OptionalAcquireOutcome::Acquired(guard)) => Some(guard),
+                Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
+                    self.observer.file_locked(&file.file.path, &holder.tool, holder.pid);
+                    continue;
                 }
-            } else {
-                None
+                Err(error) => {
+                    let position = FilePosition {
+                        index: *processed_count + 1,
+                        total: total_limit,
+                    };
+                    let result = ProcessResult::Failed {
+                        error: format!("Failed to acquire active lock: {error:#}"),
+                    };
+                    self.observer
+                        .file_finished(batch.operation, position, &file, &result, Duration::ZERO);
+                    stats.add_result(&result, Duration::ZERO);
+                    continue;
+                }
             };
 
             let claimed_owner = if claim_pending_rows && !self.options.dry_run {

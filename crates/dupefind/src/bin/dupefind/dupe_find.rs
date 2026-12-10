@@ -19,7 +19,7 @@ use rayon::iter::ParallelIterator;
 use walkdir::WalkDir;
 
 use cli_tools_common::{MoveResult, OverwritePolicy, PathChange, TargetReservations, print_error, print_yellow};
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
+use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, OptionalAcquireOutcome, try_acquire_optional};
 use cli_tools_dupefind::{
     DupeFileInfo, DuplicateGroup, DuplicateMatchOptions, filter_ignored_groups, find_duplicates,
     find_hash_only_duplicates, format_filename_with_highlight, group_matches_ignore,
@@ -426,14 +426,12 @@ impl DupeFind {
     }
 }
 
-/// Acquire an active cross-tool lock for moving `source` to `target`, skipping when held by another owner.
+/// Acquire an active cross-tool lock for moving `source` to `target`, skipping on contention or lock-store failure.
 fn acquire_move_lock(lock_store: Option<&ActiveLockStore>, source: &Path, target: &Path) -> MoveLockAttempt {
-    let Some(store) = lock_store else {
-        return MoveLockAttempt::Proceed(None);
-    };
-    match store.try_acquire(&[source.to_path_buf(), target.to_path_buf()], "move") {
-        Ok(AcquireOutcome::Acquired(guard)) => MoveLockAttempt::Proceed(Some(guard)),
-        Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+    match try_acquire_optional(lock_store, &[source.to_path_buf(), target.to_path_buf()], "move") {
+        Ok(OptionalAcquireOutcome::Disabled) => MoveLockAttempt::Proceed(None),
+        Ok(OptionalAcquireOutcome::Acquired(guard)) => MoveLockAttempt::Proceed(Some(guard)),
+        Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
             print_yellow!(
                 "Skipping locked file (held by {} pid {}): {}",
                 holder.tool,
@@ -442,7 +440,13 @@ fn acquire_move_lock(lock_store: Option<&ActiveLockStore>, source: &Path, target
             );
             MoveLockAttempt::Locked
         }
-        Err(_) => MoveLockAttempt::Proceed(None),
+        Err(error) => {
+            print_error!(
+                "Skipping {} because active lock could not be acquired: {error:#}",
+                source.display()
+            );
+            MoveLockAttempt::Locked
+        }
     }
 }
 
@@ -1361,5 +1365,40 @@ mod test_move_duplicates_in_trees {
         assert!(error.to_string().contains("Interrupted"), "{error}");
         assert_eq!(tree.snapshot(), before);
         assert!(!tree.exists("Duplicates"));
+    }
+
+    #[test]
+    fn move_lock_fails_closed_on_store_errors_while_honoring_disabled_and_acquired() {
+        let tree = TempTree::new();
+        let source = tree.file_with("a/Movie.mp4", "video");
+        let target = tree.join("Duplicates/Movie.mp4");
+        let db_path = tree.join("locks.redb");
+
+        assert!(matches!(
+            acquire_move_lock(None, &source, &target),
+            MoveLockAttempt::Proceed(None)
+        ));
+
+        let store = ActiveLockStore::open_at(db_path.clone(), "dupefind").unwrap();
+        assert!(matches!(
+            acquire_move_lock(Some(&store), &source, &target),
+            MoveLockAttempt::Proceed(Some(_))
+        ));
+
+        let other = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let busy = other.try_acquire(std::slice::from_ref(&source), "convert").unwrap();
+        assert!(matches!(
+            acquire_move_lock(Some(&store), &source, &target),
+            MoveLockAttempt::Locked
+        ));
+        drop(busy);
+
+        let failing = ActiveLockStore::open_at(db_path, "dupefind")
+            .unwrap()
+            .with_injected_acquire_failure("simulated redb write failure");
+        assert!(matches!(
+            acquire_move_lock(Some(&failing), &source, &target),
+            MoveLockAttempt::Locked
+        ));
     }
 }

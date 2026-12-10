@@ -16,6 +16,8 @@ path = "src/lib.rs"
 default = ["legacy-sqlite-import"]
 # Read-only one-time import from legacy SQLite `.db` files on first migration.
 legacy-sqlite-import = ["dep:rusqlite"]
+# Deterministic lock-failure injection for cross-crate tests.
+test-support = []
 
 [dependencies]
 anyhow = { workspace = true }

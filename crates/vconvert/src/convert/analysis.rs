@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_db::locks::{ActiveLockStore, OptionalAcquireOutcome, try_acquire_optional};
 use rayon::iter::Either;
 use rayon::prelude::*;
 
@@ -166,19 +166,30 @@ impl VideoConvert<'_> {
                             source_duration,
                         } = &reason
                     {
-                        let _lock_guard = if !self.options.dry_run
-                            && let Some(store) = lock_store
-                        {
-                            match store.try_acquire(&[file.path.clone(), target_path.clone()], "delete-duplicate") {
-                                Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
-                                Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+                        let _lock_guard = if self.options.dry_run {
+                            None
+                        } else {
+                            match try_acquire_optional(
+                                lock_store,
+                                &[file.path.clone(), target_path.clone()],
+                                "delete-duplicate",
+                            ) {
+                                Ok(OptionalAcquireOutcome::Disabled) => None,
+                                Ok(OptionalAcquireOutcome::Acquired(guard)) => Some(guard),
+                                Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
                                     self.observer.file_locked(&file.path, &holder.tool, holder.pid);
                                     continue;
                                 }
-                                Err(_) => None,
+                                Err(error) => {
+                                    let outcome = DuplicateOutcome::DeleteFailed {
+                                        error: format!("Failed to acquire active lock: {error:#}"),
+                                    };
+                                    analysis_stats.duplicate_delete_failed += 1;
+                                    duplicate_failures += 1;
+                                    self.observer.duplicate_handled(&file.path, target_path, &outcome);
+                                    continue;
+                                }
                             }
-                        } else {
-                            None
                         };
                         let outcome = self.delete_duplicate(&file.path, target_path, *source_duration);
                         if outcome.removes_source() {
@@ -419,11 +430,16 @@ mod test_duplicate_deletion_locks {
     #[derive(Default)]
     struct LockObserver {
         locked: Mutex<Vec<PathBuf>>,
+        duplicate_outcomes: Mutex<Vec<DuplicateOutcome>>,
     }
 
     impl ConvertObserver for LockObserver {
         fn file_locked(&self, path: &Path, _holder_tool: &str, _holder_pid: u32) {
             self.locked.lock().unwrap().push(path.to_path_buf());
+        }
+
+        fn duplicate_handled(&self, _source: &Path, _target: &Path, outcome: &DuplicateOutcome) {
+            self.duplicate_outcomes.lock().unwrap().push(outcome.clone());
         }
     }
 
@@ -464,5 +480,55 @@ mod test_duplicate_deletion_locks {
         assert!(source.is_file(), "locked duplicate source must not be deleted");
         assert!(output.is_file());
         assert_eq!(*observer.locked.lock().unwrap(), vec![source]);
+    }
+
+    #[test]
+    fn duplicate_deletion_fails_closed_when_lock_store_errors() {
+        let tree = TempTree::new();
+        let db_path = tree.join("cli-tools.redb");
+        let source = tree.file_with("Movie.mkv", b"source video bytes");
+        let output = tree.file_with("Movie.x265.mp4", b"hevc output bytes");
+        let database = Database::open_at(&db_path).expect("open db");
+        let failing_store = ActiveLockStore::open_at(db_path, "vconvert")
+            .expect("open lock store")
+            .with_injected_acquire_failure("simulated redb write failure");
+
+        let observer = LockObserver::default();
+        let options = ConvertOptions {
+            paths: vec![source.clone()],
+            extensions: vec!["mkv".to_string(), "mp4".to_string()],
+            delete_duplicates: true,
+            delete: true,
+            ..ConvertOptions::default()
+        };
+        let converter = VideoConvert::new(options, &observer);
+        let results = vec![AnalysisResult::Skip {
+            file: VideoFile::new_with_metadata(&source),
+            reason: SkipReason::OutputExists {
+                path: output.clone(),
+                source_duration: 120.0,
+            },
+        }];
+
+        let (_analysis, run_stats) = converter.collect_analysis_results(
+            results,
+            &database,
+            &AtomicBool::new(false),
+            Some(&failing_store),
+            1,
+            Instant::now(),
+        );
+
+        assert!(source.is_file(), "duplicate source must survive a lock store error");
+        assert!(output.is_file());
+        assert_eq!(run_stats.files_failed, 1);
+        let outcomes = observer.duplicate_outcomes.lock().unwrap().clone();
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [DuplicateOutcome::DeleteFailed { error }] if error.contains("Failed to acquire active lock")
+            ),
+            "expected lock failure instead of falling through to delete_duplicate: {outcomes:?}"
+        );
     }
 }
