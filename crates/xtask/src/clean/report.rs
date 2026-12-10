@@ -15,9 +15,11 @@ use super::executor::CleanSummary;
 use super::scanner::{ScanReport, ScannedTarget};
 use crate::ui::StylePalette;
 
-/// Write the scan breakdown, totals, free disk space, and warnings to `writer`.
+/// Write the scan breakdown, totals, free disk space, and dry-run threshold warnings to `writer`.
 ///
 /// In `--quiet` mode only warning lines are emitted, leaving output empty when all caches are within thresholds.
+/// Threshold warnings are omitted during active cleanup runs (`!options.dry_run`)
+/// so cleaning does not prompt the user to run `xtask clean` again.
 ///
 /// # Errors
 ///
@@ -40,16 +42,19 @@ pub fn write_scan_report(
         return Ok(());
     }
 
-    let project_entries: Vec<&ScannedTarget> = report
+    let mut project_entries: Vec<&ScannedTarget> = report
         .entries
         .iter()
         .filter(|entry| entry.target.scope == CleanTargetScope::Project)
         .collect();
-    let global_entries: Vec<&ScannedTarget> = report
+    sort_entries_by_size_desc(&mut project_entries);
+
+    let mut global_entries: Vec<&ScannedTarget> = report
         .entries
         .iter()
         .filter(|entry| entry.target.scope == CleanTargetScope::Global)
         .collect();
+    sort_entries_by_size_desc(&mut global_entries);
 
     let mut wrote_section = if project_entries.is_empty() {
         false
@@ -58,6 +63,7 @@ pub fn write_scan_report(
             writer,
             "Project build directories:",
             &project_entries,
+            options.days,
             palette,
             display_root,
         )?;
@@ -67,7 +73,14 @@ pub fn write_scan_report(
         if wrote_section {
             writeln!(writer)?;
         }
-        write_section(writer, "Global caches:", &global_entries, palette, display_root)?;
+        write_section(
+            writer,
+            "Global caches:",
+            &global_entries,
+            options.days,
+            palette,
+            display_root,
+        )?;
         wrote_section = true;
     }
 
@@ -167,6 +180,16 @@ pub fn format_skip_reason(reason: &SkipReason) -> String {
     }
 }
 
+/// Format a per-target age filter threshold (`0` means all ages).
+#[must_use]
+pub(super) fn format_age_filter(days: u64) -> String {
+    match days {
+        0 => "all ages".to_owned(),
+        1 => "older than 1 day".to_owned(),
+        days => format!("older than {days} days"),
+    }
+}
+
 /// Write the verbose skipped-targets list.
 fn write_skipped_section(
     writer: &mut impl Write,
@@ -220,6 +243,10 @@ fn write_totals_and_warnings(
         writeln!(writer, "{}", palette.info.apply_to(summary_line))?;
     }
 
+    let filter_summary = format_filter_summary(options.days, options.min_size);
+    let filter_style = if options.days == 0 { &palette.slow } else { &palette.dim };
+    writeln!(writer, "{}", filter_style.apply_to(filter_summary))?;
+
     if let Some(free_space) = disk_space_for_report(report, display_root) {
         writeln!(
             writer,
@@ -232,14 +259,13 @@ fn write_totals_and_warnings(
 
     if options.dry_run {
         writeln!(writer, "{}", palette.dry.apply_to("Dry run: no files were deleted."))?;
-    }
-
-    for warning in &report.warnings {
-        writeln!(
-            writer,
-            "{}",
-            palette.skip.apply_to(format!("Warning: {}", warning.message))
-        )?;
+        for warning in &report.warnings {
+            writeln!(
+                writer,
+                "{}",
+                palette.skip.apply_to(format!("Warning: {}", warning.message))
+            )?;
+        }
     }
 
     Ok(())
@@ -250,6 +276,7 @@ fn write_section(
     writer: &mut impl Write,
     heading: &str,
     entries: &[&ScannedTarget],
+    default_days: u64,
     palette: &StylePalette,
     display_root: Option<&Path>,
 ) -> io::Result<()> {
@@ -263,10 +290,17 @@ fn write_section(
 
     for (entry, size_text) in entries.iter().zip(&formatted_sizes) {
         let display_path = format_display_path(&entry.target.path, display_root);
-        let partial_note = if entry.reclaimable_bytes < entry.total_bytes {
-            format!(" (of {})", format_size(entry.total_bytes))
-        } else {
+        let mut notes = Vec::new();
+        if entry.reclaimable_bytes < entry.total_bytes {
+            notes.push(format!("of {}", format_size(entry.total_bytes)));
+        }
+        if entry.target.days != default_days {
+            notes.push(format_age_filter(entry.target.days));
+        }
+        let note_text = if notes.is_empty() {
             String::new()
+        } else {
+            format!(" ({})", notes.join(", "))
         };
         writeln!(
             writer,
@@ -274,10 +308,35 @@ fn write_section(
             size_text,
             entry.target.label,
             palette.dim.apply_to(display_path),
-            palette.dim.apply_to(partial_note)
+            palette.dim.apply_to(note_text)
         )?;
     }
     Ok(())
+}
+
+/// Sort report entries by reclaimable size descending, then total size descending, then path ascending.
+fn sort_entries_by_size_desc(entries: &mut [&ScannedTarget]) {
+    entries.sort_by(|left, right| {
+        right
+            .reclaimable_bytes
+            .cmp(&left.reclaimable_bytes)
+            .then_with(|| right.total_bytes.cmp(&left.total_bytes))
+            .then_with(|| left.target.path.cmp(&right.target.path))
+    });
+}
+
+/// Format the active age and minimum-size filter summary line.
+fn format_filter_summary(days: u64, min_size: u64) -> String {
+    let age_text = if days == 0 {
+        "none (all files)".to_owned()
+    } else {
+        format_age_filter(days)
+    };
+    if min_size > 0 {
+        format!("Age filter: {age_text}, min size: {}", format_size(min_size))
+    } else {
+        format!("Age filter: {age_text}")
+    }
 }
 
 /// Format `path` relative to `display_root`, with a leading `~` under home, or with forward slashes.
@@ -412,6 +471,145 @@ mod test_report {
         assert!(output.contains("modified within the last 7 days"), "{output}");
         assert!(output.contains("Dry run: no files were deleted."), "{output}");
         assert!(output.contains("Warning: Reclaimable cache size"), "{output}");
+    }
+
+    #[test]
+    fn active_clean_omits_threshold_warnings() {
+        let report = sample_report();
+        let options = CleanOptions::resolve(
+            &CliCleanOverrides {
+                dry_run: false,
+                ..CliCleanOverrides::default()
+            },
+            None,
+            &UserCleanConfig::default(),
+            None,
+            "macos",
+            false,
+        )
+        .unwrap();
+        let palette = StylePalette::new(false);
+        let mut buffer = Vec::new();
+        write_scan_report(&mut buffer, &report, &options, &palette, Some(Path::new("/work"))).unwrap();
+        let output = String::from_utf8(buffer).unwrap();
+
+        assert!(output.contains("Project build directories:"), "{output}");
+        assert!(output.contains("Reclaimable:"), "{output}");
+        assert!(output.contains("Age filter: none (all files)"), "{output}");
+        assert!(output.contains("older than 7 days"), "{output}");
+        assert!(!output.contains("Dry run:"), "{output}");
+        assert!(!output.contains("Warning:"), "{output}");
+    }
+
+    #[test]
+    fn renders_configured_age_and_min_size_filters() {
+        let report = sample_report();
+        let options = CleanOptions::resolve(
+            &CliCleanOverrides {
+                dry_run: true,
+                days: Some(7),
+                min_size: Some(1024 * 1024),
+                ..CliCleanOverrides::default()
+            },
+            None,
+            &UserCleanConfig::default(),
+            None,
+            "macos",
+            false,
+        )
+        .unwrap();
+        let palette = StylePalette::new(false);
+        let mut buffer = Vec::new();
+        write_scan_report(&mut buffer, &report, &options, &palette, Some(Path::new("/work"))).unwrap();
+        let output = String::from_utf8(buffer).unwrap();
+
+        assert!(
+            output.contains("Age filter: older than 7 days, min size: 1.00 MB"),
+            "{output}"
+        );
+        assert!(output.contains("demo/target (all ages)"), "{output}");
+        assert!(output.contains("/caches/go-build (of 4.77 MB)"), "{output}");
+    }
+
+    #[test]
+    fn sorts_each_group_by_reclaimable_size_descending() {
+        let make_entry = |id: &str, label: &str, scope: CleanTargetScope, bytes: u64, total: u64| ScannedTarget {
+            target: CleanTarget {
+                id: id.to_owned(),
+                alias: None,
+                label: label.to_owned(),
+                category: CleanTargetCategory::Custom,
+                scope,
+                path: PathBuf::from(format!("/work/{id}")),
+                project_root: None,
+                granularity: CleanGranularity::Whole,
+                days: 0,
+                keep_empty_dir: false,
+            },
+            total_bytes: total,
+            reclaimable_bytes: bytes,
+            total_files: 1,
+            reclaimable_files: 1,
+            newest_modified: None,
+            reclaimable_entries: Vec::new(),
+            actionable: true,
+            skip_reason: None,
+        };
+
+        let report = ScanReport {
+            entries: vec![
+                make_entry("proj-small", "Small Project", CleanTargetScope::Project, 1000, 1000),
+                make_entry("glob-small", "Small Global", CleanTargetScope::Global, 500, 500),
+                make_entry("proj-large", "Large Project", CleanTargetScope::Project, 5000, 5000),
+                make_entry(
+                    "glob-tie-small-total",
+                    "Tie Small Total",
+                    CleanTargetScope::Global,
+                    2000,
+                    2000,
+                ),
+                make_entry(
+                    "glob-tie-large-total",
+                    "Tie Large Total",
+                    CleanTargetScope::Global,
+                    2000,
+                    9000,
+                ),
+                make_entry("glob-largest", "Largest Global", CleanTargetScope::Global, 8000, 8000),
+            ],
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+            total_bytes: 25_500,
+            reclaimable_bytes: 18_500,
+        };
+        let options = CleanOptions::resolve(
+            &CliCleanOverrides {
+                dry_run: true,
+                ..CliCleanOverrides::default()
+            },
+            None,
+            &UserCleanConfig::default(),
+            None,
+            "macos",
+            false,
+        )
+        .unwrap();
+        let mut buffer = Vec::new();
+        write_scan_report(&mut buffer, &report, &options, &StylePalette::new(false), None).unwrap();
+        let output = String::from_utf8(buffer).unwrap();
+
+        let proj_large = output.find("Large Project").unwrap();
+        let proj_small = output.find("Small Project").unwrap();
+        assert!(proj_large < proj_small, "{output}");
+
+        let glob_largest = output.find("Largest Global").unwrap();
+        let glob_tie_large = output.find("Tie Large Total").unwrap();
+        let glob_tie_small = output.find("Tie Small Total").unwrap();
+        let glob_small = output.find("Small Global").unwrap();
+        assert!(
+            glob_largest < glob_tie_large && glob_tie_large < glob_tie_small && glob_tie_small < glob_small,
+            "{output}"
+        );
     }
 
     #[test]

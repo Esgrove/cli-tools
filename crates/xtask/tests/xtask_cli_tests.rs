@@ -1016,7 +1016,7 @@ fn clean_refuses_non_tty_without_force_and_deletes_with_force() {
     assert!(stderr.contains("--force"), "{stderr}");
     assert!(tree.join("target/debug/artifact.bin").exists());
 
-    let cleaned = run_xtask_clean(tree.path(), "", &["-p", "-f"]);
+    let cleaned = run_xtask_clean(tree.path(), "", &["-p", "-f", "-w", "1KB"]);
     let text = stdout(&cleaned);
     assert!(
         cleaned.status.success(),
@@ -1024,6 +1024,10 @@ fn clean_refuses_non_tty_without_force_and_deletes_with_force() {
         String::from_utf8_lossy(&cleaned.stderr)
     );
     assert!(text.contains("Freed"), "{text}");
+    assert!(
+        !text.contains("Warning:"),
+        "active cleanup must not emit redundant threshold warnings:\n{text}"
+    );
     assert!(!tree.join("target").exists());
 }
 
