@@ -456,6 +456,112 @@ fn opt_in_duplicate_deletion_accepts_a_closely_matching_duration_and_refuses_tru
     );
 }
 
+#[test]
+fn truncated_video_stream_with_full_length_audio_keeps_source_across_all_disposal_paths() {
+    let probe = r#"#!/bin/sh
+for argument; do last="$argument"; done
+[ -s "$last" ] || { echo "empty or missing file" >&2; exit 1; }
+codec=h264; /usr/bin/grep -q hevc "$last" && codec=hevc
+container_duration=$(/usr/bin/awk -F= '/^duration=/ {print $2; exit}' "$last")
+video_duration=$(/usr/bin/awk -F= '/^video_duration=/ {print $2; exit}' "$last")
+case "$*" in
+    *packet=pts_time*)
+        /usr/bin/awk '/^packet=/ {sub(/^packet=/, ""); print}' "$last"
+        exit 0;;
+    *stream=index*)
+        echo "1"
+        exit 0;;
+    *stream=duration:stream_tags=DURATION*)
+        if [ -n "$video_duration" ]; then
+            echo "duration=$video_duration"
+        else
+            echo "duration=N/A"
+        fi
+        exit 0;;
+esac
+echo "codec_name=$codec"; echo "width=1920"; echo "height=1080"; echo "r_frame_rate=24/1"; echo "pix_fmt=yuv420p"
+echo "bit_rate=99000000"
+echo "duration=${container_duration:-3600.0}"
+"#;
+    let truncated_ffmpeg = r#"#!/bin/sh
+for argument; do last="$argument"; done
+printf 'hevc\nduration=3600.0\nvideo_duration=600.0\n' > "$last"
+"#;
+
+    // 1. Duplicate deletion: full-length audio (3600s container) with 600s video must keep original.
+    let dup_sandbox = Sandbox::new(truncated_ffmpeg);
+    dup_sandbox.write_script("ffprobe", probe);
+    let dup_source = dup_sandbox.videos().join("Feature.mkv");
+    let dup_target = dup_sandbox.videos().join("Feature.x265.mp4");
+    fs::write(&dup_source, b"h264\nduration=3600.0\nvideo_duration=3600.0\n").unwrap();
+    fs::write(&dup_target, b"hevc\nduration=3600.0\nvideo_duration=600.0\n").unwrap();
+    dup_sandbox.run(&["--delete-duplicates", "--delete"]);
+    assert!(
+        dup_source.exists(),
+        "duplicate with truncated video stream must not delete original"
+    );
+
+    // 2. Conversion: ffmpeg output has 3600s container duration but only 600s video stream.
+    let conv_sandbox = Sandbox::new(truncated_ffmpeg);
+    conv_sandbox.write_script("ffprobe", probe);
+    let conv_source = conv_sandbox.videos().join("Episode.mkv");
+    fs::write(
+        &conv_source,
+        b"h264 source payload long enough to be larger than output\nduration=3600.0\nvideo_duration=3600.0\n",
+    )
+    .unwrap();
+    conv_sandbox.run(&["--delete"]);
+    assert!(
+        conv_source.exists(),
+        "conversion output with truncated video stream must not delete original"
+    );
+
+    // 3. Remux: HEVC MKV remuxed to MP4 with truncated video stream must keep original.
+    let remux_sandbox = Sandbox::new(truncated_ffmpeg);
+    remux_sandbox.write_script("ffprobe", probe);
+    let remux_source = remux_sandbox.videos().join("Remux.x265.mkv");
+    fs::write(&remux_source, b"hevc\nduration=3600.0\nvideo_duration=3600.0\n").unwrap();
+    remux_sandbox.run(&["--delete"]);
+    assert!(
+        remux_source.exists(),
+        "remux output with truncated video stream must not delete original"
+    );
+
+    // 4. Subtitle mux (movie mode): output with truncated video stream must keep original and sidecar.
+    let mux_sandbox = Sandbox::new(truncated_ffmpeg);
+    mux_sandbox.write_script("ffprobe", probe);
+    let mux_source = mux_sandbox.videos().join("Film.x265.mkv");
+    let mux_sub = mux_sandbox.videos().join("Film.x265.English.srt");
+    fs::write(&mux_source, b"hevc\nduration=3600.0\nvideo_duration=3600.0\n").unwrap();
+    fs::write(&mux_sub, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+    mux_sandbox.run(&["--movie", "--delete"]);
+    assert!(
+        mux_source.exists(),
+        "mux output with truncated video stream must keep original"
+    );
+    assert!(
+        mux_sub.exists(),
+        "mux output with truncated video stream must keep sidecar"
+    );
+
+    // 5. Complete control + packet-timing fallback when stream duration is N/A.
+    let complete_ffmpeg = r#"#!/bin/sh
+for argument; do last="$argument"; done
+printf 'hevc\nduration=3600.0\npacket=pts_time=0.0|dts_time=0.0|duration_time=0.04\npacket=pts_time=3599.96|dts_time=3599.96|duration_time=0.04\n' > "$last"
+"#;
+    let ok_sandbox = Sandbox::new(complete_ffmpeg);
+    ok_sandbox.write_script("ffprobe", probe);
+    let ok_source = ok_sandbox.videos().join("Complete.x265.mkv");
+    let ok_output = ok_sandbox.videos().join("Complete.x265.mp4");
+    fs::write(&ok_source, b"hevc\nduration=3600.0\nvideo_duration=3600.0\n").unwrap();
+    ok_sandbox.run(&["--delete"]);
+    assert!(
+        !ok_source.exists(),
+        "complete video timeline should allow source disposal"
+    );
+    assert!(ok_output.exists());
+}
+
 /// Sends SIGINT with `kill`, which has no Windows counterpart for a child process.
 #[cfg(unix)]
 #[test]

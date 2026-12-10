@@ -13,13 +13,13 @@ use tempfile::TempPath;
 use super::VideoConvert;
 use crate::ffmpeg::{
     ConversionOptions, build_conversion_command, build_movie_mux_command, build_remux_command, check_output_duration,
-    probe_video_info, register_staged_path, run_command_isolated, unregister_staged_path, validate_audio_preserved,
-    validate_movie_subtitles, validate_mux_output,
+    probe_video_info, probe_video_stream_duration, register_staged_path, run_command_isolated, unregister_staged_path,
+    validate_audio_preserved, validate_movie_subtitles, validate_mux_output,
 };
 use crate::observer::{FilePosition, Operation, Retry};
 use crate::options::ResolvedEncoder;
 use crate::stats::ConversionStats;
-use crate::types::{ProcessResult, ProcessableFile, VideoInfo};
+use crate::types::{ProcessResult, ProcessableFile, SubtitleFile, VideoInfo};
 
 /// Maximum relative duration loss allowed for a conversion output before rejecting it.
 const MIN_DURATION_RATIO: f64 = 0.98;
@@ -219,27 +219,8 @@ impl VideoConvert<'_> {
             Err(error) => return (failed(error), None),
         };
 
-        // Validate output duration (require within 2% or 0.5s for tiny clips).
-        if let Err(error) = check_output_duration(
-            info.duration,
-            output_info.duration,
-            MIN_DURATION_RATIO,
-            MIN_DURATION_ALLOWANCE_SECS,
-        ) {
-            return (failed(error.to_string()), None);
-        }
-
-        if let Err(error) = validate_audio_preserved(input, staged.path()) {
-            return (
-                failed(format!("Conversion output failed audio validation: {error:#}")),
-                None,
-            );
-        }
-
-        if file.movie_mode
-            && let Err(error) = validate_movie_subtitles(input, staged.path(), subtitle_files)
-        {
-            return (failed(error.to_string()), None);
+        if let Err(error) = validate_converted_output(input, staged.path(), file.movie_mode, subtitle_files) {
+            return (failed(error), None);
         }
         if let Err(error) = self.publish_output(staged, input, output, false) {
             return (failed(error.to_string()), None);
@@ -476,6 +457,32 @@ impl VideoConvert<'_> {
         }
         Ok(reconverted_info)
     }
+}
+
+/// Validate primary video stream duration, audio preservation, and movie-mode subtitles for a converted output.
+fn validate_converted_output(
+    input: &Path,
+    output: &Path,
+    movie_mode: bool,
+    subtitle_files: &[SubtitleFile],
+) -> Result<(), String> {
+    let input_video_duration = probe_video_stream_duration(input)
+        .map_err(|error| format!("Failed to verify original video stream duration: {error:#}"))?;
+    let output_video_duration = probe_video_stream_duration(output)
+        .map_err(|error| format!("Failed to verify converted video stream duration: {error:#}"))?;
+    check_output_duration(
+        input_video_duration,
+        output_video_duration,
+        MIN_DURATION_RATIO,
+        MIN_DURATION_ALLOWANCE_SECS,
+    )
+    .map_err(|error| error.to_string())?;
+    validate_audio_preserved(input, output)
+        .map_err(|error| format!("Conversion output failed audio validation: {error:#}"))?;
+    if movie_mode {
+        validate_movie_subtitles(input, output, subtitle_files).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Reserve a hidden sibling with the final extension so ffmpeg selects the right container.

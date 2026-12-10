@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use super::VideoConvert;
-use crate::ffmpeg::{probe_video_info, validate_audio_preserved};
+use crate::ffmpeg::{probe_video_info, probe_video_stream_duration, validate_audio_preserved};
 use crate::helpers::{duration_difference_ratio, format_duplicate_duration_match};
 
 /// Largest duration difference, relative to the source duration, for the output to count as a duplicate.
@@ -46,7 +46,7 @@ impl DuplicateOutcome {
 impl VideoConvert<'_> {
     /// Delete a source file whose converted output already exists,
     /// after checking that the output really is a converted copy of it.
-    pub(super) fn delete_duplicate(&self, source: &Path, target: &Path, source_duration: f64) -> DuplicateOutcome {
+    pub(super) fn delete_duplicate(&self, source: &Path, target: &Path, _source_duration: f64) -> DuplicateOutcome {
         if cli_tools_common::paths_refer_to_same_file(source, target) {
             return DuplicateOutcome::RefusedSameFile;
         }
@@ -63,11 +63,28 @@ impl VideoConvert<'_> {
             return DuplicateOutcome::RefusedNotTargetCodec;
         }
 
-        let difference_ratio = duration_difference_ratio(source_duration, target_info.duration);
+        let source_video_duration = match probe_video_stream_duration(source) {
+            Ok(duration) => duration,
+            Err(error) => {
+                return DuplicateOutcome::ProbeFailed {
+                    error: error.to_string(),
+                };
+            }
+        };
+        let target_video_duration = match probe_video_stream_duration(target) {
+            Ok(duration) => duration,
+            Err(error) => {
+                return DuplicateOutcome::ProbeFailed {
+                    error: error.to_string(),
+                };
+            }
+        };
+
+        let difference_ratio = duration_difference_ratio(source_video_duration, target_video_duration);
         if difference_ratio > MAX_DUPLICATE_DURATION_DIFFERENCE {
             return DuplicateOutcome::DurationMismatch {
-                source_duration,
-                target_duration: target_info.duration,
+                source_duration: source_video_duration,
+                target_duration: target_video_duration,
                 difference_ratio,
             };
         }
@@ -78,7 +95,7 @@ impl VideoConvert<'_> {
             };
         }
 
-        let duration_message = format_duplicate_duration_match(source_duration, target_info.duration);
+        let duration_message = format_duplicate_duration_match(source_video_duration, target_video_duration);
         if self.options.dry_run {
             DuplicateOutcome::WouldDelete { duration_message }
         } else if let Err(error) = self.delete_file(source) {
