@@ -364,3 +364,56 @@ fn partial_chain_failure_reconciles_completed_move_and_preserved_recovery_path()
     assert_eq!(first_entry.size, 11);
     assert_eq!(recovery_entry.size, 19);
 }
+
+#[test]
+fn draining_flipdate_swap_after_daemon_already_observed_it_preserves_swapped_metadata() {
+    let tree = TempTree::new();
+    let first = tree.file_with("media/2023.05.12.jpg", "short first");
+    let second = tree.file_with("media/2023.12.05.jpg", "much longer second!");
+    let db_path = tree.join("filefind.redb");
+    let index = IndexFixture::create(&db_path, &tree.join("media"), &[first.clone(), second.clone()]);
+
+    let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
+    assert!(output.status.success(), "{output:?}");
+
+    // Simulate the daemon observing the swap on disk before the queued batch drains.
+    let database = Database::open(&db_path).expect("open index db");
+    let volume_id = database.get_all_volumes().unwrap()[0].id.unwrap();
+    let mut observed_first = filefind_common::FileEntry::new(
+        volume_id,
+        "2023.05.12.jpg".to_string(),
+        first.to_string_lossy().into_owned(),
+        false,
+    );
+    observed_first.size = 19;
+    let mut observed_second = filefind_common::FileEntry::new(
+        volume_id,
+        "2023.12.05.jpg".to_string(),
+        second.to_string_lossy().into_owned(),
+        false,
+    );
+    observed_second.size = 11;
+    database.insert_file(&observed_first).unwrap();
+    database.insert_file(&observed_second).unwrap();
+    drop(database);
+
+    // Draining the pending queue must preserve the already-observed swapped sizes.
+    assert_eq!(index.indexed_paths(), vec!["2023.05.12.jpg", "2023.12.05.jpg"]);
+    let database = Database::open(&db_path).expect("open index db");
+    assert_eq!(
+        database
+            .get_file_by_path(&first.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .size,
+        19
+    );
+    assert_eq!(
+        database
+            .get_file_by_path(&second.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .size,
+        11
+    );
+}

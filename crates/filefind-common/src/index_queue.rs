@@ -759,3 +759,346 @@ mod test_pre_migration_queue {
         );
     }
 }
+
+#[cfg(test)]
+mod test_simultaneous_replay_preservation {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::database::SimultaneousFileMove;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    struct ReplayIndex {
+        temp: TempDir,
+        config: UserConfig,
+        volume_id: i64,
+    }
+
+    impl ReplayIndex {
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            fs::create_dir_all(temp.path().join("indexed")).unwrap();
+            fs::create_dir_all(temp.path().join("outside")).unwrap();
+            let mut config = UserConfig::default();
+            config.daemon.database_path = Some(temp.path().join("filefind.redb"));
+            config.daemon.paths = vec![temp.path().join("indexed").to_string_lossy().to_string()];
+            let database = Database::open(&config.database_path()).unwrap();
+            let volume_id = database
+                .upsert_volume(&IndexedVolume::new(
+                    "REPLAY".into(),
+                    temp.path().to_string_lossy().to_string(),
+                    VolumeType::Local,
+                ))
+                .unwrap();
+            drop(database);
+            Self {
+                temp,
+                config,
+                volume_id,
+            }
+        }
+
+        fn database(&self) -> Database {
+            Database::open(&self.config.database_path()).unwrap()
+        }
+
+        fn indexed_path(&self, name: &str) -> PathBuf {
+            self.temp.path().join("indexed").join(name)
+        }
+
+        fn outside_path(&self, name: &str) -> PathBuf {
+            self.temp.path().join("outside").join(name)
+        }
+
+        fn insert_entry(&self, path: &Path, size: u64, mft_reference: Option<u64>) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let full_path = path.to_string_lossy().into_owned();
+            let mut entry = FileEntry::new(self.volume_id, name, full_path, false);
+            entry.size = size;
+            entry.mft_reference = mft_reference;
+            self.database().insert_file(&entry).unwrap();
+        }
+
+        fn updater(&self) -> IndexUpdater {
+            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+        }
+    }
+
+    #[test]
+    fn first_drain_of_already_observed_single_rename_preserves_destination_and_revision() {
+        let index = ReplayIndex::new();
+        let old_path = index.indexed_path("a.txt");
+        let new_path = index.indexed_path("b.txt");
+
+        enqueue(&index.database(), &[PathChange::moved_file(&old_path, &new_path)], true).unwrap();
+        // Daemon already observed A -> B before the queue drained.
+        index.insert_entry(&new_path, 42, Some(100));
+        let revision_before = index.database().index_revision().unwrap();
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert_eq!(drain.report.not_indexed, 1);
+        assert_eq!(pending_count(&index.database()).unwrap(), 0);
+        let row = index
+            .database()
+            .get_file_by_path(&new_path.to_string_lossy())
+            .unwrap()
+            .expect("already-observed destination row must survive");
+        assert_eq!(row.size, 42);
+        assert_eq!(row.mft_reference, Some(100));
+        assert_eq!(index.database().index_revision().unwrap(), revision_before);
+    }
+
+    #[test]
+    fn scope_boundary_simultaneous_moves_remove_outgoing_and_preserve_observed_incoming() {
+        let index = ReplayIndex::new();
+        let outgoing_src = index.indexed_path("out.txt");
+        let outgoing_dst = index.outside_path("out.txt");
+        let incoming_src = index.outside_path("in.txt");
+        let incoming_dst = index.indexed_path("in.txt");
+
+        index.insert_entry(&outgoing_src, 10, Some(1));
+        // Incoming destination already observed by daemon.
+        index.insert_entry(&incoming_dst, 20, Some(2));
+
+        enqueue(
+            &index.database(),
+            &[
+                PathChange::moved_file(&outgoing_src, &outgoing_dst),
+                PathChange::moved_file(&incoming_src, &incoming_dst),
+            ],
+            true,
+        )
+        .unwrap();
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert_eq!(drain.report.removed, 1);
+        assert_eq!(drain.report.not_indexed, 1);
+        assert!(
+            index
+                .database()
+                .get_file_by_path(&outgoing_src.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        let kept = index
+            .database()
+            .get_file_by_path(&incoming_dst.to_string_lossy())
+            .unwrap()
+            .expect("already-observed incoming destination must survive");
+        assert_eq!(kept.size, 20);
+    }
+
+    #[test]
+    fn partially_and_fully_observed_chains_preserve_exact_metadata() {
+        // Partially observed A -> B -> C where B -> C was already observed (DB has A and C).
+        let partial = ReplayIndex::new();
+        let a = partial.indexed_path("a.txt");
+        let b = partial.indexed_path("b.txt");
+        let c = partial.indexed_path("c.txt");
+        partial.insert_entry(&a, 11, Some(11));
+        partial.insert_entry(&c, 22, Some(22));
+        enqueue(
+            &partial.database(),
+            &[PathChange::moved_file(&a, &b), PathChange::moved_file(&b, &c)],
+            true,
+        )
+        .unwrap();
+
+        let drain = drain_pending(&partial.updater());
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert!(
+            partial
+                .database()
+                .get_file_by_path(&a.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            partial
+                .database()
+                .get_file_by_path(&b.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            11
+        );
+        assert_eq!(
+            partial
+                .database()
+                .get_file_by_path(&c.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            22
+        );
+
+        // Fully observed A -> B -> C (DB already has B=11 and C=22, A absent).
+        let full = ReplayIndex::new();
+        let a2 = full.indexed_path("a.txt");
+        let b2 = full.indexed_path("b.txt");
+        let c2 = full.indexed_path("c.txt");
+        full.insert_entry(&b2, 11, Some(11));
+        full.insert_entry(&c2, 22, Some(22));
+        let rev_before = full.database().index_revision().unwrap();
+        enqueue(
+            &full.database(),
+            &[PathChange::moved_file(&a2, &b2), PathChange::moved_file(&b2, &c2)],
+            true,
+        )
+        .unwrap();
+
+        let drain2 = drain_pending(&full.updater());
+        assert_eq!(drain2.report.errors, Vec::<String>::new());
+        assert_eq!(
+            full.database()
+                .get_file_by_path(&b2.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            11
+        );
+        assert_eq!(
+            full.database()
+                .get_file_by_path(&c2.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            22
+        );
+        assert_eq!(full.database().index_revision().unwrap(), rev_before);
+    }
+
+    #[test]
+    fn already_observed_swap_preserves_metadata_via_mft_and_via_disk_metadata() {
+        // 1. Portable MFT-reference check at database layer.
+        let index = ReplayIndex::new();
+        let first = index.indexed_path("first.txt");
+        let second = index.indexed_path("second.txt");
+        // Already swapped in DB: first holds mft 20 (size 200), second holds mft 10 (size 100).
+        index.insert_entry(&first, 200, Some(20));
+        index.insert_entry(&second, 100, Some(10));
+        let rev_before = index.database().index_revision().unwrap();
+
+        let counts = index
+            .database()
+            .reconcile_simultaneous_file_moves(&[
+                SimultaneousFileMove {
+                    old_path: first.to_string_lossy().into_owned(),
+                    new_path: Some(second.to_string_lossy().into_owned()),
+                    new_name: "second.txt".to_string(),
+                    mft_reference: Some(10),
+                },
+                SimultaneousFileMove {
+                    old_path: second.to_string_lossy().into_owned(),
+                    new_path: Some(first.to_string_lossy().into_owned()),
+                    new_name: "first.txt".to_string(),
+                    mft_reference: Some(20),
+                },
+            ])
+            .unwrap();
+        assert_eq!(counts.moved, 0);
+        assert_eq!(counts.not_indexed, 2);
+        assert_eq!(index.database().index_revision().unwrap(), rev_before);
+        assert_eq!(
+            index
+                .database()
+                .get_file_by_path(&first.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            200
+        );
+        assert_eq!(
+            index
+                .database()
+                .get_file_by_path(&second.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            100
+        );
+
+        // 2. Non-NTFS disk-metadata check through queue drain (mft_reference = None).
+        let disk_index = ReplayIndex::new();
+        let a = disk_index.indexed_path("a.txt");
+        let b = disk_index.indexed_path("b.txt");
+        fs::write(&a, b"longer swapped file").unwrap();
+        fs::write(&b, b"short").unwrap();
+        disk_index.insert_entry(&a, 19, None);
+        disk_index.insert_entry(&b, 5, None);
+        enqueue(
+            &disk_index.database(),
+            &[PathChange::moved_file(&a, &b), PathChange::moved_file(&b, &a)],
+            true,
+        )
+        .unwrap();
+
+        let drain = drain_pending(&disk_index.updater());
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert_eq!(
+            disk_index
+                .database()
+                .get_file_by_path(&a.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            19
+        );
+        assert_eq!(
+            disk_index
+                .database()
+                .get_file_by_path(&b.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            5
+        );
+    }
+
+    #[test]
+    fn legacy_queued_batch_drains_in_order_before_newer_batch() {
+        let index = ReplayIndex::new();
+        let a = index.indexed_path("a.txt");
+        let b = index.indexed_path("b.txt");
+        let c = index.indexed_path("c.txt");
+        index.insert_entry(&a, 77, None);
+
+        // Enqueue an older simultaneous batch (A -> B), then a newer batch (B -> C).
+        enqueue(&index.database(), &[PathChange::moved_file(&a, &b)], true).unwrap();
+        enqueue(&index.database(), &[PathChange::moved_file(&b, &c)], false).unwrap();
+
+        let drain = drain_pending(&index.updater());
+        assert_eq!(drain.batches, 2);
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert!(
+            index
+                .database()
+                .get_file_by_path(&a.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            index
+                .database()
+                .get_file_by_path(&b.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            index
+                .database()
+                .get_file_by_path(&c.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            77
+        );
+    }
+}
