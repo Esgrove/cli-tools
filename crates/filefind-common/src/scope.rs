@@ -1244,6 +1244,10 @@ mod test_scope_mutation_gaps {
             "C:/data/.hidden/file.txt",
             Some(r"C:\data")
         ));
+        assert!(has_hidden_component_within_root(
+            "C:/data/sub/.hidden/file.txt",
+            Some(r"C:\data")
+        ));
         assert_eq!(
             relative_suffix_after_root("C:/data/sub/file.txt", r"C:\data"),
             "sub/file.txt"

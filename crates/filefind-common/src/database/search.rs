@@ -770,4 +770,13 @@ mod test_case_sensitive_search {
             .collect();
         assert_eq!(insensitive, vec!["/Data/Project/main.rs", "/data/project/main.rs"]);
     }
+
+    #[test]
+    fn search_by_exact_name_with_case_matches_unicode_lowercase_against_ascii_query() {
+        // U+212A (Kelvin sign) lowercases to ASCII 'k' in Unicode, so an ASCII query must still
+        // fall through to Unicode case folding when the entry name is non-ASCII.
+        let database = seeded_database(&["/a/\u{212A}", "/b/k"]);
+        let matches = names(database.search_by_exact_name_with_case("k", false, 10).unwrap());
+        assert_eq!(matches, vec!["\u{212A}", "k"]);
+    }
 }
