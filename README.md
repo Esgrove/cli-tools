@@ -817,6 +817,10 @@ Check and fix the order of items in Rust source files,
 following the rule in [`.agents/rules/code-organization.md`](./.agents/rules/code-organization.md).
 Reports each misplaced item once, naming the item it belongs before or after, at file scope,
 in inline modules, and in inherent impl blocks, and exits with 1 when it finds any.
+Check mode also emits non-failing guideline warnings by default for files exceeding the non-test line limit (default 1000),
+missing `//!` module docs and item docstrings, missing `# Errors` doc sections on public `Result` functions,
+partially documented struct fields or enum variants, and nested `mod` declarations inside `#[cfg(test)]` modules.
+Warnings are hidden under `--quiet` and `--fix`, and `--deny-warnings` exits with 1 when any are found.
 `--fix` moves the items into place, keeping the comments and attributes above each item with it,
 and only writes a file when the result parses, holds the same items and lines, and passes the check.
 Everything from the first `#[cfg(test)]` module onward is left as written.
@@ -835,13 +839,17 @@ Arguments:
   [PATHS]...  Rust files or directories to check. Defaults to the current directory
 
 Options:
-  -f, --fix             Move misplaced items into place
-  -x, --exclude <PATH>  Skip paths containing this directory or file path, in addition to "target"
-  -n, --no-ignore       Do not skip paths ignored by git
-  -q, --quiet           Only print violations and errors
-  -v, --verbose         Print every processed file
-  -h, --help            Print help
-  -V, --version         Print version
+  -f, --fix                Move misplaced items into place
+  -x, --exclude <PATH>     Skip paths containing this directory or file path, in addition to "target"
+  -n, --no-ignore          Do not skip paths ignored by git
+  -l, --max-lines <LINES>  Warn when a file exceeds this many non-test lines (default: 1000, 0 disables)
+  -d, --no-docs            Skip docstring, `# Errors`, and member-doc consistency warnings
+  -W, --no-warnings        Disable all non-order warnings
+  -D, --deny-warnings      Treat warnings as errors and exit with 1 when any are found
+  -q, --quiet              Only print violations and errors
+  -v, --verbose            Print every processed file
+  -h, --help               Print help
+  -V, --version            Print version
 ```
 
 ## Rxrename

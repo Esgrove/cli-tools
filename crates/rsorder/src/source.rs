@@ -69,6 +69,10 @@ impl<'source> LineIndex<'source> {
 ///
 /// Files that start with a byte order mark or a shebang line are rejected,
 /// since `syn` strips those before parsing and its positions would no longer match the text.
+///
+/// # Errors
+/// Returns an error if `text` starts with a byte order mark or shebang, fails to parse as Rust,
+/// or if `operation` returns an error.
 pub fn with_parsed<T>(text: &str, operation: impl FnOnce(&syn::File, &LineIndex<'_>) -> Result<T>) -> Result<T> {
     if text.starts_with('\u{feff}') {
         bail!("files that start with a byte order mark are not supported");
@@ -92,6 +96,9 @@ pub fn with_parsed<T>(text: &str, operation: impl FnOnce(&syn::File, &LineIndex<
 }
 
 /// Return the part of `text` in `range`, or an error when the range is not on character boundaries.
+///
+/// # Errors
+/// Returns an error if `range` is out of bounds or does not lie on UTF-8 character boundaries.
 pub fn slice(text: &str, range: Range<usize>) -> Result<&str> {
     text.get(range.clone())
         .with_context(|| format!("invalid source range {range:?}"))
