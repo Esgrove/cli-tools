@@ -372,6 +372,9 @@ fn draining_flipdate_swap_after_daemon_already_observed_it_preserves_swapped_met
     let second = tree.file_with("media/2023.12.05.jpg", "much longer second!");
     let db_path = tree.join("filefind.redb");
     let index = IndexFixture::create(&db_path, &tree.join("media"), &[first.clone(), second.clone()]);
+    // The index stores normalized absolute paths, which differ from the mixed separator paths on Windows.
+    let first_indexed = std::path::absolute(&first).unwrap();
+    let second_indexed = std::path::absolute(&second).unwrap();
 
     let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
     assert!(output.status.success(), "{output:?}");
@@ -382,14 +385,14 @@ fn draining_flipdate_swap_after_daemon_already_observed_it_preserves_swapped_met
     let mut observed_first = filefind_common::FileEntry::new(
         volume_id,
         "2023.05.12.jpg".to_string(),
-        first.to_string_lossy().into_owned(),
+        first_indexed.to_string_lossy().into_owned(),
         false,
     );
     observed_first.size = 19;
     let mut observed_second = filefind_common::FileEntry::new(
         volume_id,
         "2023.12.05.jpg".to_string(),
-        second.to_string_lossy().into_owned(),
+        second_indexed.to_string_lossy().into_owned(),
         false,
     );
     observed_second.size = 11;
@@ -402,7 +405,7 @@ fn draining_flipdate_swap_after_daemon_already_observed_it_preserves_swapped_met
     let database = Database::open(&db_path).expect("open index db");
     assert_eq!(
         database
-            .get_file_by_path(&first.to_string_lossy())
+            .get_file_by_path(&first_indexed.to_string_lossy())
             .unwrap()
             .unwrap()
             .size,
@@ -410,7 +413,7 @@ fn draining_flipdate_swap_after_daemon_already_observed_it_preserves_swapped_met
     );
     assert_eq!(
         database
-            .get_file_by_path(&second.to_string_lossy())
+            .get_file_by_path(&second_indexed.to_string_lossy())
             .unwrap()
             .unwrap()
             .size,
