@@ -5,8 +5,11 @@
 //! (`GOCACHE`, `CCACHE_DIR`, `CARGO_HOME`, `HOMEBREW_CACHE`, `SCOOP`, `XDG_CACHE_HOME`, `LOCALAPPDATA`, and `TEMP`).
 //! Absent directories are skipped later during scanning,
 //! and individual defaults can be disabled through `disable_defaults`.
+//! The unpacked Cargo registry sources are the exception that reads the disk here,
+//! since they get one target per registry index directory found under `registry/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::config::{CleanGranularity, CleanTarget, CleanTargetCategory, CleanTargetScope};
@@ -171,19 +174,23 @@ pub fn default_global_targets_for(
                 default_days,
             ),
         );
-        push_if_enabled(
-            &mut targets,
-            disable_defaults,
-            global_target(
-                "cargo-registry-src",
-                Some("cargo-registry"),
-                "Cargo registry sources",
-                CleanTargetCategory::CargoRegistry,
-                registry.join("src"),
-                CleanGranularity::Files,
-                default_days,
-            ),
-        );
+        // Unpacked sources keep the timestamps of their archive, so single files say nothing about use.
+        // Each crate directory is judged as a whole, by the `.cargo-ok` marker written when it was unpacked.
+        for index_directory in registry_source_indexes(&registry.join("src")) {
+            push_if_enabled(
+                &mut targets,
+                disable_defaults,
+                global_target(
+                    "cargo-registry-src",
+                    Some("cargo-registry"),
+                    "Cargo registry sources",
+                    CleanTargetCategory::CargoRegistry,
+                    index_directory,
+                    CleanGranularity::Children,
+                    default_days,
+                ),
+            );
+        }
     }
 
     match os {
@@ -374,6 +381,23 @@ fn add_linux_defaults(
     }
 }
 
+/// List the directories inside the unpacked Cargo sources directory, one per registry index, sorted by path.
+///
+/// Each holds one directory per unpacked crate version.
+/// A sources directory that is missing or cannot be read gives no directories.
+fn registry_source_indexes(sources: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(sources) else {
+        return Vec::new();
+    };
+    let mut index_directories: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    index_directories.sort();
+    index_directories
+}
+
 /// Construct a global [`CleanTarget`] descriptor.
 fn global_target(
     id: &str,
@@ -408,7 +432,13 @@ fn push_if_enabled(targets: &mut Vec<CleanTarget>, disable_defaults: &BTreeSet<S
 
 #[cfg(test)]
 mod test_platform_defaults {
+    use std::time::{Duration, SystemTime};
+
+    use cli_tools_common::test_support::TempTree;
+
     use super::*;
+    use crate::clean::config::{CleanOptions, CliCleanOverrides, UserCleanConfig};
+    use crate::clean::scanner::scan_targets;
 
     fn macos_env() -> PlatformEnv {
         PlatformEnv {
@@ -484,6 +514,97 @@ mod test_platform_defaults {
         assert!(!filtered_ids.contains(&"cargo-registry-cache"));
         assert!(!filtered_ids.contains(&"cargo-registry-src"));
         assert!(filtered_ids.contains(&"scoop"));
+    }
+
+    #[test]
+    fn registry_sources_are_cleaned_per_crate_by_their_extraction_marker() {
+        let now = SystemTime::now();
+        let tree = TempTree::new();
+        let index = "registry/src/index.crates.io-1949cf8c6b5b557f";
+        let mirror = "registry/src/mirror-0123456789abcdef";
+        let files = [
+            (format!("{index}/old-crate-1.0.0/src/lib.rs"), 7000),
+            (format!("{index}/old-crate-1.0.0/.cargo-ok"), 30),
+            (format!("{index}/new-crate-2.0.0/src/lib.rs"), 7000),
+            (format!("{index}/new-crate-2.0.0/Cargo.toml"), 7000),
+            (format!("{index}/new-crate-2.0.0/.cargo-ok"), 1),
+            (format!("{mirror}/other-crate-0.1.0/src/lib.rs"), 7000),
+            (format!("{mirror}/other-crate-0.1.0/.cargo-ok"), 20),
+            (
+                "registry/cache/index.crates.io-1949cf8c6b5b557f/old-crate-1.0.0.crate".to_owned(),
+                30,
+            ),
+        ];
+        for (relative, days_ago) in &files {
+            let path = tree.file_with(relative, vec![b'a'; 1000]);
+            let modified = now.checked_sub(Duration::from_secs(days_ago * 24 * 60 * 60)).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        tree.file("registry/src/README.txt");
+        let env = PlatformEnv {
+            vars: BTreeMap::from([("CARGO_HOME".to_owned(), tree.path().to_string_lossy().into_owned())]),
+            ..PlatformEnv::default()
+        };
+
+        let targets = default_global_targets_for(crate::runner::current_os(), &env, &BTreeSet::new(), 7);
+        let sources: Vec<CleanTarget> = targets
+            .into_iter()
+            .filter(|target| target.id == "cargo-registry-src")
+            .collect();
+        assert_eq!(
+            sources.iter().map(|target| target.path.clone()).collect::<Vec<_>>(),
+            [tree.join(index), tree.join(mirror)]
+        );
+        assert!(sources.iter().all(|target| {
+            target.granularity == CleanGranularity::Children && target.matches_filter("cargo-registry")
+        }));
+
+        let options = CleanOptions::resolve(
+            &CliCleanOverrides::default(),
+            None,
+            &UserCleanConfig::default(),
+            None,
+            crate::runner::current_os(),
+            false,
+        )
+        .unwrap();
+        let report = scan_targets(sources, Vec::new(), &options, now);
+        let reclaimable: BTreeSet<PathBuf> = report
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .reclaimable_entries
+                    .iter()
+                    .map(|reclaimable| reclaimable.path.clone())
+            })
+            .collect();
+        assert_eq!(
+            reclaimable,
+            BTreeSet::from([
+                tree.join(&format!("{index}/old-crate-1.0.0")),
+                tree.join(&format!("{mirror}/other-crate-0.1.0")),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_missing_registry_sources_directory_adds_no_source_target() {
+        let tree = TempTree::new();
+        let env = PlatformEnv {
+            vars: BTreeMap::from([("CARGO_HOME".to_owned(), tree.path().to_string_lossy().into_owned())]),
+            ..PlatformEnv::default()
+        };
+
+        let targets = default_global_targets_for(crate::runner::current_os(), &env, &BTreeSet::new(), 7);
+
+        assert!(targets.iter().all(|target| target.id != "cargo-registry-src"));
+        assert!(targets.iter().any(|target| target.id == "cargo-registry-cache"));
     }
 
     #[test]
