@@ -6,6 +6,8 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -523,6 +525,42 @@ pub fn into_nfc(text: String) -> String {
     }
 }
 
+/// Return `path` without the Windows verbatim prefix, so `\\?\C:\Media` becomes `C:\Media`
+/// and `\\?\UNC\server\share\Media` becomes `\\server\share\Media`.
+///
+/// Canonicalizing keeps the verbatim form for a path longer than 260 characters or with a reserved name,
+/// which makes it compare unequal to the plain spelling of the same path and of its ancestors.
+/// The result is for comparing and for keys. A long path may need its verbatim form to be opened.
+/// Every other path is returned as is, and so is every path on other platforms.
+#[cfg(windows)]
+#[must_use]
+pub fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(drive_letter) => OsString::from(format!("{}:", char::from(drive_letter))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc_root = OsString::from(r"\\");
+            unc_root.push(server);
+            unc_root.push(r"\");
+            unc_root.push(share);
+            unc_root
+        }
+        _ => return path.to_path_buf(),
+    };
+    plain.push(components.as_path());
+    PathBuf::from(plain)
+}
+
+/// Return `path` without the Windows verbatim prefix, which no path has on this platform.
+#[cfg(not(windows))]
+#[must_use]
+pub fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
 ///
 /// Existing paths with leading or trailing spaces are kept intact,
@@ -564,5 +602,62 @@ fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
         }
     } else {
         Ok(absolute_input_path)
+    }
+}
+
+#[cfg(test)]
+mod test_without_verbatim_prefix {
+    use super::*;
+
+    #[test]
+    fn keeps_plain_and_relative_paths() {
+        for path in ["relative/file.txt", "/rooted/file.txt", "file.txt", ""] {
+            assert_eq!(without_verbatim_prefix(Path::new(path)), PathBuf::from(path));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn strips_the_verbatim_drive_and_share_prefixes() {
+        let cases = [
+            (r"\\?\C:\Media\Show", r"C:\Media\Show"),
+            (r"\\?\c:\Media", r"c:\Media"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\C:", r"C:"),
+            (r"\\?\UNC\server\share\Media\Show", r"\\server\share\Media\Show"),
+            (r"\\?\UNC\server\share", r"\\server\share"),
+            (r"C:\Media\Show", r"C:\Media\Show"),
+            (r"\\server\share\Media", r"\\server\share\Media"),
+            (r"\\.\pipe\filefind", r"\\.\pipe\filefind"),
+            (
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Media",
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Media",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                without_verbatim_prefix(Path::new(input)),
+                PathBuf::from(expected),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_long_canonical_path_gets_the_spelling_of_its_short_ancestors() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut long_path = directory.path().to_path_buf();
+        for _ in 0..8 {
+            long_path.push("a".repeat(40));
+        }
+        std::fs::create_dir_all(&long_path).unwrap();
+        let canonical = dunce::canonicalize(&long_path).unwrap();
+        let ancestor = dunce::canonicalize(directory.path()).unwrap();
+        assert!(!canonical.starts_with(&ancestor));
+
+        let plain = without_verbatim_prefix(&canonical);
+        assert!(plain.starts_with(&ancestor), "{}", plain.display());
+        assert_eq!(without_verbatim_prefix(&ancestor), ancestor);
     }
 }

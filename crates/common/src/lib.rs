@@ -52,7 +52,7 @@ pub use paths::{
     is_directory_empty, is_hidden, is_hidden_path, is_system_directory, is_system_directory_path, move_to_trash,
     resolve_input_path, resolve_input_path_preserving_symlink, resolve_input_path_str, resolve_output_path,
     resolve_required_input_path, resolve_required_input_path_str, should_skip_entry, should_skip_path, trash_or_delete,
-    trash_or_delete_file,
+    trash_or_delete_file, without_verbatim_prefix,
 };
 #[cfg(feature = "async")]
 pub use paths::{is_hidden_tokio, is_system_directory_tokio};
