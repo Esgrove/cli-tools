@@ -18,6 +18,7 @@ use cli_tools_dupefind::{
 // Benchmarks for normalize_stem
 // ---------------------------------------------------------------------------
 
+/// Benchmark normalizing individual filename stems.
 fn bench_normalize_stem(c: &mut Criterion) {
     let stems = [
         ("simple", "Some.Movie.Name"),
@@ -86,6 +87,7 @@ fn bench_normalize_stem_batch(c: &mut Criterion) {
 // Benchmarks for merge_indices_into_groups
 // ---------------------------------------------------------------------------
 
+/// Benchmark merging duplicate file index sets.
 fn bench_merge_indices(c: &mut Criterion) {
     let mut group = c.benchmark_group("dupe_find/merge_indices");
 
@@ -168,6 +170,7 @@ fn find_duplicates_by_normalized_name(filenames: &[&str]) -> Vec<DuplicateGroup>
     find_duplicates(&files, &DuplicateMatchOptions::default())
 }
 
+/// Benchmark duplicate grouping on a small file batch.
 fn bench_find_duplicates_small(c: &mut Criterion) {
     let filenames: Vec<&str> = vec![
         "Movie.Name.2024.1080p.x265",
@@ -182,6 +185,7 @@ fn bench_find_duplicates_small(c: &mut Criterion) {
     });
 }
 
+/// Benchmark duplicate grouping on a medium file batch.
 fn bench_find_duplicates_medium(c: &mut Criterion) {
     let filenames: Vec<&str> = vec![
         // Group 1: same movie, different quality
@@ -217,6 +221,7 @@ fn bench_find_duplicates_medium(c: &mut Criterion) {
     });
 }
 
+/// Benchmark duplicate grouping on a large file batch.
 fn bench_find_duplicates_large(c: &mut Criterion) {
     // Generate a realistic large dataset with multiple duplicate groups
     let mut filenames: Vec<String> = Vec::new();
@@ -265,6 +270,7 @@ fn bench_find_duplicates_large(c: &mut Criterion) {
 // Benchmarks for regex compilation and matching
 // ---------------------------------------------------------------------------
 
+/// Benchmark identifier regex matching across filenames.
 fn bench_regex_matching(c: &mut Criterion) {
     let mut group = c.benchmark_group("dupe_find/regex_matching");
 
@@ -330,6 +336,7 @@ fn generated_library(count: usize) -> Vec<DupeFileInfo> {
         .collect()
 }
 
+/// Benchmark full duplicate matching on scaled synthetic datasets.
 fn bench_find_duplicates_scaled(c: &mut Criterion) {
     let patterns = vec![Regex::new(r"[A-Z]{3,4}-\d{3,4}").expect("valid regex")];
     let prefix_ignores = vec!["Site".to_string(), "Watch".to_string()];
@@ -357,6 +364,7 @@ fn bench_find_duplicates_scaled(c: &mut Criterion) {
 // Benchmarks for DuplicateGroup::display_name
 // ---------------------------------------------------------------------------
 
+/// Benchmark computing duplicate group display names.
 fn bench_display_name(c: &mut Criterion) {
     let mut group = c.benchmark_group("dupe_find/display_name");
 
@@ -411,6 +419,7 @@ fn bench_display_name(c: &mut Criterion) {
 // Benchmarks for MatchRange::extract_from
 // ---------------------------------------------------------------------------
 
+/// Benchmark finding matched substring ranges within filenames.
 fn bench_match_range(c: &mut Criterion) {
     let mut group = c.benchmark_group("dupe_find/match_range");
 

@@ -264,6 +264,7 @@ fn bench_newline_index(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark empty-input SIMD dispatch overhead.
 fn bench_dispatch(criterion: &mut Criterion) {
     eprintln!("SIMD level: {:?}", level());
     let mut group = criterion.benchmark_group("simd/dispatch");

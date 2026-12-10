@@ -127,6 +127,7 @@ fn config_with_regex_options() -> DotRenameConfig {
 // Benchmarks for `format_name`
 // ---------------------------------------------------------------------------
 
+/// Benchmark formatting simple filenames.
 fn bench_format_name_simple(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -140,6 +141,7 @@ fn bench_format_name_simple(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting complex filenames with mixed punctuation and tags.
 fn bench_format_name_complex(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -157,6 +159,7 @@ fn bench_format_name_complex(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting filenames containing numeric dates.
 fn bench_format_name_with_dates(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -170,6 +173,7 @@ fn bench_format_name_with_dates(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting messy filenames with irregular separators and symbols.
 fn bench_format_name_messy(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -187,6 +191,7 @@ fn bench_format_name_messy(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting long filenames.
 fn bench_format_name_long(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -200,6 +205,7 @@ fn bench_format_name_long(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting filenames with written month dates.
 fn bench_format_name_written_dates(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -221,6 +227,7 @@ fn bench_format_name_written_dates(c: &mut Criterion) {
 // Benchmarks for `format_name` with various configs
 // ---------------------------------------------------------------------------
 
+/// Benchmark formatting filenames with year-first date ordering enabled.
 fn bench_format_name_year_first(c: &mut Criterion) {
     let config = year_first_config();
     let formatter = DotFormat::new(&config);
@@ -234,6 +241,7 @@ fn bench_format_name_year_first(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting filenames with configured plain-text replacements.
 fn bench_format_name_with_replacements(c: &mut Criterion) {
     let config = config_with_replacements();
     let formatter = DotFormat::new(&config);
@@ -255,6 +263,7 @@ fn bench_format_name_with_replacements(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting filenames with regex replacement and move rules.
 fn bench_format_name_with_regex_options(c: &mut Criterion) {
     let config = config_with_regex_options();
     let formatter = DotFormat::new(&config);
@@ -275,6 +284,7 @@ fn bench_format_name_with_regex_options(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting filenames with directory prefix and suffix options enabled.
 fn bench_format_name_with_prefix_suffix(c: &mut Criterion) {
     let config = config_with_prefix_suffix();
     let formatter = DotFormat::new(&config);
@@ -292,6 +302,7 @@ fn bench_format_name_with_prefix_suffix(c: &mut Criterion) {
 // Benchmarks for `format_name_without_prefix_suffix`
 // ---------------------------------------------------------------------------
 
+/// Benchmark formatting filenames with prefix and suffix options disabled.
 fn bench_format_name_without_prefix_suffix(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -313,6 +324,7 @@ fn bench_format_name_without_prefix_suffix(c: &mut Criterion) {
 // Benchmarks for `format_directory_name`
 // ---------------------------------------------------------------------------
 
+/// Benchmark formatting directory names.
 fn bench_format_directory_name(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);
@@ -342,6 +354,7 @@ fn bench_format_directory_name(c: &mut Criterion) {
 // Benchmarks for dot-collapsing utilities
 // ---------------------------------------------------------------------------
 
+/// Benchmark collapsing consecutive dots into a new string.
 fn bench_collapse_consecutive_dots(c: &mut Criterion) {
     let inputs = [
         ("no_dots", "hello world no dots here"),
@@ -361,6 +374,7 @@ fn bench_collapse_consecutive_dots(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark collapsing consecutive dots in place.
 fn bench_collapse_consecutive_dots_in_place(c: &mut Criterion) {
     let inputs = [
         ("no_dots", "hello world no dots here"),
@@ -382,6 +396,7 @@ fn bench_collapse_consecutive_dots_in_place(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark removing extraneous dots around brackets and separators.
 fn bench_remove_extra_dots(c: &mut Criterion) {
     let inputs = [
         ("clean", "hello.world"),
@@ -408,6 +423,7 @@ fn bench_remove_extra_dots(c: &mut Criterion) {
 // Throughput benchmark: batch formatting
 // ---------------------------------------------------------------------------
 
+/// Benchmark formatting a batch of filenames.
 fn bench_format_name_batch(c: &mut Criterion) {
     let config = default_config();
     let formatter = DotFormat::new(&config);

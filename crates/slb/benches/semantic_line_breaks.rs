@@ -255,6 +255,7 @@ fn semicolon_paragraph(stray: bool) -> Paragraph {
     }
 }
 
+/// Build the default benchmark paragraph from `LONG_SENTENCE`.
 fn paragraph() -> Paragraph {
     paragraph_from_clauses(LONG_SENTENCE)
 }
@@ -323,6 +324,7 @@ let path = \"C:\\\\Ürsprung\\\\Données\"; let empty = \"\";
     block.repeat(200)
 }
 
+/// Benchmark prose tokenization across sample paragraphs.
 fn bench_tokenize(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("tokenize_line");
     group.bench_function("long_sentence", |bencher| {
@@ -337,6 +339,7 @@ fn bench_tokenize(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark sentence and clause boundary detection.
 fn bench_boundaries(criterion: &mut Criterion) {
     let options = FormatOptions::default();
     let tokens = tokenize_line(LONG_SENTENCE, 0, true);
@@ -351,6 +354,7 @@ fn bench_boundaries(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark clause break candidate ranking.
 fn bench_clause_rank(criterion: &mut Criterion) {
     let options = FormatOptions::default();
     let tokens = tokenize_line(LONG_SENTENCE, 0, true);
@@ -367,6 +371,7 @@ fn bench_clause_rank(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark semantic paragraph reflow.
 fn bench_reflow(criterion: &mut Criterion) {
     let options = FormatOptions::with_width(100);
     let paragraph = paragraph();
@@ -381,6 +386,7 @@ fn bench_reflow(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark semicolon and dash rewording passes.
 fn bench_reword_semicolons(criterion: &mut Criterion) {
     let options = FormatOptions::with_width(100);
     let balanced = semicolon_paragraph(false);
@@ -395,6 +401,7 @@ fn bench_reword_semicolons(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark whole-file semantic line break formatting.
 fn bench_format(criterion: &mut Criterion) {
     let options = FormatOptions::default();
     let rust_file = large_rust_source();
@@ -424,6 +431,7 @@ fn bench_format(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark checking every source file of this repository.
 fn bench_repository_corpus(criterion: &mut Criterion) {
     let options = FormatOptions::default();
     let corpus = repository_corpus();
@@ -448,6 +456,7 @@ fn bench_repository_corpus(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark whole-file semantic line break checking.
 fn bench_check(criterion: &mut Criterion) {
     let options = FormatOptions::default();
     let rust_file = large_rust_source();
@@ -466,6 +475,7 @@ fn bench_check(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark string-aware comment scanning.
 fn bench_scan(criterion: &mut Criterion) {
     let options = FormatOptions::default();
     let source = large_rust_source();
@@ -503,6 +513,7 @@ fn bench_scan(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark project line-width config discovery.
 fn bench_project_config(criterion: &mut Criterion) {
     let root = tempfile::tempdir().expect("the temporary directory should be created");
     let nested = root.path().join("src").join("bin").join("tool");
@@ -541,6 +552,7 @@ max_line_length = 100
     group.finish();
 }
 
+/// Benchmark Markdown-aware paragraph splitting.
 fn bench_split_paragraphs(criterion: &mut Criterion) {
     let document = large_markdown();
     let lines: Vec<&str> = document.lines().collect();

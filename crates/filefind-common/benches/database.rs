@@ -19,6 +19,7 @@ const SCAN_WRITE_ENTRIES: usize = 100_000;
 /// Multiplier that scrambles entry order, coprime with `SCAN_WRITE_ENTRIES`.
 const SCRAMBLE_STEP: usize = 7_919;
 
+/// Create an in-memory benchmark database with a single indexed volume.
 fn database_with_volume() -> (Database, i64) {
     let database = Database::open_in_memory().expect("open benchmark database");
     let volume = IndexedVolume {
@@ -35,6 +36,7 @@ fn database_with_volume() -> (Database, i64) {
     (database, volume_id)
 }
 
+/// Generate `count` deterministic benchmark file entries with `duplicate_percent` duplicate stems.
 fn entries(volume_id: i64, count: usize, duplicate_percent: usize) -> Vec<FileEntry> {
     (0..count)
         .map(|index| {
@@ -54,6 +56,7 @@ fn entries(volume_id: i64, count: usize, duplicate_percent: usize) -> Vec<FileEn
         .collect()
 }
 
+/// Build an in-memory database pre-populated with `count` entries.
 fn fixture(count: usize, duplicate_percent: usize) -> Database {
     let (mut database, volume_id) = database_with_volume();
     database
@@ -62,6 +65,7 @@ fn fixture(count: usize, duplicate_percent: usize) -> Database {
     database
 }
 
+/// Return the benchmark entry counts to test, including 1M when `FILEFIND_BENCH_LARGE` is set.
 fn sizes() -> Vec<usize> {
     let mut sizes = vec![10_000, 100_000];
     if std::env::var_os("FILEFIND_BENCH_LARGE").is_some() {
@@ -70,6 +74,7 @@ fn sizes() -> Vec<usize> {
     sizes
 }
 
+/// Benchmark batch inserting generated entries into an in-memory database.
 fn bench_insert(c: &mut Criterion) {
     let mut group = c.benchmark_group("database/insert_batch");
     for count in [1_000, 10_000] {
@@ -90,6 +95,7 @@ fn bench_insert(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark name, glob, and regex searches against `Database`.
 fn bench_search(c: &mut Criterion) {
     let mut group = c.benchmark_group("database/search");
     for count in sizes() {
@@ -179,6 +185,7 @@ fn previously_scanned_index() -> (TempDir, Database, i64, Vec<FileEntry>) {
     (directory, database, volume_id, entries)
 }
 
+/// Benchmark clean and incremental 100k-entry scan writes to a file-backed database.
 fn bench_scan_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("database/scan_write");
     group.sample_size(10);
@@ -228,6 +235,7 @@ fn bench_scan_write(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark duplicate stem grouping against `Database`.
 fn bench_duplicates(c: &mut Criterion) {
     let mut group = c.benchmark_group("database/duplicates");
     for count in sizes() {
@@ -245,6 +253,7 @@ fn bench_duplicates(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark name, glob, and regex searches against [`MemoryIndex`].
 fn bench_memory_search(c: &mut Criterion) {
     let mut group = c.benchmark_group("memory_index/search");
     for count in sizes() {
@@ -272,6 +281,7 @@ fn bench_memory_search(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark duplicate stem grouping against [`MemoryIndex`].
 fn bench_memory_duplicates(c: &mut Criterion) {
     let mut group = c.benchmark_group("memory_index/duplicates");
     for count in sizes() {
