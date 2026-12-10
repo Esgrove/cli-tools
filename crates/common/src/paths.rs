@@ -561,6 +561,68 @@ pub fn without_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Return the Windows verbatim form of an absolute `path`, so `C:\Media\Show ` becomes `\\?\C:\Media\Show `
+/// and `\\server\share\Media` becomes `\\?\UNC\server\share\Media`.
+///
+/// Windows opens a verbatim path exactly as spelled.
+/// Every other form goes through a normalization that trims trailing spaces and dots from each name,
+/// which turns a name that ends in one into the name of a sibling.
+/// A path that is not absolute, has a ".." component, or already is verbatim is returned as is,
+/// and so is every path on other platforms.
+#[cfg(windows)]
+#[must_use]
+pub fn with_verbatim_prefix(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut verbatim = match prefix.kind() {
+        Prefix::Disk(drive_letter) => OsString::from(format!(r"\\?\{}:", char::from(drive_letter))),
+        Prefix::UNC(server, share) => {
+            let mut unc_root = OsString::from(r"\\?\UNC\");
+            unc_root.push(server);
+            unc_root.push(r"\");
+            unc_root.push(share);
+            unc_root
+        }
+        _ => return path.to_path_buf(),
+    };
+    if components.next() != Some(Component::RootDir) {
+        return path.to_path_buf();
+    }
+    let mut has_names = false;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return path.to_path_buf();
+        };
+        verbatim.push(r"\");
+        verbatim.push(name);
+        has_names = true;
+    }
+    if !has_names {
+        verbatim.push(r"\");
+    }
+    PathBuf::from(verbatim)
+}
+
+/// Return the Windows verbatim form of `path`, which no path has on this platform.
+#[cfg(not(windows))]
+#[must_use]
+pub fn with_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Whether a name in `path` ends in a space or a dot, which Windows trims unless the path is verbatim.
+///
+/// Such a path opens the entry without the trailing characters there, which is another file when both exist.
+/// The "." and ".." components are not names.
+#[must_use]
+pub fn has_name_windows_trims(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if name.to_string_lossy().ends_with([' ', '.']))
+    })
+}
+
 /// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
 ///
 /// Existing paths with leading or trailing spaces are kept intact,
@@ -606,7 +668,7 @@ fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod test_without_verbatim_prefix {
+mod test_windows_path_forms {
     use super::*;
 
     #[test]
@@ -640,6 +702,79 @@ mod test_without_verbatim_prefix {
                 PathBuf::from(expected),
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn adds_the_verbatim_prefix_to_absolute_drive_and_share_paths() {
+        let cases = [
+            (r"C:\Media\Show ", r"\\?\C:\Media\Show "),
+            (r"c:/Media/Show./file.txt.", r"\\?\c:\Media\Show.\file.txt."),
+            (r"C:\", r"\\?\C:\"),
+            (r"\\server\share\Media\Show ", r"\\?\UNC\server\share\Media\Show "),
+            (r"\\server\share", r"\\?\UNC\server\share\"),
+            (r"\\?\C:\Media\Show ", r"\\?\C:\Media\Show "),
+            (r"C:Media\Show", r"C:Media\Show"),
+            (r"C:", r"C:"),
+            (r"\Media\Show", r"\Media\Show"),
+            (r"Media\Show", r"Media\Show"),
+            (r"C:\Media\..\Show", r"C:\Media\..\Show"),
+            ("", ""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                with_verbatim_prefix(Path::new(input)),
+                PathBuf::from(expected),
+                "{input}"
+            );
+        }
+        for input in [r"C:\Media\Show ", r"\\server\share\Media\Show.", r"C:\"] {
+            let verbatim = with_verbatim_prefix(Path::new(input));
+            assert_eq!(without_verbatim_prefix(&verbatim), PathBuf::from(input), "{input}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_verbatim_path_reaches_the_name_with_a_trailing_space() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("report");
+        let spaced = directory.path().join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+
+        std::fs::write(with_verbatim_prefix(&spaced), "spaced").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain");
+        assert_eq!(std::fs::read_to_string(&spaced).unwrap(), "plain");
+        assert_eq!(
+            std::fs::read_to_string(with_verbatim_prefix(&spaced)).unwrap(),
+            "spaced"
+        );
+    }
+
+    #[test]
+    fn finds_names_that_end_in_a_space_or_a_dot() {
+        for path in [
+            "dir/report ",
+            "dir /report",
+            "dir./report",
+            "report.",
+            "dir/report. .",
+            "a/.../b",
+        ] {
+            assert!(has_name_windows_trims(Path::new(path)), "{path}");
+        }
+        for path in [
+            "dir/report",
+            "./report",
+            "../report",
+            "dir/.hidden",
+            "dir/a b.txt",
+            " lead",
+            "",
+        ] {
+            assert!(!has_name_windows_trims(Path::new(path)), "{path}");
         }
     }
 
