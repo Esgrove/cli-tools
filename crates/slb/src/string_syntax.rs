@@ -21,6 +21,7 @@ const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
     python_expressions: false,
     rust_raw_strings: false,
     cpp_raw_strings: false,
+    csharp_raw_strings: false,
     csharp_verbatim_strings: false,
     dollar_quotes: false,
     bracket_strings: false,
@@ -71,6 +72,8 @@ pub struct StringSyntax {
     pub(super) rust_raw_strings: bool,
     /// Whether C++11 raw strings (`R"delim(...)delim"`) exist.
     pub(super) cpp_raw_strings: bool,
+    /// Whether C# raw string literals (`"""..."""`, `""""...""""`, etc.) exist.
+    pub(super) csharp_raw_strings: bool,
     /// Whether C# verbatim strings (`@"..."`, `$@"..."`, `@$"..."`) exist.
     pub(super) csharp_verbatim_strings: bool,
     /// Whether SQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) exist.
@@ -220,7 +223,7 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
             ..base
         },
         FileKind::CSharp => StringSyntax {
-            triple_quotes: true,
+            csharp_raw_strings: true,
             csharp_verbatim_strings: true,
             ..base
         },
@@ -329,7 +332,8 @@ mod test_string_syntax_table {
         assert!(rust.block_comment_set.unwrap().contains(b'/'));
 
         let csharp = string_syntax(FileKind::CSharp).unwrap();
-        assert!(csharp.triple_quotes);
+        assert!(!csharp.triple_quotes);
+        assert!(csharp.csharp_raw_strings);
         assert!(csharp.csharp_verbatim_strings);
 
         let yaml = string_syntax(FileKind::Yaml).unwrap();

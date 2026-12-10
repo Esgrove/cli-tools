@@ -21,8 +21,9 @@ use self::jsx::{JsxOpen, continue_jsx, try_open_jsx};
 pub(super) use self::line_chars::{Backtick, Cursor, LineChars, NormalStep, SingleQuote, rest_starts_with};
 use self::line_chars::{char_at, quote_run_len};
 use self::literals::{
-    continue_ruby_percent, continue_template, continue_verbatim_string, is_raw_string_start,
-    opens_escaped_single_quote, scan_escaped_single_quote, scan_quote, scan_slash, try_open_special_string,
+    continue_csharp_raw_string, continue_ruby_percent, continue_template, continue_verbatim_string,
+    is_raw_string_start, opens_escaped_single_quote, scan_escaped_single_quote, scan_quote, scan_slash,
+    try_open_special_string,
 };
 pub use super::literal_syntax::Heredoc;
 use super::string_syntax::StringSyntax;
@@ -81,6 +82,8 @@ pub enum ScanState {
     InTripleQuote(char),
     /// Inside a Rust raw string closed by a quote followed by the given number of hashes.
     InRawString(usize),
+    /// Inside a C# raw string literal closed by at least the given number of double quotes.
+    InCSharpRawString(usize),
     /// Inside a C# verbatim string (`@"..."`, `$@"..."`, or `@$"..."`).
     InVerbatimString {
         /// Whether `{` opens an interpolation expression.
@@ -267,7 +270,9 @@ const fn significant_set<'a>(state: &ScanState, syntax: &'a StringSyntax) -> Opt
             _ => None,
         },
         ScanState::InEscapedString => Some(&SINGLE_QUOTED_SET),
-        ScanState::InRawString(_) | ScanState::InVerbatimString { interpolated: false } => Some(&RAW_STRING_SET),
+        ScanState::InRawString(_)
+        | ScanState::InCSharpRawString(_)
+        | ScanState::InVerbatimString { interpolated: false } => Some(&RAW_STRING_SET),
         ScanState::InVerbatimString { interpolated: true } => Some(&VERBATIM_INTERPOLATED_SET),
         ScanState::InTemplate => Some(&TEMPLATE_SET),
         ScanState::InBacktickRaw => Some(&BACKTICK_RAW_SET),
@@ -386,6 +391,7 @@ fn continue_state(state: ScanState, chars: LineChars<'_>, index: &mut usize, syn
                 state
             }
         }
+        ScanState::InCSharpRawString(quotes) => continue_csharp_raw_string(chars, index, quotes),
         ScanState::InVerbatimString { interpolated } => continue_verbatim_string(chars, index, interpolated),
         ScanState::InDelimitedString(ref closing) => {
             if rest_starts_with(chars, *index, closing) {

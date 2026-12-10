@@ -1,13 +1,28 @@
 //! Language-specific literal, template, verbatim, Ruby percent, and format-string scanners.
 
 use super::line_chars::{
-    Cursor, LineChars, NormalStep, SingleQuote, char_at, ends_with_unescaped_backslash, is_triple, rest_starts_with,
+    Cursor, LineChars, NormalStep, SingleQuote, char_at, ends_with_unescaped_backslash, is_triple, quote_run_len,
+    rest_starts_with,
 };
 use super::{ScanState, TemplateFrame};
 use crate::regex_literals::{
     comment_starts_at, division_can_start, find_regex_end, regex_can_start, regex_end_overlaps_comment, uncertain_regex,
 };
 use crate::string_syntax::StringSyntax;
+
+/// Advance a C# raw string literal (`"""..."""`, `""""...""""`, etc.).
+///
+/// Backslashes are literal and only a run of at least `quotes` consecutive double quotes closes the literal.
+pub(super) fn continue_csharp_raw_string(chars: LineChars<'_>, index: &mut usize, quotes: usize) -> ScanState {
+    let run_len = quote_run_len(chars, *index, '"');
+    if run_len >= quotes {
+        *index += run_len;
+        ScanState::Normal
+    } else {
+        *index += run_len.max(1);
+        ScanState::InCSharpRawString(quotes)
+    }
+}
 
 /// Advance a C# verbatim string (`@"..."`, `$@"..."`, or `@$"..."`).
 ///
@@ -190,6 +205,13 @@ pub(super) fn scan_quote(chars: LineChars<'_>, cursor: &mut Cursor, syntax: &Str
     if quote == '\'' && syntax.single_quote == SingleQuote::CharLiteral {
         cursor.index = skip_char_literal(chars, index);
         return NormalStep::Continue(ScanState::Normal);
+    }
+    if syntax.csharp_raw_strings && quote == '"' {
+        let run_len = quote_run_len(chars, index, '"');
+        if run_len >= 3 {
+            cursor.index += run_len;
+            return NormalStep::Continue(ScanState::InCSharpRawString(run_len));
+        }
     }
     if syntax.triple_quotes && is_triple(chars, index, quote) {
         cursor.index += 3;
