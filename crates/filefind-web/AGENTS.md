@@ -17,8 +17,11 @@ Local HTTP/SSE dashboard library embedded in `filefindd` and hosted standalone b
 - `src/charts.rs` - Server-rendered inline SVG chart builders backed by `cli-tools-web`.
 - `src/actions.rs` - OS file reveal, gated trash, and gated verified moves with `ActiveLockStore`,
   exact path verification, and durable index synchronization.
-- `src/routes.rs` - `#[axum::debug_handler]` HTTP JSON, HTML, asset, and SSE routes,
-  JSON `404` and `405` fallbacks, `x-request-id` propagation, scoped `TimeoutLayer` and `TraceLayer` middleware,
+- `src/routes.rs` - `#[axum::debug_handler]` HTTP JSON, HTML, and asset routes,
+  JSON `404` and `405` fallbacks, `x-request-id` propagation, and scoped `TimeoutLayer` and `TraceLayer` middleware.
+- `src/routes/dto.rs` - Request/response DTOs, query-parameter structs, Askama shell template,
+  and search filter conversion helpers.
+- `src/routes/daemon.rs` - Daemon status, control action handlers,
   and pause-aware SSE status streams with prompt disconnect and shutdown cleanup.
 - `templates/index.html` - Askama shell page embedding the theme bootstrap, inline favicon, and CSRF meta token.
 - `web/` - TypeScript and CSS frontend workspace built
