@@ -1159,9 +1159,11 @@ impl Database {
 
     /// Update the last USN value for a volume by drive letter.
     ///
+    /// Returns whether at least one matching volume row was updated.
+    ///
     /// # Errors
     /// Returns an error if the database operation fails.
-    pub fn update_volume_usn_by_drive(&self, drive_letter: char, usn: i64) -> Result<()> {
+    pub fn update_volume_usn_by_drive(&self, drive_letter: char, usn: i64) -> Result<bool> {
         let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
         let mount_point_with_slash = format!("{mount_point}\\");
         let now_unix = system_time_to_unix(SystemTime::now());
@@ -1194,7 +1196,7 @@ impl Database {
         write_transaction
             .commit()
             .context("Failed to commit drive USN update")?;
-        Ok(())
+        Ok(updated)
     }
 
     /// Get the last USN value for a volume by drive letter.
@@ -1498,7 +1500,6 @@ impl Database {
     }
 }
 
-/// Return the `-wal` and `-shm` sidecar paths associated with `database_path`.
 /// Return a canonical string identifying a `filefind` database destination across processes.
 ///
 /// Resolves legacy `.db` overrides to their `redb` destination path
@@ -1540,6 +1541,7 @@ pub fn database_identity(path: &Path) -> String {
     }
 }
 
+/// Return the `-wal` and `-shm` sidecar paths associated with `database_path`.
 fn sqlite_sidecar_paths(database_path: &Path) -> [PathBuf; 2] {
     let mut wal_path = database_path.as_os_str().to_os_string();
     wal_path.push("-wal");

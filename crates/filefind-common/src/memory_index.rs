@@ -7,6 +7,7 @@
 //! while persisting all mutations durably to `filefind.redb`.
 
 use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
 
 use anyhow::Result;
 
@@ -215,6 +216,27 @@ impl MemoryIndex {
             }
         }
         self.bump_generation();
+    }
+
+    /// Update the last USN checkpoint and scan timestamp for any volume matching `drive_letter`.
+    ///
+    /// Returns whether at least one matching volume was updated.
+    pub fn update_volume_usn_by_drive(&mut self, drive_letter: char, usn: i64) -> bool {
+        let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
+        let mount_point_with_slash = format!("{mount_point}\\");
+        let now = SystemTime::now();
+        let mut updated = false;
+        for volume in self.volumes.values_mut() {
+            if volume.mount_point == mount_point || volume.mount_point == mount_point_with_slash {
+                volume.last_usn = Some(usn);
+                volume.last_scan_time = Some(now);
+                updated = true;
+            }
+        }
+        if updated {
+            self.bump_generation();
+        }
+        updated
     }
 
     /// Insert or replace a single [`FileEntry`] keyed by its `full_path`.
