@@ -21,6 +21,7 @@ mod layout;
 mod rank;
 mod source;
 mod violation;
+mod warnings;
 
 use std::fs;
 use std::path::Path;
@@ -29,6 +30,7 @@ use anyhow::{Context, Result};
 
 pub use rank::RankClass;
 pub use violation::{ItemLabel, Relation, Violation};
+pub use warnings::{CheckReport, DEFAULT_MAX_LINES, Warning, WarningKind, WarningOptions};
 
 /// Return the order violations of a Rust source text, sorted by line.
 ///
@@ -47,6 +49,27 @@ pub fn check_source(source: &str) -> Result<Vec<Violation>> {
 pub fn check_file(path: &Path) -> Result<Vec<Violation>> {
     let source = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     check_source(&source).with_context(|| format!("Failed to check {}", path.display()))
+}
+
+/// Return both the order violations and guideline warnings of a Rust source text in a single parse.
+///
+/// # Errors
+/// Returns an error if the text is not valid Rust, or starts with a byte order mark or a shebang line.
+pub fn check_source_with_warnings(source: &str, options: &WarningOptions) -> Result<CheckReport> {
+    source::with_parsed(source, |file, index| {
+        let violations = check::violations(&layout::file_region(file, index));
+        let warnings = warnings::collect_warnings(source, file, index, options);
+        Ok(CheckReport { violations, warnings })
+    })
+}
+
+/// Return both the order violations and guideline warnings of a Rust source file in a single parse.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or is not valid Rust.
+pub fn check_file_with_warnings(path: &Path, options: &WarningOptions) -> Result<CheckReport> {
+    let source = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    check_source_with_warnings(&source, options).with_context(|| format!("Failed to check {}", path.display()))
 }
 
 /// Return the source text with its items in the documented order, or `None` when they already are.

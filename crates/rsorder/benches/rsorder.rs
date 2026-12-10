@@ -8,7 +8,7 @@ use std::path::Path;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
-use cli_tools_rsorder::{check_source, fix_source};
+use cli_tools_rsorder::{WarningOptions, check_source, check_source_with_warnings, fix_source};
 
 /// Read every Rust source of the repository outside build output and test fixtures.
 fn repository_sources() -> Vec<String> {
@@ -46,9 +46,11 @@ fn reversed_source() -> String {
         })
 }
 
+/// Benchmark checking all Rust sources in this repository for order violations and guideline warnings.
 fn bench_repository(criterion: &mut Criterion) {
     let sources = repository_sources();
     let bytes: usize = sources.iter().map(String::len).sum();
+    let options = WarningOptions::default();
     let mut group = criterion.benchmark_group("repository");
     group.sample_size(20);
     group.throughput(Throughput::Bytes(bytes as u64));
@@ -59,9 +61,17 @@ fn bench_repository(criterion: &mut Criterion) {
             }
         });
     });
+    group.bench_function("check_with_warnings", |bencher| {
+        bencher.iter(|| {
+            for source in black_box(&sources) {
+                black_box(check_source_with_warnings(source, &options).ok());
+            }
+        });
+    });
     group.finish();
 }
 
+/// Benchmark fixing a generated file whose items are all in reverse order.
 fn bench_fix(criterion: &mut Criterion) {
     let source = reversed_source();
     let mut group = criterion.benchmark_group("fix");
