@@ -6,11 +6,11 @@
 
 use std::fmt;
 
-use syn::spanned::Spanned;
 use syn::{
     Attribute, Expr, Fields, ImplItem, Item, ItemEnum, ItemStruct, Lit, Meta, ReturnType, TraitItem, Type, Visibility,
 };
 
+use crate::layout::{impl_item_span_range, item_span_range, trait_method_start_span};
 use crate::rank::{is_cfg_test, is_test_module};
 use crate::source::LineIndex;
 use crate::violation::Violation;
@@ -171,7 +171,7 @@ fn check_file_size(source: &str, file: &syn::File, index: &LineIndex<'_>, limit:
 /// Count lines outside `#[cfg(test)]` modules and test-gated items.
 fn count_non_test_lines(source: &str, file: &syn::File, index: &LineIndex<'_>) -> usize {
     let first_test_mod_start = file.items.iter().find_map(|item| match item {
-        Item::Mod(module) if is_test_module(module) => Some(index.range(item.span()).start),
+        Item::Mod(module) if is_test_module(module) => Some(item_span_range(item, index).start),
         _ => None,
     });
     let prefix = first_test_mod_start
@@ -198,7 +198,7 @@ fn collect_cfg_test_line_ranges(items: &[Item], index: &LineIndex<'_>, max_line:
         {
             break;
         }
-        let span = index.range(item.span());
+        let span = item_span_range(item, index);
         let start = index.line_number(span.start);
         if start > max_line {
             break;
@@ -238,7 +238,7 @@ fn collect_test_impl_item_line_ranges(
         if !attrs.iter().any(|attr| is_cfg_test(attr) || is_test_attr(attr)) {
             continue;
         }
-        let span = index.range(member.span());
+        let span = impl_item_span_range(member, index);
         let start = index.line_number(span.start);
         if start > max_line {
             break;
@@ -338,7 +338,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
             if skip_doc_check(&structure.attrs) {
                 return;
             }
-            let line = item_line(structure.span(), index);
+            let line = index.line_number(item_span_range(item, index).start);
             if !has_doc_attr(&structure.attrs) {
                 warnings.push(missing_docstring_warning(line, &format!("struct {}", structure.ident)));
             }
@@ -348,7 +348,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
             if skip_doc_check(&enumeration.attrs) {
                 return;
             }
-            let line = item_line(enumeration.span(), index);
+            let line = index.line_number(item_span_range(item, index).start);
             if !has_doc_attr(&enumeration.attrs) {
                 warnings.push(missing_docstring_warning(line, &format!("enum {}", enumeration.ident)));
             }
@@ -360,7 +360,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
             }
             if !has_doc_attr(&union.attrs) {
                 warnings.push(missing_docstring_warning(
-                    item_line(union.span(), index),
+                    index.line_number(item_span_range(item, index).start),
                     &format!("union {}", union.ident),
                 ));
             }
@@ -371,7 +371,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
             }
             if !has_doc_attr(&definition.attrs) {
                 warnings.push(missing_docstring_warning(
-                    item_line(definition.span(), index),
+                    index.line_number(item_span_range(item, index).start),
                     &format!("trait {}", definition.ident),
                 ));
             }
@@ -382,7 +382,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
                         &method.attrs,
                         trait_is_public,
                         &method.sig,
-                        item_line(method.span(), index),
+                        item_line(trait_method_start_span(method), index),
                         warnings,
                     );
                 }
@@ -394,7 +394,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
             }
             if !has_doc_attr(&alias.attrs) {
                 warnings.push(missing_docstring_warning(
-                    item_line(alias.span(), index),
+                    index.line_number(item_span_range(item, index).start),
                     &format!("trait {}", alias.ident),
                 ));
             }
@@ -404,7 +404,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
                 &function.attrs,
                 matches!(function.vis, Visibility::Public(_)),
                 &function.sig,
-                item_line(function.span(), index),
+                index.line_number(item_span_range(item, index).start),
                 warnings,
             );
         }
@@ -418,7 +418,7 @@ fn check_item_doc_and_members(item: &Item, index: &LineIndex<'_>, warnings: &mut
                         &method.attrs,
                         matches!(method.vis, Visibility::Public(_)),
                         &method.sig,
-                        item_line(method.span(), index),
+                        index.line_number(impl_item_span_range(member, index).start),
                         warnings,
                     );
                 }
@@ -542,7 +542,7 @@ fn report_nested_mods(items: &[Item], parent_name: &str, index: &LineIndex<'_>, 
             continue;
         };
         warnings.push(Warning {
-            line: item_line(nested.span(), index),
+            line: index.line_number(item_span_range(item, index).start),
             kind: WarningKind::NestedTestModule,
             message: format!(
                 "nested module `mod {}` inside `#[cfg(test)]` module `{parent_name}`",

@@ -19,7 +19,8 @@ pub struct LineIndex<'source> {
 impl<'source> LineIndex<'source> {
     /// Index the line starts of `text`.
     pub(crate) fn new(text: &'source str) -> Self {
-        let mut line_starts = vec![0];
+        let mut line_starts = Vec::with_capacity(text.len() / 40 + 1);
+        line_starts.push(0);
         line_starts.extend(text.match_indices('\n').map(|(index, _)| index + 1));
         Self { text, line_starts }
     }
@@ -27,6 +28,11 @@ impl<'source> LineIndex<'source> {
     /// Return the byte range a span covers.
     pub(crate) fn range(&self, span: Span) -> Range<usize> {
         self.offset(span.start())..self.offset(span.end())
+    }
+
+    /// Return the byte range from the start of `start_span` to the end of `end_span`.
+    pub(crate) fn endpoints(&self, start_span: Span, end_span: Span) -> Range<usize> {
+        self.offset(start_span.start())..self.offset(end_span.end())
     }
 
     /// Return the 1-based line number of a byte offset.
@@ -56,6 +62,11 @@ impl<'source> LineIndex<'source> {
         let Some(&line_start) = self.line_starts.get(position.line.saturating_sub(1)) else {
             return self.text.len();
         };
+        if let Some(prefix) = self.text.get(line_start..line_start.saturating_add(position.column))
+            && prefix.is_ascii()
+        {
+            return line_start + position.column;
+        }
         let line = self.text.get(line_start..).unwrap_or_default();
         line_start
             + line
