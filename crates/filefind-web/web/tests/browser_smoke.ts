@@ -297,6 +297,15 @@ async function runSmoke(serverUrl: string): Promise<void> {
         "Metrics toggle updated",
       );
 
+      // 9. Click an extension bar in Metrics -> drills down into Search filtered by that extension.
+      await cdp.evalJson<void>(
+        `document.querySelector('#metrics-extensions-chart [data-extension]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`,
+      );
+      await cdp.waitFor(
+        `!document.getElementById('view-search').classList.contains('hidden') && document.getElementById('search-extensions').value.length > 0`,
+        "Metrics extension chart click drilled down into Search",
+      );
+
       if (cdp.pageErrors.length > 0) {
         throw new Error(`Browser recorded ${cdp.pageErrors.length} error(s):\n${cdp.pageErrors.join("\n")}`);
       }

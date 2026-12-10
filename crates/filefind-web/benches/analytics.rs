@@ -49,6 +49,7 @@ fn build_synthetic_index(file_count: usize) -> MemoryIndex {
     index
 }
 
+/// Benchmark cold and cached analytics, directory rollups, and filtered web search on 25k entries.
 fn bench_analytics_and_rollup(criterion: &mut Criterion) {
     let index = build_synthetic_index(25_000);
     let shared = Arc::new(RwLock::new(index));
