@@ -20,7 +20,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetVolumeInformationByHandleW,
+    OPEN_EXISTING,
 };
 
 use crate::into_nfc;
@@ -29,10 +30,19 @@ use crate::into_nfc;
 #[cfg(any(windows, test))]
 const FILE_REFERENCE_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
+/// Length in UTF-16 code units of the buffer that receives a Windows file system name, `MAX_PATH` and a terminator.
+#[cfg(windows)]
+const FILE_SYSTEM_NAME_CAPACITY: usize = 261;
+
 /// Platform file identity and change metadata of a regular file, captured without following symlinks.
 ///
 /// Distinguishes a file replaced by a directory, symbolic link,
 /// different regular file with identical size and modification time, or modified in place.
+///
+/// On a Windows volume whose file IDs do not stay with a file through a rename, such as FAT and exFAT,
+/// the identity is the volume, the size, and the modification time only,
+/// so it still matches after the file moves inside the volume.
+/// A different regular file of the same size and modification time is not told apart there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegularFileIdentity {
     #[cfg(unix)]
@@ -79,7 +89,9 @@ impl RegularFileIdentity {
 
         #[cfg(windows)]
         {
-            let Some(((volume_serial, file_index_high, file_index_low), _)) = windows_file_identity(path, false) else {
+            let Some(Ok((volume_serial, file_index_high, file_index_low))) =
+                with_windows_identity_handle(path, false, windows_persistent_file_id)
+            else {
                 return Err(io::Error::other(format!(
                     "Could not establish Windows file identity for {}",
                     path.display()
@@ -133,13 +145,7 @@ impl RegularFileIdentity {
 
         #[cfg(windows)]
         {
-            let (id, _) = windows_file_information(file.as_raw_handle())?;
-            if !has_valid_windows_file_id(id) {
-                return Err(io::Error::other(
-                    "Could not establish Windows file identity for open file",
-                ));
-            }
-            let (volume_serial, file_index_high, file_index_low) = id;
+            let (volume_serial, file_index_high, file_index_low) = windows_persistent_file_id(file.as_raw_handle())?;
             Ok(Self {
                 volume_serial,
                 file_index_high,
@@ -490,6 +496,84 @@ fn paths_refer_to_same_file_by_metadata(left: &Path, right: &Path) -> bool {
 /// Read the Windows volume serial, file index, and link count for `path`.
 #[cfg(windows)]
 fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u32, u32), u32)> {
+    with_windows_identity_handle(path, follow_symlinks, windows_file_information)?
+        .ok()
+        .filter(|(id, _)| has_valid_windows_file_id(*id))
+}
+
+/// Read the volume serial and the file index that identify a regular file for as long as it exists.
+///
+/// The file index is zero on a volume whose file IDs do not stay with a file through a rename,
+/// which leaves the volume serial as the only identity the handle gives.
+///
+/// # Errors
+/// Returns an error if the file information cannot be read or the file system reports no file ID.
+#[cfg(windows)]
+fn windows_persistent_file_id(handle: std::os::windows::io::RawHandle) -> io::Result<(u32, u32, u32)> {
+    let (id, _) = windows_file_information(handle)?;
+    if !has_valid_windows_file_id(id) {
+        return Err(io::Error::other(
+            "Could not establish Windows file identity for open file",
+        ));
+    }
+    let (volume_serial, _, _) = id;
+    let follows_the_entry = windows_file_system_name(handle)
+        .is_some_and(|file_system_name| file_ids_follow_the_directory_entry(&file_system_name));
+    if follows_the_entry {
+        Ok((volume_serial, 0, 0))
+    } else {
+        Ok(id)
+    }
+}
+
+/// Return whether the named Windows file system derives a file ID from the position of the directory entry.
+///
+/// The FAT family, "FAT", "FAT32", and "exFAT", has no file records,
+/// so a renamed or moved file gets another ID.
+/// Every other file system counts as keeping the ID with the file, which is the stricter identity check.
+/// That includes network shares, which report the file system name of their server.
+#[cfg(any(windows, test))]
+fn file_ids_follow_the_directory_entry(file_system_name: &str) -> bool {
+    let name = file_system_name.trim().to_ascii_uppercase();
+    name == "EXFAT" || name.starts_with("FAT")
+}
+
+/// Read the name of the file system on the volume an open handle is on, such as "NTFS" or "exFAT".
+#[cfg(windows)]
+fn windows_file_system_name(handle: std::os::windows::io::RawHandle) -> Option<String> {
+    let mut name = [0_u16; FILE_SYSTEM_NAME_CAPACITY];
+    let capacity = u32::try_from(name.len()).ok()?;
+    // SAFETY: Callers keep the handle open for the call, the name buffer is writable for `capacity` code units,
+    // and the unused outputs are null with zero lengths.
+    #[expect(unsafe_code, reason = "querying the file system name through the Win32 API")]
+    let succeeded = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            capacity,
+        )
+    };
+    if succeeded == 0 {
+        return None;
+    }
+    let length = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(name.get(..length)?))
+}
+
+/// Open `path` for reading its identity, pass the handle to `read`, and close it.
+///
+/// Returns `None` when the path cannot be opened.
+#[cfg(windows)]
+fn with_windows_identity_handle<T>(
+    path: &Path,
+    follow_symlinks: bool,
+    read: impl FnOnce(std::os::windows::io::RawHandle) -> T,
+) -> Option<T> {
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let flags = if follow_symlinks {
         FILE_FLAG_BACKUP_SEMANTICS
@@ -514,9 +598,9 @@ fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u3
             return None;
         }
 
-        let information = windows_file_information(handle);
+        let value = read(handle);
         _ = CloseHandle(handle);
-        information.ok().filter(|(id, _)| has_valid_windows_file_id(*id))
+        Some(value)
     }
 }
 
@@ -524,4 +608,69 @@ fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u3
 #[cfg(not(any(unix, windows)))]
 const fn paths_refer_to_same_file_by_metadata(_left: &Path, _right: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod test_persistent_file_ids {
+    use super::*;
+
+    #[test]
+    fn only_the_fat_family_derives_file_ids_from_the_directory_entry() {
+        for file_system_name in ["FAT", "FAT32", "exFAT", "EXFAT", "fat32", " exFAT "] {
+            assert!(
+                file_ids_follow_the_directory_entry(file_system_name),
+                "{file_system_name}"
+            );
+        }
+        for file_system_name in ["NTFS", "ReFS", "UDF", "CDFS", "NFS", "CsvFS", ""] {
+            assert!(
+                !file_ids_follow_the_directory_entry(file_system_name),
+                "{file_system_name}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_renamed_file_keeps_its_identity_and_another_file_of_the_same_size_and_time_differs() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.bin");
+        let second = directory.path().join("second.bin");
+        fs::write(&first, "same size").unwrap();
+        fs::write(&second, "same-size").unwrap();
+        let modified = fs::metadata(&first).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let first_identity = RegularFileIdentity::capture(&first).unwrap();
+        let second_identity = RegularFileIdentity::capture(&second).unwrap();
+
+        assert_eq!(first_identity.size, second_identity.size);
+        assert_eq!(first_identity.modified, second_identity.modified);
+        assert_ne!(first_identity, second_identity);
+
+        fs::create_dir(directory.path().join("staging")).unwrap();
+        let renamed = directory.path().join("staging").join("renamed.bin");
+        fs::rename(&first, &renamed).unwrap();
+        assert_eq!(RegularFileIdentity::capture(&renamed).unwrap(), first_identity);
+        assert_eq!(
+            RegularFileIdentity::from_open_file(&fs::File::open(&renamed).unwrap()).unwrap(),
+            first_identity
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_file_system_name_of_a_directory_is_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let file_system_name = with_windows_identity_handle(directory.path(), true, windows_file_system_name)
+            .flatten()
+            .unwrap();
+
+        assert_ne!(file_system_name, "");
+        assert!(!file_system_name.contains('\0'), "{file_system_name:?}");
+    }
 }
