@@ -1359,7 +1359,11 @@ mod test_visa_database {
         assert_eq!(probe_source_presence(&regular_file), SourcePresence::Present);
         assert_eq!(probe_source_presence(&subdir), SourcePresence::ConfirmedMissing);
         assert_eq!(probe_source_presence(&missing), SourcePresence::ConfirmedMissing);
+        // Unix reports ENOTDIR for a path under a regular file, while Windows reports it as not found.
+        #[cfg(unix)]
         assert_eq!(probe_source_presence(&under_file), SourcePresence::Inaccessible);
+        #[cfg(windows)]
+        assert_eq!(probe_source_presence(&under_file), SourcePresence::ConfirmedMissing);
     }
 
     #[test]
