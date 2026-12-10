@@ -6,11 +6,20 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cli_tools_common::OverwritePolicy;
+use cli_tools_common::{OverwritePolicy, RegularFileIdentity, dispose_verified_regular_file_with};
 
 use super::VideoConvert;
 use crate::observer::DeleteMethod;
 use crate::types::SubtitleFile;
+
+/// Regular-file identities captured for one [`SubtitleFile`] before ffmpeg reads it.
+///
+/// A paired sidecar (`.idx` and `.sub`) is checked as a unit so neither file is deleted
+/// if the other changed during muxing.
+pub(super) struct CapturedSubtitleSidecar<'a> {
+    /// Every on-disk file belonging to this sidecar and its pre-mux identity.
+    files: Vec<(&'a Path, Option<RegularFileIdentity>)>,
+}
 
 impl VideoConvert<'_> {
     /// Delete a file, or move it to the trash unless permanent deletion is configured.
@@ -27,11 +36,45 @@ impl VideoConvert<'_> {
         }
     }
 
-    /// Delete the subtitle sidecars that were muxed into an output.
-    pub(super) fn delete_subtitle_files(&self, subtitle_files: &[SubtitleFile]) {
-        for subtitle_file in subtitle_files {
-            for path in subtitle_file.paths_to_delete() {
-                self.delete_file_reporting_failure(path);
+    /// Delete only the subtitle sidecars whose files still match the identities captured before ffmpeg ran.
+    ///
+    /// If any file in a paired sidecar (`.idx`/`.sub`) changed, the entire pair is left intact on disk.
+    pub(super) fn delete_verified_subtitle_files(&self, sidecars: &[CapturedSubtitleSidecar<'_>]) {
+        for sidecar in sidecars {
+            let mut verified = Vec::with_capacity(sidecar.files.len());
+            let mut changed_path: Option<&Path> = None;
+            for &(path, expected) in &sidecar.files {
+                match expected {
+                    Some(expected_identity) if RegularFileIdentity::capture(path).ok() == Some(expected_identity) => {
+                        verified.push((path, expected_identity));
+                    }
+                    _ => {
+                        changed_path = Some(path);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(path) = changed_path {
+                let error = anyhow::anyhow!(
+                    "Refusing to delete subtitle sidecar that changed during muxing: {}",
+                    path.display()
+                );
+                self.observer.delete_failed(path, &error);
+                continue;
+            }
+
+            for (path, expected_identity) in verified {
+                let dispose_result = dispose_verified_regular_file_with(path, expected_identity, |staged| {
+                    self.remove_staged_file_io(staged, path)
+                });
+                match dispose_result {
+                    Ok(()) => self.observer.file_removed(path),
+                    Err(error) => {
+                        let error = anyhow::Error::new(error);
+                        self.observer.delete_failed(path, &error);
+                    }
+                }
             }
         }
     }
@@ -153,6 +196,35 @@ impl VideoConvert<'_> {
         }
         Ok(())
     }
+
+    /// Remove a staged regular file using the caller's delete or trash policy, returning an `io::Result`.
+    fn remove_staged_file_io(&self, staged_path: &Path, display_path: &Path) -> std::io::Result<()> {
+        if self.options.delete || cli_tools_common::is_network_path(display_path) {
+            self.observer.deleting(display_path, DeleteMethod::Delete);
+            std::fs::remove_file(staged_path)
+        } else {
+            self.observer.deleting(display_path, DeleteMethod::Trash);
+            if cfg!(test) {
+                std::fs::remove_file(staged_path)
+            } else {
+                cli_tools_common::move_to_trash(staged_path)
+            }
+        }
+    }
+}
+
+/// Capture the pre-mux regular-file identities of every file in `subtitle_files`.
+pub(super) fn capture_subtitle_identities(subtitle_files: &[SubtitleFile]) -> Vec<CapturedSubtitleSidecar<'_>> {
+    subtitle_files
+        .iter()
+        .map(|subtitle_file| CapturedSubtitleSidecar {
+            files: subtitle_file
+                .paths_to_delete()
+                .into_iter()
+                .map(|path| (path, RegularFileIdentity::capture(path).ok()))
+                .collect(),
+        })
+        .collect()
 }
 
 /// Reserve a hidden temporary directory beside `input` and a backup path inside it that keeps `input`'s filename.
@@ -240,6 +312,7 @@ mod test_in_place_replacement {
     struct ReplacementRecorder {
         renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
         removed: Mutex<Vec<PathBuf>>,
+        delete_failed: Mutex<Vec<PathBuf>>,
     }
 
     impl ConvertObserver for ReplacementRecorder {
@@ -252,6 +325,10 @@ mod test_in_place_replacement {
 
         fn file_removed(&self, path: &Path) {
             self.removed.lock().unwrap().push(path.to_path_buf());
+        }
+
+        fn delete_failed(&self, path: &Path, _error: &anyhow::Error) {
+            self.delete_failed.lock().unwrap().push(path.to_path_buf());
         }
     }
 
@@ -281,5 +358,62 @@ mod test_in_place_replacement {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["Movie.x265.mkv"]);
+    }
+
+    #[test]
+    fn verified_subtitle_disposal_reports_removal_only_for_unchanged_sidecars_and_keeps_edited_pairs() {
+        let directory = tempfile::tempdir().unwrap();
+        let unchanged_srt = directory.path().join("Film.Finnish.srt");
+        let edited_srt = directory.path().join("Film.English.srt");
+        let idx = directory.path().join("Film.Swedish.idx");
+        let sub = directory.path().join("Film.Swedish.sub");
+        std::fs::write(&unchanged_srt, b"unchanged").unwrap();
+        std::fs::write(&edited_srt, b"before").unwrap();
+        std::fs::write(&idx, b"idx").unwrap();
+        std::fs::write(&sub, b"sub-before").unwrap();
+
+        let sidecars = vec![
+            SubtitleFile {
+                path: unchanged_srt.clone(),
+                extension: "srt".to_string(),
+                paired_sub_path: None,
+            },
+            SubtitleFile {
+                path: edited_srt.clone(),
+                extension: "srt".to_string(),
+                paired_sub_path: None,
+            },
+            SubtitleFile {
+                path: idx.clone(),
+                extension: "idx".to_string(),
+                paired_sub_path: Some(sub.clone()),
+            },
+        ];
+        let captured = capture_subtitle_identities(&sidecars);
+
+        // Simulate atomic edits to edited_srt and the paired .sub while ffmpeg was running.
+        let srt_tmp = directory.path().join("Film.English.srt.tmp");
+        std::fs::write(&srt_tmp, b"after").unwrap();
+        std::fs::rename(&srt_tmp, &edited_srt).unwrap();
+        let sub_tmp = directory.path().join("Film.Swedish.sub.tmp");
+        std::fs::write(&sub_tmp, b"sub-after").unwrap();
+        std::fs::rename(&sub_tmp, &sub).unwrap();
+
+        let recorder = ReplacementRecorder::default();
+        let converter = VideoConvert::new(
+            ConvertOptions {
+                delete: true,
+                ..ConvertOptions::default()
+            },
+            &recorder,
+        );
+        converter.delete_verified_subtitle_files(&captured);
+
+        assert!(!unchanged_srt.exists());
+        assert_eq!(std::fs::read(&edited_srt).unwrap(), b"after");
+        assert_eq!(std::fs::read(&idx).unwrap(), b"idx");
+        assert_eq!(std::fs::read(&sub).unwrap(), b"sub-after");
+        assert_eq!(*recorder.removed.lock().unwrap(), vec![unchanged_srt]);
+        assert_eq!(*recorder.delete_failed.lock().unwrap(), vec![edited_srt, sub]);
     }
 }
