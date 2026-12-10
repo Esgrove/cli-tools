@@ -571,6 +571,7 @@ impl ThumbnailCreator {
             .args(["-hide_banner", "-nostats", "-loglevel", "warning", "-nostdin", "-y"])
             .arg("-i")
             .arg(&safe_input)
+            .args(["-map", "0:V:0"])
             .arg("-vf")
             .arg(&filter)
             .args(["-frames:v", "1"])
@@ -1012,6 +1013,136 @@ mod test_thumbnail_helpers {
                 .iter()
                 .any(|argument| argument.contains("textfile='header.txt'"))
         );
+    }
+
+    #[test]
+    fn maps_first_non_cover_video_stream_matching_video_info_probe() {
+        let creator = creator(PathBuf::new(), config());
+        let params = ThumbnailParams {
+            interval: 10.0,
+            cols: 3,
+            rows: 4,
+            padding: 8,
+            font_size: 20,
+            metadata_text: "video.mkv".to_string(),
+        };
+
+        let command = creator.build_ffmpeg_command(
+            Path::new("input.mkv"),
+            Path::new("output.jpg"),
+            &params,
+            Path::new("header.txt"),
+        );
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            arguments.windows(2).any(|pair| pair == ["-map", "0:V:0"]),
+            "ffmpeg command must explicitly map 0:V:0: {arguments:?}"
+        );
+    }
+
+    #[test]
+    fn renders_probed_v0_stream_on_multi_track_and_cover_art_inputs() {
+        if !cli_tools_common::command_exists("ffmpeg") || !cli_tools_common::command_exists("ffprobe") {
+            return;
+        }
+        let filters = Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .ok()
+            .map_or_default(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        if !filters.contains("drawtext") {
+            return;
+        }
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+
+        // 1. Two-track MKV where V:0 is portrait 120x160 and V:1 is higher-res landscape 320x180.
+        // Without `-map 0:V:0`, FFmpeg auto-selection picks the higher-resolution landscape V:1.
+        let multi_track = temp_dir.path().join("multi.mkv");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "color=c=red:s=120x160:d=1"])
+            .args(["-f", "lavfi", "-i", "color=c=blue:s=320x180:d=1"])
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:v:0",
+                "-disposition:v:0",
+                "0",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(&multi_track)
+            .status()
+            .expect("generate two-track mkv");
+        assert!(status.success(), "ffmpeg should generate two-track mkv");
+
+        // 2. MP4 with higher-res landscape attached cover art as stream 0 and portrait real video as V:0.
+        let cover_jpg = temp_dir.path().join("cover.jpg");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "color=c=green:s=320x180:d=1", "-frames:v", "1"])
+            .arg(&cover_jpg)
+            .status()
+            .expect("generate cover image");
+        assert!(status.success(), "ffmpeg should generate cover image");
+
+        let with_cover = temp_dir.path().join("with_cover.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&cover_jpg)
+            .args(["-f", "lavfi", "-i", "color=c=red:s=120x160:d=1"])
+            .args(["-map", "0:v:0", "-map", "1:v:0", "-c:v:0", "copy"])
+            .args(["-disposition:v:0", "attached_pic", "-c:v:1", "libx264"])
+            .arg(&with_cover)
+            .status()
+            .expect("generate mp4 with cover art");
+        assert!(status.success(), "ffmpeg should generate mp4 with cover art");
+
+        let mut test_config = config();
+        test_config.cols_portrait = 1;
+        test_config.rows_portrait = 1;
+        test_config.padding_portrait = 0;
+        test_config.scale_width = 120;
+        let mut test_creator = creator(temp_dir.path().to_path_buf(), test_config);
+        test_creator.escaped_font = ThumbnailCreator::escape_for_drawtext(DEFAULT_FONT_FILE);
+
+        for (label, input_path) in [("multi_track", &multi_track), ("with_cover", &with_cover)] {
+            let info = VideoInfo::from_path(input_path).expect("probe video info");
+            assert_eq!(
+                info.resolution,
+                Some(Resolution::new(120, 160)),
+                "{label} should probe portrait V:0"
+            );
+            let params = test_creator.thumbnail_params("sample", &info);
+            assert_eq!(
+                (params.cols, params.rows),
+                (1, 1),
+                "{label} should select portrait grid"
+            );
+
+            let text_file = ThumbnailCreator::write_text_file(&params.metadata_text).expect("write header");
+            let output_jpg = temp_dir.path().join(format!("{label}.jpg"));
+            let mut command = test_creator.build_ffmpeg_command(input_path, &output_jpg, &params, text_file.path());
+            let output = command.output().expect("run ffmpeg thumbnail");
+            assert!(
+                output.status.success(),
+                "{label} ffmpeg failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let rendered = VideoInfo::from_path(&output_jpg).expect("probe rendered jpg");
+            assert_eq!(
+                rendered.resolution,
+                Some(Resolution::new(120, 160)),
+                "{label} rendered thumbnail must match V:0 portrait aspect ratio instead of V:1 landscape"
+            );
+        }
     }
 
     #[test]
