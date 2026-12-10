@@ -14,7 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 use cli_tools_common::file_handling::TargetReservations;
-use cli_tools_common::{PathChange, print_bold, print_green, print_yellow};
+use cli_tools_common::{PathChange, RegularFileIdentity, print_bold, print_green, print_yellow};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use cli_tools_media::Resolution;
 use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
@@ -47,6 +47,8 @@ struct ProbeCandidate {
     path: PathBuf,
     /// Fingerprint captured before probing, when available.
     fingerprint: Option<FileFingerprint>,
+    /// No-follow regular-file identity captured before probing, when available.
+    identity: Option<RegularFileIdentity>,
 }
 
 /// Freshly probed video metadata waiting to be written back to the scan cache.
@@ -63,6 +65,7 @@ struct ProbedCacheEntry {
 struct ProbeAttempt {
     path: PathBuf,
     fingerprint: Option<FileFingerprint>,
+    identity: Option<RegularFileIdentity>,
     result: anyhow::Result<VideoInfo>,
 }
 
@@ -294,6 +297,26 @@ fn delete_low_resolution_files(
     cache: Option<&mut ScanCache>,
     lock_store: Option<&ActiveLockStore>,
 ) -> (Vec<FFProbeResult>, OperationCounts) {
+    delete_low_resolution_files_with(
+        results,
+        limit,
+        config,
+        cache,
+        lock_store,
+        &cli_tools_common::trash_or_delete_file,
+    )
+}
+
+/// Deletes files with valid non-zero resolution smaller than `limit`, using `dispose_file`.
+/// Returns the files not selected for deletion and the deletion counts.
+fn delete_low_resolution_files_with(
+    results: Vec<FFProbeResult>,
+    limit: u32,
+    config: &Config,
+    cache: Option<&mut ScanCache>,
+    lock_store: Option<&ActiveLockStore>,
+    dispose_file: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> (Vec<FFProbeResult>, OperationCounts) {
     let mut counts = OperationCounts::default();
     let (to_delete, to_keep): (Vec<_>, Vec<_>) = results.into_iter().partition(|result| {
         result.resolution.width > 0 && result.resolution.height > 0 && result.resolution.is_smaller_than(limit)
@@ -328,13 +351,20 @@ fn delete_low_resolution_files(
                         );
                         continue;
                     }
-                    Err(_) => None,
+                    Err(error) => {
+                        counts.failed += 1;
+                        cli_tools_common::print_error!(
+                            "Skipping {} because active lock could not be acquired: {error}",
+                            result.file.display()
+                        );
+                        continue;
+                    }
                 }
             } else {
                 None
             };
 
-            match result.delete(config.dryrun) {
+            match result.delete_with(config.dryrun, dispose_file) {
                 Ok(()) => {
                     counts.succeeded += 1;
                     if !config.dryrun {
@@ -452,11 +482,17 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
         .into_par_iter()
         .map(|path| ProbeCandidate {
             fingerprint: fingerprint_file(&path).ok(),
+            identity: RegularFileIdentity::capture(&path).ok(),
             path,
         })
         .collect();
 
-    for ProbeCandidate { path, fingerprint } in fingerprinted {
+    for ProbeCandidate {
+        path,
+        fingerprint,
+        identity,
+    } in fingerprinted
+    {
         if let (Some(path_str), Some(fingerprint)) = (path.to_str(), fingerprint)
             && let Some(cached) = cached_entries.get(path_str)
             && cached.is_current(&fingerprint)
@@ -466,77 +502,22 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
             results.push(FFProbeResult {
                 file: path,
                 resolution: Resolution::new(cached.width, cached.height),
+                identity,
             });
         } else {
-            cache_misses.push(ProbeCandidate { path, fingerprint });
+            cache_misses.push(ProbeCandidate {
+                path,
+                fingerprint,
+                identity,
+            });
         }
     }
 
     let mut failed = 0usize;
     if !cache_misses.is_empty() {
-        let progress_bar = if cfg!(test) {
-            ProgressBar::hidden()
-        } else {
-            let bar = ProgressBar::new(cache_misses.len() as u64);
-            bar.set_style(
-                ProgressStyle::default_bar()
-                    .template(PROGRESS_BAR_TEMPLATE)?
-                    .progress_chars(PROGRESS_BAR_CHARS),
-            );
-            bar
-        };
-
-        let attempts: Vec<ProbeAttempt> = cache_misses
-            .into_par_iter()
-            .map(|candidate| {
-                let result = VideoInfo::from_path(&candidate.path);
-                progress_bar.inc(1);
-                ProbeAttempt {
-                    path: candidate.path,
-                    fingerprint: candidate.fingerprint,
-                    result,
-                }
-            })
-            .collect();
-        progress_bar.finish_and_clear();
-
-        let mut newly_probed: Vec<ProbedCacheEntry> = Vec::new();
-        for attempt in attempts {
-            match attempt.result {
-                Ok(info) => {
-                    if let Some(fingerprint) = attempt.fingerprint {
-                        newly_probed.push(ProbedCacheEntry {
-                            path: attempt.path.clone(),
-                            info: info.clone(),
-                            fingerprint,
-                        });
-                    }
-                    if let Some(resolution) = info.resolution {
-                        results.push(FFProbeResult {
-                            file: attempt.path,
-                            resolution,
-                        });
-                    } else {
-                        eprintln!("Error: No resolution found for {}", attempt.path.display());
-                        failed += 1;
-                    }
-                }
-                Err(error) => {
-                    eprintln!("Error: {error}");
-                    failed += 1;
-                }
-            }
-        }
-
-        if let Some(scan_cache) = cache
-            && !newly_probed.is_empty()
-        {
-            let batch: Vec<(&Path, &VideoInfo, FileFingerprint)> = newly_probed
-                .iter()
-                .map(|entry| (entry.path.as_path(), &entry.info, entry.fingerprint))
-                .collect();
-            let _ = scan_cache.batch_upsert_with_fingerprints(&batch);
-        }
+        let (probed_results, probe_failures) = probe_cache_misses(cache_misses, cache)?;
+        results.extend(probed_results);
+        failed += probe_failures;
     }
 
     results.sort_unstable_by(|a, b| a.resolution.cmp(&b.resolution).then_with(|| a.file.cmp(&b.file)));
@@ -544,14 +525,97 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
     Ok((results, failed))
 }
 
+/// Probe cache-miss video files in parallel, verifying their regular-file identity across probing.
+fn probe_cache_misses(
+    cache_misses: Vec<ProbeCandidate>,
+    cache: Option<&mut ScanCache>,
+) -> anyhow::Result<(Vec<FFProbeResult>, usize)> {
+    let progress_bar = if cfg!(test) {
+        ProgressBar::hidden()
+    } else {
+        let bar = ProgressBar::new(cache_misses.len() as u64);
+        bar.set_style(
+            ProgressStyle::default_bar()
+                .template(PROGRESS_BAR_TEMPLATE)?
+                .progress_chars(PROGRESS_BAR_CHARS),
+        );
+        bar
+    };
+
+    let attempts: Vec<ProbeAttempt> = cache_misses
+        .into_par_iter()
+        .map(|candidate| {
+            let result = VideoInfo::from_path(&candidate.path);
+            let post_identity = RegularFileIdentity::capture(&candidate.path).ok();
+            let verified_identity = candidate.identity.filter(|before| post_identity == Some(*before));
+            progress_bar.inc(1);
+            ProbeAttempt {
+                path: candidate.path,
+                fingerprint: candidate.fingerprint,
+                identity: verified_identity,
+                result,
+            }
+        })
+        .collect();
+    progress_bar.finish_and_clear();
+
+    let mut results = Vec::new();
+    let mut failed = 0usize;
+    let mut newly_probed: Vec<ProbedCacheEntry> = Vec::new();
+    for attempt in attempts {
+        match attempt.result {
+            Ok(info) => {
+                if let Some(fingerprint) = attempt.fingerprint {
+                    newly_probed.push(ProbedCacheEntry {
+                        path: attempt.path.clone(),
+                        info: info.clone(),
+                        fingerprint,
+                    });
+                }
+                if let Some(resolution) = info.resolution {
+                    results.push(FFProbeResult {
+                        file: attempt.path,
+                        resolution,
+                        identity: attempt.identity,
+                    });
+                } else {
+                    eprintln!("Error: No resolution found for {}", attempt.path.display());
+                    failed += 1;
+                }
+            }
+            Err(error) => {
+                eprintln!("Error: {error}");
+                failed += 1;
+            }
+        }
+    }
+
+    if let Some(scan_cache) = cache
+        && !newly_probed.is_empty()
+    {
+        let batch: Vec<(&Path, &VideoInfo, FileFingerprint)> = newly_probed
+            .iter()
+            .map(|entry| (entry.path.as_path(), &entry.info, entry.fingerprint))
+            .collect();
+        let _ = scan_cache.batch_upsert_with_fingerprints(&batch);
+    }
+
+    Ok((results, failed))
+}
+
 /// Run ffprobe on a single file and parse its display resolution.
 #[cfg(test)]
 fn run_ffprobe(file: PathBuf) -> anyhow::Result<FFProbeResult> {
+    let identity = RegularFileIdentity::capture(&file).ok();
     let info = VideoInfo::from_path(&file)?;
     let resolution = info
         .resolution
         .ok_or_else(|| anyhow!("No resolution found for {}", file.display()))?;
-    Ok(FFProbeResult { file, resolution })
+    Ok(FFProbeResult {
+        file,
+        resolution,
+        identity,
+    })
 }
 
 #[cfg(test)]
@@ -1106,14 +1170,18 @@ mod test_gather_video_files {
             FFProbeResult {
                 file: zero_path.clone(),
                 resolution: Resolution::new(0, 0),
+                identity: RegularFileIdentity::capture(&zero_path).ok(),
             },
             FFProbeResult {
                 file: small_path.clone(),
                 resolution: Resolution::new(320, 240),
+                identity: RegularFileIdentity::capture(&small_path).ok(),
             },
         ];
 
-        let (kept, deletions) = delete_low_resolution_files(results, 500, &config, None, None);
+        let (kept, deletions) = delete_low_resolution_files_with(results, 500, &config, None, None, &|staged| {
+            std::fs::remove_file(staged)
+        });
         assert_eq!(deletions.succeeded, 1);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].file, zero_path);
@@ -1193,6 +1261,7 @@ mod test_add_resolution_labels {
             .map(|file| FFProbeResult {
                 file,
                 resolution: Resolution::new(1920, 1080),
+                identity: None,
             })
             .collect();
 
@@ -1207,6 +1276,7 @@ mod test_add_resolution_labels {
         let mislabeled = FFProbeResult {
             file: directory.path().join("A.2560x1440.mp4"),
             resolution: Resolution::new(1920, 1080),
+            identity: None,
         };
         let pending_target = mislabeled
             .new_path_if_needed()
@@ -1215,6 +1285,7 @@ mod test_add_resolution_labels {
         let pending = FFProbeResult {
             file: pending_target,
             resolution: Resolution::new(2560, 1440),
+            identity: None,
         };
         assert!(
             pending.new_path_if_needed().expect("target").is_some(),
@@ -1269,6 +1340,7 @@ mod test_existing_labels {
         let probed = FFProbeResult {
             file: tree.join("Show.S01E01.1080p.x265.mp4"),
             resolution: Resolution::new(1280, 720),
+            identity: None,
         };
 
         let renamed = add_resolution_labels(&config_for(&tree, Some(500)), vec![probed], None, None);
@@ -1283,6 +1355,7 @@ mod test_existing_labels {
         let probed = FFProbeResult {
             file: tree.join("Show.1920x1080.mp4"),
             resolution: Resolution::new(1920, 1080),
+            identity: None,
         };
 
         let renamed = add_resolution_labels(&config_for(&tree, Some(500)), vec![probed], None, None);
@@ -1297,6 +1370,7 @@ mod test_existing_labels {
         let probed = FFProbeResult {
             file: tree.join("Season.1080p/Show.S01E01.mp4"),
             resolution: Resolution::new(1280, 720),
+            identity: None,
         };
 
         let renamed = add_resolution_labels(&config_for(&tree, Some(500)), vec![probed], None, None);
@@ -1329,6 +1403,7 @@ mod test_delete_low_resolution_files {
         FFProbeResult {
             file: PathBuf::from(name),
             resolution: Resolution::new(width, height),
+            identity: None,
         }
     }
 
@@ -1635,6 +1710,7 @@ mod test_add_resolution_labels_in_trees {
             .map(|relative| FFProbeResult {
                 file: tree.join(relative),
                 resolution: Resolution::new(width, height),
+                identity: None,
             })
             .collect()
     }
@@ -1804,10 +1880,12 @@ mod test_add_resolution_labels_in_trees {
             FFProbeResult {
                 file: busy_file.clone(),
                 resolution: Resolution::new(1920, 1080),
+                identity: None,
             },
             FFProbeResult {
                 file: free_file.clone(),
                 resolution: Resolution::new(1920, 1080),
+                identity: None,
             },
         ];
 
@@ -1886,14 +1964,17 @@ mod test_pending_sources {
             FFProbeResult {
                 file: file_a,
                 resolution: Resolution::new(640, 480),
+                identity: None,
             },
             FFProbeResult {
                 file: file_b,
                 resolution: Resolution::new(1280, 720),
+                identity: None,
             },
             FFProbeResult {
                 file: file_c,
                 resolution: Resolution::new(1280, 720),
+                identity: None,
             },
         ];
 
@@ -1925,10 +2006,12 @@ mod test_pending_sources {
             FFProbeResult {
                 file: locked.clone(),
                 resolution: Resolution::new(1280, 720),
+                identity: None,
             },
             FFProbeResult {
                 file: incoming.clone(),
                 resolution: Resolution::new(1920, 1080),
+                identity: None,
             },
         ];
 
@@ -1954,10 +2037,12 @@ mod test_pending_sources {
             FFProbeResult {
                 file: incoming,
                 resolution: Resolution::new(1920, 1080),
+                identity: None,
             },
             FFProbeResult {
                 file: pending,
                 resolution: Resolution::new(3840, 2160),
+                identity: None,
             },
         ];
 
@@ -1969,5 +2054,203 @@ mod test_pending_sources {
             .collect();
         contents.sort();
         assert_eq!(contents, ["incoming", "pending"]);
+    }
+}
+
+#[cfg(test)]
+mod test_identity_guarded_delete {
+    use std::cell::Cell;
+    use std::time::{Duration, SystemTime};
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    fn delete_config(root: &Path) -> Config {
+        Config {
+            debug: false,
+            delete_limit: Some(500),
+            no_cache: true,
+            dryrun: false,
+            overwrite: false,
+            path: root.to_path_buf(),
+            recurse: false,
+            verbose: false,
+        }
+    }
+
+    #[test]
+    fn refuses_same_size_mtime_replacement_and_in_place_edit() {
+        let tree = TempTree::new();
+        let clip = tree.file_with("small.mp4", "123456");
+        let fixed_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&clip)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        let probed_identity = RegularFileIdentity::capture(&clip).ok();
+
+        let disposer_called = Cell::new(false);
+        let disposer = |_: &Path| -> std::io::Result<()> {
+            disposer_called.set(true);
+            Ok(())
+        };
+
+        // Case 1: replaced with a different regular file with identical size and modification time.
+        let replacement = tree.file_with("replacement.mp4", "654321");
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        std::fs::remove_file(&clip).unwrap();
+        std::fs::rename(&replacement, &clip).unwrap();
+
+        let (_, counts) = delete_low_resolution_files_with(
+            vec![FFProbeResult {
+                file: clip.clone(),
+                resolution: Resolution::new(320, 240),
+                identity: probed_identity,
+            }],
+            500,
+            &delete_config(tree.path()),
+            None,
+            None,
+            &disposer,
+        );
+        assert!(!disposer_called.get());
+        assert_eq!(counts.succeeded, 0);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.changes, Vec::<PathChange>::new());
+        assert_eq!(tree.read("small.mp4"), "654321");
+
+        // Case 2: modified in place on the same inode.
+        let edited_identity = RegularFileIdentity::capture(&clip).ok();
+        std::fs::write(&clip, "full resolution download bytes").unwrap();
+        let (_, counts) = delete_low_resolution_files_with(
+            vec![FFProbeResult {
+                file: clip,
+                resolution: Resolution::new(320, 240),
+                identity: edited_identity,
+            }],
+            500,
+            &delete_config(tree.path()),
+            None,
+            None,
+            &disposer,
+        );
+        assert!(!disposer_called.get());
+        assert_eq!(counts.succeeded, 0);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.changes, Vec::<PathChange>::new());
+        assert_eq!(tree.read("small.mp4"), "full resolution download bytes");
+    }
+
+    #[test]
+    fn refuses_directory_symlink_and_missing_identity() {
+        let tree = TempTree::new();
+        let clip = tree.file_with("small.mp4", "123456");
+        let probed_identity = RegularFileIdentity::capture(&clip).ok();
+
+        let disposer_called = Cell::new(false);
+        let disposer = |_: &Path| -> std::io::Result<()> {
+            disposer_called.set(true);
+            Ok(())
+        };
+
+        // Case 1: replaced with a populated directory.
+        std::fs::remove_file(&clip).unwrap();
+        std::fs::create_dir(&clip).unwrap();
+        std::fs::write(clip.join("keep.txt"), "safe").unwrap();
+        let (_, counts) = delete_low_resolution_files_with(
+            vec![FFProbeResult {
+                file: clip.clone(),
+                resolution: Resolution::new(320, 240),
+                identity: probed_identity,
+            }],
+            500,
+            &delete_config(tree.path()),
+            None,
+            None,
+            &disposer,
+        );
+        assert!(!disposer_called.get());
+        assert_eq!(counts.succeeded, 0);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.changes, Vec::<PathChange>::new());
+        assert_eq!(std::fs::read_to_string(clip.join("keep.txt")).unwrap(), "safe");
+
+        // Case 2: replaced with a symlink.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&clip).unwrap();
+            let target = tree.file_with("target.mp4", "target");
+            std::os::unix::fs::symlink(&target, &clip).unwrap();
+            let (_, counts) = delete_low_resolution_files_with(
+                vec![FFProbeResult {
+                    file: clip.clone(),
+                    resolution: Resolution::new(320, 240),
+                    identity: probed_identity,
+                }],
+                500,
+                &delete_config(tree.path()),
+                None,
+                None,
+                &disposer,
+            );
+            assert!(!disposer_called.get());
+            assert_eq!(counts.succeeded, 0);
+            assert_eq!(counts.failed, 1);
+            assert_eq!(counts.changes, Vec::<PathChange>::new());
+            assert!(std::fs::symlink_metadata(&clip).unwrap().file_type().is_symlink());
+        }
+
+        // Case 3: missing identity fails closed even for a regular file.
+        let missing_id_file = tree.file_with("unverified.mp4", "data");
+        let (_, counts) = delete_low_resolution_files_with(
+            vec![FFProbeResult {
+                file: missing_id_file.clone(),
+                resolution: Resolution::new(320, 240),
+                identity: None,
+            }],
+            500,
+            &delete_config(tree.path()),
+            None,
+            None,
+            &disposer,
+        );
+        assert!(!disposer_called.get());
+        assert_eq!(counts.succeeded, 0);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.changes, Vec::<PathChange>::new());
+        assert!(missing_id_file.is_file());
+    }
+
+    #[test]
+    fn deletes_unchanged_probed_file_and_records_removal() {
+        let tree = TempTree::new();
+        let clip = tree.file_with("low.mp4", "small video");
+        let identity = RegularFileIdentity::capture(&clip).ok();
+
+        let (_, counts) = delete_low_resolution_files_with(
+            vec![FFProbeResult {
+                file: clip.clone(),
+                resolution: Resolution::new(320, 240),
+                identity,
+            }],
+            500,
+            &delete_config(tree.path()),
+            None,
+            None,
+            &|staged| std::fs::remove_file(staged),
+        );
+
+        assert_eq!(counts.succeeded, 1);
+        assert_eq!(counts.failed, 0);
+        assert!(!clip.exists());
+        assert_eq!(counts.changes, vec![PathChange::removed_file(&clip)]);
     }
 }

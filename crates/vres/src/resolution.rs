@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use colored::Colorize;
 use regex::Regex;
 
+use cli_tools_common::RegularFileIdentity;
 use cli_tools_dots::remove_extra_dots;
 use cli_tools_media::Resolution;
 
@@ -39,13 +40,19 @@ pub struct FFProbeResult {
     pub(crate) file: PathBuf,
     /// Detected video resolution.
     pub(crate) resolution: Resolution,
+    /// Regular-file identity captured at probe or cache-hit time, required before deletion.
+    pub(crate) identity: Option<RegularFileIdentity>,
 }
 
 impl FFProbeResult {
-    /// Delete the video file by moving it to trash (or permanently if trash is unavailable).
+    /// Delete the video file after verifying its probed regular-file identity, using `dispose_file`.
     ///
     /// Prints the file resolution and path. In dryrun mode, only prints without deleting.
-    pub(crate) fn delete(&self, dryrun: bool) -> anyhow::Result<()> {
+    pub(crate) fn delete_with(
+        &self,
+        dryrun: bool,
+        dispose_file: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
         let path_str = cli_tools_common::path_to_string_relative(&self.file);
         println!(
             "{:>4}x{:<4}   {}",
@@ -54,11 +61,13 @@ impl FFProbeResult {
             path_str.red()
         );
         if !dryrun {
-            if cfg!(test) {
-                std::fs::remove_file(&self.file)?;
-            } else {
-                cli_tools_common::trash_or_delete(&self.file)?;
-            }
+            let expected = self.identity.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Refusing to delete {}: regular-file identity was not established when probed",
+                    self.file.display()
+                )
+            })?;
+            cli_tools_common::dispose_verified_regular_file_with(&self.file, expected, dispose_file)?;
         }
         Ok(())
     }
@@ -192,6 +201,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -212,6 +222,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -229,6 +240,7 @@ mod ffprobe_result_tests {
         let upper_label = temp_dir.path().join("video.1080P.mp4");
         std::fs::write(&upper_label, b"video").expect("write");
         let result = FFProbeResult {
+            identity: None,
             file: upper_label,
             resolution: Resolution::new(1920, 1080),
         };
@@ -237,6 +249,7 @@ mod ffprobe_result_tests {
         let lower_vertical = temp_dir.path().join("video.vertical.1080p.mp4");
         std::fs::write(&lower_vertical, b"video").expect("write");
         let vertical_result = FFProbeResult {
+            identity: None,
             file: lower_vertical,
             resolution: Resolution::new(1080, 1920),
         };
@@ -245,6 +258,7 @@ mod ffprobe_result_tests {
         let zero_file = temp_dir.path().join("unknown.mp4");
         std::fs::write(&zero_file, b"video").expect("write");
         let zero_result = FFProbeResult {
+            identity: None,
             file: zero_file,
             resolution: Resolution::new(0, 0),
         };
@@ -259,6 +273,7 @@ mod ffprobe_result_tests {
         std::fs::write(&source, b"video").expect("write");
 
         let result = FFProbeResult {
+            identity: None,
             file: source,
             resolution: Resolution::new(567, 1234),
         };
@@ -272,6 +287,7 @@ mod ffprobe_result_tests {
         std::fs::write(&src2, b"clip").expect("write");
         if cli_tools_common::test_support::create_symlink(&temp_dir.path().join("missing.mp4"), &dangling) {
             let result2 = FFProbeResult {
+                identity: None,
                 file: src2,
                 resolution: Resolution::new(1920, 1080),
             };
@@ -289,6 +305,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -310,6 +327,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -339,6 +357,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -372,6 +391,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -401,6 +421,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -425,6 +446,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -456,6 +478,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -485,6 +508,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 720,
@@ -505,6 +529,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 540,
@@ -528,6 +553,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -548,6 +574,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 960,
@@ -568,6 +595,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -588,6 +616,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -611,6 +640,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -635,6 +665,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -668,6 +699,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -693,6 +725,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 960,
@@ -713,6 +746,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 720,
@@ -733,6 +767,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path.clone(),
             resolution: Resolution {
                 width: 320,
@@ -741,7 +776,9 @@ mod ffprobe_result_tests {
         };
 
         // Dryrun should not delete the file
-        result.delete(true).unwrap();
+        result
+            .delete_with(true, cli_tools_common::trash_or_delete_file)
+            .unwrap();
         assert!(file_path.exists());
     }
 
@@ -752,6 +789,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: RegularFileIdentity::capture(&file_path).ok(),
             file: file_path.clone(),
             resolution: Resolution {
                 width: 320,
@@ -759,8 +797,10 @@ mod ffprobe_result_tests {
             },
         };
 
-        // Actual delete should remove the file
-        result.delete(false).unwrap();
+        // Actual delete should remove the verified regular file through the injected disposer
+        result
+            .delete_with(false, |staged| std::fs::remove_file(staged))
+            .unwrap();
         assert!(!file_path.exists());
     }
 
@@ -772,6 +812,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path.clone(),
             resolution: Resolution {
                 width: 1920,
@@ -793,6 +834,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path.clone(),
             resolution: Resolution {
                 width: 1920,
@@ -815,6 +857,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&new_path).expect("Failed to create existing file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -836,6 +879,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&new_path).expect("Failed to create existing file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path.clone(),
             resolution: Resolution {
                 width: 1920,
@@ -852,6 +896,7 @@ mod ffprobe_result_tests {
     #[test]
     fn ordering_by_resolution() {
         let result1 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("a.mp4"),
             resolution: Resolution {
                 width: 1280,
@@ -859,6 +904,7 @@ mod ffprobe_result_tests {
             },
         };
         let result2 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("b.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -871,6 +917,7 @@ mod ffprobe_result_tests {
     #[test]
     fn ordering_same_resolution_by_file() {
         let result1 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("a.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -878,6 +925,7 @@ mod ffprobe_result_tests {
             },
         };
         let result2 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("b.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -890,6 +938,7 @@ mod ffprobe_result_tests {
     #[test]
     fn equality() {
         let result1 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -897,6 +946,7 @@ mod ffprobe_result_tests {
             },
         };
         let result2 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -909,6 +959,7 @@ mod ffprobe_result_tests {
     #[test]
     fn inequality_different_file() {
         let result1 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video1.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -916,6 +967,7 @@ mod ffprobe_result_tests {
             },
         };
         let result2 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video2.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -928,6 +980,7 @@ mod ffprobe_result_tests {
     #[test]
     fn inequality_different_resolution() {
         let result1 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -935,6 +988,7 @@ mod ffprobe_result_tests {
             },
         };
         let result2 = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video.mp4"),
             resolution: Resolution {
                 width: 1280,
@@ -951,6 +1005,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -971,6 +1026,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1600,
@@ -991,6 +1047,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1280,
@@ -1011,6 +1068,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 3840,
@@ -1031,6 +1089,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1280,
@@ -1049,6 +1108,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 720,
@@ -1068,6 +1128,7 @@ mod ffprobe_result_tests {
         // FFProbeResult derives Ord which sorts by file path first, then resolution
         let mut results = [
             FFProbeResult {
+                identity: None,
                 file: PathBuf::from("c.mp4"),
                 resolution: Resolution {
                     width: 1920,
@@ -1075,6 +1136,7 @@ mod ffprobe_result_tests {
                 },
             },
             FFProbeResult {
+                identity: None,
                 file: PathBuf::from("a.mp4"),
                 resolution: Resolution {
                     width: 1280,
@@ -1082,6 +1144,7 @@ mod ffprobe_result_tests {
                 },
             },
             FFProbeResult {
+                identity: None,
                 file: PathBuf::from("b.mp4"),
                 resolution: Resolution {
                     width: 3840,
@@ -1101,6 +1164,7 @@ mod ffprobe_result_tests {
     #[test]
     fn debug_format() {
         let result = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video.mp4"),
             resolution: Resolution {
                 width: 1920,
@@ -1121,6 +1185,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1145,6 +1210,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1280,
@@ -1169,6 +1235,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 3840,
@@ -1193,6 +1260,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1217,6 +1285,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1241,6 +1310,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1262,6 +1332,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1286,6 +1357,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -1310,6 +1382,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1334,6 +1407,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1600,
@@ -1358,6 +1432,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1080,
@@ -1382,6 +1457,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1406,6 +1482,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1426,6 +1503,7 @@ mod ffprobe_result_tests {
     #[test]
     fn new_path_if_needed_replaces_other_resolutions_with_the_label() {
         let result = FFProbeResult {
+            identity: None,
             file: PathBuf::from("video.2560x1440.or.1920x1080.mp4"),
             resolution: Resolution::new(1920, 1080),
         };
@@ -1438,6 +1516,7 @@ mod ffprobe_result_tests {
     #[test]
     fn new_path_if_needed_replaces_a_larger_resolution_of_a_720p_video() {
         let result = FFProbeResult {
+            identity: None,
             file: PathBuf::from("upscaled.2560x1440.mp4"),
             resolution: Resolution::new(1280, 720),
         };
@@ -1455,6 +1534,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1920,
@@ -1492,6 +1572,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 1234,
@@ -1513,6 +1594,7 @@ mod ffprobe_result_tests {
         std::fs::File::create(&file_path).expect("Failed to create file");
 
         let result = FFProbeResult {
+            identity: None,
             file: file_path,
             resolution: Resolution {
                 width: 567,
@@ -1533,6 +1615,7 @@ mod ffprobe_result_tests {
         let ten_bit = temp_dir.path().join("movie.10bit.x265.mkv");
         std::fs::File::create(&ten_bit).expect("create");
         let result = FFProbeResult {
+            identity: None,
             file: ten_bit,
             resolution: Resolution::new(1920, 1080),
         };
@@ -1550,6 +1633,7 @@ mod ffprobe_result_tests {
         let vertical_bare = temp_dir.path().join("clip.1080p.mp4");
         std::fs::File::create(&vertical_bare).expect("create");
         let vertical_result = FFProbeResult {
+            identity: None,
             file: vertical_bare,
             resolution: Resolution::new(1080, 1920),
         };
@@ -1567,6 +1651,7 @@ mod ffprobe_result_tests {
         let partial = temp_dir.path().join("episode_1080part2.mp4");
         std::fs::File::create(&partial).expect("create");
         let partial_result = FFProbeResult {
+            identity: None,
             file: partial,
             resolution: Resolution::new(1920, 1080),
         };
@@ -1581,6 +1666,7 @@ mod test_label_replacement {
     /// The file name vres picks for `name` at the given resolution, or `name` when no rename is needed.
     fn relabeled(name: &str, width: u32, height: u32) -> String {
         let result = FFProbeResult {
+            identity: None,
             file: PathBuf::from(name),
             resolution: Resolution::new(width, height),
         };
