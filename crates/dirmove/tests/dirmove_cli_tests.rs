@@ -665,6 +665,81 @@ fn file_moves_skip_actively_locked_files_and_move_the_rest() {
 }
 
 #[test]
+fn two_same_basename_sources_cannot_bypass_foreign_destination_lease_under_force() {
+    let tree = TempTree::new();
+    tree.file_with("InboxA/Show.Alpha.S01E01.mkv", "first");
+    tree.file_with("InboxB/Show.Alpha.S01E01.mkv", "second");
+    let target = tree.file_with("Library/Show Alpha/Show.Alpha.S01E01.mkv", "held by worker");
+    let home = TempTree::new();
+
+    let indexed = [
+        "InboxA/Show.Alpha.S01E01.mkv",
+        "InboxB/Show.Alpha.S01E01.mkv",
+        "Library/Show Alpha",
+        "Library/Show Alpha/Show.Alpha.S01E01.mkv",
+    ]
+    .map(|relative| tree.join(relative));
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+
+    let db_path = home.join(".local/share/cli-tools/cli-tools.redb");
+    let store = ActiveLockStore::open_at(db_path, "vconvert").expect("open lock store");
+    let AcquireOutcome::Acquired(guard) = store
+        .try_acquire(std::slice::from_ref(&target), "convert")
+        .expect("acquire destination lock")
+    else {
+        panic!("destination should be free before the run");
+    };
+
+    let blocked = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--files-only",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+        ])
+        .args([tree.join("InboxA"), tree.join("InboxB")])
+        .output()
+        .expect("dirmove should run");
+    assert_success(&blocked);
+    assert_eq!(tree.read("InboxA/Show.Alpha.S01E01.mkv"), "first");
+    assert_eq!(tree.read("InboxB/Show.Alpha.S01E01.mkv"), "second");
+    assert_eq!(
+        tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"),
+        "held by worker",
+        "foreign destination lease must block every candidate targeting it:\n{}",
+        stdout(&blocked)
+    );
+    assert_eq!(
+        index.indexed_paths(),
+        vec![
+            "InboxA/Show.Alpha.S01E01.mkv",
+            "InboxB/Show.Alpha.S01E01.mkv",
+            "Library/Show Alpha",
+            "Library/Show Alpha/Show.Alpha.S01E01.mkv",
+        ]
+    );
+
+    // Releasing the foreign lease allows one eligible candidate to move while keeping the second source intact.
+    drop(guard);
+    let released = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--files-only",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+        ])
+        .args([tree.join("InboxA"), tree.join("InboxB")])
+        .output()
+        .expect("dirmove should run after lease release");
+    assert_success(&released);
+    assert!(!tree.exists("InboxA/Show.Alpha.S01E01.mkv"));
+    assert_eq!(tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"), "first");
+    assert_eq!(tree.read("InboxB/Show.Alpha.S01E01.mkv"), "second");
+}
+
+#[test]
 fn custom_and_normal_matches_under_force_do_not_overwrite_same_run_destination() {
     let tree = TempTree::new();
     tree.file_with("InboxA/Show.Alpha.S01E01.mkv", "first copy");

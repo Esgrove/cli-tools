@@ -16,7 +16,7 @@ use cli_tools_common::{
     PathChange, TargetReservations, count_label, format_text_with_highlight, path_to_filename_string, print_bold,
     print_error, print_yellow,
 };
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard, normalize_lock_path};
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
 use cli_tools_dirmove::{
     DirectoryInfo, DirectoryMatcher, DirectoryMerger, FileInfo, FileMatch, PrefixGrouper, Roots, Scanner, Unpacker,
     matcher, merge, mover, utils,
@@ -979,41 +979,32 @@ impl DirMove {
 
         let mut unlocked_files = Vec::with_capacity(files.len());
         let mut locked_skips = Vec::new();
-        let mut guard = None;
-        let batch = lock_store.as_ref().and_then(|store| {
-            let mut claimed_targets = HashSet::new();
+        let guard = if let Some(store) = lock_store.as_ref() {
             let lock_groups: Vec<Vec<PathBuf>> = files
                 .iter()
-                .map(|file| {
-                    let target = dir_path.join(path_to_filename_string(file));
-                    let mut lock_paths = vec![file.clone()];
-                    if claimed_targets.insert(normalize_lock_path(&target)) {
-                        lock_paths.push(target);
-                    }
-                    lock_paths
-                })
+                .map(|file| vec![file.clone(), dir_path.join(path_to_filename_string(file))])
                 .collect();
-            store.try_acquire_each(&lock_groups, "move").ok()
-        });
-        match batch {
-            Some(batch) => {
-                for (file, holder) in files.iter().zip(batch.holders) {
-                    if let Some(holder) = holder {
-                        print_yellow!(
-                            "Skipping locked file (held by {} pid {}): {}",
-                            holder.tool,
-                            holder.pid,
-                            file.display()
-                        );
-                        locked_skips.push(file.clone());
-                    } else {
-                        unlocked_files.push(file.clone());
-                    }
+            let batch = store
+                .try_acquire_each(&lock_groups, "move")
+                .map_err(|error| anyhow::anyhow!("Failed to acquire active locks for file moves: {error:#}"))?;
+            for (file, holder) in files.iter().zip(batch.holders) {
+                if let Some(holder) = holder {
+                    print_yellow!(
+                        "Skipping locked file (held by {} pid {}): {}",
+                        holder.tool,
+                        holder.pid,
+                        file.display()
+                    );
+                    locked_skips.push(file.clone());
+                } else {
+                    unlocked_files.push(file.clone());
                 }
-                guard = Some(batch.guard);
             }
-            None => unlocked_files.extend_from_slice(files),
-        }
+            Some(batch.guard)
+        } else {
+            unlocked_files.extend_from_slice(files);
+            None
+        };
 
         let mut report = mover::move_files_to_target_dir_with_reservations(
             dir_path,
