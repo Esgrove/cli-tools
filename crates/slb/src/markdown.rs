@@ -75,13 +75,26 @@ const INLINE_HTML_TAGS: &[&str] = &[
     "a", "abbr", "b", "br", "code", "em", "i", "kbd", "mark", "p", "small", "span", "strong", "sub", "sup", "u",
 ];
 
-/// Matches a preformatted HTML opening tag where a raw block can start.
-static RE_PRE_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s{0,3}<pre(?:[\s/>]|$)").expect("Invalid preformatted HTML opener"));
+/// Matches a `CommonMark` type 1 raw HTML opening tag (`pre`, `script`, `style`, or `textarea`).
+static RE_RAW_HTML_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s{0,3}<(pre|script|style|textarea)(?:[\s>]|$)").expect("Invalid raw HTML opener")
+});
 
-/// Matches a preformatted HTML closing tag.
+/// Matches a closing `</pre>` tag.
 static RE_PRE_CLOSE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)</pre\s*>").expect("Invalid preformatted HTML closer"));
+
+/// Matches a closing `</script>` tag.
+static RE_SCRIPT_CLOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</script\s*>").expect("Invalid script HTML closer"));
+
+/// Matches a closing `</style>` tag.
+static RE_STYLE_CLOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</style\s*>").expect("Invalid style HTML closer"));
+
+/// Matches a closing `</textarea>` tag.
+static RE_TEXTAREA_CLOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</textarea\s*>").expect("Invalid textarea HTML closer"));
 
 /// Matches a link reference definition.
 static RE_LINK_REFERENCE: LazyLock<Regex> =
@@ -142,6 +155,15 @@ struct SplitContext<'a> {
     hard_breaks: bool,
 }
 
+/// Tag kind of a `CommonMark` type 1 raw HTML block terminated by its matching closing tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawHtmlTag {
+    Pre,
+    Script,
+    Style,
+    Textarea,
+}
+
 /// Classification of one content line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LineClass {
@@ -158,7 +180,7 @@ enum LineClass {
     /// Starts an HTML block terminated by a blank line.
     HtmlBlock,
     /// Starts a preformatted HTML block terminated by a matching closing tag.
-    PreformattedHtml,
+    RawHtml(RawHtmlTag),
     /// Starts a pipe table (header row followed by a table separator row).
     Table,
     /// Single verbatim line such as a heading, rule, table row, or link reference.
@@ -288,7 +310,7 @@ fn split_paragraphs_with(
             }
             LineClass::MathFence => find_math_fence_end(lines, index, line),
             LineClass::HtmlComment => find_html_comment_end(lines, index, line),
-            LineClass::PreformattedHtml | LineClass::HtmlBlock => html_block_end(lines, index, &class),
+            LineClass::RawHtml(_) | LineClass::HtmlBlock => html_block_end(lines, index, &class),
             LineClass::Blockquote => {
                 let end = collect_blockquote(
                     lines,
@@ -336,21 +358,24 @@ fn split_paragraphs_with(
     regions
 }
 
-/// Index past an HTML block, using the closing tag for preformatted HTML and a blank line otherwise.
+/// Index past an HTML block, using the matching closing tag for raw HTML blocks and a blank line otherwise.
 fn html_block_end(lines: &[&str], index: usize, class: &LineClass) -> usize {
-    let preformatted = *class == LineClass::PreformattedHtml;
+    let raw_tag = match *class {
+        LineClass::RawHtml(tag) => Some(tag),
+        _ => None,
+    };
     lines
         .iter()
         .enumerate()
-        .skip(if preformatted { index } else { index + 1 })
-        .find(|(_, line)| {
-            if preformatted {
-                RE_PRE_CLOSE.is_match(line)
-            } else {
-                line.trim().is_empty()
-            }
+        .skip(if raw_tag.is_some() { index } else { index + 1 })
+        .find(|(_, line)| match raw_tag {
+            Some(RawHtmlTag::Pre) => RE_PRE_CLOSE.is_match(line),
+            Some(RawHtmlTag::Script) => RE_SCRIPT_CLOSE.is_match(line),
+            Some(RawHtmlTag::Style) => RE_STYLE_CLOSE.is_match(line),
+            Some(RawHtmlTag::Textarea) => RE_TEXTAREA_CLOSE.is_match(line),
+            None => line.trim().is_empty(),
         })
-        .map_or(lines.len(), |(position, _)| position + usize::from(preformatted))
+        .map_or(lines.len(), |(position, _)| position + usize::from(raw_tag.is_some()))
 }
 
 /// Index after a leading front matter block, or zero when the document has none.
@@ -541,8 +566,10 @@ fn classify(line: &str, next: Option<&str>) -> LineClass {
     if matches!(first, b'|' | b':' | b'-') && line.contains('|') && RE_TABLE_SEPARATOR.is_match(line) {
         return LineClass::Verbatim;
     }
-    if first == b'<' && RE_PRE_OPEN.is_match(line) {
-        return LineClass::PreformattedHtml;
+    if first == b'<'
+        && let Some(tag) = raw_html_open_tag(line)
+    {
+        return LineClass::RawHtml(tag);
     }
     if first == b'<' && RE_HTML_BLOCK.is_match(line) && !starts_with_inline_html_tag(line) {
         return LineClass::HtmlBlock;
@@ -577,6 +604,22 @@ fn classify(line: &str, next: Option<&str>) -> LineClass {
         return LineClass::Field;
     }
     LineClass::Text
+}
+
+/// Return the raw HTML block tag opened by `line`, if it starts a `CommonMark` type 1 HTML block.
+fn raw_html_open_tag(line: &str) -> Option<RawHtmlTag> {
+    let tag = RE_RAW_HTML_OPEN.captures(line)?.get(1)?.as_str();
+    if tag.eq_ignore_ascii_case("pre") {
+        Some(RawHtmlTag::Pre)
+    } else if tag.eq_ignore_ascii_case("script") {
+        Some(RawHtmlTag::Script)
+    } else if tag.eq_ignore_ascii_case("style") {
+        Some(RawHtmlTag::Style)
+    } else if tag.eq_ignore_ascii_case("textarea") {
+        Some(RawHtmlTag::Textarea)
+    } else {
+        None
+    }
 }
 
 /// Whether the tag that opens or closes `line` is one used inline within prose,
@@ -621,7 +664,7 @@ fn opening_fence(line: &str) -> Option<(char, usize)> {
     let fence = RE_FENCE.captures(line)?.get(1)?;
     let marker = fence.as_str().chars().next()?;
     let info = line.get(fence.end()..)?;
-    // CommonMark forbids backticks in the info string of a backtick fence.
+    // `CommonMark` forbids backticks in the info string of a backtick fence.
     (marker != '`' || !info.contains('`')).then_some((marker, fence.as_str().len()))
 }
 
