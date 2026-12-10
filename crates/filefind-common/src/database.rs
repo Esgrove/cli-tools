@@ -5653,4 +5653,41 @@ mod test_durable_index_revision {
         let reopened = Database::open(&db_path).unwrap();
         assert_eq!(reopened.index_revision().unwrap(), after_partial);
     }
+
+    #[test]
+    fn zero_row_deletes_do_not_advance_revision_and_database_identity_is_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_one_path = dir.path().join("one.redb");
+        let db_two_path = dir.path().join("two.redb");
+        let db_one = Database::open(&db_one_path).unwrap();
+        let db_two = Database::open(&db_two_path).unwrap();
+
+        let id_one = database_identity(&db_one_path);
+        let id_two = database_identity(&db_two_path);
+        assert_ne!(id_one, "");
+        assert_ne!(id_one, id_two);
+        assert_eq!(id_one, database_identity(&db_one_path));
+
+        let volume = IndexedVolume::new("VOL-ZERO".into(), "/zero".into(), VolumeType::Local);
+        let volume_id = db_one.upsert_volume(&volume).unwrap();
+        let baseline_rev = db_one.index_revision().unwrap();
+
+        assert_eq!(db_one.delete_files_for_volume(volume_id).unwrap(), 0);
+        assert_eq!(db_one.index_revision().unwrap(), baseline_rev);
+
+        assert_eq!(db_one.delete_files_by_mft_references(volume_id, &[999]).unwrap(), 0);
+        assert_eq!(db_one.index_revision().unwrap(), baseline_rev);
+
+        let mut keep_entry = FileEntry::new(volume_id, "keep.txt".into(), "/zero/keep.txt".into(), false);
+        keep_entry.mft_reference = Some(999);
+        assert_eq!(db_one.delete_stale_mft_paths(volume_id, &[keep_entry]).unwrap(), 0);
+        assert_eq!(db_one.index_revision().unwrap(), baseline_rev);
+
+        // First entry fails immediately (0 rows committed) -> revision must stay unchanged.
+        let bad_only = vec![FileEntry::new(999_999, "bad.txt".into(), "/bad.txt".into(), false)];
+        assert!(db_one.insert_files_until_error(&bad_only).is_err());
+        assert_eq!(db_one.index_revision().unwrap(), baseline_rev);
+
+        drop(db_two);
+    }
 }

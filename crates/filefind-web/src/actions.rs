@@ -452,3 +452,129 @@ fn spawn_file_manager_reveal(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to open {} in file manager", target.display()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod test_batch_action_counts {
+    use std::sync::{Arc, RwLock};
+
+    use filefind_common::memory_index::MemoryIndex;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+
+    use super::*;
+    use crate::source::{InProcessSource, WebDataSource};
+
+    fn state_with_indexed_paths(paths: &[PathBuf]) -> AppState {
+        let mut index = MemoryIndex::new();
+        index.upsert_volume(IndexedVolume {
+            id: Some(1),
+            serial_number: "TEST".to_string(),
+            label: Some("Test".to_string()),
+            mount_point: "/".to_string(),
+            volume_type: VolumeType::Local,
+            is_online: true,
+            last_scan_time: None,
+            last_usn: None,
+        });
+        for (idx, path) in paths.iter().enumerate() {
+            let full_path = path.to_string_lossy().into_owned();
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            index.upsert_file(&FileEntry {
+                id: Some(i64::try_from(idx + 1).unwrap()),
+                volume_id: 1,
+                parent_id: None,
+                name,
+                full_path,
+                is_directory: false,
+                size: 16,
+                created_time: None,
+                modified_time: None,
+                mft_reference: None,
+            });
+        }
+        let shared = Arc::new(RwLock::new(index));
+        let source = Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
+            shared, None, None,
+        )));
+        AppState::new(source, true, 100, &[])
+    }
+
+    #[test]
+    fn trash_batch_accumulates_exact_success_and_failure_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let file_one = directory.path().join("one.txt");
+        let file_two = directory.path().join("two.txt");
+        let failing_file = directory.path().join("fail.txt");
+        let failing_two = directory.path().join("fail_two.txt");
+        std::fs::write(&file_one, "one").unwrap();
+        std::fs::write(&file_two, "two").unwrap();
+        std::fs::write(&failing_file, "fail").unwrap();
+        std::fs::write(&failing_two, "fail2").unwrap();
+
+        let state = state_with_indexed_paths(&[
+            file_one.clone(),
+            file_two.clone(),
+            failing_file.clone(),
+            failing_two.clone(),
+        ]);
+
+        let report = trash_indexed_paths_with(
+            &state,
+            &[
+                String::new(),
+                "   ".to_string(),
+                directory.path().join("unindexed.txt").to_string_lossy().into_owned(),
+                file_one.to_string_lossy().into_owned(),
+                file_two.to_string_lossy().into_owned(),
+                failing_file.to_string_lossy().into_owned(),
+                failing_two.to_string_lossy().into_owned(),
+            ],
+            |path| {
+                if path == failing_file || path == failing_two {
+                    anyhow::bail!("simulated trash error");
+                }
+                std::fs::remove_file(path)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.succeeded, 2);
+        assert_eq!(report.failed, 5);
+        assert_eq!(report.results.len(), 7);
+        assert_eq!(report.results.iter().filter(|item| item.ok).count(), 2);
+        assert_eq!(report.results.iter().filter(|item| !item.ok).count(), 5);
+    }
+
+    #[test]
+    fn move_batch_accumulates_exact_success_and_failure_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_dir = directory.path().join("src");
+        let dest_dir = directory.path().join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let file_one = source_dir.join("alpha.txt");
+        let file_two = source_dir.join("beta.txt");
+        std::fs::write(&file_one, "alpha").unwrap();
+        std::fs::write(&file_two, "beta").unwrap();
+
+        let state = state_with_indexed_paths(&[file_one.clone(), file_two.clone()]);
+        let report = move_indexed_paths(
+            &state,
+            &[
+                file_one.to_string_lossy().into_owned(),
+                file_two.to_string_lossy().into_owned(),
+                source_dir.join("not_indexed.txt").to_string_lossy().into_owned(),
+            ],
+            &dest_dir.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(report.succeeded, 2);
+        assert_eq!(report.failed, 1);
+        assert!(dest_dir.join("alpha.txt").is_file());
+        assert!(dest_dir.join("beta.txt").is_file());
+    }
+}

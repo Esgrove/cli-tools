@@ -1283,4 +1283,29 @@ mod test_pending_component_migration {
                 .is_none()
         );
     }
+
+    #[test]
+    fn pending_migration_format_message_and_inspect_errors_report_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let redb_path = directory.path().join("cli-tools.redb");
+        let legacy_path = directory.path().join("cli-tools.db");
+
+        let info = PendingMigrationInfo {
+            destination: redb_path.clone(),
+            destination_exists: false,
+            legacy_sources: vec![legacy_path.clone()],
+        };
+        let message = info.format_message("visaparse", "visaparse migrate");
+        assert!(message.contains("visaparse"));
+        assert!(message.contains("visaparse migrate"));
+        assert!(message.contains(&legacy_path.display().to_string()));
+        assert!(message.contains(&redb_path.display().to_string()));
+
+        // Passing a directory path to inspect_database_file returns an error (not Missing).
+        assert!(inspect_database_file(directory.path()).is_err());
+        assert_eq!(
+            inspect_database_file(&directory.path().join("missing.redb")).unwrap(),
+            DatabaseFileFormat::Missing
+        );
+    }
 }

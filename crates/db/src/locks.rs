@@ -2055,4 +2055,24 @@ mod test_lease_timing_after_writer_wait {
         drop(batch);
         drop(guard_one);
     }
+
+    #[test]
+    fn format_active_legacy_worker_includes_source_pid_host_and_details() {
+        let worker = ActiveLegacyWorker {
+            database_path: PathBuf::from("/tmp/cli-tools.db"),
+            source_table: "active_locks",
+            tool: "vconvert".to_string(),
+            path: "/media/movie.mkv".to_string(),
+            owner_id: "owner-42".to_string(),
+            pid: Some(4242),
+            hostname: Some("workstation".to_string()),
+        };
+        let formatted = format_active_legacy_worker(&worker);
+        assert!(formatted.contains("active_locks"));
+        assert!(formatted.contains("vconvert"));
+        assert!(formatted.contains("4242"));
+        assert!(formatted.contains("workstation"));
+        assert!(formatted.contains("/media/movie.mkv"));
+        assert!(formatted.contains("/tmp/cli-tools.db"));
+    }
 }

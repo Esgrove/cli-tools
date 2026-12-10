@@ -285,3 +285,67 @@ fn import_legacy_pending_files(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod test_pending_files_helpers {
+    use cli_tools_db::store;
+
+    use super::*;
+
+    #[test]
+    fn pending_action_round_trips_labels_and_display() {
+        for (label, expected) in [
+            ("convert", PendingAction::Convert),
+            ("remux", PendingAction::Remux),
+            ("subtitle_mux", PendingAction::SubtitleMux),
+            ("unknown", PendingAction::Convert),
+        ] {
+            let parsed = PendingAction::from_label(label);
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), parsed.as_str());
+        }
+        assert_eq!(PendingAction::Convert.as_str(), "convert");
+        assert_eq!(PendingAction::Remux.as_str(), "remux");
+        assert_eq!(PendingAction::SubtitleMux.as_str(), "subtitle_mux");
+    }
+
+    #[test]
+    fn encode_decode_and_allocate_next_id_preserve_values() {
+        let record = StoredPendingFile {
+            id: 7,
+            extension: "mkv".to_string(),
+            codec: "h264".to_string(),
+            bitrate_kbps: 12_500,
+            size_bytes: 987_654,
+            duration: 95.5,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 10,
+            action: PendingAction::SubtitleMux,
+            movie_mode: true,
+            claimed_by: Some("worker-1".to_string()),
+            claimed_at: Some(1_700_000_000),
+            created_time: 1_700_000_000,
+            modified_time: Some(1_700_000_100),
+            modified_time_ns: 42,
+            disk_size_bytes: Some(987_654),
+        };
+        let encoded = encode_pending(&record).unwrap();
+        let decoded = decode_pending(&encoded).unwrap();
+        assert_eq!(decoded.id, 7);
+        assert_eq!(decoded.action, PendingAction::SubtitleMux);
+        assert_eq!(decoded.claimed_by.as_deref(), Some("worker-1"));
+        assert!(decoded.movie_mode);
+
+        let database = store::open_in_memory().unwrap();
+        let write_txn = database.begin_write().unwrap();
+        {
+            let mut meta = write_txn.open_table(PENDING_META_TABLE).unwrap();
+            assert_eq!(allocate_next_id(&mut meta).unwrap(), 1);
+            assert_eq!(allocate_next_id(&mut meta).unwrap(), 2);
+            assert_eq!(allocate_next_id(&mut meta).unwrap(), 3);
+        }
+        write_txn.commit().unwrap();
+    }
+}
