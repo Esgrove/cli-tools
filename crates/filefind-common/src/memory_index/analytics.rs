@@ -1,21 +1,25 @@
 //! Single-pass index analytics aggregation over [`MemoryIndex`].
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 
-use super::rollup::display_name_for_path;
+use super::rollup::{display_name_for_path, extension_slice};
 use super::{CompactEntry, MemoryIndex};
-use crate::database::duplicates::{file_stem, lowercase_into};
+use crate::database::duplicates::file_stem;
 use crate::types::FileEntry;
 use crate::web_query::{
     ANALYTICS_TOP_DIRECTORIES, ANALYTICS_TOP_DUPLICATES, ANALYTICS_TOP_EXTENSIONS, ANALYTICS_TOP_FILES,
-    CategoryBreakdown, DirectoryRollup, DirectorySummary, DuplicateGroupSummary, DuplicateSummary, ExtensionBreakdown,
-    FileCategory, HistogramBucket, IndexAnalytics, classify_extension, compute_share_bps, extract_extension_lower,
-    parent_directory_of,
+    CategoryBreakdown, DirectoryRollup, DirectoryRollupStats, DirectorySummary, DuplicateGroupSummary,
+    DuplicateSummary, ExtensionBreakdown, FileCategory, HistogramBucket, IndexAnalytics, classify_extension,
+    compute_share_bps, parent_directory_of,
 };
 
 /// Seconds in one day, used for file age bucketing.
 const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Maximum number of representative file paths retained per duplicate stem group.
+const MAX_DUPLICATE_SAMPLE_PATHS: usize = 5;
 
 /// Labels and keys for the logarithmic file size histogram buckets.
 const SIZE_BUCKET_SPECS: [(&str, &str); 7] = [
@@ -39,6 +43,9 @@ const AGE_BUCKET_SPECS: [(&str, &str); 6] = [
 ];
 
 /// Mutable duplicate stem accumulator used during single-pass analytics.
+///
+/// Stores slot indices into [`MemoryIndex::entries`] instead of allocating `String` paths for every singleton file,
+/// materializing paths only for the top duplicate groups.
 #[derive(Default)]
 struct StemAccumulator {
     /// Count of files sharing this lowercase stem.
@@ -47,12 +54,14 @@ struct StemAccumulator {
     total_bytes: u64,
     /// Largest single file size in this stem group.
     max_file_bytes: u64,
-    /// Up to 5 representative paths from this stem group.
-    sample_paths: Vec<String>,
+    /// Up to [`MAX_DUPLICATE_SAMPLE_PATHS`] representative entry slot indices.
+    sample_slots: [usize; MAX_DUPLICATE_SAMPLE_PATHS],
+    /// Number of valid entries populated in [`Self::sample_slots`].
+    sample_count: u8,
 }
 
 /// Single-pass accumulator state for [`MemoryIndex::compute_analytics_with_rollup`].
-struct AnalyticsAccumulator {
+struct AnalyticsAccumulator<'a> {
     /// Count of indexed non-directory files in scope.
     total_files: u64,
     /// Count of indexed directories in scope.
@@ -60,13 +69,15 @@ struct AnalyticsAccumulator {
     /// Total bytes across all indexed non-directory files in scope.
     total_size: u64,
     /// Distinct volume IDs encountered in scope.
-    seen_volumes: HashSet<i64>,
+    seen_volumes: Vec<i64>,
+    /// Last seen volume ID for fast consecutive-entry checks.
+    last_volume_id: Option<i64>,
     /// File counts per [`FileCategory`].
     category_counts: [u64; 9],
     /// Byte totals per [`FileCategory`].
     category_bytes: [u64; 9],
-    /// Per-extension `(file_count, total_bytes)` totals.
-    extension_totals: HashMap<String, (u64, u64)>,
+    /// Per-extension `(file_count, total_bytes)` totals borrowing directly from the arena when ASCII.
+    extension_totals: HashMap<Cow<'a, str>, (u64, u64)>,
     /// File counts per size histogram bucket.
     size_counts: [u64; 7],
     /// Byte totals per size histogram bucket.
@@ -77,36 +88,39 @@ struct AnalyticsAccumulator {
     age_bytes: [u64; 6],
     /// Min-heap retaining the top [`ANALYTICS_TOP_FILES`] largest files.
     largest_files_heap: BinaryHeap<Reverse<(u64, usize)>>,
-    /// Duplicate stem accumulators keyed by lowercase stem.
-    stems: HashMap<String, StemAccumulator>,
-    /// Reusable buffer for lowercasing file stems without allocating on hits.
-    stem_buffer: String,
+    /// Duplicate stem accumulators keyed by lowercase stem, borrowing from the arena when ASCII.
+    stems: HashMap<Cow<'a, str>, StemAccumulator>,
 }
 
-impl AnalyticsAccumulator {
+impl<'a> AnalyticsAccumulator<'a> {
     /// Create an empty single-pass analytics accumulator.
     fn new() -> Self {
         Self {
             total_files: 0,
             total_directories: 0,
             total_size: 0,
-            seen_volumes: HashSet::new(),
+            seen_volumes: Vec::with_capacity(8),
+            last_volume_id: None,
             category_counts: [0; 9],
             category_bytes: [0; 9],
-            extension_totals: HashMap::new(),
+            extension_totals: HashMap::with_capacity(64),
             size_counts: [0; 7],
             size_bytes: [0; 7],
             age_counts: [0; 6],
             age_bytes: [0; 6],
             largest_files_heap: BinaryHeap::with_capacity(ANALYTICS_TOP_FILES + 1),
             stems: HashMap::new(),
-            stem_buffer: String::with_capacity(128),
         }
     }
 
     /// Record one live entry into the running counters, histograms, top-N heap, and stem map.
-    fn record_entry(&mut self, index: &MemoryIndex, slot: usize, entry: &CompactEntry, now_unix: i64) {
-        self.seen_volumes.insert(entry.volume_id);
+    fn record_entry(&mut self, index: &'a MemoryIndex, slot: usize, entry: &CompactEntry, now_unix: i64) {
+        if self.last_volume_id != Some(entry.volume_id) {
+            self.last_volume_id = Some(entry.volume_id);
+            if !self.seen_volumes.contains(&entry.volume_id) {
+                self.seen_volumes.push(entry.volume_id);
+            }
+        }
         if entry.is_directory {
             self.total_directories += 1;
             return;
@@ -116,7 +130,15 @@ impl AnalyticsAccumulator {
         self.total_size = self.total_size.saturating_add(entry.size);
 
         let name = index.name_str(entry);
-        let ext = extract_extension_lower(name);
+        let lower_name = index.lower_name_str(entry);
+        let raw_ext = extension_slice(name);
+        let ext: Cow<'a, str> = if raw_ext.is_empty() {
+            Cow::Borrowed("")
+        } else if raw_ext.is_ascii() {
+            Cow::Borrowed(extension_slice(lower_name))
+        } else {
+            Cow::Owned(raw_ext.to_ascii_lowercase())
+        };
         let category_index = category_to_index(classify_extension(&ext));
         increment_bucket(
             &mut self.category_counts,
@@ -125,10 +147,13 @@ impl AnalyticsAccumulator {
             entry.size,
         );
 
-        let ext_key = if ext.is_empty() { "(none)".to_string() } else { ext };
-        let ext_entry = self.extension_totals.entry(ext_key).or_insert((0, 0));
-        ext_entry.0 += 1;
-        ext_entry.1 = ext_entry.1.saturating_add(entry.size);
+        let ext_key: Cow<'a, str> = if ext.is_empty() { Cow::Borrowed("(none)") } else { ext };
+        if let Some(ext_entry) = self.extension_totals.get_mut(ext_key.as_ref()) {
+            ext_entry.0 += 1;
+            ext_entry.1 = ext_entry.1.saturating_add(entry.size);
+        } else {
+            self.extension_totals.insert(ext_key, (1, entry.size));
+        }
 
         increment_bucket(
             &mut self.size_counts,
@@ -152,22 +177,36 @@ impl AnalyticsAccumulator {
             self.largest_files_heap.push(Reverse((entry.size, slot)));
         }
 
-        lowercase_into(file_stem(name), &mut self.stem_buffer);
-        if !self.stem_buffer.is_empty() {
-            let acc = if self.stems.contains_key(self.stem_buffer.as_str()) {
-                self.stems.get_mut(self.stem_buffer.as_str())
-            } else {
-                Some(self.stems.entry(self.stem_buffer.clone()).or_default())
-            };
-            if let Some(acc) = acc {
+        let stem: Cow<'a, str> = if name.is_ascii() {
+            Cow::Borrowed(file_stem(lower_name))
+        } else {
+            Cow::Owned(file_stem(name).to_lowercase())
+        };
+        if !stem.is_empty() {
+            if let Some(acc) = self.stems.get_mut(stem.as_ref()) {
                 acc.file_count += 1;
                 acc.total_bytes = acc.total_bytes.saturating_add(entry.size);
                 if entry.size > acc.max_file_bytes {
                     acc.max_file_bytes = entry.size;
                 }
-                if acc.sample_paths.len() < 5 {
-                    acc.sample_paths.push(index.full_path_str(entry).to_string());
+                let sample_index = usize::from(acc.sample_count);
+                if let Some(target_slot) = acc.sample_slots.get_mut(sample_index) {
+                    *target_slot = slot;
+                    acc.sample_count += 1;
                 }
+            } else {
+                let mut sample_slots = [0usize; MAX_DUPLICATE_SAMPLE_PATHS];
+                sample_slots[0] = slot;
+                self.stems.insert(
+                    stem,
+                    StemAccumulator {
+                        file_count: 1,
+                        total_bytes: entry.size,
+                        max_file_bytes: entry.size,
+                        sample_slots,
+                        sample_count: 1,
+                    },
+                );
             }
         }
     }
@@ -194,7 +233,7 @@ impl AnalyticsAccumulator {
             .collect();
 
         let largest_directories = build_largest_directories(rollup, self.total_size);
-        let duplicate_summary = build_duplicate_summary(self.stems);
+        let duplicate_summary = build_duplicate_summary(index, self.stems);
 
         IndexAnalytics {
             generation: index.generation,
@@ -286,7 +325,7 @@ fn build_category_breakdown(counts: &[u64; 9], bytes: &[u64; 9], total_size: u64
 
 /// Produce top extension breakdowns sorted by byte size and by file count.
 fn build_extension_breakdowns(
-    extension_totals: HashMap<String, (u64, u64)>,
+    extension_totals: HashMap<Cow<'_, str>, (u64, u64)>,
     total_size: u64,
 ) -> (Vec<ExtensionBreakdown>, Vec<ExtensionBreakdown>) {
     let mut all_extensions: Vec<ExtensionBreakdown> = extension_totals
@@ -298,7 +337,7 @@ fn build_extension_breakdowns(
                 classify_extension(&extension)
             };
             ExtensionBreakdown {
-                extension,
+                extension: extension.into_owned(),
                 category: category.as_str().to_string(),
                 file_count,
                 total_bytes,
@@ -343,10 +382,26 @@ fn build_histogram(specs: &[(&str, &str)], counts: &[u64], bytes: &[u64]) -> Vec
 
 /// Extract the top [`ANALYTICS_TOP_DIRECTORIES`] non-root directories by recursive byte size.
 fn build_largest_directories(rollup: &DirectoryRollup, total_size: u64) -> Vec<DirectorySummary> {
-    let mut largest: Vec<DirectorySummary> = rollup
+    let mut candidates: Vec<&DirectoryRollupStats> = rollup
         .directories
         .values()
         .filter(|stats| stats.recursive_bytes > 0 && parent_directory_of(&stats.display_path).is_some())
+        .collect();
+
+    let compare = |left: &&DirectoryRollupStats, right: &&DirectoryRollupStats| {
+        right
+            .recursive_bytes
+            .cmp(&left.recursive_bytes)
+            .then_with(|| left.display_path.cmp(&right.display_path))
+    };
+    if candidates.len() > ANALYTICS_TOP_DIRECTORIES {
+        candidates.select_nth_unstable_by(ANALYTICS_TOP_DIRECTORIES, compare);
+        candidates.truncate(ANALYTICS_TOP_DIRECTORIES);
+    }
+    candidates.sort_unstable_by(compare);
+
+    candidates
+        .into_iter()
         .map(|stats| DirectorySummary {
             name: display_name_for_path(&stats.display_path),
             full_path: stats.display_path.clone(),
@@ -357,23 +412,16 @@ fn build_largest_directories(rollup: &DirectoryRollup, total_size: u64) -> Vec<D
             directory_count: stats.directory_count,
             share_bps: compute_share_bps(stats.recursive_bytes, total_size),
         })
-        .collect();
-    largest.sort_by(|left, right| {
-        right
-            .recursive_bytes
-            .cmp(&left.recursive_bytes)
-            .then_with(|| left.full_path.cmp(&right.full_path))
-    });
-    largest.truncate(ANALYTICS_TOP_DIRECTORIES);
-    largest
+        .collect()
 }
 
 /// Summarize duplicate file stems into [`DuplicateSummary`].
-fn build_duplicate_summary(stems: HashMap<String, StemAccumulator>) -> DuplicateSummary {
+fn build_duplicate_summary(index: &MemoryIndex, stems: HashMap<Cow<'_, str>, StemAccumulator>) -> DuplicateSummary {
     let mut group_count = 0u64;
     let mut duplicate_file_count = 0u64;
     let mut reclaimable_bytes = 0u64;
-    let mut top_groups: Vec<DuplicateGroupSummary> = Vec::new();
+    let mut candidates: Vec<(Cow<'_, str>, u64, StemAccumulator)> = Vec::new();
+
     for (stem, acc) in stems {
         if acc.file_count < 2 {
             continue;
@@ -382,22 +430,48 @@ fn build_duplicate_summary(stems: HashMap<String, StemAccumulator>) -> Duplicate
         group_count += 1;
         duplicate_file_count += acc.file_count;
         reclaimable_bytes = reclaimable_bytes.saturating_add(group_reclaimable);
-        top_groups.push(DuplicateGroupSummary {
-            stem,
-            file_count: acc.file_count,
-            total_bytes: acc.total_bytes,
-            reclaimable_bytes: group_reclaimable,
-            sample_paths: acc.sample_paths,
-        });
+        candidates.push((stem, group_reclaimable, acc));
     }
-    top_groups.sort_by(|left, right| {
+
+    let compare = |left: &(Cow<'_, str>, u64, StemAccumulator), right: &(Cow<'_, str>, u64, StemAccumulator)| {
         right
-            .reclaimable_bytes
-            .cmp(&left.reclaimable_bytes)
-            .then_with(|| right.file_count.cmp(&left.file_count))
-            .then_with(|| left.stem.cmp(&right.stem))
-    });
-    top_groups.truncate(ANALYTICS_TOP_DUPLICATES);
+            .1
+            .cmp(&left.1)
+            .then_with(|| right.2.file_count.cmp(&left.2.file_count))
+            .then_with(|| left.0.cmp(&right.0))
+    };
+    if candidates.len() > ANALYTICS_TOP_DUPLICATES {
+        candidates.select_nth_unstable_by(ANALYTICS_TOP_DUPLICATES, compare);
+        candidates.truncate(ANALYTICS_TOP_DUPLICATES);
+    }
+    candidates.sort_unstable_by(compare);
+
+    let top_groups: Vec<DuplicateGroupSummary> = candidates
+        .into_iter()
+        .map(|(stem, group_reclaimable, acc)| {
+            let sample_len = usize::from(acc.sample_count).min(MAX_DUPLICATE_SAMPLE_PATHS);
+            let sample_paths = acc
+                .sample_slots
+                .get(..sample_len)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|&slot| {
+                    index
+                        .entries
+                        .get(slot)
+                        .map(|entry| index.full_path_str(entry).to_string())
+                })
+                .collect();
+            DuplicateGroupSummary {
+                stem: stem.into_owned(),
+                file_count: acc.file_count,
+                total_bytes: acc.total_bytes,
+                reclaimable_bytes: group_reclaimable,
+                sample_paths,
+            }
+        })
+        .collect();
+
     DuplicateSummary {
         group_count,
         duplicate_file_count,
@@ -573,5 +647,20 @@ mod test_memory_index_analytics {
         assert_eq!(analytics.duplicate_summary.group_count, 1);
         assert_eq!(analytics.duplicate_summary.top_groups[0].stem, "main");
         assert_eq!(analytics.duplicate_summary.reclaimable_bytes, 10_000);
+    }
+
+    #[test]
+    fn handles_unicode_final_sigma_stems_and_mixed_case_extensions_consistently() {
+        let mut index = sample_index();
+        let now = 1_750_000_000i64;
+        index.upsert_files(&[
+            make_entry(2, r"D:\Greek\ΑΒΣ.txt", "ΑΒΣ.txt", 100, false, now),
+            make_entry(2, r"D:\Greek\αβς.mkv", "αβς.mkv", 200, false, now),
+        ]);
+
+        let analytics = index.compute_analytics(None, now);
+        assert_eq!(analytics.duplicate_summary.group_count, 2);
+        let duplicates = index.find_duplicates();
+        assert!(duplicates.iter().any(|(stem, files)| stem == "αβς" && files.len() == 2));
     }
 }

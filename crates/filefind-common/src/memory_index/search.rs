@@ -3,12 +3,13 @@
 //! Implements substring, exact name, glob, regular expression, path, duplicate stem,
 //! and structured IPC search queries over the compact UTF-8 arenas of [`MemoryIndex`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::database::duplicates::{file_stem, lowercase_into};
+use crate::database::duplicates::file_stem;
 use crate::database::search::{CompiledNeedle, compile_regex, glob_matches};
 #[cfg(feature = "ipc")]
 use crate::ipc::{DuplicateGroup, DuplicatesQuery, SearchQuery};
@@ -25,6 +26,14 @@ enum AutoPattern {
     Glob(String),
     /// Substring needle matched against the file name.
     Name(CompiledNeedle),
+}
+
+/// Slot indices associated with one lowercase file stem during duplicate grouping.
+enum StemSlots {
+    /// Stem seen once so far, avoiding a `Vec` allocation for unique files.
+    Single(usize),
+    /// Stem shared by two or more live files.
+    Multiple(Vec<usize>),
 }
 
 impl MemoryIndex {
@@ -231,39 +240,50 @@ impl MemoryIndex {
     /// matching [`crate::database::Database::find_duplicates`].
     #[must_use]
     pub fn find_duplicates(&self) -> Vec<(String, Vec<FileEntry>)> {
-        let mut stem_counts: HashMap<String, usize> = HashMap::new();
-        let mut stem_buffer = String::with_capacity(128);
-        for entry in &self.entries {
+        let mut by_stem: HashMap<Cow<'_, str>, StemSlots> = HashMap::new();
+        for (slot, entry) in self.entries.iter().enumerate() {
             if !entry.alive || entry.is_directory {
                 continue;
             }
-            lowercase_into(file_stem(self.name_str(entry)), &mut stem_buffer);
-            if let Some(count) = stem_counts.get_mut(stem_buffer.as_str()) {
-                *count += 1;
+            let name = self.name_str(entry);
+            let stem: Cow<'_, str> = if name.is_ascii() {
+                Cow::Borrowed(file_stem(self.lower_name_str(entry)))
             } else {
-                stem_counts.insert(stem_buffer.clone(), 1);
+                Cow::Owned(file_stem(name).to_lowercase())
+            };
+            if let Some(existing) = by_stem.get_mut(stem.as_ref()) {
+                match existing {
+                    StemSlots::Single(first_slot) => {
+                        *existing = StemSlots::Multiple(vec![*first_slot, slot]);
+                    }
+                    StemSlots::Multiple(slots) => slots.push(slot),
+                }
+            } else {
+                by_stem.insert(stem, StemSlots::Single(slot));
             }
         }
 
-        let mut grouped: BTreeMap<String, Vec<FileEntry>> = BTreeMap::new();
-        for entry in &self.entries {
-            if !entry.alive || entry.is_directory {
-                continue;
-            }
-            lowercase_into(file_stem(self.name_str(entry)), &mut stem_buffer);
-            if stem_counts.get(stem_buffer.as_str()).copied().unwrap_or(0) > 1 {
-                grouped
-                    .entry(stem_buffer.clone())
-                    .or_default()
-                    .push(self.materialize_entry(entry));
-            }
-        }
-
-        for files in grouped.values_mut() {
-            files.sort_by(|left, right| left.full_path.cmp(&right.full_path));
-        }
-
-        grouped.into_iter().collect()
+        let mut groups: Vec<(String, Vec<FileEntry>)> = by_stem
+            .into_iter()
+            .filter_map(|(stem, slots)| match slots {
+                StemSlots::Single(_) => None,
+                StemSlots::Multiple(mut slot_indices) => {
+                    slot_indices.sort_unstable_by(|&left, &right| {
+                        self.entries
+                            .get(left)
+                            .map(|entry| self.full_path_str(entry))
+                            .cmp(&self.entries.get(right).map(|entry| self.full_path_str(entry)))
+                    });
+                    let files = slot_indices
+                        .into_iter()
+                        .filter_map(|slot| self.entries.get(slot).map(|entry| self.materialize_entry(entry)))
+                        .collect();
+                    Some((stem.into_owned(), files))
+                }
+            })
+            .collect();
+        groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        groups
     }
 
     /// Execute a structured IPC [`SearchQuery`] in parallel across the in-memory index.

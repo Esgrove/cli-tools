@@ -1,22 +1,37 @@
 //! Directory rollup aggregation and drill-down listings over [`MemoryIndex`].
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::MemoryIndex;
 use crate::web_query::{
     DirectoryListQuery, DirectoryListing, DirectoryNode, DirectoryRollup, DirectoryRollupStats, WebSortDirection,
-    WebSortField, build_breadcrumbs, compute_share_bps, extract_extension_lower, normalize_directory_key,
-    parent_directory_of,
+    WebSortField, build_breadcrumbs, compute_share_bps, normalize_directory_key, parent_directory_of,
 };
 
 /// Default maximum children returned by one directory listing.
 const DEFAULT_DIRECTORY_LIST_LIMIT: usize = 500;
 
+/// Intermediate per-directory totals accumulated before ancestor propagation.
+struct RollupNode {
+    /// Normalized lookup key for this directory.
+    key: String,
+    /// Accumulated rollup statistics for this directory.
+    stats: DirectoryRollupStats,
+    /// Number of direct non-directory files inside this directory.
+    direct_files: u64,
+    /// Number of direct indexed subdirectories inside this directory.
+    direct_subdirs: u64,
+}
+
 impl MemoryIndex {
-    /// Compute a full [`DirectoryRollup`] in a single pass over all live entries.
+    /// Compute a full [`DirectoryRollup`] by accumulating direct parent totals
+    /// and propagating each directory once up its ancestor chain.
     #[must_use]
     pub fn compute_directory_rollup(&self, volume_id: Option<i64>) -> DirectoryRollup {
-        let mut directories: HashMap<String, DirectoryRollupStats> = HashMap::new();
+        let mut dir_indices: HashMap<String, usize> = HashMap::new();
+        let mut nodes: Vec<RollupNode> = Vec::new();
 
         for volume in self.volumes.values() {
             let Some(vid) = volume.id else {
@@ -26,12 +41,24 @@ impl MemoryIndex {
                 continue;
             }
             let key = normalize_directory_key(&volume.mount_point);
-            directories.entry(key).or_insert_with(|| DirectoryRollupStats {
-                display_path: volume.mount_point.clone(),
-                volume_id: vid,
-                ..DirectoryRollupStats::default()
-            });
+            if !dir_indices.contains_key(&key) {
+                let index = nodes.len();
+                dir_indices.insert(key.clone(), index);
+                nodes.push(RollupNode {
+                    key,
+                    stats: DirectoryRollupStats {
+                        display_path: volume.mount_point.clone(),
+                        volume_id: vid,
+                        ..DirectoryRollupStats::default()
+                    },
+                    direct_files: 0,
+                    direct_subdirs: 0,
+                });
+            }
         }
+
+        // Cache the previous file's immediate parent index so sibling files skip the HashMap lookup.
+        let mut last_parent_index: Option<usize> = None;
 
         for entry in &self.entries {
             if !entry.alive {
@@ -42,47 +69,52 @@ impl MemoryIndex {
             }
 
             let full_path = self.full_path_str(entry);
-            if entry.is_directory {
-                let dir_key = normalize_directory_key(full_path);
-                let stats = directories.entry(dir_key).or_insert_with(|| DirectoryRollupStats {
-                    display_path: full_path.to_string(),
-                    volume_id: entry.volume_id,
-                    ..DirectoryRollupStats::default()
-                });
-                if stats.display_path.is_empty() {
-                    stats.display_path = full_path.to_string();
-                }
+            let lower_full_path = self.lower_full_path_str(entry);
 
-                let mut ancestor = parent_directory_of(full_path);
-                while let Some(parent_path) = ancestor {
-                    let parent_key = normalize_directory_key(&parent_path);
-                    let parent_stats = directories.entry(parent_key).or_insert_with(|| DirectoryRollupStats {
-                        display_path: parent_path.clone(),
-                        volume_id: entry.volume_id,
-                        ..DirectoryRollupStats::default()
-                    });
-                    parent_stats.directory_count += 1;
-                    ancestor = parent_directory_of(&parent_path);
-                }
-            } else {
-                let mut ancestor = parent_directory_of(full_path);
-                let mut is_immediate_parent = true;
-                while let Some(parent_path) = ancestor {
-                    let parent_key = normalize_directory_key(&parent_path);
-                    let parent_stats = directories.entry(parent_key).or_insert_with(|| DirectoryRollupStats {
-                        display_path: parent_path.clone(),
-                        volume_id: entry.volume_id,
-                        ..DirectoryRollupStats::default()
-                    });
-                    parent_stats.recursive_bytes = parent_stats.recursive_bytes.saturating_add(entry.size);
-                    parent_stats.file_count += 1;
-                    if is_immediate_parent {
-                        parent_stats.direct_bytes = parent_stats.direct_bytes.saturating_add(entry.size);
-                        is_immediate_parent = false;
+            if entry.is_directory {
+                let dir_key = normalize_directory_key_with_lower(full_path, lower_full_path);
+                ensure_directory_node(&mut dir_indices, &mut nodes, dir_key, full_path, entry.volume_id);
+
+                if let Some(parent_key) = parent_directory_key(full_path, lower_full_path) {
+                    let parent_index = lookup_or_insert_parent(
+                        &mut dir_indices,
+                        &mut nodes,
+                        last_parent_index,
+                        parent_key,
+                        full_path,
+                        entry.volume_id,
+                    );
+                    last_parent_index = Some(parent_index);
+                    if let Some(parent_node) = nodes.get_mut(parent_index) {
+                        parent_node.direct_subdirs += 1;
+                        parent_node.stats.directory_count += 1;
                     }
-                    ancestor = parent_directory_of(&parent_path);
+                }
+            } else if let Some(parent_key) = parent_directory_key(full_path, lower_full_path) {
+                let parent_index = lookup_or_insert_parent(
+                    &mut dir_indices,
+                    &mut nodes,
+                    last_parent_index,
+                    parent_key,
+                    full_path,
+                    entry.volume_id,
+                );
+                last_parent_index = Some(parent_index);
+                if let Some(parent_node) = nodes.get_mut(parent_index) {
+                    parent_node.stats.direct_bytes = parent_node.stats.direct_bytes.saturating_add(entry.size);
+                    parent_node.stats.recursive_bytes = parent_node.stats.recursive_bytes.saturating_add(entry.size);
+                    parent_node.direct_files += 1;
+                    parent_node.stats.file_count += 1;
                 }
             }
+        }
+
+        // Propagate each directory's direct totals once up its ancestor chain (`O(M * depth)`).
+        propagate_direct_totals_to_ancestors(&mut dir_indices, &mut nodes);
+
+        let mut directories: HashMap<String, DirectoryRollupStats> = HashMap::with_capacity(nodes.len());
+        for node in nodes {
+            directories.insert(node.key, node.stats);
         }
 
         DirectoryRollup {
@@ -171,15 +203,16 @@ impl MemoryIndex {
                 continue;
             }
             let full_path = self.full_path_str(entry);
-            let Some(parent) = parent_directory_of(full_path) else {
+            let lower_full_path = self.lower_full_path_str(entry);
+            let Some(parent_key) = parent_directory_key(full_path, lower_full_path) else {
                 continue;
             };
-            if normalize_directory_key(&parent) != target_key {
+            if parent_key.as_ref() != target_key {
                 continue;
             }
 
             if entry.is_directory {
-                let child_key = normalize_directory_key(full_path);
+                let child_key = normalize_directory_key_with_lower(full_path, lower_full_path).into_owned();
                 if !seen_directories.insert(child_key.clone()) {
                     continue;
                 }
@@ -312,6 +345,19 @@ impl MemoryIndex {
     }
 }
 
+/// Return the file extension slice (without leading `.`) from a file name without allocating.
+///
+/// Leading-dot dotfiles without another dot (such as `.gitignore`) return `""`.
+pub(super) fn extension_slice(file_name: &str) -> &str {
+    let Some(dot_index) = file_name.rfind('.') else {
+        return "";
+    };
+    if dot_index == 0 {
+        return "";
+    }
+    file_name.get(dot_index + 1..).unwrap_or("")
+}
+
 /// Extract a concise display name from a directory path.
 pub(super) fn display_name_for_path(path: &str) -> String {
     if crate::scope::is_unix_path_key(path) {
@@ -338,6 +384,214 @@ pub(super) fn display_name_for_path(path: &str) -> String {
         .to_string()
 }
 
+/// Ensure a directory node exists for `dir_key`, filling an empty `display_path` if present.
+fn ensure_directory_node(
+    dir_indices: &mut HashMap<String, usize>,
+    nodes: &mut Vec<RollupNode>,
+    dir_key: Cow<'_, str>,
+    full_path: &str,
+    volume_id: i64,
+) {
+    if let Some(&index) = dir_indices.get(dir_key.as_ref()) {
+        if let Some(node) = nodes.get_mut(index)
+            && node.stats.display_path.is_empty()
+        {
+            node.stats.display_path = full_path.to_string();
+        }
+    } else {
+        let index = nodes.len();
+        let owned_key = dir_key.into_owned();
+        dir_indices.insert(owned_key.clone(), index);
+        nodes.push(RollupNode {
+            key: owned_key,
+            stats: DirectoryRollupStats {
+                display_path: full_path.to_string(),
+                volume_id,
+                ..DirectoryRollupStats::default()
+            },
+            direct_files: 0,
+            direct_subdirs: 0,
+        });
+    }
+}
+
+/// Propagate each directory's direct bytes, file counts, and subdirectory counts once up its ancestor chain.
+fn propagate_direct_totals_to_ancestors(dir_indices: &mut HashMap<String, usize>, nodes: &mut Vec<RollupNode>) {
+    let direct_node_count = nodes.len();
+    for index in 0..direct_node_count {
+        let (direct_bytes, direct_files, direct_subdirs, node_volume_id, display_path) = {
+            let Some(node) = nodes.get(index) else {
+                continue;
+            };
+            if node.stats.direct_bytes == 0 && node.direct_files == 0 && node.direct_subdirs == 0 {
+                continue;
+            }
+            (
+                node.stats.direct_bytes,
+                node.direct_files,
+                node.direct_subdirs,
+                node.stats.volume_id,
+                node.stats.display_path.clone(),
+            )
+        };
+
+        let mut ancestor = parent_directory_of(&display_path);
+        while let Some(parent_path) = ancestor {
+            let parent_key = normalize_directory_key(&parent_path);
+            let parent_index = if let Some(&existing_index) = dir_indices.get(&parent_key) {
+                existing_index
+            } else {
+                let new_index = nodes.len();
+                dir_indices.insert(parent_key.clone(), new_index);
+                nodes.push(RollupNode {
+                    key: parent_key,
+                    stats: DirectoryRollupStats {
+                        display_path: parent_path.clone(),
+                        volume_id: node_volume_id,
+                        ..DirectoryRollupStats::default()
+                    },
+                    direct_files: 0,
+                    direct_subdirs: 0,
+                });
+                new_index
+            };
+            if let Some(parent_node) = nodes.get_mut(parent_index) {
+                parent_node.stats.recursive_bytes = parent_node.stats.recursive_bytes.saturating_add(direct_bytes);
+                parent_node.stats.file_count += direct_files;
+                parent_node.stats.directory_count += direct_subdirs;
+            }
+            ancestor = parent_directory_of(&parent_path);
+        }
+    }
+}
+
+/// Look up or insert a directory node for `parent_key`, checking `last_parent_index` first
+/// so consecutive sibling entries avoid hashing.
+fn lookup_or_insert_parent(
+    dir_indices: &mut HashMap<String, usize>,
+    nodes: &mut Vec<RollupNode>,
+    last_parent_index: Option<usize>,
+    parent_key: Cow<'_, str>,
+    entry_full_path: &str,
+    volume_id: i64,
+) -> usize {
+    if let Some(cached_index) = last_parent_index
+        && nodes
+            .get(cached_index)
+            .is_some_and(|node| node.key == parent_key.as_ref())
+    {
+        return cached_index;
+    }
+    if let Some(&existing_index) = dir_indices.get(parent_key.as_ref()) {
+        return existing_index;
+    }
+    let new_index = nodes.len();
+    let owned_key = parent_key.into_owned();
+    let display_path = parent_directory_of(entry_full_path).unwrap_or_else(|| owned_key.clone());
+    dir_indices.insert(owned_key.clone(), new_index);
+    nodes.push(RollupNode {
+        key: owned_key,
+        stats: DirectoryRollupStats {
+            display_path,
+            volume_id,
+            ..DirectoryRollupStats::default()
+        },
+        direct_files: 0,
+        direct_subdirs: 0,
+    });
+    new_index
+}
+
+/// Return whether `text` is a two-byte Windows drive prefix such as `"c:"`.
+const fn is_bare_drive_prefix(text: &str) -> bool {
+    matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+}
+
+/// Normalize a directory path into a rollup key without allocating when `lower_path` is ASCII.
+fn normalize_directory_key_with_lower<'a>(full_path: &str, lower_path: &'a str) -> Cow<'a, str> {
+    if !full_path.is_ascii() {
+        return Cow::Owned(normalize_directory_key(full_path));
+    }
+    normalize_lower_directory_key_ascii(lower_path)
+}
+
+/// Normalize an already-lowercased ASCII path slice into a rollup directory key.
+fn normalize_lower_directory_key_ascii(lower_path: &str) -> Cow<'_, str> {
+    let trimmed = lower_path.trim();
+    if trimmed == "/" {
+        return Cow::Borrowed("/");
+    }
+    if crate::scope::is_unix_path_key(trimmed) {
+        let without_trailing = trimmed.trim_end_matches('/');
+        if without_trailing.is_empty() {
+            return Cow::Borrowed("/");
+        }
+        return Cow::Borrowed(without_trailing);
+    }
+    let without_trailing = trimmed.trim_end_matches(['\\', '/']);
+    if without_trailing.is_empty() {
+        return Cow::Borrowed("/");
+    }
+    if is_bare_drive_prefix(without_trailing) {
+        if let Some(with_backslash) = trimmed.get(..3)
+            && with_backslash.as_bytes().get(2) == Some(&b'\\')
+        {
+            return Cow::Borrowed(with_backslash);
+        }
+        return Cow::Owned(format!("{without_trailing}\\"));
+    }
+    Cow::Borrowed(without_trailing)
+}
+
+/// Return the normalized directory key of `full_path`'s immediate parent without allocating on ASCII paths,
+/// matching `parent_directory_of(full_path).map(|parent| normalize_directory_key(&parent))`.
+fn parent_directory_key<'a>(full_path: &str, lower_full_path: &'a str) -> Option<Cow<'a, str>> {
+    if !full_path.is_ascii() {
+        return parent_directory_of(full_path).map(|parent| Cow::Owned(normalize_directory_key(&parent)));
+    }
+    let trimmed = lower_full_path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    if crate::scope::is_unix_path_key(trimmed) {
+        let without_trailing = trimmed.trim_end_matches('/');
+        if without_trailing.is_empty() {
+            return None;
+        }
+        let split_index = without_trailing.rfind('/')?;
+        if split_index == 0 {
+            return Some(Cow::Borrowed("/"));
+        }
+        let parent = without_trailing.get(..split_index)?;
+        return Some(normalize_lower_directory_key_ascii(parent));
+    }
+
+    let without_trailing = trimmed.trim_end_matches(['\\', '/']);
+    if without_trailing.is_empty() || is_bare_drive_prefix(without_trailing) {
+        return None;
+    }
+    if let Some(unc_rest) = without_trailing.strip_prefix(r"\\")
+        && unc_rest.bytes().filter(|&byte| byte == b'\\').count() <= 1
+    {
+        return None;
+    }
+
+    let split_index = without_trailing.rfind(['\\', '/'])?;
+    if split_index == 0 {
+        return Some(Cow::Borrowed("/"));
+    }
+    let parent = without_trailing.get(..split_index)?;
+    if is_bare_drive_prefix(parent) {
+        if without_trailing.as_bytes().get(split_index) == Some(&b'\\')
+            && let Some(drive_root) = without_trailing.get(..=split_index)
+        {
+            return Some(Cow::Borrowed(drive_root));
+        }
+        return Some(Cow::Owned(format!("{parent}\\")));
+    }
+    Some(normalize_lower_directory_key_ascii(parent))
+}
+
 /// Append intermediate rollup directories whose parent matches `target_key`
 /// when no explicit directory entry was indexed for them.
 fn append_virtual_rollup_children(
@@ -355,10 +609,10 @@ fn append_virtual_rollup_children(
         if volume_id.is_some() && volume_id != Some(stats.volume_id) {
             continue;
         }
-        let Some(parent) = parent_directory_of(&stats.display_path) else {
+        let Some(parent_key) = parent_directory_key(&stats.display_path, dir_key) else {
             continue;
         };
-        if normalize_directory_key(&parent) != target_key {
+        if parent_key.as_ref() != target_key {
             continue;
         }
         seen_directories.insert(dir_key.clone());
@@ -377,27 +631,40 @@ fn append_virtual_rollup_children(
     }
 }
 
+/// Compare two strings case-insensitively without allocating when both are ASCII.
+fn cmp_lowercase(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        cmp_ascii_lowercase(left, right)
+    } else {
+        left.to_lowercase().cmp(&right.to_lowercase())
+    }
+}
+
+/// Compare two strings by ASCII-lowercased bytes without allocating.
+fn cmp_ascii_lowercase(left: &str, right: &str) -> Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
 /// Sort [`DirectoryNode`] items according to `sort_by` and `sort_dir`.
 fn sort_directory_nodes(nodes: &mut [DirectoryNode], sort_by: WebSortField, sort_dir: WebSortDirection) {
     nodes.sort_by(|left, right| {
         let ordering = match sort_by {
-            WebSortField::Name => left
-                .name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.full_path.cmp(&right.full_path)),
+            WebSortField::Name => {
+                cmp_lowercase(&left.name, &right.name).then_with(|| left.full_path.cmp(&right.full_path))
+            }
             WebSortField::Size => left
                 .size
                 .cmp(&right.size)
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+                .then_with(|| cmp_lowercase(&left.name, &right.name)),
             WebSortField::Modified => left
                 .modified_unix
                 .cmp(&right.modified_unix)
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
-            WebSortField::Path => left.full_path.to_lowercase().cmp(&right.full_path.to_lowercase()),
-            WebSortField::Extension => extract_extension_lower(&left.name)
-                .cmp(&extract_extension_lower(&right.name))
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+                .then_with(|| cmp_lowercase(&left.name, &right.name)),
+            WebSortField::Path => cmp_lowercase(&left.full_path, &right.full_path),
+            WebSortField::Extension => cmp_ascii_lowercase(extension_slice(&left.name), extension_slice(&right.name))
+                .then_with(|| cmp_lowercase(&left.name, &right.name)),
         };
         match sort_dir {
             WebSortDirection::Asc => ordering,
@@ -532,5 +799,78 @@ mod test_memory_index_rollup {
         assert_eq!(display_name_for_path("/media/movies"), "movies");
         assert_eq!(display_name_for_path(r"C:\"), "C:");
         assert_eq!(display_name_for_path(r"C:\Media"), "Media");
+    }
+
+    #[test]
+    fn fast_directory_key_helpers_match_reference_on_edge_cases() {
+        let paths = [
+            "",
+            "/",
+            "///",
+            "/a",
+            "/a/b/c",
+            "/a//b",
+            "/a /b",
+            r"C:\",
+            "C:/",
+            "C:",
+            r"C:\a",
+            "C:/a",
+            r"C:\\a",
+            r"C:\Movies\Subtitles\matrix.srt",
+            r"\\nas\share",
+            r"\\nas\share\sub",
+            r"\\nas\share\sub\file.mkv",
+            "relative/path/file.txt",
+            "plain_file",
+            r"  C:\Dir\File.txt  ",
+            r"C:\ΑΒΣ\file.txt",
+            "/media/ΑΒΣ/clip.mkv",
+        ];
+
+        for path in paths {
+            let lower = path.to_lowercase();
+            assert_eq!(
+                normalize_directory_key_with_lower(path, &lower).as_ref(),
+                normalize_directory_key(path),
+                "normalize mismatch for {path:?}"
+            );
+            assert_eq!(
+                parent_directory_key(path, &lower).as_deref(),
+                parent_directory_of(path)
+                    .map(|parent| normalize_directory_key(&parent))
+                    .as_deref(),
+                "parent key mismatch for {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_pass_rollup_matches_nested_virtual_and_indexed_directories() {
+        let mut index = sample_index();
+        let now = 1_750_000_000i64;
+        // Add an indexed directory under an unindexed virtual parent and an empty directory.
+        index.upsert_files(&[
+            make_entry(2, r"D:\VirtualParent\IndexedChild", "IndexedChild", 0, true, now),
+            make_entry(2, r"D:\Code\EmptyDir", "EmptyDir", 0, true, now),
+            make_entry(2, r"d:\code\UPPER.rs", "UPPER.rs", 500, false, now),
+        ]);
+
+        let rollup = index.compute_directory_rollup(None);
+        let d_root = rollup.directories.get(r"d:\").unwrap();
+        assert_eq!(d_root.recursive_bytes, 22_500);
+        assert_eq!(d_root.file_count, 3);
+        // Indexed dirs under D:\ are: Code, EmptyDir, IndexedChild (VirtualParent and backup are virtual).
+        assert_eq!(d_root.directory_count, 3);
+
+        let virtual_parent = rollup.directories.get(r"d:\virtualparent").unwrap();
+        assert_eq!(virtual_parent.directory_count, 1);
+        assert_eq!(virtual_parent.file_count, 0);
+
+        let code = rollup.directories.get(r"d:\code").unwrap();
+        assert_eq!(code.direct_bytes, 12_500);
+        assert_eq!(code.recursive_bytes, 22_500);
+        assert_eq!(code.file_count, 3);
+        assert_eq!(code.directory_count, 1);
     }
 }
