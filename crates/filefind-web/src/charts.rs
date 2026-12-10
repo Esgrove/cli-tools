@@ -263,7 +263,11 @@ fn format_compact_bytes(value: f64) -> String {
     if !value.is_finite() || value <= 0.0 {
         return "0 B".to_string();
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "value is finite and positive after the guard above"
+    )]
     let bytes = value.round() as u64;
     format_size(bytes)
 }

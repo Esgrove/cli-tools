@@ -398,7 +398,7 @@ fn closest_fuzzy_label_height(long_edge: u32, short_edge: u32) -> Option<u32> {
 }
 
 /// Precalculate fuzzy resolution match ranges for all known resolutions at compile time.
-#[allow(
+#[expect(
     clippy::indexing_slicing,
     reason = "both arrays have the same compile-time length and the loop bounds-checks the index"
 )]
