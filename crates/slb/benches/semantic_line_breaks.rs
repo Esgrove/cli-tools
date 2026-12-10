@@ -12,7 +12,7 @@ use cli_tools_common::glob_to_regex;
 use cli_tools_slb::boundaries::{clause_rank, find_boundaries};
 use cli_tools_slb::comments::{fix_trailing_comments, scan_lines, split_source_regions};
 use cli_tools_slb::markdown::split_paragraphs;
-use cli_tools_slb::project_config::discover_width;
+use cli_tools_slb::project_config::{WidthResolver, discover_width};
 use cli_tools_slb::reflow::reflow_paragraph;
 use cli_tools_slb::tokenizer::tokenize_line;
 use cli_tools_slb::{FileKind, FormatOptions, HardBreak, Paragraph, check, format};
@@ -548,6 +548,34 @@ max_line_length = 100
     });
     group.bench_function("glob_to_regex", |bencher| {
         bencher.iter(|| glob_to_regex(black_box("**/*.{md,markdown}")));
+    });
+
+    // Simulate resolving project widths for 200 files across 20 subdirectories under a root .editorconfig.
+    let mut repo_files = Vec::with_capacity(200);
+    for crate_index in 0..20 {
+        let dir = root
+            .path()
+            .join("crates")
+            .join(format!("crate_{crate_index:02}"))
+            .join("src");
+        std::fs::create_dir_all(&dir).expect("the benchmark subdirectory should be created");
+        for file_index in 0..10 {
+            let kind = if file_index == 0 {
+                FileKind::Markdown
+            } else {
+                FileKind::Rust
+            };
+            let ext = if file_index == 0 { "md" } else { "rs" };
+            repo_files.push((dir.join(format!("file_{file_index}.{ext}")), kind));
+        }
+    }
+    group.bench_function("resolve_200_files_with_editorconfig", |bencher| {
+        bencher.iter(|| {
+            let mut resolver = WidthResolver::new();
+            for (path, kind) in black_box(&repo_files) {
+                black_box(resolver.resolve(path, *kind));
+            }
+        });
     });
     group.finish();
 }
