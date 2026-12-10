@@ -1032,6 +1032,9 @@ mod test_store_path_isolation {
 
 #[cfg(test)]
 mod test_store_path_resolution {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -1181,8 +1184,6 @@ mod test_store_path_resolution {
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_alias_between_sqlite_source_and_redb_destination() {
-        use std::os::unix::fs::symlink;
-
         let directory = TempDir::new().unwrap();
         let sqlite_source = directory.path().join("aliased.db");
         let source_bytes = write_fake_sqlite(&sqlite_source);

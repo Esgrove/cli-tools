@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::TempTree;
+use cli_tools_db::legacy_sqlite::rusqlite::Connection;
 
 /// Build a `visaparse` command isolated to `tree` for config and database state.
 fn run_visaparse(tree: &TempTree, args: &[&str]) -> Output {
@@ -136,8 +137,6 @@ fn import_report_stats_and_status_work_across_multiple_years_from_db() {
 
 #[test]
 fn read_only_commands_report_pending_migration_and_migrate_command_imports_without_xml() {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
     let tree = TempTree::with_entries(&["home/"]);
     let legacy_db = tree.join("home/cli-tools.db");
     let redb_path = tree.join("home/cli-tools.redb");

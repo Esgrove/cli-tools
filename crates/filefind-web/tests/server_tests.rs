@@ -1,14 +1,25 @@
 //! End-to-end HTTP integration tests for the `filefind-web` server.
 
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener as StdTcpListener;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use filefind_common::{FileEntry, IndexedVolume, MemoryIndex, VolumeType};
+#[cfg(unix)]
+use filefind_common::{DaemonCommand, DaemonResponse, pending_count};
+use filefind_common::{Database, FileEntry, IndexScope, IndexedVolume, MemoryIndex, VolumeType};
+#[cfg(unix)]
+use filefind_web::IpcSource;
+use filefind_web::actions::{move_indexed_paths, trash_indexed_paths_with};
 use filefind_web::{
-    CSRF_HEADER_NAME, DataSourceKind, InProcessSource, ReuseDecision, ServerProbe, WebDataSource, WebServerOptions,
-    check_existing_server, evaluate_server_reuse, probe_existing_server, start_web_server,
+    AppState, CSRF_HEADER_NAME, DataSourceKind, InProcessSource, IndexSyncStatus, ReuseDecision, ServerProbe,
+    WebDataSource, WebServerOptions, check_existing_server, evaluate_server_reuse, probe_existing_server,
+    start_web_server,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -118,7 +129,6 @@ fn encode_query_value(value: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             encoded.push(char::from(byte));
         } else {
-            use std::fmt::Write as _;
             let _ = write!(encoded, "%{byte:02X}");
         }
     }
@@ -568,9 +578,6 @@ async fn enforces_bound_authority_on_ipv6_loopback() {
 
 #[tokio::test]
 async fn structured_health_probe_distinguishes_policy_database_and_unrelated_listeners() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
     let temp_a = TempDir::new().unwrap();
     let temp_b = TempDir::new().unwrap();
     let source_a = build_seeded_source(&temp_a);
@@ -628,7 +635,7 @@ async fn structured_health_probe_distinguishes_policy_database_and_unrelated_lis
     server.shutdown().await;
 
     // Unrelated HTTP server returning {"status":"ok"} must be reported as OtherListener.
-    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let other_port = other.local_addr().unwrap().port();
     let other_thread = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = other.accept() {
@@ -656,10 +663,6 @@ async fn structured_health_probe_distinguishes_policy_database_and_unrelated_lis
 
 #[test]
 fn overwrite_move_with_two_indexed_rows_persists_to_nondefault_db_and_independent_reader() {
-    use filefind_common::{Database, IndexScope};
-    use filefind_web::actions::move_indexed_paths;
-    use filefind_web::{AppState, IndexSyncStatus};
-
     let temp = TempDir::new().unwrap();
     let root = temp.path();
     let src_dir = root.join("src");
@@ -718,10 +721,6 @@ fn overwrite_move_with_two_indexed_rows_persists_to_nondefault_db_and_independen
 
 #[test]
 fn embedded_mode_reconciles_while_paused_and_mixed_batch_preserves_earlier_successes() {
-    use filefind_common::{Database, IndexScope};
-    use filefind_web::actions::trash_indexed_paths_with;
-    use filefind_web::{AppState, IndexSyncStatus};
-
     let temp = TempDir::new().unwrap();
     let root = temp.path();
     let keep_one = root.join("one.txt");
@@ -799,14 +798,6 @@ fn embedded_mode_reconciles_while_paused_and_mixed_batch_preserves_earlier_succe
 #[cfg(unix)]
 #[test]
 fn ipc_exact_path_lookup_handles_reports_with_20_children_pending_drain_and_fails_closed() {
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    use filefind_common::{DaemonCommand, DaemonResponse, Database, pending_count};
-    use filefind_web::actions::trash_indexed_paths_with;
-    use filefind_web::{AppState, IndexSyncStatus, IpcSource};
-
     let runtime_dir = tempfile::Builder::new().prefix("ffw-ipc-").tempdir_in("/tmp").unwrap();
     let root = runtime_dir.path().join("root");
     let reports_dir = root.join("Reports");

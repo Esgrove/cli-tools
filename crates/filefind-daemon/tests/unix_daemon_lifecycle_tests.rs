@@ -7,8 +7,12 @@
 #![cfg(not(windows))]
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cli_tools_common::test_support::TempTree;
@@ -560,11 +564,6 @@ fn verify_restored_root_recovery(missing_root: &Path, database_path: &Path, clie
 
 #[test]
 fn embedded_web_bind_contention_keeps_daemon_scanning_and_does_not_kill_listener() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     // Occupy a local port with an unrelated HTTP listener before starting `filefindd -w`.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind unrelated listener");
     let occupied_port = listener.local_addr().expect("listener addr").port();

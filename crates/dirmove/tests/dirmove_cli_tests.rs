@@ -13,8 +13,11 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use cli_tools_common::test_support::TempTree;
+use cli_tools_db::legacy_sqlite::rusqlite::{Connection, params};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_media::scan_cache::PENDING_FILES_TABLE;
 use filefind_common::test_support::IndexFixture;
+use redb::{ReadableDatabase, ReadableTable};
 
 /// Arguments for an automatic recursive run that also unpacks "subs" directories.
 const ARGUMENTS: [&str; 4] = ["--auto", "--recurse", "--unpack", "subs"];
@@ -791,8 +794,6 @@ fn force_unpacks_without_asking() {
 
 #[test]
 fn refuses_moves_when_legacy_sqlite_lock_holder_is_active() {
-    use cli_tools_db::legacy_sqlite::rusqlite::{Connection, params};
-
     let tree = TempTree::new();
     tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "episode");
     tree.dir("Library/Show Alpha");
@@ -869,8 +870,6 @@ fn refuses_moves_when_legacy_sqlite_lock_holder_is_active() {
 
 #[test]
 fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names() {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
     let home = TempTree::new();
     let db_dir = home.join(".local/share/cli-tools");
     std::fs::create_dir_all(&db_dir).unwrap();
@@ -937,10 +936,6 @@ fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names(
 
 #[test]
 fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconvert_run() {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-    use cli_tools_media::scan_cache::PENDING_FILES_TABLE;
-    use redb::{ReadableDatabase, ReadableTable};
-
     let home = TempTree::new();
     let tree = TempTree::with_entries(&["Inbox/Show.Alpha.S01E01.mkv", "Library/Show.Alpha/"]);
     let canonical_tree = std::fs::canonicalize(tree.path()).unwrap();

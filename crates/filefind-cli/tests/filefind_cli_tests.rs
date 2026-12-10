@@ -5,12 +5,17 @@
 //! so no run touches the user's real index, config, or lock database.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use cli_tools_common::PathChange;
 use cli_tools_common::test_support::TempTree;
+use cli_tools_db::legacy_sqlite::rusqlite::Connection;
 use filefind_common::{Database, FileEntry, IndexedVolume, VolumeType, index_queue};
 
 /// Test harness holding an isolated temp tree, database path, config path, and lock database path.
@@ -509,8 +514,6 @@ fn web_subcommand_help_lists_expected_flags() {
 
 #[test]
 fn offline_search_reports_pending_legacy_migration_without_creating_redb() {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
     let harness = CliHarness::new();
     let legacy_db = harness.db_path.clone();
     let redb_path = legacy_db.with_extension("redb");
@@ -568,12 +571,6 @@ fn offline_search_reports_pending_legacy_migration_without_creating_redb() {
 
 #[test]
 fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
     let temp_a = tempfile::tempdir().unwrap();
     let temp_b = tempfile::tempdir().unwrap();
     let db_a = temp_a.path().join("filefind.redb");
@@ -669,9 +666,6 @@ fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
 
 #[test]
 fn web_subcommand_refuses_unrelated_listener() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
     let temp_a = tempfile::tempdir().unwrap();
     let db_a = temp_a.path().join("filefind.redb");
     let cfg_a = temp_a.path().join("filefind.toml");
@@ -712,9 +706,6 @@ fn web_subcommand_refuses_unrelated_listener() {
 
 #[test]
 fn web_subcommand_binds_ephemeral_port_when_port_zero_requested() {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-
     let temp = tempfile::tempdir().unwrap();
     let db = temp.path().join("filefind.redb");
     let cfg = temp.path().join("filefind.toml");
