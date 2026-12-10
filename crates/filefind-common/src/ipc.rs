@@ -310,7 +310,10 @@ impl IpcClient {
     /// # Errors
     ///
     /// Returns an error if the connection to the daemon fails or if the response cannot be parsed.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Windows moves command into a worker thread while Unix borrows it"
+    )]
     pub fn send_command(&self, command: DaemonCommand) -> Result<DaemonResponse> {
         #[cfg(windows)]
         {

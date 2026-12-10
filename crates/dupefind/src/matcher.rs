@@ -36,7 +36,7 @@ struct GroupSet {
     members: Vec<Vec<usize>>,
 }
 
-#[allow(
+#[expect(
     clippy::indexing_slicing,
     reason = "group numbers index `keys` and `members`, which always have an entry for every number handed out"
 )]
@@ -122,7 +122,7 @@ impl GroupSet {
 
 /// Find duplicate groups using filename, pattern, normalization, and matches supplied by the caller.
 #[must_use]
-#[allow(
+#[expect(
     clippy::indexing_slicing,
     reason = "group indices are created from this file slice and caller indices are bounds-checked"
 )]
