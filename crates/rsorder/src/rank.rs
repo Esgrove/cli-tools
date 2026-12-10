@@ -235,6 +235,23 @@ pub fn item_invokes_macro(item: &Item, macro_name: &str) -> bool {
     tokens_invoke_macro(item.to_token_stream(), macro_name)
 }
 
+/// Return whether an attribute is `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
+pub fn is_cfg_test(attribute: &Attribute) -> bool {
+    if !attribute.path().is_ident("cfg") {
+        return false;
+    }
+    let Meta::List(list) = &attribute.meta else {
+        return false;
+    };
+    let condition: String = list
+        .tokens
+        .to_string()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    condition == "test" || condition.starts_with("all(test,")
+}
+
 /// Classify an item-level macro call by what it defines.
 ///
 /// `macro_rules!` follows the item before it, calls that define statics sort with the statics,
@@ -351,23 +368,6 @@ fn is_self_type(candidate: &Type) -> bool {
 /// Return whether a visibility counts as public, which every `pub` form does.
 const fn is_public(visibility: &Visibility) -> bool {
     !matches!(visibility, Visibility::Inherited)
-}
-
-/// Return whether an attribute is `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
-fn is_cfg_test(attribute: &Attribute) -> bool {
-    if !attribute.path().is_ident("cfg") {
-        return false;
-    }
-    let Meta::List(list) = &attribute.meta else {
-        return false;
-    };
-    let condition: String = list
-        .tokens
-        .to_string()
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    condition == "test" || condition.starts_with("all(test,")
 }
 
 /// Return the last path segment of a type, through references and generic arguments.
