@@ -1,7 +1,7 @@
 //! Criterion benchmarks for applying tool path changes to the index.
 //!
 //! Applies generated renames inside one of ten configured roots through `IndexUpdater`,
-//! for files that are not indexed and for indexed files.
+//! for files that are not indexed, for indexed files, and for files that miss an index of 100 000 other entries.
 //! Some roots do not exist, like offline drives, and a change must never need to resolve them.
 //! The unindexed case falls through to the alias lookup, which was the most expensive path.
 
@@ -22,6 +22,12 @@ const ROOT_COUNT: usize = 10;
 
 /// Configured roots that do not exist, standing in for offline drives.
 const MISSING_ROOT_COUNT: usize = 3;
+
+/// Entries in the index that the missed renames have to be told apart from.
+const LARGE_INDEX_SIZE: usize = 100_000;
+
+/// Changes applied per iteration against the large index.
+const MISSED_CHANGE_COUNT: usize = 100;
 
 /// A temporary index with its configured roots.
 struct BenchIndex {
@@ -90,6 +96,27 @@ impl BenchIndex {
             .collect();
         database.insert_files_batch(&entries).expect("insert files");
     }
+
+    /// Index `count` files in another directory of the changed root, which no generated rename touches.
+    fn index_other_files(&self, count: usize) {
+        let mut database = Database::open(&self.directory.path().join("filefind.redb")).expect("open database");
+        let volume = IndexedVolume::new(
+            "BENCH".into(),
+            self.directory.path().to_string_lossy().into_owned(),
+            VolumeType::Local,
+        );
+        let volume_id = database.upsert_volume(&volume).expect("insert volume");
+        let library = self.changed_root.join("Library");
+        let entries: Vec<FileEntry> = (0..count)
+            .map(|index| {
+                let path = library
+                    .join(format!("Show {}", index / 100))
+                    .join(format!("Episode_{index}.mkv"));
+                FileEntry::new(volume_id, file_name(&path), path.to_string_lossy().into_owned(), false)
+            })
+            .collect();
+        database.insert_files_batch(&entries).expect("insert files");
+    }
 }
 
 /// Benchmark renames of files that are not in the index.
@@ -130,6 +157,25 @@ fn bench_indexed_renames(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark renames that miss the index while it holds many other entries.
+///
+/// A miss is the common case, since the daemon applies most changes from the USN journal before the queue drains.
+/// On Windows a miss also looks the path up without regard to letter case.
+fn bench_missed_renames_in_large_index(c: &mut Criterion) {
+    let index = BenchIndex::new();
+    index.index_other_files(LARGE_INDEX_SIZE);
+    let mut changes = index.renames("old", "new");
+    changes.truncate(MISSED_CHANGE_COUNT);
+
+    let mut group = c.benchmark_group("index_updates/missed_renames_in_large_index");
+    group.throughput(Throughput::Elements(MISSED_CHANGE_COUNT as u64));
+    group.sample_size(10);
+    group.bench_function("apply", |bencher| {
+        bencher.iter(|| black_box(index.updater.apply(&changes)));
+    });
+    group.finish();
+}
+
 /// File name of `path` as a string.
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -138,5 +184,10 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-criterion_group!(benches, bench_unindexed_renames, bench_indexed_renames);
+criterion_group!(
+    benches,
+    bench_unindexed_renames,
+    bench_indexed_renames,
+    bench_missed_renames_in_large_index
+);
 criterion_main!(benches);

@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 use redb::{Database as RedbDatabase, ReadableTable, Table, WriteTransaction};
 
 use super::schema::{
-    FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE, PENDING_PATH_CHANGES_TABLE, StoredFile,
-    StoredPendingBatch, VOLUMES_TABLE, bump_index_revision_in_write, secondary_indexes_active_in_write,
+    FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
+    PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, VOLUMES_TABLE, bump_index_revision_in_write,
+    fold_path_key, secondary_indexes_active_in_write, unique_stored_path_ignoring_case,
 };
 use super::{DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, record_committed_revision};
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
@@ -126,26 +127,30 @@ impl DatabaseWriteSession {
         Ok(entry)
     }
 
-    /// Fetch the single entry whose path matches `path` ASCII case-insensitively.
+    /// Fetch the single entry whose path matches `path` when letter case is ignored.
     ///
+    /// Reads the folded path index, and scans the files table only while the secondary indexes are dropped.
     /// Returns `None` when zero or more than one entry matches (ambiguous on case-sensitive trees).
     ///
     /// # Errors
-    /// Returns an error if the files table cannot be scanned.
+    /// Returns an error if the folded path index or the files table cannot be read.
     pub(crate) fn get_file_by_path_ignoring_case(&self, path: &str) -> Result<Option<FileEntry>> {
-        let files_table = self.transaction.open_table(FILES_TABLE)?;
-        let mut matched: Option<(String, StoredFile)> = None;
-        for row in files_table.iter()? {
-            let (key_guard, value_guard) = row?;
-            let key = key_guard.value();
-            if key.eq_ignore_ascii_case(path) {
-                if matched.is_some() {
-                    return Ok(None);
-                }
-                matched = Some((key.to_string(), value_guard.value()));
-            }
+        if !self.secondary_indexes_active {
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            return scan_for_path_ignoring_case(&files_table, path);
         }
-        Ok(matched.map(|(full_path, stored)| stored.into_entry(full_path)))
+        let stored_path = {
+            let folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+            unique_stored_path_ignoring_case(&folded_table, path)?
+        };
+        let Some(stored_path) = stored_path else {
+            return Ok(None);
+        };
+        let files_table = self.transaction.open_table(FILES_TABLE)?;
+        let entry = files_table
+            .get(stored_path.as_str())?
+            .map(|guard| guard.value().into_entry(stored_path));
+        Ok(entry)
     }
 
     /// Return whether `path` or any descendant under `path` is indexed.
@@ -170,11 +175,13 @@ impl DatabaseWriteSession {
             return Ok(false);
         };
 
-        if self.secondary_indexes_active
-            && let Some(mft_reference) = removed.mft_reference
-        {
-            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-            mft_table.remove((removed.volume_id, mft_reference), path)?;
+        if self.secondary_indexes_active {
+            if let Some(mft_reference) = removed.mft_reference {
+                let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+                mft_table.remove((removed.volume_id, mft_reference), path)?;
+            }
+            let mut folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+            folded_table.remove(fold_path_key(path).as_ref(), path)?;
         }
         self.mutated.set(true);
         Ok(true)
@@ -649,7 +656,7 @@ impl DatabaseWriteSession {
         Ok(files_table.get(path)?.map(|guard| guard.value()))
     }
 
-    /// Remove collected `(full_path, stored)` rows from `FILES_TABLE` and `FILES_BY_MFT_TABLE`.
+    /// Remove collected `(full_path, stored)` rows from `FILES_TABLE` and the secondary index tables.
     fn remove_collected_entries(&self, entries: &[(String, StoredFile)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -667,12 +674,17 @@ impl DatabaseWriteSession {
                     mft_table.remove((stored.volume_id, mft_reference), full_path.as_str())?;
                 }
             }
+            drop(mft_table);
+            let mut folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+            for (full_path, _) in entries {
+                folded_table.remove(fold_path_key(full_path).as_ref(), full_path.as_str())?;
+            }
         }
         self.mutated.set(true);
         Ok(())
     }
 
-    /// Insert collected `(full_path, stored)` rows into `FILES_TABLE` and `FILES_BY_MFT_TABLE`.
+    /// Insert collected `(full_path, stored)` rows into `FILES_TABLE` and the secondary index tables.
     fn insert_collected_entries(&self, entries: &[(String, StoredFile)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -689,6 +701,11 @@ impl DatabaseWriteSession {
                 if let Some(mft_reference) = stored.mft_reference {
                     mft_table.insert((stored.volume_id, mft_reference), full_path.as_str())?;
                 }
+            }
+            drop(mft_table);
+            let mut folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+            for (full_path, _) in entries {
+                folded_table.insert(fold_path_key(full_path).as_ref(), full_path.as_str())?;
             }
         }
         self.mutated.set(true);
@@ -740,6 +757,31 @@ pub(super) fn subtree_range_bounds(prefix: &str, separator: char) -> (String, St
     end.push_str(prefix);
     end.push(next_char);
     (start, end)
+}
+
+/// Scan `table` for the single entry whose path matches `path` when letter case is ignored.
+///
+/// This is the slow path for the time the folded path index is dropped, during a clean scan.
+///
+/// # Errors
+/// Returns an error if the table cannot be scanned.
+pub(super) fn scan_for_path_ignoring_case<T>(table: &T, path: &str) -> Result<Option<FileEntry>>
+where
+    T: ReadableTable<&'static str, cli_tools_db::PostcardValue<StoredFile>>,
+{
+    let folded_path = fold_path_key(path);
+    let mut matched: Option<(String, StoredFile)> = None;
+    for row in table.iter()? {
+        let (key_guard, value_guard) = row?;
+        let key = key_guard.value();
+        if fold_path_key(key) == folded_path {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some((key.to_string(), value_guard.value()));
+        }
+    }
+    Ok(matched.map(|(full_path, stored)| stored.into_entry(full_path)))
 }
 
 /// Return whether `table` contains `path` or any descendant under `path`.

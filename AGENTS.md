@@ -227,7 +227,8 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/filefind-common/benches/database.rs` - Index inserts, searches, and duplicate grouping in memory,
   and clean and incremental scan writes of 100 000 entries to a file-backed index
 - `crates/filefind-common/benches/index_updates.rs` - Applying 1000 generated renames of unindexed
-  and indexed files inside one of ten configured roots, some of them missing like offline drives
+  and indexed files inside one of ten configured roots, some of them missing like offline drives,
+  and 100 renames that miss an index of 100 000 other entries
 - `crates/filefind-common/benches/scope.rs` - Index scope root, exclusion, and glob checks on generated paths
 - `crates/filefind-common/benches/walk.rs` - Directory walks of generated trees,
   locally and with a per-directory delay that models a network share,
