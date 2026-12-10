@@ -49,6 +49,10 @@ const OPEN_RETRY_ATTEMPTS: usize = 20;
 /// Delay between transient open retries.
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
+/// Win32 `ERROR_LOCK_VIOLATION`, returned when reading a file region another process has locked.
+#[cfg(windows)]
+const ERROR_LOCK_VIOLATION: i32 = 33;
+
 /// Resolved `redb` destination path paired with ordered legacy `SQLite` source candidates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDatabasePaths {
@@ -142,11 +146,14 @@ pub fn inspect_database_file(path: &Path) -> Result<DatabaseFileFormat> {
         return Ok(DatabaseFileFormat::Empty);
     }
 
-    let mut file =
-        File::open(path).with_context(|| format!("Failed to read database header from: {}", path.display()))?;
     let mut header = [0_u8; 16];
-    let bytes_read = read_header_bytes(&mut file, &mut header)
-        .with_context(|| format!("Failed to read database header from: {}", path.display()))?;
+    let bytes_read = match File::open(path).and_then(|mut file| read_header_bytes(&mut file, &mut header)) {
+        Ok(bytes_read) => bytes_read,
+        Err(error) if is_redb_lock_violation(&error) => return Ok(DatabaseFileFormat::Redb),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read database header from: {}", path.display()));
+        }
+    };
 
     if bytes_read >= REDB_MAGIC.len() && header.starts_with(&REDB_MAGIC) {
         Ok(DatabaseFileFormat::Redb)
@@ -561,6 +568,25 @@ where
 }
 
 /// Read up to `buffer.len()` header bytes from `file`, retrying short reads until EOF or buffer fill.
+/// Whether reading a database header failed because another process holds a `redb` byte-range lock on it.
+///
+/// `redb` in `MultiWriter` mode locks file regions with `LockFileEx`, which Windows enforces on plain reads,
+/// so a live `redb` process makes the header unreadable with `ERROR_LOCK_VIOLATION`.
+/// Such a file is a `redb` database, and opening it through `redb` coordinates with the other process.
+/// Unix locks are advisory, so reads there never fail this way.
+#[cfg(windows)]
+fn is_redb_lock_violation(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+}
+
+/// Whether reading a database header failed because another process holds a `redb` byte-range lock on it.
+///
+/// Unix locks are advisory, so reads never fail this way.
+#[cfg(not(windows))]
+const fn is_redb_lock_violation(_error: &std::io::Error) -> bool {
+    false
+}
+
 fn read_header_bytes(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
     let mut total_read = 0;
     while let Some(remaining) = buffer.get_mut(total_read..) {
