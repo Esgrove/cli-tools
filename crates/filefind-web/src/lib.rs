@@ -6,6 +6,7 @@
 
 pub mod actions;
 pub mod charts;
+pub mod errors;
 pub mod routes;
 pub mod source;
 pub mod state;
@@ -23,6 +24,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub use crate::actions::{FileActionItemResult, FileActionReport, IndexSyncStatus};
+pub use crate::errors::ApiError;
 pub use crate::routes::{WEB_SERVICE_NAME, WebHealthResponse, build_router};
 pub use crate::source::{
     DaemonControl, DaemonStatusSnapshot, DataSourceKind, InProcessSource, IpcSource, ReconcileOutcome,

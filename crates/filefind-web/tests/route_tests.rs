@@ -4,9 +4,12 @@ mod helpers;
 
 use std::sync::atomic::Ordering;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use filefind_web::CSRF_HEADER_NAME;
+use serde_json::json;
 
-use helpers::{TestApp, encode_query_value};
+use helpers::{DEFAULT_TEST_HOST, TestApp, encode_query_value};
 
 #[tokio::test]
 async fn health_and_overview_return_seeded_index_data() {
@@ -82,4 +85,50 @@ async fn daemon_control_routes_dispatch_to_embedded_controller_and_reject_offlin
             .expect("error string")
             .contains("offline")
     );
+}
+
+#[tokio::test]
+async fn json_and_query_rejections_return_structured_json_errors() {
+    let app = TestApp::new();
+
+    // Malformed JSON syntax -> 400 JSON with JsonSyntaxError code.
+    let malformed = Request::builder()
+        .method(Method::POST)
+        .uri("/api/files/reveal")
+        .header(header::HOST, DEFAULT_TEST_HOST)
+        .header(CSRF_HEADER_NAME, app.csrf_token())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"path": "broken",}"#))
+        .expect("request builds");
+    let malformed_resp = app.send(malformed).await;
+    assert_eq!(malformed_resp.status, StatusCode::BAD_REQUEST);
+    let malformed_json = malformed_resp.json();
+    assert_eq!(malformed_json["code"], "JsonSyntaxError");
+    assert!(malformed_json["error"].as_str().is_some_and(|msg| !msg.is_empty()));
+
+    // Missing required field -> 422 JSON with JsonDataError code.
+    let missing_field_resp = app
+        .post_json_with_csrf("/api/files/reveal", &json!({"wrong_field": "x"}))
+        .await;
+    assert_eq!(missing_field_resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(missing_field_resp.json()["code"], "JsonDataError");
+
+    // Missing Content-Type: application/json -> 415 JSON with MissingJsonContentType code.
+    let missing_ct = Request::builder()
+        .method(Method::POST)
+        .uri("/api/files/reveal")
+        .header(header::HOST, DEFAULT_TEST_HOST)
+        .header(CSRF_HEADER_NAME, app.csrf_token())
+        .body(Body::from(r#"{"path": "a"}"#))
+        .expect("request builds");
+    let missing_ct_resp = app.send(missing_ct).await;
+    assert_eq!(missing_ct_resp.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(missing_ct_resp.json()["code"], "MissingJsonContentType");
+
+    // Invalid numeric query parameter -> 400 JSON with QueryRejection code.
+    let bad_query_resp = app.get("/api/search?limit=not-a-number").await;
+    assert_eq!(bad_query_resp.status, StatusCode::BAD_REQUEST);
+    let bad_query_json = bad_query_resp.json();
+    assert_eq!(bad_query_json["code"], "QueryRejection");
+    assert!(bad_query_json["error"].as_str().is_some_and(|msg| !msg.is_empty()));
 }

@@ -4,8 +4,8 @@ use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use askama::Template;
-use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -25,8 +25,9 @@ use crate::actions::{FileActionReport, move_indexed_paths, reveal_indexed_path, 
 use crate::charts::{
     render_category_donut_svg, render_histogram_svg, render_top_extensions_svg, render_volume_breakdown_svg,
 };
+use crate::errors::{ApiError, JsonBody, QueryParams};
 use crate::source::{DaemonAction, DaemonStatusSnapshot, DataSourceKind, VolumeOverviewRow};
-use crate::state::{ApiError, AppState, api_error};
+use crate::state::AppState;
 
 /// Service marker returned by `GET /api/health` to distinguish `filefind-web` from unrelated listeners.
 pub const WEB_SERVICE_NAME: &str = "filefind-web";
@@ -331,7 +332,7 @@ async fn enforce_trusted_authority(State(state): State<AppState>, request: Reque
 }
 
 /// Render the main HTML shell with the per-process CSRF token and theme bootstrap script.
-async fn index_handler(State(state): State<AppState>) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+async fn index_handler(State(state): State<AppState>) -> Result<Html<String>, ApiError> {
     let template = IndexTemplate {
         csrf_token: state.csrf_token.as_ref(),
         allow_mutations: state.allow_mutations,
@@ -341,7 +342,7 @@ async fn index_handler(State(state): State<AppState>) -> Result<Html<String>, (S
     template
         .render()
         .map(Html)
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Template error: {error}")))
+        .map_err(|error| ApiError::Internal(format!("Template error: {error}")))
 }
 
 /// Serve the shared `@cli-tools/web-theme` CSS stylesheet.
@@ -380,13 +381,11 @@ async fn health_handler(State(state): State<AppState>) -> Json<WebHealthResponse
 }
 
 /// Return current daemon status, index totals, and generation metadata.
-async fn daemon_status_handler(
-    State(state): State<AppState>,
-) -> Result<Json<DaemonStatusSnapshot>, (StatusCode, Json<ApiError>)> {
+async fn daemon_status_handler(State(state): State<AppState>) -> Result<Json<DaemonStatusSnapshot>, ApiError> {
     let source = state.source.clone();
     let snapshot = tokio::task::spawn_blocking(move || source.daemon_status())
         .await
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?;
+        .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?;
     Ok(Json(snapshot))
 }
 
@@ -473,7 +472,7 @@ async fn daemon_events_handler(State(state): State<AppState>) -> Sse<impl Stream
 async fn daemon_rescan_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     dispatch_daemon_action(&state, &headers, DaemonAction::Rescan, "Rescan requested").await
 }
 
@@ -481,7 +480,7 @@ async fn daemon_rescan_handler(
 async fn daemon_pause_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     dispatch_daemon_action(&state, &headers, DaemonAction::Pause, "Daemon paused").await
 }
 
@@ -489,7 +488,7 @@ async fn daemon_pause_handler(
 async fn daemon_resume_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     dispatch_daemon_action(&state, &headers, DaemonAction::Resume, "Daemon resumed").await
 }
 
@@ -497,7 +496,7 @@ async fn daemon_resume_handler(
 async fn daemon_prune_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     dispatch_daemon_action(&state, &headers, DaemonAction::Prune, "Prune requested").await
 }
 
@@ -507,13 +506,13 @@ async fn dispatch_daemon_action(
     headers: &HeaderMap,
     action: DaemonAction,
     success_message: &str,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     state.validate_post_request(headers)?;
     let source = state.source.clone();
     tokio::task::spawn_blocking(move || source.daemon_action(action))
         .await
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     Ok(Json(ActionMessageResponse {
         ok: true,
         message: success_message.to_string(),
@@ -522,9 +521,7 @@ async fn dispatch_daemon_action(
 }
 
 /// Return overview KPIs, volumes, SVG charts, and top directories (`GET /api/overview`).
-async fn overview_handler(
-    State(state): State<AppState>,
-) -> Result<Json<OverviewResponse>, (StatusCode, Json<ApiError>)> {
+async fn overview_handler(State(state): State<AppState>) -> Result<Json<OverviewResponse>, ApiError> {
     let app_state = state.clone();
     let payload = tokio::task::spawn_blocking(move || -> anyhow::Result<OverviewResponse> {
         let status = app_state.source.daemon_status();
@@ -554,8 +551,8 @@ async fn overview_handler(
         })
     })
     .await
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+    .map_err(|error| ApiError::Internal(error.to_string()))?;
 
     Ok(Json(payload))
 }
@@ -563,8 +560,8 @@ async fn overview_handler(
 /// Return filetype category & extension breakdowns with SVG charts (`GET /api/metrics/filetypes`).
 async fn filetypes_metrics_handler(
     State(state): State<AppState>,
-    Query(params): Query<MetricsQueryParams>,
-) -> Result<Json<FiletypesMetricsResponse>, (StatusCode, Json<ApiError>)> {
+    QueryParams(params): QueryParams<MetricsQueryParams>,
+) -> Result<Json<FiletypesMetricsResponse>, ApiError> {
     let by_count = matches!(params.metric.as_deref(), Some("count"));
     let volume_id = params.volume_id;
     let source = state.source.clone();
@@ -589,8 +586,8 @@ async fn filetypes_metrics_handler(
         })
     })
     .await
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+    .map_err(|error| ApiError::Internal(error.to_string()))?;
 
     Ok(Json(payload))
 }
@@ -599,8 +596,8 @@ async fn filetypes_metrics_handler(
 /// and duplicate candidates (`GET /api/metrics/distributions`).
 async fn distributions_metrics_handler(
     State(state): State<AppState>,
-    Query(params): Query<MetricsQueryParams>,
-) -> Result<Json<DistributionsMetricsResponse>, (StatusCode, Json<ApiError>)> {
+    QueryParams(params): QueryParams<MetricsQueryParams>,
+) -> Result<Json<DistributionsMetricsResponse>, ApiError> {
     let by_bytes = matches!(params.metric.as_deref(), Some("bytes"));
     let volume_id = params.volume_id;
     let app_state = state.clone();
@@ -633,8 +630,8 @@ async fn distributions_metrics_handler(
         })
     })
     .await
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+    .map_err(|error| ApiError::Internal(error.to_string()))?;
 
     Ok(Json(payload))
 }
@@ -642,8 +639,8 @@ async fn distributions_metrics_handler(
 /// Return one directory's children with rolled-up sizes and share ratios (`GET /api/explorer`).
 async fn explorer_handler(
     State(state): State<AppState>,
-    Query(params): Query<ExplorerQueryParams>,
-) -> Result<Json<ExplorerResponse>, (StatusCode, Json<ApiError>)> {
+    QueryParams(params): QueryParams<ExplorerQueryParams>,
+) -> Result<Json<ExplorerResponse>, ApiError> {
     let sort_by = parse_sort_field(params.sort.as_deref()).unwrap_or(WebSortField::Size);
     let sort_dir = parse_sort_direction(params.dir.as_deref()).unwrap_or(WebSortDirection::Desc);
     let query = DirectoryListQuery {
@@ -682,8 +679,8 @@ async fn explorer_handler(
         })
     })
     .await
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+    .map_err(|error| ApiError::Internal(error.to_string()))?;
 
     Ok(Json(payload))
 }
@@ -691,8 +688,8 @@ async fn explorer_handler(
 /// Run a filtered, sorted, paginated index search (`GET /api/search`).
 async fn search_handler(
     State(state): State<AppState>,
-    Query(params): Query<SearchQueryParams>,
-) -> Result<Json<SearchResponse>, (StatusCode, Json<ApiError>)> {
+    QueryParams(params): QueryParams<SearchQueryParams>,
+) -> Result<Json<SearchResponse>, ApiError> {
     let filter = build_search_filter(&params, state.default_page_size);
     let app_state = state.clone();
     let payload = tokio::task::spawn_blocking(move || -> anyhow::Result<SearchResponse> {
@@ -740,8 +737,8 @@ async fn search_handler(
         })
     })
     .await
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+    .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
     Ok(Json(payload))
 }
@@ -750,13 +747,13 @@ async fn search_handler(
 async fn index_refresh_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     state.validate_post_request(&headers)?;
     let source = state.source.clone();
     let generation = tokio::task::spawn_blocking(move || source.refresh())
         .await
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
 
     Ok(Json(ActionMessageResponse {
         ok: true,
@@ -769,15 +766,15 @@ async fn index_refresh_handler(
 async fn reveal_file_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<RevealRequest>,
-) -> Result<Json<ActionMessageResponse>, (StatusCode, Json<ApiError>)> {
+    JsonBody(request): JsonBody<RevealRequest>,
+) -> Result<Json<ActionMessageResponse>, ApiError> {
     state.validate_post_request(&headers)?;
     let app_state = state.clone();
     let path = request.path;
     tokio::task::spawn_blocking(move || reveal_indexed_path(&app_state, &path))
         .await
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
     Ok(Json(ActionMessageResponse {
         ok: true,
@@ -790,15 +787,15 @@ async fn reveal_file_handler(
 async fn trash_files_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<TrashRequest>,
-) -> Result<Json<FileActionReport>, (StatusCode, Json<ApiError>)> {
+    JsonBody(request): JsonBody<TrashRequest>,
+) -> Result<Json<FileActionReport>, ApiError> {
     state.validate_post_request(&headers)?;
     state.require_mutations_enabled()?;
     let app_state = state.clone();
     let report = tokio::task::spawn_blocking(move || trash_indexed_paths(&app_state, &request.paths))
         .await
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     Ok(Json(report))
 }
 
@@ -806,8 +803,8 @@ async fn trash_files_handler(
 async fn move_files_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<MoveRequest>,
-) -> Result<Json<FileActionReport>, (StatusCode, Json<ApiError>)> {
+    JsonBody(request): JsonBody<MoveRequest>,
+) -> Result<Json<FileActionReport>, ApiError> {
     state.validate_post_request(&headers)?;
     state.require_mutations_enabled()?;
     let app_state = state.clone();
@@ -815,8 +812,8 @@ async fn move_files_handler(
         move_indexed_paths(&app_state, &request.paths, &request.destination_dir, request.overwrite)
     })
     .await
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {error}")))?
-    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+    .map_err(|error| ApiError::Internal(format!("Task join error: {error}")))?
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     Ok(Json(report))
 }
 

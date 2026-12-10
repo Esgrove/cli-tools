@@ -7,12 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::Json;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, header};
 use filefind_common::{PathMapping, build_path_mappings, resolve_unc_to_mapped_path};
-use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::errors::ApiError;
 use crate::source::WebDataSource;
 
 /// HTTP header name carrying the per-process CSRF token on `POST` requests.
@@ -51,13 +50,6 @@ pub struct AppState {
     pub sse_poll_interval: Duration,
     /// Optional shutdown signal closing active SSE streams cleanly during server shutdown.
     pub shutdown_rx: watch::Receiver<bool>,
-}
-
-/// Standard JSON error payload returned by API routes.
-#[derive(Debug, Clone, Serialize)]
-pub struct ApiError {
-    /// Human-readable error message.
-    pub error: String,
 }
 
 impl TrustedAuthority {
@@ -211,30 +203,24 @@ impl AppState {
     /// # Errors
     /// Returns `403 Forbidden` if the `Host` header is missing/untrusted
     /// or if `Origin` does not match the bound server.
-    pub fn validate_request_authority(
-        &self,
-        headers: &HeaderMap,
-        uri_authority: Option<&str>,
-    ) -> Result<(), (StatusCode, Json<ApiError>)> {
+    pub fn validate_request_authority(&self, headers: &HeaderMap, uri_authority: Option<&str>) -> Result<(), ApiError> {
         let host_value = headers
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .or(uri_authority)
             .unwrap_or("");
         if !self.trusted_authority.is_trusted_host(host_value) {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                format!("Rejected request for untrusted Host authority '{host_value}'"),
-            ));
+            return Err(ApiError::Forbidden(format!(
+                "Rejected request for untrusted Host authority '{host_value}'"
+            )));
         }
 
         if let Some(origin_header) = headers.get(header::ORIGIN) {
             let origin = origin_header.to_str().unwrap_or("");
             if !self.trusted_authority.is_trusted_origin(origin) {
-                return Err(api_error(
-                    StatusCode::FORBIDDEN,
-                    format!("Rejected cross-origin request from '{origin}'"),
-                ));
+                return Err(ApiError::Forbidden(format!(
+                    "Rejected cross-origin request from '{origin}'"
+                )));
             }
         }
 
@@ -244,27 +230,25 @@ impl AppState {
     /// Validate the `X-Filefind-Token` header and optional `Origin` header on state-changing requests.
     ///
     /// # Errors
-    /// Returns a `403 Forbidden` JSON error response if the CSRF token is missing/invalid
+    /// Returns a `403 Forbidden` [`ApiError`] if the CSRF token is missing/invalid
     /// or if the request carries an `Origin` header that does not match the trusted bound authority.
-    pub fn validate_post_request(&self, headers: &HeaderMap) -> Result<(), (StatusCode, Json<ApiError>)> {
+    pub fn validate_post_request(&self, headers: &HeaderMap) -> Result<(), ApiError> {
         let provided = headers
             .get(CSRF_HEADER_NAME)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), self.csrf_token.as_bytes()) {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "Missing or invalid X-Filefind-Token CSRF header",
+            return Err(ApiError::Forbidden(
+                "Missing or invalid X-Filefind-Token CSRF header".to_string(),
             ));
         }
 
         if let Some(origin_header) = headers.get(header::ORIGIN) {
             let origin = origin_header.to_str().unwrap_or("");
             if !self.trusted_authority.is_trusted_origin(origin) {
-                return Err(api_error(
-                    StatusCode::FORBIDDEN,
-                    format!("Rejected cross-origin request from '{origin}'"),
-                ));
+                return Err(ApiError::Forbidden(format!(
+                    "Rejected cross-origin request from '{origin}'"
+                )));
             }
         }
 
@@ -275,21 +259,15 @@ impl AppState {
     ///
     /// # Errors
     /// Returns `403 Forbidden` when the server was started with `--read-only` or `allow_mutations = false`.
-    pub fn require_mutations_enabled(&self) -> Result<(), (StatusCode, Json<ApiError>)> {
+    pub fn require_mutations_enabled(&self) -> Result<(), ApiError> {
         if self.allow_mutations {
             Ok(())
         } else {
-            Err(api_error(
-                StatusCode::FORBIDDEN,
-                "File mutations are disabled (server is running in read-only mode)",
+            Err(ApiError::Forbidden(
+                "File mutations are disabled (server is running in read-only mode)".to_string(),
             ))
         }
     }
-}
-
-/// Build an Axum JSON error tuple `(StatusCode, Json<ApiError>)`.
-pub fn api_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
-    (status, Json(ApiError { error: message.into() }))
 }
 
 /// Append `host` to `hosts` when not already present.
@@ -381,6 +359,7 @@ mod test_csrf_and_origin {
     use std::net::Ipv6Addr;
     use std::sync::RwLock;
 
+    use axum::http::StatusCode;
     use filefind_common::MemoryIndex;
 
     use super::*;
@@ -425,14 +404,14 @@ mod test_csrf_and_origin {
 
         let empty_headers = HeaderMap::new();
         assert_eq!(
-            state.validate_post_request(&empty_headers).unwrap_err().0,
+            state.validate_post_request(&empty_headers).unwrap_err().status(),
             StatusCode::FORBIDDEN
         );
 
         let mut wrong_headers = HeaderMap::new();
         wrong_headers.insert(CSRF_HEADER_NAME, "deadbeef".parse().unwrap());
         assert_eq!(
-            state.validate_post_request(&wrong_headers).unwrap_err().0,
+            state.validate_post_request(&wrong_headers).unwrap_err().status(),
             StatusCode::FORBIDDEN
         );
 
@@ -448,7 +427,7 @@ mod test_csrf_and_origin {
         spoofed_host_origin.insert(header::ORIGIN, "http://evil.example:7878".parse().unwrap());
         spoofed_host_origin.insert(header::HOST, "evil.example:7878".parse().unwrap());
         assert_eq!(
-            state.validate_post_request(&spoofed_host_origin).unwrap_err().0,
+            state.validate_post_request(&spoofed_host_origin).unwrap_err().status(),
             StatusCode::FORBIDDEN
         );
 
@@ -457,7 +436,7 @@ mod test_csrf_and_origin {
         wrong_port_origin.insert(CSRF_HEADER_NAME, state.csrf_token.parse().unwrap());
         wrong_port_origin.insert(header::ORIGIN, "http://127.0.0.1:9999".parse().unwrap());
         assert_eq!(
-            state.validate_post_request(&wrong_port_origin).unwrap_err().0,
+            state.validate_post_request(&wrong_port_origin).unwrap_err().status(),
             StatusCode::FORBIDDEN
         );
     }
@@ -466,7 +445,7 @@ mod test_csrf_and_origin {
     fn enforces_read_only_mutation_guard() {
         let read_only = test_state(false);
         assert_eq!(
-            read_only.require_mutations_enabled().unwrap_err().0,
+            read_only.require_mutations_enabled().unwrap_err().status(),
             StatusCode::FORBIDDEN
         );
 
