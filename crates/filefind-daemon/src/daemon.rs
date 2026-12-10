@@ -512,7 +512,7 @@ impl Daemon {
                                     stats.files_removed, stats.directories_removed
                                 );
                                 if !stats.removed_paths.is_empty() {
-                                    self.publish_delta(database, |index| {
+                                    self.publish_delta(database, stats.committed_revision, |index| {
                                         index.delete_files_by_paths(&stats.removed_paths);
                                     });
                                 }
@@ -847,10 +847,10 @@ impl Daemon {
                 && !read_failed
                 && let Some(ref db) = self.database
             {
-                match db.update_volume_usn_by_drive(drive_letter, batch.next_usn) {
-                    Ok(updated) => {
+                match db.with_committed_revision(|| db.update_volume_usn_by_drive(drive_letter, batch.next_usn)) {
+                    Ok((updated, committed_revision)) => {
                         if updated {
-                            self.publish_delta(db, |index| {
+                            self.publish_delta(db, committed_revision, |index| {
                                 let _ = index.update_volume_usn_by_drive(drive_letter, batch.next_usn);
                             });
                         }
@@ -898,10 +898,10 @@ impl Daemon {
                     .flatten()
             });
             if let Some(old_path) = old_path {
-                match database.delete_files_under_path(&old_path) {
-                    Ok(deleted) => {
+                match database.with_committed_revision(|| database.delete_files_under_path(&old_path)) {
+                    Ok((deleted, committed_revision)) => {
                         if deleted > 0 {
-                            self.publish_delta(database, |index| {
+                            self.publish_delta(database, committed_revision, |index| {
                                 index.delete_files_under_path(&old_path);
                             });
                         }
@@ -915,10 +915,12 @@ impl Daemon {
                 self.path_cache.remove_subtree(drive_letter, &old_path);
             }
         } else {
-            match database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
-                Ok(deleted) => {
+            match database.with_committed_revision(|| {
+                database.delete_files_by_mft_references(volume_id, &[change.file_reference])
+            }) {
+                Ok((deleted, committed_revision)) => {
                     if deleted > 0 {
-                        self.publish_delta(database, |index| {
+                        self.publish_delta(database, committed_revision, |index| {
                             index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
                         });
                     }
@@ -943,10 +945,10 @@ impl Daemon {
                 && let Some(old_path) = self.path_cache.get(&key).map(str::to_string)
             {
                 if let Some(ref database) = self.database {
-                    match database.delete_files_under_path(&old_path) {
-                        Ok(deleted) => {
+                    match database.with_committed_revision(|| database.delete_files_under_path(&old_path)) {
+                        Ok((deleted, committed_revision)) => {
                             if deleted > 0 {
-                                self.publish_delta(database, |index| {
+                                self.publish_delta(database, committed_revision, |index| {
                                     index.delete_files_under_path(&old_path);
                                 });
                             }
@@ -964,10 +966,12 @@ impl Daemon {
             && let Some(volume_id) = self.get_volume_id_for_path(Path::new(&path))
             && let Some(ref database) = self.database
         {
-            match database.delete_files_by_mft_references(volume_id, &[change.file_reference]) {
-                Ok(deleted) => {
+            match database.with_committed_revision(|| {
+                database.delete_files_by_mft_references(volume_id, &[change.file_reference])
+            }) {
+                Ok((deleted, committed_revision)) => {
                     if deleted > 0 {
-                        self.publish_delta(database, |index| {
+                        self.publish_delta(database, committed_revision, |index| {
                             index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
                         });
                     }
@@ -994,10 +998,12 @@ impl Daemon {
                 // A rename over an existing file replaces it,
                 // so the destination row is replaced in the same transaction.
                 let reference = Some(change.file_reference);
-                match database.reconcile_moved_file(&old_path, path, &change.name, true, reference) {
-                    Ok(moved) => {
+                match database.with_committed_revision(|| {
+                    database.reconcile_moved_file(&old_path, path, &change.name, true, reference)
+                }) {
+                    Ok((moved, committed_revision)) => {
                         if moved {
-                            self.publish_delta(database, |index| {
+                            self.publish_delta(database, committed_revision, |index| {
                                 index.reconcile_moved_file(&old_path, path, &change.name, true, reference);
                             });
                         }
@@ -1051,10 +1057,10 @@ impl Daemon {
             error!("No indexed volume for USN deletions on {}:", drive_letter);
             return false;
         };
-        match database.delete_files_by_mft_references(volume_id, &[reference]) {
-            Ok(deleted) => {
+        match database.with_committed_revision(|| database.delete_files_by_mft_references(volume_id, &[reference])) {
+            Ok((deleted, committed_revision)) => {
                 if deleted > 0 {
-                    self.publish_delta(database, |index| {
+                    self.publish_delta(database, committed_revision, |index| {
                         index.delete_files_by_mft_references(volume_id, &[reference]);
                     });
                     debug!("Deleted the entry of MFT reference {reference} from {drive_letter}:");
@@ -1106,10 +1112,10 @@ impl Daemon {
         };
         if change.is_delete() {
             if let Some(ref database) = self.database {
-                match database.delete_files_under_path(path) {
-                    Ok(deleted) => {
+                match database.with_committed_revision(|| database.delete_files_under_path(path)) {
+                    Ok((deleted, committed_revision)) => {
                         if deleted > 0 {
-                            self.publish_delta(database, |index| {
+                            self.publish_delta(database, committed_revision, |index| {
                                 index.delete_files_under_path(path);
                             });
                         }
@@ -1134,11 +1140,13 @@ impl Daemon {
             {
                 let mut pruned_directories = Vec::new();
                 if let Some(ref database) = self.database {
-                    match database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope) {
-                        Ok(outcome) => {
+                    match database.with_committed_revision(|| {
+                        database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope)
+                    }) {
+                        Ok((outcome, committed_revision)) => {
                             pruned_directories = outcome.pruned_directories;
                             if outcome.moved > 0 || outcome.pruned > 0 {
-                                self.publish_delta(database, |index| {
+                                self.publish_delta(database, committed_revision, |index| {
                                     index.reconcile_moved_directory_in_scope(
                                         &old_path,
                                         path,
@@ -1217,16 +1225,17 @@ impl Daemon {
         let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
         entry.mft_reference = file_reference;
 
-        match db.insert_file(&entry) {
-            Ok(assigned_id) => {
+        let committed_revision = match db.with_committed_revision(|| db.insert_file(&entry)) {
+            Ok((assigned_id, committed_revision)) => {
                 entry.id = Some(assigned_id);
+                committed_revision
             }
             Err(error) => {
                 error!("Failed to insert file {}: {}", path.display(), error);
                 return false;
             }
-        }
-        self.publish_delta(db, |index| {
+        };
+        self.publish_delta(db, committed_revision, |index| {
             index.upsert_file(&entry);
         });
 
@@ -1251,16 +1260,17 @@ impl Daemon {
                 };
                 let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
                 entry.mft_reference = file_reference;
-                match db.insert_file(&entry) {
-                    Ok(assigned_id) => {
+                let committed_revision = match db.with_committed_revision(|| db.insert_file(&entry)) {
+                    Ok((assigned_id, committed_revision)) => {
                         entry.id = Some(assigned_id);
+                        committed_revision
                     }
                     Err(error) => {
                         error!("Failed to update modified file {}: {}", path.display(), error);
                         return false;
                     }
-                }
-                self.publish_delta(db, |index| {
+                };
+                self.publish_delta(db, committed_revision, |index| {
                     index.upsert_file(&entry);
                 });
                 true
@@ -1284,34 +1294,11 @@ impl Daemon {
         };
         let to_str = to.to_string_lossy();
         if !self.should_index_path(&to_str) {
-            let is_directory = previous.is_some_and(|entry| entry.is_directory);
-            let result = if is_directory {
-                db.delete_files_under_path(&from_str).map(|deleted| deleted > 0)
-            } else {
-                db.delete_file_by_path(&from_str)
-            };
-            match result {
-                Ok(changed) => {
-                    if changed {
-                        self.publish_delta(db, |index| {
-                            if is_directory {
-                                index.delete_files_under_path(&from_str);
-                            } else {
-                                index.delete_file_by_path(&from_str);
-                            }
-                        });
-                    }
-                    return true;
-                }
-                Err(error) => {
-                    error!(
-                        "Failed to remove out-of-scope renamed path {}: {}",
-                        from.display(),
-                        error
-                    );
-                    return false;
-                }
-            }
+            return self.remove_indexed_path_with_delta(
+                db,
+                &from_str,
+                previous.is_some_and(|entry| entry.is_directory),
+            );
         }
 
         let to_metadata = std::fs::metadata(to).ok();
@@ -1322,10 +1309,10 @@ impl Daemon {
                 return self.rename_indexed_directory(db, from, to);
             }
             if !from.exists() {
-                match db.delete_files_under_path(&from_str) {
-                    Ok(deleted) => {
+                match db.with_committed_revision(|| db.delete_files_under_path(&from_str)) {
+                    Ok((deleted, committed_revision)) => {
                         if deleted > 0 {
-                            self.publish_delta(db, |index| {
+                            self.publish_delta(db, committed_revision, |index| {
                                 index.delete_files_under_path(&from_str);
                             });
                         }
@@ -1337,10 +1324,10 @@ impl Daemon {
                 }
             }
         } else {
-            match db.delete_file_by_path(&from_str) {
-                Ok(removed) => {
+            match db.with_committed_revision(|| db.delete_file_by_path(&from_str)) {
+                Ok((removed, committed_revision)) => {
                     if removed {
-                        self.publish_delta(db, |index| {
+                        self.publish_delta(db, committed_revision, |index| {
                             index.delete_file_by_path(&from_str);
                         });
                     }
@@ -1361,16 +1348,17 @@ impl Daemon {
             let mut entry = FileEntry::from_metadata(volume_id, to, &metadata);
             entry.mft_reference = file_reference;
 
-            match db.insert_file(&entry) {
-                Ok(assigned_id) => {
+            let committed_revision = match db.with_committed_revision(|| db.insert_file(&entry)) {
+                Ok((assigned_id, committed_revision)) => {
                     entry.id = Some(assigned_id);
+                    committed_revision
                 }
                 Err(error) => {
                     error!("Failed to insert renamed file {}: {}", to.display(), error);
                     return false;
                 }
-            }
-            self.publish_delta(db, |index| {
+            };
+            self.publish_delta(db, committed_revision, |index| {
                 index.upsert_file(&entry);
             });
             if metadata.is_dir() && !self.index_directory_descendants(db, volume_id, to) {
@@ -1433,27 +1421,30 @@ impl Daemon {
         if batch.is_empty() {
             return ok;
         }
-        if let Err(failure) = db.insert_files_until_error(&batch) {
-            if let Some(failed_path) = failure.failed_path {
-                error!(
-                    "Failed to index descendant {} of incoming directory {}: {}",
-                    failed_path,
-                    root_dir.display(),
-                    failure.error
-                );
-            } else {
-                error!(
-                    "Failed to index descendants of incoming directory {}: {:#}",
-                    root_dir.display(),
-                    failure.error
-                );
+        let committed_revision = match db.with_committed_revision(|| db.insert_files_until_error(&batch)) {
+            Ok((_, committed_revision)) => committed_revision,
+            Err(failure) => {
+                if let Some(failed_path) = failure.failed_path {
+                    error!(
+                        "Failed to index descendant {} of incoming directory {}: {}",
+                        failed_path,
+                        root_dir.display(),
+                        failure.error
+                    );
+                } else {
+                    error!(
+                        "Failed to index descendants of incoming directory {}: {:#}",
+                        root_dir.display(),
+                        failure.error
+                    );
+                }
+                if let Err(reload_error) = self.ipc_state.reload_memory_index(db) {
+                    warn!("Failed to reload in-memory index after partial directory walk: {reload_error:#}");
+                }
+                return false;
             }
-            if let Err(reload_error) = self.ipc_state.reload_memory_index(db) {
-                warn!("Failed to reload in-memory index after partial directory walk: {reload_error:#}");
-            }
-            return false;
-        }
-        self.publish_delta(db, |index| {
+        };
+        self.publish_delta(db, committed_revision, |index| {
             index.upsert_files(&batch);
         });
         ok
@@ -1571,8 +1562,16 @@ impl Daemon {
     }
 
     /// Publish an in-place delta after a durable write, falling back to a full snapshot reload on any revision gap.
-    fn publish_delta(&self, db: &Database, apply_delta: impl FnOnce(&mut filefind_common::MemoryIndex)) {
-        if let Err(error) = self.ipc_state.publish_delta_or_reload(db, apply_delta) {
+    fn publish_delta(
+        &self,
+        db: &Database,
+        committed_revision: Option<u64>,
+        apply_delta: impl FnOnce(&mut filefind_common::MemoryIndex),
+    ) {
+        if let Err(error) = self
+            .ipc_state
+            .publish_delta_or_reload(db, committed_revision, apply_delta)
+        {
             warn!("Failed to publish in-memory index delta: {error:#}");
         }
     }
@@ -1719,10 +1718,12 @@ impl Daemon {
         let to_str = to.to_string_lossy();
         let new_name = filefind_common::scope::extract_entry_name(&to_str);
 
-        match db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope) {
-            Ok(outcome) => {
+        match db.with_committed_revision(|| {
+            db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope)
+        }) {
+            Ok((outcome, committed_revision)) => {
                 if outcome.moved > 0 || outcome.pruned > 0 {
-                    self.publish_delta(db, |index| {
+                    self.publish_delta(db, committed_revision, |index| {
                         index.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope);
                     });
                 }
@@ -1758,26 +1759,33 @@ impl Daemon {
                 return false;
             }
         };
-        let result = if is_directory {
-            db.delete_files_under_path(&path_str).map(|deleted| deleted > 0)
-        } else {
-            db.delete_file_by_path(&path_str)
-        };
+        self.remove_indexed_path_with_delta(db, &path_str, is_directory)
+    }
+
+    /// Delete one indexed file or directory subtree from `db` and publish the matching in-memory delta.
+    fn remove_indexed_path_with_delta(&self, db: &Database, path_str: &str, is_directory: bool) -> bool {
+        let result = db.with_committed_revision(|| {
+            if is_directory {
+                db.delete_files_under_path(path_str).map(|deleted| deleted > 0)
+            } else {
+                db.delete_file_by_path(path_str)
+            }
+        });
         match result {
-            Ok(changed) => {
+            Ok((changed, committed_revision)) => {
                 if changed {
-                    self.publish_delta(db, |index| {
+                    self.publish_delta(db, committed_revision, |index| {
                         if is_directory {
-                            index.delete_files_under_path(&path_str);
+                            index.delete_files_under_path(path_str);
                         } else {
-                            index.delete_file_by_path(&path_str);
+                            index.delete_file_by_path(path_str);
                         }
                     });
                 }
                 true
             }
             Err(error) => {
-                error!("Failed to delete {}: {}", path.display(), error);
+                error!("Failed to delete {path_str}: {error}");
                 false
             }
         }

@@ -30,6 +30,8 @@ pub struct PruneStats {
     pub checks_skipped: u64,
     /// Full paths deleted from the database, used to mirror removals in the in-memory index.
     pub removed_paths: Vec<String>,
+    /// Durable index revision committed by the prune write transaction, if any.
+    pub committed_revision: Option<u64>,
 }
 
 /// Entry from the database to check for existence.
@@ -113,9 +115,13 @@ pub fn prune_volume_entries(database: &Database, volume_id: i64, verbose: bool) 
 
     let result = check_volume_entries_with_probe(entries, &probe_path_presence);
 
-    if !result.paths_to_delete.is_empty() {
-        database.delete_files_by_paths(&result.paths_to_delete)?;
-    }
+    let committed_revision = if result.paths_to_delete.is_empty() {
+        None
+    } else {
+        database
+            .with_committed_revision(|| database.delete_files_by_paths(&result.paths_to_delete))?
+            .1
+    };
 
     let stats = PruneStats {
         directories_removed: result.directories_removed,
@@ -123,6 +129,7 @@ pub fn prune_volume_entries(database: &Database, volume_id: i64, verbose: bool) 
         entries_checked: result.entries_checked,
         checks_skipped: result.checks_skipped,
         removed_paths: result.paths_to_delete,
+        committed_revision,
     };
 
     info!(
@@ -213,7 +220,9 @@ pub fn prune_multiple_volumes(
     }
 
     if !all_paths_to_delete.is_empty() {
-        let deleted = database.delete_files_by_paths(&all_paths_to_delete)?;
+        let (deleted, committed_revision) =
+            database.with_committed_revision(|| database.delete_files_by_paths(&all_paths_to_delete))?;
+        stats.committed_revision = committed_revision;
         debug!("Deleted {} entries from database", deleted);
     }
     stats.removed_paths = all_paths_to_delete;
@@ -275,7 +284,9 @@ fn prune_missing_entries_with_probe(
 
     // Delete all missing entries from database
     if !all_paths_to_delete.is_empty() {
-        let deleted = database.delete_files_by_paths(&all_paths_to_delete)?;
+        let (deleted, committed_revision) =
+            database.with_committed_revision(|| database.delete_files_by_paths(&all_paths_to_delete))?;
+        stats.committed_revision = committed_revision;
         debug!("Deleted {} entries from database", deleted);
     }
     stats.removed_paths = all_paths_to_delete;
