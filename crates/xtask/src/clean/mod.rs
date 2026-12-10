@@ -8,6 +8,7 @@
 pub mod config;
 pub mod defaults;
 pub mod detectors;
+mod dir_scan;
 pub mod executor;
 pub mod progress;
 pub mod report;

@@ -14,6 +14,7 @@ use rayon::prelude::*;
 
 use super::config::{CleanGranularity, CleanOptions, CleanTarget};
 use super::detectors::{SkipReason, SkippedTarget};
+use super::dir_scan::{run_in_scan_pool, visit_dir_entries};
 use super::progress::{CleanProgress, NoopProgress};
 
 /// Seconds in one calendar day for age cutoff calculations.
@@ -88,6 +89,14 @@ struct SubtreeStats {
     bytes: u64,
     files: u64,
     newest_modified: Option<SystemTime>,
+}
+
+/// Direct child metadata captured while listing a `Children` target directory.
+struct ChildSeed {
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+    modified: Option<SystemTime>,
 }
 
 /// Measurement of one immediate child entry inside a `Children` target.
@@ -181,16 +190,18 @@ pub fn scan_targets_with_progress(
     progress: &dyn CleanProgress,
 ) -> ScanReport {
     progress.on_scan_start(targets.len());
-    let scanned: Vec<ScannedTarget> = targets
-        .into_par_iter()
-        .map(|target| {
-            let label = target.label.clone();
-            progress.on_target_scan_start(&label);
-            let result = scan_single_target(target, options.min_size, now, progress);
-            progress.on_target_scan_finish(&label);
-            result
-        })
-        .collect();
+    let scanned: Vec<ScannedTarget> = run_in_scan_pool(|| {
+        targets
+            .into_par_iter()
+            .map(|target| {
+                let label = target.label.clone();
+                progress.on_target_scan_start(&label);
+                let result = scan_single_target(target, options.min_size, now, progress);
+                progress.on_target_scan_finish(&label);
+                result
+            })
+            .collect()
+    });
     progress.on_scan_finish();
 
     let mut entries = Vec::new();
@@ -323,26 +334,26 @@ fn scan_children_target(
     cutoff: AgeCutoff,
     progress: &dyn CleanProgress,
 ) -> ScannedTarget {
-    let read_dir = match fs::read_dir(&target.path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return skipped_scan(target, 0, 0, None, SkipReason::Unreadable(error.to_string()));
-        }
-    };
+    let mut children = Vec::new();
+    if let Err(error) = visit_dir_entries(&target.path, true, &mut |entry| {
+        children.push(ChildSeed {
+            path: target.path.join(entry.name),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified: entry.modified,
+        });
+    }) {
+        return skipped_scan(target, 0, 0, None, SkipReason::Unreadable(error.to_string()));
+    }
 
-    let child_paths: Vec<PathBuf> = read_dir.filter_map(Result::ok).map(|child| child.path()).collect();
-    if child_paths.is_empty() {
+    if children.is_empty() {
         return skipped_scan(target, 0, 0, None, SkipReason::Empty);
     }
 
-    let outcomes: Vec<ChildScanOutcome> = child_paths
+    let outcomes: Vec<ChildScanOutcome> = children
         .into_par_iter()
-        .filter_map(|child_path| scan_child_entry(child_path, cutoff, progress))
+        .map(|child| scan_child_entry(child, cutoff, progress))
         .collect();
-
-    if outcomes.is_empty() {
-        return skipped_scan(target, 0, 0, None, SkipReason::Empty);
-    }
 
     let mut total_bytes = 0_u64;
     let mut total_files = 0_u64;
@@ -404,39 +415,36 @@ fn scan_children_target(
 }
 
 /// Measure one immediate child of a `Children` target without following symbolic links.
-fn scan_child_entry(child_path: PathBuf, cutoff: AgeCutoff, progress: &dyn CleanProgress) -> Option<ChildScanOutcome> {
-    let meta = fs::symlink_metadata(&child_path).ok()?;
-    let is_dir = meta.file_type().is_dir();
-    let child_stats = if is_dir {
-        let mut stats = measure_subtree(&child_path, progress);
+fn scan_child_entry(child: ChildSeed, cutoff: AgeCutoff, progress: &dyn CleanProgress) -> ChildScanOutcome {
+    let child_stats = if child.is_dir {
+        let mut stats = measure_subtree(&child.path, progress);
         if stats.newest_modified.is_none() {
-            stats.newest_modified = meta.modified().ok();
+            stats.newest_modified = child.modified;
         }
         stats
     } else {
-        let len = meta.len();
-        progress.on_files_scanned(1, len);
+        progress.on_files_scanned(1, child.size);
         SubtreeStats {
-            bytes: len,
+            bytes: child.size,
             files: 1,
-            newest_modified: meta.modified().ok(),
+            newest_modified: child.modified,
         }
     };
 
     let reclaimable = cutoff
         .is_stale(child_stats.newest_modified)
         .then_some(ReclaimableEntry {
-            path: child_path,
+            path: child.path,
             bytes: child_stats.bytes,
-            is_dir,
+            is_dir: child.is_dir,
         });
 
-    Some(ChildScanOutcome {
+    ChildScanOutcome {
         bytes: child_stats.bytes,
         files: child_stats.files,
         newest_modified: child_stats.newest_modified,
         reclaimable,
-    })
+    }
 }
 
 /// Walk files inside sharded caches such as `go-build` or `ccache` in parallel, selecting files older than `cutoff`.
@@ -489,40 +497,31 @@ fn scan_files_target(
 
 /// Recursively scan a `Files` target directory in parallel without following symbolic links.
 fn scan_files_recursive(dir: &Path, cutoff: AgeCutoff, progress: &dyn CleanProgress) -> FilesSubtreeScan {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return FilesSubtreeScan::default();
-    };
-
     let mut local = FilesSubtreeScan::default();
     let mut subdirs = Vec::new();
 
-    for entry in read_dir.filter_map(Result::ok) {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            subdirs.push(entry.path());
-            continue;
+    if visit_dir_entries(dir, false, &mut |entry| {
+        if entry.is_dir {
+            subdirs.push(dir.join(entry.name));
+            return;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let bytes = meta.len();
-        let modified = meta.modified().ok();
-
-        local.total_bytes = local.total_bytes.saturating_add(bytes);
+        local.total_bytes = local.total_bytes.saturating_add(entry.size);
         local.total_files = local.total_files.saturating_add(1);
-        local.newest_modified = max_time(local.newest_modified, modified);
+        local.newest_modified = max_time(local.newest_modified, entry.modified);
 
-        if cutoff.is_stale(modified) {
-            local.reclaimable_bytes = local.reclaimable_bytes.saturating_add(bytes);
+        if cutoff.is_stale(entry.modified) {
+            local.reclaimable_bytes = local.reclaimable_bytes.saturating_add(entry.size);
             local.reclaimable_files = local.reclaimable_files.saturating_add(1);
             local.reclaimable_entries.push(ReclaimableEntry {
-                path: entry.path(),
-                bytes,
+                path: dir.join(entry.name),
+                bytes: entry.size,
                 is_dir: false,
             });
         }
+    })
+    .is_err()
+    {
+        return FilesSubtreeScan::default();
     }
 
     if local.total_files > 0 || local.total_bytes > 0 {
@@ -553,27 +552,21 @@ fn measure_subtree(root: &Path, progress: &dyn CleanProgress) -> SubtreeStats {
 
 /// Recursively measure files and subdirectories under `dir` in parallel using `rayon`.
 fn measure_subtree_recursive(dir: &Path, progress: &dyn CleanProgress) -> SubtreeStats {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return SubtreeStats::default();
-    };
-
     let mut local = SubtreeStats::default();
     let mut subdirs = Vec::new();
 
-    for entry in read_dir.filter_map(Result::ok) {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            subdirs.push(entry.path());
-            continue;
+    if visit_dir_entries(dir, false, &mut |entry| {
+        if entry.is_dir {
+            subdirs.push(dir.join(entry.name));
+            return;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        local.bytes = local.bytes.saturating_add(meta.len());
+        local.bytes = local.bytes.saturating_add(entry.size);
         local.files = local.files.saturating_add(1);
-        local.newest_modified = max_time(local.newest_modified, meta.modified().ok());
+        local.newest_modified = max_time(local.newest_modified, entry.modified);
+    })
+    .is_err()
+    {
+        return SubtreeStats::default();
     }
 
     if local.files > 0 || local.bytes > 0 {

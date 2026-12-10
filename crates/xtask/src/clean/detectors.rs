@@ -7,19 +7,21 @@
 //! and platform-specific global cache targets, then deduplicates canonical paths
 //! and removes nested overlaps so no bytes are double-counted or deleted twice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use cli_tools_common::{is_read_only_filesystem, is_system_directory};
-use walkdir::{DirEntry, WalkDir};
+use cli_tools_common::{is_read_only_filesystem, is_system_directory_path};
+use rayon::prelude::*;
 
 use super::config::{
     CleanGranularity, CleanOptions, CleanTarget, CleanTargetCategory, CleanTargetScope, normalize_for_safety,
     validate_safe_target_path,
 };
 use super::defaults::{PlatformEnv, default_global_targets_for};
+use super::dir_scan::run_in_scan_pool;
 
 /// Directory names skipped during recursive project discovery.
 const PRUNED_DIRECTORY_NAMES: &[&str] = &[
@@ -53,6 +55,31 @@ pub struct DiscoveryResult {
     pub skipped: Vec<SkippedTarget>,
 }
 
+/// Shared read-only configuration threaded through recursive parallel discovery.
+struct WalkContext<'walk> {
+    options: &'walk CleanOptions,
+    normalized_skips: &'walk [PathBuf],
+}
+
+/// Discovered targets and skipped directories collected by one parallel walk branch.
+#[derive(Default)]
+struct WalkOutput {
+    targets: Vec<CleanTarget>,
+    skipped: Vec<SkippedTarget>,
+}
+
+/// Marker files and candidate subdirectories observed during one `read_dir` pass.
+#[derive(Default)]
+struct DirInspection {
+    has_cmake_cache: bool,
+    has_cmake_lists: bool,
+    has_git_entry: bool,
+    has_cargo_toml: bool,
+    has_cargo_dir: bool,
+    has_real_target_dir: bool,
+    candidate_subdir_names: Vec<OsString>,
+}
+
 /// Reason a candidate target or directory was skipped during discovery or scanning.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SkipReason {
@@ -78,6 +105,21 @@ pub enum SkipReason {
     UnsafePath(String),
     /// Target directory could not be read or queried.
     Unreadable(String),
+}
+
+impl WalkOutput {
+    /// Merge another branch's discovered targets and skipped entries into `self`.
+    fn merge(mut self, mut other: Self) -> Self {
+        if self.targets.len() < other.targets.len() {
+            std::mem::swap(&mut self.targets, &mut other.targets);
+        }
+        self.targets.extend(other.targets);
+        if self.skipped.len() < other.skipped.len() {
+            std::mem::swap(&mut self.skipped, &mut other.skipped);
+        }
+        self.skipped.extend(other.skipped);
+        self
+    }
 }
 
 /// Discover all applicable project and global clean targets for `options` from `current_dir`.
@@ -111,9 +153,21 @@ pub fn discover_targets_with_env(
 
     if options.includes_project() {
         let search_roots = resolve_project_search_roots(options, current_dir)?;
-        for root in &search_roots {
-            walk_project_root(root, options, &normalized_skips, &mut raw_targets, &mut skipped);
-        }
+        let walk_context = WalkContext {
+            options,
+            normalized_skips: &normalized_skips,
+        };
+        let walk_output = run_in_scan_pool(|| match search_roots.as_slice() {
+            [] => WalkOutput::default(),
+            [only] => walk_project_root(only, &walk_context),
+            many => many
+                .par_iter()
+                .map(|root| walk_project_root(root, &walk_context))
+                .reduce(WalkOutput::default, WalkOutput::merge),
+        });
+        raw_targets.extend(walk_output.targets);
+        skipped.extend(walk_output.skipped);
+
         if options.explicit_paths.is_empty() {
             if let Some(project_root) = &options.project_root
                 && let Some(redirected) = detect_redirected_cargo_target(project_root, options, platform_env)
@@ -136,6 +190,7 @@ pub fn discover_targets_with_env(
     }
 
     let targets = filter_and_deduplicate_targets(raw_targets, options, &mut skipped);
+    skipped.sort_by(|left, right| left.path.cmp(&right.path).then_with(|| left.label.cmp(&right.label)));
     Ok(DiscoveryResult { targets, skipped })
 }
 
@@ -172,103 +227,259 @@ fn resolve_project_search_roots(options: &CleanOptions, current_dir: &Path) -> R
     Ok(roots)
 }
 
-/// Walk `search_root` in a single pass up to `options.max_depth` to locate Rust `target/` and `CMake` build dirs.
-fn walk_project_root(
-    search_root: &Path,
-    options: &CleanOptions,
-    normalized_skips: &[PathBuf],
-    targets: &mut Vec<CleanTarget>,
-    skipped: &mut Vec<SkippedTarget>,
-) {
+/// Walk `search_root` in parallel up to `options.max_depth` to locate Rust `target/` and `CMake` build dirs.
+fn walk_project_root(search_root: &Path, context: &WalkContext<'_>) -> WalkOutput {
     if !search_root.is_dir() {
-        return;
+        return WalkOutput::default();
     }
 
-    let mut known_build_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut iterator = WalkDir::new(search_root)
-        .max_depth(options.max_depth)
-        .follow_links(false)
-        .into_iter();
-
-    while let Some(next_entry) = iterator.next() {
-        let entry = match next_entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                if let Some(path) = error.path() {
-                    skipped.push(SkippedTarget {
-                        label: path_label(path),
-                        path: path.to_path_buf(),
-                        reason: SkipReason::Unreadable(error.to_string()),
-                    });
-                }
-                continue;
-            }
-        };
-
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-
-        let directory = entry.path();
-        if entry.depth() > 0 && should_prune_directory(&entry, normalized_skips, &known_build_dirs) {
-            iterator.skip_current_dir();
-            continue;
-        }
-
-        match is_read_only_filesystem(directory) {
-            Ok(true) => {
-                skipped.push(SkippedTarget {
-                    label: path_label(directory),
-                    path: directory.to_path_buf(),
+    match is_read_only_filesystem(search_root) {
+        Ok(true) => {
+            return WalkOutput {
+                targets: Vec::new(),
+                skipped: vec![SkippedTarget {
+                    label: path_label(search_root),
+                    path: search_root.to_path_buf(),
                     reason: SkipReason::ReadOnlyFilesystem,
-                });
-                iterator.skip_current_dir();
-                continue;
+                }],
+            };
+        }
+        Err(error) => {
+            return WalkOutput {
+                targets: Vec::new(),
+                skipped: vec![SkippedTarget {
+                    label: path_label(search_root),
+                    path: search_root.to_path_buf(),
+                    reason: SkipReason::Unreadable(error.to_string()),
+                }],
+            };
+        }
+        Ok(false) => {}
+    }
+
+    let canonical_root = (!context.normalized_skips.is_empty()).then(|| normalize_for_safety(search_root));
+    walk_project_dir(search_root, canonical_root.as_deref(), 0, &[], context)
+}
+
+/// Inspect `directory` in a single `read_dir` pass and recursively walk surviving subdirectories in parallel.
+fn walk_project_dir(
+    directory: &Path,
+    canonical_dir: Option<&Path>,
+    depth: usize,
+    pruned_descendants: &[PathBuf],
+    context: &WalkContext<'_>,
+) -> WalkOutput {
+    let mut output = WalkOutput::default();
+    let descend = depth < context.options.max_depth;
+    let Some(inspection) = inspect_directory_entries(directory, descend, &mut output.skipped) else {
+        return output;
+    };
+
+    // Check for a `CMake` build directory first so we prune descending into build trees immediately.
+    if inspection.has_cmake_cache {
+        if inspection.has_cmake_lists || inspection.has_git_entry {
+            output.skipped.push(SkippedTarget {
+                label: format!("CMake build ({})", path_label(directory)),
+                path: directory.to_path_buf(),
+                reason: SkipReason::InSourceBuild,
+            });
+        } else {
+            output.targets.push(cmake_target(directory, context.options));
+            return output;
+        }
+    }
+
+    // Check for a Rust Cargo project paired with a real (non-symlink) `target/` directory.
+    let mut skip_target_child = false;
+    let mut local_pruned: Vec<PathBuf> = Vec::new();
+    if inspection.has_cargo_toml {
+        if inspection.has_real_target_dir {
+            let target_dir = directory.join("target");
+            let target_skipped = canonical_dir
+                .is_some_and(|canon| is_canonical_skipped(&canon.join("target"), context.normalized_skips));
+            if !target_skipped {
+                output
+                    .targets
+                    .push(rust_target(directory, &target_dir, context.options));
             }
+            skip_target_child = true;
+        }
+        if inspection.has_cargo_dir
+            && let Some(config_target) = detect_cargo_config_target_dir(directory)
+            && is_real_directory(&config_target)
+            && !is_skipped_path(&config_target, context.normalized_skips)
+        {
+            output
+                .targets
+                .push(rust_target(directory, &config_target, context.options));
+            local_pruned.push(config_target);
+        }
+    }
+
+    if !descend || inspection.candidate_subdir_names.is_empty() {
+        return output;
+    }
+
+    let subdirs = filter_child_subdirs(
+        directory,
+        canonical_dir,
+        inspection.candidate_subdir_names,
+        skip_target_child,
+        pruned_descendants,
+        &local_pruned,
+        context.normalized_skips,
+    );
+    let next_pruned: Vec<PathBuf> = if pruned_descendants.is_empty() && local_pruned.is_empty() {
+        Vec::new()
+    } else {
+        pruned_descendants
+            .iter()
+            .chain(local_pruned.iter())
+            .filter(|pruned| pruned.starts_with(directory))
+            .cloned()
+            .collect()
+    };
+
+    match subdirs.as_slice() {
+        [] => output,
+        [(only_path, only_canonical)] => output.merge(walk_project_dir(
+            only_path,
+            only_canonical.as_deref(),
+            depth + 1,
+            &next_pruned,
+            context,
+        )),
+        _ => {
+            let child_output = subdirs
+                .into_par_iter()
+                .map(|(child_path, child_canonical)| {
+                    walk_project_dir(
+                        &child_path,
+                        child_canonical.as_deref(),
+                        depth + 1,
+                        &next_pruned,
+                        context,
+                    )
+                })
+                .reduce(WalkOutput::default, WalkOutput::merge);
+            output.merge(child_output)
+        }
+    }
+}
+
+/// Read `directory` once to detect project markers and collect candidate child subdirectories.
+fn inspect_directory_entries(
+    directory: &Path,
+    descend: bool,
+    skipped: &mut Vec<SkippedTarget>,
+) -> Option<DirInspection> {
+    let read_dir = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            skipped.push(SkippedTarget {
+                label: path_label(directory),
+                path: directory.to_path_buf(),
+                reason: SkipReason::Unreadable(error.to_string()),
+            });
+            return None;
+        }
+    };
+
+    let mut inspection = DirInspection::default();
+    for entry_result in read_dir {
+        let entry = match entry_result {
+            Ok(entry) => entry,
             Err(error) => {
                 skipped.push(SkippedTarget {
                     label: path_label(directory),
                     path: directory.to_path_buf(),
                     reason: SkipReason::Unreadable(error.to_string()),
                 });
-                iterator.skip_current_dir();
                 continue;
             }
-            Ok(false) => {}
-        }
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
 
-        // Check for a `CMake` build directory first so we prune descending into build trees immediately.
-        if directory.join("CMakeCache.txt").is_file() {
-            if is_in_source_cmake_build(directory) {
-                skipped.push(SkippedTarget {
-                    label: format!("CMake build ({})", path_label(directory)),
-                    path: directory.to_path_buf(),
-                    reason: SkipReason::InSourceBuild,
-                });
-            } else {
-                targets.push(cmake_target(directory, options));
-                known_build_dirs.insert(directory.to_path_buf());
-                iterator.skip_current_dir();
+        if let Some(name_str) = name.to_str() {
+            match name_str {
+                "CMakeCache.txt" => {
+                    inspection.has_cmake_cache =
+                        file_type.is_file() || (file_type.is_symlink() && entry.path().is_file());
+                    continue;
+                }
+                "CMakeLists.txt" => {
+                    inspection.has_cmake_lists =
+                        file_type.is_file() || (file_type.is_symlink() && entry.path().is_file());
+                    continue;
+                }
+                ".git" => {
+                    inspection.has_git_entry = !file_type.is_symlink() || entry.path().exists();
+                    continue;
+                }
+                "Cargo.toml" => {
+                    inspection.has_cargo_toml =
+                        file_type.is_file() || (file_type.is_symlink() && entry.path().is_file());
+                    continue;
+                }
+                ".cargo" => {
+                    inspection.has_cargo_dir = true;
+                }
+                "target" if file_type.is_dir() => {
+                    inspection.has_real_target_dir = true;
+                }
+                _ => {}
+            }
+
+            if !file_type.is_dir() || !descend || PRUNED_DIRECTORY_NAMES.contains(&name_str) {
                 continue;
             }
+        } else if !file_type.is_dir() || !descend {
+            continue;
         }
 
-        // Check for a Rust Cargo project paired with a real (non-symlink) `target/` directory.
-        if directory.join("Cargo.toml").is_file() {
-            let target_dir = directory.join("target");
-            if is_real_directory(&target_dir) && !is_skipped_path(&target_dir, normalized_skips) {
-                targets.push(rust_target(directory, &target_dir, options));
-                known_build_dirs.insert(target_dir);
-            }
-            if let Some(config_target) = detect_cargo_config_target_dir(directory)
-                && is_real_directory(&config_target)
-                && !is_skipped_path(&config_target, normalized_skips)
-            {
-                targets.push(rust_target(directory, &config_target, options));
-                known_build_dirs.insert(config_target);
-            }
+        if is_system_directory_path(Path::new(&name)) {
+            continue;
         }
+        inspection.candidate_subdir_names.push(name);
     }
+
+    Some(inspection)
+}
+
+/// Filter candidate child subdirectory names against detected build directories and configured skip paths.
+fn filter_child_subdirs(
+    directory: &Path,
+    canonical_dir: Option<&Path>,
+    candidate_names: Vec<OsString>,
+    skip_target_child: bool,
+    pruned_descendants: &[PathBuf],
+    local_pruned: &[PathBuf],
+    normalized_skips: &[PathBuf],
+) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut subdirs = Vec::with_capacity(candidate_names.len());
+    for name in candidate_names {
+        if skip_target_child && name == "target" {
+            continue;
+        }
+        let child_path = directory.join(&name);
+        if pruned_descendants.iter().any(|pruned| pruned == &child_path)
+            || local_pruned.iter().any(|pruned| pruned == &child_path)
+        {
+            continue;
+        }
+        let child_canonical = canonical_dir.map(|canon| canon.join(&name));
+        if child_canonical
+            .as_deref()
+            .is_some_and(|canon| is_canonical_skipped(canon, normalized_skips))
+        {
+            continue;
+        }
+        subdirs.push((child_path, child_canonical));
+    }
+    subdirs
 }
 
 /// Detect `CARGO_TARGET_DIR` or `.cargo/config.toml` `build.target-dir` for the active project root.
@@ -411,34 +622,14 @@ fn cmake_target(build_dir: &Path, options: &CleanOptions) -> CleanTarget {
     }
 }
 
-/// Whether `directory` looks like an in-source `CMake` build that shares its folder with project sources.
-fn is_in_source_cmake_build(directory: &Path) -> bool {
-    directory.join("CMakeLists.txt").is_file() || directory.join(".git").exists()
-}
-
 /// Whether `path` exists on disk as a real directory rather than a symlink or file.
 fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
-/// Whether recursive discovery should skip descending into `entry`.
-fn should_prune_directory(
-    entry: &DirEntry,
-    normalized_skips: &[PathBuf],
-    known_build_dirs: &BTreeSet<PathBuf>,
-) -> bool {
-    let path = entry.path();
-    if known_build_dirs.contains(path) || is_system_directory(entry) {
-        return true;
-    }
-    if entry
-        .file_name()
-        .to_str()
-        .is_some_and(|name| PRUNED_DIRECTORY_NAMES.contains(&name))
-    {
-        return true;
-    }
-    is_skipped_path(path, normalized_skips)
+/// Whether an already-canonical `path` matches or lies beneath any configured skip path.
+fn is_canonical_skipped(canonical_path: &Path, normalized_skips: &[PathBuf]) -> bool {
+    normalized_skips.iter().any(|skip| canonical_path.starts_with(skip))
 }
 
 /// Whether `path` matches or lies beneath any configured skip path.
@@ -447,7 +638,7 @@ fn is_skipped_path(path: &Path, normalized_skips: &[PathBuf]) -> bool {
         return false;
     }
     let normalized = normalize_for_safety(path);
-    normalized_skips.iter().any(|skip| normalized.starts_with(skip))
+    is_canonical_skipped(&normalized, normalized_skips)
 }
 
 /// Human-readable final component label for `path`.
@@ -481,6 +672,8 @@ fn slugify_component(text: &str) -> String {
 
 #[cfg(test)]
 mod test_detectors {
+    use std::collections::BTreeSet;
+
     use cli_tools_common::test_support::TempTree;
 
     use super::*;
