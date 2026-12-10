@@ -4,6 +4,7 @@
 //! and moving added torrent files into the downloaded directory.
 
 use std::borrow::Cow;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -69,6 +70,17 @@ pub struct SkippedDirectorySummary {
     pub file_count: usize,
     /// Total size of all files in the skipped directory.
     pub total_size: u64,
+}
+
+/// Outcome of archiving a torrent file into the downloaded directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveOutcome {
+    /// Source torrent was published at a new path inside the downloaded directory and removed from its source.
+    Moved(PathBuf),
+    /// Existing archived file already had identical bytes, so only the separate source file was removed.
+    RemovedDuplicate(PathBuf),
+    /// Source and destination were already the same file, so nothing was changed on disk.
+    AlreadyInPlace(PathBuf),
 }
 
 impl TorrentInfo {
@@ -183,6 +195,24 @@ impl SkippedDirectorySummary {
     #[must_use]
     pub const fn files_word(&self) -> &'static str {
         if self.file_count == 1 { "file" } else { "files" }
+    }
+}
+
+impl ArchiveOutcome {
+    /// Destination path in the downloaded directory.
+    #[must_use]
+    pub fn destination(&self) -> &Path {
+        match self {
+            Self::Moved(path) | Self::RemovedDuplicate(path) | Self::AlreadyInPlace(path) => path,
+        }
+    }
+
+    /// Consume the outcome and return the destination path.
+    #[must_use]
+    pub fn into_destination(self) -> PathBuf {
+        match self {
+            Self::Moved(path) | Self::RemovedDuplicate(path) | Self::AlreadyInPlace(path) => path,
+        }
     }
 }
 
@@ -359,33 +389,188 @@ pub fn is_duplicate_torrent_file(first: &Path, second: &Path) -> bool {
 
 /// Move a torrent file into `downloaded_directory`, preserving its file name.
 ///
-/// An identical file at the destination is replaced.
-/// A different file with the same name is kept, and the torrent is moved under a unique name next to it.
+/// Publishes atomically without overwriting existing files, retrying numbered suffixes on collision.
+/// An existing byte-identical archive is kept untouched while the separate input file is removed.
 ///
 /// # Errors
-/// Returns an error if the torrent path has no file name or the rename operation fails.
+/// Returns an error if the torrent path has no file name or archiving fails.
 pub fn move_torrent_to_downloaded(torrent_path: &Path, downloaded_directory: &Path) -> Result<PathBuf> {
+    archive_torrent_to_downloaded(torrent_path, downloaded_directory).map(ArchiveOutcome::into_destination)
+}
+
+/// Archive a torrent file into `downloaded_directory` without overwriting any existing entry,
+/// returning whether the file moved, was deduplicated, or was already in place.
+///
+/// # Errors
+/// Returns an error if the torrent path has no file name, cannot be read, or cannot be published.
+pub fn archive_torrent_to_downloaded(torrent_path: &Path, downloaded_directory: &Path) -> Result<ArchiveOutcome> {
+    archive_torrent_to_downloaded_with_linker(torrent_path, downloaded_directory, |src, dst| {
+        std::fs::hard_link(src, dst)
+    })
+}
+
+/// Archive a torrent file using `link_file` for atomic no-replace publication, falling back to staged linking
+/// or `O_EXCL` creation when needed.
+fn archive_torrent_to_downloaded_with_linker(
+    torrent_path: &Path,
+    downloaded_directory: &Path,
+    link_file: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<ArchiveOutcome> {
     let file_name = torrent_path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("Torrent path has no file name: {}", torrent_path.display()))?;
-    let mut destination = downloaded_directory.join(file_name);
-    if cli_tools_common::paths_refer_to_same_file(torrent_path, &destination) {
-        return Ok(destination);
+    let base_destination = downloaded_directory.join(file_name);
+    if cli_tools_common::paths_refer_to_same_file(torrent_path, &base_destination) {
+        return Ok(ArchiveOutcome::AlreadyInPlace(base_destination));
     }
-    if std::fs::symlink_metadata(&destination).is_ok() && !is_duplicate_torrent_file(torrent_path, &destination) {
-        let name = cli_tools_common::path_to_filename_string(torrent_path);
-        let stem = cli_tools_common::path_to_file_stem_string(torrent_path);
-        let extension = cli_tools_common::path_to_file_extension_string(torrent_path);
-        destination = cli_tools_common::get_unique_path(downloaded_directory, &name, &stem, &extension);
+
+    let source_meta = std::fs::symlink_metadata(torrent_path)
+        .with_context(|| format!("Failed to inspect {}", torrent_path.display()))?;
+    let source_is_symlink = source_meta.file_type().is_symlink();
+    let source_bytes =
+        std::fs::read(torrent_path).with_context(|| format!("Failed to read {}", torrent_path.display()))?;
+    let stem = cli_tools_common::path_to_file_stem_string(torrent_path);
+    let extension = cli_tools_common::path_to_file_extension_string(torrent_path);
+
+    let mut suffix: u32 = 0;
+    loop {
+        let candidate = if suffix == 0 {
+            base_destination.clone()
+        } else if extension.is_empty() {
+            downloaded_directory.join(format!("{stem}.{suffix}"))
+        } else {
+            downloaded_directory.join(format!("{stem}.{suffix}.{extension}"))
+        };
+
+        match publish_archive_candidate(
+            torrent_path,
+            source_is_symlink,
+            &source_bytes,
+            &candidate,
+            downloaded_directory,
+            &link_file,
+        ) {
+            Ok(()) => {
+                if let Err(error) = std::fs::remove_file(torrent_path) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to remove source {} after archiving to {}",
+                            torrent_path.display(),
+                            candidate.display()
+                        )
+                    });
+                }
+                return Ok(ArchiveOutcome::Moved(candidate));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if suffix == 0
+                    && !cli_tools_common::paths_refer_to_same_file(torrent_path, &candidate)
+                    && std::fs::read(&candidate).ok().as_deref() == Some(source_bytes.as_slice())
+                {
+                    std::fs::remove_file(torrent_path).with_context(|| {
+                        format!(
+                            "Failed to remove duplicate source {} matching {}",
+                            torrent_path.display(),
+                            candidate.display()
+                        )
+                    })?;
+                    return Ok(ArchiveOutcome::RemovedDuplicate(candidate));
+                }
+                suffix = suffix
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("Exhausted unique archive names for {}", torrent_path.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to move {} to {}", torrent_path.display(), candidate.display()));
+            }
+        }
     }
-    cli_tools_common::safe_move_file(
-        torrent_path,
-        &destination,
-        cli_tools_common::OverwritePolicy::Overwrite,
-        None,
+}
+
+/// Atomically publish `torrent_path` at `candidate` without replacing an existing file.
+fn publish_archive_candidate(
+    torrent_path: &Path,
+    source_is_symlink: bool,
+    source_bytes: &[u8],
+    candidate: &Path,
+    downloaded_directory: &Path,
+    link_file: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !source_is_symlink {
+        match link_file(torrent_path, candidate) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+            Err(error) if should_stage_archive_copy(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let staged_path = write_staged_archive_file(downloaded_directory, source_bytes)?;
+    let link_result = link_file(&staged_path, candidate);
+    let _ = std::fs::remove_file(&staged_path);
+    match link_result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(error) if should_fallback_to_exclusive_write(&error) => {
+            write_archive_file_exclusive(candidate, source_bytes)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a direct hard-link error should fall back to staging a copy inside the destination directory.
+fn should_stage_archive_copy(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::Unsupported
     )
-    .with_context(|| format!("Failed to move {} to {}", torrent_path.display(), destination.display()))?;
-    Ok(destination)
+}
+
+/// Whether a same-directory hard-link error indicates the destination filesystem does not support hard links.
+fn should_fallback_to_exclusive_write(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// Write `bytes` into an exclusively created hidden temporary file inside `directory`.
+fn write_staged_archive_file(directory: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let mut counter: u32 = 0;
+    loop {
+        let candidate = directory.join(format!(".qtorrent-stage.{}.{counter}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter = counter.checked_add(1).ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Create `candidate` with `O_EXCL` semantics and write `bytes`, cleaning up on partial write failure.
+fn write_archive_file_exclusive(candidate: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(candidate);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Consume a terminal control sequence through its final byte.
@@ -593,6 +778,130 @@ mod test_move_torrent_to_downloaded {
         assert!(destination.exists());
         let contents = std::fs::read(&destination).expect("read destination");
         assert_eq!(contents, b"data");
+    }
+
+    #[test]
+    fn concurrent_archivers_preserve_all_distinct_torrents() {
+        for round in 0..32 {
+            let temporary = tempfile::tempdir().expect("create temp dir");
+            let downloaded = temporary.path().join(DOWNLOADED_DIRECTORY_NAME);
+            let dir_a = temporary.path().join("a");
+            let dir_b = temporary.path().join("b");
+            std::fs::create_dir_all(&downloaded).unwrap();
+            std::fs::create_dir_all(&dir_a).unwrap();
+            std::fs::create_dir_all(&dir_b).unwrap();
+
+            // Pre-occupy the base name on odd rounds so both threads race for the numbered suffix too.
+            let mut expected = vec![b"alpha".to_vec(), b"beta".to_vec()];
+            if round % 2 == 1 {
+                std::fs::write(downloaded.join("Movie.torrent"), b"existing").unwrap();
+                expected.push(b"existing".to_vec());
+            }
+            let torrent_a = dir_a.join("Movie.torrent");
+            let torrent_b = dir_b.join("Movie.torrent");
+            std::fs::write(&torrent_a, b"alpha").unwrap();
+            std::fs::write(&torrent_b, b"beta").unwrap();
+
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    barrier.wait();
+                    move_torrent_to_downloaded(&torrent_a, &downloaded)
+                });
+                let second = scope.spawn(|| {
+                    barrier.wait();
+                    move_torrent_to_downloaded(&torrent_b, &downloaded)
+                });
+                first.join().unwrap().expect("first archive succeeds");
+                second.join().unwrap().expect("second archive succeeds");
+            });
+
+            let mut archived: Vec<Vec<u8>> = std::fs::read_dir(&downloaded)
+                .unwrap()
+                .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+                .collect();
+            archived.sort();
+            expected.sort();
+            assert_eq!(archived, expected, "round {round} lost an archived torrent");
+        }
+    }
+
+    #[test]
+    fn cross_device_staging_and_exclusive_fallback_preserve_existing_and_failure_keeps_source() {
+        // Cross-device direct link falls back to staging inside downloaded_directory and linking there.
+        let temporary = tempfile::tempdir().unwrap();
+        let downloaded = temporary.path().join(DOWNLOADED_DIRECTORY_NAME);
+        std::fs::create_dir(&downloaded).unwrap();
+        let source = temporary.path().join("cross.torrent");
+        std::fs::write(&source, b"cross-device").unwrap();
+
+        let outcome = archive_torrent_to_downloaded_with_linker(&source, &downloaded, |src, dst| {
+            if src == source {
+                Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+            } else {
+                std::fs::hard_link(src, dst)
+            }
+        })
+        .unwrap();
+        assert_eq!(outcome, ArchiveOutcome::Moved(downloaded.join("cross.torrent")));
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(downloaded.join("cross.torrent")).unwrap(),
+            b"cross-device"
+        );
+
+        // Unsupported hard links fall back to O_EXCL creation and retry on collision.
+        let second = temporary.path().join("cross.torrent");
+        std::fs::write(&second, b"second-bytes").unwrap();
+        let outcome = archive_torrent_to_downloaded_with_linker(&second, &downloaded, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap();
+        assert_eq!(outcome, ArchiveOutcome::Moved(downloaded.join("cross.1.torrent")));
+        assert!(!second.exists());
+        assert_eq!(
+            std::fs::read(downloaded.join("cross.torrent")).unwrap(),
+            b"cross-device"
+        );
+        assert_eq!(
+            std::fs::read(downloaded.join("cross.1.torrent")).unwrap(),
+            b"second-bytes"
+        );
+
+        // Publication failure retains the source file untouched.
+        let failing = temporary.path().join("keep.torrent");
+        std::fs::write(&failing, b"keep-me").unwrap();
+        let error = archive_torrent_to_downloaded_with_linker(&failing, &downloaded, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Failed to move"), "{error}");
+        assert_eq!(std::fs::read(&failing).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn identical_separate_input_reports_removed_duplicate_and_same_file_reports_already_in_place() {
+        let temporary = tempfile::tempdir().unwrap();
+        let downloaded = temporary.path().join(DOWNLOADED_DIRECTORY_NAME);
+        std::fs::create_dir(&downloaded).unwrap();
+        let existing = downloaded.join("same.torrent");
+        std::fs::write(&existing, b"identical").unwrap();
+        let before_identity = cli_tools_common::RegularFileIdentity::capture(&existing).unwrap();
+
+        let incoming = temporary.path().join("same.torrent");
+        std::fs::write(&incoming, b"identical").unwrap();
+
+        let duplicate = archive_torrent_to_downloaded(&incoming, &downloaded).unwrap();
+        assert_eq!(duplicate, ArchiveOutcome::RemovedDuplicate(existing.clone()));
+        assert!(!incoming.exists());
+        assert_eq!(
+            cli_tools_common::RegularFileIdentity::capture(&existing).unwrap(),
+            before_identity,
+            "existing archived file must stay untouched when deduplicating"
+        );
+
+        let in_place = archive_torrent_to_downloaded(&existing, &downloaded).unwrap();
+        assert_eq!(in_place, ArchiveOutcome::AlreadyInPlace(existing));
     }
 }
 
