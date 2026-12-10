@@ -30,6 +30,8 @@ pub struct ExtractedStatementXml {
     pub rows: Vec<String>,
     /// Resolved statement year and month for assigning transaction years.
     pub statement_month: StatementMonth,
+    /// Anchor distinguishing a closing date from a start-only period boundary when resolving item years.
+    pub(crate) date_anchor: StatementDateAnchor,
     /// Hex-encoded BLAKE3 digest of the raw XML file bytes.
     pub content_hash: String,
     /// File size in bytes.
@@ -48,6 +50,24 @@ pub struct ExtractedStatementXml {
     pub declared_total_cents: Option<i64>,
     /// Card product name from `<ArticleName>`, if present.
     pub card_name: Option<String>,
+}
+
+/// How transaction month-to-year transitions are anchored for one statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatementDateAnchor {
+    /// Period end or invoice date: months after this month belong to the previous calendar year.
+    Closing(StatementMonth),
+    /// Start-only period date: months before this month belong to the following calendar year.
+    PeriodStart(StatementMonth),
+}
+
+impl StatementDateAnchor {
+    /// Return the resolved statement year and month carried by this anchor.
+    pub(crate) const fn statement_month(self) -> StatementMonth {
+        match self {
+            Self::Closing(month) | Self::PeriodStart(month) => month,
+        }
+    }
 }
 
 /// Read transaction lines and statement metadata from a Finvoice XML file.
@@ -137,10 +157,8 @@ pub fn read_xml_file(file: &Path) -> Result<ExtractedStatementXml> {
 
     let resolved_period_start = period_start_date.or(start_date);
     let resolved_period_end = period_end_date.or(end_date);
-    let statement_month = period_end_date
-        .or(invoice_date)
-        .or(start_date)
-        .map_or_else(default_statement_month, date_to_statement_month);
+    let date_anchor = resolve_date_anchor(resolved_period_end, invoice_date, resolved_period_start);
+    let statement_month = date_anchor.statement_month();
     let declared_total_cents = spec_all_transactions_total_cents
         .or(spec_transactions_total_cents)
         .or(invoice_total_cents);
@@ -148,6 +166,7 @@ pub fn read_xml_file(file: &Path) -> Result<ExtractedStatementXml> {
     Ok(ExtractedStatementXml {
         rows,
         statement_month,
+        date_anchor,
         content_hash,
         file_size,
         modified_time,
@@ -209,6 +228,23 @@ fn date_to_statement_month(date: Date) -> StatementMonth {
         year: i32::from(date.year()),
         month: i32::from(date.month()),
     }
+}
+
+/// Resolve the transaction year anchor from period bounds and invoice date.
+fn resolve_date_anchor(
+    period_end: Option<Date>,
+    invoice_date: Option<Date>,
+    period_start: Option<Date>,
+) -> StatementDateAnchor {
+    period_end.or(invoice_date).map_or_else(
+        || {
+            period_start.map_or_else(
+                || StatementDateAnchor::Closing(default_statement_month()),
+                |start| StatementDateAnchor::PeriodStart(date_to_statement_month(start)),
+            )
+        },
+        |closing| StatementDateAnchor::Closing(date_to_statement_month(closing)),
+    )
 }
 
 /// Default to December of the current year when a statement carries no date elements.
