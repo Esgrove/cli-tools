@@ -187,7 +187,10 @@ fn count_non_test_lines(source: &str, file: &syn::File, index: &LineIndex<'_>) -
     prefix_lines.saturating_sub(merged_line_count(&mut excluded_ranges))
 }
 
-/// Collect inclusive 1-based line ranges of `#[cfg(test)]` items appearing within `max_line`.
+/// Collect inclusive 1-based line ranges of test-only items appearing within `max_line`.
+///
+/// Excludes `#[cfg(test)]` items, standalone `#[test]` / `#[tokio::test]` functions, `proptest!` macro blocks,
+/// and `#[cfg(test)]` or `#[test]` items inside `impl` blocks.
 fn collect_cfg_test_line_ranges(items: &[Item], index: &LineIndex<'_>, max_line: usize, ranges: &mut Vec<LineRange>) {
     for item in items {
         if let Item::Mod(module) = item
@@ -200,18 +203,78 @@ fn collect_cfg_test_line_ranges(items: &[Item], index: &LineIndex<'_>, max_line:
         if start > max_line {
             break;
         }
-        if item_has_cfg_test(item) {
+        if is_test_only_item(item) {
             let end = index.line_number(span.end.saturating_sub(1)).min(max_line);
             if start <= end {
                 ranges.push(LineRange { start, end });
             }
             continue;
         }
-        if let Item::Mod(module) = item
-            && let Some((_, nested_items)) = &module.content
-        {
-            collect_cfg_test_line_ranges(nested_items, index, max_line, ranges);
+        match item {
+            Item::Mod(module) => {
+                if let Some((_, nested_items)) = &module.content {
+                    collect_cfg_test_line_ranges(nested_items, index, max_line, ranges);
+                }
+            }
+            Item::Impl(implementation) => {
+                collect_test_impl_item_line_ranges(&implementation.items, index, max_line, ranges);
+            }
+            _ => {}
         }
+    }
+}
+
+/// Collect inclusive 1-based line ranges of test-only members inside an `impl` block within `max_line`.
+fn collect_test_impl_item_line_ranges(
+    items: &[ImplItem],
+    index: &LineIndex<'_>,
+    max_line: usize,
+    ranges: &mut Vec<LineRange>,
+) {
+    for member in items {
+        let Some(attrs) = impl_item_attrs(member) else {
+            continue;
+        };
+        if !attrs.iter().any(|attr| is_cfg_test(attr) || is_test_attr(attr)) {
+            continue;
+        }
+        let span = index.range(member.span());
+        let start = index.line_number(span.start);
+        if start > max_line {
+            break;
+        }
+        let end = index.line_number(span.end.saturating_sub(1)).min(max_line);
+        if start <= end {
+            ranges.push(LineRange { start, end });
+        }
+    }
+}
+
+/// Return whether an item represents test code that should not count toward non-test file length.
+fn is_test_only_item(item: &Item) -> bool {
+    if item_has_cfg_test(item) {
+        return true;
+    }
+    match item {
+        Item::Fn(function) => function.attrs.iter().any(is_test_attr),
+        Item::Macro(call) => call
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "proptest"),
+        _ => false,
+    }
+}
+
+/// Return the outer attributes of an `impl` block member, if supported.
+fn impl_item_attrs(member: &ImplItem) -> Option<&[Attribute]> {
+    match member {
+        ImplItem::Const(item) => Some(&item.attrs),
+        ImplItem::Fn(item) => Some(&item.attrs),
+        ImplItem::Type(item) => Some(&item.attrs),
+        ImplItem::Macro(item) => Some(&item.attrs),
+        _ => None,
     }
 }
 
@@ -727,6 +790,66 @@ mod test_large_file_warnings {
         let warnings = check_source_with_warnings(&source, &options).unwrap().warnings;
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].kind, WarningKind::LargeFile);
+    }
+
+    #[test]
+    fn excludes_standalone_test_functions_and_proptest_blocks_from_line_count() {
+        let source = concat!(
+            "//! Integration tests.\n",
+            "\n",
+            "/// Helper.\n",
+            "fn helper() {}\n",
+            "\n",
+            "#[test]\n",
+            "fn unit_case() {\n",
+            "    let a = 1;\n",
+            "    let b = 2;\n",
+            "    assert_eq!(a + b, 3);\n",
+            "}\n",
+            "\n",
+            "#[tokio::test]\n",
+            "async fn async_case() {\n",
+            "    let a = 1;\n",
+            "    let b = 2;\n",
+            "    assert_eq!(a + b, 3);\n",
+            "}\n",
+            "\n",
+            "proptest! {\n",
+            "    #[test]\n",
+            "    fn prop_case(value in 0..10u32) {\n",
+            "        assert!(value < 10);\n",
+            "    }\n",
+            "}\n",
+        );
+        let options = WarningOptions::new().with_max_lines(Some(10));
+        let warnings = check_source_with_warnings(source, &options).unwrap().warnings;
+        assert_eq!(warnings, Vec::new());
+    }
+
+    #[test]
+    fn excludes_cfg_test_impl_methods_from_line_count() {
+        let source = concat!(
+            "//! Module.\n",
+            "\n",
+            "/// Type.\n",
+            "pub struct Demo;\n",
+            "\n",
+            "impl Demo {\n",
+            "    /// Real method.\n",
+            "    pub fn run(&self) {}\n",
+            "\n",
+            "    #[cfg(test)]\n",
+            "    fn test_only_helper(&self) {\n",
+            "        let a = 1;\n",
+            "        let b = 2;\n",
+            "        let c = 3;\n",
+            "        let _ = a + b + c;\n",
+            "    }\n",
+            "}\n",
+        );
+        let options = WarningOptions::new().with_max_lines(Some(12));
+        let warnings = check_source_with_warnings(source, &options).unwrap().warnings;
+        assert_eq!(warnings, Vec::new());
     }
 }
 
