@@ -7,11 +7,12 @@ use std::time::Instant;
 use anyhow::Result;
 use rayon::prelude::*;
 
+use super::rollup::extension_slice;
 use super::{CompactEntry, MemoryIndex};
 use crate::database::search::{CompiledNeedle, compile_regex, glob_matches};
 use crate::web_query::{
     EntryKindFilter, FileCategory, MAX_WEB_PAGE_SIZE, SearchMode, WebSearchFilter, WebSearchPage, WebSortDirection,
-    WebSortField, classify_extension, expand_dot_patterns, extract_extension_lower,
+    WebSortField, classify_extension, expand_dot_patterns,
 };
 
 /// Precompiled search matcher for [`MemoryIndex::search_filtered`].
@@ -338,12 +339,12 @@ impl MemoryIndex {
             if entry.is_directory {
                 return false;
             }
-            let ext = extract_extension_lower(self.lower_name_str(entry));
-            if !normalized_extensions.is_empty() && !normalized_extensions.contains(&ext) {
+            let ext = extension_slice(self.lower_name_str(entry));
+            if !normalized_extensions.is_empty() && !normalized_extensions.contains(ext) {
                 return false;
             }
             if let Some(expected_category) = category_filter
-                && classify_extension(&ext) != expected_category
+                && classify_extension(ext) != expected_category
             {
                 return false;
             }
@@ -407,10 +408,10 @@ impl MemoryIndex {
                 .then_with(|| self.lower_name_str(left).cmp(self.lower_name_str(right))),
             WebSortField::Path => self.lower_full_path_str(left).cmp(self.lower_full_path_str(right)),
             WebSortField::Extension => {
-                let left_ext = extract_extension_lower(self.lower_name_str(left));
-                let right_ext = extract_extension_lower(self.lower_name_str(right));
+                let left_ext = extension_slice(self.lower_name_str(left));
+                let right_ext = extension_slice(self.lower_name_str(right));
                 left_ext
-                    .cmp(&right_ext)
+                    .cmp(right_ext)
                     .then_with(|| self.lower_name_str(left).cmp(self.lower_name_str(right)))
             }
         };
@@ -484,12 +485,14 @@ fn path_has_prefix_boundary(lower_path: &str, lower_prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'));
     }
     if let Some(stem) = lower_prefix.strip_suffix('\\') {
-        let alternate = format!("{stem}/");
-        return lower_path.starts_with(lower_prefix) || lower_path.starts_with(&alternate);
+        return lower_path
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'));
     }
     if let Some(stem) = lower_prefix.strip_suffix('/') {
-        let alternate = format!("{stem}\\");
-        return lower_path.starts_with(lower_prefix) || lower_path.starts_with(&alternate);
+        return lower_path
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'));
     }
     if lower_path == lower_prefix {
         return true;

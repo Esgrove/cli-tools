@@ -6,7 +6,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use filefind_common::{
-    DirectoryListQuery, FileEntry, IndexedVolume, MemoryIndex, VolumeType, WebSortDirection, WebSortField,
+    DirectoryListQuery, EntryKindFilter, FileEntry, IndexedVolume, MemoryIndex, VolumeType, WebSearchFilter,
+    WebSortDirection, WebSortField,
 };
 use filefind_web::{InProcessSource, WebDataSource};
 
@@ -67,6 +68,51 @@ fn bench_analytics_and_rollup(criterion: &mut Criterion) {
         });
     });
 
+    group.bench_function("cold_rollup_25k", |bencher| {
+        bencher.iter(|| {
+            let guard = shared.read().expect("read lock");
+            let rollup = guard.compute_directory_rollup(None);
+            drop(guard);
+            black_box(rollup);
+        });
+    });
+
+    let precomputed_rollup = shared.read().expect("read lock").compute_directory_rollup(None);
+    group.bench_function("cold_analytics_only_25k", |bencher| {
+        bencher.iter(|| {
+            let guard = shared.read().expect("read lock");
+            let analytics = guard.compute_analytics_with_rollup(None, 1_750_000_000, &precomputed_rollup);
+            drop(guard);
+            black_box(analytics);
+        });
+    });
+
+    group.bench_function("find_duplicates_25k", |bencher| {
+        bencher.iter(|| {
+            let guard = shared.read().expect("read lock");
+            let duplicates = guard.find_duplicates();
+            drop(guard);
+            black_box(duplicates);
+        });
+    });
+
+    let web_filter = WebSearchFilter {
+        kind: EntryKindFilter::Files,
+        path_prefix: Some("D:\\Root00\\".to_string()),
+        extensions: vec!["mkv".to_string(), "mp4".to_string(), "rs".to_string()],
+        sort_by: WebSortField::Extension,
+        sort_dir: WebSortDirection::Asc,
+        ..WebSearchFilter::default()
+    };
+    group.bench_function("search_filtered_ext_25k", |bencher| {
+        bencher.iter(|| {
+            let guard = shared.read().expect("read lock");
+            let page = guard.search_filtered(black_box(&web_filter)).expect("filtered search");
+            drop(guard);
+            black_box(page);
+        });
+    });
+
     // Prime the generation cache before benchmarking warm lookups.
     let _ = source.analytics(None);
 
@@ -88,6 +134,21 @@ fn bench_analytics_and_rollup(criterion: &mut Criterion) {
                     limit: 100,
                 })
                 .expect("explorer listing");
+            black_box(listing);
+        });
+    });
+
+    group.bench_function("cached_explorer_subfolder_25k", |bencher| {
+        bencher.iter(|| {
+            let listing = source
+                .list_directory(&DirectoryListQuery {
+                    path: Some("D:\\Root00\\Folder000".to_string()),
+                    volume_id: Some(1),
+                    sort_by: WebSortField::Name,
+                    sort_dir: WebSortDirection::Asc,
+                    limit: 100,
+                })
+                .expect("subfolder listing");
             black_box(listing);
         });
     });
