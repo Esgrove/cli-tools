@@ -17,8 +17,10 @@ use crate::database::{
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume};
 
+mod analytics;
+mod rollup;
 mod search;
-mod web;
+mod web_search;
 
 /// Minimum number of tombstoned entries before automatic arena compaction triggers.
 const COMPACT_MIN_DEAD_ENTRIES: usize = 8_192;
