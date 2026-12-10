@@ -16,6 +16,8 @@ pub mod date;
 pub mod diff;
 mod drive;
 pub mod file_handling;
+mod formatting;
+mod paths;
 mod print;
 pub mod simd;
 #[cfg(any(test, feature = "test-support"))]
@@ -37,6 +39,21 @@ pub use file_handling::{
     remove_empty_directories, safe_move_file, safe_move_file_with_progress, safe_rename, unique_sibling_path,
     write_atomically,
 };
+pub use formatting::{
+    MatchRange, assert_f64_eq, collapse_repeated_separators, colorize_bool, count_label, format_duration,
+    format_duration_seconds, format_number, format_size, format_text_with_highlight, format_timestamp, parse_size,
+    pluralize,
+};
+pub(crate) use paths::into_nfc;
+pub use paths::{
+    append_extension_to_path, get_normalized_dir_name, get_normalized_file_name_and_extension, get_unique_path,
+    get_unique_path_with_reservations, get_unique_path_with_reservations_from, insert_suffix_before_extension,
+    is_directory_empty, is_hidden, is_hidden_path, is_system_directory, is_system_directory_path, move_to_trash,
+    resolve_input_path, resolve_input_path_str, resolve_output_path, resolve_required_input_path,
+    resolve_required_input_path_str, should_skip_entry, should_skip_path, trash_or_delete,
+};
+#[cfg(feature = "async")]
+pub use paths::{is_hidden_tokio, is_system_directory_tokio};
 pub use print::{
     print_bold, print_cyan, print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_red_bold,
     print_yellow, print_yellow_bold,
@@ -52,22 +69,15 @@ pub use utils::{
 };
 
 use std::env;
-use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "async")]
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
-use colored::{ColoredString, Colorize};
-use jiff::{Timestamp, tz::TimeZone};
 use regex::Regex;
 #[cfg(feature = "async")]
 use tokio::sync::Semaphore;
-#[cfg(target_os = "macos")]
-use trash::macos::{DeleteMethod, TrashContextExtMacos};
-use unicode_normalization::UnicodeNormalization;
 
 /// Shared regex to match video resolutions like 1080p, 2160p, or 1920x1080.
 pub static RE_RESOLUTION: LazyLock<Regex> =
@@ -84,58 +94,6 @@ pub const CONFIG_PATH_ENV: &str = "CLI_TOOLS_CONFIG";
 
 /// Base name of the shared user config file.
 const PROJECT_NAME: &str = "cli-tools";
-
-/// Bytes per kilobyte.
-const KB: u64 = 1024;
-/// Bytes per megabyte.
-const MB: u64 = KB * 1024;
-/// Bytes per gigabyte.
-const GB: u64 = MB * 1024;
-/// Bytes per terabyte.
-const TB: u64 = GB * 1024;
-
-/// Decimal bytes per kilobyte.
-const DECIMAL_KB: u128 = 1_000;
-/// Decimal bytes per megabyte.
-const DECIMAL_MB: u128 = 1_000_000;
-/// Decimal bytes per gigabyte.
-const DECIMAL_GB: u128 = 1_000_000_000;
-/// Decimal bytes per terabyte.
-const DECIMAL_TB: u128 = 1_000_000_000_000;
-
-/// System directories that should be skipped when iterating files.
-const SYSTEM_DIRECTORIES: &[&str] = &[
-    // Windows
-    "$RECYCLE.BIN",
-    "System Volume Information",
-    // macOS
-    ".Spotlight-V100",
-    ".fseventsd",
-    ".Trashes",
-    // Linux
-    "lost+found",
-    // NAS
-    "#Recycle",
-    // Serato DJ library metadata
-    "_Serato_",
-];
-
-/// Byte range of a highlighted match in text.
-#[derive(Debug, Clone, Copy)]
-pub struct MatchRange {
-    /// Start position of the match, inclusive.
-    pub start: usize,
-    /// End position of the match, exclusive.
-    pub end: usize,
-}
-
-impl MatchRange {
-    /// Extract the matched substring from the given text.
-    #[must_use]
-    pub fn extract_from<'a>(&self, text: &'a str) -> Option<&'a str> {
-        text.get(self.start..self.end)
-    }
-}
 
 /// Return the path to the user config file.
 ///
@@ -170,268 +128,6 @@ pub fn config_path() -> Option<PathBuf> {
     Some(home_dir.join(".config").join(format!("{PROJECT_NAME}.toml")))
 }
 
-/// Append an extension to `PathBuf`, stripping any trailing path separators first.
-#[must_use]
-pub fn append_extension_to_path(path: &Path, extension: impl AsRef<OsStr>) -> PathBuf {
-    let normalized: PathBuf = if path.as_os_str().is_empty() {
-        PathBuf::new()
-    } else {
-        path.components().collect()
-    };
-    let mut os_string: OsString = normalized.into();
-    os_string.push(".");
-    os_string.push(extension);
-    os_string.into()
-}
-
-/// Helper method to assert floating point equality in test cases.
-///
-/// # Panics
-/// Panics if the difference between `a` and `b` exceeds scaled `f64::EPSILON`.
-#[inline]
-pub fn assert_f64_eq(a: f64, b: f64) {
-    let epsilon = f64::EPSILON * a.abs().max(b.abs()).max(1.0);
-    assert!(
-        (a - b).abs() <= epsilon,
-        "Values are not equal: {a} and {b} (epsilon = {epsilon})"
-    );
-}
-
-/// Format text with an optional match highlighted in green.
-#[must_use]
-pub fn format_text_with_highlight(text: &str, match_range: Option<MatchRange>) -> String {
-    match_range.map_or_else(
-        || text.to_string(),
-        |range| {
-            let Some(before) = text.get(..range.start) else {
-                return text.to_string();
-            };
-            let Some(matched) = text.get(range.start..range.end) else {
-                return text.to_string();
-            };
-            let Some(after) = text.get(range.end..) else {
-                return text.to_string();
-            };
-            format!("{before}{}{after}", matched.green())
-        },
-    )
-}
-
-/// Format bool value as a coloured string.
-#[must_use]
-pub fn colorize_bool(value: bool) -> ColoredString {
-    if value { "true".green() } else { "false".red() }
-}
-
-/// Collapse repeated filename separators and trim separators from both ends.
-///
-/// This is useful when producing a cleaned display filename
-/// after removing tokens such as codecs, resolutions, or release tags.
-/// Consecutive separators made from dots, hyphens, underscores,
-/// or whitespace are reduced to the first separator in each sequence,
-/// then any remaining separator is trimmed from both ends.
-///
-/// # Examples
-///
-/// ```
-/// let cleaned = cli_tools_common::collapse_repeated_separators("Movie..Title__x265--1080p ");
-/// assert_eq!(cleaned, "Movie.Title_x265-1080p");
-/// ```
-#[must_use]
-pub fn collapse_repeated_separators(text: &str) -> String {
-    const SEPARATORS: simd::ByteSet = simd::ByteSet::new(b".-_ \t\n\x0b\x0c\r");
-    let trim = |character: char| matches!(character, '.' | '-' | '_') || character.is_whitespace();
-    // Unicode whitespace also counts as a separator, so only ASCII text can skip the regex.
-    if text.is_ascii() && !simd::has_adjacent_bytes_in(text.as_bytes(), &SEPARATORS) {
-        return text.trim_matches(trim).to_string();
-    }
-    let collapsed = RE_REPEATED_SEPARATORS.replace_all(text, |captures: &regex::Captures<'_>| {
-        captures[0]
-            .chars()
-            .next()
-            .map_or_else(String::new, |character| character.to_string())
-    });
-
-    collapsed.trim_matches(trim).to_string()
-}
-
-/// Format a number with comma thousands separators, for example 1234567 as "1,234,567".
-///
-/// # Examples
-///
-/// ```
-/// use cli_tools_common::format_number;
-///
-/// assert_eq!(format_number(999), "999");
-/// assert_eq!(format_number(1_234_567), "1,234,567");
-/// ```
-#[must_use]
-pub fn format_number(number: u64) -> String {
-    let digits = number.to_string();
-    let length = digits.len();
-    let mut formatted = String::with_capacity(length + length.saturating_sub(1) / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (length - index).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(digit);
-    }
-    formatted
-}
-
-/// Format bytes as human-readable size.
-///
-/// # Examples
-///
-/// ```
-/// use cli_tools_common::format_size;
-///
-/// assert_eq!(format_size(0), "0 B");
-/// assert_eq!(format_size(512), "512 B");
-/// assert_eq!(format_size(1024), "1.00 KB");
-/// assert_eq!(format_size(1_048_576), "1.00 MB");
-/// assert_eq!(format_size(1_073_741_824), "1.00 GB");
-/// ```
-#[must_use]
-pub fn format_size(bytes: u64) -> String {
-    if bytes >= TB {
-        format!("{:.2} TB", bytes as f64 / TB as f64)
-    } else if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// Parse a human-readable byte size string such as `"100MB"`, `"1.5 GiB"`, or `"512"`.
-///
-/// Accepts bare byte counts, decimal units (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`),
-/// and binary units (`KiB`, `MiB`, `GiB`, `TiB`), all case-insensitive with optional whitespace.
-/// Fractional values are rounded to the nearest byte.
-///
-/// # Examples
-///
-/// ```
-/// use cli_tools_common::parse_size;
-///
-/// assert_eq!(parse_size("512").unwrap(), 512);
-/// assert_eq!(parse_size("10MB").unwrap(), 10_000_000);
-/// assert_eq!(parse_size("1.5 GiB").unwrap(), 1_610_612_736);
-/// ```
-///
-/// # Errors
-///
-/// Returns an error if the string is empty, negative, malformed, uses an unknown unit,
-/// or exceeds `u64::MAX`.
-pub fn parse_size(text: &str) -> Result<u64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("Size cannot be empty");
-    }
-
-    let split_index = trimmed
-        .find(|character: char| !character.is_ascii_digit() && character != '.')
-        .unwrap_or(trimmed.len());
-    let number_part = trimmed.get(..split_index).unwrap_or_default();
-    let unit_part = trimmed.get(split_index..).unwrap_or_default().trim();
-
-    if number_part.is_empty() {
-        anyhow::bail!("Invalid size '{text}': expected a non-negative number");
-    }
-
-    let multiplier = size_unit_multiplier(unit_part)
-        .with_context(|| format!("Invalid size '{text}': unknown unit '{unit_part}'"))?;
-
-    let bytes = if let Some((whole_str, fraction_str)) = number_part.split_once('.') {
-        if fraction_str.contains('.') || (whole_str.is_empty() && fraction_str.is_empty()) {
-            anyhow::bail!("Invalid size '{text}': malformed number '{number_part}'");
-        }
-        let whole: u128 = if whole_str.is_empty() {
-            0
-        } else {
-            whole_str
-                .parse()
-                .with_context(|| format!("Invalid size '{text}': number out of range"))?
-        };
-        let whole_bytes = whole
-            .checked_mul(multiplier)
-            .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?;
-
-        // Retain at most 18 fractional digits so the denominator fits in u128 without overflow.
-        let significant_fraction = fraction_str.trim_end_matches('0');
-        let capped_fraction = significant_fraction.get(..18).unwrap_or(significant_fraction);
-        let fraction_bytes = if capped_fraction.is_empty() {
-            0
-        } else {
-            let fraction_value: u128 = capped_fraction
-                .parse()
-                .with_context(|| format!("Invalid size '{text}': malformed fractional part"))?;
-            let denominator = 10_u128.pow(capped_fraction.len() as u32);
-            let scaled = fraction_value
-                .checked_mul(multiplier)
-                .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?;
-            scaled
-                .checked_add(denominator / 2)
-                .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?
-                / denominator
-        };
-
-        whole_bytes
-            .checked_add(fraction_bytes)
-            .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?
-    } else {
-        let whole: u128 = number_part
-            .parse()
-            .with_context(|| format!("Invalid size '{text}': number out of range"))?;
-        whole
-            .checked_mul(multiplier)
-            .with_context(|| format!("Size '{text}' overflows 64-bit byte count"))?
-    };
-
-    u64::try_from(bytes).with_context(|| format!("Size '{text}' overflows 64-bit byte count"))
-}
-
-/// Format duration as a human-readable string.
-#[must_use]
-pub fn format_duration(duration: std::time::Duration) -> String {
-    let secs = duration.as_secs();
-    if secs >= 3600 {
-        format!("{}h {:02}m {:02}s", secs / 3600, (secs % 3600) / 60, secs % 60)
-    } else if secs >= 60 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
-/// Format duration from seconds as a human-readable string.
-/// Negative and non-finite values are treated as zero.
-#[must_use]
-pub fn format_duration_seconds(seconds: f64) -> String {
-    if !seconds.is_finite() {
-        return "0.0s".to_string();
-    }
-    // Ensure non-negative value before converting to avoid sign loss
-    let seconds = seconds.max(0.0);
-    // Round sub-minute values that would otherwise format as "60.0s" up into the minute branch.
-    let secs = if (59.95..60.0).contains(&seconds) {
-        60
-    } else {
-        seconds as u64
-    };
-    if secs >= 3600 {
-        format!("{}h {:02}m {:02}s", secs / 3600, (secs % 3600) / 60, secs % 60)
-    } else if secs >= 60 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{seconds:.1}s")
-    }
-}
-
 /// Prompt the user for confirmation with a yes or no question.
 ///
 /// Returns `true` if the user answers "y" or "yes".
@@ -447,425 +143,6 @@ pub fn get_user_confirmation(message: &str, default: bool) -> std::io::Result<bo
     read_confirmation(io::stdin().lock(), default)
 }
 
-/// Return the singular noun for a count of one and the plural for any other count, zero included.
-#[must_use]
-pub const fn pluralize(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
-    if count == 1 { singular } else { plural }
-}
-
-/// Format a count and noun, with the singular only for a count of one.
-#[must_use]
-pub fn count_label(count: usize, singular: &'static str, plural: &'static str) -> String {
-    format!("{count} {}", pluralize(count, singular, plural))
-}
-
-/// Get filename from Path with special characters retained instead of decomposed.
-///
-/// # Errors
-/// Returns an error if the file stem cannot be extracted from the path.
-pub fn get_normalized_file_name_and_extension(path: &Path) -> Result<(String, String)> {
-    let file_stem = os_str_to_string(path.file_stem().context("Failed to get file stem")?);
-    let file_extension = os_str_to_string(path.extension().unwrap_or_default());
-
-    // Rust uses Unicode NFD (Normalization Form Decomposed) by default,
-    // which converts special chars like "å" to "a\u{30a}",
-    // which then get printed as a regular "a".
-    // Use NFC (Normalization Form Composed)
-    // from unicode_normalization crate to retain the correct format and not cause issues later on.
-    // https://github.com/unicode-rs/unicode-normalization
-
-    Ok((into_nfc(file_stem), into_nfc(file_extension)))
-}
-
-/// Get the normalized directory name from a Path with special characters retained.
-///
-/// # Errors
-/// Returns an error if the directory name cannot be extracted from the path.
-pub fn get_normalized_dir_name(path: &Path) -> Result<String> {
-    let dir_name = os_str_to_string(path.file_name().context("Failed to get directory name")?);
-
-    Ok(into_nfc(dir_name))
-}
-
-/// Check if entry is a hidden file or directory (starts with '.')
-#[must_use]
-pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
-    let name_bytes = entry.file_name().as_encoded_bytes();
-    name_bytes.first() == Some(&b'.')
-}
-
-/// Check if entry is a hidden file or directory (starts with '.')
-#[cfg(feature = "async")]
-#[must_use]
-pub fn is_hidden_tokio(entry: &tokio::fs::DirEntry) -> bool {
-    let name = entry.file_name();
-    let name_bytes = name.as_encoded_bytes();
-    name_bytes.first() == Some(&b'.')
-}
-
-/// Check if a path is a hidden file or directory (name starts with '.')
-#[must_use]
-pub fn is_hidden_path(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().first() == Some(&b'.'))
-}
-
-/// Check if entry is a system directory that should be skipped.
-/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
-#[must_use]
-pub fn is_system_directory(entry: &walkdir::DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
-    }
-    let name = entry.file_name().to_string_lossy();
-    SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
-}
-
-/// Check if entry is a system directory that should be skipped.
-/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
-#[cfg(feature = "async")]
-#[must_use]
-pub fn is_system_directory_tokio(entry: &tokio::fs::DirEntry) -> bool {
-    if !entry.path().is_dir() {
-        return false;
-    }
-    let file_name = entry.file_name();
-    let name = file_name.to_string_lossy();
-    SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
-}
-
-/// Check if a path is a system directory that should be skipped.
-/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
-#[must_use]
-pub fn is_system_directory_path(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        let name = name.to_string_lossy();
-        SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
-    })
-}
-
-/// Check if entry should be skipped (hidden or system directory).
-/// Combines `is_hidden` and `is_system_directory` checks.
-/// The walk root itself is never skipped, since the user asked for it explicitly.
-#[must_use]
-pub fn should_skip_entry(entry: &walkdir::DirEntry) -> bool {
-    entry.depth() > 0 && (is_hidden(entry) || is_system_directory(entry))
-}
-
-/// Check if a path should be skipped (hidden or system directory).
-/// Combines `is_hidden_path` and `is_system_directory_path` checks,
-/// for walkers that do not hand out a [`walkdir::DirEntry`].
-#[must_use]
-pub fn should_skip_path(path: &Path) -> bool {
-    is_hidden_path(path) || is_system_directory_path(path)
-}
-
-/// Check if directory is empty (contains no files or subdirectories).
-///
-/// Returns `false` when the path does not exist, is not a directory, or cannot be read.
-#[must_use]
-pub fn is_directory_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
-}
-
-/// Insert a suffix before the file extension.
-///
-/// Takes a path and inserts the given suffix string between the file stem and the file extension.
-/// If the file has no extension, the suffix is appended to the end.
-///
-/// ```rust
-/// use std::path::Path;
-/// use cli_tools_common::insert_suffix_before_extension;
-///
-/// // Basic usage with extension
-/// let path = Path::new("video.1080p.mp4");
-/// let result = insert_suffix_before_extension(path, ".x265");
-/// assert_eq!(result.to_str().unwrap(), "video.1080p.x265.mp4");
-///
-/// // With directory path
-/// let path = Path::new("subdir/video.mp4");
-/// let result = insert_suffix_before_extension(path, ".converted");
-/// assert_eq!(result, Path::new("subdir/video.converted.mp4"));
-///
-/// // Without extension
-/// let path = Path::new("README");
-/// let result = insert_suffix_before_extension(path, ".backup");
-/// assert_eq!(result.to_str().unwrap(), "README.backup");
-/// ```
-#[must_use]
-pub fn insert_suffix_before_extension(path: &Path, suffix: &str) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let mut new_name = path.file_stem().map_or_default(OsStr::to_os_string);
-    new_name.push(suffix);
-    if let Some(extension) = path.extension()
-        && !extension.is_empty()
-    {
-        new_name.push(".");
-        new_name.push(extension);
-    }
-
-    if parent.as_os_str().is_empty() {
-        PathBuf::from(new_name)
-    } else {
-        parent.join(new_name)
-    }
-}
-
-/// Resolves the provided input path to a directory or file to an absolute path.
-///
-/// If `path` is `None`, the current working directory is used.
-/// The function verifies that the provided path exists and is accessible,
-/// returning an error if it does not.
-/// ```rust
-/// use std::path::Path;
-/// use cli_tools_common::resolve_input_path;
-///
-/// let path = Path::new("src");
-/// let absolute_path = resolve_input_path(Some(path)).unwrap();
-/// ```
-/// # Errors
-/// Returns an error if:
-/// - The current working directory cannot be determined
-/// - The provided path does not exist or is not accessible
-/// - Path canonicalization fails
-#[inline]
-pub fn resolve_input_path(path: Option<&Path>) -> Result<PathBuf> {
-    match path.map(trim_path) {
-        Some(input_path) if !input_path.as_os_str().is_empty() => resolve_existing_path(input_path),
-        _ => resolve_existing_path(env::current_dir().context("Failed to get current working directory")?),
-    }
-}
-
-/// Resolves the provided input path to a directory or file to an absolute path.
-///
-/// If `path` is `None` or an empty string, the current working directory is used.
-/// The function verifies that the provided path exists and is accessible,
-/// returning an error if it does not.
-///
-/// ```rust
-/// use std::path::PathBuf;
-/// use cli_tools_common::resolve_input_path_str;
-///
-/// let path = Some("src");
-/// let absolute_path = resolve_input_path_str(path).unwrap();
-/// ```
-/// # Errors
-/// Returns an error if:
-/// - The current working directory cannot be determined
-/// - The provided path does not exist or is not accessible
-/// - Path canonicalization fails
-#[inline]
-pub fn resolve_input_path_str(path: Option<&str>) -> Result<PathBuf> {
-    resolve_input_path(path.map(Path::new))
-}
-
-/// Resolves a required input path to an absolute path.
-///
-/// Unlike `resolve_input_path`,
-/// this function does not fall back to the current working directory when the path is empty.
-/// It requires a valid, non-empty path.
-/// ```rust
-/// use std::path::Path;
-/// use cli_tools_common::resolve_required_input_path;
-///
-/// let path = Path::new("src");
-/// let absolute_path = resolve_required_input_path(path).unwrap();
-/// ```
-/// # Errors
-/// Returns an error if:
-/// - The provided path is empty
-/// - The path does not exist or is not accessible
-/// - Path canonicalization fails
-pub fn resolve_required_input_path(path: &Path) -> Result<PathBuf> {
-    let input_path = trim_path(path);
-
-    if input_path.as_os_str().is_empty() {
-        anyhow::bail!("Input path cannot be empty");
-    }
-
-    resolve_existing_path(input_path)
-}
-
-/// Resolves a required input path to an absolute path.
-///
-/// Unlike `resolve_input_path`,
-/// this function does not fall back to the current working directory when the path is empty.
-/// It requires a valid, non-empty path.
-/// ```rust
-/// use cli_tools_common::resolve_required_input_path_str;
-///
-/// let path = "src";
-/// let absolute_path = resolve_required_input_path_str(path).unwrap();
-/// ```
-/// # Errors
-/// Returns an error if:
-/// - The provided path is empty
-/// - The path does not exist or is not accessible
-/// - Path canonicalization fails
-pub fn resolve_required_input_path_str(path: &str) -> Result<PathBuf> {
-    resolve_required_input_path(Path::new(path))
-}
-
-/// Resolves the provided output path relative to an absolute input path.
-///
-/// If `path` is provided, it is used directly.
-/// If `path` is `None` or an empty string, and the absolute input path is a file,
-/// the parent directory of the input path is used.
-/// Otherwise, the input directory is used as the output path.
-/// # Errors
-/// Returns an error if the parent directory cannot be determined when the input path is a file.
-#[inline]
-pub fn resolve_output_path(path: Option<&str>, absolute_input_path: &Path) -> Result<PathBuf> {
-    let output_path = {
-        let path = path.unwrap_or_default().trim().to_string();
-        if path.is_empty() {
-            if absolute_input_path.is_file() {
-                absolute_input_path
-                    .parent()
-                    .context("Failed to get parent directory")?
-                    .to_path_buf()
-            } else {
-                absolute_input_path.to_path_buf()
-            }
-        } else {
-            dunce::simplified(Path::new(&path)).to_path_buf()
-        }
-    };
-    Ok(dunce::simplified(&output_path).to_path_buf())
-}
-
-/// Get a unique file path, adding a counter suffix if the file already exists.
-///
-/// Given a directory and filename components,
-/// this function returns a path that doesn't conflict with existing files.
-/// If the initial path exists,
-/// it appends an incrementing counter (`.1`, `.2`, etc.) before the extension until a unique path is found.
-///
-/// # Arguments
-///
-/// * `dir` - The directory where the file will be placed
-/// * `filename` - The complete filename including extension (e.g., "document.txt")
-/// * `stem` - The filename without extension (e.g., "document")
-/// * `extension` - The file extension without the leading dot (e.g., "txt"), or empty string if none
-///
-/// # Returns
-///
-/// A `PathBuf` that is guaranteed not to exist at the time of the call.
-///
-/// # Example
-///
-/// ```
-/// use std::path::Path;
-/// use cli_tools_common::get_unique_path;
-///
-/// let dir = Path::new("/tmp/output");
-/// let filename = "report.pdf";
-/// let stem = "report";
-/// let extension = "pdf";
-///
-/// // If "report.pdf" exists, returns "report.1.pdf"
-/// // If "report.1.pdf" also exists, returns "report.2.pdf", etc.
-/// let unique_path = get_unique_path(dir, filename, stem, extension);
-/// ```
-#[must_use]
-pub fn get_unique_path(dir: &Path, filename: &str, stem: &str, extension: &str) -> PathBuf {
-    get_unique_path_with_reservations(dir, filename, stem, extension, &TargetReservations::new())
-}
-
-/// Find a numbered destination that is free on disk and not already claimed in this batch.
-#[must_use]
-pub fn get_unique_path_with_reservations(
-    dir: &Path,
-    filename: &str,
-    stem: &str,
-    extension: &str,
-    reservations: &TargetReservations,
-) -> PathBuf {
-    get_unique_path_with_reservations_from(dir, filename, stem, extension, 1, reservations)
-}
-
-/// Find a numbered destination starting at `start_index` that is free on disk and not claimed in `reservations`.
-#[must_use]
-pub fn get_unique_path_with_reservations_from(
-    dir: &Path,
-    filename: &str,
-    stem: &str,
-    extension: &str,
-    start_index: u32,
-    reservations: &TargetReservations,
-) -> PathBuf {
-    let mut path = dir.join(filename);
-    let mut counter = start_index;
-    while std::fs::symlink_metadata(&path).is_ok() || reservations.contains(&path) {
-        let new_name = if extension.is_empty() {
-            format!("{stem}.{counter}")
-        } else {
-            format!("{stem}.{counter}.{extension}")
-        };
-        path = dir.join(new_name);
-        let Some(next) = counter.checked_add(1) else {
-            break;
-        };
-        counter = next;
-    }
-
-    path
-}
-
-/// Format a Unix timestamp as a local datetime string.
-#[must_use]
-pub fn format_timestamp(timestamp: i64) -> String {
-    Timestamp::from_second(timestamp).map_or_else(
-        |_| "unknown".to_string(),
-        |timestamp| {
-            timestamp
-                .to_zoned_datetime(TimeZone::system())
-                .strftime("%Y-%m-%d %H:%M")
-                .to_string()
-        },
-    )
-}
-
-/// Move a file or directory to the system trash.
-///
-/// On macOS, uses `NSFileManager` directly instead of scripting Finder,
-/// so trashing does not play Finder sounds, require Automation permission,
-/// or leave `.DS_Store` files in the parent directory.
-///
-/// # Errors
-/// Returns an error if the path cannot be moved to the system trash.
-pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let context = {
-        let mut context = trash::TrashContext::new();
-        context.set_delete_method(DeleteMethod::NsFileManager);
-        context
-    };
-    #[cfg(not(target_os = "macos"))]
-    let context = trash::TrashContext::new();
-
-    context.delete(path).map_err(std::io::Error::other)
-}
-
-/// Delete a file or directory, moving it to the system trash when possible.
-///
-/// For Windows network paths, uses direct deletion since trash does not work there.
-/// For local paths, moves the path to the system trash.
-///
-/// # Errors
-/// Returns an error if the path cannot be deleted or trashed.
-pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
-    if is_network_path(path) {
-        if std::fs::symlink_metadata(path)?.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        }
-    } else {
-        move_to_trash(path)
-    }
-}
-
 /// Create a semaphore for I/O-bound work.
 ///
 /// Uses `num_cpus * 2` permits, which allows enough concurrency for I/O-bound tasks
@@ -874,22 +151,6 @@ pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
 #[must_use]
 pub fn create_semaphore_for_io_bound() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(num_cpus::get_physical() * 2))
-}
-
-/// Byte multiplier for a case-insensitive decimal or binary size unit suffix.
-fn size_unit_multiplier(unit: &str) -> Result<u128> {
-    match unit.to_ascii_lowercase().as_str() {
-        "" | "b" => Ok(1),
-        "k" | "kb" => Ok(DECIMAL_KB),
-        "m" | "mb" => Ok(DECIMAL_MB),
-        "g" | "gb" => Ok(DECIMAL_GB),
-        "t" | "tb" => Ok(DECIMAL_TB),
-        "kib" => Ok(u128::from(KB)),
-        "mib" => Ok(u128::from(MB)),
-        "gib" => Ok(u128::from(GB)),
-        "tib" => Ok(u128::from(TB)),
-        _ => anyhow::bail!("Supported units: B, KB, MB, GB, TB, KiB, MiB, GiB, TiB"),
-    }
 }
 
 /// Read one answer from the reader and decide what it means.
@@ -908,51 +169,6 @@ fn read_confirmation(mut reader: impl io::BufRead, default: bool) -> std::io::Re
         Ok(default)
     } else {
         Ok(trimmed == "y" || trimmed == "yes")
-    }
-}
-
-/// The text in Unicode NFC, returned as is when it already is, which every ASCII name is.
-fn into_nfc(text: String) -> String {
-    if text.is_ascii() || unicode_normalization::is_nfc_quick(text.chars()) == unicode_normalization::IsNormalized::Yes
-    {
-        text
-    } else {
-        text.nfc().collect()
-    }
-}
-
-/// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
-///
-/// Existing paths with leading or trailing spaces are kept intact,
-/// and paths that are not valid UTF-8 are returned unchanged.
-fn trim_path(path: &Path) -> PathBuf {
-    if !path.as_os_str().is_empty() && path.exists() {
-        return path.to_path_buf();
-    }
-    path.to_str()
-        .map_or_else(|| path.to_path_buf(), |text| PathBuf::from(text.trim()))
-}
-
-/// Check that a path exists and return its absolute form.
-fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
-    if !filepath.exists() {
-        anyhow::bail!(
-            "Input path does not exist or is not accessible: '{}'",
-            filepath.display()
-        );
-    }
-
-    let absolute_input_path = dunce::canonicalize(&filepath)?;
-
-    // Canonicalize fails for network drives on Windows :(
-    if path_to_string(&absolute_input_path).starts_with(r"\\?") && !path_to_string(&filepath).starts_with(r"\\?") {
-        if filepath.is_absolute() {
-            Ok(filepath)
-        } else {
-            Ok(env::current_dir()?.join(filepath))
-        }
-    } else {
-        Ok(absolute_input_path)
     }
 }
 
@@ -2060,6 +1276,8 @@ mod trash_or_delete_tests {
 
 #[cfg(test)]
 mod additional_path_utility_tests {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
 

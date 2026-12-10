@@ -1,0 +1,485 @@
+//! Path resolution, normalization, filtering, unique naming, and trash helpers.
+//!
+//! Provides input and output path resolution, Unicode NFC name normalization,
+//! hidden and system directory checks, unique destination path generation,
+//! and system trash or direct deletion for local and network paths.
+
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
+use trash::macos::{DeleteMethod, TrashContextExtMacos};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::{TargetReservations, is_network_path, os_str_to_string, path_to_string};
+
+/// System directories that should be skipped when iterating files.
+const SYSTEM_DIRECTORIES: &[&str] = &[
+    // Windows
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    // macOS
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".Trashes",
+    // Linux
+    "lost+found",
+    // NAS
+    "#Recycle",
+    // Serato DJ library metadata
+    "_Serato_",
+];
+
+/// Append an extension to `PathBuf`, stripping any trailing path separators first.
+#[must_use]
+pub fn append_extension_to_path(path: &Path, extension: impl AsRef<OsStr>) -> PathBuf {
+    let normalized: PathBuf = if path.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        path.components().collect()
+    };
+    let mut os_string: OsString = normalized.into();
+    os_string.push(".");
+    os_string.push(extension);
+    os_string.into()
+}
+
+/// Get filename from Path with special characters retained instead of decomposed.
+///
+/// # Errors
+/// Returns an error if the file stem cannot be extracted from the path.
+pub fn get_normalized_file_name_and_extension(path: &Path) -> Result<(String, String)> {
+    let file_stem = os_str_to_string(path.file_stem().context("Failed to get file stem")?);
+    let file_extension = os_str_to_string(path.extension().unwrap_or_default());
+
+    // Rust uses Unicode NFD (Normalization Form Decomposed) by default,
+    // which converts special chars like "å" to "a\u{30a}",
+    // which then get printed as a regular "a".
+    // Use NFC (Normalization Form Composed)
+    // from unicode_normalization crate to retain the correct format and not cause issues later on.
+    // https://github.com/unicode-rs/unicode-normalization
+
+    Ok((into_nfc(file_stem), into_nfc(file_extension)))
+}
+
+/// Get the normalized directory name from a Path with special characters retained.
+///
+/// # Errors
+/// Returns an error if the directory name cannot be extracted from the path.
+pub fn get_normalized_dir_name(path: &Path) -> Result<String> {
+    let dir_name = os_str_to_string(path.file_name().context("Failed to get directory name")?);
+
+    Ok(into_nfc(dir_name))
+}
+
+/// Check if entry is a hidden file or directory (starts with '.')
+#[must_use]
+pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
+    let name_bytes = entry.file_name().as_encoded_bytes();
+    name_bytes.first() == Some(&b'.')
+}
+
+/// Check if entry is a hidden file or directory (starts with '.')
+#[cfg(feature = "async")]
+#[must_use]
+pub fn is_hidden_tokio(entry: &tokio::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name_bytes = name.as_encoded_bytes();
+    name_bytes.first() == Some(&b'.')
+}
+
+/// Check if a path is a hidden file or directory (name starts with '.')
+#[must_use]
+pub fn is_hidden_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().first() == Some(&b'.'))
+}
+
+/// Check if entry is a system directory that should be skipped.
+/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
+#[must_use]
+pub fn is_system_directory(entry: &walkdir::DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
+}
+
+/// Check if entry is a system directory that should be skipped.
+/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
+#[cfg(feature = "async")]
+#[must_use]
+pub fn is_system_directory_tokio(entry: &tokio::fs::DirEntry) -> bool {
+    if !entry.path().is_dir() {
+        return false;
+    }
+    let file_name = entry.file_name();
+    let name = file_name.to_string_lossy();
+    SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
+}
+
+/// Check if a path is a system directory that should be skipped.
+/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
+#[must_use]
+pub fn is_system_directory_path(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
+    })
+}
+
+/// Check if entry should be skipped (hidden or system directory).
+/// Combines `is_hidden` and `is_system_directory` checks.
+/// The walk root itself is never skipped, since the user asked for it explicitly.
+#[must_use]
+pub fn should_skip_entry(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0 && (is_hidden(entry) || is_system_directory(entry))
+}
+
+/// Check if a path should be skipped (hidden or system directory).
+/// Combines `is_hidden_path` and `is_system_directory_path` checks,
+/// for walkers that do not hand out a [`walkdir::DirEntry`].
+#[must_use]
+pub fn should_skip_path(path: &Path) -> bool {
+    is_hidden_path(path) || is_system_directory_path(path)
+}
+
+/// Check if directory is empty (contains no files or subdirectories).
+///
+/// Returns `false` when the path does not exist, is not a directory, or cannot be read.
+#[must_use]
+pub fn is_directory_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Insert a suffix before the file extension.
+///
+/// Takes a path and inserts the given suffix string between the file stem and the file extension.
+/// If the file has no extension, the suffix is appended to the end.
+///
+/// ```rust
+/// use std::path::Path;
+/// use cli_tools_common::insert_suffix_before_extension;
+///
+/// // Basic usage with extension
+/// let path = Path::new("video.1080p.mp4");
+/// let result = insert_suffix_before_extension(path, ".x265");
+/// assert_eq!(result.to_str().unwrap(), "video.1080p.x265.mp4");
+///
+/// // With directory path
+/// let path = Path::new("subdir/video.mp4");
+/// let result = insert_suffix_before_extension(path, ".converted");
+/// assert_eq!(result, Path::new("subdir/video.converted.mp4"));
+///
+/// // Without extension
+/// let path = Path::new("README");
+/// let result = insert_suffix_before_extension(path, ".backup");
+/// assert_eq!(result.to_str().unwrap(), "README.backup");
+/// ```
+#[must_use]
+pub fn insert_suffix_before_extension(path: &Path, suffix: &str) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut new_name = path.file_stem().map_or_default(OsStr::to_os_string);
+    new_name.push(suffix);
+    if let Some(extension) = path.extension()
+        && !extension.is_empty()
+    {
+        new_name.push(".");
+        new_name.push(extension);
+    }
+
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(new_name)
+    } else {
+        parent.join(new_name)
+    }
+}
+
+/// Resolves the provided input path to a directory or file to an absolute path.
+///
+/// If `path` is `None`, the current working directory is used.
+/// The function verifies that the provided path exists and is accessible,
+/// returning an error if it does not.
+/// ```rust
+/// use std::path::Path;
+/// use cli_tools_common::resolve_input_path;
+///
+/// let path = Path::new("src");
+/// let absolute_path = resolve_input_path(Some(path)).unwrap();
+/// ```
+/// # Errors
+/// Returns an error if:
+/// - The current working directory cannot be determined
+/// - The provided path does not exist or is not accessible
+/// - Path canonicalization fails
+#[inline]
+pub fn resolve_input_path(path: Option<&Path>) -> Result<PathBuf> {
+    match path.map(trim_path) {
+        Some(input_path) if !input_path.as_os_str().is_empty() => resolve_existing_path(input_path),
+        _ => resolve_existing_path(env::current_dir().context("Failed to get current working directory")?),
+    }
+}
+
+/// Resolves the provided input path to a directory or file to an absolute path.
+///
+/// If `path` is `None` or an empty string, the current working directory is used.
+/// The function verifies that the provided path exists and is accessible,
+/// returning an error if it does not.
+///
+/// ```rust
+/// use std::path::PathBuf;
+/// use cli_tools_common::resolve_input_path_str;
+///
+/// let path = Some("src");
+/// let absolute_path = resolve_input_path_str(path).unwrap();
+/// ```
+/// # Errors
+/// Returns an error if:
+/// - The current working directory cannot be determined
+/// - The provided path does not exist or is not accessible
+/// - Path canonicalization fails
+#[inline]
+pub fn resolve_input_path_str(path: Option<&str>) -> Result<PathBuf> {
+    resolve_input_path(path.map(Path::new))
+}
+
+/// Resolves a required input path to an absolute path.
+///
+/// Unlike `resolve_input_path`,
+/// this function does not fall back to the current working directory when the path is empty.
+/// It requires a valid, non-empty path.
+/// ```rust
+/// use std::path::Path;
+/// use cli_tools_common::resolve_required_input_path;
+///
+/// let path = Path::new("src");
+/// let absolute_path = resolve_required_input_path(path).unwrap();
+/// ```
+/// # Errors
+/// Returns an error if:
+/// - The provided path is empty
+/// - The path does not exist or is not accessible
+/// - Path canonicalization fails
+pub fn resolve_required_input_path(path: &Path) -> Result<PathBuf> {
+    let input_path = trim_path(path);
+
+    if input_path.as_os_str().is_empty() {
+        anyhow::bail!("Input path cannot be empty");
+    }
+
+    resolve_existing_path(input_path)
+}
+
+/// Resolves a required input path to an absolute path.
+///
+/// Unlike `resolve_input_path`,
+/// this function does not fall back to the current working directory when the path is empty.
+/// It requires a valid, non-empty path.
+/// ```rust
+/// use cli_tools_common::resolve_required_input_path_str;
+///
+/// let path = "src";
+/// let absolute_path = resolve_required_input_path_str(path).unwrap();
+/// ```
+/// # Errors
+/// Returns an error if:
+/// - The provided path is empty
+/// - The path does not exist or is not accessible
+/// - Path canonicalization fails
+pub fn resolve_required_input_path_str(path: &str) -> Result<PathBuf> {
+    resolve_required_input_path(Path::new(path))
+}
+
+/// Resolves the provided output path relative to an absolute input path.
+///
+/// If `path` is provided, it is used directly.
+/// If `path` is `None` or an empty string, and the absolute input path is a file,
+/// the parent directory of the input path is used.
+/// Otherwise, the input directory is used as the output path.
+/// # Errors
+/// Returns an error if the parent directory cannot be determined when the input path is a file.
+#[inline]
+pub fn resolve_output_path(path: Option<&str>, absolute_input_path: &Path) -> Result<PathBuf> {
+    let output_path = {
+        let path = path.unwrap_or_default().trim().to_string();
+        if path.is_empty() {
+            if absolute_input_path.is_file() {
+                absolute_input_path
+                    .parent()
+                    .context("Failed to get parent directory")?
+                    .to_path_buf()
+            } else {
+                absolute_input_path.to_path_buf()
+            }
+        } else {
+            dunce::simplified(Path::new(&path)).to_path_buf()
+        }
+    };
+    Ok(dunce::simplified(&output_path).to_path_buf())
+}
+
+/// Get a unique file path, adding a counter suffix if the file already exists.
+///
+/// Given a directory and filename components,
+/// this function returns a path that doesn't conflict with existing files.
+/// If the initial path exists,
+/// it appends an incrementing counter (`.1`, `.2`, etc.) before the extension until a unique path is found.
+///
+/// # Arguments
+///
+/// * `dir` - The directory where the file will be placed
+/// * `filename` - The complete filename including extension (e.g., "document.txt")
+/// * `stem` - The filename without extension (e.g., "document")
+/// * `extension` - The file extension without the leading dot (e.g., "txt"), or empty string if none
+///
+/// # Returns
+///
+/// A `PathBuf` that is guaranteed not to exist at the time of the call.
+///
+/// # Example
+///
+/// ```
+/// use std::path::Path;
+/// use cli_tools_common::get_unique_path;
+///
+/// let dir = Path::new("/tmp/output");
+/// let filename = "report.pdf";
+/// let stem = "report";
+/// let extension = "pdf";
+///
+/// // If "report.pdf" exists, returns "report.1.pdf"
+/// // If "report.1.pdf" also exists, returns "report.2.pdf", etc.
+/// let unique_path = get_unique_path(dir, filename, stem, extension);
+/// ```
+#[must_use]
+pub fn get_unique_path(dir: &Path, filename: &str, stem: &str, extension: &str) -> PathBuf {
+    get_unique_path_with_reservations(dir, filename, stem, extension, &TargetReservations::new())
+}
+
+/// Find a numbered destination that is free on disk and not already claimed in this batch.
+#[must_use]
+pub fn get_unique_path_with_reservations(
+    dir: &Path,
+    filename: &str,
+    stem: &str,
+    extension: &str,
+    reservations: &TargetReservations,
+) -> PathBuf {
+    get_unique_path_with_reservations_from(dir, filename, stem, extension, 1, reservations)
+}
+
+/// Find a numbered destination starting at `start_index` that is free on disk and not claimed in `reservations`.
+#[must_use]
+pub fn get_unique_path_with_reservations_from(
+    dir: &Path,
+    filename: &str,
+    stem: &str,
+    extension: &str,
+    start_index: u32,
+    reservations: &TargetReservations,
+) -> PathBuf {
+    let mut path = dir.join(filename);
+    let mut counter = start_index;
+    while std::fs::symlink_metadata(&path).is_ok() || reservations.contains(&path) {
+        let new_name = if extension.is_empty() {
+            format!("{stem}.{counter}")
+        } else {
+            format!("{stem}.{counter}.{extension}")
+        };
+        path = dir.join(new_name);
+        let Some(next) = counter.checked_add(1) else {
+            break;
+        };
+        counter = next;
+    }
+
+    path
+}
+
+/// Move a file or directory to the system trash.
+///
+/// On macOS, uses `NSFileManager` directly instead of scripting Finder,
+/// so trashing does not play Finder sounds, require Automation permission,
+/// or leave `.DS_Store` files in the parent directory.
+///
+/// # Errors
+/// Returns an error if the path cannot be moved to the system trash.
+pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut context = trash::TrashContext::new();
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context
+    };
+    #[cfg(not(target_os = "macos"))]
+    let context = trash::TrashContext::new();
+
+    context.delete(path).map_err(std::io::Error::other)
+}
+
+/// Delete a file or directory, moving it to the system trash when possible.
+///
+/// For Windows network paths, uses direct deletion since trash does not work there.
+/// For local paths, moves the path to the system trash.
+///
+/// # Errors
+/// Returns an error if the path cannot be deleted or trashed.
+pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
+    if is_network_path(path) {
+        if std::fs::symlink_metadata(path)?.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    } else {
+        move_to_trash(path)
+    }
+}
+
+/// The text in Unicode NFC, returned as is when it already is, which every ASCII name is.
+pub fn into_nfc(text: String) -> String {
+    if text.is_ascii() || unicode_normalization::is_nfc_quick(text.chars()) == unicode_normalization::IsNormalized::Yes
+    {
+        text
+    } else {
+        text.nfc().collect()
+    }
+}
+
+/// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
+///
+/// Existing paths with leading or trailing spaces are kept intact,
+/// and paths that are not valid UTF-8 are returned unchanged.
+fn trim_path(path: &Path) -> PathBuf {
+    if !path.as_os_str().is_empty() && path.exists() {
+        return path.to_path_buf();
+    }
+    path.to_str()
+        .map_or_else(|| path.to_path_buf(), |text| PathBuf::from(text.trim()))
+}
+
+/// Check that a path exists and return its absolute form.
+fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
+    if !filepath.exists() {
+        anyhow::bail!(
+            "Input path does not exist or is not accessible: '{}'",
+            filepath.display()
+        );
+    }
+
+    let absolute_input_path = dunce::canonicalize(&filepath)?;
+
+    // Canonicalize fails for network drives on Windows :(
+    if path_to_string(&absolute_input_path).starts_with(r"\\?") && !path_to_string(&filepath).starts_with(r"\\?") {
+        if filepath.is_absolute() {
+            Ok(filepath)
+        } else {
+            Ok(env::current_dir()?.join(filepath))
+        }
+    } else {
+        Ok(absolute_input_path)
+    }
+}
