@@ -8,20 +8,25 @@ use std::process::{Command, Output};
 
 use cli_tools_common::test_support::TempTree;
 
-/// A file with a private function before a public one.
-const MISPLACED: &str = "fn helper() {}\n\n/// Entry.\npub fn entry() {}\n";
+/// A documented file with a private function before a public one.
+const MISPLACED: &str = "//! Test module.\n\n/// Helper.\nfn helper() {}\n\n/// Entry.\npub fn entry() {}\n";
 
 /// The fixed form of `MISPLACED`.
-const FIXED: &str = "/// Entry.\npub fn entry() {}\n\nfn helper() {}\n";
+const FIXED: &str = "//! Test module.\n\n/// Entry.\npub fn entry() {}\n\n/// Helper.\nfn helper() {}\n";
 
-/// A file that is already in order.
-const ORDERED: &str = "pub fn entry() {}\n\nfn helper() {}\n";
+/// A documented file that is already in order.
+const ORDERED: &str = "//! Test module.\n\n/// Entry.\npub fn entry() {}\n\n/// Helper.\nfn helper() {}\n";
 
 /// Run the binary in `directory` with the given arguments and color disabled.
 fn run(directory: &Path, arguments: &[&str]) -> Output {
+    run_with_config(directory, "", arguments)
+}
+
+/// Run the binary in `directory` with `config_path` set in `CLI_TOOLS_CONFIG` and color disabled.
+fn run_with_config(directory: &Path, config_path: &str, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rsorder"))
         .current_dir(directory)
-        .env("CLI_TOOLS_CONFIG", "")
+        .env("CLI_TOOLS_CONFIG", config_path)
         .env("NO_COLOR", "1")
         .args(arguments)
         .output()
@@ -65,7 +70,7 @@ mod test_check_mode {
         let text = stdout(&output);
         assert!(
             text.contains(
-                "src/lib.rs:3: `fn entry` (public function) should come before `fn helper` (private function)"
+                "src/lib.rs:6: `fn entry` (public function) should come before `fn helper` (private function)"
             ),
             "{text}"
         );
@@ -90,7 +95,7 @@ mod test_check_mode {
         tree.file_with(".hidden/lib.rs", MISPLACED);
         tree.file_with("notes/README.md", "fn helper() {}\npub fn entry() {}\n");
         let text = stdout(&run(tree.path(), &[]));
-        assert!(text.contains("crates/tool/src/deep/nested/mod.rs:3:"), "{text}");
+        assert!(text.contains("crates/tool/src/deep/nested/mod.rs:6:"), "{text}");
         assert!(!text.contains("generated.rs"), "{text}");
         assert!(!text.contains(".hidden"), "{text}");
         assert!(text.contains("Checked 1 file,"), "{text}");
@@ -115,7 +120,7 @@ mod test_check_mode {
         tree.file_with("Cargo.toml", "[package]\n");
         let output = run(tree.path(), &["src/lib.rs", "Cargo.toml"]);
         let text = stdout(&output);
-        assert!(text.contains("src/lib.rs:3:"), "{text}");
+        assert!(text.contains("src/lib.rs:6:"), "{text}");
         assert!(!text.contains("other.rs"), "{text}");
         assert!(
             stderr(&output).contains("Skipping a file that is not Rust"),
@@ -141,7 +146,7 @@ mod test_check_mode {
         let output = run(tree.path(), &["-q"]);
         assert_eq!(output.status.code(), Some(1));
         let text = stdout(&output);
-        assert!(text.contains("src/lib.rs:3:"), "{text}");
+        assert!(text.contains("src/lib.rs:6:"), "{text}");
         assert!(!text.contains("Checked"), "{text}");
     }
 
@@ -296,5 +301,129 @@ mod test_fix_mode {
 
         let after = compile();
         assert!(after.status.success(), "{}", stderr(&after));
+    }
+}
+
+#[cfg(test)]
+mod test_warnings {
+    use super::*;
+
+    /// A file with no order violations but missing module and item docstrings and a nested test module.
+    const WARNED: &str = concat!(
+        "pub fn entry() {}\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "mod test_suite {\n",
+        "    mod nested {}\n",
+        "}\n",
+    );
+
+    #[test]
+    fn default_mode_reports_warnings_and_exits_with_zero() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", WARNED);
+        let output = run(tree.path(), &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains("src/lib.rs:1: warning: missing module-level `//!` documentation"),
+            "{text}"
+        );
+        assert!(
+            text.contains("src/lib.rs:1: warning: missing docstring on `fn entry`"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "src/lib.rs:5: warning: nested module `mod nested` inside `#[cfg(test)]` module `test_suite`"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Checked 1 file, found 3 warnings in 1 file"), "{text}");
+    }
+
+    #[test]
+    fn deny_warnings_exits_with_one_and_prints_under_quiet() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", WARNED);
+
+        let denied = run(tree.path(), &["-D"]);
+        assert_eq!(denied.status.code(), Some(1), "{}", stderr(&denied));
+        assert!(
+            stdout(&denied).contains("warning: missing module-level"),
+            "{}",
+            stdout(&denied)
+        );
+
+        let quiet_denied = run(tree.path(), &["-q", "-D"]);
+        assert_eq!(quiet_denied.status.code(), Some(1), "{}", stderr(&quiet_denied));
+        let text = stdout(&quiet_denied);
+        assert!(text.contains("warning: missing module-level"), "{text}");
+        assert!(!text.contains("Checked"), "{text}");
+    }
+
+    #[test]
+    fn quiet_and_fix_hide_non_failing_warnings() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", WARNED);
+
+        let quiet = run(tree.path(), &["-q"]);
+        assert_eq!(quiet.status.code(), Some(0), "{}", stderr(&quiet));
+        assert!(quiet.stdout.is_empty(), "{}", stdout(&quiet));
+
+        let fix = run(tree.path(), &["-f"]);
+        assert_eq!(fix.status.code(), Some(0), "{}", stderr(&fix));
+        assert!(!stdout(&fix).contains("warning:"), "{}", stdout(&fix));
+    }
+
+    #[test]
+    fn max_lines_no_docs_and_no_warnings_flags_control_checks() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", WARNED);
+
+        let no_docs = run(tree.path(), &["--no-docs", "--max-lines", "1"]);
+        assert_eq!(no_docs.status.code(), Some(0), "{}", stderr(&no_docs));
+        let text = stdout(&no_docs);
+        assert!(!text.contains("missing module-level"), "{text}");
+        assert!(!text.contains("missing docstring"), "{text}");
+        assert!(text.contains("nested module `mod nested`"), "{text}");
+
+        let zero_limit = run(tree.path(), &["--no-docs", "--max-lines", "0"]);
+        let zero_text = stdout(&zero_limit);
+        assert!(!zero_text.contains("non-test lines"), "{zero_text}");
+        assert!(zero_text.contains("nested module `mod nested`"), "{zero_text}");
+
+        let muted = run(tree.path(), &["-W"]);
+        assert_eq!(muted.status.code(), Some(0), "{}", stderr(&muted));
+        assert!(
+            stdout(&muted).contains("Checked 1 file, no issues found"),
+            "{}",
+            stdout(&muted)
+        );
+    }
+
+    #[test]
+    fn user_config_controls_warning_options() {
+        let tree = TempTree::new();
+        tree.file_with("src/lib.rs", WARNED);
+        let config_file = tree.file_with(
+            "config.toml",
+            "[rsorder]\nno_docs = true\ndeny_warnings = true\nmax_lines = 1\n",
+        );
+        let config_path = config_file.to_string_lossy().into_owned();
+
+        let output = run_with_config(tree.path(), &config_path, &[]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(!text.contains("missing docstring"), "{text}");
+        assert!(text.contains("nested module `mod nested`"), "{text}");
+
+        let overridden = run_with_config(tree.path(), &config_path, &["-W"]);
+        assert_eq!(overridden.status.code(), Some(0), "{}", stderr(&overridden));
+        assert!(
+            stdout(&overridden).contains("Checked 1 file, no issues found"),
+            "{}",
+            stdout(&overridden)
+        );
     }
 }
