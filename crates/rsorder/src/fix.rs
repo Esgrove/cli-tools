@@ -11,7 +11,7 @@
 use anyhow::{Result, bail};
 
 use crate::layout::{Placement, Region, SortKey, Unit};
-use crate::rank::{is_test_module, item_invokes_macro, unexported_macro_rules_name};
+use crate::rank::{is_test_module, item_references_macro, unexported_macro_rules_name};
 use crate::source::slice;
 
 /// Text of one unit, ready to be placed in a new order.
@@ -267,9 +267,9 @@ fn verify_macro_order(items: &[syn::Item]) -> Result<()> {
                 .get(..macro_index)
                 .unwrap_or_default()
                 .iter()
-                .any(|earlier| item_invokes_macro(earlier, &name))
+                .any(|earlier| item_references_macro(earlier, &name))
         {
-            bail!("the reordered text places `macro_rules! {name}` after an item that invokes `{name}!`");
+            bail!("the reordered text places `macro_rules! {name}` after an item that references `{name}`");
         }
         if let syn::Item::Mod(module) = item
             && let Some((_, nested_items)) = &module.content
@@ -652,5 +652,60 @@ mod test_fix_mutation_gaps {
         let fixed_triple = fix_source(with_triple).unwrap().unwrap();
         // `pub fn second` had two blank lines before it and keeps them after moving ahead of `fn helper`.
         assert!(fixed_triple.contains("pub fn first() {}\n\n\npub fn second() {}"));
+    }
+
+    #[test]
+    fn macro_reexports_keep_local_macro_rules_as_a_barrier_and_still_compile() {
+        fn compiles_with_rustc(source: &str) -> bool {
+            let tree = cli_tools_common::test_support::TempTree::new();
+            let input = tree.file_with("lib.rs", source);
+            let output = tree.join("lib.rmeta");
+            std::process::Command::new("rustc")
+                .args(["--edition=2024", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&output)
+                .arg(&input)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        }
+
+        let code = concat!(
+            "fn helper() {}\n\n",
+            "macro_rules! make {\n    () => {\n        1\n    };\n}\n\n",
+            "pub(crate) use make as make_number;\n\n",
+            "fn use_alias() -> i32 {\n    helper();\n    make_number!()\n}\n\n",
+            "pub fn exported() -> i32 {\n    use_alias()\n}\n",
+        );
+        assert!(compiles_with_rustc(code), "original snippet must compile");
+
+        let fixed = fix_source(code).unwrap().expect("unrelated public fn should reorder");
+        assert!(
+            compiles_with_rustc(&fixed),
+            "reordered snippet must still compile:\n{fixed}"
+        );
+        assert_eq!(
+            fixed,
+            concat!(
+                "fn helper() {}\n\n",
+                "macro_rules! make {\n    () => {\n        1\n    };\n}\n\n",
+                "pub(crate) use make as make_number;\n\n",
+                "pub fn exported() -> i32 {\n    use_alias()\n}\n\n",
+                "fn use_alias() -> i32 {\n    helper();\n    make_number!()\n}\n",
+            )
+        );
+        assert_eq!(check_source(&fixed).unwrap(), Vec::new());
+        assert_eq!(fix_source(&fixed).unwrap(), None);
+
+        let grouped = concat!(
+            "fn helper() {}\n\n",
+            "macro_rules! first {\n    () => {\n        1\n    };\n}\n\n",
+            "macro_rules! second {\n    () => {\n        2\n    };\n}\n\n",
+            "pub(crate) use {first as first_num, second as second_num};\n\n",
+            "fn caller() -> i32 {\n    helper();\n    first_num!() + second_num!()\n}\n",
+        );
+        assert!(compiles_with_rustc(grouped), "grouped original snippet must compile");
+        assert_eq!(check_source(grouped).unwrap(), Vec::new());
+        assert_eq!(fix_source(grouped).unwrap(), None);
     }
 }
