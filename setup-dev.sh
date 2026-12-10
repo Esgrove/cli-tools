@@ -29,20 +29,26 @@ OPTIONS: All options are optional
 "
 
 # Cargo packages for the checks, the tests, coverage, fuzzing, mutation testing,
-# and the cargo upgrade of the xtask update group.
+# assembly inspection, and the cargo upgrade of the xtask update group.
+# samply only supports recording on macOS among our development platforms.
 CARGO_PACKAGES=(
     cargo-edit
     cargo-fuzz
     cargo-llvm-cov
     cargo-mutants
     cargo-nextest
+    cargo-show-asm
 )
+if [ "$BASH_PLATFORM" = "mac" ]; then
+    CARGO_PACKAGES+=(samply)
+fi
 
 # Homebrew formulae, each providing a command of the same name.
 # ffmpeg also provides the ffprobe that the video tools use.
 BREW_PACKAGES=(
     bun
     ffmpeg
+    hyperfine
     jq
     prek
     shellcheck
@@ -82,7 +88,7 @@ install_rust_components() {
     run_command rustup toolchain install nightly --profile minimal
 }
 
-# Install or upgrade the cargo packages, and slb from this repository for checking semantic line breaks.
+# Install or upgrade the cargo packages.
 install_cargo_packages() {
     print_magenta "Installing cargo packages..."
     local package
@@ -90,6 +96,9 @@ install_cargo_packages() {
         run_command cargo install --locked "$package"
     done
     run_command cargo install --locked --path "$REPO_ROOT/crates/slb"
+    if [ "$BASH_PLATFORM" = "mac" ]; then
+        run_command samply setup -y
+    fi
 }
 
 # Install the missing Homebrew packages on macOS, or list the missing tools on other platforms.
