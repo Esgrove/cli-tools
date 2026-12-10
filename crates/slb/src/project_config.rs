@@ -5,7 +5,9 @@
 //! and returns the first line length limit that applies to the file.
 //! Results are cached per directory and file kind.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -43,8 +45,37 @@ pub struct WidthSource {
 /// Resolves and caches project line widths per directory and file kind.
 #[derive(Debug, Default)]
 pub struct WidthResolver {
-    /// Cached results keyed by directory and file kind.
-    cache: HashMap<(PathBuf, FileKind), Option<WidthSource>>,
+    /// Cached `.editorconfig` parses and tool-specific width lookups keyed by directory.
+    directories: HashMap<PathBuf, DirectoryCache>,
+}
+
+/// Cached configuration state for one directory.
+#[derive(Debug)]
+struct DirectoryCache {
+    /// Parsed `.editorconfig` in this directory, if present.
+    editorconfig: Option<ParsedEditorConfig>,
+    /// Tool-specific width lookups already evaluated for this directory.
+    tool_widths: Vec<(FileKind, Option<WidthSource>)>,
+}
+
+/// Parsed `.editorconfig` file with precompiled `max_line_length` section matchers.
+#[derive(Debug)]
+struct ParsedEditorConfig {
+    /// Path to the `.editorconfig` file.
+    path: PathBuf,
+    /// Whether this file declares `root = true`.
+    is_root: bool,
+    /// Sections that define `max_line_length`, in source order.
+    sections: Vec<EditorConfigSection>,
+}
+
+/// One `.editorconfig` section that specifies a `max_line_length` value.
+#[derive(Debug)]
+struct EditorConfigSection {
+    /// Compiled glob matcher for the section header.
+    matcher: SectionMatcher,
+    /// Effective `max_line_length` setting declared by this section.
+    setting: EditorConfigSetting,
 }
 
 /// Outcome of checking one `.editorconfig` file for a matching `max_line_length` setting.
@@ -57,6 +88,33 @@ enum EditorConfigWidth {
     Unset,
 }
 
+/// Effective `max_line_length` value inside one `.editorconfig` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorConfigSetting {
+    /// A positive numeric line length.
+    Width(usize),
+    /// `max_line_length = off`.
+    Off,
+}
+
+/// Precompiled matcher for an `.editorconfig` section header.
+#[derive(Debug)]
+enum SectionMatcher {
+    /// Wildcard `[*]` matching every file name.
+    Any,
+    /// Plain file name suffix such as `[*.rs]`.
+    Suffix(String),
+    /// Plain exact file name such as `[README.md]`.
+    ExactName(String),
+    /// Compiled regular expression for complex or path-qualified globs.
+    Glob {
+        /// Compiled regular expression for the glob.
+        regex: Regex,
+        /// Whether to match against the slash-normalized path relative to the `.editorconfig` directory.
+        match_relative_path: bool,
+    },
+}
+
 impl WidthResolver {
     /// Create an empty resolver.
     #[must_use]
@@ -64,24 +122,185 @@ impl WidthResolver {
         Self::default()
     }
 
-    /// Width for the given file, using the cache when seen before.
+    /// Width for the given file, reusing cached directory configs when seen before.
     ///
-    /// Directories that inherit an `.editorconfig` cache per file so filename globs
-    /// such as `[README.md]` vs `[*.md]` resolve independently.
+    /// Parsed `.editorconfig` files and their compiled section matchers are cached per directory,
+    /// so filename globs such as `[README.md]` vs `[*.md]` resolve independently without re-reading disk
+    /// or recompiling regular expressions.
     pub fn resolve(&mut self, file: &Path, kind: FileKind) -> Option<WidthSource> {
         let resolved_file = resolve_against_current_dir(file);
-        let key_path = if has_editorconfig_ancestor(&resolved_file) {
-            resolved_file.as_ref().to_path_buf()
-        } else {
-            resolved_file.parent().map_or_else(PathBuf::new, Path::to_path_buf)
-        };
-        let key = (key_path, kind);
-        if let Some(cached) = self.cache.get(&key) {
+        let start = resolved_file.parent()?;
+        let mut editorconfig_off = false;
+        for directory in start.ancestors() {
+            if !self.directories.contains_key(directory) {
+                let cache = DirectoryCache {
+                    editorconfig: ParsedEditorConfig::load(directory),
+                    tool_widths: Vec::new(),
+                };
+                self.directories.insert(directory.to_path_buf(), cache);
+            }
+            let Some(entry) = self.directories.get_mut(directory) else {
+                continue;
+            };
+            let is_root = if let Some(parsed) = &entry.editorconfig {
+                if !editorconfig_off {
+                    match parsed.width_for(directory, &resolved_file) {
+                        EditorConfigWidth::Width(source) => return Some(source),
+                        EditorConfigWidth::Off => editorconfig_off = true,
+                        EditorConfigWidth::Unset => {}
+                    }
+                }
+                parsed.is_root
+            } else {
+                false
+            };
+            if let Some(specific) = entry.tool_width(directory, kind) {
+                return Some(specific);
+            }
+            if is_root {
+                break;
+            }
+        }
+        None
+    }
+}
+
+impl DirectoryCache {
+    /// Return the cached tool-specific width for `kind` in `directory`, probing disk on a miss.
+    fn tool_width(&mut self, directory: &Path, kind: FileKind) -> Option<WidthSource> {
+        if !has_tool_config(kind) {
+            return None;
+        }
+        if let Some((_, cached)) = self.tool_widths.iter().find(|(cached_kind, _)| *cached_kind == kind) {
             return cached.clone();
         }
-        let result = discover_width(&resolved_file, kind);
-        self.cache.insert(key, result.clone());
-        result
+        let width = tool_width_for_kind(directory, kind);
+        self.tool_widths.push((kind, width.clone()));
+        width
+    }
+}
+
+impl ParsedEditorConfig {
+    /// Read and parse `.editorconfig` in `directory`, returning `None` when absent or unreadable.
+    fn load(directory: &Path) -> Option<Self> {
+        let path = directory.join(".editorconfig");
+        let content = fs::read_to_string(&path).ok()?;
+        Some(Self::parse(path, &content))
+    }
+
+    /// Parse the contents of an `.editorconfig` file and precompile only sections with `max_line_length`.
+    fn parse(path: PathBuf, content: &str) -> Self {
+        let mut is_root = false;
+        let mut sections = Vec::new();
+        let mut current_glob: Option<&str> = None;
+        let mut current_setting: Option<EditorConfigSetting> = None;
+
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
+            }
+            if let Some(section) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+                flush_editorconfig_section(current_glob, current_setting, &mut sections);
+                current_glob = Some(section);
+                current_setting = None;
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if key.eq_ignore_ascii_case("root") && value.eq_ignore_ascii_case("true") {
+                is_root = true;
+            }
+            if current_glob.is_some() && key.eq_ignore_ascii_case("max_line_length") {
+                if value.eq_ignore_ascii_case("off") {
+                    current_setting = Some(EditorConfigSetting::Off);
+                } else if let Ok(parsed) = value.parse::<usize>()
+                    && parsed > 0
+                {
+                    current_setting = Some(EditorConfigSetting::Width(parsed));
+                }
+            }
+        }
+        flush_editorconfig_section(current_glob, current_setting, &mut sections);
+
+        Self {
+            path,
+            is_root,
+            sections,
+        }
+    }
+
+    /// Evaluate the effective `max_line_length` setting for `file` under `directory`.
+    fn width_for(&self, directory: &Path, file: &Path) -> EditorConfigWidth {
+        if self.sections.is_empty() {
+            return EditorConfigWidth::Unset;
+        }
+        let file_name = file.file_name().map_or(Cow::Borrowed(""), OsStr::to_string_lossy);
+        let mut relative_cache: Option<Cow<'_, str>> = None;
+
+        // Later matching sections override earlier ones, so scanning in reverse finds the winner first.
+        for section in self.sections.iter().rev() {
+            let matched = match &section.matcher {
+                SectionMatcher::Any => true,
+                SectionMatcher::Suffix(suffix) => file_name.ends_with(suffix.as_str()),
+                SectionMatcher::ExactName(exact) => file_name == exact.as_str(),
+                SectionMatcher::Glob {
+                    regex,
+                    match_relative_path: false,
+                } => regex.is_match(&file_name),
+                SectionMatcher::Glob {
+                    regex,
+                    match_relative_path: true,
+                } => {
+                    let relative = relative_cache.get_or_insert_with(|| relative_posix_path(directory, file));
+                    regex.is_match(relative)
+                }
+            };
+            if matched {
+                return match section.setting {
+                    EditorConfigSetting::Width(width) => EditorConfigWidth::Width(WidthSource {
+                        width,
+                        file: self.path.clone(),
+                        key: "max_line_length".to_string(),
+                    }),
+                    EditorConfigSetting::Off => EditorConfigWidth::Off,
+                };
+            }
+        }
+        EditorConfigWidth::Unset
+    }
+}
+
+impl SectionMatcher {
+    /// Compile an `.editorconfig` section glob into a reusable matcher.
+    fn compile(glob: &str) -> Option<Self> {
+        let glob = glob.trim();
+        if glob.contains('/') {
+            let trimmed = glob.strip_prefix('/').unwrap_or(glob);
+            return glob_to_regex(trimmed).map(|regex| Self::Glob {
+                regex,
+                match_relative_path: true,
+            });
+        }
+        if glob == "*" {
+            return Some(Self::Any);
+        }
+        if let Some(suffix) = glob.strip_prefix('*')
+            && !suffix.is_empty()
+            && is_plain_glob_literal(suffix)
+        {
+            return Some(Self::Suffix(suffix.to_string()));
+        }
+        if is_plain_glob_literal(glob) {
+            return Some(Self::ExactName(glob.to_string()));
+        }
+        glob_to_regex(glob).map(|regex| Self::Glob {
+            regex,
+            match_relative_path: false,
+        })
     }
 }
 
@@ -100,14 +319,7 @@ pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
                 EditorConfigWidth::Unset => {}
             }
         }
-        let specific = match kind {
-            FileKind::Rust => rustfmt_width(directory),
-            FileKind::Python => pyproject_width(directory).or_else(|| flake8_width(directory)),
-            FileKind::JavaScript | FileKind::Jsx => prettier_width(directory),
-            FileKind::Markdown => markdownlint_width(directory).or_else(|| prettier_width(directory)),
-            FileKind::CLike | FileKind::CSharp => clang_format_width(directory),
-            _ => None,
-        };
+        let specific = tool_width_for_kind(directory, kind);
         if specific.is_some() {
             return specific;
         }
@@ -119,96 +331,82 @@ pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
 }
 
 /// Resolve a relative file path against the current working directory.
-fn resolve_against_current_dir(file: &Path) -> std::borrow::Cow<'_, Path> {
+fn resolve_against_current_dir(file: &Path) -> Cow<'_, Path> {
     if file.is_absolute() {
-        std::borrow::Cow::Borrowed(file)
+        Cow::Borrowed(file)
     } else if let Ok(current_dir) = std::env::current_dir() {
-        std::borrow::Cow::Owned(current_dir.join(file))
+        Cow::Owned(current_dir.join(file))
     } else {
-        std::borrow::Cow::Borrowed(file)
+        Cow::Borrowed(file)
     }
 }
 
-/// Whether `file` or any of its ancestor directories contains an `.editorconfig` file.
-fn has_editorconfig_ancestor(file: &Path) -> bool {
-    file.parent().is_some_and(|start| {
-        start
-            .ancestors()
-            .any(|directory| directory.join(".editorconfig").is_file())
-    })
+/// Whether `kind` has any tool-specific configuration files checked alongside `.editorconfig`.
+const fn has_tool_config(kind: FileKind) -> bool {
+    matches!(
+        kind,
+        FileKind::Rust
+            | FileKind::Python
+            | FileKind::JavaScript
+            | FileKind::Jsx
+            | FileKind::Markdown
+            | FileKind::CLike
+            | FileKind::CSharp
+    )
+}
+
+/// Check tool-specific configuration files in `directory` for `kind`.
+fn tool_width_for_kind(directory: &Path, kind: FileKind) -> Option<WidthSource> {
+    match kind {
+        FileKind::Rust => rustfmt_width(directory),
+        FileKind::Python => pyproject_width(directory).or_else(|| flake8_width(directory)),
+        FileKind::JavaScript | FileKind::Jsx => prettier_width(directory),
+        FileKind::Markdown => markdownlint_width(directory).or_else(|| prettier_width(directory)),
+        FileKind::CLike | FileKind::CSharp => clang_format_width(directory),
+        _ => None,
+    }
+}
+
+/// Compile and append the completed `.editorconfig` section when it sets `max_line_length`.
+fn flush_editorconfig_section(
+    glob: Option<&str>,
+    setting: Option<EditorConfigSetting>,
+    sections: &mut Vec<EditorConfigSection>,
+) {
+    if let (Some(glob), Some(setting)) = (glob, setting)
+        && let Some(matcher) = SectionMatcher::compile(glob)
+    {
+        sections.push(EditorConfigSection { matcher, setting });
+    }
+}
+
+/// Return whether `text` contains no editorconfig glob metacharacters or path separators.
+fn is_plain_glob_literal(text: &str) -> bool {
+    !text
+        .bytes()
+        .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\' | b'/'))
+}
+
+/// Return `file` relative to `directory` with forward slashes.
+fn relative_posix_path<'a>(directory: &Path, file: &'a Path) -> Cow<'a, str> {
+    let Ok(relative) = file.strip_prefix(directory) else {
+        return Cow::Borrowed("");
+    };
+    match relative.to_string_lossy() {
+        Cow::Borrowed(text) if !text.contains('\\') => Cow::Borrowed(text),
+        Cow::Borrowed(text) => Cow::Owned(text.replace('\\', "/")),
+        Cow::Owned(text) if !text.contains('\\') => Cow::Owned(text),
+        Cow::Owned(text) => Cow::Owned(text.replace('\\', "/")),
+    }
 }
 
 /// Width from an `.editorconfig` in the directory, and whether that file declares itself the root.
 fn editorconfig_width(directory: &Path, file: &Path) -> (EditorConfigWidth, bool) {
-    let path = directory.join(".editorconfig");
-    let Ok(content) = fs::read_to_string(&path) else {
+    let Some(parsed) = ParsedEditorConfig::load(directory) else {
         return (EditorConfigWidth::Unset, false);
     };
-    let relative = file
-        .strip_prefix(directory)
-        .ok()
-        .map_or_default(|relative| relative.to_string_lossy().replace('\\', "/"));
-    let file_name = file
-        .file_name()
-        .map_or_default(|name| name.to_string_lossy().into_owned());
-
-    let mut is_root = false;
-    let mut current_matches = false;
-    let mut width: Option<usize> = None;
-    let mut found_off = false;
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        if let Some(section) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-            current_matches = glob_matches(section, &relative, &file_name);
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if key == "root" && value.eq_ignore_ascii_case("true") {
-            is_root = true;
-        }
-        if current_matches && key == "max_line_length" {
-            if value.eq_ignore_ascii_case("off") {
-                found_off = true;
-                width = None;
-            } else if let Ok(parsed) = value.parse::<usize>()
-                && parsed > 0
-            {
-                found_off = false;
-                width = Some(parsed);
-            }
-        }
-    }
-    let fallback = if found_off {
-        EditorConfigWidth::Off
-    } else {
-        EditorConfigWidth::Unset
-    };
-    let result = width.map_or(fallback, |width| {
-        EditorConfigWidth::Width(WidthSource {
-            width,
-            file: path,
-            key: "max_line_length".to_string(),
-        })
-    });
-    (result, is_root)
-}
-
-/// Whether an editorconfig section glob matches the file.
-fn glob_matches(glob: &str, relative_path: &str, file_name: &str) -> bool {
-    let glob = glob.trim();
-    if glob.contains('/') {
-        let trimmed = glob.strip_prefix('/').unwrap_or(glob);
-        glob_to_regex(trimmed).is_some_and(|regex| regex.is_match(relative_path))
-    } else {
-        glob_to_regex(glob).is_some_and(|regex| regex.is_match(file_name))
-    }
+    let width = parsed.width_for(directory, file);
+    (width, parsed.is_root)
 }
 
 /// Width from `rustfmt.toml` or `.rustfmt.toml`.
@@ -948,6 +1146,64 @@ mod test_width_resolver {
             resolver.resolve(&readme_md, FileKind::Markdown).map(|s| s.width),
             Some(120)
         );
+    }
+
+    #[test]
+    fn width_resolver_matches_discover_width_across_nested_configs_and_globs() {
+        let root = temp_root();
+        write_file(
+            root.path(),
+            ".editorconfig",
+            concat!(
+                "root = true\n",
+                "[*]\n",
+                "indent_style = space\n",
+                "max_line_length = 100\n",
+                "[*.{md,markdown}]\n",
+                "max_line_length = 80\n",
+                "[README.md]\n",
+                "max_line_length = 120\n",
+                "[src/**/*.rs]\n",
+                "max_line_length = 110\n",
+                "[*.sh]\n",
+                "indent_size = 2\n",
+            ),
+        );
+        write_file(
+            root.path(),
+            "sub/.editorconfig",
+            "[*.md]\nmax_line_length = off\n[*.rs]\nmax_line_length = 0\n",
+        );
+        write_file(root.path(), "sub/rustfmt.toml", "max_width = 96\n");
+        write_file(root.path(), "isolated/.editorconfig", "root = true\n");
+
+        let cases = [
+            (file_path(root.path(), "README.md"), FileKind::Markdown),
+            (file_path(root.path(), "NOTES.md"), FileKind::Markdown),
+            (file_path(root.path(), "src/nested/lib.rs"), FileKind::Rust),
+            (file_path(root.path(), "bin/tool.rs"), FileKind::Rust),
+            (file_path(root.path(), "run.sh"), FileKind::Shell),
+            (file_path(root.path(), "sub/doc.md"), FileKind::Markdown),
+            (file_path(root.path(), "sub/lib.rs"), FileKind::Rust),
+            (file_path(root.path(), "isolated/main.rs"), FileKind::Rust),
+        ];
+
+        let mut resolver = WidthResolver::new();
+        for (path, kind) in &cases {
+            assert_eq!(
+                resolver.resolve(path, *kind),
+                discover_width(path, *kind),
+                "mismatch for {path:?} ({kind:?})"
+            );
+        }
+        // Second pass exercises full warm cache hits.
+        for (path, kind) in &cases {
+            assert_eq!(
+                resolver.resolve(path, *kind),
+                discover_width(path, *kind),
+                "warm cache mismatch for {path:?} ({kind:?})"
+            );
+        }
     }
 }
 
