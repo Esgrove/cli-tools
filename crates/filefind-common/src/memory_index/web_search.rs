@@ -394,10 +394,7 @@ impl MemoryIndex {
         };
 
         let ordering = match sort_by {
-            WebSortField::Name => self
-                .lower_name_str(left)
-                .cmp(self.lower_name_str(right))
-                .then_with(|| self.lower_full_path_str(left).cmp(self.lower_full_path_str(right))),
+            WebSortField::Name => self.lower_name_str(left).cmp(self.lower_name_str(right)),
             WebSortField::Size => left
                 .size
                 .cmp(&right.size)
@@ -414,7 +411,10 @@ impl MemoryIndex {
                     .cmp(right_ext)
                     .then_with(|| self.lower_name_str(left).cmp(self.lower_name_str(right)))
             }
-        };
+        }
+        .then_with(|| self.lower_full_path_str(left).cmp(self.lower_full_path_str(right)))
+        .then_with(|| self.full_path_str(left).cmp(self.full_path_str(right)))
+        .then_with(|| left_slot.cmp(&right_slot));
 
         match sort_dir {
             WebSortDirection::Asc => ordering,
@@ -673,5 +673,73 @@ mod test_memory_index_web_search {
         assert!(path_has_prefix_boundary(r"c:\media\a.mkv", "c:/"));
         assert!(path_has_prefix_boundary(r"c:\media", r"c:\media"));
         assert!(!path_has_prefix_boundary(r"c:\media2\a.mkv", r"c:\media"));
+    }
+
+    #[test]
+    fn paginated_search_partitions_equal_keys_in_total_order_without_gaps_or_duplicates() {
+        let mut db = crate::Database::open_in_memory().unwrap();
+        let volume_id = db
+            .upsert_volume(&IndexedVolume::new("UNIX".into(), "/".into(), VolumeType::Local))
+            .unwrap();
+
+        let mut entries = Vec::with_capacity(252);
+        for index in 0..250_usize {
+            let mut entry = FileEntry::new(
+                volume_id,
+                "cover.jpg".to_string(),
+                format!("/r/dir_{index:03}/cover.jpg"),
+                false,
+            );
+            entry.size = 4_096;
+            entries.push(entry);
+        }
+        // Also include paths differing only by case.
+        for path in ["/r/Case/cover.jpg", "/r/case/cover.jpg"] {
+            let mut entry = FileEntry::new(volume_id, "cover.jpg".to_string(), path.to_string(), false);
+            entry.size = 4_096;
+            entries.push(entry);
+        }
+        db.insert_files_batch(&entries).unwrap();
+        let index = MemoryIndex::load_from_database(&db).unwrap();
+
+        for sort_by in [
+            WebSortField::Name,
+            WebSortField::Size,
+            WebSortField::Modified,
+            WebSortField::Path,
+            WebSortField::Extension,
+        ] {
+            for sort_dir in [WebSortDirection::Asc, WebSortDirection::Desc] {
+                let full = index
+                    .search_filtered(&WebSearchFilter {
+                        sort_by,
+                        sort_dir,
+                        page: 0,
+                        page_size: 300,
+                        ..WebSearchFilter::default()
+                    })
+                    .unwrap();
+                assert_eq!(full.entries.len(), 252);
+                let full_paths: Vec<String> = full.entries.into_iter().map(|entry| entry.full_path).collect();
+
+                let mut paged_paths = Vec::with_capacity(252);
+                for page in 0..6 {
+                    let result = index
+                        .search_filtered(&WebSearchFilter {
+                            sort_by,
+                            sort_dir,
+                            page,
+                            page_size: 50,
+                            ..WebSearchFilter::default()
+                        })
+                        .unwrap();
+                    paged_paths.extend(result.entries.into_iter().map(|entry| entry.full_path));
+                }
+                assert_eq!(
+                    paged_paths, full_paths,
+                    "paginated concatenation must equal full sorted order for {sort_by:?} {sort_dir:?}"
+                );
+            }
+        }
     }
 }
