@@ -1322,4 +1322,21 @@ mod test_find_hash_only_duplicates {
         assert_eq!(duplicates[1].key, "zeta");
         assert_eq!(duplicates[1].files.len(), 2);
     }
+
+    #[test]
+    fn additional_match_groups_ignore_leading_index_equal_to_file_count() {
+        let files = vec![
+            make_file("/media/Alpha.mp4", "mp4"),
+            make_file("/media/Beta.mp4", "mp4"),
+        ];
+        let additional = vec![vec![files.len(), 0, 1]];
+        let options = DuplicateMatchOptions {
+            additional_match_groups: &additional,
+            ..DuplicateMatchOptions::default()
+        };
+
+        let duplicates = find_duplicates(&files, &options);
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates[0].files.len(), 2);
+    }
 }
