@@ -1,11 +1,14 @@
 //! Axum HTTP router, HTML/asset handlers, JSON API endpoints, and SSE live-status stream.
 
+#![allow(clippy::unused_async, reason = "Axum handlers must return futures")]
+
 use std::convert::Infallible;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use askama::Template;
 use axum::extract::{Request, State};
-use axum::http::header;
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -20,6 +23,10 @@ use filefind_common::{
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tower::ServiceBuilder;
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnResponse, TraceLayer};
+use tracing::Level;
 
 use crate::actions::{FileActionReport, move_indexed_paths, reveal_indexed_path, trash_indexed_paths};
 use crate::charts::{
@@ -31,6 +38,14 @@ use crate::state::{AppState, CsrfGuard, MutationGuard};
 
 /// Service marker returned by `GET /api/health` to distinguish `filefind-web` from unrelated listeners.
 pub const WEB_SERVICE_NAME: &str = "filefind-web";
+/// Header name used to correlate requests across logs and responses.
+pub static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+/// Per-request timeout applied to standard read and control endpoints (excludes SSE and bulk file mutations).
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest accepted client-supplied `x-request-id` header value in bytes.
+const MAX_REQUEST_ID_LEN: usize = 128;
+/// Monotonic counter mixed into generated request IDs so concurrent calls never collide.
+static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Compiled application stylesheet embedded directly into the binary.
 const APP_CSS: &str = include_str!("../assets/app.css");
 /// Compiled application TypeScript bundle embedded directly into the binary.
@@ -296,15 +311,20 @@ impl StatusEventSignature {
 }
 
 /// Build the complete Axum router for the filefind web interface.
+///
+/// Standard read and control routes run behind a request timeout layer,
+/// while long-lived SSE (`/api/daemon/events`) and potentially slow file mutations
+/// (`/api/files/trash`, `/api/files/move`) bypass the short timeout.
+/// Outer middleware provides debug request tracing, `x-request-id` correlation,
+/// bound-authority enforcement, and JSON `404`/`405` fallbacks.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let timed_routes = Router::new()
         .route("/", get(index_handler))
         .route("/assets/theme.css", get(theme_css_handler))
         .route("/assets/app.css", get(app_css_handler))
         .route("/assets/app.js", get(app_js_handler))
         .route("/api/health", get(health_handler))
         .route("/api/daemon/status", get(daemon_status_handler))
-        .route("/api/daemon/events", get(daemon_events_handler))
         .route("/api/daemon/rescan", post(daemon_rescan_handler))
         .route("/api/daemon/pause", post(daemon_pause_handler))
         .route("/api/daemon/resume", post(daemon_resume_handler))
@@ -316,10 +336,40 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/search", get(search_handler))
         .route("/api/index/refresh", post(index_refresh_handler))
         .route("/api/files/reveal", post(reveal_file_handler))
+        .route_layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            DEFAULT_REQUEST_TIMEOUT,
+        ));
+
+    let long_running_routes = Router::new()
+        .route("/api/daemon/events", get(daemon_events_handler))
         .route("/api/files/trash", post(trash_files_handler))
-        .route("/api/files/move", post(move_files_handler))
-        .layer(middleware::from_fn_with_state(state.clone(), enforce_trusted_authority))
+        .route("/api/files/move", post(move_files_handler));
+
+    timed_routes
+        .merge(long_running_routes)
+        .fallback(not_found_handler)
+        .method_not_allowed_fallback(method_not_allowed_handler)
+        .layer(
+            ServiceBuilder::new()
+                .layer(
+                    TraceLayer::new_for_http()
+                        .make_span_with(DefaultMakeSpan::new().level(Level::DEBUG))
+                        .on_response(DefaultOnResponse::new().level(Level::DEBUG))
+                        .on_failure(DefaultOnFailure::new().level(Level::WARN)),
+                )
+                .layer(middleware::from_fn(request_id_middleware))
+                .layer(middleware::from_fn_with_state(state.clone(), enforce_trusted_authority)),
+        )
         .with_state(state)
+}
+
+/// Propagate a valid client `x-request-id` header or generate a fresh 32-character hex ID.
+async fn request_id_middleware(mut request: Request, next: Next) -> Response {
+    let request_id = ensure_request_id(&mut request);
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(REQUEST_ID_HEADER.clone(), request_id);
+    response
 }
 
 /// Reject any request whose `Host` (or URI authority) or `Origin` does not match the bound server authority.
@@ -331,7 +381,20 @@ async fn enforce_trusted_authority(State(state): State<AppState>, request: Reque
     next.run(request).await
 }
 
+/// Return a JSON `404 Not Found` response without echoing the requested path.
+#[axum::debug_handler]
+async fn not_found_handler() -> ApiError {
+    ApiError::NotFound("Path does not exist".to_string())
+}
+
+/// Return a JSON `405 Method Not Allowed` response for unsupported HTTP methods on matched routes.
+#[axum::debug_handler]
+async fn method_not_allowed_handler() -> ApiError {
+    ApiError::MethodNotAllowed
+}
+
 /// Render the main HTML shell with the per-process CSRF token and theme bootstrap script.
+#[axum::debug_handler]
 async fn index_handler(State(state): State<AppState>) -> Result<Html<String>, ApiError> {
     let template = IndexTemplate {
         csrf_token: state.csrf_token.as_ref(),
@@ -346,16 +409,19 @@ async fn index_handler(State(state): State<AppState>) -> Result<Html<String>, Ap
 }
 
 /// Serve the shared `@cli-tools/web-theme` CSS stylesheet.
+#[axum::debug_handler]
 async fn theme_css_handler() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], THEME_CSS).into_response()
 }
 
 /// Serve the filefind web application CSS.
+#[axum::debug_handler]
 async fn app_css_handler() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS).into_response()
 }
 
 /// Serve the compiled filefind web application JavaScript bundle.
+#[axum::debug_handler]
 async fn app_js_handler() -> Response {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
@@ -365,6 +431,7 @@ async fn app_js_handler() -> Response {
 }
 
 /// Lightweight health endpoint used by the CLI, daemon, and tray to inspect a running server.
+#[axum::debug_handler]
 async fn health_handler(State(state): State<AppState>) -> Json<WebHealthResponse> {
     let source = state.source.clone();
     let generation = tokio::task::spawn_blocking(move || source.daemon_status().index_generation)
@@ -381,6 +448,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<WebHealthResponse
 }
 
 /// Return current daemon status, index totals, and generation metadata.
+#[axum::debug_handler]
 async fn daemon_status_handler(State(state): State<AppState>) -> Result<Json<DaemonStatusSnapshot>, ApiError> {
     let source = state.source.clone();
     let snapshot = tokio::task::spawn_blocking(move || source.daemon_status())
@@ -390,6 +458,7 @@ async fn daemon_status_handler(State(state): State<AppState>) -> Result<Json<Dae
 }
 
 /// Stream live daemon status and index generation updates over Server-Sent Events (SSE).
+#[axum::debug_handler]
 async fn daemon_events_handler(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(16);
     let source = state.source;
@@ -469,6 +538,7 @@ async fn daemon_events_handler(State(state): State<AppState>) -> Sse<impl Stream
 }
 
 /// Trigger a daemon rescan (`POST /api/daemon/rescan`).
+#[axum::debug_handler]
 async fn daemon_rescan_handler(
     State(state): State<AppState>,
     _csrf: CsrfGuard,
@@ -477,6 +547,7 @@ async fn daemon_rescan_handler(
 }
 
 /// Pause daemon indexing (`POST /api/daemon/pause`).
+#[axum::debug_handler]
 async fn daemon_pause_handler(
     State(state): State<AppState>,
     _csrf: CsrfGuard,
@@ -485,6 +556,7 @@ async fn daemon_pause_handler(
 }
 
 /// Resume daemon indexing (`POST /api/daemon/resume`).
+#[axum::debug_handler]
 async fn daemon_resume_handler(
     State(state): State<AppState>,
     _csrf: CsrfGuard,
@@ -493,6 +565,7 @@ async fn daemon_resume_handler(
 }
 
 /// Trigger daemon offline pruning (`POST /api/daemon/prune`).
+#[axum::debug_handler]
 async fn daemon_prune_handler(
     State(state): State<AppState>,
     _csrf: CsrfGuard,
@@ -519,6 +592,7 @@ async fn dispatch_daemon_action(
 }
 
 /// Return overview KPIs, volumes, SVG charts, and top directories (`GET /api/overview`).
+#[axum::debug_handler]
 async fn overview_handler(State(state): State<AppState>) -> Result<Json<OverviewResponse>, ApiError> {
     let app_state = state.clone();
     let payload = tokio::task::spawn_blocking(move || -> anyhow::Result<OverviewResponse> {
@@ -556,6 +630,7 @@ async fn overview_handler(State(state): State<AppState>) -> Result<Json<Overview
 }
 
 /// Return filetype category & extension breakdowns with SVG charts (`GET /api/metrics/filetypes`).
+#[axum::debug_handler]
 async fn filetypes_metrics_handler(
     State(state): State<AppState>,
     QueryParams(params): QueryParams<MetricsQueryParams>,
@@ -592,6 +667,7 @@ async fn filetypes_metrics_handler(
 
 /// Return size/age histograms, largest files, largest directories,
 /// and duplicate candidates (`GET /api/metrics/distributions`).
+#[axum::debug_handler]
 async fn distributions_metrics_handler(
     State(state): State<AppState>,
     QueryParams(params): QueryParams<MetricsQueryParams>,
@@ -635,6 +711,7 @@ async fn distributions_metrics_handler(
 }
 
 /// Return one directory's children with rolled-up sizes and share ratios (`GET /api/explorer`).
+#[axum::debug_handler]
 async fn explorer_handler(
     State(state): State<AppState>,
     QueryParams(params): QueryParams<ExplorerQueryParams>,
@@ -684,6 +761,7 @@ async fn explorer_handler(
 }
 
 /// Run a filtered, sorted, paginated index search (`GET /api/search`).
+#[axum::debug_handler]
 async fn search_handler(
     State(state): State<AppState>,
     QueryParams(params): QueryParams<SearchQueryParams>,
@@ -742,6 +820,7 @@ async fn search_handler(
 }
 
 /// Reload or refresh the index cache and drain queued changes (`POST /api/index/refresh`).
+#[axum::debug_handler]
 async fn index_refresh_handler(
     State(state): State<AppState>,
     _csrf: CsrfGuard,
@@ -760,6 +839,7 @@ async fn index_refresh_handler(
 }
 
 /// Reveal an indexed path in the OS file manager (`POST /api/files/reveal`).
+#[axum::debug_handler]
 async fn reveal_file_handler(
     State(state): State<AppState>,
     _csrf: CsrfGuard,
@@ -780,6 +860,7 @@ async fn reveal_file_handler(
 }
 
 /// Move one or more indexed paths to the OS trash (`POST /api/files/trash`).
+#[axum::debug_handler]
 async fn trash_files_handler(
     State(state): State<AppState>,
     _mutations: MutationGuard,
@@ -794,6 +875,7 @@ async fn trash_files_handler(
 }
 
 /// Move one or more indexed paths into a destination directory (`POST /api/files/move`).
+#[axum::debug_handler]
 async fn move_files_handler(
     State(state): State<AppState>,
     _mutations: MutationGuard,
@@ -932,5 +1014,80 @@ fn system_time_to_unix(time: Option<SystemTime>) -> Option<i64> {
     match timestamp.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_secs()).ok(),
         Err(error) => i64::try_from(error.duration().as_secs()).ok().map(|secs| -secs),
+    }
+}
+
+/// Return a valid client-supplied `x-request-id` header or generate and insert a fresh 32-char hex ID.
+fn ensure_request_id(request: &mut Request) -> HeaderValue {
+    if let Some(existing) = request.headers().get(&REQUEST_ID_HEADER)
+        && let Ok(text) = existing.to_str()
+        && !text.is_empty()
+        && text.len() <= MAX_REQUEST_ID_LEN
+        && text.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+    {
+        return existing.clone();
+    }
+
+    let generated = generate_request_id();
+    request
+        .headers_mut()
+        .insert(REQUEST_ID_HEADER.clone(), generated.clone());
+    generated
+}
+
+/// Generate a 32-character lowercase hex request ID derived from wall-clock time, PID, and a monotonic counter.
+fn generate_request_id() -> HeaderValue {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |duration| duration.as_nanos());
+    let pid = std::process::id();
+    let sequence = REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&pid.to_le_bytes());
+    hasher.update(&sequence.to_le_bytes());
+    let hex = hasher.finalize().to_hex();
+    let short_hex = hex.as_str().get(..32).unwrap_or(hex.as_str());
+    HeaderValue::from_str(short_hex).unwrap_or_else(|_| HeaderValue::from_static("unknown"))
+}
+
+#[cfg(test)]
+mod test_request_id {
+    use axum::body::Body;
+
+    use super::*;
+
+    #[test]
+    fn generated_request_ids_are_32_hex_chars_and_unique() {
+        let first = generate_request_id();
+        let second = generate_request_id();
+        assert_eq!(first.len(), 32);
+        assert!(first.to_str().unwrap().chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn ensure_request_id_keeps_valid_ids_and_replaces_blank_or_oversized_values() {
+        let mut valid = Request::builder()
+            .header(&REQUEST_ID_HEADER, "client-id-123")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(ensure_request_id(&mut valid), "client-id-123");
+
+        let mut blank = Request::builder()
+            .header(&REQUEST_ID_HEADER, "   ")
+            .body(Body::empty())
+            .unwrap();
+        let blank_id = ensure_request_id(&mut blank);
+        assert_eq!(blank_id.len(), 32);
+        assert_eq!(blank.headers()[&REQUEST_ID_HEADER], blank_id);
+
+        let mut oversized = Request::builder()
+            .header(&REQUEST_ID_HEADER, "x".repeat(MAX_REQUEST_ID_LEN + 1))
+            .body(Body::empty())
+            .unwrap();
+        let oversized_id = ensure_request_id(&mut oversized);
+        assert_eq!(oversized_id.len(), 32);
+        assert_eq!(oversized.headers()[&REQUEST_ID_HEADER], oversized_id);
     }
 }

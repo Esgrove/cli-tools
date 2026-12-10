@@ -185,3 +185,69 @@ async fn every_post_route_rejects_missing_csrf_and_cross_origin_and_read_only_bl
         assert_eq!(response.json()["code"], "Forbidden");
     }
 }
+
+#[tokio::test]
+async fn unknown_route_and_unsupported_method_return_json_fallbacks() {
+    let app = TestApp::new();
+
+    let not_found = app.get("/api/does-not-exist/secret-probe").await;
+    assert_eq!(not_found.status, StatusCode::NOT_FOUND);
+    let nf_json = not_found.json();
+    assert_eq!(nf_json["code"], "Not Found");
+    assert_eq!(nf_json["error"], "Path does not exist");
+    assert!(!not_found.text().contains("secret-probe"));
+
+    for (method, path) in [
+        (Method::POST, "/api/health"),
+        (Method::GET, "/api/daemon/rescan"),
+        (Method::DELETE, "/api/overview"),
+    ] {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::HOST, DEFAULT_TEST_HOST)
+            .body(Body::empty())
+            .expect("request builds");
+        let response = app.send(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path} should return 405"
+        );
+        assert_eq!(response.json()["code"], "Method Not Allowed");
+    }
+}
+
+#[tokio::test]
+async fn responses_include_generated_or_echoed_request_id() {
+    let app = TestApp::new();
+
+    let generated = app.get("/api/health").await;
+    let id = generated.header("x-request-id").expect("generated x-request-id header");
+    assert_eq!(id.len(), 32);
+    assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
+
+    let echoed_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/health")
+        .header(header::HOST, DEFAULT_TEST_HOST)
+        .header("x-request-id", "client-trace-42")
+        .body(Body::empty())
+        .expect("request builds");
+    let echoed = app.send(echoed_req).await;
+    assert_eq!(echoed.header("x-request-id"), Some("client-trace-42"));
+
+    // Oversized client request id must be replaced with a fresh 32-char hex id.
+    let oversized_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/does-not-exist")
+        .header(header::HOST, DEFAULT_TEST_HOST)
+        .header("x-request-id", "x".repeat(129))
+        .body(Body::empty())
+        .expect("request builds");
+    let oversized = app.send(oversized_req).await;
+    assert_eq!(oversized.status, StatusCode::NOT_FOUND);
+    let replacement = oversized.header("x-request-id").expect("replacement id");
+    assert_eq!(replacement.len(), 32);
+    assert!(replacement.chars().all(|ch| ch.is_ascii_hexdigit()));
+}
