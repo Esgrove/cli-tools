@@ -615,3 +615,76 @@ fn markdown_parentheticals_and_long_links_fix_cleanly_in_one_pass() {
         second.violations
     );
 }
+
+#[test]
+fn markdown_raw_html_blocks_stay_verbatim_across_blank_lines_until_matching_close() {
+    let options = FormatOptions::default();
+
+    let document = concat!(
+        "<textarea>\n",
+        "first line\n",
+        "\n",
+        "one thought; another thought\n",
+        "</textarea>\n",
+        "\n",
+        "<script>\n",
+        "const message = `hello\n",
+        "\n",
+        "one thought; another thought`;\n",
+        "</script>\n",
+        "\n",
+        "<style>\n",
+        "/* note\n",
+        "\n",
+        "one thought; another thought */\n",
+        "</style>\n",
+        "\n",
+        "<pre>\n",
+        "block one\n",
+        "\n",
+        "one thought; another thought\n",
+        "</pre>\n",
+        "\n",
+        "Prose after raw blocks; reflows normally.\n",
+    );
+    let expected = concat!(
+        "<textarea>\n",
+        "first line\n",
+        "\n",
+        "one thought; another thought\n",
+        "</textarea>\n",
+        "\n",
+        "<script>\n",
+        "const message = `hello\n",
+        "\n",
+        "one thought; another thought`;\n",
+        "</script>\n",
+        "\n",
+        "<style>\n",
+        "/* note\n",
+        "\n",
+        "one thought; another thought */\n",
+        "</style>\n",
+        "\n",
+        "<pre>\n",
+        "block one\n",
+        "\n",
+        "one thought; another thought\n",
+        "</pre>\n",
+        "\n",
+        "Prose after raw blocks.\n",
+        "Reflows normally.\n",
+    );
+
+    let first = format(document, FileKind::Markdown, &options);
+    assert_eq!(first.fixed_text.as_deref(), Some(expected));
+    let second = format(expected, FileKind::Markdown, &options);
+    assert_eq!(second.fixed_text, None);
+    assert!(second.violations.is_empty(), "{:?}", second.violations);
+
+    // Unterminated raw block preserves the remainder of the document.
+    let unterminated = "<textarea>\nfirst\n\none thought; another thought\n";
+    let unterminated_result = format(unterminated, FileKind::Markdown, &options);
+    assert_eq!(unterminated_result.fixed_text, None);
+    assert_eq!(unterminated_result.violations, Vec::new());
+}
