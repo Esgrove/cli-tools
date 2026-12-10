@@ -18,6 +18,8 @@ use cli_tools_common::{
 use rayon::prelude::*;
 
 use super::config::{CleanGranularity, CleanOptions, CleanTargetCategory, KeepExecutables, validate_safe_target_path};
+use super::progress::{CleanProgress, NoopProgress};
+use super::report::format_age_filter;
 use super::scanner::{ScanReport, ScannedTarget};
 
 /// Extensions of non-executable artifacts that sit alongside binaries in Cargo profile directories.
@@ -112,10 +114,28 @@ struct StagedExecutables {
 /// Returns an error if deletion is requested on a non-interactive terminal without `-f/--force`
 /// or if reading confirmation from stdin fails.
 pub fn execute_clean(report: &ScanReport, options: &CleanOptions) -> Result<CleanSummary> {
+    execute_clean_with_progress(report, options, &NoopProgress)
+}
+
+/// Execute cleanup for `report` while reporting per-target deletion progress to `progress`.
+///
+/// # Errors
+///
+/// Returns an error if deletion is requested on a non-interactive terminal without `-f/--force`
+/// or if reading confirmation from stdin fails.
+pub fn execute_clean_with_progress(
+    report: &ScanReport,
+    options: &CleanOptions,
+    progress: &dyn CleanProgress,
+) -> Result<CleanSummary> {
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    execute_clean_with(report, options, is_tty, |prompt| {
-        get_user_confirmation(prompt, false).context("Failed to read confirmation from stdin")
-    })
+    execute_clean_inner(
+        report,
+        options,
+        is_tty,
+        |prompt| get_user_confirmation(prompt, false).context("Failed to read confirmation from stdin"),
+        progress,
+    )
 }
 
 /// Execute cleanup for `report` with injectable TTY state and confirmation callback for deterministic testing.
@@ -132,6 +152,20 @@ pub fn execute_clean_with<F>(
 where
     F: FnOnce(&str) -> Result<bool>,
 {
+    execute_clean_inner(report, options, is_tty, confirm, &NoopProgress)
+}
+
+/// Shared implementation for cleanup execution with injectable confirmation and progress observer.
+fn execute_clean_inner<F>(
+    report: &ScanReport,
+    options: &CleanOptions,
+    is_tty: bool,
+    confirm: F,
+    progress: &dyn CleanProgress,
+) -> Result<CleanSummary>
+where
+    F: FnOnce(&str) -> Result<bool>,
+{
     if options.dry_run || report.entries.is_empty() {
         return Ok(CleanSummary::default());
     }
@@ -143,11 +177,7 @@ where
                  Pass -f/--force to confirm deletion, or -d/--dryrun to inspect sizes."
             );
         }
-        let prompt = format!(
-            "Delete {} across {}?",
-            format_size(report.reclaimable_bytes),
-            count_label(report.entries.len(), "target", "targets")
-        );
+        let prompt = format_confirmation_prompt(report);
         if !confirm(&prompt)? {
             return Ok(CleanSummary {
                 cancelled: true,
@@ -156,11 +186,18 @@ where
         }
     }
 
+    progress.on_clean_start(report.entries.len());
     let outcomes: Vec<TargetCleanOutcome> = report
         .entries
         .par_iter()
-        .map(|entry| clean_single_target(entry, options))
+        .map(|entry| {
+            progress.on_target_clean_start(&entry.target.label);
+            let outcome = clean_single_target(entry, options);
+            progress.on_target_clean_finish(&entry.target.label, outcome.freed_bytes);
+            outcome
+        })
         .collect();
+    progress.on_clean_finish();
 
     let mut summary = CleanSummary::default();
     for outcome in outcomes {
@@ -632,6 +669,21 @@ fn remove_file_safely(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Format the interactive confirmation prompt, including the age filter when all targets share one.
+fn format_confirmation_prompt(report: &ScanReport) -> String {
+    let size = format_size(report.reclaimable_bytes);
+    let targets = count_label(report.entries.len(), "target", "targets");
+    let shared_days = report
+        .entries
+        .first()
+        .map(|first| first.target.days)
+        .filter(|&days| report.entries.iter().all(|entry| entry.target.days == days));
+    shared_days.map_or_else(
+        || format!("Delete {size} across {targets}?"),
+        |days| format!("Delete {size} across {targets} ({})?", format_age_filter(days)),
+    )
+}
+
 #[cfg(test)]
 mod test_executor {
     use std::time::{Duration, SystemTime};
@@ -713,8 +765,14 @@ mod test_executor {
         assert!(error.to_string().contains("--force"));
         assert!(tree.join("proj/target/debug/out").exists());
 
-        let cancelled = execute_clean_with(&report, &options, true, |_| Ok(false)).unwrap();
+        let mut seen_prompt = String::new();
+        let cancelled = execute_clean_with(&report, &options, true, |prompt| {
+            seen_prompt = prompt.to_owned();
+            Ok(false)
+        })
+        .unwrap();
         assert!(cancelled.cancelled);
+        assert!(seen_prompt.contains("(all ages)"), "{seen_prompt}");
         assert!(tree.join("proj/target/debug/out").exists());
     }
 
