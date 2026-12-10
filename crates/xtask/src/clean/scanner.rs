@@ -816,6 +816,30 @@ mod test_scanner {
         assert!(report.entries[0].total_bytes < 1000);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn scanner_does_not_follow_junctions_when_measuring() {
+        for granularity in [
+            CleanGranularity::Whole,
+            CleanGranularity::Children,
+            CleanGranularity::Files,
+        ] {
+            let now = SystemTime::now();
+            let tree = TempTree::new();
+            tree.file_with("external/huge.bin", vec![b'z'; 10_000]);
+            tree.file_with("cache/nested/local.bin", vec![b'a'; 100]);
+            cli_tools_common::test_support::create_junction(&tree.join("external"), &tree.join("cache/link"));
+            cli_tools_common::test_support::create_junction(&tree.join("external"), &tree.join("cache/nested/link"));
+
+            let target = make_target(tree.join("cache"), granularity, 0);
+            let report = scan_targets(vec![target], Vec::new(), &default_options(0, None, None), now);
+
+            assert_eq!(report.entries.len(), 1, "{granularity:?}");
+            assert_eq!(report.entries[0].total_bytes, 100, "{granularity:?}");
+            assert_eq!(report.entries[0].reclaimable_bytes, 100, "{granularity:?}");
+        }
+    }
+
     #[test]
     fn huge_days_value_fails_closed_for_all_granularities() {
         let now = SystemTime::now();

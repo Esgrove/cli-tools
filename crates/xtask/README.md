@@ -204,6 +204,9 @@ and inspects platform-specific global caches when they exist on disk:
 
 - Cross-platform: `go-build` (`$GOCACHE` or OS cache dir), `ccache` (`$CCACHE_DIR` or OS cache dir),
   and `cargo-registry` (`${CARGO_HOME:-~/.cargo}/registry/cache` and `registry/src`).
+  Unpacked sources under `registry/src` are removed one crate directory at a time,
+  judged by the `.cargo-ok` marker Cargo writes when it unpacks the crate,
+  since the source files keep the timestamps of their archive.
 - macOS: `xcode-derived-data`, `xcode-caches`, and `homebrew`.
 - Windows: `scoop` and `winget` (`%LOCALAPPDATA%\Temp\WinGet`, `%TEMP%\WinGet`, and DesktopAppInstaller `LocalCache`).
 - Linux: `homebrew`.
@@ -235,6 +238,19 @@ platforms = ["unix"]
 
 User-wide defaults, `scan_roots`, `max_depth`, and custom global
 `[[xtask.clean.paths]]` live under `[xtask.clean]` in `~/.config/cli-tools.toml`.
+A global path must be absolute on the platforms it applies to,
+so one config file can list `/Users/...` paths with `platforms = ["macos"]` next to `C:\...` paths for Windows.
+A `[[clean.paths]]` entry in `xtask.toml` is absolute or relative to the project root.
+On Windows a path with a drive but no root, or with a root but no drive, such as "C:cache" or "/cache", is rejected.
+
+Filesystem roots, the home directory and its ancestors, the project root and its ancestors,
+and system directories are never cleaned.
+On Windows these include the Windows directory with everything inside it,
+`Program Files`, `Program Files (x86)`, `ProgramData`, and the `Users` and `Users\Public` directories.
+
+A file that cannot be removed, such as a running executable or a loaded DLL on Windows,
+does not stop the cleanup of the rest of its target.
+The summary counts the space that was freed and lists the entries left behind.
 
 ## Task file
 

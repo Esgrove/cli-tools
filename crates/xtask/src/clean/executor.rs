@@ -4,11 +4,15 @@
 //! preserves compiled Rust binaries when `keep_executables` is configured (`extract` or `same_dir`),
 //! deletes entries in parallel with `rayon` across `Whole`, `Children`, and `Files` granularities,
 //! and collects per-target errors so one failure never prevents cleaning remaining targets.
+//! An entry that cannot be removed, such as a file another process holds open on Windows,
+//! is reported and left behind while the rest of its target is still removed.
 
 use std::fs;
 use std::io::{self, IsTerminal};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -44,6 +48,9 @@ const NON_PROFILE_TARGET_DIRS: &[&str] = &[
     "wheels",
     "xtask-logs",
 ];
+
+/// Most entries left behind in one target that are reported one by one.
+const MAX_REPORTED_LEFTOVERS: usize = 5;
 
 /// Cargo subdirectories inside a profile directory (or non-profile subdirs under a target triple) to skip.
 const PROFILE_INTERNAL_DIRS: &[&str] = &["build", "deps", "doc", "examples", "incremental", "package", "tmp"];
@@ -97,6 +104,14 @@ struct PreservedExecutables {
     count: usize,
     /// Temporary staging directory and relative paths to restore after deletion in `SameDir` mode.
     staged: Option<StagedExecutables>,
+}
+
+/// One entry that a removal could not delete.
+struct RemovalFailure {
+    /// The entry left on disk.
+    path: PathBuf,
+    /// Why it could not be removed.
+    message: String,
 }
 
 /// Staged executables awaiting restoration back into `target/` after cleaning.
@@ -306,25 +321,10 @@ fn clean_whole_target(entry: &ScannedTarget, options: &CleanOptions) -> TargetCl
         }
     }
 
-    let removal_result = if target.keep_empty_dir {
-        clear_directory_contents(&target.path)
-    } else {
-        fs::remove_dir_all(&target.path)
-    };
-
-    match removal_result {
-        Ok(()) => {
-            outcome.freed_bytes = entry.reclaimable_bytes;
-            outcome.cleaned = true;
-        }
-        Err(error) => {
-            outcome.errors.push(CleanError {
-                label: target.label.clone(),
-                path: target.path.clone(),
-                message: error.to_string(),
-            });
-        }
-    }
+    let failures = remove_directory_tree(&target.path, target.keep_empty_dir);
+    outcome.freed_bytes = freed_bytes(&target.path, entry.reclaimable_bytes, &failures);
+    outcome.cleaned = failures.is_empty() || outcome.freed_bytes > 0;
+    push_leftover_errors(&mut outcome.errors, &target.label, &target.path, failures);
 
     if let Some(staged) = staged_for_restore
         && let Err(error) = restore_staged_executables(&staged, &target.path)
@@ -345,20 +345,15 @@ fn clean_children_target(entry: &ScannedTarget) -> TargetCleanOutcome {
     let mut outcome = TargetCleanOutcome::default();
 
     for item in &entry.reclaimable_entries {
-        match remove_entry_safely(&item.path) {
-            Ok(true) => {
-                outcome.freed_bytes = outcome.freed_bytes.saturating_add(item.bytes);
-                outcome.cleaned = true;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                outcome.errors.push(CleanError {
-                    label: target.label.clone(),
-                    path: item.path.clone(),
-                    message: error.to_string(),
-                });
-            }
+        let Some(failures) = remove_entry_safely(&item.path) else {
+            continue;
+        };
+        let freed = freed_bytes(&item.path, item.bytes, &failures);
+        if failures.is_empty() || freed > 0 {
+            outcome.freed_bytes = outcome.freed_bytes.saturating_add(freed);
+            outcome.cleaned = true;
         }
+        push_leftover_errors(&mut outcome.errors, &target.label, &item.path, failures);
     }
 
     outcome
@@ -629,30 +624,99 @@ fn has_cargo_hash_suffix(path: &Path) -> bool {
         .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// Remove every child entry inside `dir` while leaving `dir` itself intact.
-fn clear_directory_contents(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let _ = remove_entry_safely(&entry.path())?;
+/// Remove everything inside `directory`, and the directory itself unless `keep_directory` is set.
+///
+/// A link inside is removed without following it.
+/// An entry that cannot be removed, such as a file another process holds open on Windows,
+/// does not stop the removal of the rest. Returns the entries left behind, none when everything is gone.
+fn remove_directory_tree(directory: &Path, keep_directory: bool) -> Vec<RemovalFailure> {
+    let mut failures = Vec::new();
+    if !keep_directory && fs::remove_dir_all(directory).is_ok() {
+        return failures;
     }
-    Ok(())
+    remove_directory_contents(directory, &mut failures);
+    if !keep_directory && failures.is_empty() {
+        record_removal(directory, fs::remove_dir(directory), &mut failures);
+    }
+    failures
 }
 
-/// Remove a file, symlink, or directory without ever following a symbolic link.
+/// Remove every entry inside `directory`, recording the ones that cannot be removed in `failures`.
 ///
-/// Returns `Ok(true)` if the entry was removed, or `Ok(false)` if it was already absent.
-fn remove_entry_safely(path: &Path) -> io::Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+/// A directory that still holds a recorded entry is left in place without another record.
+fn remove_directory_contents(directory: &Path, failures: &mut Vec<RemovalFailure>) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            record_removal(directory, Err(error), failures);
+            return;
+        }
     };
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(path)?;
-    } else {
-        fs::remove_file(path)?;
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                record_removal(directory, Err(error), failures);
+                continue;
+            }
+        };
+        let file_type = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta.file_type(),
+            Err(error) => {
+                record_removal(&path, Err(error), failures);
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            let failures_before = failures.len();
+            remove_directory_contents(&path, failures);
+            if failures.len() == failures_before {
+                record_removal(&path, fs::remove_dir(&path), failures);
+            }
+        } else {
+            record_removal(&path, remove_file_or_link(&path, file_type), failures);
+        }
     }
-    Ok(true)
+}
+
+/// Add a failed removal of `path` to `failures`. An entry that is already gone is not a failure.
+fn record_removal(path: &Path, result: io::Result<()>, failures: &mut Vec<RemovalFailure>) {
+    if let Err(error) = result
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        failures.push(RemovalFailure {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        });
+    }
+}
+
+/// Remove a file or a link of the given type, never what a link points to.
+///
+/// On Windows a junction or a directory symlink is a directory entry, which only a directory removal unlinks.
+fn remove_file_or_link(path: &Path, file_type: fs::FileType) -> io::Result<()> {
+    #[cfg(windows)]
+    if file_type.is_symlink_dir() {
+        return fs::remove_dir(path);
+    }
+    #[cfg(not(windows))]
+    let _ = file_type;
+    fs::remove_file(path)
+}
+
+/// Remove a file, link, or directory tree without ever following a link.
+///
+/// Returns the entries left behind, none when the entry is gone,
+/// or `None` when there was no entry at `path` to begin with.
+fn remove_entry_safely(path: &Path) -> Option<Vec<RemovalFailure>> {
+    let mut failures = Vec::new();
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => return Some(remove_directory_tree(path, false)),
+        Ok(meta) => record_removal(path, remove_file_or_link(path, meta.file_type()), &mut failures),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => record_removal(path, Err(error), &mut failures),
+    }
+    Some(failures)
 }
 
 /// Remove a regular file or symlink without ever removing a directory or following a symlink.
@@ -665,8 +729,66 @@ fn remove_file_safely(path: &Path) -> io::Result<bool> {
     if meta.file_type().is_dir() {
         return Ok(false);
     }
-    fs::remove_file(path)?;
+    remove_file_or_link(path, meta.file_type())?;
     Ok(true)
+}
+
+/// Bytes a removal freed out of the `measured_bytes` the entry at `path` held before it.
+///
+/// Everything when nothing was left behind. Otherwise the measured size less what is still on disk,
+/// and nothing when that cannot be measured.
+fn freed_bytes(path: &Path, measured_bytes: u64, failures: &[RemovalFailure]) -> u64 {
+    if failures.is_empty() {
+        return measured_bytes;
+    }
+    remaining_bytes(path).map_or(0, |remaining| measured_bytes.saturating_sub(remaining))
+}
+
+/// Total size of the files still at or inside `path`, without following links.
+///
+/// Returns `None` when part of the tree cannot be read.
+fn remaining_bytes(path: &Path) -> Option<u64> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    if meta.file_type().is_file() {
+        return Some(meta.len());
+    }
+    if !meta.file_type().is_dir() {
+        return Some(0);
+    }
+    let mut total = 0_u64;
+    for entry in fs::read_dir(path).ok()? {
+        total = total.saturating_add(remaining_bytes(&entry.ok()?.path())?);
+    }
+    Some(total)
+}
+
+/// Report the entries a removal under `root` left behind, the first few one by one and the rest as a count.
+fn push_leftover_errors(errors: &mut Vec<CleanError>, label: &str, root: &Path, failures: Vec<RemovalFailure>) {
+    let unreported = failures.len().saturating_sub(MAX_REPORTED_LEFTOVERS);
+    errors.extend(
+        failures
+            .into_iter()
+            .take(MAX_REPORTED_LEFTOVERS)
+            .map(|failure| CleanError {
+                label: label.to_owned(),
+                path: failure.path,
+                message: failure.message,
+            }),
+    );
+    if unreported > 0 {
+        errors.push(CleanError {
+            label: label.to_owned(),
+            path: root.to_path_buf(),
+            message: format!(
+                "{unreported} more {} could not be removed",
+                if unreported == 1 { "entry" } else { "entries" }
+            ),
+        });
+    }
 }
 
 /// Format the interactive confirmation prompt, including the age filter when all targets share one.
@@ -1107,5 +1229,344 @@ mod test_executor {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().starts_with(".xtask-clean-keep-"));
         assert!(!leftover_staging, "temporary staging directory should be removed");
+    }
+}
+
+/// Tests of the Windows behavior: `.exe` detection, junctions, and files another process holds open.
+#[cfg(test)]
+#[cfg(windows)]
+mod test_executor_windows {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::SystemTime;
+
+    use cli_tools_common::test_support::{TempTree, create_junction};
+
+    use super::*;
+    use crate::clean::config::{CleanTarget, CleanTargetScope, CliCleanOverrides, UserCleanConfig};
+    use crate::clean::scanner::scan_targets;
+
+    /// Share mode that lets other handles read an open file, but not delete or rename it.
+    const FILE_SHARE_READ: u32 = 1;
+
+    fn forced_options(keep_executables: KeepExecutables) -> CleanOptions {
+        let mut options = CleanOptions::resolve(
+            &CliCleanOverrides {
+                force: true,
+                ..CliCleanOverrides::default()
+            },
+            None,
+            &UserCleanConfig::default(),
+            None,
+            "windows",
+            false,
+        )
+        .unwrap();
+        options.keep_executables = keep_executables;
+        options
+    }
+
+    fn rust_target(tree: &TempTree, project: &str) -> CleanTarget {
+        CleanTarget {
+            id: project.to_owned(),
+            alias: Some("rust".to_owned()),
+            label: project.to_owned(),
+            category: CleanTargetCategory::Rust,
+            scope: CleanTargetScope::Project,
+            path: tree.join(&format!("{project}/target")),
+            project_root: Some(tree.join(project)),
+            granularity: CleanGranularity::Whole,
+            days: 0,
+            keep_empty_dir: false,
+        }
+    }
+
+    fn cache_target(tree: &TempTree, directory: &str, granularity: CleanGranularity) -> CleanTarget {
+        CleanTarget {
+            id: directory.to_owned(),
+            alias: None,
+            label: directory.to_owned(),
+            category: CleanTargetCategory::Custom,
+            scope: CleanTargetScope::Global,
+            path: tree.join(directory),
+            project_root: None,
+            granularity,
+            days: 0,
+            keep_empty_dir: false,
+        }
+    }
+
+    fn clean(targets: Vec<CleanTarget>, options: &CleanOptions) -> CleanSummary {
+        let report = scan_targets(targets, Vec::new(), options, SystemTime::now());
+        execute_clean_with(&report, options, false, |_| Ok(true)).unwrap()
+    }
+
+    fn lock_against_deletion(path: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    fn files_under(tree: &TempTree, prefix: &str) -> Vec<String> {
+        tree.files()
+            .into_iter()
+            .filter(|file| file.starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn keep_executables_extract_and_same_dir_preserve_exe_files() {
+        let tree = TempTree::new();
+        tree.file_with("extract_proj/target/release/mytool.exe", "binary");
+        tree.file_with("extract_proj/target/release/mytool.d", "deps");
+        tree.file_with("extract_proj/target/release/mytool.pdb", "symbols");
+        tree.file_with("extract_proj/target/release/mytool", "no extension");
+        tree.file_with("extract_proj/target/release/mytool-0123456789abcdef.exe", "hashed");
+        tree.file_with("extract_proj/target/debug/UPPER.EXE", "binary");
+
+        let extract_summary = clean(
+            vec![rust_target(&tree, "extract_proj")],
+            &forced_options(KeepExecutables::Extract),
+        );
+
+        assert_eq!(extract_summary.errors, [] as [CleanError; 0]);
+        assert_eq!(extract_summary.preserved_executables, 2);
+        assert!(!tree.join("extract_proj/target").exists());
+        assert_eq!(
+            files_under(&tree, "extract_proj/"),
+            [
+                "extract_proj/executables/debug/UPPER.EXE",
+                "extract_proj/executables/release/mytool.exe"
+            ]
+        );
+
+        tree.file_with("samedir_proj/target/release/mytool.exe", "binary");
+        tree.file_with("samedir_proj/target/release/mytool.pdb", "symbols");
+        tree.file_with("samedir_proj/target/release/deps/foo.rlib", "lib");
+
+        let samedir_summary = clean(
+            vec![rust_target(&tree, "samedir_proj")],
+            &forced_options(KeepExecutables::SameDir),
+        );
+
+        assert_eq!(samedir_summary.errors, [] as [CleanError; 0]);
+        assert_eq!(samedir_summary.preserved_executables, 1);
+        assert_eq!(
+            files_under(&tree, "samedir_proj/"),
+            ["samedir_proj/target/release/mytool.exe"]
+        );
+    }
+
+    #[test]
+    fn keep_executables_preserves_custom_profile_exe_files_in_native_and_triple_directories() {
+        for mode in [KeepExecutables::Extract, KeepExecutables::SameDir] {
+            let tree = TempTree::new();
+            tree.file_with("proj/target/profiling/tool.exe", "binary");
+            tree.file_with("proj/target/x86_64-pc-windows-msvc/profiling/tool.exe", "binary");
+            tree.file_with("proj/target/release-lto/tool.exe", "binary");
+
+            // Decoys that must never be preserved.
+            tree.file_with("proj/target/profiling/deps/dep_bin.exe", "binary");
+            tree.file_with("proj/target/profiling/build/build_bin.exe", "binary");
+            tree.file_with("proj/target/profiling/examples/example_bin.exe", "binary");
+            tree.file_with("proj/target/profiling/tool-0123456789abcdef.exe", "binary");
+            tree.file_with("proj/target/profiling/tool.d", "deps");
+            tree.file_with("proj/target/profiling/tool.pdb", "symbols");
+            tree.file_with("proj/target/doc/doc_tool.exe", "binary");
+            tree.file_with("external_profile/outside_bin.exe", "binary");
+            create_junction(
+                &tree.join("external_profile"),
+                &tree.join("proj/target/junction_profile"),
+            );
+
+            let summary = clean(vec![rust_target(&tree, "proj")], &forced_options(mode));
+
+            assert_eq!(summary.errors, [] as [CleanError; 0], "mode {mode:?}");
+            assert_eq!(summary.preserved_executables, 3, "mode {mode:?}");
+            let preserved_root = match mode {
+                KeepExecutables::Extract => "proj/executables",
+                KeepExecutables::SameDir => "proj/target",
+                KeepExecutables::None => unreachable!(),
+            };
+            assert_eq!(
+                tree.files(),
+                [
+                    "external_profile/outside_bin.exe".to_owned(),
+                    format!("{preserved_root}/profiling/tool.exe"),
+                    format!("{preserved_root}/release-lto/tool.exe"),
+                    format!("{preserved_root}/x86_64-pc-windows-msvc/profiling/tool.exe"),
+                ],
+                "mode {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preservation_failure_aborts_before_removing_the_target() {
+        let tree = TempTree::new();
+        let tool = tree.file_with("proj/target/profiling/tool.exe", "binary");
+        // A regular file where `proj/executables` would be created makes the extraction fail.
+        tree.file_with("proj/executables", "blocking regular file");
+
+        let summary = clean(
+            vec![rust_target(&tree, "proj")],
+            &forced_options(KeepExecutables::Extract),
+        );
+
+        assert_eq!(summary.cleaned_targets, 0);
+        assert_eq!(summary.freed_bytes, 0);
+        assert_eq!(summary.errors.len(), 1);
+        assert!(tool.is_file(), "target must remain intact when preservation fails");
+    }
+
+    #[test]
+    fn a_junction_inside_a_target_is_unlinked_without_touching_what_it_points_to() {
+        for granularity in [
+            CleanGranularity::Children,
+            CleanGranularity::Whole,
+            CleanGranularity::Files,
+        ] {
+            for keep_empty_dir in [false, true] {
+                let tree = TempTree::new();
+                let external = tree.file_with("external/precious.txt", "keep me");
+                tree.file_with("cache/nested/data.bin", vec![b'a'; 100]);
+                create_junction(&tree.join("external"), &tree.join("cache/link_dir"));
+                create_junction(&tree.join("external"), &tree.join("cache/nested/deep_link"));
+                let mut target = cache_target(&tree, "cache", granularity);
+                target.keep_empty_dir = keep_empty_dir;
+
+                let summary = clean(vec![target], &forced_options(KeepExecutables::None));
+
+                let case = format!("{granularity:?}, keep_empty_dir {keep_empty_dir}");
+                assert_eq!(summary.errors, [] as [CleanError; 0], "{case}");
+                assert_eq!(summary.cleaned_targets, 1, "{case}");
+                assert_eq!(summary.freed_bytes, 100, "{case}");
+                assert!(external.is_file(), "{case}");
+                assert!(!tree.join("cache/nested/data.bin").exists(), "{case}");
+                if granularity != CleanGranularity::Files {
+                    assert!(fs::symlink_metadata(tree.join("cache/link_dir")).is_err(), "{case}");
+                    assert!(!tree.join("cache/nested").exists(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_that_is_a_junction_is_refused() {
+        let tree = TempTree::new();
+        let external = tree.file_with("external/debug/app.exe", "keep me");
+        tree.file_with("proj/Cargo.toml", "[package]");
+        create_junction(&tree.join("external"), &tree.join("proj/target"));
+        let report = ScanReport {
+            entries: vec![ScannedTarget {
+                target: rust_target(&tree, "proj"),
+                total_bytes: 7,
+                reclaimable_bytes: 7,
+                total_files: 1,
+                reclaimable_files: 1,
+                newest_modified: None,
+                reclaimable_entries: Vec::new(),
+                actionable: true,
+                skip_reason: None,
+            }],
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+            total_bytes: 7,
+            reclaimable_bytes: 7,
+        };
+
+        let summary = execute_clean_with(&report, &forced_options(KeepExecutables::None), false, |_| Ok(true)).unwrap();
+
+        assert_eq!(summary.cleaned_targets, 0);
+        assert_eq!(summary.freed_bytes, 0);
+        assert_eq!(summary.errors.len(), 1);
+        assert!(
+            summary.errors[0].message.contains("real directory"),
+            "{:?}",
+            summary.errors
+        );
+        assert!(external.is_file());
+        assert!(fs::symlink_metadata(tree.join("proj/target")).is_ok());
+    }
+
+    #[test]
+    fn a_file_held_open_is_left_behind_while_the_rest_of_a_whole_target_is_removed() {
+        for keep_empty_dir in [false, true] {
+            let tree = TempTree::new();
+            let running = tree.file_with("proj/target/debug/app.exe", vec![b'x'; 500]);
+            tree.file_with("proj/target/debug/deps/app.rlib", vec![b'y'; 1000]);
+            tree.file_with("proj/target/release/big.bin", vec![b'z'; 2000]);
+            tree.file_with("proj/target/a-first.bin", vec![b'w'; 300]);
+            let mut target = rust_target(&tree, "proj");
+            target.keep_empty_dir = keep_empty_dir;
+            let options = forced_options(KeepExecutables::None);
+            let lock = lock_against_deletion(&running);
+
+            let summary = clean(vec![target.clone()], &options);
+
+            assert_eq!(
+                tree.files(),
+                ["proj/target/debug/app.exe"],
+                "keep_empty_dir {keep_empty_dir}"
+            );
+            assert_eq!(tree.dirs(), ["proj", "proj/target", "proj/target/debug"]);
+            assert_eq!(summary.freed_bytes, 3300);
+            assert_eq!(summary.cleaned_targets, 1);
+            assert_eq!(summary.errors.len(), 1, "{:?}", summary.errors);
+            assert_eq!(summary.errors[0].path, running);
+            assert_eq!(summary.errors[0].label, "proj");
+
+            drop(lock);
+            let second = clean(vec![target], &options);
+
+            assert_eq!(second.errors, [] as [CleanError; 0]);
+            assert_eq!(second.freed_bytes, 500);
+            assert_eq!(second.cleaned_targets, 1);
+            assert_eq!(tree.join("proj/target").exists(), keep_empty_dir);
+            assert_eq!(tree.files(), [] as [String; 0]);
+        }
+    }
+
+    #[test]
+    fn a_file_held_open_is_left_behind_while_the_rest_of_a_child_directory_is_removed() {
+        let tree = TempTree::new();
+        let held = tree.file_with("cache/crate-1.0.0/src/lib.rs", vec![b'x'; 500]);
+        tree.file_with("cache/crate-1.0.0/Cargo.toml", vec![b'y'; 1000]);
+        tree.file_with("cache/other-2.0.0/src/lib.rs", vec![b'z'; 2000]);
+        let target = cache_target(&tree, "cache", CleanGranularity::Children);
+        let lock = lock_against_deletion(&held);
+
+        let summary = clean(vec![target], &forced_options(KeepExecutables::None));
+        drop(lock);
+
+        assert_eq!(tree.files(), ["cache/crate-1.0.0/src/lib.rs"]);
+        assert_eq!(summary.freed_bytes, 3000);
+        assert_eq!(summary.cleaned_targets, 1);
+        assert_eq!(summary.errors.len(), 1, "{:?}", summary.errors);
+        assert_eq!(summary.errors[0].path, held);
+    }
+
+    #[test]
+    fn many_files_held_open_are_reported_up_to_a_limit() {
+        let tree = TempTree::new();
+        let held_count = MAX_REPORTED_LEFTOVERS + 3;
+        let locks: Vec<fs::File> = (0..held_count)
+            .map(|index| lock_against_deletion(&tree.file_with(&format!("cache/held-{index:02}.bin"), vec![b'x'; 100])))
+            .collect();
+        tree.file_with("cache/free.bin", vec![b'y'; 1000]);
+
+        let summary = clean(
+            vec![cache_target(&tree, "cache", CleanGranularity::Whole)],
+            &forced_options(KeepExecutables::None),
+        );
+        drop(locks);
+
+        assert_eq!(summary.freed_bytes, 1000);
+        assert_eq!(summary.cleaned_targets, 1);
+        assert_eq!(summary.errors.len(), MAX_REPORTED_LEFTOVERS + 1, "{:?}", summary.errors);
+        let last = summary.errors.last().unwrap();
+        assert_eq!(last.path, tree.join("cache"));
+        assert!(last.message.contains("3 more"), "{}", last.message);
     }
 }
