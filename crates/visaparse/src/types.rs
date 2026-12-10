@@ -21,7 +21,7 @@ pub const UNCATEGORIZED: &str = "Other";
 /// as thousands grouping separators.
 static RE_TRAILING_SIGNED_AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?s)(?:(?P<before>\S.*?)\s+)?(?P<sum>(?:[+\-\u{2212}][ \u{00a0}\u{202f}\u{2009}\u{2007}]*)?(?:\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009}\u{2007}]\d{3})+|\d+)[,.]\d+)\s*$",
+        r"^(?s)(?:(?P<before>\S.*?)\s+)?(?P<sum>(?:[+\-\u{2212}][ \u{00a0}\u{202f}\u{2009}\u{2007}]?)?(?:\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009}\u{2007}]\d{3})+|\d+)[,.]\d+)\s*$",
     )
     .expect("valid trailing signed amount pattern")
 });
@@ -606,6 +606,20 @@ mod test_parse_sum_cents {
         assert_eq!(
             extract_trailing_signed_amount("Osto STORE +1 234,56"),
             Some(("Osto STORE", "+1 234,56"))
+        );
+        // A single space after a sign stays with the amount.
+        // A double-space or control separator keeps trailing merchant hyphens in the prefix.
+        assert_eq!(
+            extract_trailing_signed_amount("Hyvitys SHOP  - 10,00"),
+            Some(("Hyvitys SHOP", "- 10,00"))
+        );
+        assert_eq!(
+            extract_trailing_signed_amount("Osto ACME -  11,00"),
+            Some(("Osto ACME -", "11,00"))
+        );
+        assert_eq!(
+            extract_trailing_signed_amount("Osto ACME -\u{c} 11,0"),
+            Some(("Osto ACME -", "11,0"))
         );
     }
 
