@@ -1096,3 +1096,52 @@ async fn sse_publishes_idle_pause_changes_and_stops_polling_after_disconnect() {
     let _ = shutdown_tx.send(true);
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn server_shutdown_closes_open_sse_stream_promptly() {
+    let temp = TempDir::new().unwrap();
+    let source = build_seeded_source(&temp);
+    let server = start_web_server(
+        source,
+        WebServerOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allow_mutations: true,
+            default_page_size: 50,
+            path_mappings: Vec::new(),
+            allow_non_loopback: false,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = server.bound_addr();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /api/daemon/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let (read_half, _write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(status_line.contains("200 OK"), "unexpected SSE status: {status_line}");
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        reader.read_line(&mut header_line).await.unwrap();
+        if header_line == "\r\n" || header_line.is_empty() {
+            break;
+        }
+    }
+
+    // Confirm the SSE stream is live before initiating shutdown while keeping the client connected.
+    let initial = next_sse_status_event(&mut reader).await;
+    assert_eq!(initial["state"], "offline");
+
+    tokio::time::timeout(Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("server.shutdown() must close open SSE streams promptly without hanging");
+}
