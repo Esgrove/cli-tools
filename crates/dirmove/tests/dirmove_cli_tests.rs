@@ -1166,3 +1166,101 @@ fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconver
     paths.sort();
     assert_eq!(paths, vec![expected_dest.to_string_lossy().into_owned()]);
 }
+
+#[test]
+fn force_mode_shares_destination_reservations_across_unpack_prefix_merge_and_file_match() {
+    let home = TempTree::new();
+    let tree = TempTree::new();
+    tree.file_with("Library/Studio Show Alpha/Show.Alpha.S01E01.mkv", "from studio");
+    tree.dir("Library/Show Alpha");
+    tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "from inbox");
+
+    let indexed = [
+        "Library/Studio Show Alpha",
+        "Library/Studio Show Alpha/Show.Alpha.S01E01.mkv",
+        "Library/Show Alpha",
+        "Inbox/Show.Alpha.S01E01.mkv",
+    ]
+    .map(|relative| tree.join(relative));
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+
+    let dryrun = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--print",
+            "--ignore",
+            "Studio",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+        ])
+        .arg(tree.join("Inbox"))
+        .output()
+        .expect("dirmove dryrun should run");
+    assert_success(&dryrun);
+    assert_eq!(
+        tree.read("Library/Studio Show Alpha/Show.Alpha.S01E01.mkv"),
+        "from studio"
+    );
+    assert_eq!(tree.read("Inbox/Show.Alpha.S01E01.mkv"), "from inbox");
+    assert!(!tree.exists("Library/Show Alpha/Show.Alpha.S01E01.mkv"));
+
+    let output = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--ignore",
+            "Studio",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+        ])
+        .arg(tree.join("Inbox"))
+        .output()
+        .expect("dirmove should run");
+    assert_success(&output);
+    assert_eq!(
+        tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"),
+        "from studio",
+        "file-match pass must not overwrite file claimed by prefix merge:\n{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        tree.read("Inbox/Show.Alpha.S01E01.mkv"),
+        "from inbox",
+        "conflicting inbox file must remain intact:\n{}",
+        stdout(&output)
+    );
+    assert!(!tree.exists("Library/Studio Show Alpha/Show.Alpha.S01E01.mkv"));
+
+    let after_index = index.indexed_paths();
+    assert!(
+        after_index
+            .iter()
+            .any(|path| path == "Library/Show Alpha/Show.Alpha.S01E01.mkv")
+    );
+    assert!(after_index.iter().any(|path| path == "Inbox/Show.Alpha.S01E01.mkv"));
+    assert!(
+        !after_index
+            .iter()
+            .any(|path| path == "Library/Studio Show Alpha/Show.Alpha.S01E01.mkv")
+    );
+
+    // Unpack + file-match in the same run must also share reservations.
+    let unpack_tree = TempTree::new();
+    unpack_tree.file_with("Show Alpha/subs/Show.Alpha.S01E01.srt", "from unpack");
+    unpack_tree.file_with("Show.Alpha.S01E01.srt", "from root");
+
+    let unpack_output = dirmove_command(home.path())
+        .args(["--auto", "--force", "--recurse", "--unpack", "subs"])
+        .arg(unpack_tree.path())
+        .output()
+        .expect("dirmove unpack run should execute");
+    assert_success(&unpack_output);
+    assert_eq!(
+        unpack_tree.read("Show Alpha/Show.Alpha.S01E01.srt"),
+        "from unpack",
+        "file-match pass must not overwrite file claimed by unpack:\n{}",
+        stdout(&unpack_output)
+    );
+    assert_eq!(unpack_tree.read("Show.Alpha.S01E01.srt"), "from root");
+}

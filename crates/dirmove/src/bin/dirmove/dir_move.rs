@@ -132,15 +132,17 @@ impl DirMove {
         let _ = self.open_lock_store()?;
         let _ = self.open_scan_cache()?;
 
+        let mut claimed_destinations = TargetReservations::new();
+
         // Unwanted directories are deleted and unpack directories unpacked in a single directory walk.
-        self.unpack_directories()?;
-        self.merge_prefixed_directories()?;
+        self.unpack_directories(&mut claimed_destinations)?;
+        self.merge_prefixed_directories(&mut claimed_destinations)?;
         let directories = self.collect_directories()?;
         self.update_database_with_directories(&directories);
-        self.move_files_to_dir_with_directories(&directories)?;
+        self.move_files_to_dir_with_directories(&directories, &mut claimed_destinations)?;
 
         if self.config.create {
-            self.create_dirs_and_move_files()?;
+            self.create_dirs_and_move_files_with_reservations(&mut claimed_destinations)?;
         }
 
         Ok(())
@@ -219,7 +221,7 @@ impl DirMove {
     ///
     /// Lists the directories and prompts for confirmation unless `--auto`, `--force`, or `--print` (dry-run) is enabled.
     /// Skips directories containing files actively locked by another process.
-    fn unpack_directories(&self) -> anyhow::Result<()> {
+    fn unpack_directories(&self, claimed_destinations: &mut TargetReservations) -> anyhow::Result<()> {
         let unpacker = Unpacker::new(
             &self.config.unpack_directory_names,
             self.config.overwrite,
@@ -279,7 +281,7 @@ impl DirMove {
             });
         }
 
-        unpacker.unpack_candidates(candidates, &mut self.reporter());
+        unpacker.unpack_candidates_with_reservations(candidates, claimed_destinations, &mut self.reporter());
         drop(guards);
         Ok(())
     }
@@ -289,7 +291,7 @@ impl DirMove {
     /// Prompts for confirmation unless `--auto` or `--print` (dry-run) is enabled,
     /// shares destination reservations across all pairs so overwriting never clobbers earlier moves,
     /// and skips directories containing files actively locked by another process.
-    fn merge_prefixed_directories(&self) -> anyhow::Result<()> {
+    fn merge_prefixed_directories(&self, claimed_destinations: &mut TargetReservations) -> anyhow::Result<()> {
         let name_filter = &self.config.name_filter;
         if !name_filter.has_prefix_ignores() {
             return Ok(());
@@ -301,7 +303,6 @@ impl DirMove {
         }
 
         let lock_store = self.open_lock_store()?;
-        let mut reservations = TargetReservations::new();
         let merger = DirectoryMerger::new(self.config.overwrite, self.config.dryrun);
         for pair in pairs {
             if !self.config.auto && !self.config.dryrun {
@@ -321,7 +322,7 @@ impl DirMove {
                 continue;
             };
             if let Err(error) =
-                merger.merge_with_reservations(&pair.source, &pair.target, &mut reservations, &mut self.reporter())
+                merger.merge_with_reservations(&pair.source, &pair.target, claimed_destinations, &mut self.reporter())
             {
                 print_error!("Failed to merge {}: {error:#}", pair.source.display());
             }
@@ -400,21 +401,25 @@ impl DirMove {
     #[cfg(test)]
     fn move_files_to_dir(&self) -> anyhow::Result<()> {
         let directories = self.collect_directories()?;
-        self.move_files_to_dir_with_directories(&directories)
+        let mut claimed_destinations = TargetReservations::new();
+        self.move_files_to_dir_with_directories(&directories, &mut claimed_destinations)
     }
 
     /// Match input files to already-collected output directories and move confirmed file groups.
-    fn move_files_to_dir_with_directories(&self, directories: &[DirectoryInfo]) -> anyhow::Result<()> {
+    fn move_files_to_dir_with_directories(
+        &self,
+        directories: &[DirectoryInfo],
+        claimed_destinations: &mut TargetReservations,
+    ) -> anyhow::Result<()> {
         if directories.is_empty() {
             return Ok(());
         }
 
-        let mut claimed_destinations = TargetReservations::new();
         let remaining_directories: Vec<DirectoryInfo>;
         let directories = if self.config.files_only {
             directories
         } else {
-            self.move_input_directories_to_matching_output(directories, &mut claimed_destinations)?;
+            self.move_input_directories_to_matching_output(directories, claimed_destinations)?;
             // Merged source directories are removed, so files must not be matched to them anymore.
             remaining_directories = directories
                 .iter()
@@ -436,7 +441,7 @@ impl DirMove {
             &files_in_root,
             directories,
             &mut consumed_files,
-            &mut claimed_destinations,
+            claimed_destinations,
         )?;
         if remaining_files.is_empty() {
             return Ok(());
@@ -461,7 +466,7 @@ impl DirMove {
             &remaining_files,
             directories,
             &mut consumed_files,
-            &mut claimed_destinations,
+            claimed_destinations,
         )
     }
 
@@ -726,23 +731,33 @@ impl DirMove {
     }
 
     /// Create directories for files with matching prefixes and move files into them.
+    #[cfg(test)]
+    fn create_dirs_and_move_files(&self) -> anyhow::Result<()> {
+        let mut claimed_destinations = TargetReservations::new();
+        self.create_dirs_and_move_files_with_reservations(&mut claimed_destinations)
+    }
+
+    /// Create directories for files with matching prefixes and move files into them,
+    /// sharing `claimed_destinations` with earlier passes of the same run.
     ///
     /// Only considers files directly in the input roots, not recursively.
     /// Files can match multiple groups, and they remain available until actually moved.
-    fn create_dirs_and_move_files(&self) -> anyhow::Result<()> {
+    fn create_dirs_and_move_files_with_reservations(
+        &self,
+        claimed_destinations: &mut TargetReservations,
+    ) -> anyhow::Result<()> {
         let files_with_names = self.scanner().collect_files_with_names()?;
         if self.config.debug {
             report::print_grouping_names_debug(&files_with_names);
         }
 
         let mut moved_files: HashSet<PathBuf> = HashSet::new();
-        let mut claimed_destinations = TargetReservations::new();
         // Group names ignored during this session with the "s" answer, shared across custom mappings and prefix groups.
         let mut runtime_ignored: HashSet<String> = HashSet::new();
         self.process_custom_mappings_create_mode(
             &files_with_names,
             &mut moved_files,
-            &mut claimed_destinations,
+            claimed_destinations,
             &mut runtime_ignored,
         )?;
 
@@ -793,7 +808,7 @@ impl DirMove {
                 &dir_name,
                 &available_files,
                 &mut moved_files,
-                &mut claimed_destinations,
+                claimed_destinations,
                 &mut runtime_ignored,
                 group_number,
                 total_groups,

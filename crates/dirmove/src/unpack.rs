@@ -159,6 +159,18 @@ impl Unpacker {
 
     /// Delete the given unwanted directories and unpack the given candidate directories.
     pub fn unpack_candidates(&self, candidates: UnpackCandidates, observer: &mut impl UnpackObserver) {
+        let mut reservations = TargetReservations::new();
+        self.unpack_candidates_with_reservations(candidates, &mut reservations, observer);
+    }
+
+    /// Delete the given unwanted directories and unpack the given candidate directories,
+    /// sharing `reservations` across every move so later passes never overwrite destinations claimed here.
+    pub fn unpack_candidates_with_reservations(
+        &self,
+        candidates: UnpackCandidates,
+        reservations: &mut TargetReservations,
+        observer: &mut impl UnpackObserver,
+    ) {
         for directory in &candidates.unwanted {
             if self.dry_run {
                 observer.on_unpack_event(UnpackEvent::UnwantedDeleted(directory));
@@ -179,7 +191,6 @@ impl Unpacker {
         }
 
         let mut touched_directories: HashSet<PathBuf> = HashSet::new();
-        let mut reservations = TargetReservations::new();
         for directory in candidates.unpack {
             if !directory.exists() {
                 continue;
@@ -190,9 +201,9 @@ impl Unpacker {
 
             let mut plan = self.plan(&directory, &parent);
             plan.directory_moves
-                .retain(|entry| self.reserve_directory_move(entry, &mut reservations, observer));
+                .retain(|entry| self.reserve_directory_move(entry, reservations, observer));
             plan.file_moves
-                .retain(|entry| self.reserve_move(entry, false, &mut reservations, observer));
+                .retain(|entry| self.reserve_move(entry, false, reservations, observer));
             if !plan.directory_moves.is_empty() || !plan.file_moves.is_empty() {
                 observer.on_unpack_event(UnpackEvent::Planned {
                     parent: &parent,
