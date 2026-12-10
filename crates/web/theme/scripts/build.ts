@@ -1,8 +1,7 @@
 /**
  * Builds the shared theme CSS bundle into crates/web/assets/theme.css.
  *
- * Concatenates tokens.css and components.css so cli-tools-web embeds the
- * compiled stylesheet with include_str!.
+ * Concatenates tokens.css and components.css so cli-tools-web embeds the compiled stylesheet with include_str!.
  */
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
