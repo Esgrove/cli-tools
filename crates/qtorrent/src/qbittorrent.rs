@@ -6,6 +6,7 @@
 //! <https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)>
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -48,6 +49,10 @@ pub struct AddTorrentParams {
     /// Controls whether to create a subfolder for multi-file torrents.
     pub content_layout: Option<String>,
 }
+
+/// Error returned when qBittorrent definitively rejects adding a torrent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddRejectedError(String);
 
 /// Torrents that qBittorrent reported as added.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -279,15 +284,15 @@ impl QBittorrentClient {
                     .context("Failed to read the add torrent acknowledgement")?;
                 parse_add_reply(body.trim())
             }
-            StatusCode::CONFLICT => {
-                bail!("qBittorrent rejected the torrent, it may already be added")
-            }
-            StatusCode::UNSUPPORTED_MEDIA_TYPE => {
-                bail!("Torrent file is not valid")
-            }
-            StatusCode::FORBIDDEN => {
-                bail!("Authentication required or session expired")
-            }
+            StatusCode::CONFLICT => Err(anyhow::Error::new(AddRejectedError(
+                "qBittorrent rejected the torrent, it may already be added".to_owned(),
+            ))),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => Err(anyhow::Error::new(AddRejectedError(
+                "Torrent file is not valid".to_owned(),
+            ))),
+            StatusCode::FORBIDDEN => Err(anyhow::Error::new(AddRejectedError(
+                "Authentication required or session expired".to_owned(),
+            ))),
             _ => {
                 let body = response
                     .text()
@@ -666,6 +671,14 @@ impl QBittorrentClient {
     }
 }
 
+impl fmt::Display for AddRejectedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AddRejectedError {}
+
 impl TorrentListItem {
     /// Check if the torrent has completed downloading.
     ///
@@ -677,18 +690,31 @@ impl TorrentListItem {
     }
 }
 
+/// Whether an error from [`QBittorrentClient::add_torrent`] represents a definite server rejection
+/// rather than an ambiguous transport or gateway failure.
+#[must_use]
+pub fn is_definite_add_rejection(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<AddRejectedError>().is_some()
+}
+
 /// Interpret the body of a successful `/torrents/add` reply.
 fn parse_add_reply(body: &str) -> Result<AddedTorrents> {
     match body {
         "Ok." => return Ok(AddedTorrents::default()),
-        "Fails." => bail!("qBittorrent rejected the torrent, it may already be added"),
+        "Fails." => {
+            return Err(anyhow::Error::new(AddRejectedError(
+                "qBittorrent rejected the torrent, it may already be added".to_owned(),
+            )));
+        }
         _ => {}
     }
     let Ok(reply) = serde_json::from_str::<AddTorrentReply>(body) else {
         bail!("qBittorrent did not acknowledge adding the torrent");
     };
     if reply.failure_count > 0 {
-        bail!("qBittorrent rejected the torrent, it may already be added");
+        return Err(anyhow::Error::new(AddRejectedError(
+            "qBittorrent rejected the torrent, it may already be added".to_owned(),
+        )));
     }
     if reply.success_count + reply.pending_count == 0 {
         bail!("qBittorrent did not acknowledge adding the torrent");
