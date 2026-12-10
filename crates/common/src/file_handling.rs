@@ -250,7 +250,21 @@ pub fn move_file_by_copy(
     verify_copy: Option<CopyVerifier<'_>>,
     progress: Option<CopyProgress<'_>>,
 ) -> io::Result<MoveResult> {
+    let source_meta = fs::symlink_metadata(source)?;
+
+    if source == destination {
+        return Ok(MoveResult::Unchanged);
+    }
+
     if let Ok(target_meta) = fs::symlink_metadata(destination) {
+        if paths_refer_to_same_entry(source, destination) {
+            if source.file_name() == destination.file_name() {
+                return Ok(MoveResult::Unchanged);
+            }
+            rename_through_temporary(source, destination)?;
+            return Ok(MoveResult::Renamed);
+        }
+
         match policy {
             OverwritePolicy::Skip => return Ok(MoveResult::SkippedExisting),
             OverwritePolicy::Error => {
@@ -270,7 +284,6 @@ pub fn move_file_by_copy(
         }
     }
 
-    let source_meta = fs::symlink_metadata(source)?;
     if source_meta.file_type().is_symlink() {
         let (temp_file, temp_path) = create_unique_sibling_file(destination, "move-tmp", None)?;
         drop(temp_file);
@@ -1374,6 +1387,63 @@ mod test_move_file_by_copy {
         assert!(fs::symlink_metadata(&source_link).is_err());
         assert_eq!(tree.read("real/episode.mkv"), "video");
         assert_eq!(tree.read("target/show_link/episode.mkv"), "video");
+    }
+
+    #[test]
+    fn identical_source_and_destination_under_overwrite_is_unchanged() {
+        let tree = TempTree::new();
+        let file = tree.file_with("source/keep.txt", "original bytes");
+
+        let result = move_file_by_copy(&file, &file, OverwritePolicy::Overwrite, None, None).unwrap();
+
+        assert_eq!(result, MoveResult::Unchanged);
+        assert_eq!(tree.read("source/keep.txt"), "original bytes");
+        assert_eq!(tree.files(), vec!["source/keep.txt"]);
+    }
+
+    #[test]
+    fn equivalent_spelling_missing_source_hard_link_and_case_only_rename() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/note.txt", "keep");
+        let missing = tree.join("source/missing.txt");
+
+        let missing_err = move_file_by_copy(&missing, &source, OverwritePolicy::Skip, None, None).unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(tree.read("source/note.txt"), "keep");
+
+        // Equivalent path spelling to the same directory entry must return Unchanged without staging.
+        let dot_spelling = tree.join("source").join(".").join("note.txt");
+        let same_entry = move_file_by_copy(&source, &dot_spelling, OverwritePolicy::Overwrite, None, None).unwrap();
+        assert_eq!(same_entry, MoveResult::Unchanged);
+        assert_eq!(tree.read("source/note.txt"), "keep");
+        assert_eq!(tree.files(), vec!["source/note.txt"]);
+
+        // Two distinct hard links to the same inode remain separate entries.
+        let hard_link = tree.join("source/note-link.txt");
+        fs::hard_link(&source, &hard_link).unwrap();
+        let hard_link_skip = move_file_by_copy(&source, &hard_link, OverwritePolicy::Skip, None, None).unwrap();
+        assert_eq!(hard_link_skip, MoveResult::SkippedExisting);
+        assert!(source.exists() && hard_link.exists());
+
+        let hard_link_overwrite =
+            move_file_by_copy(&source, &hard_link, OverwritePolicy::Overwrite, None, None).unwrap();
+        assert_eq!(hard_link_overwrite, MoveResult::CopiedAndRemoved);
+        assert!(!source.exists());
+        assert_eq!(tree.read("source/note-link.txt"), "keep");
+
+        // On case-insensitive filesystems, a case-only change renames in place instead of deleting.
+        if !directory_is_case_sensitive(tree.path()).unwrap() {
+            let mixed = tree.file_with("source/Photo.JPG", "image");
+            let lower = tree.join("source/photo.jpg");
+            let case_result = move_file_by_copy(&mixed, &lower, OverwritePolicy::Overwrite, None, None).unwrap();
+            assert_eq!(case_result, MoveResult::Renamed);
+            assert_eq!(fs::read_to_string(&lower).unwrap(), "image");
+            let names: Vec<String> = fs::read_dir(tree.join("source"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(names.iter().any(|name| name == "photo.jpg"), "{names:?}");
+        }
     }
 }
 
