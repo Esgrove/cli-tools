@@ -508,11 +508,15 @@ fn validate_bind_host(host: &str, allow_non_loopback: bool) -> Result<String> {
     if trimmed.eq_ignore_ascii_case("localhost") {
         return Ok("127.0.0.1".to_string());
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+    let ip_candidate = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
         if !ip.is_loopback() && !allow_non_loopback {
-            bail!("Refusing to bind filefind-web to non-loopback address {trimmed}; use 127.0.0.1 or ::1");
+            bail!("Refusing to bind filefind-web to non-loopback address {ip_candidate}; use 127.0.0.1 or ::1");
         }
-        return Ok(trimmed.to_string());
+        return Ok(ip_candidate.to_string());
     }
     if !allow_non_loopback {
         bail!("Refusing to bind filefind-web to non-loopback host {trimmed}; use 127.0.0.1 or localhost");
@@ -599,6 +603,14 @@ mod test_health_and_bind_helpers {
         assert!(parse_health_http_response(wrong_status.as_bytes()).is_none());
 
         assert!(parse_health_http_response(b"not an http response").is_none());
+    }
+
+    #[test]
+    fn validate_bind_host_accepts_bracketed_ipv6_loopback() {
+        assert_eq!(validate_bind_host("[::1]", false).unwrap(), "::1");
+        assert_eq!(validate_bind_host("::1", false).unwrap(), "::1");
+        assert!(validate_bind_host("[2001:db8::1]", false).is_err());
+        assert_eq!(validate_bind_host("[2001:db8::1]", true).unwrap(), "2001:db8::1");
     }
 }
 

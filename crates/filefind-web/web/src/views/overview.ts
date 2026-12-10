@@ -6,11 +6,12 @@
 import { formatBytes } from "@cli-tools/web-theme";
 
 import { apiGet, apiPost, escapeHtml, formatCount, formatShareBps, formatUptime } from "../api";
-import type { AppNavigator, DaemonStatusSnapshot, OverviewResponse } from "../types";
+import type { AppNavigator, DaemonStatusSnapshot, OverviewResponse, VolumeOverviewRow } from "../types";
 
 export class OverviewController {
   private readonly nav: AppNavigator;
   private latestGeneration = -1;
+  private volumes: VolumeOverviewRow[] = [];
 
   constructor(nav: AppNavigator) {
     this.nav = nav;
@@ -20,6 +21,7 @@ export class OverviewController {
   /** Fetches and renders the overview snapshot. */
   async refresh(force = false): Promise<OverviewResponse | null> {
     const data = await apiGet<OverviewResponse>("/api/overview");
+    this.volumes = data.volumes;
     if (!force && data.generation === this.latestGeneration) {
       this.renderStatus(data.status);
       return data;
@@ -189,11 +191,22 @@ export class OverviewController {
         return;
       }
 
-      const chartTarget = (event.target as HTMLElement | null)?.closest<SVGElement>("[data-key]");
-      if (chartTarget) {
-        const key = chartTarget.dataset["key"] ?? "";
-        if (key.length > 0 && chartTarget.closest("#overview-category-chart") !== null) {
-          this.nav.navigateToSearch({ category: key });
+      const categoryTarget = (event.target as Element | null)?.closest<SVGElement>("[data-category]");
+      if (categoryTarget && categoryTarget.closest("#overview-category-chart") !== null) {
+        const category = categoryTarget.dataset["category"] ?? "";
+        if (category.length > 0) {
+          this.nav.navigateToSearch({ category });
+        }
+        return;
+      }
+
+      const volumeTarget = (event.target as Element | null)?.closest<SVGElement>("[data-volume-id]");
+      if (volumeTarget && volumeTarget.closest("#overview-volume-chart") !== null) {
+        const rawVolumeId = volumeTarget.dataset["volumeId"] ?? "";
+        const volumeId = Number.parseInt(rawVolumeId, 10);
+        if (Number.isFinite(volumeId)) {
+          const volume = this.volumes.find((entry) => entry.id === volumeId);
+          this.nav.navigateToExplorer(volume?.mount_point ?? "", volumeId);
         }
       }
     });

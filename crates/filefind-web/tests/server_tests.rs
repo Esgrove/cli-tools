@@ -16,11 +16,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+/// Test daemon control tracking status poll counts and pause state transitions.
 struct CountingToggleControl {
     paused: Arc<std::sync::atomic::AtomicBool>,
     poll_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Test daemon control simulating a paused embedded daemon with a live database handle.
 struct PausedControl {
     database: Arc<filefind_common::Database>,
     memory_index: Arc<RwLock<MemoryIndex>>,

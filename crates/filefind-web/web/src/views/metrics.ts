@@ -213,23 +213,25 @@ export class MetricsController {
         }
       }
 
-      // Clicking a chart bar/slice with a `data-key` drills down into Search.
-      const chartTarget = (event.target as HTMLElement | null)?.closest<SVGElement>("[data-key]");
-      if (chartTarget) {
-        const key = chartTarget.dataset["key"] ?? "";
-        if (key.length === 0) {
-          return;
-        }
-        const inExtensions = chartTarget.closest("#metrics-extensions-chart") !== null;
-        const inCategory = chartTarget.closest("#metrics-category-donut") !== null;
-        if (inExtensions) {
+      // Clicking a chart bar/slice drills down into Search.
+      const extensionTarget = (event.target as Element | null)?.closest<SVGElement>("[data-extension]");
+      if (extensionTarget && extensionTarget.closest("#metrics-extensions-chart") !== null) {
+        const extension = extensionTarget.dataset["extension"] ?? "";
+        if (extension.length > 0) {
           this.nav.navigateToSearch({
-            extensions: key === "(none)" ? "" : key,
+            extensions: extension === "(none)" ? "" : extension,
             volumeId: this.selectedVolumeId === null ? "" : String(this.selectedVolumeId),
           });
-        } else if (inCategory) {
+        }
+        return;
+      }
+
+      const categoryTarget = (event.target as Element | null)?.closest<SVGElement>("[data-category]");
+      if (categoryTarget && categoryTarget.closest("#metrics-category-donut") !== null) {
+        const category = categoryTarget.dataset["category"] ?? "";
+        if (category.length > 0) {
           this.nav.navigateToSearch({
-            category: key,
+            category,
             volumeId: this.selectedVolumeId === null ? "" : String(this.selectedVolumeId),
           });
         }

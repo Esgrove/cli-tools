@@ -148,4 +148,30 @@ describe("template and controller DOM selector contract", () => {
     expect(bundle.length).toBeGreaterThan(0);
     expect(/\bexport\s*\{/.test(bundle)).toBe(false);
   });
+
+  test("SVG chart click selectors match data attributes emitted by charts.rs", () => {
+    const webDir = resolve(import.meta.dir, "..");
+    const chartsSource = readFileSync(resolve(webDir, "../src/charts.rs"), "utf8");
+    const overviewSource = readFileSync(resolve(webDir, "src/views/overview.ts"), "utf8");
+    const metricsSource = readFileSync(resolve(webDir, "src/views/metrics.ts"), "utf8");
+
+    const emittedAttrs = new Set<string>();
+    for (const match of chartsSource.matchAll(/data_attribute:\s*Some\(\("(data-[a-z-]+)"/g)) {
+      if (match[1]) {
+        emittedAttrs.add(match[1]);
+      }
+    }
+
+    expect(emittedAttrs.has("data-volume-id")).toBe(true);
+    expect(emittedAttrs.has("data-category")).toBe(true);
+    expect(emittedAttrs.has("data-extension")).toBe(true);
+
+    // Controllers must query the emitted attributes rather than non-existent data-key.
+    expect(overviewSource.includes("[data-key]")).toBe(false);
+    expect(metricsSource.includes("[data-key]")).toBe(false);
+    expect(overviewSource.includes("[data-category]")).toBe(true);
+    expect(overviewSource.includes("[data-volume-id]")).toBe(true);
+    expect(metricsSource.includes("[data-category]")).toBe(true);
+    expect(metricsSource.includes("[data-extension]")).toBe(true);
+  });
 });
