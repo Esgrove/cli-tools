@@ -1101,4 +1101,63 @@ mod test_simultaneous_replay_preservation {
             77
         );
     }
+
+    #[test]
+    fn ordinary_queued_rename_preserves_reused_source_while_still_applying_real_overwrites() {
+        // Case 1: Watcher already observed A -> B (50 bytes) and a replacement file (9 bytes) took A.
+        let reused = ReplayIndex::new();
+        let a = reused.indexed_path("a.txt");
+        let b = reused.indexed_path("b.txt");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::write(&a, vec![b'r'; 9]).unwrap();
+        std::fs::write(&b, vec![b'o'; 50]).unwrap();
+        reused.insert_entry(&a, 9, None);
+        reused.insert_entry(&b, 50, None);
+        enqueue(&reused.database(), &[PathChange::moved_file(&a, &b)], false).unwrap();
+        let rev_before = reused.database().index_revision().unwrap();
+
+        let drain = drain_pending(&reused.updater());
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert_eq!(drain.report.not_indexed, 1);
+        assert_eq!(reused.database().index_revision().unwrap(), rev_before);
+
+        let db = reused.database();
+        assert_eq!(db.get_file_by_path(&a.to_string_lossy()).unwrap().unwrap().size, 9);
+        assert_eq!(db.get_file_by_path(&b.to_string_lossy()).unwrap().unwrap().size, 50);
+
+        // MemoryIndex loaded from the database matches exact rows too.
+        let memory = crate::MemoryIndex::load_from_database(&db).unwrap();
+        assert_eq!(memory.get_file_by_path(&a.to_string_lossy()).unwrap().size, 9);
+        assert_eq!(memory.get_file_by_path(&b.to_string_lossy()).unwrap().size, 50);
+
+        // Case 2: Actual overwrite of an old destination (A moved to B on disk, A no longer exists).
+        let overwrite = ReplayIndex::new();
+        let src = overwrite.indexed_path("src.txt");
+        let dst = overwrite.indexed_path("dst.txt");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, vec![b'o'; 50]).unwrap();
+        overwrite.insert_entry(&src, 50, None);
+        overwrite.insert_entry(&dst, 20, None);
+        enqueue(&overwrite.database(), &[PathChange::moved_file(&src, &dst)], false).unwrap();
+
+        let overwrite_drain = drain_pending(&overwrite.updater());
+        assert_eq!(overwrite_drain.report.errors, Vec::<String>::new());
+        assert_eq!(overwrite_drain.report.moved, 1);
+        assert!(
+            overwrite
+                .database()
+                .get_file_by_path(&src.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            overwrite
+                .database()
+                .get_file_by_path(&dst.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .size,
+            50
+        );
+    }
 }

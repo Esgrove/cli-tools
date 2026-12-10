@@ -356,6 +356,9 @@ impl IndexUpdater {
         // so entries on an NTFS volume take the reference they have on disk after the move.
         let reads_references = session.is_on_ntfs_volume(&resolved_to);
         if is_directory {
+            if directory_move_already_observed(session, &resolved_from, Path::new(from), &resolved_to, Path::new(to)) {
+                return Ok(ChangeOutcome::NotIndexed);
+            }
             let outcome =
                 session.reconcile_moved_directory_in_scope(&resolved_from, &resolved_to, &new_name, &self.scope)?;
             if outcome.moved > 0 && reads_references {
@@ -374,6 +377,16 @@ impl IndexUpdater {
         } else {
             None
         };
+        if file_move_already_observed(
+            session,
+            &resolved_from,
+            Path::new(from),
+            &resolved_to,
+            Path::new(to),
+            reference,
+        ) {
+            return Ok(ChangeOutcome::NotIndexed);
+        }
         if session.reconcile_moved_file(&resolved_from, &resolved_to, &new_name, true, reference)? {
             Ok(ChangeOutcome::Moved)
         } else {
@@ -536,6 +549,58 @@ pub(crate) fn absolute_path_string(path: &Path) -> Result<String> {
     let absolute: PathBuf = std::path::absolute(path)
         .with_context(|| format!("Failed to resolve the absolute path of {}", path.display()))?;
     Ok(path_to_utf8(&absolute)?.to_string())
+}
+
+/// Return whether an ordinary queued file move `old_key -> new_key` was already observed in the index
+/// and the source path was reused by a distinct file on disk.
+fn file_move_already_observed(
+    session: &DatabaseWriteSession,
+    old_key: &str,
+    old_disk_path: &Path,
+    new_key: &str,
+    new_disk_path: &Path,
+    dest_mft_reference: Option<u64>,
+) -> bool {
+    if old_key == new_key {
+        return false;
+    }
+    let Ok(Some(old_row)) = session.get_file_by_path(old_key) else {
+        return false;
+    };
+    let Ok(Some(new_row)) = session.get_file_by_path(new_key) else {
+        return false;
+    };
+    if let Some(dest_ref) = dest_mft_reference
+        && new_row.mft_reference == Some(dest_ref)
+        && old_row.mft_reference != Some(dest_ref)
+    {
+        return true;
+    }
+    let old_live = std::fs::symlink_metadata(old_disk_path).is_ok_and(|meta| !meta.is_dir());
+    let new_live = std::fs::symlink_metadata(new_disk_path).is_ok_and(|meta| !meta.is_dir());
+    old_live
+        && new_live
+        && !cli_tools_common::paths_refer_to_same_entry(old_disk_path, new_disk_path)
+        && stored_row_matches_disk(&new_row, new_disk_path) == Some(true)
+}
+
+/// Return whether a queued directory move was already observed while a distinct directory now exists at `old_disk_path`.
+fn directory_move_already_observed(
+    session: &DatabaseWriteSession,
+    old_key: &str,
+    old_disk_path: &Path,
+    new_key: &str,
+    new_disk_path: &Path,
+) -> bool {
+    if old_key == new_key {
+        return false;
+    }
+    let Ok(Some(_)) = session.get_file_by_path(new_key) else {
+        return false;
+    };
+    let old_live = std::fs::symlink_metadata(old_disk_path).is_ok_and(|meta| meta.is_dir());
+    let new_live = std::fs::symlink_metadata(new_disk_path).is_ok_and(|meta| meta.is_dir());
+    old_live && new_live && !cli_tools_common::paths_refer_to_same_entry(old_disk_path, new_disk_path)
 }
 
 /// Return whether both `old_path` and `new_path` already match the final files on disk
