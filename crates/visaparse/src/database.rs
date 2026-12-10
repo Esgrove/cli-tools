@@ -163,7 +163,7 @@ impl VisaDatabase {
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(path: &Path) -> Result<Self> {
         let resolved = store::resolve_unified_database_paths(path, &[])?;
-        if !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+        if !resolved.legacy_sources.is_empty() {
             cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
         }
         let database = store::open_at(&resolved.destination)?;
@@ -1402,5 +1402,40 @@ mod test_visa_database {
             .find(|meta| meta.content_hash == hash_a)
             .unwrap();
         assert_eq!(meta_a.source_path, normalize_source_path(&path_a));
+    }
+
+    #[cfg(feature = "legacy-sqlite-import")]
+    #[test]
+    fn open_at_refuses_active_legacy_worker_even_when_redb_already_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let redb_path = directory.path().join("cli-tools.redb");
+        let legacy_path = directory.path().join("cli-tools.db");
+
+        drop(VisaDatabase::open_at(&redb_path).unwrap());
+
+        let conn = cli_tools_db::legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE active_locks (
+                 canonical_path TEXT PRIMARY KEY,
+                 owner_id TEXT NOT NULL,
+                 tool TEXT NOT NULL,
+                 pid INTEGER NOT NULL,
+                 hostname TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             INSERT INTO active_locks VALUES (
+                 '/statements/2024.xml', 'owner-1', 'visaparse', {}, 'legacy-host', {}
+             );",
+            std::process::id(),
+            i64::MAX / 2
+        ))
+        .unwrap();
+        drop(conn);
+
+        let Err(error) = VisaDatabase::open_at(&redb_path) else {
+            panic!("read-write VisaDatabase::open_at must fail closed while legacy worker is active");
+        };
+        assert!(error.to_string().contains("legacy v14 worker"), "{error}");
+        assert!(VisaDatabase::open_read_only_at(&redb_path).unwrap().is_some());
     }
 }

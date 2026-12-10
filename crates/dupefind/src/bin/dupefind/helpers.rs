@@ -90,15 +90,14 @@ pub fn clean_cache(verbose: bool) -> Result<()> {
     let mut cache = ScanCache::open()?;
     let stats = cache.cache_stats()?;
     if verbose {
-        println!(
-            "{}",
-            format!(
-                "Database: {}",
+        let display_path = cache.db_path().map_or_else(
+            || {
                 cli_tools_db::store::database_path()
                     .map_or_else(|_| "cli-tools.redb".to_string(), |path| path.display().to_string())
-            )
-            .bold()
+            },
+            |path| path.display().to_string(),
         );
+        println!("{}", format!("Database: {display_path}").bold());
     }
     if stats.scanned_files_count == 0 && stats.file_hashes_count == 0 {
         println!("Cache is empty");

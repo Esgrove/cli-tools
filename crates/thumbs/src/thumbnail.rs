@@ -158,7 +158,7 @@ impl ThumbnailCreator {
         let mut cache = if self.config.no_cache {
             None
         } else {
-            ScanCache::open().ok()
+            ScanCache::open_default_optional()?
         };
         let cached_entries: HashMap<String, CachedVideoInfo> = cache
             .as_ref()

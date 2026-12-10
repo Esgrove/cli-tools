@@ -130,6 +130,9 @@ pub fn clear_database(database: &Database) -> Result<()> {
 }
 
 /// Report the `vconvert` database contents after ensuring legacy `SQLite` tables have migrated.
+///
+/// # Errors
+/// Returns an error if querying pending file or scan cache counts fails.
 pub fn migrate_database(database: &Database) -> Result<()> {
     let stats = database.get_stats()?;
     let scanned_files = database.scanned_file_count()?;

@@ -294,7 +294,7 @@ impl ScanCache {
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
         let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
-        if !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+        if !resolved.legacy_sources.is_empty() {
             cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
         }
         let database = store::open_at(&resolved.destination)?;
@@ -608,6 +608,12 @@ impl ScanCache {
             file_hashes_count: self.file_hash_count()?,
             database_size_bytes,
         })
+    }
+
+    /// Return the resolved `redb` database path when opened on disk, or `None` for an in-memory cache.
+    #[must_use]
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
     }
 
     /// Return a writable database reference or an error if opened read-only.
@@ -1638,5 +1644,41 @@ mod test_pending_files_reconciliation {
             read_pending_paths(&cache),
             vec!["/inbox/Show2/ep2.mkv", "/library/Show/ep1.mkv", "/library/move_me.mkv",]
         );
+    }
+
+    #[cfg(feature = "legacy-sqlite-import")]
+    #[test]
+    fn open_at_refuses_active_legacy_worker_even_when_redb_already_exists() {
+        let temp = TempDir::new().unwrap();
+        let redb_path = temp.path().join("cli-tools.redb");
+        let legacy_path = temp.path().join("cli-tools.db");
+
+        drop(ScanCache::open_at(&redb_path).unwrap());
+
+        let connection = Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE active_locks (
+                     canonical_path TEXT PRIMARY KEY,
+                     owner_id TEXT NOT NULL,
+                     tool TEXT NOT NULL,
+                     pid INTEGER NOT NULL,
+                     hostname TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL
+                 );
+                 INSERT INTO active_locks VALUES (
+                     '/media/clip.mkv', 'owner-1', 'vconvert', {}, 'legacy-host', {}
+                 );",
+                std::process::id(),
+                i64::MAX / 2
+            ))
+            .unwrap();
+        drop(connection);
+
+        let Err(error) = ScanCache::open_at(&redb_path) else {
+            panic!("read-write ScanCache::open_at must fail closed while legacy worker is active");
+        };
+        assert!(error.to_string().contains("legacy v14 worker"), "{error}");
+        assert!(ScanCache::open_read_only_at(&redb_path).unwrap().is_some());
     }
 }

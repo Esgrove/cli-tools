@@ -191,7 +191,7 @@ impl Database {
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
         let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
-        if !resolved.destination.exists() && !resolved.legacy_sources.is_empty() {
+        if !resolved.legacy_sources.is_empty() {
             cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
         }
         let database = store::open_at(&resolved.destination)?;
@@ -813,10 +813,13 @@ impl Database {
         }
     }
 
-    /// Get the database path for display purposes.
+    /// Get the resolved `redb` database path for display purposes.
     #[must_use]
     pub fn path() -> PathBuf {
-        store::database_path().unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
+        store::database_path().map_or_else(
+            |_| PathBuf::from(store::DATABASE_FILENAME),
+            |path| Self::resolve_display_path(&path),
+        )
     }
 
     /// Inspect whether legacy `vconvert`
@@ -880,6 +883,13 @@ impl Database {
     #[cfg(test)]
     fn initialize(&self) -> Result<()> {
         self.initialize_with_legacy(&[])
+    }
+
+    /// Resolve `requested` to the active `redb` destination path for display, falling back to `requested`.
+    #[must_use]
+    fn resolve_display_path(requested: &Path) -> PathBuf {
+        store::resolve_unified_database_paths(requested, &[LEGACY_VCONVERT_DB])
+            .map_or_else(|_| requested.to_path_buf(), |resolved| resolved.destination)
     }
 }
 
@@ -3683,5 +3693,47 @@ mod test_database_mutation_gaps {
             ..same_secs
         };
         assert!(stale_secs.is_changed_from(&metadata));
+    }
+
+    #[cfg(feature = "legacy-sqlite-import")]
+    #[test]
+    fn open_at_refuses_active_legacy_worker_even_when_redb_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let redb_path = dir.path().join("cli-tools.redb");
+        let legacy_path = dir.path().join("cli-tools.db");
+
+        // Initialize cli-tools.redb first at schema version 1.
+        drop(Database::open_at(&redb_path).unwrap());
+
+        // Seed an active legacy v14 lock in sibling cli-tools.db.
+        let conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE active_locks (
+                 canonical_path TEXT PRIMARY KEY,
+                 owner_id TEXT NOT NULL,
+                 tool TEXT NOT NULL,
+                 pid INTEGER NOT NULL,
+                 hostname TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             INSERT INTO active_locks VALUES (
+                 '/media/clip.mkv', 'owner-1', 'vconvert', {}, 'legacy-host', {}
+             );",
+            std::process::id(),
+            i64::MAX / 2
+        ))
+        .unwrap();
+        drop(conn);
+
+        let Err(error) = Database::open_at(&redb_path) else {
+            panic!("read-write open_at must fail closed when a legacy v14 worker is active");
+        };
+        assert!(error.to_string().contains("legacy v14 worker"), "{error}");
+
+        // Read-only inspection still succeeds.
+        assert!(Database::open_read_only_at(&redb_path).unwrap().is_some());
+
+        // Legacy SQLite display path resolves to the sibling redb destination.
+        assert_eq!(Database::resolve_display_path(&legacy_path), redb_path);
     }
 }
