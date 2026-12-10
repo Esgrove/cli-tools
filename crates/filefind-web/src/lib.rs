@@ -11,6 +11,7 @@ pub mod routes;
 pub mod source;
 pub mod state;
 
+use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -20,6 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use filefind_common::{PathMapping, WebConfig};
 use tokio::net::TcpListener;
+use tokio::signal;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -32,6 +34,8 @@ pub use crate::source::{
 };
 pub use crate::state::{AppState, CSRF_HEADER_NAME, TrustedAuthority};
 
+/// Maximum time to wait for in-flight HTTP requests to drain after a shutdown signal.
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout used when probing whether a `filefind-web` server is already listening.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Maximum number of bytes read from a health probe HTTP response.
@@ -171,13 +175,16 @@ pub async fn start_web_server(source: Arc<WebDataSource>, options: WebServerOpti
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let join_handle = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
+        serve_with_bounded_shutdown(
+            listener,
+            router,
+            async move {
                 let _ = shutdown_rx.await;
-                let _ = sse_shutdown_tx.send(true);
-            })
-            .await
-            .context("filefind-web HTTP server exited with an error")
+            },
+            sse_shutdown_tx,
+            SHUTDOWN_DRAIN_TIMEOUT,
+        )
+        .await
     });
 
     Ok(RunningWebServer {
@@ -219,13 +226,41 @@ where
     let router = build_router(state);
     on_ready(&url);
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            let _ = sse_shutdown_tx.send(true);
-        })
-        .await
-        .context("filefind-web HTTP server exited with an error")
+    serve_with_bounded_shutdown(listener, router, shutdown, sse_shutdown_tx, SHUTDOWN_DRAIN_TIMEOUT).await
+}
+
+/// Register OS shutdown signal handlers eagerly and return a future resolving on `SIGINT` or Unix `SIGTERM`.
+///
+/// Eager registration surfaces platform signal-handler errors at startup rather than panicking during shutdown.
+///
+/// # Errors
+/// Returns an error if the Unix `SIGTERM` signal handler cannot be installed.
+pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    #[cfg(unix)]
+    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("Failed to install SIGTERM signal handler")?;
+
+    Ok(async move {
+        let ctrl_c = async {
+            if let Err(error) = signal::ctrl_c().await {
+                tracing::warn!(%error, "Ctrl+C signal listener failed");
+                std::future::pending::<()>().await;
+            }
+        };
+
+        #[cfg(unix)]
+        let terminate_future = async {
+            let _ = terminate.recv().await;
+        };
+
+        #[cfg(not(unix))]
+        let terminate_future = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {},
+            () = terminate_future => {},
+        }
+    })
 }
 
 /// Probe `http://<host>:<port>/api/health` and parse structured `filefind-web` capabilities.
@@ -399,6 +434,46 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     }
 }
 
+/// Serve `router` on `listener` until `shutdown` resolves, cancelling SSE streams and bounding connection drain.
+async fn serve_with_bounded_shutdown<Fut>(
+    listener: TcpListener,
+    router: axum::Router,
+    shutdown: Fut,
+    sse_shutdown_tx: watch::Sender<bool>,
+    drain_timeout: Duration,
+) -> Result<()>
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (axum_shutdown_tx, axum_shutdown_rx) = oneshot::channel::<()>();
+    let mut server_future = Box::pin(
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = axum_shutdown_rx.await;
+            })
+            .into_future(),
+    );
+
+    let server_result = tokio::select! {
+        result = &mut server_future => result,
+        () = shutdown => {
+            let _ = sse_shutdown_tx.send(true);
+            let _ = axum_shutdown_tx.send(());
+            tokio::time::timeout(drain_timeout, &mut server_future)
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::warn!(
+                        timeout_ms = drain_timeout.as_millis(),
+                        "filefind-web graceful shutdown drain timed out; stopping server"
+                    );
+                    Ok(())
+                })
+        }
+    };
+
+    server_result.context("filefind-web HTTP server exited with an error")
+}
+
 /// Parse an HTTP/1.x `200 OK` response body from `GET /api/health` into [`WebHealthResponse`].
 fn parse_health_http_response(raw_response: &[u8]) -> Option<WebHealthResponse> {
     let text = std::str::from_utf8(raw_response).ok()?;
@@ -524,5 +599,72 @@ mod test_health_and_bind_helpers {
         assert!(parse_health_http_response(wrong_status.as_bytes()).is_none());
 
         assert!(parse_health_http_response(b"not an http response").is_none());
+    }
+}
+
+#[cfg(test)]
+mod test_bounded_shutdown {
+    use axum::Router;
+    use axum::routing::get;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_signal_registers_cleanly() {
+        let _signal = shutdown_signal().expect("shutdown signal should register");
+    }
+
+    #[tokio::test]
+    async fn bounded_shutdown_cancels_stalled_request_after_drain_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_entered_tx, request_entered_rx) = oneshot::channel::<()>();
+        let entered_cell = Arc::new(tokio::sync::Mutex::new(Some(request_entered_tx)));
+
+        let router = Router::new().route(
+            "/slow",
+            get(move || {
+                let entered_cell = Arc::clone(&entered_cell);
+                async move {
+                    let sender = entered_cell.lock().await.take();
+                    if let Some(tx) = sender {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    "done"
+                }
+            }),
+        );
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (sse_shutdown_tx, mut sse_shutdown_rx) = watch::channel(false);
+        let drain_timeout = Duration::from_millis(80);
+        let server_task = tokio::spawn(async move {
+            serve_with_bounded_shutdown(
+                listener,
+                router,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                sse_shutdown_tx,
+                drain_timeout,
+            )
+            .await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET /slow HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+        request_entered_rx.await.unwrap();
+
+        let _ = shutdown_tx.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("bounded drain must not hang waiting for 30s handler")
+            .unwrap();
+        assert!(outcome.is_ok());
+        assert!(*sse_shutdown_rx.borrow_and_update());
+        drop(client);
     }
 }
