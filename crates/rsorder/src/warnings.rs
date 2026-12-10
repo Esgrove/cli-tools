@@ -851,6 +851,112 @@ mod test_large_file_warnings {
         let warnings = check_source_with_warnings(source, &options).unwrap().warnings;
         assert_eq!(warnings, Vec::new());
     }
+
+    #[test]
+    fn excludes_cfg_test_items_inside_inline_modules_and_non_fn_impl_members() {
+        let source = concat!(
+            "//! Module.\n",
+            "\n",
+            "mod inner {\n",
+            "    /// Helper.\n",
+            "    pub fn run() {}\n",
+            "\n",
+            "    #[cfg(test)]\n",
+            "    fn test_only_inner() {\n",
+            "        let a = 1;\n",
+            "        let b = 2;\n",
+            "        let _ = a + b;\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "/// Type.\n",
+            "pub struct Demo;\n",
+            "\n",
+            "impl Demo {\n",
+            "    #[cfg(test)]\n",
+            "    const TEST_CONST: usize = {\n",
+            "        let a = 1;\n",
+            "        a + 1\n",
+            "    };\n",
+            "\n",
+            "    #[cfg(test)]\n",
+            "    type TestType = (\n",
+            "        usize,\n",
+            "        usize,\n",
+            "    );\n",
+            "\n",
+            "    #[cfg(test)]\n",
+            "    some_macro!(\n",
+            "        a,\n",
+            "        b,\n",
+            "    );\n",
+            "}\n",
+        );
+        // 36 total lines minus 6 lines in inner fn, 5 in TEST_CONST, 5 in TestType, 5 in some_macro! = 15 non-test lines.
+        let exact = WarningOptions::new().with_max_lines(Some(15));
+        assert_eq!(check_source_with_warnings(source, &exact).unwrap().warnings, Vec::new());
+        let under = WarningOptions::new().with_max_lines(Some(14));
+        let warnings = check_source_with_warnings(source, &under).unwrap().warnings;
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, WarningKind::LargeFile);
+        assert!(warnings[0].message.contains("15 non-test lines"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn excludes_all_cfg_test_item_kinds_from_line_count() {
+        let source = concat!(
+            "//! Module.\n",
+            "#[cfg(test)] const A: usize = 1;\n",
+            "#[cfg(test)] enum E { V }\n",
+            "#[cfg(test)] extern crate std as s;\n",
+            "#[cfg(test)] extern \"C\" { fn ext(); }\n",
+            "#[cfg(test)] impl S {}\n",
+            "#[cfg(test)] foo!();\n",
+            "#[cfg(test)] mod m {}\n",
+            "#[cfg(test)] static ST: usize = 1;\n",
+            "#[cfg(test)] struct S;\n",
+            "#[cfg(test)] trait T {}\n",
+            "#[cfg(test)] trait TA = Copy;\n",
+            "#[cfg(test)] type Ty = usize;\n",
+            "#[cfg(test)] union U { x: u32 }\n",
+            "#[cfg(test)] use std::fmt;\n",
+            "/// Entry.\n",
+            "pub fn entry() {}\n",
+        );
+        let parsed: syn::File = syn::parse_str(source).unwrap();
+        assert_eq!(parsed.items.iter().filter(|item| item_has_cfg_test(item)).count(), 14);
+    }
+
+    #[test]
+    fn merges_adjacent_overlapping_and_disjoint_line_ranges() {
+        let mut ranges = vec![
+            LineRange { start: 10, end: 12 },
+            LineRange { start: 1, end: 3 },
+            LineRange { start: 4, end: 5 },
+            LineRange { start: 11, end: 14 },
+        ];
+        // [1..=5] = 5 lines, [10..=14] = 5 lines => 10 total.
+        assert_eq!(merged_line_count(&mut ranges), 10);
+    }
+
+    #[test]
+    fn formats_warning_and_warning_kind_display() {
+        let warning = Warning {
+            line: 7,
+            kind: WarningKind::LargeFile,
+            message: "too many lines".to_string(),
+        };
+        assert_eq!(warning.to_string(), "too many lines");
+        assert_eq!(WarningKind::LargeFile.to_string(), "large file");
+        assert_eq!(WarningKind::MissingModuleDoc.to_string(), "missing module doc");
+        assert_eq!(WarningKind::MissingDocstring.to_string(), "missing docstring");
+        assert_eq!(WarningKind::MissingErrorsDoc.to_string(), "missing # Errors doc");
+        assert_eq!(
+            WarningKind::InconsistentMemberDocs.to_string(),
+            "inconsistent member docs"
+        );
+        assert_eq!(WarningKind::NestedTestModule.to_string(), "nested test module");
+    }
 }
 
 #[cfg(test)]
@@ -1001,6 +1107,50 @@ mod test_docstring_warnings {
             found[1].2.contains("enum Kind") && found[1].2.contains("Beta"),
             "{}",
             found[1].2
+        );
+    }
+
+    #[test]
+    fn checks_unions_trait_aliases_inline_modules_and_non_doc_attributes() {
+        let source = concat!(
+            "//! Module.\n",
+            "\n",
+            "#[derive(Clone, Copy)]\n",
+            "union Raw { a: u32, b: f32 }\n",
+            "\n",
+            "/// Documented union.\n",
+            "union DocRaw { a: u32, b: f32 }\n",
+            "\n",
+            "#[doc(inline)]\n",
+            "trait Alias = Copy;\n",
+            "\n",
+            "/// Documented alias.\n",
+            "trait DocAlias = Copy;\n",
+            "\n",
+            "mod nested {\n",
+            "    fn missing_inner() {}\n",
+            "}\n",
+            "\n",
+            "#[doc(hidden)]\n",
+            "mod hidden_nested {\n",
+            "    fn ignored_inner() {}\n",
+            "}\n",
+            "\n",
+            "/// Paren result without errors doc.\n",
+            "pub fn paren_result() -> (Result<(), String>) { Ok(()) }\n",
+            "\n",
+            "/// Qualified associated type named Result is not a Result.\n",
+            "pub fn qualified_result<T: Iterator>() -> <T as Iterator>::Result { todo!() }\n",
+        );
+        let found = kinds_and_lines(source);
+        assert_eq!(
+            found.iter().map(|(line, kind, _)| (*line, *kind)).collect::<Vec<_>>(),
+            vec![
+                (3, WarningKind::MissingDocstring),
+                (9, WarningKind::MissingDocstring),
+                (16, WarningKind::MissingDocstring),
+                (24, WarningKind::MissingErrorsDoc),
+            ]
         );
     }
 }
