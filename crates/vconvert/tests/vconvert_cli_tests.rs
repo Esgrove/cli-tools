@@ -979,3 +979,101 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
         );
     }
 }
+
+#[test]
+fn movie_conversion_and_mux_preserve_sidecars_replaced_during_ffmpeg() {
+    // Fake ffmpeg that writes mapped subtitle tracks and atomically replaces any sidecar named *Edited*.
+    let editing_ffmpeg = r#"#!/bin/sh
+PATH="${PATH}:/bin:/usr/bin"
+previous=; input=; external=0; languages=
+for argument; do
+    case "$previous" in
+        -i)
+            if [ -z "$input" ]; then
+                input=$argument
+            else
+                case "$argument" in
+                    *Edited.English.srt)
+                        printf 'edited during encode\n' > "${argument}.tmp"
+                        mv "${argument}.tmp" "$argument"
+                        ;;
+                    *Pair.English.idx)
+                        sub="${argument%.idx}.sub"
+                        printf 'edited sub payload\n' > "${sub}.tmp"
+                        mv "${sub}.tmp" "$sub"
+                        ;;
+                esac
+            fi
+            ;;
+        -map) case "$argument" in
+            [1-9]*:s*) external=$((external+1));;
+        esac;;
+        -metadata:s:s:*) languages="$languages ${argument#language=}";;
+    esac
+    previous=$argument
+done
+printf 'hevc\n' > "$previous"
+set -- $languages
+while [ "$external" -gt 0 ]; do
+    printf 'subtitle=%s\n' "${1-}" >> "$previous"
+    [ "$#" = 0 ] || shift
+    external=$((external-1))
+done
+"#;
+
+    let sandbox = Sandbox::new(editing_ffmpeg);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+
+    // 1. Conversion path: Edited sidecar survives while unchanged sidecar is deleted.
+    let conv_video = sandbox.videos().join("Edited.mkv");
+    let conv_edited_srt = sandbox.videos().join("Edited.English.srt");
+    let conv_unchanged_srt = sandbox.videos().join("Edited.Finnish.srt");
+    fs::write(
+        &conv_video,
+        b"h264 source video with plenty of payload data to compress cleanly into hevc output",
+    )
+    .unwrap();
+    fs::write(&conv_edited_srt, b"original english subtitles").unwrap();
+    fs::write(&conv_unchanged_srt, b"original finnish subtitles").unwrap();
+
+    // 2. Subtitle-mux path with paired .idx/.sub: editing .sub keeps BOTH .idx and .sub usable.
+    let mux_video = sandbox.videos().join("Pair.x265.mkv");
+    let pair_idx = sandbox.videos().join("Pair.English.idx");
+    let pair_sub = sandbox.videos().join("Pair.English.sub");
+    fs::write(&mux_video, b"hevc already encoded").unwrap();
+    fs::write(&pair_idx, b"idx header").unwrap();
+    fs::write(&pair_sub, b"original sub payload").unwrap();
+
+    let output = sandbox.run(&["--movie", "--delete"]);
+    assert!(
+        output.status.success(),
+        "vconvert --movie should succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Completed outputs exist.
+    assert!(sandbox.videos().join("Edited.x265.mkv").is_file());
+    assert!(sandbox.videos().join("Pair.x265.mkv").is_file());
+
+    // Edited .srt survived with the new contents.
+    // Unchanged .srt was removed.
+    assert_eq!(
+        fs::read_to_string(&conv_edited_srt).ok().as_deref(),
+        Some("edited during encode\n"),
+        "sidecar edited during conversion must survive"
+    );
+    assert!(!conv_unchanged_srt.exists(), "unchanged sidecar should be removed");
+
+    // Paired .idx/.sub both survived so the edited VobSub pair stays usable.
+    assert_eq!(
+        fs::read_to_string(&pair_idx).ok().as_deref(),
+        Some("idx header"),
+        "paired .idx must survive when .sub changed during muxing"
+    );
+    assert_eq!(
+        fs::read_to_string(&pair_sub).ok().as_deref(),
+        Some("edited sub payload\n"),
+        "edited .sub must survive"
+    );
+}

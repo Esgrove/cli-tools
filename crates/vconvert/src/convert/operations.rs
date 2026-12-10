@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use tempfile::TempPath;
 
 use super::VideoConvert;
+use super::file_disposal::capture_subtitle_identities;
 use crate::ffmpeg::{
     ConversionOptions, build_conversion_command, build_movie_mux_command, build_remux_command, check_output_duration,
     probe_video_info, probe_video_stream_duration, register_staged_path, run_command_isolated, unregister_staged_path,
@@ -207,6 +208,7 @@ impl VideoConvert<'_> {
             Err(error) => return (failed(format!("Failed to build ffmpeg command: {error}")), None),
         };
 
+        let captured_subtitles = capture_subtitle_identities(subtitle_files);
         let output_info = match self.run_conversion(
             &mut ffmpeg_command,
             conversion_options,
@@ -225,7 +227,7 @@ impl VideoConvert<'_> {
         if let Err(error) = self.publish_output(staged, input, output, false) {
             return (failed(error.to_string()), None);
         }
-        self.delete_subtitle_files(subtitle_files);
+        self.delete_verified_subtitle_files(&captured_subtitles);
 
         (
             ProcessResult::Converted {
@@ -289,6 +291,7 @@ impl VideoConvert<'_> {
             return (success, None);
         }
 
+        let captured_subtitles = capture_subtitle_identities(&file.subtitle_files);
         let run = |command: &mut Command| {
             run_command_isolated(command).map_err(|error| format!("Failed to execute ffmpeg: {error}"))
         };
@@ -334,7 +337,7 @@ impl VideoConvert<'_> {
             return (failed(error.to_string()), None);
         }
 
-        self.delete_subtitle_files(&file.subtitle_files);
+        self.delete_verified_subtitle_files(&captured_subtitles);
 
         (success, Some(output_info))
     }
