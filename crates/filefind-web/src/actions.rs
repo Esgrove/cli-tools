@@ -60,20 +60,30 @@ pub enum IndexSyncStatus {
 /// # Errors
 /// Returns an error if the path is not indexed, does not exist on disk, or spawning the file manager fails.
 pub fn reveal_indexed_path(state: &AppState, raw_path: &str) -> Result<()> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
+    reveal_indexed_path_with(state, raw_path, spawn_file_manager_reveal)
+}
+
+/// Reveal an indexed file or directory using a caller-supplied reveal adapter.
+///
+/// # Errors
+/// Returns an error if the path is empty, not indexed, does not exist on disk, or the reveal adapter fails.
+pub fn reveal_indexed_path_with<F>(state: &AppState, raw_path: &str, reveal_fn: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    if raw_path.is_empty() {
         bail!("Path cannot be empty");
     }
-    if !state.source.contains_path(trimmed)? {
+    if !state.source.contains_path(raw_path)? {
         bail!("Refusing to reveal path that is not present in the filefind index");
     }
 
-    let path = Path::new(trimmed);
+    let path = Path::new(raw_path);
     if !path.exists() {
-        bail!("Path does not exist on disk: {trimmed}");
+        bail!("Path does not exist on disk: {raw_path}");
     }
 
-    spawn_file_manager_reveal(path)
+    reveal_fn(path)
 }
 
 /// Move one or more indexed files to the operating system trash and reconcile the index.
@@ -110,24 +120,23 @@ where
     let mut first_lookup_error: Option<anyhow::Error> = None;
 
     for raw_path in paths {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
+        if raw_path.is_empty() {
             failed += 1;
             results.push(failed_item(raw_path.clone(), "Empty path"));
             continue;
         }
 
-        match state.source.contains_path(trimmed) {
+        match state.source.contains_path(raw_path) {
             Ok(true) => {}
             Ok(false) => {
                 failed += 1;
-                results.push(failed_item(trimmed.to_string(), "Path is not in the filefind index"));
+                results.push(failed_item(raw_path.clone(), "Path is not in the filefind index"));
                 continue;
             }
             Err(error) => {
                 failed += 1;
                 results.push(failed_item(
-                    trimmed.to_string(),
+                    raw_path.clone(),
                     format!("Failed to verify path in index: {error}"),
                 ));
                 if first_lookup_error.is_none() {
@@ -137,13 +146,13 @@ where
             }
         }
 
-        let path_buf = PathBuf::from(trimmed);
+        let path_buf = PathBuf::from(raw_path);
         let is_directory = path_buf.is_dir();
         let _guard = match acquire_lock_guard(lock_store.as_ref(), std::slice::from_ref(&path_buf), "trash") {
             Ok(guard) => guard,
             Err(message) => {
                 failed += 1;
-                results.push(failed_item(trimmed.to_string(), message));
+                results.push(failed_item(raw_path.clone(), message));
                 continue;
             }
         };
@@ -156,7 +165,7 @@ where
                     is_directory,
                 });
                 results.push(FileActionItemResult {
-                    source_path: trimmed.to_string(),
+                    source_path: raw_path.clone(),
                     destination_path: None,
                     ok: true,
                     message: None,
@@ -165,7 +174,7 @@ where
             Err(error) => {
                 failed += 1;
                 results.push(failed_item(
-                    trimmed.to_string(),
+                    raw_path.clone(),
                     format!("Failed to move to trash: {error}"),
                 ));
             }
@@ -206,13 +215,12 @@ pub fn move_indexed_paths(
         bail!("No paths supplied for move action");
     }
 
-    let destination_trimmed = destination_dir.trim();
-    if destination_trimmed.is_empty() {
+    if destination_dir.is_empty() {
         bail!("Destination directory cannot be empty");
     }
-    let destination_root = Path::new(destination_trimmed);
+    let destination_root = Path::new(destination_dir);
     if !destination_root.is_dir() {
-        bail!("Destination directory does not exist or is not a directory: {destination_trimmed}");
+        bail!("Destination directory does not exist or is not a directory: {destination_dir}");
     }
 
     let policy = if overwrite {
@@ -243,7 +251,7 @@ pub fn move_indexed_paths(
                     first_lookup_error = Some(error);
                 }
                 FileActionItemResult {
-                    source_path: raw_path.trim().to_string(),
+                    source_path: raw_path.clone(),
                     destination_path: None,
                     ok: false,
                     message: Some(message),
@@ -303,8 +311,7 @@ fn move_single_indexed_path(
     lock_store: Option<&ActiveLockStore>,
     changes: &mut Vec<PathChange>,
 ) -> Result<FileActionItemResult> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
+    if raw_path.is_empty() {
         return Ok(FileActionItemResult {
             source_path: raw_path.to_string(),
             destination_path: None,
@@ -313,20 +320,20 @@ fn move_single_indexed_path(
         });
     }
 
-    if !state.source.contains_path(trimmed)? {
+    if !state.source.contains_path(raw_path)? {
         return Ok(FileActionItemResult {
-            source_path: trimmed.to_string(),
+            source_path: raw_path.to_string(),
             destination_path: None,
             ok: false,
             message: Some("Path is not in the filefind index".to_string()),
         });
     }
 
-    let source_path = PathBuf::from(trimmed);
+    let source_path = PathBuf::from(raw_path);
     let is_directory = source_path.is_dir();
     let Some(file_name) = source_path.file_name() else {
         return Ok(FileActionItemResult {
-            source_path: trimmed.to_string(),
+            source_path: raw_path.to_string(),
             destination_path: None,
             ok: false,
             message: Some("Path has no file name".to_string()),
@@ -338,7 +345,7 @@ fn move_single_indexed_path(
         Ok(guard) => guard,
         Err(message) => {
             return Ok(FileActionItemResult {
-                source_path: trimmed.to_string(),
+                source_path: raw_path.to_string(),
                 destination_path: Some(target_path.to_string_lossy().into_owned()),
                 ok: false,
                 message: Some(message),
@@ -355,26 +362,26 @@ fn move_single_indexed_path(
                 is_directory,
             });
             FileActionItemResult {
-                source_path: trimmed.to_string(),
+                source_path: raw_path.to_string(),
                 destination_path: Some(dest_str),
                 ok: true,
                 message: None,
             }
         }
         Ok(MoveResult::Unchanged) => FileActionItemResult {
-            source_path: trimmed.to_string(),
+            source_path: raw_path.to_string(),
             destination_path: Some(target_path.to_string_lossy().into_owned()),
             ok: true,
             message: Some("Source and destination are the same file".to_string()),
         },
         Ok(MoveResult::SkippedExisting) => FileActionItemResult {
-            source_path: trimmed.to_string(),
+            source_path: raw_path.to_string(),
             destination_path: Some(target_path.to_string_lossy().into_owned()),
             ok: false,
             message: Some("Destination file already exists".to_string()),
         },
         Err(error) => FileActionItemResult {
-            source_path: trimmed.to_string(),
+            source_path: raw_path.to_string(),
             destination_path: Some(target_path.to_string_lossy().into_owned()),
             ok: false,
             message: Some(format!("Failed to move file: {error}")),
@@ -576,5 +583,128 @@ mod test_batch_action_counts {
         assert_eq!(report.failed, 1);
         assert!(dest_dir.join("alpha.txt").is_file());
         assert!(dest_dir.join("beta.txt").is_file());
+    }
+}
+
+#[cfg(test)]
+mod test_exact_path_preservation {
+    use std::sync::{Arc, RwLock};
+
+    use filefind_common::memory_index::MemoryIndex;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+
+    use super::*;
+    use crate::source::{InProcessSource, WebDataSource};
+
+    fn state_with_indexed_paths(paths: &[PathBuf]) -> AppState {
+        let mut index = MemoryIndex::new();
+        index.upsert_volume(IndexedVolume {
+            id: Some(1),
+            serial_number: "TEST".to_string(),
+            label: Some("Test".to_string()),
+            mount_point: "/".to_string(),
+            volume_type: VolumeType::Local,
+            is_online: true,
+            last_scan_time: None,
+            last_usn: None,
+        });
+        for (idx, path) in paths.iter().enumerate() {
+            let full_path = path.to_string_lossy().into_owned();
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            index.upsert_file(&FileEntry {
+                id: Some(i64::try_from(idx + 1).unwrap()),
+                volume_id: 1,
+                parent_id: None,
+                name,
+                full_path,
+                is_directory: false,
+                size: 16,
+                created_time: None,
+                modified_time: None,
+                mft_reference: None,
+            });
+        }
+        let shared = Arc::new(RwLock::new(index));
+        let source = Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
+            shared, None, None,
+        )));
+        AppState::new(source, true, 100, &[])
+    }
+
+    #[test]
+    fn trash_targets_exact_trailing_space_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("report");
+        let spaced = directory.path().join("report ");
+        let state = state_with_indexed_paths(&[plain, spaced.clone()]);
+
+        let mut trashed = Vec::new();
+        let spaced_str = spaced.to_string_lossy().into_owned();
+        let report = trash_indexed_paths_with(&state, std::slice::from_ref(&spaced_str), |path| {
+            trashed.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(trashed, vec![spaced]);
+        assert_eq!(report.results[0].source_path, spaced_str);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_preserves_trailing_space_in_source_and_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_dir = directory.path().join("src");
+        let plain_dst = directory.path().join("dst");
+        let spaced_dst = directory.path().join("dst ");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&plain_dst).unwrap();
+        std::fs::create_dir_all(&spaced_dst).unwrap();
+
+        let plain = source_dir.join("report");
+        let spaced = source_dir.join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+        std::fs::write(&spaced, "spaced").unwrap();
+
+        let state = state_with_indexed_paths(&[plain.clone(), spaced.clone()]);
+        let spaced_str = spaced.to_string_lossy().into_owned();
+        let spaced_dst_str = spaced_dst.to_string_lossy().into_owned();
+        let report = move_indexed_paths(&state, std::slice::from_ref(&spaced_str), &spaced_dst_str, false).unwrap();
+
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.results[0].source_path, spaced_str);
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain");
+        assert!(!spaced.exists());
+        assert_eq!(std::fs::read_to_string(spaced_dst.join("report ")).unwrap(), "spaced");
+        assert!(!plain_dst.join("report").exists());
+        assert!(!plain_dst.join("report ").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reveal_targets_exact_trailing_space_sibling_and_rejects_empty_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("report");
+        let spaced = directory.path().join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+        std::fs::write(&spaced, "spaced").unwrap();
+
+        let state = state_with_indexed_paths(&[plain, spaced.clone()]);
+        let spaced_str = spaced.to_string_lossy().into_owned();
+        let mut revealed = None;
+        reveal_indexed_path_with(&state, &spaced_str, |path| {
+            revealed = Some(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(revealed, Some(spaced));
+        assert!(reveal_indexed_path_with(&state, "", |_| Ok(())).is_err());
+        assert!(move_indexed_paths(&state, std::slice::from_ref(&spaced_str), "", false).is_err());
     }
 }
