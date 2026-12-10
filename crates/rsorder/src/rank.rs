@@ -138,11 +138,22 @@ pub fn classify_item(item: &Item) -> (ItemClass, String) {
     };
     match item {
         Item::Use(_) => (ItemClass::Ranked(RankClass::Header), "use".to_string()),
-        Item::Mod(module) => (ItemClass::Ranked(RankClass::Header), format!("mod {}", module.ident)),
-        Item::ExternCrate(krate) => (
-            ItemClass::Ranked(RankClass::Header),
-            format!("extern crate {}", krate.ident),
-        ),
+        Item::Mod(module) => {
+            let class = if has_macro_use_attribute(&module.attrs) {
+                ItemClass::Barrier
+            } else {
+                ItemClass::Ranked(RankClass::Header)
+            };
+            (class, format!("mod {}", module.ident))
+        }
+        Item::ExternCrate(krate) => {
+            let class = if has_macro_use_attribute(&krate.attrs) {
+                ItemClass::Barrier
+            } else {
+                ItemClass::Ranked(RankClass::Header)
+            };
+            (class, format!("extern crate {}", krate.ident))
+        }
         Item::Const(constant) => (
             ItemClass::Ranked(RankClass::Constant),
             format!("const {}", constant.ident),
@@ -250,6 +261,26 @@ pub fn is_cfg_test(attribute: &Attribute) -> bool {
         .filter(|character| !character.is_whitespace())
         .collect();
     condition == "test" || condition.starts_with("all(test,")
+}
+
+/// Return whether attributes include `macro_use`, directly or inside `cfg_attr`.
+fn has_macro_use_attribute(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|attribute| meta_is_macro_use(&attribute.meta))
+}
+
+/// Return whether a parsed attribute meta is `macro_use` or a `cfg_attr` that applies `macro_use`.
+fn meta_is_macro_use(meta: &Meta) -> bool {
+    if meta.path().is_ident("macro_use") {
+        return true;
+    }
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return false;
+    }
+    list.parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        .is_ok_and(|arguments| arguments.iter().skip(1).any(meta_is_macro_use))
 }
 
 /// Classify an item-level macro call by what it defines.

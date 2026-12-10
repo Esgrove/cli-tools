@@ -372,3 +372,62 @@ mod test_file_entry_points {
         assert!(!fix_file(&path).unwrap());
     }
 }
+
+#[cfg(test)]
+mod test_macro_use_barriers {
+    use super::*;
+
+    #[test]
+    fn macro_use_inline_modules_do_not_move_across_macro_callers() {
+        let code = concat!(
+            "#[macro_use]\n",
+            "mod first {\n",
+            "    macro_rules! value { () => { 1 }; }\n",
+            "}\n",
+            "\n",
+            "fn read() -> u8 { value!() }\n",
+            "\n",
+            "#[macro_use]\n",
+            "mod second {\n",
+            "    macro_rules! value { () => { 2 }; }\n",
+            "}\n",
+        );
+
+        assert_eq!(check_source(code).unwrap(), Vec::new());
+        assert_eq!(fix_source(code).unwrap(), None);
+    }
+
+    #[test]
+    fn macro_use_external_and_conditional_modules_stay_in_place() {
+        let cases = [
+            "fn helper() {}\n\n#[macro_use]\nmod external_macros;\n",
+            "fn helper() {}\n\nmod inner_macros {\n    #![macro_use]\n    macro_rules! m { () => {}; }\n}\n",
+            "fn helper() {}\n\n#[cfg_attr(unix, macro_use)]\nmod conditional_macros;\n",
+            "fn helper() {}\n\n#[cfg_attr(unix, cfg_attr(debug_assertions, macro_use))]\nmod nested_conditional;\n",
+            "fn helper() {}\n\n#[macro_use]\nextern crate sample;\n",
+            "fn helper() {}\n\n#[cfg_attr(unix, macro_use(demo))]\nextern crate sample;\n",
+        ];
+
+        for code in cases {
+            assert_eq!(check_source(code).unwrap(), Vec::new(), "case:\n{code}");
+            assert_eq!(fix_source(code).unwrap(), None, "case:\n{code}");
+        }
+    }
+
+    #[test]
+    fn ordinary_modules_and_non_macro_use_cfg_attr_still_sort_as_headers() {
+        let plain_mod = "fn helper() {}\n\nmod ordinary;\n";
+        assert_eq!(check_source(plain_mod).unwrap().len(), 1);
+        assert_eq!(
+            fix_source(plain_mod).unwrap().unwrap(),
+            "mod ordinary;\n\nfn helper() {}\n"
+        );
+
+        let predicate_only = "fn helper() {}\n\n#[cfg_attr(macro_use, allow(dead_code))]\nmod ordinary;\n";
+        assert_eq!(check_source(predicate_only).unwrap().len(), 1);
+        assert_eq!(
+            fix_source(predicate_only).unwrap().unwrap(),
+            "#[cfg_attr(macro_use, allow(dead_code))]\nmod ordinary;\n\nfn helper() {}\n"
+        );
+    }
+}
