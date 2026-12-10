@@ -409,11 +409,12 @@ impl DirMove {
             return Ok(());
         }
 
+        let mut claimed_destinations = TargetReservations::new();
         let remaining_directories: Vec<DirectoryInfo>;
         let directories = if self.config.files_only {
             directories
         } else {
-            self.move_input_directories_to_matching_output(directories)?;
+            self.move_input_directories_to_matching_output(directories, &mut claimed_destinations)?;
             // Merged source directories are removed, so files must not be matched to them anymore.
             remaining_directories = directories
                 .iter()
@@ -431,7 +432,6 @@ impl DirMove {
         // Custom mappings take priority.
         // Files remain available for normal matching if a custom suggestion is skipped or fails.
         let mut consumed_files = HashSet::new();
-        let mut claimed_destinations = TargetReservations::new();
         let remaining_files = self.process_custom_mapping_matches(
             &files_in_root,
             directories,
@@ -607,7 +607,11 @@ impl DirMove {
     ///
     /// A source directory matches when its normalized directory name equals an output directory's normalized name.
     /// This pass is skipped entirely by `--files-only`.
-    fn move_input_directories_to_matching_output(&self, directories: &[DirectoryInfo]) -> anyhow::Result<()> {
+    fn move_input_directories_to_matching_output(
+        &self,
+        directories: &[DirectoryInfo],
+        claimed_destinations: &mut TargetReservations,
+    ) -> anyhow::Result<()> {
         let source_directories = self.scanner().collect_input_directories()?;
         if source_directories.is_empty() {
             return Ok(());
@@ -626,7 +630,7 @@ impl DirMove {
         );
 
         for (target_directory, source_directories) in groups {
-            self.process_directory_merge_match(target_directory, &source_directories)?;
+            self.process_directory_merge_match(target_directory, &source_directories, claimed_destinations)?;
         }
 
         Ok(())
@@ -637,11 +641,12 @@ impl DirMove {
     /// Confirmed merges move the contents of each source directory into the selected target output directory
     /// and remove the source directory if it becomes empty.
     /// Existing target entries are skipped unless `--force` is enabled.
-    /// A destination reserved by an earlier source cannot be overwritten in the same offer.
+    /// Successful destination reservations are shared across the entire run.
     fn process_directory_merge_match(
         &self,
         target_directory: &DirectoryInfo,
         source_directories: &[PathBuf],
+        claimed_destinations: &mut TargetReservations,
     ) -> anyhow::Result<()> {
         let target_display = self.roots.merge_display_path(&target_directory.path);
         let source_file_counts: Vec<_> = source_directories
@@ -673,7 +678,18 @@ impl DirMove {
 
         println!("  {} Merge to: {target_display}", "→".green());
 
-        if !self.config.dryrun {
+        if self.config.dryrun {
+            let merger = DirectoryMerger::new(self.config.overwrite, true);
+            let mut silent = ();
+            for source_directory in source_directories {
+                let _ = merger.merge_with_reservations(
+                    source_directory,
+                    &target_directory.path,
+                    claimed_destinations,
+                    &mut silent,
+                );
+            }
+        } else {
             let confirmed = self.config.auto
                 || cli_tools_common::get_user_confirmation(
                     report::directory_merge_confirmation_prompt(source_directories.len()),
@@ -683,7 +699,6 @@ impl DirMove {
             if confirmed {
                 let lock_store = self.open_lock_store()?;
                 let merger = DirectoryMerger::new(self.config.overwrite, false);
-                let mut reservations = TargetReservations::new();
                 let mut reporter = self.reporter();
                 for source_directory in source_directories {
                     let lock_paths = collect_directory_lock_paths(source_directory, Some(&target_directory.path));
@@ -695,7 +710,7 @@ impl DirMove {
                     if let Err(error) = merger.merge_with_reservations(
                         source_directory,
                         &target_directory.path,
-                        &mut reservations,
+                        claimed_destinations,
                         &mut reporter,
                     ) {
                         print_error!("Failed to merge {}: {error:#}", source_directory.display());

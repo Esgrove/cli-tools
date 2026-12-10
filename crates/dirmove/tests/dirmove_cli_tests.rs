@@ -744,6 +744,93 @@ fn custom_and_normal_matches_under_force_do_not_overwrite_same_run_destination()
 }
 
 #[test]
+fn directory_merge_and_loose_file_pass_under_force_do_not_overwrite_same_run_destination() {
+    let tree = TempTree::new();
+    tree.file_with("Inbox/Show Alpha/Show.Alpha.S01E01.mkv", "from directory merge");
+    tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "from loose file");
+    tree.dir("Library/Show Alpha");
+    let home = TempTree::new();
+
+    let indexed = [
+        "Inbox/Show Alpha",
+        "Inbox/Show Alpha/Show.Alpha.S01E01.mkv",
+        "Inbox/Show.Alpha.S01E01.mkv",
+        "Library/Show Alpha",
+    ]
+    .map(|relative| tree.join(relative));
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+
+    let dryrun = dirmove_command(home.path())
+        .args([
+            "--auto",
+            "--force",
+            "--print",
+            "--output",
+            &tree.join("Library").to_string_lossy(),
+        ])
+        .arg(tree.join("Inbox"))
+        .output()
+        .expect("dirmove dryrun should run");
+    assert_success(&dryrun);
+    let dryrun_stdout = stdout(&dryrun);
+    assert!(
+        !dryrun_stdout.contains("Would move 1 file"),
+        "dryrun loose-file pass must not plan moving over destination claimed by directory merge:\n{dryrun_stdout}"
+    );
+
+    let output = dirmove_command(home.path())
+        .args(["--auto", "--force", "--output", &tree.join("Library").to_string_lossy()])
+        .arg(tree.join("Inbox"))
+        .output()
+        .expect("dirmove should run");
+    assert_success(&output);
+
+    assert!(!tree.exists("Inbox/Show Alpha"));
+    assert_eq!(
+        tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"),
+        "from directory merge",
+        "loose-file pass must not overwrite file moved by directory merge:\n{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        tree.read("Inbox/Show.Alpha.S01E01.mkv"),
+        "from loose file",
+        "loose file must stay intact when destination was claimed by directory merge"
+    );
+    assert_eq!(
+        index.indexed_paths(),
+        vec![
+            "Inbox/Show.Alpha.S01E01.mkv",
+            "Library/Show Alpha",
+            "Library/Show Alpha/Show.Alpha.S01E01.mkv",
+        ]
+    );
+}
+
+#[test]
+fn declined_directory_merge_does_not_block_loose_file_move() {
+    let tree = TempTree::new();
+    tree.file_with("Inbox/Show Alpha/Show.Alpha.S01E01.mkv", "from directory merge");
+    tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "from loose file");
+    tree.dir("Library/Show Alpha");
+    let home = TempTree::new();
+
+    let output = run_dirmove_with_input(
+        home.path(),
+        &["--force", "--output", &tree.join("Library").to_string_lossy()],
+        &tree.join("Inbox"),
+        "n\ny\n",
+    );
+    assert_success(&output);
+    assert_eq!(
+        tree.read("Inbox/Show Alpha/Show.Alpha.S01E01.mkv"),
+        "from directory merge"
+    );
+    assert!(!tree.exists("Inbox/Show.Alpha.S01E01.mkv"));
+    assert_eq!(tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"), "from loose file");
+}
+
+#[test]
 fn unpack_prompt_lists_the_directories_and_declining_changes_nothing() {
     let tree = TempTree::new();
     tree.file_with("Library/Movie Night/subs/english.srt", "english");

@@ -132,6 +132,7 @@ impl DirectoryMerger {
         let mut moved_count = 0;
         let mut file_entries = Vec::new();
         let mut directory_entries = Vec::new();
+        let mut planned_in_dir = TargetReservations::new();
 
         let entries: Vec<_> = std::fs::read_dir(source)?.filter_map(Result::ok).collect();
         for entry in entries {
@@ -167,10 +168,10 @@ impl DirectoryMerger {
             let target_metadata = std::fs::symlink_metadata(&target_path).ok();
             let merging_subdirectory =
                 is_real_directory && target_metadata.as_ref().is_some_and(std::fs::Metadata::is_dir);
-            if let Some(reservations) = reservations.as_deref_mut()
-                && !reservations.reserve(&target_path)
-                && !merging_subdirectory
-            {
+            let already_claimed = reservations
+                .as_deref()
+                .is_some_and(|existing| existing.contains(&target_path));
+            if !merging_subdirectory && (already_claimed || !planned_in_dir.reserve(&target_path)) {
                 observer.on_merge_event(MergeEvent::DuplicateTarget(&entry_path));
                 kept_in_source = true;
                 continue;
@@ -186,6 +187,15 @@ impl DirectoryMerger {
             }
 
             if self.dry_run {
+                if let Some(reservations) = reservations.as_deref_mut() {
+                    reserve_dry_run_entry(
+                        &entry_path,
+                        &target_path,
+                        is_real_directory,
+                        merging_subdirectory,
+                        reservations,
+                    )?;
+                }
                 observer.on_merge_event(MergeEvent::WouldMove(&display_name));
                 moved_count += 1;
                 continue;
@@ -201,25 +211,20 @@ impl DirectoryMerger {
         // Moved files are reported through `MoveEvent::Finished` and are not counted in `moved_count`,
         // which counts the directories and dry run entries.
         if !file_entries.is_empty() {
-            let report = mover::move_files_to_target_dir(target, &file_entries, self.overwrite, observer)?;
+            let report = match reservations.as_deref_mut() {
+                Some(reservations) => mover::move_files_to_target_dir_with_reservations(
+                    target,
+                    &file_entries,
+                    self.overwrite,
+                    reservations,
+                    observer,
+                )?,
+                None => mover::move_files_to_target_dir(target, &file_entries, self.overwrite, observer)?,
+            };
             skipped_files.extend(report.skipped_files.iter().map(|path| path_to_filename_string(path)));
         }
 
-        for (entry_path, target_path) in directory_entries {
-            if std::fs::symlink_metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
-                self.merge_entries(&entry_path, &target_path, reservations.as_deref_mut(), observer)?;
-            } else {
-                if let Some(reservations) = reservations.as_deref_mut() {
-                    reserve_directory_contents(&entry_path, &target_path, reservations)?;
-                }
-                move_directory_into_place(&entry_path, &target_path, self.overwrite)?;
-                observer.on_merge_event(MergeEvent::DirectoryMoved {
-                    source: &entry_path,
-                    target: &target_path,
-                });
-            }
-            moved_count += 1;
-        }
+        moved_count += self.merge_directory_entries(directory_entries, reservations, observer)?;
 
         if !skipped_files.is_empty() {
             observer.on_merge_event(MergeEvent::Skipped(&skipped_files));
@@ -228,8 +233,14 @@ impl DirectoryMerger {
             observer.on_merge_event(MergeEvent::Moved(moved_count));
         }
 
+        self.finalize_source_directory(source, skipped_files.is_empty() && !kept_in_source, observer);
+        Ok(())
+    }
+
+    /// Report dry-run source removal or remove the source directory once empty.
+    fn finalize_source_directory(self, source: &Path, all_moved: bool, observer: &mut impl MergeObserver) {
         if self.dry_run {
-            if skipped_files.is_empty() && !kept_in_source {
+            if all_moved {
                 observer.on_merge_event(MergeEvent::WouldRemoveSource(source));
             }
         } else if std::fs::read_dir(source).is_ok_and(|mut entries| entries.next().is_none()) {
@@ -238,8 +249,33 @@ impl DirectoryMerger {
                 Err(error) => observer.on_merge_event(MergeEvent::SourceRemoveFailed(source, &error)),
             }
         }
+    }
 
-        Ok(())
+    /// Move or recursively merge queued child directory entries, recording reservations only after moves succeed.
+    fn merge_directory_entries(
+        self,
+        directory_entries: Vec<(PathBuf, PathBuf)>,
+        mut reservations: Option<&mut TargetReservations>,
+        observer: &mut impl MergeObserver,
+    ) -> Result<usize> {
+        let mut moved_count = 0;
+        for (entry_path, target_path) in directory_entries {
+            if std::fs::symlink_metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
+                self.merge_entries(&entry_path, &target_path, reservations.as_deref_mut(), observer)?;
+            } else {
+                move_directory_into_place(&entry_path, &target_path, self.overwrite)?;
+                if let Some(reservations) = reservations.as_deref_mut() {
+                    reservations.reserve(&target_path);
+                    reserve_directory_contents(&target_path, &target_path, reservations)?;
+                }
+                observer.on_merge_event(MergeEvent::DirectoryMoved {
+                    source: &entry_path,
+                    target: &target_path,
+                });
+            }
+            moved_count += 1;
+        }
+        Ok(moved_count)
     }
 }
 
@@ -298,6 +334,25 @@ pub fn find_prefix_merge_pairs(
             .then_with(|| left.source.cmp(&right.source))
     });
     Ok(all_pairs)
+}
+
+/// Record the destination(s) an unskipped dry-run merge entry would claim.
+fn reserve_dry_run_entry(
+    entry_path: &Path,
+    target_path: &Path,
+    is_real_directory: bool,
+    merging_subdirectory: bool,
+    reservations: &mut TargetReservations,
+) -> Result<()> {
+    if is_real_directory {
+        if !merging_subdirectory {
+            reservations.reserve(target_path);
+            reserve_directory_contents(entry_path, target_path, reservations)?;
+        }
+    } else {
+        reservations.reserve(target_path);
+    }
+    Ok(())
 }
 
 /// Move a directory with explicit rename and source removal operations.
