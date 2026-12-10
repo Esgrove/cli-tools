@@ -124,7 +124,8 @@ commands = [
     { argv = ["uv", "run", "--frozen", "ty", "check"] },
 ]
 
-# The shared Bun web workspace (cli-tools-web, visaparse, and filefind-web) uses oxfmt and oxlint locked in crates/web/bun.lock.
+# The shared Bun web workspace (cli-tools-web, visaparse, and filefind-web)
+# uses oxfmt and oxlint locked in crates/web/bun.lock.
 [tasks.web-checks]
 label = "Web formatting, lints, types, and tests"
 when = "!no-lint"

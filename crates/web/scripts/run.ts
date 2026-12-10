@@ -1,8 +1,8 @@
 /**
  * Workspace task runner for cli-tools web packages.
  *
- * Executes oxfmt and oxlint from the workspace crates/ directory so target paths
- * never contain ".." segments, and fans out build, typecheck, and test across packages.
+ * Executes oxfmt and oxlint from the workspace crates/ directory so target paths never contain ".." segments,
+ * and fans out build, typecheck, and test across packages.
  */
 
 import { existsSync } from "node:fs";

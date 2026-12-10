@@ -2,8 +2,9 @@
  * Lightweight browser interaction island for the Askama-rendered visaparse HTML report.
  *
  * All statistics, KPIs, SVG charts, and tables are rendered in Rust.
- * This script wires shared @cli-tools/web-theme helpers (theme persistence, SVG hover readouts,
- * panel view toggles) together with client-side filtering, sorting, and pagination on transaction rows.
+ * This script wires shared @cli-tools/web-theme helpers
+ * (theme persistence, SVG hover readouts, panel view toggles)
+ * together with client-side filtering, sorting, and pagination on transaction rows.
  */
 
 import { initChartHoverInteractions, initPanelToggles, initThemeToggle } from "@cli-tools/web-theme";
