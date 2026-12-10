@@ -1003,6 +1003,8 @@ mod tests {
 
 #[cfg(test)]
 mod test_reset_database_safety {
+    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
+
     use super::*;
 
     #[test]
@@ -1066,8 +1068,6 @@ mod test_reset_database_safety {
 
     #[test]
     fn reset_persists_empty_redb_without_deleting_sibling_sqlite_backup_or_resurrecting_it() {
-        use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
         let temp = tempfile::tempdir().unwrap();
         let legacy_path = temp.path().join("filefind.db");
         let redb_path = temp.path().join("filefind.redb");

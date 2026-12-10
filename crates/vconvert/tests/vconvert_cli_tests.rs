@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use cli_tools_common::test_support::{fake_tool, unstartable_tool};
+use cli_tools_db::legacy_sqlite::rusqlite::Connection;
 use filefind_common::test_support::IndexFixture;
 use tempfile::TempDir;
 
@@ -680,8 +681,6 @@ fn log_dir_env_var_redirects_run_log_files() {
 
 #[test]
 fn show_db_and_list_extensions_report_pending_migration_and_migrate_db_runs_without_media_tools() {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
     let temp = TempDir::new().unwrap();
     let legacy_db = temp.path().join("cli-tools.db");
     let redb_path = temp.path().join("cli-tools.redb");
