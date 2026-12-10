@@ -130,6 +130,9 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
 /// # Errors
 /// Returns an error if any directory rename fails.
 pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<PathChange>) -> Result<()> {
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        anyhow::bail!("Refusing to traverse symbolic link directory: {}", path.display());
+    }
     let mut directories = directories_to_rename(path, config.recurse, config.year_first, config.swap_year);
     // Renaming a parent first would leave the stored paths of its subdirectories pointing nowhere,
     // so the deepest directories are renamed first.
@@ -317,7 +320,11 @@ fn restore_staged_source(temporary: &Path, original: &Path) -> Result<()> {
 
 /// Get list of files to process
 fn files_to_rename(path: &PathBuf, file_extensions: &[String], recurse: bool) -> Result<(Vec<PathBuf>, PathBuf)> {
-    let (mut files, root) = if path.is_file() {
+    let root_is_symlink = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if root_is_symlink && path.is_dir() {
+        anyhow::bail!("Refusing to traverse symbolic link directory: {}", path.display());
+    }
+    let (mut files, root) = if path.is_file() || root_is_symlink {
         (
             vec![path.clone()],
             path.parent().context("Failed to get file parent")?.to_path_buf(),

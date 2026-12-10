@@ -223,6 +223,57 @@ pub fn resolve_input_path(path: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+/// Resolve an input path for rename operations without following a final symbolic link.
+///
+/// If `path` is `None` or empty, the current working directory is resolved.
+/// For a non-symlink entry, behaves identically to [`resolve_input_path`].
+/// For a final symbolic link (including a dangling link),
+/// canonicalizes the parent directory while preserving the link's own filename so callers rename
+/// or reject the link entry itself instead of mutating its referent.
+///
+/// # Errors
+/// Returns an error if the current working directory cannot be determined,
+/// the entry does not exist, or parent directory canonicalization fails.
+pub fn resolve_input_path_preserving_symlink(path: Option<&Path>) -> Result<PathBuf> {
+    let Some(raw_path) = path else {
+        return resolve_existing_path(env::current_dir().context("Failed to get current working directory")?);
+    };
+    let input_path = trim_path_preserving_symlink(raw_path);
+    if input_path.as_os_str().is_empty() {
+        return resolve_existing_path(env::current_dir().context("Failed to get current working directory")?);
+    }
+
+    let metadata = std::fs::symlink_metadata(&input_path).map_err(|_| {
+        anyhow::anyhow!(
+            "Input path does not exist or is not accessible: '{}'",
+            input_path.display()
+        )
+    })?;
+    if !metadata.file_type().is_symlink() {
+        return resolve_existing_path(input_path);
+    }
+
+    let absolute = if input_path.is_absolute() {
+        input_path
+    } else {
+        env::current_dir()
+            .context("Failed to get current working directory")?
+            .join(input_path)
+    };
+    let Some(file_name) = absolute.file_name().map(OsStr::to_os_string) else {
+        return Ok(absolute);
+    };
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(
+            || env::current_dir().context("Failed to get current working directory"),
+            |parent| Ok(parent.to_path_buf()),
+        )?;
+    let resolved_parent = resolve_existing_path(parent)?;
+    Ok(resolved_parent.join(file_name))
+}
+
 /// Resolves the provided input path to a directory or file to an absolute path.
 ///
 /// If `path` is `None` or an empty string, the current working directory is used.
@@ -478,6 +529,15 @@ pub fn into_nfc(text: String) -> String {
 /// and paths that are not valid UTF-8 are returned unchanged.
 fn trim_path(path: &Path) -> PathBuf {
     if !path.as_os_str().is_empty() && path.exists() {
+        return path.to_path_buf();
+    }
+    path.to_str()
+        .map_or_else(|| path.to_path_buf(), |text| PathBuf::from(text.trim()))
+}
+
+/// Trim surrounding whitespace unless the literal path (including a dangling symlink) already exists on disk.
+fn trim_path_preserving_symlink(path: &Path) -> PathBuf {
+    if !path.as_os_str().is_empty() && std::fs::symlink_metadata(path).is_ok() {
         return path.to_path_buf();
     }
     path.to_str()

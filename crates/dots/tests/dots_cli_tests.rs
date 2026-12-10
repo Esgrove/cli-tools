@@ -427,3 +427,53 @@ fn suffix_dir_matches_partial_and_joined_labels_in_file_names() {
     assert!(tree.exists("Something Second/2.Something.Second.mp4"));
     assert!(tree.exists("Something Second/3.Other.Something.Second.mp4"));
 }
+
+#[test]
+fn explicit_symlink_operand_renames_the_link_and_never_traverses_directory_symlink() {
+    let tree = TempTree::new();
+    let referent = tree.file_with("outside/Real Clip.mp4", "real payload");
+    let Some(file_link) = tree.try_symlink("outside/Real Clip.mp4", "links/Alias Name.mp4") else {
+        return;
+    };
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[referent, file_link.clone()]);
+
+    assert_success(&run_dots(home.path(), &[], &file_link));
+
+    // Referent name and bytes must remain untouched while the link itself is renamed.
+    assert_eq!(tree.read("outside/Real Clip.mp4"), "real payload");
+    assert!(!tree.exists("outside/Real.Clip.mp4"));
+    assert!(std::fs::symlink_metadata(&file_link).is_err());
+    let renamed_link = tree.join("links/Alias.Name.mp4");
+    assert!(
+        std::fs::symlink_metadata(&renamed_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(tree.read("links/Alias.Name.mp4"), "real payload");
+
+    let indexed = index.indexed_paths();
+    assert!(indexed.iter().any(|path| path == "links/Alias.Name.mp4"), "{indexed:?}");
+    assert!(
+        indexed.iter().any(|path| path == "outside/Real Clip.mp4"),
+        "{indexed:?}"
+    );
+    assert!(
+        !indexed.iter().any(|path| path == "links/Alias Name.mp4"),
+        "{indexed:?}"
+    );
+
+    // Directory symlink passed to file mode must be rejected rather than recursing into its target.
+    tree.file_with("target_dir/Should Not Rename.mp4", "keep");
+    let Some(dir_link) = tree.try_symlink("target_dir", "links/Dir Link") else {
+        return;
+    };
+    let rejected = run_dots(home.path(), &["-r"], &dir_link);
+    assert!(
+        !rejected.status.success(),
+        "dots must refuse to traverse an explicit directory symlink"
+    );
+    assert_eq!(tree.read("target_dir/Should Not Rename.mp4"), "keep");
+    assert!(!tree.exists("target_dir/Should.Not.Rename.mp4"));
+}
