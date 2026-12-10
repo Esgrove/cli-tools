@@ -108,8 +108,20 @@ struct ProjectScope {
     original: String,
     /// Member manifests owned by this project.
     members: Vec<PathBuf>,
-    /// Other projects nested under this root.
+    /// External member directories or manifests outside the project root.
+    external_targets: Vec<PathBuf>,
+    /// Other projects nested under this root or its external members.
     nested: Vec<PathBuf>,
+}
+
+/// Git repository layout for a project root and its external workspace members.
+struct GitScopeLayout {
+    /// Canonical Git work tree top-level for the project root, if inside a repository.
+    toplevel: Option<PathBuf>,
+    /// Whether an external member belongs to a different Git repository or sits outside the root repository.
+    cross_repository: bool,
+    /// Pathspecs rooted at the project directory covering the root and same-repository external members.
+    pathspecs: Vec<String>,
 }
 
 /// Output of one external command.
@@ -235,28 +247,25 @@ impl GitState {
     /// Read the git state of a project.
     ///
     /// Nested project roots are excluded, so their changes do not count for this one.
+    /// Workspace members outside the project root are included when `Cargo.toml` defines a workspace.
     ///
     /// # Errors
     /// Returns an error if Git cannot determine whether the project is in a clean work tree.
     pub fn read(root: &Path, roots: &[PathBuf]) -> Result<Self> {
-        let probe = run_command(root, "git", &["rev-parse", "--is-inside-work-tree"])?;
-        if !probe.success
-            && probe.stderr.lines().any(|line| {
-                line.starts_with("fatal: not a git repository (or any of the parent directories)")
-                    || line.starts_with("fatal: not a git repository (or any parent up to mount point")
-            })
+        let manifest_path = root.join("Cargo.toml");
+        if let Ok(content) = fs::read_to_string(&manifest_path)
+            && has_workspace_table(&content)
         {
+            let scope = ProjectScope::new(root, roots)?;
+            return read_git_state_for_scope(root, &scope).map(|(git, _)| git);
+        }
+        let layout = resolve_git_layout(root, &[], roots)?;
+        let Some(_) = layout.toplevel else {
             return Ok(Self::default());
-        }
-        if !probe.success || probe.stdout.trim() != "true" {
-            anyhow::bail!(
-                "Could not determine Git work tree status: {}",
-                probe.combined_output().trim()
-            );
-        }
+        };
         Ok(Self {
             is_repository: true,
-            is_dirty: has_changes(root, roots, "--untracked-files=normal")?,
+            is_dirty: has_changes_for_pathspecs(root, &layout.pathspecs, "--untracked-files=normal")?,
         })
     }
 }
@@ -354,18 +363,25 @@ impl ProjectScope {
         } else {
             Vec::new()
         };
+        let external_targets = collect_external_targets(&canonical_root, &members);
         let mut nested = find_nested_projects(&canonical_root, &members);
-        nested.extend(
-            roots
-                .iter()
-                .map(|other| canonical_or_self(other))
-                .filter(|other| other.as_path() != canonical_root && other.starts_with(&canonical_root)),
-        );
+        for target in &external_targets {
+            if target.is_dir() {
+                nested.extend(find_nested_projects(target, &members));
+            }
+        }
+        nested.extend(roots.iter().map(|other| canonical_or_self(other)).filter(|other| {
+            (other.as_path() != canonical_root && other.starts_with(&canonical_root))
+                || external_targets
+                    .iter()
+                    .any(|target| target.is_dir() && other != target && other.starts_with(target))
+        }));
         nested.sort_unstable();
         nested.dedup();
         Ok(Self {
             original,
             members,
+            external_targets,
             nested,
         })
     }
@@ -428,13 +444,13 @@ pub fn bump_projects(
         .build()
         .context("Failed to build thread pool")?;
 
-    let projects: Vec<Result<(ProjectScope, GitState)>> = pool.install(|| {
+    let projects: Vec<Result<(ProjectScope, GitState, GitScopeLayout)>> = pool.install(|| {
         roots
             .par_iter()
             .map(|root| {
                 let scope = ProjectScope::new(root, roots)?;
-                let git = GitState::read(root, &scope.nested)?;
-                Ok((scope, git))
+                let (git, layout) = read_git_state_for_scope(root, &scope)?;
+                Ok((scope, git, layout))
             })
             .collect()
     });
@@ -457,7 +473,7 @@ pub fn bump_projects(
             .map(|(root, project)| {
                 observer.on_project_started(root);
                 let report = match project {
-                    Ok((scope, git)) => process_scope(root, *git, &context, scope),
+                    Ok((scope, git, layout)) => process_scope(root, *git, &context, scope, layout),
                     Err(error) => {
                         let mut report = Report::new(root.clone());
                         report.fail(format!("{error:#}"));
@@ -486,24 +502,44 @@ pub fn ensure_none_failed(reports: &[Report]) -> Result<()> {
 /// Run every step for one project.
 #[must_use]
 pub fn process_project(root: &Path, git: GitState, context: &RunContext) -> Report {
-    match ProjectScope::new(root, context.roots) {
-        Ok(scope) => process_scope(root, git, context, &scope),
+    let scope = match ProjectScope::new(root, context.roots) {
+        Ok(scope) => scope,
         Err(error) => {
             let mut report = Report::new(root.to_path_buf());
             report.fail(format!("{error:#}"));
-            report
+            return report;
         }
-    }
+    };
+    let layout = match resolve_git_layout(root, &scope.external_targets, &scope.nested) {
+        Ok(layout) => layout,
+        Err(error) => {
+            let mut report = Report::new(root.to_path_buf());
+            report.fail(format!("{error:#}"));
+            return report;
+        }
+    };
+    process_scope(root, git, context, &scope, &layout)
 }
 
 /// Run the update within the known Cargo project boundaries.
-fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &ProjectScope) -> Report {
+fn process_scope(
+    root: &Path,
+    git: GitState,
+    context: &RunContext,
+    scope: &ProjectScope,
+    layout: &GitScopeLayout,
+) -> Report {
     let options = context.options;
     let mut report = Report::new(root.to_path_buf());
 
     if git.is_dirty && !options.force {
         report.push(ReportEntry::SkippedDirty);
         report.outcome = Outcome::SkippedDirty;
+        return report;
+    }
+
+    if options.commit && !options.dry_run && !git.is_dirty && layout.cross_repository {
+        report.fail("Refusing to update or commit workspace spanning multiple Git repositories");
         return report;
     }
 
@@ -537,7 +573,7 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
         && (options.update || options.check)
         && git.is_repository
         && !git.is_dirty
-        && has_changes(root, &scope.nested, "--untracked-files=no").unwrap_or(false)
+        && has_changes_for_pathspecs(root, &layout.pathspecs, "--untracked-files=no").unwrap_or(false)
     {
         report.outcome = Outcome::Updated;
     }
@@ -547,7 +583,7 @@ fn process_scope(root: &Path, git: GitState, context: &RunContext, scope: &Proje
             report.fail("Refusing to commit because Dockerfile image pinning failed");
             return report;
         }
-        commit_changes(&mut report, git, rust_update, context, &scope.nested);
+        commit_changes(&mut report, git, rust_update, context, &layout.pathspecs);
     }
     report
 }
@@ -781,7 +817,7 @@ fn commit_changes(
     git: GitState,
     rust_update: RustUpdate,
     context: &RunContext,
-    nested_roots: &[PathBuf],
+    commit_pathspecs: &[String],
 ) {
     if !git.is_repository {
         report.push(ReportEntry::NotARepository);
@@ -798,7 +834,7 @@ fn commit_changes(
         return;
     };
     let root = report.root.clone();
-    match has_changes(&root, nested_roots, "--untracked-files=no") {
+    match has_changes_for_pathspecs(&root, commit_pathspecs, "--untracked-files=no") {
         Ok(false) => {
             report.push(ReportEntry::NothingToCommit);
             return;
@@ -811,9 +847,8 @@ fn commit_changes(
     }
 
     let message = commit_message(context.target, rust_update, context.options.update);
-    let pathspecs = pathspecs(&root, nested_roots);
     let mut commit_args = vec!["commit", "--only", "--message", message.as_str(), "--"];
-    commit_args.extend(pathspecs.iter().map(String::as_str));
+    commit_args.extend(commit_pathspecs.iter().map(String::as_str));
 
     let label = format!("git commit \"{message}\"");
     if report.run_labelled_step(context.observer, label, "git", &commit_args, true) {
@@ -832,16 +867,156 @@ fn commit_message(target: RustVersion, rust_update: RustUpdate, updated_dependen
     }
 }
 
-/// Check for changes reported by Git, excluding nested projects.
-fn has_changes(root: &Path, roots: &[PathBuf], untracked_mode: &str) -> Result<bool> {
-    let pathspecs = pathspecs(root, roots);
+/// Collect canonical external member directories or manifests outside `canonical_root`.
+fn collect_external_targets(canonical_root: &Path, members: &[PathBuf]) -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = members
+        .iter()
+        .map(|member| canonical_or_self(member))
+        .filter(|member| !member.starts_with(canonical_root))
+        .map(|member| match member.parent() {
+            Some(directory) if !canonical_root.starts_with(directory) => directory.to_path_buf(),
+            _ => member,
+        })
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let mut minimal = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !minimal
+            .iter()
+            .any(|existing: &PathBuf| existing.is_dir() && target.starts_with(existing))
+        {
+            minimal.push(target);
+        }
+    }
+    minimal
+}
+
+/// Resolve the Git work tree root for `directory`, or `None` when not inside a Git repository.
+fn git_toplevel(directory: &Path) -> Result<Option<PathBuf>> {
+    let probe = run_command(directory, "git", &["rev-parse", "--show-toplevel"])?;
+    if !probe.success
+        && probe.stderr.lines().any(|line| {
+            line.starts_with("fatal: not a git repository (or any of the parent directories)")
+                || line.starts_with("fatal: not a git repository (or any parent up to mount point")
+        })
+    {
+        return Ok(None);
+    }
+    if !probe.success || probe.stdout.trim().is_empty() {
+        anyhow::bail!(
+            "Could not determine Git work tree status: {}",
+            probe.combined_output().trim()
+        );
+    }
+    Ok(Some(canonical_or_self(Path::new(probe.stdout.trim()))))
+}
+
+/// Resolve the Git repository layout and pathspecs covering `root` and its external workspace members.
+fn resolve_git_layout(root: &Path, external_targets: &[PathBuf], nested: &[PathBuf]) -> Result<GitScopeLayout> {
+    let toplevel = git_toplevel(root)?;
+    let mut specs = pathspecs(root, nested);
+    let mut cross_repository = false;
+
+    for target in external_targets {
+        let probe_dir = if target.is_dir() {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(target.as_path())
+        };
+        let target_toplevel = git_toplevel(probe_dir)?;
+        if target_toplevel != toplevel {
+            cross_repository = true;
+            continue;
+        }
+        if let Some(ref repo_root) = toplevel
+            && let Ok(relative) = target.strip_prefix(repo_root)
+        {
+            specs.push(format!(":(top){}", normalize_git_path(relative)));
+            if target.is_dir() {
+                for nested_root in nested {
+                    let canonical_nested = canonical_or_self(nested_root);
+                    if canonical_nested != *target
+                        && canonical_nested.starts_with(target)
+                        && let Ok(nested_relative) = canonical_nested.strip_prefix(repo_root)
+                    {
+                        specs.push(format!(":(top,exclude){}", normalize_git_path(nested_relative)));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(GitScopeLayout {
+        toplevel,
+        cross_repository,
+        pathspecs: specs,
+    })
+}
+
+/// Read the combined Git state for a project root and its external workspace members.
+fn read_git_state_for_scope(root: &Path, scope: &ProjectScope) -> Result<(GitState, GitScopeLayout)> {
+    let layout = resolve_git_layout(root, &scope.external_targets, &scope.nested)?;
+    if layout.toplevel.is_none() && !layout.cross_repository {
+        return Ok((GitState::default(), layout));
+    }
+
+    let mut is_dirty = if layout.toplevel.is_some() {
+        has_changes_for_pathspecs(root, &layout.pathspecs, "--untracked-files=normal")?
+    } else {
+        false
+    };
+
+    if !is_dirty && layout.cross_repository {
+        for target in &scope.external_targets {
+            let probe_dir = if target.is_dir() {
+                target.as_path()
+            } else {
+                target.parent().unwrap_or(target.as_path())
+            };
+            let Some(member_top) = git_toplevel(probe_dir)? else {
+                continue;
+            };
+            if Some(&member_top) == layout.toplevel.as_ref() {
+                continue;
+            }
+            let member_specs = if target.is_dir() {
+                pathspecs(target, &scope.nested)
+            } else if let Ok(relative) = target.strip_prefix(&member_top) {
+                vec![format!(":(top){}", normalize_git_path(relative))]
+            } else {
+                vec![".".to_string()]
+            };
+            if has_changes_for_pathspecs(probe_dir, &member_specs, "--untracked-files=normal")? {
+                is_dirty = true;
+                break;
+            }
+        }
+    }
+
+    Ok((
+        GitState {
+            is_repository: layout.toplevel.is_some(),
+            is_dirty,
+        },
+        layout,
+    ))
+}
+
+/// Check for changes reported by Git for the given pathspecs.
+fn has_changes_for_pathspecs(directory: &Path, specs: &[String], untracked_mode: &str) -> Result<bool> {
     let mut args = vec!["status", "--porcelain", untracked_mode, "--"];
-    args.extend(pathspecs.iter().map(String::as_str));
-    let result = run_command(root, "git", &args)?;
+    args.extend(specs.iter().map(String::as_str));
+    let result = run_command(directory, "git", &args)?;
     if !result.success {
         anyhow::bail!("git status failed: {}", result.combined_output().trim());
     }
     Ok(!result.stdout.is_empty())
+}
+
+/// Format a relative path with forward slashes for Git pathspecs.
+fn normalize_git_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Git pathspecs covering the project directory without the nested project roots.
@@ -857,7 +1032,7 @@ fn pathspecs(root: &Path, roots: &[PathBuf]) -> Vec<String> {
                 other
                     .strip_prefix(&canonical_root)
                     .ok()
-                    .map(|relative| format!(":(exclude){}", relative.to_string_lossy().replace('\\', "/")))
+                    .map(|relative| format!(":(exclude){}", normalize_git_path(relative)))
             }),
     );
     specs
@@ -1100,6 +1275,7 @@ mod test_git_state {
             observer: &(),
         };
         let mut report = Report::new(root.clone());
+        let commit_specs = pathspecs(&root, &[]);
         commit_changes(
             &mut report,
             GitState {
@@ -1108,7 +1284,7 @@ mod test_git_state {
             },
             RustUpdate::MajorMinor,
             &context,
-            &[],
+            &commit_specs,
         );
         assert!(
             report.committed,
@@ -1407,6 +1583,163 @@ mod test_git_state {
             .expect("git show")
             .stdout;
         assert!(!committed_files.contains("nested/"), "{committed_files}");
+    }
+
+    #[test]
+    fn external_workspace_member_is_checked_for_dirtiness_and_included_in_commit() {
+        let (_temp, repo) = init_repo(&[
+            (
+                "root/Cargo.toml",
+                "[workspace]\nmembers = [\"../member\"]\n\n[workspace.package]\nrust-version = \"1.90\"\n",
+            ),
+            (
+                "member/Cargo.toml",
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\nworkspace = \"../root\"\nrust-version = \"1.90\"\n",
+            ),
+            ("member/src/lib.rs", ""),
+            ("unrelated.txt", "original\n"),
+        ]);
+        let ws_root = repo.join("root");
+        let member_manifest = repo.join("member/Cargo.toml");
+
+        // 1. Dirty only the external member manifest -> without --force, project must be skipped untouched.
+        let dirty_member =
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nworkspace = \"../root\"\nrust-version = \"1.91\"\n";
+        fs::write(&member_manifest, dirty_member).expect("dirty external member");
+
+        let reports = bump_projects(
+            std::slice::from_ref(&ws_root),
+            RustVersion::new(1, 100, 0),
+            Options::default(),
+            1,
+            &(),
+        )
+        .expect("bump projects");
+        assert_eq!(reports[0].outcome, Outcome::SkippedDirty, "{:?}", reports[0].entries);
+        assert_eq!(fs::read_to_string(&member_manifest).unwrap(), dirty_member);
+        assert!(fs::read_to_string(ws_root.join("Cargo.toml")).unwrap().contains("1.90"));
+
+        // 2. With --force and --commit on dirty external member -> updates manifests but does not commit.
+        let force_reports = bump_projects(
+            std::slice::from_ref(&ws_root),
+            RustVersion::new(1, 100, 0),
+            Options {
+                force: true,
+                commit: true,
+                ..Options::default()
+            },
+            1,
+            &(),
+        )
+        .expect("bump projects with force");
+        assert_eq!(
+            force_reports[0].outcome,
+            Outcome::Updated,
+            "{:?}",
+            force_reports[0].entries
+        );
+        assert!(!force_reports[0].committed);
+        assert!(force_reports[0].entries.contains(&ReportEntry::NotCommittingDirty));
+
+        // 3. Reset clean, stage an unrelated file, and commit -> commits both manifests and excludes unrelated.txt.
+        let restore_root = "[workspace]\nmembers = [\"../member\"]\n\n[workspace.package]\nrust-version = \"1.90\"\n";
+        let restore_member =
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nworkspace = \"../root\"\nrust-version = \"1.90\"\n";
+        fs::write(ws_root.join("Cargo.toml"), restore_root).unwrap();
+        fs::write(&member_manifest, restore_member).unwrap();
+        fs::write(repo.join("unrelated.txt"), "staged unrelated change\n").unwrap();
+        assert!(run_command(&repo, "git", &["add", "unrelated.txt"]).unwrap().success);
+
+        let clean_reports = bump_projects(
+            std::slice::from_ref(&ws_root),
+            RustVersion::new(1, 100, 0),
+            Options {
+                commit: true,
+                ..Options::default()
+            },
+            1,
+            &(),
+        )
+        .expect("bump clean workspace");
+        assert!(clean_reports[0].committed, "{:?}", clean_reports[0].entries);
+        let committed_files = run_command(&repo, "git", &["show", "--name-only", "--pretty=format:", "HEAD"])
+            .expect("git show")
+            .stdout;
+        assert!(committed_files.contains("root/Cargo.toml"), "{committed_files}");
+        assert!(committed_files.contains("member/Cargo.toml"), "{committed_files}");
+        assert!(
+            !committed_files.contains("unrelated.txt"),
+            "unrelated staged file must stay excluded: {committed_files}"
+        );
+        let remaining_status = run_command(&repo, "git", &["status", "--porcelain"]).unwrap().stdout;
+        assert!(remaining_status.contains("M  unrelated.txt"), "{remaining_status}");
+    }
+
+    #[test]
+    fn cross_repository_external_member_rejects_commit_before_writing() {
+        let temp = TempDir::new().expect("temp dir");
+        let base = dunce::canonicalize(temp.path()).expect("canonical");
+        let repo_root = base.join("repo-a");
+        let repo_member = base.join("repo-b");
+        fs::create_dir_all(&repo_root).unwrap();
+        fs::create_dir_all(repo_member.join("src")).unwrap();
+
+        let root_manifest_text =
+            "[workspace]\nmembers = [\"../repo-b\"]\n\n[workspace.package]\nrust-version = \"1.90\"\n";
+        let member_manifest_text =
+            "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nworkspace = \"../repo-a\"\nrust-version = \"1.90\"\n";
+        fs::write(repo_root.join("Cargo.toml"), root_manifest_text).unwrap();
+        fs::write(repo_member.join("Cargo.toml"), member_manifest_text).unwrap();
+        fs::write(repo_member.join("src/lib.rs"), "").unwrap();
+
+        for dir in [&repo_root, &repo_member] {
+            assert!(run_command(dir, "git", &["init", "--quiet"]).unwrap().success);
+            assert!(
+                run_command(dir, "git", &["config", "user.name", "Test"])
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                run_command(dir, "git", &["config", "user.email", "test@example.com"])
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                run_command(dir, "git", &["config", "commit.gpgsign", "false"])
+                    .unwrap()
+                    .success
+            );
+            assert!(run_command(dir, "git", &["add", "."]).unwrap().success);
+            assert!(
+                run_command(dir, "git", &["commit", "--quiet", "-m", "initial"])
+                    .unwrap()
+                    .success
+            );
+        }
+
+        let reports = bump_projects(
+            std::slice::from_ref(&repo_root),
+            RustVersion::new(1, 100, 0),
+            Options {
+                commit: true,
+                ..Options::default()
+            },
+            1,
+            &(),
+        )
+        .expect("bump cross-repo");
+        assert!(reports[0].is_failed(), "{:?}", reports[0].entries);
+        assert!(!reports[0].committed);
+        assert_eq!(
+            fs::read_to_string(repo_root.join("Cargo.toml")).unwrap(),
+            root_manifest_text,
+            "root manifest must remain untouched when cross-repo commit is rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(repo_member.join("Cargo.toml")).unwrap(),
+            member_manifest_text,
+            "external member manifest must remain untouched when cross-repo commit is rejected"
+        );
     }
 }
 
