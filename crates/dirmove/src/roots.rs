@@ -170,6 +170,18 @@ impl Roots {
             return target.display().to_string();
         }
 
+        // Files beneath a single directory input all have the same display root, including aliased descendants.
+        // Only the target needs an identity check, since it may use another spelling of that root.
+        if let [root] = self.input.as_slice()
+            && !root.is_file()
+            && files.iter().all(|file| file.starts_with(root))
+        {
+            return relative_path_within(target, root).map_or_else(
+                || target.display().to_string(),
+                |relative| relative_path_to_display(target, &relative),
+            );
+        }
+
         let source_roots: Vec<PathBuf> = files
             .iter()
             .map(|file_path| self.source_root_for_file(file_path))
@@ -451,6 +463,33 @@ mod test_roots_mutation_gaps {
     use super::*;
     use crate::types::DirectoryInfo;
     use cli_tools_common::test_support::TempTree;
+
+    #[test]
+    fn matching_labels_for_directory_and_explicit_file_inputs() {
+        let tree = TempTree::with_entries(&[
+            "input/Season/one.mkv",
+            "input/Season/two.mkv",
+            "input/Series/",
+            "other/three.mkv",
+        ]);
+        let files = [tree.join("input/Season/one.mkv"), tree.join("input/Season/two.mkv")];
+        let target = tree.join("input/Series");
+        let roots = Roots::new(vec![tree.join("input")], vec![target.clone()]);
+        assert_eq!(roots.move_to_display_path(&target, &files), "Series");
+        assert_eq!(roots.move_to_display_path(&tree.join("input"), &files), "input");
+        assert_eq!(
+            roots.move_to_display_path(&target, &[files[0].clone(), tree.join("other/three.mkv")]),
+            target.display().to_string()
+        );
+        let explicit = Roots::new(vec![files[0].clone()], vec![target]);
+        assert_eq!(
+            explicit.move_to_display_path(&tree.join("input/Season"), &files[..1]),
+            "Season"
+        );
+        if let Some(alias) = tree.try_symlink("input", "alias") {
+            assert_eq!(roots.move_to_display_path(&alias.join("Series"), &files), "Series");
+        }
+    }
 
     #[test]
     fn directory_display_path_and_source_root_candidate_resolve_nested_paths() {

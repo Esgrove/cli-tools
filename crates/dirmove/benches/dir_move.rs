@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
+use cli_tools_common::test_support::TempTree;
 use cli_tools_dirmove::candidates::{
     count_prefix_chars, find_prefix_candidates, find_prefix_candidates_indexed, get_all_n_part_sequences,
     parts_are_contiguous_lowered, prefix_matches_normalized_precomputed,
@@ -1011,8 +1012,30 @@ fn bench_matching_and_grouping_scaled(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark the destination label for a group of files inside and outside their input root.
+fn bench_move_to_display_path(criterion: &mut Criterion) {
+    let tree = TempTree::with_entries(&["input/Series/", "output/Series/"]);
+    let roots = Roots::new(vec![tree.join("input")], vec![tree.join("output")]);
+    let files: Vec<_> = (0..64)
+        .map(|index| tree.file(&format!("input/Season/Series.{index}.mkv")))
+        .collect();
+    let mut group = criterion.benchmark_group("dir_move/destination_label");
+    for count in [1, 8, 64] {
+        for (label, target) in [
+            ("within_root", tree.join("input/Series")),
+            ("cross_root", tree.join("output/Series")),
+        ] {
+            group.bench_function(BenchmarkId::new(label, count), |bencher| {
+                bencher.iter(|| roots.move_to_display_path(black_box(&target), black_box(&files[..count])));
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_move_to_display_path,
     bench_normalize_name,
     bench_filter_numeric_resolution_and_glue_parts,
     bench_get_all_n_part_sequences,

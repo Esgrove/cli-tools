@@ -219,7 +219,7 @@ so that benchmarks can import them directly without duplicating code.
   from token to file length, precomputed `ByteSet` against per-call sets, bitmap walks, and the newline index
 - `crates/db/benches/locks.rs` - Locking a move batch with one lock store call per file against one batch call
 - `crates/dirmove/benches/dir_move.rs` - Prefix grouping, file matching, contiguity checks,
-  and matching and grouping 500 and 5000 generated files
+  destination labels for groups of real files, and matching and grouping 500 and 5000 generated files
 - `crates/dupefind/benches/dupe_find.rs` - Stem normalization, duplicate grouping, regex matching,
   and the full matcher on 1000 and 10000 generated files
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
