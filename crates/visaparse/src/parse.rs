@@ -890,4 +890,56 @@ mod test_reconciliation_and_parsing {
             "ambiguous grouped integer fallback must be rejected"
         );
     }
+
+    #[test]
+    fn separated_sign_belongs_to_amount_and_reconciles_with_db_and_stats() {
+        let tree = TempTree::new();
+        let rules = ProcessingRules::default();
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <InvoicingPeriodEndDate Format=\"CCYYMMDD\">20240531</InvoicingPeriodEndDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>05.05. Hyvitys SHOP  - 10,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>06.05. Hyvitys NORDIC  \u{2212} 1 234,50</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>07.05. Osto ACME - FINLAND  25,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>08.05. Osto K-MARKET  15,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>KAIKKI TAPAHTUMAT YHTEENSÄ  - 1 204,50</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let xml_path = tree.file_with("separated_sign.xml", xml);
+        let statement = parse_statement_file(&xml_path, &rules).unwrap();
+
+        assert_eq!(statement.items.len(), 4);
+        assert_eq!(statement.items[0].sum_cents, -1_000);
+        assert_eq!(statement.items[0].raw_name, "Hyvitys SHOP");
+        assert_eq!(statement.items[0].name, "HYVITYS SHOP");
+        assert_eq!(statement.items[1].sum_cents, -123_450);
+        assert_eq!(statement.items[1].raw_name, "Hyvitys NORDIC");
+        assert_eq!(statement.items[1].name, "HYVITYS NORDIC");
+        assert_eq!(statement.items[2].sum_cents, 2_500);
+        assert_eq!(statement.items[2].raw_name, "Osto ACME - FINLAND");
+        assert_eq!(statement.items[3].sum_cents, 1_500);
+        assert_eq!(statement.items[3].raw_name, "Osto K-MARKET");
+        assert_eq!(statement.metadata.declared_total_cents, Some(-120_450));
+        assert_eq!(statement.metadata.parsed_total_cents, -120_450);
+
+        let raw_stats =
+            crate::stats::compute_statistics(&statement.items, std::slice::from_ref(&statement.metadata), &rules, &[]);
+        assert_eq!(raw_stats.summary.refund_count, 2);
+        assert_eq!(raw_stats.summary.purchase_count, 2);
+        assert_eq!(raw_stats.reconciliation.warnings, Vec::new());
+
+        // Import/query parity in redb.
+        let mut db = crate::database::VisaDatabase::open_in_memory().unwrap();
+        db.sync_files(&[xml_path], &rules, false).unwrap();
+        let queried = db.query_filtered(&crate::types::DateFilter::default(), &rules).unwrap();
+        let db_stats = crate::stats::compute_statistics(&queried.items, &queried.statements, &rules, &[]);
+        assert_eq!(db_stats.summary.refund_count, raw_stats.summary.refund_count);
+        assert_eq!(db_stats.summary.net_total_cents, raw_stats.summary.net_total_cents);
+        assert_eq!(db_stats.reconciliation.warnings, Vec::new());
+    }
 }
