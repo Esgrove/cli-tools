@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use cli_tools_common::parse_size;
+use cli_tools_common::{parse_size, without_verbatim_prefix};
 use serde::Deserialize;
 
 use crate::config::platform_matches;
@@ -210,6 +210,15 @@ pub struct CleanOptions {
     pub verbose: bool,
 }
 
+/// Windows system directories that are never cleaned.
+#[cfg(any(windows, test))]
+struct WindowsSystemDirectories {
+    /// The Windows directory, protected together with everything inside it.
+    system_root: PathBuf,
+    /// Directories protected themselves, while paths inside them can be cleaned.
+    protected: Vec<PathBuf>,
+}
+
 /// How age filtering and removal operate on a target directory.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -385,7 +394,9 @@ impl CustomCleanPath {
                 );
             }
         }
-        if require_anchored && !is_anchored_path_spec(trimmed) {
+        // A path written for another platform is never resolved here, and its form may not be absolute on this one.
+        let applies_here = self.applies_to_os(crate::runner::current_os());
+        if require_anchored && applies_here && !is_anchored_path_spec(trimmed) {
             bail!(
                 "{owner}.path '{trimmed}' must be an absolute path or start with '~', '${{ENV}}', or '%ENV%' \
                  in global user configuration"
@@ -681,23 +692,41 @@ pub fn validate_safe_target_path(path: &Path, project_root: Option<&Path>) -> Re
         }
     }
 
+    #[cfg(windows)]
+    {
+        let directories = windows_system_directories(&|name| std::env::var(name).ok());
+        let target = folded_components(&normalized);
+        let system_root = folded_components(&normalize_for_safety(&directories.system_root));
+        let is_protected = target.starts_with(&system_root)
+            || directories
+                .protected
+                .iter()
+                .any(|protected| folded_components(&normalize_for_safety(protected)) == target);
+        if is_protected {
+            bail!("Refusing to clean protected system directory '{}'", path.display());
+        }
+    }
+
     Ok(())
 }
 
 /// Normalize a path lexically (or canonically if it exists) for consistent safety comparisons.
+///
+/// The result never carries the Windows verbatim prefix, which canonicalizing keeps for a long path,
+/// so a long path still starts with the normalized form of each of its ancestors.
 pub(crate) fn normalize_for_safety(path: &Path) -> PathBuf {
     if path.exists()
         && let Ok(canonical) = dunce::canonicalize(path)
     {
-        return canonical;
+        return without_verbatim_prefix(&canonical);
     }
     let lexical = lexical_normalize(path);
     if lexical.exists()
         && let Ok(canonical) = dunce::canonicalize(&lexical)
     {
-        return canonical;
+        return without_verbatim_prefix(&canonical);
     }
-    lexical
+    without_verbatim_prefix(&lexical)
 }
 
 /// Collapse `.` and `..` components without touching the filesystem.
@@ -715,6 +744,50 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+/// List the Windows system directories, read from the environment through `env_lookup`.
+///
+/// A variable that is missing or blank falls back to its standard location on the system drive.
+#[cfg(any(windows, test))]
+fn windows_system_directories(env_lookup: &dyn Fn(&str) -> Option<String>) -> WindowsSystemDirectories {
+    let lookup = |name: &str| {
+        env_lookup(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let system_drive = lookup("SystemDrive").unwrap_or_else(|| "C:".to_owned());
+    let on_system_drive = |name: &str| PathBuf::from(format!(r"{system_drive}\{name}"));
+    let from_variable = |variable: &str, default_name: &str| {
+        lookup(variable).map_or_else(|| on_system_drive(default_name), PathBuf::from)
+    };
+    WindowsSystemDirectories {
+        system_root: from_variable("SystemRoot", "Windows"),
+        protected: vec![
+            from_variable("ProgramFiles", "Program Files"),
+            from_variable("ProgramFiles(x86)", "Program Files (x86)"),
+            from_variable("ProgramData", "ProgramData"),
+            from_variable("PUBLIC", r"Users\Public"),
+            on_system_drive("Users"),
+        ],
+    }
+}
+
+/// Split `path` into lowercase components, the form Windows compares paths in.
+#[cfg(any(windows, test))]
+fn folded_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+/// Whether a path that is not absolute still names a drive or starts at a root,
+/// as "C:cache" and "/cache" do on Windows.
+///
+/// Joining such a path to a directory replaces the drive or the whole directory instead of extending it.
+fn names_a_drive_or_root(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
 }
 
 /// Whether `path` has no normal path components beyond a root or drive prefix.
@@ -883,6 +956,11 @@ fn resolve_custom_repo_targets(
             };
             let resolved = if expanded.is_absolute() {
                 expanded
+            } else if names_a_drive_or_root(&expanded) {
+                bail!(
+                    "[clean].paths entry '{}' must be an absolute path or a path relative to the project root",
+                    entry.path.trim()
+                );
             } else {
                 root.join(expanded)
             };
@@ -1060,6 +1138,47 @@ mod test_clean_config {
         let bad_platform: RepoCleanConfig =
             toml::from_str("[[paths]]\npath = 'build'\nplatforms = ['beos']\n").unwrap();
         assert!(bad_platform.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_a_user_path_of_another_platform_that_is_not_anchored_here() {
+        let (foreign_path, foreign_platforms, current_platforms) = if cfg!(windows) {
+            ("/Users/tester/Library/Caches/tool", ["macos", "unix"], ["windows"])
+        } else {
+            (r"C:\Users\tester\AppData\Local\tool", ["windows", "windows"], ["unix"])
+        };
+        assert!(!Path::new(foreign_path).is_absolute());
+
+        for platform in foreign_platforms {
+            let foreign: UserCleanConfig = toml::from_str(&format!(
+                "[[paths]]\npath = '{foreign_path}'\nplatforms = ['{platform}']\n"
+            ))
+            .unwrap();
+            foreign.validate().unwrap();
+            let resolved = CleanOptions::resolve(
+                &CliCleanOverrides::default(),
+                None,
+                &foreign,
+                None,
+                crate::runner::current_os(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(resolved.custom_user_targets, [] as [CleanTarget; 0]);
+        }
+
+        for platforms in [String::new(), format!("platforms = ['{}']\n", current_platforms[0])] {
+            let applies_here: UserCleanConfig =
+                toml::from_str(&format!("[[paths]]\npath = '{foreign_path}'\n{platforms}")).unwrap();
+            assert!(applies_here.validate().is_err(), "{platforms}");
+        }
+
+        let bad_foreign: UserCleanConfig = toml::from_str(&format!(
+            "[[paths]]\npath = ' '\nplatforms = ['{}']\n",
+            foreign_platforms[0]
+        ))
+        .unwrap();
+        assert!(bad_foreign.validate().is_err());
     }
 
     #[test]
@@ -1242,6 +1361,152 @@ mod test_path_expansion_and_safety {
             assert!(validate_safe_target_path(&home.join("Library/Caches"), None).is_err());
         }
         assert!(validate_safe_target_path(&project.join("target"), Some(&project)).is_ok());
+    }
+
+    #[test]
+    fn lists_the_windows_system_directories_from_the_environment() {
+        let env = |name: &str| match name {
+            "SystemRoot" => Some(r"D:\WinNT".to_owned()),
+            "SystemDrive" => Some("D:".to_owned()),
+            "ProgramFiles" => Some(r"D:\Program Files".to_owned()),
+            "ProgramFiles(x86)" => Some(r"D:\Program Files (x86)".to_owned()),
+            "ProgramData" => Some(r"D:\ProgramData".to_owned()),
+            "PUBLIC" => Some(r"D:\Users\Public".to_owned()),
+            _ => None,
+        };
+        let directories = windows_system_directories(&env);
+        assert_eq!(directories.system_root, PathBuf::from(r"D:\WinNT"));
+        assert_eq!(
+            directories.protected,
+            [
+                r"D:\Program Files",
+                r"D:\Program Files (x86)",
+                r"D:\ProgramData",
+                r"D:\Users\Public",
+                r"D:\Users",
+            ]
+            .map(PathBuf::from)
+        );
+
+        let defaults = windows_system_directories(&|_| None);
+        assert_eq!(defaults.system_root, PathBuf::from(r"C:\Windows"));
+        assert_eq!(
+            defaults.protected,
+            [
+                r"C:\Program Files",
+                r"C:\Program Files (x86)",
+                r"C:\ProgramData",
+                r"C:\Users\Public",
+                r"C:\Users",
+            ]
+            .map(PathBuf::from)
+        );
+
+        let blank = windows_system_directories(&|_| Some("  ".to_owned()));
+        assert_eq!(blank.system_root, PathBuf::from(r"C:\Windows"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn refuses_windows_system_directories() {
+        let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let system_drive = std::env::var("SystemDrive").unwrap();
+        let refused = [
+            system_root.clone(),
+            system_root.join("System32"),
+            system_root.join("System32").join("drivers"),
+            system_root.join("Temp"),
+            PathBuf::from(system_root.to_string_lossy().to_lowercase()),
+            PathBuf::from(system_root.to_string_lossy().to_uppercase())
+                .join("no-such-cli-tools-directory")
+                .join("cache"),
+            PathBuf::from(std::env::var_os("ProgramFiles").unwrap()),
+            PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap()),
+            PathBuf::from(std::env::var_os("ProgramData").unwrap()),
+            PathBuf::from(std::env::var_os("PUBLIC").unwrap()),
+        ];
+        for path in refused {
+            let error = validate_safe_target_path(&path, None).unwrap_err();
+            assert!(
+                error.to_string().contains("protected system directory"),
+                "{}: {error}",
+                path.display()
+            );
+        }
+
+        // The directory of all user profiles is refused as an ancestor of the home directory or as a system directory.
+        assert!(validate_safe_target_path(&PathBuf::from(format!(r"{system_drive}\Users")), None).is_err());
+
+        let program_data = PathBuf::from(std::env::var_os("ProgramData").unwrap());
+        validate_safe_target_path(&program_data.join("cli-tools-test-cache"), None).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn refuses_an_ancestor_of_a_project_root_with_a_long_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let mut project = workspace.clone();
+        for _ in 0..8 {
+            project.push("a".repeat(40));
+        }
+        std::fs::create_dir_all(project.join("target")).unwrap();
+        assert!(project.as_os_str().len() > 260);
+
+        assert!(validate_safe_target_path(&workspace, Some(&project)).is_err());
+        assert!(validate_safe_target_path(project.parent().unwrap(), Some(&project)).is_err());
+        assert!(validate_safe_target_path(&project, Some(&project)).is_err());
+        assert!(validate_safe_target_path(&project.join("target"), Some(&project)).is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn refuses_a_repository_path_without_a_drive_or_without_a_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+
+        for raw in ["/opt/cache", r"\opt\cache", "C:cache", "Q:cache"] {
+            let repo: RepoCleanConfig = toml::from_str(&format!("[[paths]]\npath = '{raw}'\n")).unwrap();
+            let error = CleanOptions::resolve(
+                &CliCleanOverrides::default(),
+                Some(&repo),
+                &UserCleanConfig::default(),
+                Some(&project_root),
+                "windows",
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("relative to the project root"),
+                "{raw}: {error}"
+            );
+        }
+
+        let foreign: RepoCleanConfig =
+            toml::from_str("[[paths]]\npath = '/opt/cache'\nplatforms = ['unix']\n").unwrap();
+        let resolved = CleanOptions::resolve(
+            &CliCleanOverrides::default(),
+            Some(&foreign),
+            &UserCleanConfig::default(),
+            Some(&project_root),
+            "windows",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.custom_repo_targets, [] as [CleanTarget; 0]);
+
+        let relative: RepoCleanConfig = toml::from_str("[[paths]]\npath = 'build/cache'\n").unwrap();
+        let resolved = CleanOptions::resolve(
+            &CliCleanOverrides::default(),
+            Some(&relative),
+            &UserCleanConfig::default(),
+            Some(&project_root),
+            "windows",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.custom_repo_targets[0].path, project_root.join("build/cache"));
     }
 
     #[test]
