@@ -632,8 +632,8 @@ pub fn compute_share_bps(part: u64, total: u64) -> u16 {
 /// Normalize a directory path into a canonical lookup key for [`DirectoryRollup`].
 ///
 /// Strips trailing slashes
-/// (while keeping drive roots like `c:\`, UNC roots like `\\server\share`, and the Unix root `/`)
-/// and lowercases for case-insensitive matching.
+/// (while keeping drive roots like `c:\`, UNC roots like `\\server\share`, and the Unix root `/`).
+/// Preserves exact casing for Unix-style paths and lowercases Windows drive and UNC paths.
 #[must_use]
 pub fn normalize_directory_key(path: &str) -> String {
     let trimmed = path.trim();
@@ -645,7 +645,7 @@ pub fn normalize_directory_key(path: &str) -> String {
         if without_trailing.is_empty() {
             return "/".to_string();
         }
-        return without_trailing.to_lowercase();
+        return without_trailing.to_string();
     }
     let without_trailing = trimmed.trim_end_matches(['\\', '/']);
     if without_trailing.is_empty() {
