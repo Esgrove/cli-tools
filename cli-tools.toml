@@ -584,7 +584,9 @@ replace = [
 # Keep empty target directories instead of removing the directory itself
 # keep_empty_dir = false
 
-# Custom global cache paths (must be absolute or start with ~, ${ENV}, or %ENV%)
+# Custom global cache paths (must be absolute or start with ~, ${ENV}, or %ENV%).
+# A path limited with `platforms` is only checked on those platforms,
+# so paths of other systems can stay in a shared config file.
 # [[xtask.clean.paths]]
 # name = "npm cache"
 # path = "~/.npm"
