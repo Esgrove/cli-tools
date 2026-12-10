@@ -246,6 +246,14 @@ pub fn item_invokes_macro(item: &Item, macro_name: &str) -> bool {
     tokens_invoke_macro(item.to_token_stream(), macro_name)
 }
 
+/// Return whether `item` invokes `macro_name!` or imports `macro_name` from the local scope.
+///
+/// Unexported `macro_rules!` definitions are textually scoped,
+/// so both `macro_name!` invocations and local `use` re-exports depend on appearing after the definition.
+pub fn item_references_macro(item: &Item, macro_name: &str) -> bool {
+    item_invokes_macro(item, macro_name) || item_imports_local_macro(item, macro_name)
+}
+
 /// Return whether an attribute is `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
 pub fn is_cfg_test(attribute: &Attribute) -> bool {
     if !attribute.path().is_ident("cfg") {
@@ -456,6 +464,30 @@ fn path_name(path: &syn::Path) -> String {
 fn ident_name(ident: &proc_macro2::Ident) -> String {
     let raw = ident.to_string();
     raw.strip_prefix("r#").map_or_else(|| raw.clone(), str::to_owned)
+}
+
+/// Return whether `item` is a `use` item that imports `macro_name` from the current module scope.
+fn item_imports_local_macro(item: &Item, macro_name: &str) -> bool {
+    let Item::Use(use_item) = item else {
+        return false;
+    };
+    use_item.leading_colon.is_none() && use_tree_imports_local_macro(&use_item.tree, macro_name)
+}
+
+/// Return whether a `use` tree imports `macro_name` directly or through `self::` in the current scope.
+fn use_tree_imports_local_macro(tree: &syn::UseTree, macro_name: &str) -> bool {
+    match tree {
+        syn::UseTree::Name(name) => ident_name(&name.ident) == macro_name,
+        syn::UseTree::Rename(rename) => ident_name(&rename.ident) == macro_name,
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .any(|child| use_tree_imports_local_macro(child, macro_name)),
+        syn::UseTree::Path(path) => {
+            ident_name(&path.ident) == "self" && use_tree_imports_local_macro(&path.tree, macro_name)
+        }
+        syn::UseTree::Glob(_) => false,
+    }
 }
 
 /// Scan `tokens` recursively through groups for `Ident == macro_name` immediately followed by `!`.

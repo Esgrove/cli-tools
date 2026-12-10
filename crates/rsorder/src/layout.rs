@@ -13,8 +13,8 @@ use syn::spanned::Spanned;
 use syn::{Attribute, Fields, ImplItem, Item, ItemImpl, ItemMod, Macro, MacroDelimiter, Signature, Visibility};
 
 use crate::rank::{
-    ItemClass, RankClass, classify_impl_item, classify_item, has_inner_attribute, is_test_module, item_invokes_macro,
-    unexported_macro_rules_name,
+    ItemClass, RankClass, classify_impl_item, classify_item, has_inner_attribute, is_test_module,
+    item_references_macro, unexported_macro_rules_name,
 };
 use crate::source::LineIndex;
 
@@ -177,15 +177,15 @@ fn item_region(items: &[Item], start: usize, end: usize, index: &LineIndex<'_>) 
                         .get(item_index)
                         .and_then(unexported_macro_rules_name)
                         .is_some_and(|macro_name| {
-                            let invoked_in_region = region_items.iter().enumerate().any(|(other_index, other)| {
-                                other_index != item_index && item_invokes_macro(other, &macro_name)
+                            let referenced_in_region = region_items.iter().enumerate().any(|(other_index, other)| {
+                                other_index != item_index && item_references_macro(other, &macro_name)
                             });
                             let followed_by_external_mod = region_items
                                 .get(item_index + 1..)
                                 .unwrap_or_default()
                                 .iter()
                                 .any(item_contains_external_mod);
-                            invoked_in_region || followed_by_external_mod
+                            referenced_in_region || followed_by_external_mod
                         });
                     if is_macro_barrier {
                         Placement::Barrier
