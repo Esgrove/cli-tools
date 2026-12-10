@@ -43,17 +43,30 @@ for argument; do last="$argument"; done
 echo "hevc converted video data" > "$last"
 "#;
 
-/// Fake tool fixture that represents subtitle tracks as `subtitle=LANG` lines in the video file.
+/// Fake tool fixture that represents subtitle tracks as `subtitle=LANG` or `subtitle=LANG:CODEC` lines.
 const MOVIE_FFPROBE: &str = r#"#!/bin/sh
 for argument; do last="$argument"; done
 [ -s "$last" ] || exit 1
 case "$*" in
+    *'stream=index,codec_name:stream_tags=language'*)
+        /usr/bin/awk -F= '/^subtitle=/ {
+            n = split($2, parts, ":");
+            codec = (n > 1) ? parts[2] : "subrip";
+            printf "%d,%s,%s\n", NR, codec, parts[1];
+        }' "$last"
+        exit 0;;
     *'-select_streams s '*)
-        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,%s\n", NR, $2}' "$last"
+        /usr/bin/awk -F= '/^subtitle=/ {
+            split($2, parts, ":");
+            printf "%d,%s\n", NR, parts[1];
+        }' "$last"
         exit 0;;
     *'stream=index,codec_type:stream_tags=language'*)
         printf '0,video\n'
-        /usr/bin/awk -F= '/^subtitle=/ {printf "%d,subtitle,%s\n", NR, $2}' "$last"
+        /usr/bin/awk -F= '/^subtitle=/ {
+            split($2, parts, ":");
+            printf "%d,subtitle,%s\n", NR, parts[1];
+        }' "$last"
         exit 0;;
     *csv=p=0*) exit 0;;
 esac
@@ -1075,5 +1088,73 @@ done
         fs::read_to_string(&pair_sub).ok().as_deref(),
         Some("edited sub payload\n"),
         "edited .sub must survive"
+    );
+}
+
+#[test]
+fn movie_mode_transcodes_only_retained_mov_text_subtitles_when_muxing_mp4_to_mkv() {
+    let args_log_dir = TempDir::new().unwrap();
+    let args_log = args_log_dir.path().join("ffmpeg-args.txt");
+    let logging_ffmpeg = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+previous=; input=; internal=; external=0; languages=
+for argument; do
+    case "$previous" in
+        -i) [ -n "$input" ] || input=$argument;;
+        -map) case "$argument" in
+            0:s:m:language:*) internal="$internal ${{argument##*:}}";;
+            [1-9]*:s*) external=$((external+1));;
+        esac;;
+        -metadata:s:s:*) languages="$languages ${{argument#language=}}";;
+    esac
+    previous=$argument
+done
+printf 'hevc\n' > "$previous"
+for language in $internal; do
+    /usr/bin/grep "^subtitle=$language\(:.*\)\?$" "$input" >> "$previous"
+done
+set -- $languages
+while [ "$external" -gt 0 ]; do
+    printf 'subtitle=%s\n' "${{1-}}" >> "$previous"
+    [ "$#" = 0 ] || shift
+    external=$((external-1))
+done
+"#,
+        args_log.display()
+    );
+
+    let sandbox = Sandbox::new(&logging_ffmpeg);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+
+    let input_mp4 = sandbox.videos().join("Movie.x265.mp4");
+    let external_srt = sandbox.videos().join("Movie.English.srt");
+    fs::write(
+        &input_mp4,
+        "hevc\nsubtitle=spa:mov_text\nsubtitle=eng:mov_text\nsubtitle=fin:subrip\n",
+    )
+    .unwrap();
+    fs::write(&external_srt, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
+
+    let output = sandbox.run(&["--movie"]);
+    assert!(
+        output.status.success(),
+        "vconvert --movie should succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(sandbox.videos().join("Movie.x265.mkv").is_file());
+
+    let logged = fs::read_to_string(&args_log).unwrap();
+    let args: Vec<&str> = logged.lines().collect();
+    assert!(args.windows(2).any(|pair| pair == ["-c:s:0", "srt"]), "{args:?}");
+    assert!(
+        !args.contains(&"-c:s:1"),
+        "compatible fin subrip must stay copied: {args:?}"
+    );
+    assert!(!args.contains(&"-c:s:2"), "external srt must stay copied: {args:?}");
+    assert!(
+        args.windows(2).any(|pair| pair == ["-metadata:s:s:2", "language=eng"]),
+        "{args:?}"
     );
 }
