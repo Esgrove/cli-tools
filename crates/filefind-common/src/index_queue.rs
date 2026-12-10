@@ -28,7 +28,8 @@ pub struct DrainReport {
     pub batches: usize,
     /// Combined counts and errors of the applied changes.
     pub report: IndexUpdateReport,
-    /// The applied changes that moved or removed a directory, for callers that cache directory paths.
+    /// The changes that moved or removed a directory, for callers that cache directory paths.
+    /// A change that was applied carries the paths the index stores, any other is as it was queued.
     pub directory_changes: Vec<PathChange>,
 }
 
@@ -267,10 +268,11 @@ fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<b
     };
 
     let changes: Vec<PathChange> = batch.changes.into_iter().map(path_change_from_stored).collect();
+    let mut directory_changes = Vec::new();
     let report = if batch.simultaneous {
         updater.apply_simultaneous_file_moves_in_session(&session, &changes)
     } else {
-        updater.apply_in_session(&session, &changes)
+        updater.apply_in_session_reporting_directories(&session, &changes, &mut directory_changes)
     };
     session.delete_pending_batch(batch_id)?;
     session
@@ -282,12 +284,7 @@ fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<b
     drain.report.removed += report.removed;
     drain.report.not_indexed += report.not_indexed;
     drain.report.errors.extend(report.errors);
-    drain.directory_changes.extend(changes.into_iter().filter(|change| {
-        matches!(
-            change,
-            PathChange::Moved { is_directory: true, .. } | PathChange::Removed { is_directory: true, .. }
-        )
-    }));
+    drain.directory_changes.extend(directory_changes);
     Ok(true)
 }
 
@@ -538,6 +535,75 @@ mod test_index_queue {
             vec![
                 PathChange::moved_directory(index.path("old"), index.path("new")),
                 PathChange::removed_directory(index.path("gone")),
+            ]
+        );
+    }
+
+    #[test]
+    fn applied_directory_changes_are_reported_in_the_stored_spelling() {
+        let index = QueueIndex::new();
+        index.index(&["old", "gone"]);
+        let mut old_with_separator = index.path("old").into_os_string();
+        old_with_separator.push(std::path::MAIN_SEPARATOR_STR);
+        let mut gone_with_separator = index.path("gone").into_os_string();
+        gone_with_separator.push(std::path::MAIN_SEPARATOR_STR);
+        enqueue(
+            &index.database(),
+            &[
+                PathChange::moved_directory(PathBuf::from(old_with_separator), index.path("new")),
+                PathChange::removed_directory(PathBuf::from(gone_with_separator)),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(drain.report.moved, 1, "{:?}", drain.report);
+        assert_eq!(drain.report.removed, 1, "{:?}", drain.report);
+        assert_eq!(
+            drain.directory_changes,
+            vec![
+                PathChange::moved_directory(index.path("old"), index.path("new")),
+                PathChange::removed_directory(index.path("gone")),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_differently_spelled_directory_change_is_reported_in_the_stored_spelling() {
+        let index = QueueIndex::new();
+        index.index(&["Old", "Gone"]);
+        let lowercase = |name: &str| PathBuf::from(index.path(name).to_string_lossy().to_lowercase());
+        enqueue(
+            &index.database(),
+            &[
+                PathChange::moved_directory(lowercase("Old"), lowercase("").join("New")),
+                PathChange::removed_file(lowercase("Gone")),
+            ],
+            false,
+        )
+        .unwrap();
+        index
+            .database()
+            .insert_file(&FileEntry::new(
+                1,
+                "Gone".into(),
+                index.path("Gone").to_string_lossy().to_string(),
+                true,
+            ))
+            .unwrap();
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(drain.report.moved, 1, "{:?}", drain.report);
+        assert_eq!(drain.report.removed, 1, "{:?}", drain.report);
+        assert_eq!(
+            drain.directory_changes,
+            vec![
+                PathChange::moved_directory(index.path("Old"), index.path("New")),
+                PathChange::removed_directory(index.path("Gone")),
             ]
         );
     }

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use redb::{Database as RedbDatabase, ReadableTable, Table, WriteTransaction};
+use redb::{Database as RedbDatabase, ReadableMultimapTable, ReadableTable, Table, WriteTransaction};
 
 use super::schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
@@ -151,6 +151,55 @@ impl DatabaseWriteSession {
             .get(stored_path.as_str())?
             .map(|guard| guard.value().into_entry(stored_path));
         Ok(entry)
+    }
+
+    /// Return the spelling the index stores for the Windows directory `path`, ignoring letter case.
+    ///
+    /// The spelling comes from the entry at exactly `path`, else from the first entry indexed under the directory,
+    /// else from the one entry of the directory itself in another letter case.
+    /// Returns `None` when the index knows no spelling of `path`, for a Unix path key,
+    /// and without an exact entry while the secondary indexes are dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the files table or the folded path index cannot be read.
+    pub(crate) fn stored_directory_spelling(&self, path: &str) -> Result<Option<String>> {
+        if is_unix_path_key(path) {
+            return Ok(None);
+        }
+        let has_exact_entry = self.transaction.open_table(FILES_TABLE)?.get(path)?.is_some();
+        if has_exact_entry {
+            return Ok(Some(path.to_string()));
+        }
+        if !self.secondary_indexes_active {
+            return Ok(None);
+        }
+        let folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+        if let Some(spelling) = descendant_directory_spellings(&folded_table, path, 1)?.pop() {
+            return Ok(Some(spelling));
+        }
+        unique_stored_path_ignoring_case(&folded_table, path)
+    }
+
+    /// Return the one spelling of the Windows directory `path` that the entries indexed under it share,
+    /// ignoring letter case.
+    ///
+    /// Returns `None` when nothing is indexed under any spelling of `path`,
+    /// when the entries disagree on the spelling, as they can in a case-sensitive directory,
+    /// for a Unix path key, and while the secondary indexes are dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the folded path index cannot be read.
+    pub(crate) fn unique_subtree_spelling_ignoring_case(&self, path: &str) -> Result<Option<String>> {
+        if !self.secondary_indexes_active || is_unix_path_key(path) {
+            return Ok(None);
+        }
+        let folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+        let mut spellings = descendant_directory_spellings(&folded_table, path, usize::MAX)?;
+        if spellings.len() == 1 {
+            Ok(spellings.pop())
+        } else {
+            Ok(None)
+        }
     }
 
     /// Return whether `path` or any descendant under `path` is indexed.
@@ -821,6 +870,61 @@ where
     Ok(false)
 }
 
+/// Collect the distinct stored spellings of the Windows directory `path` from the entries indexed under it,
+/// ignoring letter case.
+///
+/// Reads at most `entry_limit` entries, and stops as soon as two entries disagree on the spelling.
+fn descendant_directory_spellings<T>(folded_table: &T, path: &str, entry_limit: usize) -> Result<Vec<String>>
+where
+    T: ReadableMultimapTable<&'static str, &'static str>,
+{
+    let mut spellings: Vec<String> = Vec::new();
+    let directory = path.trim_end_matches(['\\', '/']);
+    if directory.is_empty() || entry_limit == 0 {
+        return Ok(spellings);
+    }
+    let separator_count = directory.matches(['\\', '/']).count();
+    let folded_directory = fold_path_key(directory);
+    let folded_backslash_directory = windows_backslash_spelling(folded_directory.as_ref());
+    let folded_roots: Vec<&str> = if folded_backslash_directory.as_ref() == folded_directory.as_ref() {
+        vec![folded_directory.as_ref()]
+    } else {
+        vec![folded_directory.as_ref(), folded_backslash_directory.as_ref()]
+    };
+
+    let mut entries_read = 0usize;
+    for folded_root in folded_roots {
+        for separator in ['\\', '/'] {
+            let (start, end) = subtree_range_bounds(folded_root, separator);
+            for row in folded_table.range(start.as_str()..end.as_str())? {
+                let (_, stored_paths) = row?;
+                for stored_path in stored_paths {
+                    let stored_path = stored_path?;
+                    if let Some(spelling) = directory_prefix(stored_path.value(), separator_count)
+                        && !spellings.iter().any(|found| found == spelling)
+                    {
+                        spellings.push(spelling.to_string());
+                    }
+                    entries_read += 1;
+                    if entries_read >= entry_limit || spellings.len() > 1 {
+                        return Ok(spellings);
+                    }
+                }
+            }
+        }
+    }
+    Ok(spellings)
+}
+
+/// Return the directory of `path` that holds `separator_count` separators, the part before the next separator.
+///
+/// Case folding never adds or removes a separator,
+/// so the count taken from one spelling of a directory finds the same directory in any other spelling.
+fn directory_prefix(path: &str, separator_count: usize) -> Option<&str> {
+    let (offset, _) = path.match_indices(['\\', '/']).nth(separator_count)?;
+    path.get(..offset)
+}
+
 /// Collect `path` and all descendants under `path` from an open writable `FILES_TABLE`.
 fn collect_subtree_entries(
     table: &Table<'_, &'static str, cli_tools_db::PostcardValue<StoredFile>>,
@@ -879,4 +983,153 @@ fn load_volumes_in_write(transaction: &WriteTransaction) -> Result<Vec<IndexedVo
         volumes.push(value_guard.value().into_volume(id_guard.value()));
     }
     Ok(volumes)
+}
+
+#[cfg(test)]
+mod test_stored_directory_spellings {
+    use super::*;
+    use crate::Database;
+
+    /// Open an in-memory index holding files at `paths` on one NTFS volume mounted at `C:`.
+    fn database_with_files(paths: &[&str]) -> Database {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL1".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let entries: Vec<FileEntry> = paths
+            .iter()
+            .map(|path| {
+                let name = path.rsplit(['\\', '/']).next().unwrap().to_string();
+                FileEntry::new(volume_id, name, (*path).to_string(), false)
+            })
+            .collect();
+        database.insert_files_batch(&entries).unwrap();
+        database
+    }
+
+    #[test]
+    fn directory_prefix_counts_both_separators() {
+        let path = "C:\\Media/Show\\Season 1\\clip.mkv";
+        assert_eq!(directory_prefix(path, 0), Some("C:"));
+        assert_eq!(directory_prefix(path, 1), Some("C:\\Media"));
+        assert_eq!(directory_prefix(path, 2), Some("C:\\Media/Show"));
+        assert_eq!(directory_prefix(path, 3), Some("C:\\Media/Show\\Season 1"));
+        assert_eq!(directory_prefix(path, 4), None);
+        assert_eq!(
+            directory_prefix("\\\\Server\\Share\\Show\\clip.mkv", 3),
+            Some("\\\\Server\\Share")
+        );
+    }
+
+    #[test]
+    fn stored_directory_spelling_prefers_the_exact_entry() {
+        let database = database_with_files(&["C:\\Media\\Show", "C:\\Media\\SHOW\\clip.mkv"]);
+        let session = database.begin_write_session().unwrap();
+
+        assert_eq!(
+            session.stored_directory_spelling("C:\\Media\\Show").unwrap().as_deref(),
+            Some("C:\\Media\\Show")
+        );
+    }
+
+    #[test]
+    fn stored_directory_spelling_comes_from_an_entry_under_the_directory() {
+        let database = database_with_files(&["C:\\Média\\Show\\Season 1\\clip.mkv"]);
+        let session = database.begin_write_session().unwrap();
+
+        assert_eq!(
+            session.stored_directory_spelling("c:\\MÉDIA\\show").unwrap().as_deref(),
+            Some("C:\\Média\\Show")
+        );
+        assert_eq!(
+            session.stored_directory_spelling("c:/média/show/").unwrap().as_deref(),
+            Some("C:\\Média\\Show")
+        );
+        assert_eq!(session.stored_directory_spelling("c:").unwrap().as_deref(), Some("C:"));
+    }
+
+    #[test]
+    fn stored_directory_spelling_comes_from_the_entry_of_an_empty_directory() {
+        let database = database_with_files(&["C:\\Media\\Empty"]);
+        let session = database.begin_write_session().unwrap();
+
+        assert_eq!(
+            session
+                .stored_directory_spelling("c:\\media\\EMPTY")
+                .unwrap()
+                .as_deref(),
+            Some("C:\\Media\\Empty")
+        );
+    }
+
+    #[test]
+    fn stored_directory_spelling_is_unknown_for_unindexed_and_unix_paths() {
+        let database = database_with_files(&["C:\\Media\\Show\\clip.mkv", "/data/Show/clip.mkv"]);
+        let session = database.begin_write_session().unwrap();
+
+        assert_eq!(session.stored_directory_spelling("C:\\Media\\Sho").unwrap(), None);
+        assert_eq!(session.stored_directory_spelling("C:\\Other").unwrap(), None);
+        assert_eq!(session.stored_directory_spelling("").unwrap(), None);
+        assert_eq!(session.stored_directory_spelling("/DATA/show").unwrap(), None);
+        assert_eq!(
+            session.unique_subtree_spelling_ignoring_case("/DATA/show").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn stored_directory_spelling_needs_an_exact_entry_while_the_indexes_are_dropped() {
+        let database = database_with_files(&["C:\\Media\\Show", "C:\\Media\\Show\\clip.mkv"]);
+        database.drop_secondary_file_indexes().unwrap();
+        let session = database.begin_write_session().unwrap();
+
+        assert_eq!(
+            session.stored_directory_spelling("C:\\Media\\Show").unwrap().as_deref(),
+            Some("C:\\Media\\Show")
+        );
+        assert_eq!(session.stored_directory_spelling("c:\\media\\show").unwrap(), None);
+        assert_eq!(session.stored_directory_spelling("c:\\media").unwrap(), None);
+        assert_eq!(
+            session
+                .unique_subtree_spelling_ignoring_case("c:\\media\\show")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unique_subtree_spelling_needs_every_entry_to_agree() {
+        let database = database_with_files(&[
+            "C:\\Media\\Show\\a.mkv",
+            "C:\\Media\\Show\\Extras\\b.mkv",
+            "C:\\Media\\Film\\a.mkv",
+            "C:\\Media\\FILM\\b.mkv",
+        ]);
+        let session = database.begin_write_session().unwrap();
+
+        assert_eq!(
+            session
+                .unique_subtree_spelling_ignoring_case("c:\\media\\SHOW")
+                .unwrap()
+                .as_deref(),
+            Some("C:\\Media\\Show")
+        );
+        assert_eq!(
+            session
+                .unique_subtree_spelling_ignoring_case("c:\\media\\film")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session.unique_subtree_spelling_ignoring_case("c:\\media\\sho").unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .unique_subtree_spelling_ignoring_case("c:\\media")
+                .unwrap()
+                .as_deref(),
+            Some("C:\\Media")
+        );
+    }
 }
