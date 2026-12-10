@@ -33,6 +33,7 @@ const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
     heredoc: false,
     ruby_literals: false,
     block_scalars: false,
+    jsx: false,
     supports_trailing_comments: true,
     trigger_set: ByteSet::new(b""),
     normal_set: ByteSet::new(b""),
@@ -96,6 +97,8 @@ pub struct StringSyntax {
     pub(super) ruby_literals: bool,
     /// Whether YAML block scalars exist.
     pub(super) block_scalars: bool,
+    /// Whether JSX and TSX elements can contain rendered text and embedded expressions.
+    pub(super) jsx: bool,
     /// Whether trailing comment relocation is supported for this language.
     pub(super) supports_trailing_comments: bool,
     /// The trigger bytes as a precomputed set, see [`StringSyntax::trigger_bytes`].
@@ -160,7 +163,7 @@ impl StringSyntax {
             } else {
                 b'`'
             },
-            if self.heredoc { b'<' } else { b'/' },
+            if self.heredoc || self.jsx { b'<' } else { b'/' },
             if self.dollar_quotes || self.csharp_verbatim_strings {
                 b'$'
             } else {
@@ -224,6 +227,12 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         FileKind::JavaScript => StringSyntax {
             single_quote: SingleQuote::String,
             backtick: Backtick::Template,
+            ..base
+        },
+        FileKind::Jsx => StringSyntax {
+            single_quote: SingleQuote::String,
+            backtick: Backtick::Template,
+            jsx: true,
             ..base
         },
         FileKind::Go => StringSyntax {

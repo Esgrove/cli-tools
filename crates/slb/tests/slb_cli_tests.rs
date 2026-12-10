@@ -941,6 +941,19 @@ fn the_completion_subcommand_prints_a_script() {
 }
 
 #[test]
+fn stdin_filepath_tsx_preserves_rendered_jsx_text() {
+    let input = concat!(
+        "const message = <p>\n",
+        "  // the quick brown fox\n",
+        "  // jumps over the fence.\n",
+        "</p>;\n",
+    );
+    let output = run_with_stdin(&["--stdin", "--stdin-filepath", "component.tsx"], input);
+    assert_eq!(exit_code(&output), 0);
+    assert_eq!(stdout(&output), input);
+}
+
+#[test]
 fn the_version_flag_prints_the_version() {
     let output = run(&["--version"]);
 

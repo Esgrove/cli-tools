@@ -1199,6 +1199,81 @@ mod test_format {
             );
         }
     }
+
+    #[test]
+    fn jsx_preserves_rendered_text_and_formats_expression_comments() {
+        let options = FormatOptions::default();
+
+        // Exact reproduced <p> element with two visible `//`-prefixed JSX text lines.
+        let literal_p = concat!(
+            "const message = <p>\n",
+            "  // the quick brown fox\n",
+            "  // jumps over the fence.\n",
+            "</p>;\n",
+        );
+        assert_eq!(format(literal_p, FileKind::Jsx, &options), FormatResult::default());
+        assert_eq!(check(literal_p, FileKind::Jsx, &options).violations, Vec::new());
+
+        // Real comments inside `{ ... }` expressions format while fragments, nested tags, and sibling text stay intact.
+        let mixed = concat!(
+            "const View = () => (\n",
+            "  <>\n",
+            "    // rendered fragment text\n",
+            "    // stays verbatim.\n",
+            "    {\n",
+            "      // This real comment inside an expression breaks\n",
+            "      // in the middle of a clause.\n",
+            "      items.map((item) => (\n",
+            "        <section>\n",
+            "          // nested literal text\n",
+            "          // also stays verbatim.\n",
+            "        </section>\n",
+            "      ))\n",
+            "    }\n",
+            "  </>\n",
+            ");\n",
+        );
+        let expected = concat!(
+            "const View = () => (\n",
+            "  <>\n",
+            "    // rendered fragment text\n",
+            "    // stays verbatim.\n",
+            "    {\n",
+            "      // This real comment inside an expression breaks in the middle of a clause.\n",
+            "      items.map((item) => (\n",
+            "        <section>\n",
+            "          // nested literal text\n",
+            "          // also stays verbatim.\n",
+            "        </section>\n",
+            "      ))\n",
+            "    }\n",
+            "  </>\n",
+            ");\n",
+        );
+        let first = format(mixed, FileKind::Jsx, &options);
+        assert_eq!(first.fixed_text.as_deref(), Some(expected));
+        assert_eq!(check(mixed, FileKind::Jsx, &options).violations.len(), 1);
+        // Idempotent and check/fix agree on formatted output.
+        assert_eq!(format(expected, FileKind::Jsx, &options), FormatResult::default());
+        assert_eq!(check(expected, FileKind::Jsx, &options).violations, Vec::new());
+
+        // TypeScript generics and ordinary comparisons do not enter JSX text mode.
+        let generic_ts = concat!(
+            "const id = <T extends object>(value: T) => {\n",
+            "  // A normal comment after a generic arrow\n",
+            "  // function still formats cleanly.\n",
+            "  return value;\n",
+            "};\n",
+        );
+        let fixed_generic = format(generic_ts, FileKind::Jsx, &options)
+            .fixed_text
+            .expect("comment after TS generic should format");
+        assert!(
+            fixed_generic.contains("// A normal comment after a generic arrow function still formats cleanly."),
+            "{fixed_generic}"
+        );
+        assert_eq!(format(&fixed_generic, FileKind::Jsx, &options), FormatResult::default());
+    }
 }
 
 #[cfg(test)]

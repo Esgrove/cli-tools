@@ -42,6 +42,9 @@ pub enum FileKind {
     /// JavaScript and TypeScript with template literals.
     #[cfg_attr(feature = "cli", value(name = "javascript"))]
     JavaScript,
+    /// JSX and TSX source with rendered element text and embedded JavaScript expressions.
+    #[cfg_attr(feature = "cli", value(name = "jsx"))]
+    Jsx,
     /// Go source with backtick raw strings.
     Go,
     /// Groovy source, including Jenkins pipelines and Gradle build scripts,
@@ -79,6 +82,7 @@ impl FileKind {
         Self::CLike,
         Self::CSharp,
         Self::JavaScript,
+        Self::Jsx,
         Self::Go,
         Self::Groovy,
         Self::Python,
@@ -127,7 +131,8 @@ impl FileKind {
             "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "java" | "kt" | "kts" | "swift" | "scala"
             | "dart" | "m" | "mm" => Self::CLike,
             "cs" => Self::CSharp,
-            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Self::JavaScript,
+            "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => Self::JavaScript,
+            "jsx" | "tsx" => Self::Jsx,
             "go" => Self::Go,
             "groovy" | "gvy" | "gradle" | "jenkinsfile" => Self::Groovy,
             "py" | "pyi" => Self::Python,
@@ -160,7 +165,7 @@ impl FileKind {
                 block: Some(C_BLOCK),
                 docstrings: false,
             },
-            Self::CLike | Self::CSharp | Self::JavaScript | Self::Go => CommentStyle {
+            Self::CLike | Self::CSharp | Self::JavaScript | Self::Jsx | Self::Go => CommentStyle {
                 line_markers: &["///", "//"],
                 block: Some(C_BLOCK),
                 docstrings: false,
@@ -204,6 +209,7 @@ impl FileKind {
                 | Self::CLike
                 | Self::CSharp
                 | Self::JavaScript
+                | Self::Jsx
                 | Self::Go
                 | Self::Groovy
                 | Self::Python
@@ -241,7 +247,9 @@ mod test_file_kind {
     fn detects_kind_from_extension_and_name() {
         assert_eq!(FileKind::from_path(Path::new("src/lib.rs")), Some(FileKind::Rust));
         assert_eq!(FileKind::from_path(Path::new("a/b.PY")), Some(FileKind::Python));
-        assert_eq!(FileKind::from_path(Path::new("x.tsx")), Some(FileKind::JavaScript));
+        assert_eq!(FileKind::from_path(Path::new("x.tsx")), Some(FileKind::Jsx));
+        assert_eq!(FileKind::from_path(Path::new("x.jsx")), Some(FileKind::Jsx));
+        assert_eq!(FileKind::from_path(Path::new("x.ts")), Some(FileKind::JavaScript));
         assert_eq!(FileKind::from_path(Path::new("Dockerfile")), Some(FileKind::Dockerfile));
         assert_eq!(FileKind::from_path(Path::new("Makefile")), Some(FileKind::Makefile));
         assert_eq!(FileKind::from_path(Path::new("CMakeLists.txt")), Some(FileKind::CMake));
