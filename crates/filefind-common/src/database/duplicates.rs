@@ -263,5 +263,42 @@ mod test_duplicate_progress_reporting {
         // Three files -> total_work = 6; stem phase finishes at (3, 6) and collection at (6, 6).
         assert!(progress.contains(&(3, 6)), "progress was {progress:?}");
         assert_eq!(progress.last().copied(), Some((6, 6)));
+
+        // Direct call to `collect_duplicate_groups` must advance `processed` to `total_work`.
+        let entries = vec![
+            (
+                "/data/a/clip.mp4".to_string(),
+                StoredFile::from_entry(
+                    1,
+                    &FileEntry::new(volume_id, "clip.mp4".to_string(), "/data/a/clip.mp4".to_string(), false),
+                ),
+            ),
+            (
+                "/data/b/clip.mkv".to_string(),
+                StoredFile::from_entry(
+                    2,
+                    &FileEntry::new(volume_id, "clip.mkv".to_string(), "/data/b/clip.mkv".to_string(), false),
+                ),
+            ),
+            (
+                "/data/unique.txt".to_string(),
+                StoredFile::from_entry(
+                    3,
+                    &FileEntry::new(
+                        volume_id,
+                        "unique.txt".to_string(),
+                        "/data/unique.txt".to_string(),
+                        false,
+                    ),
+                ),
+            ),
+        ];
+        let duplicate_stems = HashSet::from(["clip".to_string()]);
+        let mut direct_progress = Vec::new();
+        let direct_groups = collect_duplicate_groups(entries, &duplicate_stems, 3, 6, &mut |done, total| {
+            direct_progress.push((done, total));
+        });
+        assert_eq!(direct_groups.len(), 1);
+        assert_eq!(direct_progress, vec![(6, 6)]);
     }
 }
