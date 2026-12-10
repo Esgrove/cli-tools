@@ -406,7 +406,7 @@ impl QTorrent {
     }
 }
 
-/// Move the torrent file into the downloaded directory, log the outcome, and record real local moves.
+/// Move the torrent file into the downloaded directory, log the outcome, and record actual index changes.
 ///
 /// Errors are reported as warnings. They do not abort the surrounding workflow.
 fn move_torrent_file(
@@ -414,20 +414,29 @@ fn move_torrent_file(
     downloaded_directory: &Path,
     index_changes: &mut Vec<cli_tools_common::PathChange>,
 ) {
-    let is_same_file_noop = torrent_path
-        .file_name()
-        .is_some_and(|name| cli_tools_common::paths_refer_to_same_file(torrent_path, &downloaded_directory.join(name)));
-
-    match utils::move_torrent_to_downloaded(torrent_path, downloaded_directory) {
-        Ok(destination) => {
-            if !is_same_file_noop {
-                index_changes.push(cli_tools_common::PathChange::moved_file(
-                    torrent_path.to_path_buf(),
-                    destination.clone(),
-                ));
-            }
+    match utils::archive_torrent_to_downloaded(torrent_path, downloaded_directory) {
+        Ok(utils::ArchiveOutcome::Moved(destination)) => {
+            index_changes.push(cli_tools_common::PathChange::moved_file(
+                torrent_path.to_path_buf(),
+                destination.clone(),
+            ));
             println!(
                 "  {} Moved torrent file to: {}",
+                "\u{2192}".green(),
+                destination.display().to_string().cyan()
+            );
+        }
+        Ok(utils::ArchiveOutcome::RemovedDuplicate(destination)) => {
+            index_changes.push(cli_tools_common::PathChange::removed_file(torrent_path.to_path_buf()));
+            println!(
+                "  {} Removed duplicate torrent file already archived at: {}",
+                "\u{2192}".green(),
+                destination.display().to_string().cyan()
+            );
+        }
+        Ok(utils::ArchiveOutcome::AlreadyInPlace(destination)) => {
+            println!(
+                "  {} Torrent file already in downloaded directory: {}",
                 "\u{2192}".green(),
                 destination.display().to_string().cyan()
             );
