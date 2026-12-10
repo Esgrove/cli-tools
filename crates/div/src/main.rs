@@ -77,15 +77,14 @@ fn divider_lines(texts: &[String], length: usize, character: char, align: bool) 
             .filter(|&width| width > 0 && width + 2 < length)
             .max();
 
-        let aligned_length: usize = longest_fitting.map_or(0, |longest| length.saturating_sub(longest + 2) / 2);
+        let aligned_length: Option<usize> = longest_fitting.map(|longest| length.saturating_sub(longest + 2) / 2);
         return texts
             .iter()
             .map(|text| {
-                if aligned_length == 0 {
-                    format_centered_divider(text, length, character)
-                } else {
-                    format_aligned_divider(text, length, character, aligned_length)
-                }
+                aligned_length.map_or_else(
+                    || format_centered_divider(text, length, character),
+                    |padding_left| format_aligned_divider(text, length, character, padding_left),
+                )
             })
             .collect();
     }
@@ -293,5 +292,32 @@ mod test_divider_lines {
         assert_eq!(lines[0], "VERY LONG HEADER TEXT");
         assert_eq!(lines[1], "### SHORT #####");
         assert_eq!(lines[2], "### LONGER ####");
+    }
+
+    #[test]
+    fn zero_left_padding_aligns_fitting_labels_at_column_one() {
+        // Length 8 with "AAAAA" (width 5): (8 - 7) / 2 == 0 is a valid aligned left offset.
+        assert_eq!(
+            divider_lines(&texts(&["XX", "AAAAA"]), 8, '%', true),
+            vec!["XX %%%%", "AAAAA %"]
+        );
+
+        // Overlong label prints verbatim while fitting labels still align at column one.
+        assert_eq!(
+            divider_lines(&texts(&["OVERLONG", "XX", "AAAAA"]), 8, '%', true),
+            vec!["OVERLONG", "XX %%%%", "AAAAA %"]
+        );
+
+        // Unicode uppercase expansion ("ßßa" -> "SSSSA", width 5) computes zero left padding accurately.
+        assert_eq!(
+            divider_lines(&texts(&["x", "ßßa"]), 8, '%', true),
+            vec!["X %%%%%", "SSSSA %"]
+        );
+
+        // When no label fits, falls back cleanly without panicking.
+        assert_eq!(
+            divider_lines(&texts(&["ABCDEF", "GHIJKLM"]), 8, '%', true),
+            vec!["ABCDEF", "GHIJKLM"]
+        );
     }
 }
