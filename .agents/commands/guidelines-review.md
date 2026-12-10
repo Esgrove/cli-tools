@@ -64,9 +64,10 @@ Do not stage, commit, clean build directories, or run destructive Git commands.
 - Prefer small named structs over non-trivial tuples, named constants over magic literals,
   and renaming over meaning-hiding shadowing.
 - Each crate has a short `README.md`, and every benchmark imports library code instead of duplicating it.
-- Shell scripts live in separate files, source `common.sh`,
+- Shell scripts live in separate files, never embed inline Python or other script languages, source `common.sh`,
   list both short and long option forms in their help text,
   and have a header comment and a brief doc comment above every function.
+  Python helpers live in standalone `.py` files checked with `ruff` and `ty`.
 
 ### Style, naming, and documentation
 

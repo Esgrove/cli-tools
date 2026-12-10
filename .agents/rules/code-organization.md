@@ -1,17 +1,19 @@
 ---
 description: Code organization, module boundaries, and file structure for the cli-tools workspace
 trigger: glob
-globs: crates/**, fuzz/**, *.sh
+globs: crates/**, fuzz/**, scripts/**, *.sh, *.py
 paths:
   - "crates/**"
   - "fuzz/**"
+  - "scripts/**"
   - "*.sh"
+  - "*.py"
 alwaysApply: false
 ---
 
 # Code organization
 
-These rules apply to first-party Rust sources and shell scripts in the workspace.
+These rules apply to first-party Rust sources, shell scripts, and Python scripts in the workspace.
 
 ## Workspace and crate boundaries
 
@@ -120,10 +122,14 @@ Declaration sorting is subordinate to correctness and lifetime or initialization
 - Performance targets are Apple Silicon NEON (M1 and newer) and x86-64 with AVX2 as the minimum.
   Memory use is not an optimization goal, so trade memory for speed freely. See "Performance targets" in `AGENTS.md`.
 
-## Shell scripts
+## Shell and Python scripts
 
-- Keep scripts in separate files rather than embedding them in configuration files,
-  so they can be syntax-highlighted, formatted with `shfmt`, and linted with `shellcheck -x`.
+- Keep scripts in separate files rather than embedding them in configuration files or in other scripts,
+  so they can be syntax-highlighted, formatted, linted, and type-checked.
+- Never embed inline Python (`python - << 'EOF'` or `python -c ...`) inside shell scripts.
+  Put Python helpers in standalone `.py` files (for example under `scripts/`),
+  declare PEP 723 `# /// script` metadata when standalone,
+  and verify them with `uv run --frozen ruff format`, `uv run --frozen ruff check`, and `uv run --frozen ty check`.
 - Source `common.sh` for shared helpers and `REPO_ROOT`.
   Use `BASH_PLATFORM` (`mac`, `windows`, or `linux`) from `common.sh` for platform checks
   unless there is a clear reason for something else.
