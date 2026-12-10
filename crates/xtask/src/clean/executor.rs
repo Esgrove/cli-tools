@@ -24,6 +24,28 @@ use super::scanner::{ScanReport, ScannedTarget};
 #[cfg(unix)]
 const NON_EXECUTABLE_EXTENSIONS: &[&str] = &["a", "d", "dylib", "o", "pdb", "rlib", "rmeta", "so"];
 
+/// Top-level `target/` subdirectories that are never Cargo profile output directories or target triples.
+const NON_PROFILE_TARGET_DIRS: &[&str] = &[
+    "build",
+    "criterion",
+    "deps",
+    "doc",
+    "examples",
+    "flycheck",
+    "incremental",
+    "llvm-cov",
+    "llvm-cov-target",
+    "mutants.out",
+    "nextest",
+    "package",
+    "tmp",
+    "wheels",
+    "xtask-logs",
+];
+
+/// Cargo subdirectories inside a profile directory (or non-profile subdirs under a target triple) to skip.
+const PROFILE_INTERNAL_DIRS: &[&str] = &["build", "deps", "doc", "examples", "incremental", "package", "tmp"];
+
 /// Non-fatal error encountered while cleaning one target or entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CleanError {
@@ -456,32 +478,45 @@ fn create_unique_staging_dir(parent: &Path) -> Result<PathBuf> {
     bail!("Failed to allocate a unique staging directory in {}", parent.display())
 }
 
-/// Find compiled binary executables directly inside Cargo profile directories (`debug`, `release`, or `<triple>/<profile>`).
+/// Find compiled binary executables directly inside Cargo profile directories (`<profile>` or `<triple>/<profile>`).
+///
+/// Discovers both built-in (`debug`, `release`) and custom Cargo profiles (for example `profiling`)
+/// without following symbolic links or descending into `deps/`, `build/`, `examples/`, or `incremental/`.
 fn discover_rust_executables(target_dir: &Path) -> Vec<DiscoveredExecutable> {
     let mut profile_dirs: Vec<PathBuf> = Vec::new();
-    for profile in ["debug", "release"] {
-        let direct = target_dir.join(profile);
-        if fs::symlink_metadata(&direct).is_ok_and(|meta| meta.file_type().is_dir()) {
-            profile_dirs.push(direct);
-        }
-    }
 
     if let Ok(entries) = fs::read_dir(target_dir) {
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(name_str.as_ref(), "debug" | "release" | "doc" | "tmp" | "package") || name_str.starts_with('.')
-            {
+            if name_str.starts_with('.') || NON_PROFILE_TARGET_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
             if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir()) {
                 continue;
             }
-            for profile in ["debug", "release"] {
-                let triple_profile = path.join(profile);
-                if fs::symlink_metadata(&triple_profile).is_ok_and(|meta| meta.file_type().is_dir()) {
-                    profile_dirs.push(triple_profile);
+
+            // Treat every non-excluded direct subdirectory as a candidate native profile directory.
+            profile_dirs.push(path.clone());
+
+            // Target-triple directories (which contain `-` and do not hold profile internals directly)
+            // contain `<triple>/<profile>` directories beneath them.
+            if !matches!(name_str.as_ref(), "debug" | "release")
+                && name_str.contains('-')
+                && !has_profile_internal_markers(&path)
+                && let Ok(subentries) = fs::read_dir(&path)
+            {
+                for subentry in subentries.filter_map(Result::ok) {
+                    let subpath = subentry.path();
+                    let subname = subentry.file_name();
+                    let subname_str = subname.to_string_lossy();
+                    if subname_str.starts_with('.') || PROFILE_INTERNAL_DIRS.contains(&subname_str.as_ref()) {
+                        continue;
+                    }
+                    if fs::symlink_metadata(&subpath).is_ok_and(|meta| meta.file_type().is_dir()) {
+                        profile_dirs.push(subpath);
+                    }
                 }
             }
         }
@@ -503,6 +538,13 @@ fn discover_rust_executables(target_dir: &Path) -> Vec<DiscoveredExecutable> {
     }
     executables.sort_by(|left, right| left.relative.cmp(&right.relative));
     executables
+}
+
+/// Whether `dir` directly contains Cargo profile-internal subdirectories (`deps` or `.fingerprint`).
+fn has_profile_internal_markers(dir: &Path) -> bool {
+    ["deps", ".fingerprint"]
+        .iter()
+        .any(|marker| fs::symlink_metadata(dir.join(marker)).is_ok_and(|meta| meta.file_type().is_dir()))
 }
 
 /// Whether `path` is a compiled Rust binary (regular file, executable, not a Cargo hashed test artifact).
@@ -809,6 +851,107 @@ mod test_executor {
         assert_eq!(samedir_summary.preserved_executables, 1);
         assert!(tree.join("samedir_proj/target/release/mytool").is_file());
         assert!(!tree.join("samedir_proj/target/release/deps").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_executables_preserves_custom_profile_binaries_in_native_and_triple_dirs() {
+        for mode in [KeepExecutables::Extract, KeepExecutables::SameDir] {
+            let tree = TempTree::new();
+            let make_exec = |relative: &str| {
+                let path = tree.file_with(relative, b"#!/bin/sh\n");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+
+            let native_bin = make_exec("proj/target/profiling/tool");
+            make_exec("proj/target/aarch64-apple-darwin/profiling/tool");
+            make_exec("proj/target/release-lto/tool");
+
+            // Decoys that must never be preserved.
+            make_exec("proj/target/profiling/deps/dep_bin");
+            make_exec("proj/target/profiling/build/build_bin");
+            make_exec("proj/target/profiling/examples/example_bin");
+            make_exec("proj/target/profiling/tool-0123456789abcdef");
+            tree.file_with("proj/target/profiling/tool.d", "deps");
+            make_exec("proj/target/doc/doc_tool");
+            make_exec("external_profile/outside_bin");
+            assert!(cli_tools_common::test_support::create_symlink(
+                &tree.join("external_profile"),
+                &tree.join("proj/target/symlink_profile"),
+            ));
+            assert!(cli_tools_common::test_support::create_symlink(
+                &native_bin,
+                &tree.join("proj/target/profiling/symlink_bin"),
+            ));
+
+            let target = CleanTarget {
+                id: "custom-profile".to_owned(),
+                alias: Some("rust".to_owned()),
+                label: "custom-profile".to_owned(),
+                category: CleanTargetCategory::Rust,
+                scope: CleanTargetScope::Project,
+                path: tree.join("proj/target"),
+                project_root: Some(tree.join("proj")),
+                granularity: CleanGranularity::Whole,
+                days: 0,
+                keep_empty_dir: false,
+            };
+            let options = resolved_options(false, true, mode);
+            let report = scan_targets(vec![target], Vec::new(), &options, SystemTime::now());
+            let summary = execute_clean_with(&report, &options, false, |_| Ok(true)).unwrap();
+
+            assert_eq!(summary.preserved_executables, 3, "mode {mode:?}");
+            assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+            let preserved_root = match mode {
+                KeepExecutables::Extract => tree.join("proj/executables"),
+                KeepExecutables::SameDir => tree.join("proj/target"),
+                KeepExecutables::None => unreachable!(),
+            };
+            assert!(preserved_root.join("profiling/tool").is_file(), "mode {mode:?}");
+            assert!(
+                preserved_root.join("aarch64-apple-darwin/profiling/tool").is_file(),
+                "mode {mode:?}"
+            );
+            assert!(preserved_root.join("release-lto/tool").is_file(), "mode {mode:?}");
+            assert!(!preserved_root.join("profiling/deps").exists());
+            assert!(!preserved_root.join("profiling/build").exists());
+            assert!(!preserved_root.join("profiling/examples").exists());
+            assert!(!preserved_root.join("profiling/symlink_bin").exists());
+            assert!(!preserved_root.join("symlink_profile").exists());
+            assert!(!preserved_root.join("doc").exists());
+            assert!(tree.join("external_profile/outside_bin").is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_profile_preservation_failure_aborts_before_removing_target() {
+        let tree = TempTree::new();
+        let tool = tree.file_with("proj/target/profiling/tool", b"#!/bin/sh\n");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        // Blocking file where `proj/executables` would be created forces Extract preservation to fail.
+        tree.file_with("proj/executables", "blocking regular file");
+
+        let target = CleanTarget {
+            id: "extract-fail".to_owned(),
+            alias: Some("rust".to_owned()),
+            label: "extract-fail".to_owned(),
+            category: CleanTargetCategory::Rust,
+            scope: CleanTargetScope::Project,
+            path: tree.join("proj/target"),
+            project_root: Some(tree.join("proj")),
+            granularity: CleanGranularity::Whole,
+            days: 0,
+            keep_empty_dir: false,
+        };
+        let options = resolved_options(false, true, KeepExecutables::Extract);
+        let report = scan_targets(vec![target], Vec::new(), &options, SystemTime::now());
+        let summary = execute_clean_with(&report, &options, false, |_| Ok(true)).unwrap();
+
+        assert_eq!(summary.cleaned_targets, 0);
+        assert_eq!(summary.errors.len(), 1);
+        assert!(tool.is_file(), "target must remain intact when preservation fails");
     }
 
     #[cfg(unix)]
