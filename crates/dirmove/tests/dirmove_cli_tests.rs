@@ -1264,3 +1264,60 @@ fn force_mode_shares_destination_reservations_across_unpack_prefix_merge_and_fil
     );
     assert_eq!(unpack_tree.read("Show.Alpha.S01E01.srt"), "from root");
 }
+
+#[test]
+fn unpack_processes_unique_files_from_sibling_candidates_without_self_lock_conflict() {
+    let home = TempTree::new();
+    let tree = TempTree::new();
+    tree.file_with("subs/shared.srt", "from subs");
+    tree.file_with("extras/shared.srt", "from extras");
+    tree.file_with("extras/commentary.srt", "unique commentary");
+
+    let output = dirmove_command(home.path())
+        .args(["--auto", "--force", "--unpack", "subs", "--unpack", "extras"])
+        .arg(tree.path())
+        .output()
+        .expect("dirmove unpack should run");
+    assert_success(&output);
+
+    let out = stdout(&output);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !err.contains("Skipping locked directory"),
+        "unpack must not conflict with its own earlier candidate lease:\n{err}"
+    );
+    assert_eq!(
+        tree.read("commentary.srt"),
+        "unique commentary",
+        "unique file in second unpack directory must be unpacked:\n{out}"
+    );
+    assert!(tree.exists("shared.srt"));
+    // Exactly one of the colliding shared.srt files moved and the other stayed intact.
+    let remaining_subs = tree.exists("subs/shared.srt");
+    let remaining_extras = tree.exists("extras/shared.srt");
+    assert_ne!(
+        remaining_subs, remaining_extras,
+        "one colliding shared.srt must remain untouched instead of being overwritten:\n{out}"
+    );
+
+    // An external competing lease on a candidate's target must still skip that candidate.
+    let locked_tree = TempTree::new();
+    locked_tree.file_with("subs/blocked.srt", "locked");
+    let db_path = home.join(".local/share/cli-tools/cli-tools.redb");
+    let external_store = cli_tools_db::locks::ActiveLockStore::open_at(db_path, "external-tool").unwrap();
+    let canonical_target = std::fs::canonicalize(locked_tree.path()).unwrap().join("blocked.srt");
+    let _external_guard = external_store.try_acquire(&[canonical_target], "test-lock").unwrap();
+
+    let blocked = dirmove_command(home.path())
+        .args(["--auto", "--force", "--unpack", "subs"])
+        .arg(locked_tree.path())
+        .output()
+        .expect("dirmove unpack with external lock should run");
+    assert_success(&blocked);
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        blocked_err.contains("Skipping locked directory"),
+        "external competing lease must still be respected:\n{blocked_err}"
+    );
+    assert!(locked_tree.exists("subs/blocked.srt"));
+}
