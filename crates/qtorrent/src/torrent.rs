@@ -407,7 +407,6 @@ impl FilteredFiles<'_> {
 
     /// Get the total size of excluded files.
     #[must_use]
-    #[allow(unused, reason = "only the tests read the excluded size")]
     pub fn excluded_size(&self) -> u64 {
         self.excluded.iter().map(|file| file.size).sum()
     }

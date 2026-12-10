@@ -89,7 +89,10 @@ pub fn prune_missing_entries(database: &Database, verbose: bool) -> Result<Prune
 ///
 /// # Errors
 /// Returns an error if database operations fail.
-#[allow(dead_code, reason = "public API for single-volume pruning, used in tests")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "public API for single-volume pruning, used in tests")
+)]
 pub fn prune_volume_entries(database: &Database, volume_id: i64, verbose: bool) -> Result<PruneStats> {
     let entries = filter_online_volume_entries(
         database,
