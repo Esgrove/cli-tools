@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use anyhow::Context;
 use anyhow::Result;
 #[cfg(windows)]
@@ -197,12 +197,15 @@ pub fn available_disk_space(path: &Path) -> Option<u64> {
 /// Return whether `path` resides on a read-only filesystem.
 ///
 /// On Windows, queries `GetVolumeInformationW` for `FILE_READ_ONLY_VOLUME`.
+/// `GetVolumePathNameW` resolves a volume even for a missing path,
+/// so the path is checked first to fail like `statfs` and `statvfs` do on Unix.
 ///
 /// # Errors
 ///
-/// Returns an error if the volume for `path` cannot be queried.
+/// Returns an error if `path` does not exist or the volume for `path` cannot be queried.
 #[cfg(windows)]
 pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
+    std::fs::metadata(path).with_context(|| format!("Failed to query filesystem flags for {}", path.display()))?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut volume_root = vec![0_u16; wide.len().max(260)];
 
