@@ -134,6 +134,7 @@ pub fn scan_lines(lines: &[&str], kind: FileKind) -> LineScan {
                         | ScanState::InTemplate
                         | ScanState::InTemplateFrames(_)
                         | ScanState::InRubyPercent(..)
+                        | ScanState::InRubyData
                         | ScanState::InBacktickRaw
                         | ScanState::InHeredoc(_)
                         | ScanState::Uncertain
