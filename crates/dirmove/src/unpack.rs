@@ -158,96 +158,115 @@ impl Unpacker {
     }
 
     /// Delete the given unwanted directories and unpack the given candidate directories.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserves the public library API taking ownership of UnpackCandidates"
+    )]
     pub fn unpack_candidates(&self, candidates: UnpackCandidates, observer: &mut impl UnpackObserver) {
         let mut reservations = TargetReservations::new();
-        self.unpack_candidates_with_reservations(candidates, &mut reservations, observer);
+        self.unpack_candidates_with_reservations(&candidates, &mut reservations, observer);
     }
 
     /// Delete the given unwanted directories and unpack the given candidate directories,
     /// sharing `reservations` across every move so later passes never overwrite destinations claimed here.
     pub fn unpack_candidates_with_reservations(
         &self,
-        candidates: UnpackCandidates,
+        candidates: &UnpackCandidates,
         reservations: &mut TargetReservations,
         observer: &mut impl UnpackObserver,
     ) {
         for directory in &candidates.unwanted {
-            if self.dry_run {
-                observer.on_unpack_event(UnpackEvent::UnwantedDeleted(directory));
-                continue;
-            }
-            let remove_result = if cfg!(test) {
-                std::fs::remove_dir_all(directory)
-            } else {
-                cli_tools_common::trash_or_delete(directory)
-            };
-            match remove_result {
-                Ok(()) => observer.on_unpack_event(UnpackEvent::UnwantedDeleted(directory)),
-                Err(error) => observer.on_unpack_event(UnpackEvent::UnwantedDeleteFailed {
-                    directory,
-                    error: &error,
-                }),
-            }
+            self.remove_unwanted_directory(directory, observer);
+        }
+
+        for directory in &candidates.unpack {
+            self.unpack_directory_with_reservations(directory, reservations, observer);
+        }
+    }
+
+    /// Delete one unwanted directory, or report that it would be deleted in dry-run mode.
+    pub fn remove_unwanted_directory(&self, directory: &Path, observer: &mut impl UnpackObserver) {
+        if self.dry_run {
+            observer.on_unpack_event(UnpackEvent::UnwantedDeleted(directory));
+            return;
+        }
+        let remove_result = if cfg!(test) {
+            std::fs::remove_dir_all(directory)
+        } else {
+            cli_tools_common::trash_or_delete(directory)
+        };
+        match remove_result {
+            Ok(()) => observer.on_unpack_event(UnpackEvent::UnwantedDeleted(directory)),
+            Err(error) => observer.on_unpack_event(UnpackEvent::UnwantedDeleteFailed {
+                directory,
+                error: &error,
+            }),
+        }
+    }
+
+    /// Unpack one candidate directory into its parent, recording every claimed destination in `reservations`.
+    pub fn unpack_directory_with_reservations(
+        &self,
+        directory: &Path,
+        reservations: &mut TargetReservations,
+        observer: &mut impl UnpackObserver,
+    ) {
+        if !directory.exists() {
+            return;
+        }
+        let Some(parent) = directory.parent().map(Path::to_path_buf) else {
+            return;
+        };
+
+        let mut plan = self.plan(directory, &parent);
+        plan.directory_moves
+            .retain(|entry| self.reserve_directory_move(entry, reservations, observer));
+        plan.file_moves
+            .retain(|entry| self.reserve_move(entry, false, reservations, observer));
+        if !plan.directory_moves.is_empty() || !plan.file_moves.is_empty() {
+            observer.on_unpack_event(UnpackEvent::Planned {
+                parent: &parent,
+                plan: &plan,
+            });
+        }
+        if self.dry_run {
+            return;
         }
 
         let mut touched_directories: HashSet<PathBuf> = HashSet::new();
-        for directory in candidates.unpack {
-            if !directory.exists() {
-                continue;
-            }
-            let Some(parent) = directory.parent().map(Path::to_path_buf) else {
-                continue;
-            };
-
-            let mut plan = self.plan(&directory, &parent);
-            plan.directory_moves
-                .retain(|entry| self.reserve_directory_move(entry, reservations, observer));
-            plan.file_moves
-                .retain(|entry| self.reserve_move(entry, false, reservations, observer));
-            if !plan.directory_moves.is_empty() || !plan.file_moves.is_empty() {
-                observer.on_unpack_event(UnpackEvent::Planned {
-                    parent: &parent,
-                    plan: &plan,
-                });
-            }
-            if self.dry_run {
-                continue;
-            }
-
-            for PlannedMove { source, target } in &plan.directory_moves {
-                match self.move_directory(source, target, &parent, &mut touched_directories) {
-                    Ok(EntryMove::Moved) => observer.on_unpack_event(UnpackEvent::Moved {
-                        source,
-                        target,
-                        is_directory: true,
-                    }),
-                    Ok(EntryMove::SkippedExisting) => {
-                        observer.on_unpack_event(UnpackEvent::SkippedExistingDirectory(target));
-                    }
-                    Err(error) => observer.on_unpack_event(UnpackEvent::MoveFailed { source, error: &error }),
+        for PlannedMove { source, target } in &plan.directory_moves {
+            match self.move_directory(source, target, &parent, &mut touched_directories) {
+                Ok(EntryMove::Moved) => observer.on_unpack_event(UnpackEvent::Moved {
+                    source,
+                    target,
+                    is_directory: true,
+                }),
+                Ok(EntryMove::SkippedExisting) => {
+                    observer.on_unpack_event(UnpackEvent::SkippedExistingDirectory(target));
                 }
+                Err(error) => observer.on_unpack_event(UnpackEvent::MoveFailed { source, error: &error }),
             }
-            for PlannedMove { source, target } in &plan.file_moves {
-                match self.move_file(source, target, &parent, &mut touched_directories) {
-                    Ok(EntryMove::Moved) => observer.on_unpack_event(UnpackEvent::Moved {
-                        source,
-                        target,
-                        is_directory: false,
-                    }),
-                    Ok(EntryMove::SkippedExisting) => {
-                        observer.on_unpack_event(UnpackEvent::SkippedExistingFile(target));
-                    }
-                    Err(error) => observer.on_unpack_event(UnpackEvent::MoveFailed { source, error: &error }),
+        }
+        for PlannedMove { source, target } in &plan.file_moves {
+            match self.move_file(source, target, &parent, &mut touched_directories) {
+                Ok(EntryMove::Moved) => observer.on_unpack_event(UnpackEvent::Moved {
+                    source,
+                    target,
+                    is_directory: false,
+                }),
+                Ok(EntryMove::SkippedExisting) => {
+                    observer.on_unpack_event(UnpackEvent::SkippedExistingFile(target));
                 }
+                Err(error) => observer.on_unpack_event(UnpackEvent::MoveFailed { source, error: &error }),
             }
+        }
 
-            touched_directories.insert(directory.clone());
-            touched_directories.insert(parent);
-            self.mark_nested_unpack_directories(&directory, &mut touched_directories);
+        touched_directories.insert(directory.to_path_buf());
+        touched_directories.insert(parent);
+        self.mark_nested_unpack_directories(directory, &mut touched_directories);
 
-            for pruned in prune_empty_directories(&directory, &mut touched_directories) {
-                observer.on_unpack_event(UnpackEvent::Pruned(&pruned));
-            }
+        for pruned in prune_empty_directories(directory, &mut touched_directories) {
+            observer.on_unpack_event(UnpackEvent::Pruned(&pruned));
         }
     }
 

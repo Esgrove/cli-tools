@@ -227,7 +227,7 @@ impl DirMove {
             self.config.overwrite,
             self.config.dryrun,
         );
-        let mut candidates = unpacker.collect_candidates(self.roots.input(), self.config.scan.recurse());
+        let candidates = unpacker.collect_candidates(self.roots.input(), self.config.scan.recurse());
         let unwanted_count = candidates.unwanted.len();
         let unpack_count = candidates.unpack.len();
         if unwanted_count == 0 && unpack_count == 0 {
@@ -253,36 +253,24 @@ impl DirMove {
         }
 
         let lock_store = self.open_lock_store()?;
-        let mut guards = Vec::new();
-        if let Some(ref store) = lock_store {
-            candidates.unwanted.retain(|directory| {
-                let paths = collect_directory_lock_paths(directory, None);
-                match try_acquire_directory_lock(Some(store), &paths, "unpack", directory) {
-                    DirectoryLockResult::Proceed(guard) => {
-                        if let Some(guard) = guard {
-                            guards.push(guard);
-                        }
-                        true
-                    }
-                    DirectoryLockResult::Locked => false,
-                }
-            });
-            candidates.unpack.retain(|directory| {
-                let paths = collect_unpack_lock_paths(&unpacker, directory);
-                match try_acquire_directory_lock(Some(store), &paths, "unpack", directory) {
-                    DirectoryLockResult::Proceed(guard) => {
-                        if let Some(guard) = guard {
-                            guards.push(guard);
-                        }
-                        true
-                    }
-                    DirectoryLockResult::Locked => false,
-                }
-            });
+        for directory in &candidates.unwanted {
+            let paths = collect_directory_lock_paths(directory, None);
+            let DirectoryLockResult::Proceed(_guard) =
+                try_acquire_directory_lock(lock_store.as_ref(), &paths, "unpack", directory)
+            else {
+                continue;
+            };
+            unpacker.remove_unwanted_directory(directory, &mut self.reporter());
         }
-
-        unpacker.unpack_candidates_with_reservations(candidates, claimed_destinations, &mut self.reporter());
-        drop(guards);
+        for directory in &candidates.unpack {
+            let paths = collect_unpack_lock_paths(&unpacker, directory);
+            let DirectoryLockResult::Proceed(_guard) =
+                try_acquire_directory_lock(lock_store.as_ref(), &paths, "unpack", directory)
+            else {
+                continue;
+            };
+            unpacker.unpack_directory_with_reservations(directory, claimed_destinations, &mut self.reporter());
+        }
         Ok(())
     }
 
