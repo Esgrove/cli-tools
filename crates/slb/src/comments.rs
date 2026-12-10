@@ -128,6 +128,7 @@ pub fn scan_lines(lines: &[&str], kind: FileKind) -> LineScan {
                         | ScanState::InEscapedString
                         | ScanState::InTripleQuote(_)
                         | ScanState::InRawString(_)
+                        | ScanState::InCSharpRawString(_)
                         | ScanState::InVerbatimString { .. }
                         | ScanState::InDelimitedString(_)
                         | ScanState::InTemplate

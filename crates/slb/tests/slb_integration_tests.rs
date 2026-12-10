@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use cli_tools_slb::{FileKind, FormatOptions, RuleSet, format};
+use cli_tools_slb::{FileKind, FormatOptions, RuleSet, check, format};
 
 /// A sentence long enough to need a break, with clause words that give the planner several choices.
 const OVERLONG_SENTENCE: &str = "Some words here, more words there, and a few before first into were as against \
@@ -687,4 +687,39 @@ fn markdown_raw_html_blocks_stay_verbatim_across_blank_lines_until_matching_clos
     let unterminated_result = format(unterminated, FileKind::Markdown, &options);
     assert_eq!(unterminated_result.fixed_text, None);
     assert_eq!(unterminated_result.violations, Vec::new());
+}
+
+#[test]
+fn csharp_raw_string_matches_opening_quote_count_and_resumes_after_close() {
+    let options = FormatOptions {
+        rules: RuleSet::ALL,
+        ..FormatOptions::with_width(80)
+    };
+    let source = concat!(
+        "var snippet = \"\"\"\"\n",
+        "    \"\"\"\n",
+        "    // inside literal; must stay verbatim.\n",
+        "    path\\\n",
+        "    \"\"\"\";\n",
+        "var single = \"\"\"\"prefix \"\"\" // stay; verbatim \"\"\"\"; // Move above.\n",
+        "// Comment after close; format normally.\n",
+    );
+    let expected = concat!(
+        "var snippet = \"\"\"\"\n",
+        "    \"\"\"\n",
+        "    // inside literal; must stay verbatim.\n",
+        "    path\\\n",
+        "    \"\"\"\";\n",
+        "// Move above.\n",
+        "var single = \"\"\"\"prefix \"\"\" // stay; verbatim \"\"\"\";\n",
+        "// Comment after close.\n",
+        "// Format normally.\n",
+    );
+
+    let first = format(source, FileKind::CSharp, &options);
+    assert_eq!(first.fixed_text.as_deref(), Some(expected));
+    let second = format(expected, FileKind::CSharp, &options);
+    assert_eq!(second.fixed_text, None);
+    assert_eq!(second.violations, Vec::new());
+    assert_eq!(check(expected, FileKind::CSharp, &options).violations, Vec::new());
 }
