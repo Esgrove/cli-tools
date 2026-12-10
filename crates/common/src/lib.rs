@@ -34,10 +34,10 @@ pub use diff::{color_diff, diff_lines, show_diff};
 pub use drive::{available_disk_space, is_network_path, is_read_only_filesystem, try_available_disk_space};
 pub use file_handling::{
     CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RenameOutcome, TargetReservations,
-    check_destination_parents, copy_dir_recursive, copy_file_with_times, directory_is_case_sensitive, file_reference,
-    is_case_only_change, move_file_by_copy, paths_refer_to_same_entry, paths_refer_to_same_file,
-    remove_empty_directories, safe_move_file, safe_move_file_with_progress, safe_rename, unique_sibling_path,
-    write_atomically,
+    check_destination_parents, copy_dir_recursive, copy_dir_recursive_exclusive, copy_file_with_times,
+    create_unique_sibling_directory, directory_is_case_sensitive, file_reference, is_case_only_change,
+    move_file_by_copy, paths_refer_to_same_entry, paths_refer_to_same_file, remove_empty_directories, safe_move_file,
+    safe_move_file_with_progress, safe_rename, stage_dir_copy, unique_sibling_path, write_atomically,
 };
 pub use formatting::{
     MatchRange, assert_f64_eq, collapse_repeated_separators, colorize_bool, count_label, format_duration,

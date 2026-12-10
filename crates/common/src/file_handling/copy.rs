@@ -5,6 +5,7 @@
 //! unique sibling path generation, and atomic file writes.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -103,6 +104,109 @@ pub fn copy_dir_recursive(source: &Path, target: &Path) -> io::Result<()> {
     let mut visited = HashSet::new();
     visited.insert(canonical_source);
     copy_dir_contents(source, target, &mut visited)
+}
+
+/// Recursively copy a directory into a brand-new `target` directory, failing on any entry collision.
+///
+/// Unlike [`copy_dir_recursive`], every directory, regular file,
+/// and symlink in the copied tree is created exclusively
+/// so case-insensitive or concurrent destination collisions abort instead of overwriting data.
+/// If copying fails after `target` is created, the partial `target` tree is removed.
+///
+/// # Errors
+/// Returns `InvalidInput` when `target` is `source` or lies inside it.
+/// Returns `AlreadyExists` when `target` or any copied entry collides with an existing destination entry.
+/// Otherwise returns any I/O error encountered while reading `source` or writing `target`.
+pub fn copy_dir_recursive_exclusive(source: &Path, target: &Path) -> io::Result<()> {
+    let canonical_source = dunce::canonicalize(source)?;
+    let canonical_target = canonicalize_existing_prefix(target)?;
+    if canonical_target.starts_with(&canonical_source) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Cannot copy directory {} into itself at {}",
+                source.display(),
+                target.display()
+            ),
+        ));
+    }
+
+    fs::create_dir(target)?;
+    let mut visited = HashSet::new();
+    visited.insert(canonical_source);
+    if let Err(error) = copy_dir_contents_exclusive(source, target, &mut visited) {
+        let _ = fs::remove_dir_all(target);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Copy `source` into an exclusively claimed sibling staging directory next to `target`.
+///
+/// The staging directory is created with `create_dir`, so pre-existing siblings are never overwritten or removed.
+/// Every entry inside the staged tree is created exclusively,
+/// aborting and removing only the claimed staging directory if any collision or I/O error occurs.
+///
+/// # Errors
+/// Returns `InvalidInput` when the staging directory lies inside `source`.
+/// Returns `AlreadyExists` when two entries in `source` collide on the destination filesystem.
+/// Otherwise returns any I/O error encountered while reading `source` or writing the staging tree.
+pub fn stage_dir_copy(source: &Path, target: &Path, extension: &str) -> io::Result<PathBuf> {
+    let canonical_source = dunce::canonicalize(source)?;
+    let staging_dir = create_unique_sibling_directory(target, extension)?;
+    let canonical_staging = canonicalize_existing_prefix(&staging_dir)?;
+    if canonical_staging.starts_with(&canonical_source) {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Cannot copy directory {} into itself at {}",
+                source.display(),
+                staging_dir.display()
+            ),
+        ));
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(canonical_source);
+    if let Err(error) = copy_dir_contents_exclusive(source, &staging_dir, &mut visited) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(error);
+    }
+    Ok(staging_dir)
+}
+
+/// Create a brand-new hidden sibling directory next to `target` without colliding with existing entries.
+///
+/// # Errors
+/// Returns `InvalidInput` if `target` has no file name, or any I/O error from directory creation.
+pub fn create_unique_sibling_directory(target: &Path, extension: &str) -> io::Result<PathBuf> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = target.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Target has no file name: {}", target.display()),
+        )
+    })?;
+    let mut counter: u32 = 0;
+    loop {
+        let mut directory_name = OsString::from(".");
+        directory_name.push(base_name);
+        if counter == 0 {
+            directory_name.push(".");
+            directory_name.push(extension);
+        } else {
+            directory_name.push(format!(".{counter}.{extension}"));
+        }
+        let candidate = parent.join(directory_name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                counter = counter.checked_add(1).ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Copy one file, keeping its permissions and modification time.
@@ -306,6 +410,36 @@ pub(super) fn replace_target_with_staged_copy(temporary_path: &Path, target: &Pa
     safe_rename(temporary_path, target, OverwritePolicy::Overwrite).map(|_| ())
 }
 
+/// Copy directory contents into an already created `target`, failing on any entry collision.
+pub(super) fn copy_dir_contents_exclusive(
+    source: &Path,
+    target: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        let file_type = entry.file_type()?;
+
+        if file_type.is_dir() {
+            fs::create_dir(&target_path)?;
+            copy_dir_contents_exclusive(&source_path, &target_path, visited)?;
+        } else if file_type.is_symlink() {
+            copy_symlink_exclusive(&source_path, &target_path, visited)?;
+        } else if file_type.is_file() {
+            copy_file_exclusive(&source_path, &target_path)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Cannot copy special file: {}", source_path.display()),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Copy directory contents after the caller has checked that the target is outside the source.
 fn copy_dir_contents(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) -> io::Result<()> {
     fs::create_dir_all(target)?;
@@ -331,4 +465,89 @@ fn copy_dir_contents(source: &Path, target: &Path, visited: &mut HashSet<PathBuf
     }
 
     Ok(())
+}
+
+/// Copy one file into a brand-new `target`, failing with `AlreadyExists` instead of overwriting.
+fn copy_file_exclusive(source: &Path, target: &Path) -> io::Result<u64> {
+    let mut source_file = fs::File::open(source)?;
+    let metadata = source_file.metadata()?;
+    let modified = metadata.modified()?;
+    let permissions = metadata.permissions();
+
+    if paths_refer_to_same_file(source, target) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Cannot copy {} onto the same file at {}",
+                source.display(),
+                target.display()
+            ),
+        ));
+    }
+
+    let mut target_file = fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+
+    #[cfg(unix)]
+    let same_file = same_unix_file_identity(&metadata, &target_file.metadata()?);
+    #[cfg(windows)]
+    let same_file = {
+        let (source_id, _) = windows_file_information(source_file.as_raw_handle())?;
+        let (target_id, _) = windows_file_information(target_file.as_raw_handle())?;
+        same_windows_file_id(source_id, target_id)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let same_file = paths_refer_to_same_file(source, target);
+    if same_file {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Cannot copy {} onto the same file at {}",
+                source.display(),
+                target.display()
+            ),
+        ));
+    }
+
+    let copy_result = (|| -> io::Result<u64> {
+        let bytes = io::copy(&mut source_file, &mut target_file)?;
+        target_file.set_modified(modified)?;
+        Ok(bytes)
+    })();
+    drop(target_file);
+
+    let published = copy_result.and_then(|bytes| {
+        fs::set_permissions(target, permissions)?;
+        Ok(bytes)
+    });
+    if published.is_err() {
+        remove_staging_path(target);
+    }
+    published
+}
+
+/// Recreate a symbolic link at `target` without replacing any existing entry.
+#[cfg(unix)]
+fn copy_symlink_exclusive(source: &Path, target: &Path, _visited: &mut HashSet<PathBuf>) -> io::Result<()> {
+    let link_target = fs::read_link(source)?;
+    std::os::unix::fs::symlink(link_target, target)
+}
+
+/// Copy a symbolic link target on non-Unix platforms without overwriting any existing entry.
+#[cfg(not(unix))]
+fn copy_symlink_exclusive(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) -> io::Result<()> {
+    if fs::metadata(source)?.is_dir() {
+        let canonical = dunce::canonicalize(source)?;
+        if !visited.insert(canonical.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Detected symlink directory cycle at {}", source.display()),
+            ));
+        }
+        fs::create_dir(target)?;
+        let result = copy_dir_contents_exclusive(source, target, visited);
+        visited.remove(&canonical);
+        result
+    } else {
+        copy_file_exclusive(source, target).map(|_| ())
+    }
 }

@@ -9,12 +9,13 @@
 //! and [`file_reference`] reads the NTFS file reference those indexes store.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 
 use crate::into_nfc;
 
@@ -23,16 +24,19 @@ mod identity;
 mod path_change;
 mod progress_copy;
 
-use copy::{copy_file_with_times_reporting, copy_symlink, create_unique_sibling_file};
 #[cfg(test)]
-use copy::{replace_target_with_staged_copy, resolve_symlink_target};
+use copy::{copy_dir_contents_exclusive, replace_target_with_staged_copy, resolve_symlink_target};
+use copy::{copy_file_with_times_reporting, copy_symlink, create_unique_sibling_file};
 use identity::same_entry_metadata_without_following;
 #[cfg(test)]
 use identity::{
     has_valid_windows_file_id, paths_refer_to_same_file_by_canonical_path, same_windows_file_id, windows_file_reference,
 };
 
-pub use copy::{copy_dir_recursive, copy_file_with_times, unique_sibling_path, write_atomically};
+pub use copy::{
+    copy_dir_recursive, copy_dir_recursive_exclusive, copy_file_with_times, create_unique_sibling_directory,
+    stage_dir_copy, unique_sibling_path, write_atomically,
+};
 pub use identity::{
     directory_is_case_sensitive, file_reference, is_case_only_change, paths_refer_to_same_entry,
     paths_refer_to_same_file,
@@ -516,36 +520,6 @@ fn rename_over_staged_target_with(
             }
             let _ = fs::remove_dir(&backup_directory);
             Err(rename_error)
-        }
-    }
-}
-
-/// Create a brand-new hidden sibling directory next to `target` without colliding with existing entries.
-fn create_unique_sibling_directory(target: &Path, extension: &str) -> io::Result<PathBuf> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let base_name = target.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Target has no file name: {}", target.display()),
-        )
-    })?;
-    let mut counter: u32 = 0;
-    loop {
-        let mut directory_name = OsString::from(".");
-        directory_name.push(base_name);
-        if counter == 0 {
-            directory_name.push(".");
-            directory_name.push(extension);
-        } else {
-            directory_name.push(format!(".{counter}.{extension}"));
-        }
-        let candidate = parent.join(directory_name);
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                counter = counter.checked_add(1).ok_or(error)?;
-            }
-            Err(error) => return Err(error),
         }
     }
 }
@@ -1636,6 +1610,126 @@ mod test_copy_dir_recursive {
         let via_missing_child = source.join("missing_child").join("..");
         let error = copy_dir_recursive(&source, &via_missing_child).expect_err("should fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod test_copy_dir_recursive_exclusive {
+    use super::*;
+
+    use crate::test_support::TempTree;
+
+    #[test]
+    fn exclusive_copy_rejects_existing_target_and_preserves_contents() {
+        let tree = TempTree::new();
+        tree.file_with("source/episode.mkv", "source data");
+        tree.file_with("target/existing.mkv", "keep me");
+
+        let error = copy_dir_recursive_exclusive(&tree.join("source"), &tree.join("target"))
+            .expect_err("existing target must be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(tree.read("target/existing.mkv"), "keep me");
+        assert!(!tree.exists("target/episode.mkv"));
+    }
+
+    #[test]
+    fn exclusive_contents_copy_rejects_file_and_nested_directory_collisions() {
+        let tree = TempTree::new();
+        tree.file_with("source/Episode.mkv", "second episode");
+        tree.file_with("target/Episode.mkv", "first episode");
+
+        let mut visited = HashSet::new();
+        visited.insert(dunce::canonicalize(tree.join("source")).unwrap());
+        let error = copy_dir_contents_exclusive(&tree.join("source"), &tree.join("target"), &mut visited)
+            .expect_err("colliding file must abort");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(tree.read("target/Episode.mkv"), "first episode");
+
+        let dir_tree = TempTree::new();
+        dir_tree.file_with("source/Sub/new.mkv", "new");
+        dir_tree.file_with("target/Sub/existing.mkv", "existing");
+        let mut dir_visited = HashSet::new();
+        dir_visited.insert(dunce::canonicalize(dir_tree.join("source")).unwrap());
+        let dir_error =
+            copy_dir_contents_exclusive(&dir_tree.join("source"), &dir_tree.join("target"), &mut dir_visited)
+                .expect_err("colliding nested directory must abort");
+        assert_eq!(dir_error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(dir_tree.read("target/Sub/existing.mkv"), "existing");
+        assert!(!dir_tree.exists("target/Sub/new.mkv"));
+    }
+
+    #[test]
+    fn exclusive_contents_copy_rejects_case_colliding_entries_on_case_insensitive_fs() {
+        let tree = TempTree::new();
+        if directory_is_case_sensitive(tree.path()).unwrap() {
+            return;
+        }
+        tree.file_with("source/Episode.mkv", "upper");
+        tree.file_with("target/episode.mkv", "lower");
+
+        let mut visited = HashSet::new();
+        visited.insert(dunce::canonicalize(tree.join("source")).unwrap());
+        let error = copy_dir_contents_exclusive(&tree.join("source"), &tree.join("target"), &mut visited)
+            .expect_err("case collision must abort instead of overwriting");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(tree.read("target/episode.mkv"), "lower");
+
+        let nested = TempTree::new();
+        nested.file_with("source/Season/a.mkv", "from upper");
+        nested.file_with("target/season/b.mkv", "from lower");
+        let mut nested_visited = HashSet::new();
+        nested_visited.insert(dunce::canonicalize(nested.join("source")).unwrap());
+        let nested_error =
+            copy_dir_contents_exclusive(&nested.join("source"), &nested.join("target"), &mut nested_visited)
+                .expect_err("case-colliding nested directory must abort");
+        assert_eq!(nested_error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(nested.read("target/season/b.mkv"), "from lower");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_contents_copy_rejects_colliding_symlink() {
+        let tree = TempTree::new();
+        std::os::unix::fs::symlink("new-target", tree.dir("source").join("link")).unwrap();
+        std::os::unix::fs::symlink("old-target", tree.dir("target").join("link")).unwrap();
+
+        let mut visited = HashSet::new();
+        visited.insert(dunce::canonicalize(tree.join("source")).unwrap());
+        let error = copy_dir_contents_exclusive(&tree.join("source"), &tree.join("target"), &mut visited)
+            .expect_err("colliding symlink must abort");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_link(tree.join("target/link")).unwrap(),
+            PathBuf::from("old-target")
+        );
+    }
+
+    #[test]
+    fn stage_dir_copy_skips_occupied_sibling_and_copies_cleanly() {
+        let tree = TempTree::new();
+        tree.file_with("source/nested/ep1.mkv", "video");
+        tree.file_with(".target.stage/sentinel.txt", "do not touch");
+
+        let staged = stage_dir_copy(&tree.join("source"), &tree.join("target"), "stage").expect("stage copy");
+        assert_ne!(staged, tree.join(".target.stage"));
+        assert_eq!(tree.read(".target.stage/sentinel.txt"), "do not touch");
+        assert_eq!(fs::read_to_string(staged.join("nested/ep1.mkv")).unwrap(), "video");
+    }
+
+    #[test]
+    fn stage_dir_copy_cleans_only_its_own_staging_dir_on_failure() {
+        let tree = TempTree::new();
+        tree.file_with(".target.stage/sentinel.txt", "do not touch");
+
+        let error =
+            stage_dir_copy(&tree.join("missing"), &tree.join("target"), "stage").expect_err("missing source must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(tree.read(".target.stage/sentinel.txt"), "do not touch");
+        assert_eq!(
+            tree.snapshot(),
+            [".target.stage/", ".target.stage/sentinel.txt: do not touch"]
+        );
     }
 }
 
