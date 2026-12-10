@@ -63,6 +63,7 @@ struct MerchantAccumulator {
     min_cents: i64,
     max_cents: i64,
     months: BTreeSet<StatementMonth>,
+    charge_months: BTreeSet<StatementMonth>,
     first_date: Date,
     last_date: Date,
     positive_charges: Vec<(Date, i64)>,
@@ -105,11 +106,11 @@ impl StatsAccumulator {
     /// Record one transaction into every summary, period, merchant, and category bucket.
     fn record_item(&mut self, item: &VisaItem, rules: &ProcessingRules) {
         let cents = item.sum_cents;
-        if cents >= 0 {
+        if cents > 0 {
             self.gross_purchases_cents += cents;
             self.purchase_count += 1;
             self.positive_amounts.push(cents);
-        } else {
+        } else if cents < 0 {
             self.refunds_total_cents += cents;
             self.refund_count += 1;
         }
@@ -161,17 +162,17 @@ impl StatsAccumulator {
                 min_cents: cents,
                 max_cents: cents,
                 months: BTreeSet::new(),
+                charge_months: BTreeSet::new(),
                 first_date: item.date,
                 last_date: item.date,
                 positive_charges: Vec::new(),
             });
         merchant_entry.net_cents += cents;
-        if cents >= 0 {
+        if cents > 0 {
             merchant_entry.gross_cents += cents;
-            if cents > 0 {
-                merchant_entry.positive_charges.push((item.date, cents));
-            }
-        } else {
+            merchant_entry.positive_charges.push((item.date, cents));
+            merchant_entry.charge_months.insert(statement_month);
+        } else if cents < 0 {
             merchant_entry.refunds_cents += cents;
         }
         merchant_entry.count += 1;
@@ -518,7 +519,7 @@ fn detect_recurring_merchants(
     let mut recurring = Vec::new();
 
     for (name, acc) in merchant_map {
-        if acc.months.len() < RECURRING_MIN_MONTHS || acc.positive_charges.len() < RECURRING_MIN_MONTHS {
+        if acc.charge_months.len() < RECURRING_MIN_MONTHS || acc.positive_charges.len() < RECURRING_MIN_MONTHS {
             continue;
         }
 
@@ -556,7 +557,7 @@ fn detect_recurring_merchants(
         let monthly_cadence = (20..=40).contains(&median_gap);
         let steady_amount = coeff_of_variation <= 0.25;
         let high_presence = total_active_months > 0
-            && (acc.months.len() as f64 / total_active_months as f64) >= 0.6
+            && (acc.charge_months.len() as f64 / total_active_months as f64) >= 0.6
             && coeff_of_variation <= 0.35;
 
         if !(steady_amount || (monthly_cadence && coeff_of_variation <= 0.45) || high_presence) {
@@ -564,8 +565,10 @@ fn detect_recurring_merchants(
         }
 
         let total_cents: i64 = amounts.iter().sum();
-        let distinct_months = acc.months.len();
+        let distinct_months = acc.charge_months.len();
         let estimated_monthly_cents = rounded_div(total_cents, distinct_months);
+        let first_charge_date = dates.first().copied().unwrap_or(acc.first_date);
+        let last_charge_date = dates.last().copied().unwrap_or(acc.last_date);
         recurring.push(RecurringMerchant {
             name: name.clone(),
             category: acc.category.clone(),
@@ -575,8 +578,8 @@ fn detect_recurring_merchants(
             total_cents,
             estimated_monthly_cents,
             estimated_annual_cents: estimated_monthly_cents * 12,
-            first_seen: acc.first_date.strftime("%Y-%m-%d").to_string(),
-            last_seen: acc.last_date.strftime("%Y-%m-%d").to_string(),
+            first_seen: first_charge_date.strftime("%Y-%m-%d").to_string(),
+            last_seen: last_charge_date.strftime("%Y-%m-%d").to_string(),
         });
     }
 
@@ -820,5 +823,50 @@ mod test_compute_statistics {
         assert_eq!(stats.weekdays[5].net_cents, 6_000);
         assert_eq!(stats.weekday_split.weekday_cents, 4_000);
         assert_eq!(stats.weekday_split.weekend_cents, 6_000);
+    }
+
+    #[test]
+    fn recurring_months_count_positive_charges_only_and_exclude_refund_only_and_zero_rows() {
+        let rules = ProcessingRules::default();
+        let items = vec![
+            // Three €10 charges all in January plus refunds in February and May: must NOT qualify as recurring.
+            item(2024, 1, 5, "REFUNDY SHOP", 1_000, "Shopping"),
+            item(2024, 1, 10, "REFUNDY SHOP", 1_000, "Shopping"),
+            item(2024, 1, 15, "REFUNDY SHOP", 1_000, "Shopping"),
+            item(2024, 2, 10, "REFUNDY SHOP", -500, "Shopping"),
+            item(2024, 5, 10, "REFUNDY SHOP", -500, "Shopping"),
+            // Zero-amount row is neither a positive purchase nor a refund.
+            item(2024, 3, 1, "ZERO CHECK", 0, "Other"),
+            // Genuine 3-month subscription with a later refund-only month must report 3 charge months.
+            item(2024, 1, 12, "STREAMING CO", 1_200, "Subscriptions & Digital"),
+            item(2024, 2, 12, "STREAMING CO", 1_200, "Subscriptions & Digital"),
+            item(2024, 3, 12, "STREAMING CO", 1_200, "Subscriptions & Digital"),
+            item(2024, 4, 12, "STREAMING CO", -200, "Subscriptions & Digital"),
+        ];
+        let stats = compute_statistics(&items, &[], &rules, &[]);
+
+        // Refunds stay in net totals.
+        // Zero-amount row does not inflate purchase count or dilute average.
+        assert_eq!(stats.summary.total_count, 10);
+        assert_eq!(stats.summary.purchase_count, 6);
+        assert_eq!(stats.summary.refund_count, 3);
+        assert_eq!(stats.summary.gross_purchases_cents, 6_600);
+        assert_eq!(stats.summary.refunds_total_cents, -1_200);
+        assert_eq!(stats.summary.net_total_cents, 5_400);
+        assert_eq!(stats.summary.average_purchase_cents, 1_100);
+
+        // Only STREAMING CO qualifies as recurring, with 3 charge months (not 4).
+        assert_eq!(stats.recurring.len(), 1);
+        assert_eq!(stats.recurring[0].name, "STREAMING CO");
+        assert_eq!(stats.recurring[0].distinct_months, 3);
+        assert_eq!(stats.recurring[0].estimated_monthly_cents, 1_200);
+        assert_eq!(stats.recurring[0].estimated_annual_cents, 14_400);
+
+        // Verify JSON stats and HTML report both carry the corrected recurring data.
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(json.contains("\"STREAMING CO\""), "{json}");
+        assert!(!json.contains("\"name\":\"REFUNDY SHOP\",\"category\":\"Shopping\",\"distinct_months\""));
+        let html = crate::html_report::render_html_report(&items, &stats, &rules, "Test Report").unwrap();
+        assert!(html.contains("STREAMING CO"));
     }
 }
