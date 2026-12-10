@@ -10,5 +10,9 @@ Local HTTP and Server-Sent Events (SSE) web dashboard server for `filefind`.
 - **Interactive views**: Overview KPIs and volumes, live filtered search with dot-pattern expansion,
   recursive directory size explorer with breadcrumbs, and filetype/size/age distribution charts.
 - **Shared theme**: Uses `cli-tools-web` and `@cli-tools/web-theme` for consistent light/dark HSL tokens and SVG charts.
-- **Safe local actions**: Loopback-bound by default with per-process `X-Filefind-Token` CSRF protection,
+- **Safe local actions**: Loopback-bound by default with router-wide `TrustedAuthority` checks,
+  `CsrfGuard` and `MutationGuard` extractors enforcing per-process `X-Filefind-Token` CSRF tokens,
   same-origin checks, `ActiveLockStore` coordination, and `--read-only` mutation gating.
+- **Structured HTTP behavior**: Typed `ApiError` JSON responses for extractor rejections and `404`/`405` fallbacks,
+  `x-request-id` correlation headers, scoped request timeouts that leave SSE and file mutations unblocked,
+  and SSE-aware bounded graceful shutdown (`SIGINT` and Unix `SIGTERM`).

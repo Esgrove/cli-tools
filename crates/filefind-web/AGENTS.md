@@ -4,20 +4,27 @@ Local HTTP/SSE dashboard library embedded in `filefindd` and hosted standalone b
 
 ## Module Layout
 
-- `src/lib.rs` - Public server configuration, startup/shutdown handles, browser opener,
-  and structured `/api/health` probing and reuse policy enforcement.
+- `src/lib.rs` - Public server configuration,
+  startup and bounded graceful shutdown handles (`SHUTDOWN_DRAIN_TIMEOUT` and `shutdown_signal`),
+  browser opener, and structured `/api/health` probing and reuse policy enforcement.
+- `src/errors.rs` - Typed `ApiError` responses (`{ "error", "code" }`) with internal error redaction,
+  plus `JsonBody<T>` and `QueryParams<T>` extractors mapping Axum rejections to JSON.
 - `src/source.rs` - `WebDataSource` abstraction (`InProcessSource` and `IpcSource`),
-  scope-aware index persistence in embedded/IPC/offline modes, and revision-keyed analytics cache.
-- `src/state.rs` - Shared `AppState`, router-wide bound `TrustedAuthority` (`Host`/`Origin`) checks,
-  CSPRNG CSRF token validation, and UNC path mapping.
+  scope-aware index persistence in embedded, IPC, and offline modes, and revision-keyed analytics cache.
+- `src/state.rs` - Shared `AppState`, router-wide bound `TrustedAuthority` (`Host` and `Origin`) checks,
+  CSPRNG CSRF token validation, `CsrfGuard` and `MutationGuard` `FromRequestParts` extractors,
+  shutdown watch channel, and UNC path mapping.
 - `src/charts.rs` - Server-rendered inline SVG chart builders backed by `cli-tools-web`.
 - `src/actions.rs` - OS file reveal, gated trash, and gated verified moves with `ActiveLockStore`,
   exact path verification, and durable index synchronization.
-- `src/routes.rs` - Axum HTTP JSON, HTML, asset, and SSE routes with pause-aware status signatures
-  and prompt disconnect/shutdown cleanup.
+- `src/routes.rs` - `#[axum::debug_handler]` HTTP JSON, HTML, asset, and SSE routes,
+  JSON `404` and `405` fallbacks, `x-request-id` propagation, scoped `TimeoutLayer` and `TraceLayer` middleware,
+  and pause-aware SSE status streams with prompt disconnect and shutdown cleanup.
 - `templates/index.html` - Askama shell page embedding the theme bootstrap, inline favicon, and CSRF meta token.
 - `web/` - TypeScript and CSS frontend workspace built
   as a classic IIFE bundle into `assets/app.css` and `assets/app.js`,
   verified by unit tests and a real headless Chrome CDP smoke test (`web/tests/browser_smoke.ts`).
+- `tests/` - Socket-free in-process `TestApp` route tests (`tests/route_tests.rs`, `tests/helpers/mod.rs`)
+  and live TCP server integration tests (`tests/server_tests.rs`).
 - `benches/analytics.rs` - Criterion benchmark of rollup, analytics, directory listing,
   and filtered search on 100k entries.
