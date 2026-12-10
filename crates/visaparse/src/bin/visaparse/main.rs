@@ -213,6 +213,7 @@ enum VisaParseCommand {
     Completion(CompletionArgs),
 }
 
+/// Entry point for the `visaparse` CLI binary.
 fn main() -> Result<()> {
     let args = VisaParseArgs::parse();
     match &args.command {

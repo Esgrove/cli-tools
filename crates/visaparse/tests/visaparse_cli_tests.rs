@@ -187,7 +187,7 @@ fn read_only_commands_report_pending_migration_and_migrate_command_imports_witho
              INSERT INTO visa_items (
                  statement_id, row_index, item_date, year, month, raw_name, normalized_name, sum_cents
              ) VALUES (
-                 1, 0, '2024.02.05', 2024, 2, 'K-MARKET', 'K-MARKET', 2550
+                 1, 0, '2024-02-05', 2024, 2, 'K-MARKET', 'K-MARKET', 2550
              );",
         )
         .unwrap();
@@ -223,6 +223,13 @@ fn read_only_commands_report_pending_migration_and_migrate_command_imports_witho
     let status_json: serde_json::Value = serde_json::from_slice(&status_after.stdout).expect("valid json");
     assert_eq!(status_json["statement_count"], 1);
     assert_eq!(status_json["item_count"], 1);
+
+    let summary_after = run_visaparse(&tree, &["stats"]);
+    assert!(
+        summary_after.status.success(),
+        "visaparse stats after migrate failed: {}",
+        String::from_utf8_lossy(&summary_after.stderr)
+    );
 }
 
 #[test]
