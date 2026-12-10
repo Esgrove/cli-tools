@@ -1008,6 +1008,12 @@ fn move_indexed_file_with(
     reject_unexpected_destination(destination, context.force_overwrite)?;
 
     let source_meta = fs::symlink_metadata(source).map_err(|error| MoveError::Failed(error.into()))?;
+    if source_meta.file_type().is_dir() {
+        return Err(MoveError::Failed(anyhow::anyhow!(
+            "Refusing to move directory as a file: {}",
+            source.display()
+        )));
+    }
     let source_size = source_meta.len();
     let dest_meta = fs::symlink_metadata(destination).ok();
     let target = resolve_destination_target(destination, context)?;

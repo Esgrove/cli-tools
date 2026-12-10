@@ -396,6 +396,62 @@ fn move_uses_live_file_size_when_file_grew_since_indexing() {
 }
 
 #[test]
+fn move_refuses_indexed_file_replaced_by_live_directory() {
+    let harness = CliHarness::new();
+    let indexed = harness.root.join("indexed");
+    let source_dir = indexed.join("source");
+    let dest_dir = indexed.join("dest");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+
+    // Seed the index as if `report.bin` were a file, while on disk it is a populated directory.
+    let live_dir = source_dir.join("report.bin");
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::write(live_dir.join("child.txt"), "do not move").unwrap();
+
+    // Also place an existing destination file and pass --force to verify destination backup/overwrite never runs.
+    let existing_dest = dest_dir.join("report.bin");
+    fs::write(&existing_dest, "existing destination").unwrap();
+
+    let database = harness.open_database();
+    let volume_id = database
+        .upsert_volume(&IndexedVolume::new(
+            "DIR-VOL".into(),
+            indexed.to_string_lossy().into_owned(),
+            VolumeType::Local,
+        ))
+        .unwrap();
+    database.insert_file(&indexed_file(volume_id, &live_dir, 128)).unwrap();
+    drop(database);
+
+    harness.write_config(&format!("[daemon]\npaths = [\"{}\"]\n", toml_path(&indexed)));
+
+    let dest_str = dest_dir.to_string_lossy().into_owned();
+    let output = harness.run_with_stdin(&["-l", "--force", "--move", &dest_str, "report.bin"], "y\n");
+    assert!(output.status.success(), "{output:?}");
+
+    assert!(live_dir.is_dir(), "live directory must remain in place");
+    assert_eq!(fs::read_to_string(live_dir.join("child.txt")).unwrap(), "do not move");
+    assert_eq!(fs::read_to_string(&existing_dest).unwrap(), "existing destination");
+
+    let database = harness.open_database();
+    assert!(
+        database
+            .get_file_by_path(&live_dir.to_string_lossy())
+            .unwrap()
+            .is_some(),
+        "stale source row must remain unchanged after refused move"
+    );
+    assert!(
+        database
+            .get_file_by_path(&existing_dest.to_string_lossy())
+            .unwrap()
+            .is_none(),
+        "destination row must not be created after refused move"
+    );
+}
+
+#[test]
 fn move_out_of_configured_scope_removes_source_from_index() {
     let harness = CliHarness::new();
     let indexed = harness.root.join("indexed");
