@@ -333,13 +333,17 @@ fn sqlite_sidecar_paths(database_path: &Path) -> [PathBuf; 2] {
 /// Prune database entries for files/directories that no longer exist.
 fn run_prune(config: &Config) -> Result<()> {
     let database_path = config.database_path();
+    if let Some(pending) = filefind_common::Database::pending_migration(&database_path)? {
+        anyhow::bail!("{}", pending.format_message("filefind", "filefindd migrate"));
+    }
 
-    if !database_path.exists() {
-        print_cyan!("Database does not exist at: {}", database_path.display());
+    let resolved = filefind_common::Database::resolve_paths(&database_path)?;
+    if !resolved.destination.exists() {
+        print_cyan!("Database does not exist at: {}", resolved.destination.display());
         return Ok(());
     }
 
-    let database = filefind_common::Database::open(&database_path)?;
+    let database = filefind_common::Database::open(&resolved.destination)?;
 
     print_cyan!("Pruning database entries for missing files and directories...");
 
@@ -1205,5 +1209,83 @@ mod test_migrate_and_pending_reporting {
 
         commands::show_stats(&config).expect("show_stats should succeed after migration");
         commands::list_volumes(&redb_path, false).expect("list_volumes should succeed after migration");
+    }
+
+    #[test]
+    fn prune_reports_pending_migration_without_creating_redb() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("filefind.db");
+        let redb_path = temp.path().join("filefind.redb");
+        create_legacy_filefind_sqlite(&legacy_path);
+
+        let mut config = Config::default();
+        config.daemon.database_path = Some(redb_path.clone());
+
+        let error = run_prune(&config).expect_err("run_prune must report pending migration instead of missing DB");
+        assert!(error.to_string().contains("filefindd migrate"), "{error}");
+        assert!(!redb_path.exists(), "run_prune must not create filefind.redb");
+
+        config.daemon.database_path = Some(legacy_path);
+        let override_error =
+            run_prune(&config).expect_err("run_prune must report pending migration on legacy .db override");
+        assert!(
+            override_error.to_string().contains("filefindd migrate"),
+            "{override_error}"
+        );
+        assert!(
+            !redb_path.exists(),
+            "run_prune must not migrate legacy .db override directly"
+        );
+    }
+
+    #[test]
+    fn prune_resolves_legacy_db_override_to_migrated_redb() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount_dir = temp.path().join("mounted");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        let missing_file = mount_dir.join("gone.txt");
+
+        let legacy_path = temp.path().join("custom.db");
+        let redb_path = temp.path().join("custom.redb");
+        create_legacy_filefind_sqlite(&legacy_path);
+
+        let mut config = Config::default();
+        config.daemon.database_path = Some(legacy_path.clone());
+        commands::migrate_database(&config).expect("migrate_database should migrate custom.db to custom.redb");
+
+        let database = filefind_common::Database::open(&redb_path).unwrap();
+        let volume_id = database
+            .upsert_volume(&filefind_common::IndexedVolume::new(
+                "SER-PRUNE".to_string(),
+                mount_dir.to_string_lossy().to_string(),
+                filefind_common::VolumeType::Local,
+            ))
+            .unwrap();
+        database
+            .insert_file(&filefind_common::FileEntry::new(
+                volume_id,
+                "gone.txt".to_string(),
+                missing_file.to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+        drop(database);
+
+        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+        run_prune(&config).expect("run_prune should resolve custom.db to custom.redb");
+
+        assert_eq!(
+            std::fs::read(&legacy_path).unwrap(),
+            legacy_bytes,
+            "legacy SQLite backup must remain untouched"
+        );
+        let reopened = filefind_common::Database::open(&redb_path).unwrap();
+        assert!(
+            reopened
+                .get_file_by_path(&missing_file.to_string_lossy())
+                .unwrap()
+                .is_none(),
+            "missing entry should be pruned from resolved redb destination"
+        );
     }
 }
