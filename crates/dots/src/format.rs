@@ -24,10 +24,6 @@ static RE_BRACKETS: LazyLock<Regex> =
 static RE_WHITESPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("Failed to compile whitespace regex"));
 
-/// Matches two or more consecutive dots.
-static RE_CONSECUTIVE_DOTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\.{2,}").expect("Failed to create regex pattern for consecutive dots"));
-
 static RE_EXCLAMATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!+").expect("Failed to compile exclamation regex"));
 
@@ -43,7 +39,7 @@ static RE_RESOLUTION: LazyLock<Regex> =
 static RE_LEADING_DIGITS: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"^\d{5,}\b").expect("Invalid leading digits regex"));
 
-static REPLACE: [(&str, &str); 27] = [
+static REPLACE: [(&str, &str); 24] = [
     (" - ", "."),
     (", ", "."),
     (" ", "."),
@@ -62,16 +58,16 @@ static REPLACE: [(&str, &str); 27] = [
     ("=", "."),
     (",.", "."),
     (",", "."),
-    ("-=-", "."),
-    (".-.", "."),
     (".rq", ""),
     ("www.", ""),
     ("^", ""),
     ("｜", ""),
     ("`", "'"),
-    ("'", "'"),
     ("\"", "'"),
 ];
+
+/// Sentinel value returned by [`map_ascii_replacement_byte`] indicating that a byte should be deleted.
+const DELETE_ASCII_BYTE: u8 = u8::MAX;
 
 const RESOLUTIONS: [&str; 7] = ["2160", "1440", "1080", "720", "540", "480", "360"];
 
@@ -466,6 +462,17 @@ impl DotFormat<'_> {
 
     /// Apply static and pre-configured replacements to a filename.
     fn apply_replacements(name: &mut String) {
+        if name.is_ascii()
+            && !name.contains("rq")
+            && !name.contains("www")
+            && !contains_ascii_case_insensitive(name.as_bytes(), b"com")
+            && !contains_ascii_case_insensitive(name.as_bytes(), b"net")
+        {
+            apply_ascii_replacements_fast(name);
+            Self::replace_separated_ampersands(name);
+            return;
+        }
+
         // Apply static replacements
         for (pattern, replacement) in REPLACE {
             replace_literal(name, pattern, replacement);
@@ -475,7 +482,7 @@ impl DotFormat<'_> {
         replace_regex(name, &RE_DOTCOM, ".");
         replace_regex(name, &RE_EXCLAMATION, ".");
         replace_regex(name, &RE_WHITESPACE, ".");
-        replace_regex(name, &RE_CONSECUTIVE_DOTS, ".");
+        collapse_consecutive_dots_in_place(name);
         Self::replace_separated_ampersands(name);
     }
 
@@ -507,6 +514,15 @@ impl DotFormat<'_> {
     /// Combining marks are kept when they follow an allowed character,
     /// so a letter written in decomposed form, such as the one case conversion produces for "İ", survives.
     fn remove_special_characters(name: &mut String) {
+        if name.is_ascii() {
+            if !name.bytes().all(is_allowed_ascii_byte) {
+                name.retain(|character| is_allowed_ascii_byte(character as u8));
+            }
+            collapse_consecutive_dots_in_place(name);
+            Self::replace_separated_ampersands(name);
+            return;
+        }
+
         let is_allowed = |character: char| {
             character.is_alphanumeric()
                 || character == '-'
@@ -528,9 +544,7 @@ impl DotFormat<'_> {
         *name = cleaned;
         // Removing a character can leave its neighbouring dots or an ampersand side by side,
         // so normalize them again before later steps match dates and words.
-        if name.contains("..") {
-            *name = RE_CONSECUTIVE_DOTS.replace_all(name, ".").into_owned();
-        }
+        collapse_consecutive_dots_in_place(name);
         Self::replace_separated_ampersands(name);
     }
 
@@ -555,20 +569,37 @@ impl DotFormat<'_> {
 
 /// Replace two or more consecutive dots with a single dot in place.
 pub fn collapse_consecutive_dots_in_place(text: &mut String) {
-    *text = RE_CONSECUTIVE_DOTS.replace_all(text, ".").into_owned();
+    if let Some(first_run) = find_double_dot(text.as_bytes()) {
+        *text = collapse_dots_from(text, first_run);
+    }
 }
 
 /// Replace two or more consecutive dots with a single dot.
 #[must_use]
 pub fn collapse_consecutive_dots(text: &str) -> String {
-    RE_CONSECUTIVE_DOTS.replace_all(text, ".").into_owned()
+    find_double_dot(text.as_bytes()).map_or_else(|| text.to_string(), |first_run| collapse_dots_from(text, first_run))
 }
 
 /// Replace two or more consecutive dots with a single dot,
 /// then strip any leading or trailing dots.
 pub fn remove_extra_dots(text: &mut String) {
-    let result = RE_CONSECUTIVE_DOTS.replace_all(text, ".");
-    *text = result.trim_start_matches('.').trim_end_matches('.').to_string();
+    let trimmed = text.trim_matches('.');
+    if trimmed.is_empty() {
+        text.clear();
+        return;
+    }
+    if let Some(first_run) = find_double_dot(trimmed.as_bytes()) {
+        *text = collapse_dots_from(trimmed, first_run);
+        return;
+    }
+    if trimmed.len() == text.len() {
+        return;
+    }
+    if trimmed.as_ptr() == text.as_ptr() {
+        text.truncate(trimmed.len());
+    } else {
+        *text = trimmed.to_string();
+    }
 }
 
 /// Normalize a file extension by lowercasing it and mapping common aliases.
@@ -581,6 +612,102 @@ pub fn normalize_extension(extension: &str) -> String {
         "jpeg" => "jpg".to_string(),
         _ => lowered,
     }
+}
+
+/// Return whether `byte` is an allowed ASCII filename character retained by `remove_special_characters`.
+const fn is_allowed_ascii_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'\'' | b'&')
+}
+
+/// Return the byte index of the first `".."` pair in `bytes`, or `None` if no consecutive dots exist.
+fn find_double_dot(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(2).position(|pair| pair == b"..")
+}
+
+/// Collapse all runs of two or more dots in `text`, starting from the first known run at `first_run`.
+fn collapse_dots_from(text: &str, first_run: usize) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(bytes.len());
+    if let Some(prefix) = text.get(..=first_run) {
+        output.push_str(prefix);
+    }
+    let mut index = first_run + 1;
+    while index < bytes.len() {
+        while bytes.get(index) == Some(&b'.') {
+            index += 1;
+        }
+        let segment_start = index;
+        while let Some(&byte) = bytes.get(index) {
+            if byte == b'.' && bytes.get(index + 1) == Some(&b'.') {
+                index += 1;
+                break;
+            }
+            index += 1;
+        }
+        if let Some(segment) = text.get(segment_start..index) {
+            output.push_str(segment);
+        }
+    }
+    output
+}
+
+/// Return whether `haystack` contains the lowercase ASCII `needle` case-insensitively.
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Map one ASCII byte for the single-pass fast path of `DotFormat::apply_replacements`.
+///
+/// Returns [`DELETE_ASCII_BYTE`] for bytes to drop, `b'.'` for separators/brackets/exclamations/whitespace,
+/// `b'\''` for normalized quotes, and the original byte otherwise.
+const fn map_ascii_replacement_byte(byte: u8) -> u8 {
+    match byte {
+        b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b'_' | b'-' | b'*' | b'~' | b'#' | b'$' | b';' | b'@' | b'+'
+        | b'=' | b',' | b'[' | b'(' | b'{' | b']' | b')' | b'}' | b'!' => b'.',
+        b'^' => DELETE_ASCII_BYTE,
+        b'`' | b'"' => b'\'',
+        other => other,
+    }
+}
+
+/// Apply all ASCII single-character replacements and collapse consecutive dots in one pass,
+/// avoiding allocation when `name` is already normalized.
+fn apply_ascii_replacements_fast(name: &mut String) {
+    let bytes = name.as_bytes();
+    let mut needs_change = false;
+    let mut prev_dot = false;
+    for &byte in bytes {
+        let mapped = map_ascii_replacement_byte(byte);
+        if mapped != byte || (mapped == b'.' && prev_dot) {
+            needs_change = true;
+            break;
+        }
+        prev_dot = mapped == b'.';
+    }
+    if !needs_change {
+        return;
+    }
+
+    let mut output = String::with_capacity(bytes.len());
+    let mut last_was_dot = false;
+    for &byte in bytes {
+        let mapped = map_ascii_replacement_byte(byte);
+        if mapped == DELETE_ASCII_BYTE {
+            continue;
+        }
+        if mapped == b'.' {
+            if last_was_dot {
+                continue;
+            }
+            last_was_dot = true;
+        } else {
+            last_was_dot = false;
+        }
+        output.push(char::from(mapped));
+    }
+    *name = output;
 }
 
 /// Replace every occurrence of `pattern` in `name`, allocating only when it occurs.
@@ -1753,6 +1880,50 @@ mod test_format_mutation_gaps {
         let mut text = String::from("a_b&c@d");
         DotFormat::remove_special_characters(&mut text);
         assert_eq!(text, "a_b&cd");
+    }
+
+    #[test]
+    fn ascii_fast_replacements_match_reference_pipeline_across_all_ascii_bytes() {
+        fn reference_apply_replacements(input: &str) -> String {
+            let mut name = input.to_string();
+            for (pattern, replacement) in REPLACE {
+                replace_literal(&mut name, pattern, replacement);
+            }
+            replace_regex(&mut name, &RE_BRACKETS, ".");
+            replace_regex(&mut name, &RE_DOTCOM, ".");
+            replace_regex(&mut name, &RE_EXCLAMATION, ".");
+            replace_regex(&mut name, &RE_WHITESPACE, ".");
+            let consecutive = Regex::new(r"\.{2,}").unwrap();
+            replace_regex(&mut name, &consecutive, ".");
+            DotFormat::replace_separated_ampersands(&mut name);
+            name
+        }
+
+        // Every single ASCII byte surrounded by dots and letters.
+        for byte in 0u8..128 {
+            let ch = char::from(byte);
+            for sample in [format!("a{ch}b"), format!("a.{ch}.b"), format!("{ch}{ch}")] {
+                let mut fast = sample.clone();
+                DotFormat::apply_replacements(&mut fast);
+                assert_eq!(fast, reference_apply_replacements(&sample), "mismatch for {sample:?}");
+            }
+        }
+
+        for sample in [
+            "Movie Title (2023) [1080p] - Final!!",
+            "a - & - b",
+            "a.^.&.b",
+            "a..&.b",
+            "visit.website.com.for.details",
+            "www_example_net_rq",
+            "a^b^c..d...e",
+            "Plain.Name.2024.01.15",
+            "Cafe\u{301} – [2024] ｜ \"Draft\" `1`",
+        ] {
+            let mut fast = sample.to_string();
+            DotFormat::apply_replacements(&mut fast);
+            assert_eq!(fast, reference_apply_replacements(sample), "mismatch for {sample:?}");
+        }
     }
 }
 
