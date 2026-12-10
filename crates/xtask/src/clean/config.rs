@@ -18,7 +18,7 @@ use crate::config::platform_matches;
 pub const DEFAULT_MAX_DEPTH: usize = 6;
 
 /// Default age threshold in days when no user, repository, or CLI value is set.
-pub const DEFAULT_DAYS: u64 = 0;
+pub const DEFAULT_DAYS: u64 = 3;
 
 /// Supported platform names for custom path filtering.
 const SUPPORTED_PLATFORMS: &[&str] = &["macos", "linux", "windows", "unix"];

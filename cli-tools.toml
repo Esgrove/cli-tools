@@ -550,7 +550,7 @@ replace = [
 # fail_fast = false
 
 [xtask.clean]
-# Default age threshold in days, caches modified more recently are kept (default: 0)
+# Default age threshold in days, caches modified more recently are kept (default: 3)
 # days = 7
 
 # Default minimum target size to include (for example "100MB" or "1GiB")

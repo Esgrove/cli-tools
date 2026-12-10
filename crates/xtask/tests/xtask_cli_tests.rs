@@ -981,7 +981,20 @@ fn clean_dryrun_reports_sizes_and_quiet_only_prints_warnings() {
     tree.file_with("Cargo.toml", "[package]\nname = 'demo'\nversion = '0.1.0'\n");
     tree.file_with("target/debug/artifact.bin", vec![b'x'; 4096]);
 
-    let dryrun = run_xtask_clean(tree.path(), "", &["-d", "-p", "-w", "2KB"]);
+    // Default age filter (3 days) keeps freshly created build artifacts out of reclaimable totals.
+    let default_age = run_xtask_clean(tree.path(), "", &["-d", "-p"]);
+    let default_age_text = stdout(&default_age);
+    assert!(default_age.status.success(), "{default_age_text}");
+    assert!(
+        default_age_text.contains("No cleanable caches matched"),
+        "{default_age_text}"
+    );
+    assert!(
+        default_age_text.contains("Age filter: older than 3 days"),
+        "{default_age_text}"
+    );
+
+    let dryrun = run_xtask_clean(tree.path(), "", &["-d", "-p", "-a", "0", "-w", "2KB"]);
     let text = stdout(&dryrun);
     assert!(
         dryrun.status.success(),
@@ -993,13 +1006,13 @@ fn clean_dryrun_reports_sizes_and_quiet_only_prints_warnings() {
     assert!(text.contains("Warning: Reclaimable cache size"), "{text}");
     assert!(tree.join("target/debug/artifact.bin").exists());
 
-    let quiet_warn = run_xtask_clean(tree.path(), "", &["-d", "-p", "-q", "-w", "2KB"]);
+    let quiet_warn = run_xtask_clean(tree.path(), "", &["-d", "-p", "-a", "0", "-q", "-w", "2KB"]);
     let quiet_warn_text = stdout(&quiet_warn);
     assert!(quiet_warn.status.success());
     assert!(quiet_warn_text.starts_with("Warning:"), "{quiet_warn_text}");
     assert!(!quiet_warn_text.contains("Project build directories:"));
 
-    let quiet_ok = run_xtask_clean(tree.path(), "", &["-d", "-p", "-q", "-w", "10MB"]);
+    let quiet_ok = run_xtask_clean(tree.path(), "", &["-d", "-p", "-a", "0", "-q", "-w", "10MB"]);
     assert!(quiet_ok.status.success());
     assert_eq!(stdout(&quiet_ok), "");
 }
@@ -1010,13 +1023,13 @@ fn clean_refuses_non_tty_without_force_and_deletes_with_force() {
     tree.file_with("Cargo.toml", "[package]\nname = 'demo'\nversion = '0.1.0'\n");
     tree.file_with("target/debug/artifact.bin", vec![b'x'; 2048]);
 
-    let refused = run_xtask_clean(tree.path(), "", &["-p"]);
+    let refused = run_xtask_clean(tree.path(), "", &["-p", "-a", "0"]);
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("--force"), "{stderr}");
     assert!(tree.join("target/debug/artifact.bin").exists());
 
-    let cleaned = run_xtask_clean(tree.path(), "", &["-p", "-f", "-w", "1KB"]);
+    let cleaned = run_xtask_clean(tree.path(), "", &["-p", "-a", "0", "-f", "-w", "1KB"]);
     let text = stdout(&cleaned);
     assert!(
         cleaned.status.success(),
@@ -1040,7 +1053,7 @@ fn clean_works_outside_any_repository_or_cargo_project() {
     tree.file_with("cpp-proj/build/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Release\n");
     tree.file_with("cpp-proj/build/app.o", vec![b'c'; 1500]);
 
-    let output = run_xtask_clean(tree.path(), "", &["-d", "-p"]);
+    let output = run_xtask_clean(tree.path(), "", &["-d", "-p", "-a", "0"]);
     let text = stdout(&output);
     assert!(
         output.status.success(),
@@ -1050,7 +1063,7 @@ fn clean_works_outside_any_repository_or_cargo_project() {
     assert!(text.contains("rust-proj/target"), "{text}");
     assert!(text.contains("cpp-proj/build"), "{text}");
 
-    let delete = run_xtask_clean(tree.path(), "", &["-p", "-f"]);
+    let delete = run_xtask_clean(tree.path(), "", &["-p", "-a", "0", "-f"]);
     assert!(delete.status.success());
     assert!(!tree.join("rust-proj/target").exists());
     assert!(!tree.join("cpp-proj/build").exists());
@@ -1065,7 +1078,7 @@ fn clean_reads_user_config_custom_paths_and_thresholds() {
     let config_file = tree.file_with(
         "user-config.toml",
         format!(
-            "[xtask.clean]\nwarn_size = \"1KB\"\n[[xtask.clean.paths]]\nname = \"Extra Cache\"\npath = \"{}\"\n",
+            "[xtask.clean]\ndays = 0\nwarn_size = \"1KB\"\n[[xtask.clean.paths]]\nname = \"Extra Cache\"\npath = \"{}\"\n",
             cli_tools_common::path_to_slash_string(&custom_dir)
         ),
     );
@@ -1090,6 +1103,7 @@ fn cache_check_and_cache_clean_builtins_work_as_xtask_groups() {
     let tree = repository_with_tasks(
         r#"
 [clean]
+days = 0
 warn_size = "1KB"
 include_global = false
 
@@ -1142,7 +1156,7 @@ fn clean_explicit_path_leaves_cwd_repo_custom_paths_and_redirected_target_intact
     tree.file_with("repo-b/target/debug/bin", vec![b'b'; 1024]);
 
     let repo_b = tree.join("repo-b").to_string_lossy().into_owned();
-    let cleaned = run_xtask_clean(&tree.join("repo-a"), "", &["-f", &repo_b]);
+    let cleaned = run_xtask_clean(&tree.join("repo-a"), "", &["-f", "-a", "0", &repo_b]);
     let text = stdout(&cleaned);
     assert!(
         cleaned.status.success(),
