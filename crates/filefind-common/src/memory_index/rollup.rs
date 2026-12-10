@@ -507,8 +507,19 @@ const fn is_bare_drive_prefix(text: &str) -> bool {
     matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
 }
 
-/// Normalize a directory path into a rollup key without allocating when `lower_path` is ASCII.
-fn normalize_directory_key_with_lower<'a>(full_path: &str, lower_path: &'a str) -> Cow<'a, str> {
+/// Normalize a directory path into a rollup key without allocating for Unix paths or ASCII Windows paths.
+fn normalize_directory_key_with_lower<'a>(full_path: &'a str, lower_path: &'a str) -> Cow<'a, str> {
+    let trimmed = full_path.trim();
+    if trimmed == "/" {
+        return Cow::Borrowed("/");
+    }
+    if crate::scope::is_unix_path_key(trimmed) {
+        let without_trailing = trimmed.trim_end_matches('/');
+        if without_trailing.is_empty() {
+            return Cow::Borrowed("/");
+        }
+        return Cow::Borrowed(without_trailing);
+    }
     if !full_path.is_ascii() {
         return Cow::Owned(normalize_directory_key(full_path));
     }
@@ -543,18 +554,15 @@ fn normalize_lower_directory_key_ascii(lower_path: &str) -> Cow<'_, str> {
     Cow::Borrowed(without_trailing)
 }
 
-/// Return the normalized directory key of `full_path`'s immediate parent without allocating on ASCII paths,
-/// matching `parent_directory_of(full_path).map(|parent| normalize_directory_key(&parent))`.
-fn parent_directory_key<'a>(full_path: &str, lower_full_path: &'a str) -> Option<Cow<'a, str>> {
-    if !full_path.is_ascii() {
-        return parent_directory_of(full_path).map(|parent| Cow::Owned(normalize_directory_key(&parent)));
-    }
-    let trimmed = lower_full_path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
+/// Return the normalized directory key of `full_path`'s immediate parent without allocating for Unix paths
+/// or ASCII Windows paths, matching `parent_directory_of(full_path).map(|parent| normalize_directory_key(&parent))`.
+fn parent_directory_key<'a>(full_path: &'a str, lower_full_path: &'a str) -> Option<Cow<'a, str>> {
+    let trimmed_full = full_path.trim();
+    if trimmed_full.is_empty() || trimmed_full == "/" {
         return None;
     }
-    if crate::scope::is_unix_path_key(trimmed) {
-        let without_trailing = trimmed.trim_end_matches('/');
+    if crate::scope::is_unix_path_key(trimmed_full) {
+        let without_trailing = trimmed_full.trim_end_matches('/');
         if without_trailing.is_empty() {
             return None;
         }
@@ -562,10 +570,17 @@ fn parent_directory_key<'a>(full_path: &str, lower_full_path: &'a str) -> Option
         if split_index == 0 {
             return Some(Cow::Borrowed("/"));
         }
-        let parent = without_trailing.get(..split_index)?;
-        return Some(normalize_lower_directory_key_ascii(parent));
+        let parent = without_trailing.get(..split_index)?.trim().trim_end_matches('/');
+        if parent.is_empty() {
+            return Some(Cow::Borrowed("/"));
+        }
+        return Some(Cow::Borrowed(parent));
     }
 
+    if !full_path.is_ascii() {
+        return parent_directory_of(full_path).map(|parent| Cow::Owned(normalize_directory_key(&parent)));
+    }
+    let trimmed = lower_full_path.trim();
     let without_trailing = trimmed.trim_end_matches(['\\', '/']);
     if without_trailing.is_empty() || is_bare_drive_prefix(without_trailing) {
         return None;
@@ -872,5 +887,56 @@ mod test_memory_index_rollup {
         assert_eq!(code.recursive_bytes, 22_500);
         assert_eq!(code.file_count, 3);
         assert_eq!(code.directory_count, 1);
+    }
+
+    #[test]
+    fn unix_explorer_keeps_case_distinct_directories_and_totals_separate() {
+        let mut db = crate::Database::open_in_memory().unwrap();
+        let volume_id = db
+            .upsert_volume(&IndexedVolume::new("UNIX".into(), "/r".into(), VolumeType::Local))
+            .unwrap();
+        let mut upper = FileEntry::new(volume_id, "A.txt".to_string(), "/r/A/A.txt".to_string(), false);
+        upper.size = 100;
+        let mut lower = FileEntry::new(volume_id, "a.txt".to_string(), "/r/a/a.txt".to_string(), false);
+        lower.size = 250;
+        db.insert_files_batch(&[
+            FileEntry::new(volume_id, "r".to_string(), "/r".to_string(), true),
+            FileEntry::new(volume_id, "A".to_string(), "/r/A".to_string(), true),
+            FileEntry::new(volume_id, "a".to_string(), "/r/a".to_string(), true),
+            upper,
+            lower,
+        ])
+        .unwrap();
+        let index = MemoryIndex::load_from_database(&db).unwrap();
+
+        let list = |path: &str| {
+            index.list_directory(&DirectoryListQuery {
+                path: Some(path.to_string()),
+                volume_id: Some(volume_id),
+                sort_by: WebSortField::Name,
+                sort_dir: WebSortDirection::Asc,
+                ..DirectoryListQuery::default()
+            })
+        };
+
+        let root_listing = list("/r");
+        let child_paths: Vec<&str> = root_listing
+            .children
+            .iter()
+            .map(|node| node.full_path.as_str())
+            .collect();
+        assert_eq!(child_paths, vec!["/r/A", "/r/a"]);
+        assert_eq!(root_listing.children[0].size, 100);
+        assert_eq!(root_listing.children[1].size, 250);
+
+        let upper_listing = list("/r/A");
+        assert_eq!(upper_listing.children.len(), 1);
+        assert_eq!(upper_listing.children[0].full_path, "/r/A/A.txt");
+        assert_eq!(upper_listing.total_bytes, 100);
+
+        let lower_listing = list("/r/a");
+        assert_eq!(lower_listing.children.len(), 1);
+        assert_eq!(lower_listing.children[0].full_path, "/r/a/a.txt");
+        assert_eq!(lower_listing.total_bytes, 250);
     }
 }
