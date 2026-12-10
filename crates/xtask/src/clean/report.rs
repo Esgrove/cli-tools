@@ -495,7 +495,8 @@ mod test_report {
 
         assert!(output.contains("Project build directories:"), "{output}");
         assert!(output.contains("Reclaimable:"), "{output}");
-        assert!(output.contains("Age filter: none (all files)"), "{output}");
+        assert!(output.contains("Age filter: older than 3 days"), "{output}");
+        assert!(output.contains("demo/target (all ages)"), "{output}");
         assert!(output.contains("older than 7 days"), "{output}");
         assert!(!output.contains("Dry run:"), "{output}");
         assert!(!output.contains("Warning:"), "{output}");
@@ -529,6 +530,34 @@ mod test_report {
         );
         assert!(output.contains("demo/target (all ages)"), "{output}");
         assert!(output.contains("/caches/go-build (of 4.77 MB)"), "{output}");
+
+        let all_ages = CleanOptions::resolve(
+            &CliCleanOverrides {
+                dry_run: true,
+                days: Some(0),
+                ..CliCleanOverrides::default()
+            },
+            None,
+            &UserCleanConfig::default(),
+            None,
+            "macos",
+            false,
+        )
+        .unwrap();
+        let mut all_ages_buffer = Vec::new();
+        write_scan_report(
+            &mut all_ages_buffer,
+            &report,
+            &all_ages,
+            &palette,
+            Some(Path::new("/work")),
+        )
+        .unwrap();
+        let all_ages_output = String::from_utf8(all_ages_buffer).unwrap();
+        assert!(
+            all_ages_output.contains("Age filter: none (all files)"),
+            "{all_ages_output}"
+        );
     }
 
     #[test]
