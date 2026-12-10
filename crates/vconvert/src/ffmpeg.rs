@@ -96,6 +96,24 @@ struct ProbedStreamLanguages {
     raw_tags: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// One probed embedded subtitle stream in input stream order.
+#[derive(Debug, PartialEq, Eq)]
+struct ProbedSubtitleStream {
+    /// Lowercased `FFmpeg` subtitle codec name (for example `mov_text`, `subrip`, `ass`, or `hdmv_pgs_subtitle`).
+    codec_name: String,
+    /// Exact raw non-empty language tag spelling on the stream, if present.
+    raw_language: Option<String>,
+}
+
+/// Probed embedded subtitle streams together with their grouped language metadata.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProbedSubtitleStreams {
+    /// Grouped language counts and exact raw tag spellings for `-map` construction.
+    languages: ProbedStreamLanguages,
+    /// Subtitle streams in input stream order.
+    streams: Vec<ProbedSubtitleStream>,
+}
+
 impl<'a> ConversionOptions<'a> {
     /// Create conversion command options using `Nvenc` with CUDA filtering enabled.
     #[cfg(test)]
@@ -202,20 +220,26 @@ pub fn build_conversion_command(options: &ConversionOptions<'_>) -> Result<Comma
     }
 
     command.arg("-i").arg(safe_ffmpeg_path(options.input));
-    if options.movie_mode {
+    let mut retained_subtitles = Vec::new();
+    let probed_subtitles = if options.movie_mode {
         for subtitle_file in options.subtitle_files {
             command.arg("-i").arg(safe_ffmpeg_path(&subtitle_file.path));
         }
         let audio_languages = probe_probed_stream_languages(options.input, "a")?;
-        let subtitle_languages = probe_probed_stream_languages(options.input, "s")?;
-        add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
+        let subtitle_streams = probe_probed_subtitle_streams(options.input)?;
+        add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_streams.languages);
         add_external_subtitle_maps(
             &mut command,
             options.subtitle_files,
-            selected_subtitle_count(&subtitle_languages.counts),
+            selected_subtitle_count(&subtitle_streams.languages.counts),
         );
+        Some(subtitle_streams)
     } else {
         command.args(["-map", "0:V:0", "-map", "0:a?", "-sn"]);
+        None
+    };
+    if let Some(ref subtitle_streams) = probed_subtitles {
+        retained_subtitles = retained_subtitle_streams_in_output_order(subtitle_streams);
     }
 
     match options.encoder {
@@ -258,6 +282,7 @@ pub fn build_conversion_command(options: &ConversionOptions<'_>) -> Result<Comma
 
     if options.movie_mode {
         add_movie_mode_passthrough_codecs(&mut command);
+        add_matroska_subtitle_codec_overrides(&mut command, options.output, &retained_subtitles);
     } else if options.copy_audio {
         command.args(["-c:a", "copy"]);
     } else {
@@ -298,14 +323,16 @@ pub(crate) fn build_movie_mux_command(
     }
 
     let audio_languages = probe_probed_stream_languages(input, "a")?;
-    let subtitle_languages = probe_probed_stream_languages(input, "s")?;
-    add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_languages);
+    let subtitle_streams = probe_probed_subtitle_streams(input)?;
+    let retained_subtitles = retained_subtitle_streams_in_output_order(&subtitle_streams);
+    add_movie_mode_stream_maps(&mut command, &audio_languages, &subtitle_streams.languages);
     add_external_subtitle_maps(
         &mut command,
         subtitle_files,
-        selected_subtitle_count(&subtitle_languages.counts),
+        selected_subtitle_count(&subtitle_streams.languages.counts),
     );
     command.args(["-c", "copy"]);
+    add_matroska_subtitle_codec_overrides(&mut command, output, &retained_subtitles);
     if transcode_audio {
         command.args(["-c:a", "aac", "-b:a", "128k"]);
     }
@@ -758,6 +785,65 @@ fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTree
     Ok(probe_probed_stream_languages(input, stream_type)?.counts)
 }
 
+/// Probe embedded subtitle codecs and language tags in input stream order.
+fn probe_probed_subtitle_streams(input: &Path) -> Result<ProbedSubtitleStreams> {
+    let input_path = ffmpeg_input_path(input);
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=index,codec_name:stream_tags=language",
+            "-of",
+            "csv=p=0",
+            "-i",
+        ])
+        .arg(&input_path)
+        .output()
+        .context("Failed to execute ffprobe")?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        anyhow::bail!("ffprobe failed while probing subtitle streams: {}", stderr.trim());
+    }
+
+    Ok(parse_probed_subtitle_streams(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Parse `index,codec_name,language` lines from ffprobe into ordered subtitle streams and grouped languages.
+fn parse_probed_subtitle_streams(stdout: &str) -> ProbedSubtitleStreams {
+    let mut probed = ProbedSubtitleStreams::default();
+    for line in stdout.lines().map(str::trim) {
+        let mut fields = line.splitn(3, ',');
+        let index = fields.next().unwrap_or_default();
+        if index.trim().parse::<usize>().is_err() {
+            continue;
+        }
+        let codec_name = fields.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let raw_language = fields.next().unwrap_or_default().trim();
+        let canonical = normalized_language_tag(raw_language);
+        *probed.languages.counts.entry(canonical.clone()).or_default() += 1;
+        let raw_language = if raw_language.is_empty() {
+            None
+        } else {
+            probed
+                .languages
+                .raw_tags
+                .entry(canonical)
+                .or_default()
+                .insert(raw_language.to_owned());
+            Some(raw_language.to_owned())
+        };
+        probed.streams.push(ProbedSubtitleStream {
+            codec_name,
+            raw_language,
+        });
+    }
+    probed
+}
+
 /// Parse `index,language` lines from ffprobe into canonical counts and exact raw tag spellings.
 fn parse_probed_stream_languages(stdout: &str) -> ProbedStreamLanguages {
     let mut probed = ProbedStreamLanguages::default();
@@ -906,6 +992,42 @@ fn add_movie_mode_stream_maps(
 /// Configure movie-mode audio and subtitle streams for passthrough.
 fn add_movie_mode_passthrough_codecs(command: &mut Command) {
     command.args(["-c:a", "copy", "-c:s", "copy"]);
+}
+
+/// Return retained embedded subtitle streams in the exact output order produced by movie-mode `-map` arguments.
+fn retained_subtitle_streams_in_output_order(probed: &ProbedSubtitleStreams) -> Vec<&ProbedSubtitleStream> {
+    let mut retained = Vec::new();
+    for &language in MOVIE_SUBTITLE_LANGUAGES {
+        if let Some(raw_tags) = probed.languages.raw_tags.get(language) {
+            for raw_tag in raw_tags {
+                for stream in &probed.streams {
+                    if stream.raw_language.as_deref() == Some(raw_tag.as_str()) {
+                        retained.push(stream);
+                    }
+                }
+            }
+        }
+    }
+    retained
+}
+
+/// Transcode retained embedded subtitle streams whose codec Matroska cannot copy.
+///
+/// Only incompatible text streams such as MP4 `mov_text` are transcoded to `srt` by output subtitle index,
+/// leaving compatible embedded text or image subtitles and external sidecars stream-copied.
+fn add_matroska_subtitle_codec_overrides(
+    command: &mut Command,
+    output: &Path,
+    retained_subtitles: &[&ProbedSubtitleStream],
+) {
+    if cli_tools_common::path_to_file_extension_string(output) != "mkv" {
+        return;
+    }
+    for (output_index, stream) in retained_subtitles.iter().enumerate() {
+        if matches!(stream.codec_name.as_str(), "mov_text" | "tx3g") {
+            command.arg(format!("-c:s:{output_index}")).arg("srt");
+        }
+    }
 }
 
 /// Count retained embedded subtitle tracks to locate the first sidecar output stream.
@@ -1735,5 +1857,114 @@ mod test_ffmpeg_input_path {
             ffmpeg_input_path(Path::new("/abs/movie.mkv")),
             PathBuf::from("/abs/movie.mkv")
         );
+    }
+}
+
+#[cfg(test)]
+mod test_matroska_mov_text_mux {
+    use super::test_helpers::{command_args, has_arg_pair};
+    use super::*;
+
+    #[test]
+    fn transcodes_only_retained_mov_text_indices_for_mkv_and_keeps_other_codecs_copied() {
+        let probed = parse_probed_subtitle_streams(concat!(
+            "2,subrip,spa\n",
+            "3,mov_text,fin\n",
+            "4,ass,eng\n",
+            "5,mov_text,ENG\n",
+            "6,hdmv_pgs_subtitle,eng\n",
+        ));
+        let retained = retained_subtitle_streams_in_output_order(&probed);
+        // Output order: ENG (mov_text -> 0), eng (ass -> 1, pgs -> 2), fin (mov_text -> 3).
+        assert_eq!(retained.len(), 4);
+        assert_eq!(retained[0].codec_name, "mov_text");
+        assert_eq!(retained[1].codec_name, "ass");
+        assert_eq!(retained[2].codec_name, "hdmv_pgs_subtitle");
+        assert_eq!(retained[3].codec_name, "mov_text");
+
+        let mut mkv_command = Command::new("ffmpeg");
+        mkv_command.args(["-c", "copy"]);
+        add_matroska_subtitle_codec_overrides(&mut mkv_command, Path::new("movie.mkv"), &retained);
+        let mkv_args = command_args(&mkv_command);
+        assert!(has_arg_pair(&mkv_args, "-c:s:0", "srt"));
+        assert!(!mkv_args.iter().any(|arg| arg == "-c:s:1"));
+        assert!(!mkv_args.iter().any(|arg| arg == "-c:s:2"));
+        assert!(has_arg_pair(&mkv_args, "-c:s:3", "srt"));
+
+        let mut mp4_command = Command::new("ffmpeg");
+        mp4_command.args(["-c", "copy"]);
+        add_matroska_subtitle_codec_overrides(&mut mp4_command, Path::new("movie.mp4"), &retained);
+        assert_eq!(command_args(&mp4_command), ["-c", "copy"]);
+    }
+
+    #[test]
+    fn muxes_hevc_mp4_with_mov_text_and_external_srt_into_mkv() {
+        if !cli_tools_common::command_exists("ffmpeg") || !cli_tools_common::command_exists("ffprobe") {
+            return;
+        }
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let embedded_srt = temp_dir.path().join("embedded.srt");
+        let external_srt = temp_dir.path().join("movie.English.srt");
+        let input_mp4 = temp_dir.path().join("movie.x265.mp4");
+        let output_mkv = temp_dir.path().join("movie.x265.mkv");
+
+        std::fs::write(&embedded_srt, "1\n00:00:00,000 --> 00:00:01,000\nEmbedded\n").unwrap();
+        std::fs::write(&external_srt, "1\n00:00:00,000 --> 00:00:01,000\nExternal\n").unwrap();
+
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=128x128:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=1",
+                "-i",
+            ])
+            .arg(&embedded_srt)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:s:0",
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hvc1",
+                "-c:a",
+                "aac",
+                "-c:s",
+                "mov_text",
+                "-metadata:s:s:0",
+                "language=eng",
+            ])
+            .arg(&input_mp4)
+            .status()
+            .expect("generate sample mp4");
+        assert!(status.success(), "ffmpeg should generate sample hevc mp4 with mov_text");
+
+        let sidecars = [SubtitleFile::new(&external_srt, None)];
+        let input_info = probe_video_info(&input_mp4).expect("probe input mp4");
+        let mut mux_command =
+            build_subtitle_mux_command(&input_mp4, &output_mkv, &sidecars).expect("build subtitle mux command");
+        let output = mux_command.output().expect("run subtitle mux");
+        assert!(
+            output.status.success(),
+            "muxing mov_text MP4 with external SRT into MKV failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        validate_mux_output(&input_mp4, &output_mkv, &input_info).expect("validate mux output");
+        validate_movie_subtitles(&input_mp4, &output_mkv, &sidecars).expect("validate movie subtitles");
+        let subtitle_counts = probe_stream_language_counts(&output_mkv, "s").expect("probe mkv subtitles");
+        assert_eq!(subtitle_counts.get("eng"), Some(&2));
     }
 }
