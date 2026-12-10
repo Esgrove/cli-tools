@@ -826,6 +826,20 @@ mod test_detectors {
         assert_eq!(discovery.targets, [] as [CleanTarget; 0]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn skips_a_target_directory_that_is_a_junction() {
+        let tree = TempTree::new();
+        tree.file_with("real/out", "data");
+        tree.file_with("proj/Cargo.toml", "[package]\nname = 'proj'\n");
+        cli_tools_common::test_support::create_junction(&tree.join("real"), &tree.join("proj/target"));
+
+        let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
+        let discovery = discover_targets_with_env(&options, tree.path(), "windows", &PlatformEnv::default()).unwrap();
+
+        assert_eq!(discovery.targets, [] as [CleanTarget; 0]);
+    }
+
     #[test]
     fn explicit_paths_do_not_include_cwd_repo_custom_paths_or_redirected_targets() {
         let tree = TempTree::new();
