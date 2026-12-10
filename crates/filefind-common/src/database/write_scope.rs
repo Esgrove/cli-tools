@@ -497,25 +497,52 @@ impl DatabaseWriteSession {
         let mut to_remove = Vec::new();
         let mut counts = SimultaneousMoveCounts::default();
 
-        for (item, indexed_volume) in moves.iter().zip(indexed_volumes) {
+        // Snapshot source presence up front so chain continuations know
+        // when their predecessor was already observed
+        // (leaving the intermediate path already populated with the moved file).
+        let mut source_rows = Vec::with_capacity(moves.len());
+        let mut unreplenished_destinations = HashSet::new();
+        for item in moves {
             if item.new_path.as_deref() == Some(item.old_path.as_str()) {
+                source_rows.push(None);
                 continue;
             }
             let source_row = self.get_stored_file(&item.old_path)?;
-            if let Some(ref dest) = item.new_path
-                && let Some(dest_row) = self.get_stored_file(dest)?
+            if source_row.is_none()
+                && let Some(ref dest) = item.new_path
             {
-                to_remove.push((dest.clone(), dest_row));
+                unreplenished_destinations.insert(dest.as_str());
             }
+            source_rows.push(source_row);
+        }
 
+        for ((item, indexed_volume), source_row) in moves.iter().zip(indexed_volumes).zip(source_rows) {
+            if item.new_path.as_deref() == Some(item.old_path.as_str()) {
+                continue;
+            }
             let Some(stored) = source_row else {
                 counts.not_indexed += 1;
                 continue;
             };
-            to_remove.push((item.old_path.clone(), stored.clone()));
+
+            let dest_row = if let Some(ref dest) = item.new_path {
+                self.get_stored_file(dest)?
+            } else {
+                None
+            };
+            if let Some(ref existing_dest) = dest_row {
+                let already_observed_by_mft = item.mft_reference.is_some()
+                    && existing_dest.mft_reference == item.mft_reference
+                    && stored.mft_reference != item.mft_reference;
+                let already_observed_chain_step = unreplenished_destinations.contains(item.old_path.as_str());
+                if already_observed_by_mft || already_observed_chain_step {
+                    counts.not_indexed += 1;
+                    continue;
+                }
+            }
 
             let target_volume_id = if let Some(ref dest) = item.new_path {
-                let existing_dest_volume = self.get_stored_file(dest)?.map(|entry| entry.volume_id);
+                let existing_dest_volume = dest_row.as_ref().map(|entry| entry.volume_id);
                 let Some(volume_id) = existing_dest_volume.or(indexed_volume) else {
                     anyhow::bail!("Destination volume is not indexed: {dest}");
                 };
@@ -524,7 +551,15 @@ impl DatabaseWriteSession {
                 None
             };
 
+            if let (Some(dest), Some(existing_dest)) = (&item.new_path, dest_row) {
+                to_remove.push((dest.clone(), existing_dest));
+            }
+            to_remove.push((item.old_path.clone(), stored.clone()));
             snapshots.push((stored, item, target_volume_id));
+        }
+
+        if to_remove.is_empty() && snapshots.is_empty() {
+            return Ok(counts);
         }
 
         self.remove_collected_entries(&to_remove)?;

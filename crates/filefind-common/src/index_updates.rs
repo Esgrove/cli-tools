@@ -254,6 +254,14 @@ impl IndexUpdater {
                 (None, None)
             };
 
+            if mft_reference.is_none()
+                && let Some(ref dest) = new_path
+                && simultaneous_move_already_observed_on_disk(session, &resolved_from, from, dest, to)
+            {
+                report.not_indexed += 1;
+                continue;
+            }
+
             resolved_moves.push(crate::SimultaneousFileMove {
                 old_path: resolved_from,
                 new_path,
@@ -266,7 +274,7 @@ impl IndexUpdater {
             Ok(counts) => {
                 report.moved = counts.moved;
                 report.removed = counts.removed;
-                report.not_indexed = counts.not_indexed;
+                report.not_indexed += counts.not_indexed;
             }
             Err(error) => report.errors.push(format!("{error:#}")),
         }
@@ -528,6 +536,51 @@ pub(crate) fn absolute_path_string(path: &Path) -> Result<String> {
     let absolute: PathBuf = std::path::absolute(path)
         .with_context(|| format!("Failed to resolve the absolute path of {}", path.display()))?;
     Ok(path_to_utf8(&absolute)?.to_string())
+}
+
+/// Return whether both `old_path` and `new_path` already match the final files on disk
+/// while differing from the pre-move assignment,
+/// proving the daemon already observed a non-NTFS swap or chain step.
+fn simultaneous_move_already_observed_on_disk(
+    session: &DatabaseWriteSession,
+    old_key: &str,
+    old_disk_path: &Path,
+    new_key: &str,
+    new_disk_path: &Path,
+) -> bool {
+    let Ok(Some(old_row)) = session.get_file_by_path(old_key) else {
+        return false;
+    };
+    let Ok(Some(new_row)) = session.get_file_by_path(new_key) else {
+        return false;
+    };
+    stored_row_matches_disk(&old_row, old_disk_path) == Some(true)
+        && stored_row_matches_disk(&new_row, new_disk_path) == Some(true)
+        && stored_row_matches_disk(&old_row, new_disk_path) == Some(false)
+}
+
+/// Compare an indexed [`FileEntry`]'s size and optional modification timestamp against `path` on disk.
+fn stored_row_matches_disk(row: &crate::types::FileEntry, path: &Path) -> Option<bool> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return Some(false);
+    }
+    if row.size != meta.len() {
+        return Some(false);
+    }
+    if let Some(expected_mtime) = row.modified_time {
+        let expected_secs = expected_mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        let disk_secs = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if expected_secs != disk_secs {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Apply `changes` to the index named by `config` and return the warnings to show.
