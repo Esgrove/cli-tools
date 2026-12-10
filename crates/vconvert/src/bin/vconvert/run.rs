@@ -20,12 +20,17 @@ use crate::reporter::{Reporter, SharedPathChanges};
 ///
 /// Setting the abort flag stops a conversion run after the current file.
 /// Completed renames and removals are recorded in `path_changes` until they are applied to the filefind index.
+/// Mutating database maintenance commands (`--clear-db`, `--clean-cache`, and `--migrate-db`) are rejected
+/// before opening a writable database whenever preview mode (`--print` or `dryrun = true`) is active.
 ///
 /// # Errors
 /// Returns an error if database operations, tool checks, scanning, or video processing fail.
 pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathChanges) -> Result<()> {
     match config.database_mode {
-        Some(DatabaseMode::Clear) => Database::open_default().and_then(|database| clear_database(&database)),
+        Some(DatabaseMode::Clear) => {
+            reject_mutating_db_mode_in_preview(config, "--clear-db")?;
+            Database::open_default().and_then(|database| clear_database(&database))
+        }
         Some(DatabaseMode::Show) => {
             if let Some(pending) = Database::pending_migration()? {
                 bail!("{}", pending.format_message("vconvert", "vconvert --migrate-db"));
@@ -41,9 +46,13 @@ pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathCh
             list_extensions(database.as_ref(), config.verbose)
         }
         Some(DatabaseMode::CleanScanCache) => {
+            reject_mutating_db_mode_in_preview(config, "--clean-cache")?;
             Database::open_default().and_then(|mut database| clean_scan_cache(&mut database, config.verbose))
         }
-        Some(DatabaseMode::Migrate) => Database::open_default().and_then(|database| migrate_database(&database)),
+        Some(DatabaseMode::Migrate) => {
+            reject_mutating_db_mode_in_preview(config, "--migrate-db")?;
+            Database::open_default().and_then(|database| migrate_database(&database))
+        }
         Some(DatabaseMode::Process) => {
             if config.options.dry_run
                 && let Some(pending) = Database::pending_migration()?
@@ -60,6 +69,17 @@ pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathCh
             run_scan(config, logger, abort_flag, path_changes)
         }
     }
+}
+
+/// Refuse mutating database maintenance commands when preview mode is active via `--print` or config `dryrun`.
+fn reject_mutating_db_mode_in_preview(config: &Config, flag: &str) -> Result<()> {
+    if config.options.dry_run {
+        bail!(
+            "Cannot run {flag} in preview mode (--print or dryrun = true in config); \
+             disable preview mode to modify the database"
+        );
+    }
+    Ok(())
 }
 
 /// Stop before any work when a media tool the run needs is not on `PATH`.

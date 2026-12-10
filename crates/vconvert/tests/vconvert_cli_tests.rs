@@ -878,3 +878,104 @@ fn show_db_and_list_extensions_report_pending_migration_and_migrate_db_runs_with
     let show_stdout = String::from_utf8_lossy(&show_after.stdout);
     assert!(show_stdout.contains("pending.mkv"), "{show_stdout}");
 }
+
+#[test]
+fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
+    let temp = TempDir::new().unwrap();
+    let redb_path = temp.path().join("cli-tools.redb");
+    let config_path = temp.path().join("cli-tools.toml");
+    fs::write(&config_path, "[video_convert]\ndryrun = true\n").unwrap();
+
+    // 1. Absent database: preview mutating commands must fail without creating cli-tools.redb.
+    for flag in ["--clear-db", "--clean-cache", "--migrate-db"] {
+        let cli_preview = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+            .args(["--print", flag])
+            .env("CLI_TOOLS_CONFIG", "")
+            .env("CLI_TOOLS_DB", &redb_path)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("vconvert should run");
+        assert!(
+            !cli_preview.status.success(),
+            "vconvert --print {flag} must fail in preview mode"
+        );
+        assert!(
+            !redb_path.exists(),
+            "vconvert --print {flag} must not create cli-tools.redb"
+        );
+
+        let config_preview = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+            .arg(flag)
+            .env("CLI_TOOLS_CONFIG", &config_path)
+            .env("CLI_TOOLS_DB", &redb_path)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("vconvert should run");
+        assert!(
+            !config_preview.status.success(),
+            "vconvert {flag} with config dryrun=true must fail"
+        );
+        assert!(
+            !redb_path.exists(),
+            "vconvert {flag} with config dryrun=true must not create cli-tools.redb"
+        );
+    }
+
+    // 2. Seeded database: pending row and stale scan cache entry must survive preview calls,
+    // while read-only display modes still succeed under --print.
+    let db = cli_tools_vconvert::Database::open_at(&redb_path).unwrap();
+    let missing_file = temp.path().join("missing.mkv");
+    fs::write(&missing_file, b"seed").unwrap();
+    let sample_info = cli_tools_vconvert::VideoInfo {
+        codec: "h264".to_string(),
+        bitrate_kbps: 9000,
+        size_bytes: 5000,
+        duration: 120.0,
+        width: 1920,
+        height: 1080,
+        frames_per_second: 24.0,
+        bit_depth: 8,
+        warning: None,
+    };
+    db.upsert_pending_file(
+        &missing_file,
+        "mkv",
+        &sample_info,
+        cli_tools_vconvert::PendingAction::Convert,
+    )
+    .unwrap();
+    db.upsert_scanned_file(&missing_file, &sample_info).unwrap();
+    fs::remove_file(&missing_file).unwrap();
+    drop(db);
+
+    for flag in ["--clear-db", "--clean-cache", "--migrate-db"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+            .args(["--print", flag])
+            .env("CLI_TOOLS_CONFIG", "")
+            .env("CLI_TOOLS_DB", &redb_path)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("vconvert should run");
+        assert!(!output.status.success(), "vconvert --print {flag} must fail");
+    }
+
+    let db = cli_tools_vconvert::Database::open_at(&redb_path).unwrap();
+    assert_eq!(db.get_stats().unwrap().total_files, 1, "pending row must survive");
+    assert_eq!(db.scanned_file_count().unwrap(), 1, "stale scan cache row must survive");
+    drop(db);
+
+    for readonly_flag in ["--show-db", "--list-extensions"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+            .args(["--print", readonly_flag])
+            .env("CLI_TOOLS_CONFIG", "")
+            .env("CLI_TOOLS_DB", &redb_path)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("vconvert readonly mode should run");
+        assert!(
+            output.status.success(),
+            "vconvert --print {readonly_flag} should still succeed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
