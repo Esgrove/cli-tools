@@ -2835,6 +2835,8 @@ mod test_ipc_queries {
         let _receiver =
             spawn_ipc_server_with_path(Arc::clone(&state), Arc::clone(&shutdown), Some(pipe_path.clone())).unwrap();
 
+        #[cfg(windows)]
+        let wake_pipe_path = pipe_path.clone();
         let client = IpcClient::new().with_pipe_path(pipe_path);
 
         let search_results = client
@@ -2896,7 +2898,7 @@ mod test_ipc_queries {
         shutdown.store(true, Ordering::Relaxed);
         #[cfg(windows)]
         {
-            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe_path);
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&wake_pipe_path);
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
@@ -2910,6 +2912,8 @@ mod test_ipc_queries {
         let mut receiver =
             spawn_ipc_server_with_path(Arc::clone(&state), Arc::clone(&shutdown), Some(pipe_path.clone())).unwrap();
 
+        #[cfg(windows)]
+        let wake_pipe_path = pipe_path.clone();
         let client = IpcClient::new().with_pipe_path(pipe_path);
 
         let generation = client.get_index_generation().unwrap();
@@ -2954,7 +2958,7 @@ mod test_ipc_queries {
         shutdown.store(true, Ordering::Relaxed);
         #[cfg(windows)]
         {
-            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe_path);
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&wake_pipe_path);
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }

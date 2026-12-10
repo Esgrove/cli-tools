@@ -96,7 +96,7 @@ pub(super) fn media_daemon(roots: &[&str]) -> Daemon {
     let mut config = Config::default();
     config.daemon.paths = roots.iter().map(|root| (*root).to_string()).collect();
     let mut daemon = Daemon::new(config, DaemonOptions::default());
-    daemon.database = Some(Database::open_in_memory().unwrap());
+    daemon.database = Some(Arc::new(Database::open_in_memory().unwrap()));
     daemon
 }
 
@@ -378,7 +378,10 @@ fn replay_photo_folders_moved_out_of_a_recycled_wrapper(root: &str, keep: impl F
     );
 
     let entries = indexed(&daemon);
-    assert!(indexed_below(&entries, &wrapper).is_empty());
+    assert_eq!(
+        indexed_below(&entries, &wrapper),
+        [] as [&filefind_common::FileEntry; 0]
+    );
     assert!(entries.iter().all(|entry| !entry.full_path.contains("$RECYCLE.BIN")));
     for folder in PHOTO_FOLDERS {
         let folder_tree = below(&tree, folder);
@@ -458,7 +461,10 @@ fn video_folder_moved_back_and_forth_between_folders_keeps_its_videos() {
     let folder = &replay.tree[&VIDEO_FOLDER].path;
     assert_tree_indexed(&replay.daemon, folder, &replay.videos, replay.volume_id);
     let entries = indexed(&replay.daemon);
-    assert!(indexed_below(&entries, &replay.folder_start).is_empty());
+    assert_eq!(
+        indexed_below(&entries, &replay.folder_start),
+        [] as [&filefind_common::FileEntry; 0]
+    );
     for video in &replay.videos {
         let path = format!("{folder}\\{}", video.relative_path);
         let moved = replay
@@ -644,7 +650,7 @@ fn move_photo_folder_within_share(share_root: &str) {
     assert!(!daemon.process_watcher_events(), "watcher replay requested a rescan");
 
     let entries = indexed(&daemon);
-    assert!(indexed_below(&entries, &from).is_empty());
+    assert_eq!(indexed_below(&entries, &from), [] as [&filefind_common::FileEntry; 0]);
     assert_tree_indexed(&daemon, &to, &folder_tree, share_volume);
 }
 

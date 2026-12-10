@@ -2384,7 +2384,7 @@ mod tests {
             result.already_at_destination, 2,
             "both files should match after prefix normalization"
         );
-        assert!(result.files_to_move.is_empty());
+        assert_eq!(result.files_to_move, [] as [&filefind_common::FileEntry; 0]);
     }
 
     // --- filter_files same-file fallback tests ---
