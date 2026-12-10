@@ -74,7 +74,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(FlipDateCommand::Completion(completion)) = &args.command {
         return completion.generate::<Args>(args.verbose, env!("CARGO_BIN_NAME"));
     }
-    let path = cli_tools_common::resolve_input_path(args.path.as_deref())?;
+    let path = cli_tools_common::resolve_input_path_preserving_symlink(args.path.as_deref())?;
     let config = flip_date::Config::from_args(args)?;
     let mut changes = Vec::new();
     let result = if config.directory_mode {

@@ -132,8 +132,20 @@ impl DotRename {
     /// Returns an error if directory renaming is requested but a file was given,
     /// or if file operations fail.
     pub fn run(&mut self) -> Result<()> {
-        if self.config.rename_directories && self.root.is_file() {
-            anyhow::bail!("Cannot rename directories when a file was given as input path");
+        let root_is_symlink = fs::symlink_metadata(&self.root).is_ok_and(|meta| meta.file_type().is_symlink());
+        if self.config.rename_directories {
+            if root_is_symlink {
+                if !self.root.is_dir() {
+                    anyhow::bail!("Cannot rename directories when a file was given as input path");
+                }
+                if self.config.recurse || !self.path_given {
+                    anyhow::bail!("Refusing to traverse symbolic link directory: {}", self.root.display());
+                }
+            } else if self.root.is_file() {
+                anyhow::bail!("Cannot rename directories when a file was given as input path");
+            }
+        } else if root_is_symlink && self.root.is_dir() {
+            anyhow::bail!("Refusing to traverse symbolic link directory: {}", self.root.display());
         }
         let (paths_to_rename, name) = if self.config.rename_directories {
             (self.gather_directories_to_rename(self.path_given), "directories")
@@ -272,7 +284,7 @@ impl DotRename {
             self.configure_prefix_suffix_from_directory()?;
         }
 
-        if self.root.is_file() {
+        if self.root.is_file() || fs::symlink_metadata(&self.root).is_ok_and(|meta| meta.file_type().is_symlink()) {
             if !self.matches_filters(&self.root) {
                 return Ok(Vec::new());
             }
@@ -656,7 +668,8 @@ impl DotRename {
             }
             Ok(outcome) => {
                 if matches!(outcome, RenameOutcome::Renamed | RenameOutcome::CaseRenamed) {
-                    self.record_change(if new_path.is_dir() {
+                    let is_real_directory = fs::symlink_metadata(new_path).is_ok_and(|meta| meta.file_type().is_dir());
+                    self.record_change(if is_real_directory {
                         PathChange::moved_directory(path, new_path)
                     } else {
                         PathChange::moved_file(path, new_path)
@@ -680,7 +693,9 @@ impl DotRename {
 
     /// Get the full path with formatted filename and extension.
     fn formatted_filepath(&self, path: &Path) -> Result<PathBuf> {
-        if !path.is_file() {
+        let is_file_or_non_dir_symlink = path.is_file()
+            || (!path.is_dir() && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()));
+        if !is_file_or_non_dir_symlink {
             anyhow::bail!("Path is not a file")
         }
 

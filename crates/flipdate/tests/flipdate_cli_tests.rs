@@ -417,3 +417,54 @@ fn draining_flipdate_swap_after_daemon_already_observed_it_preserves_swapped_met
         11
     );
 }
+
+#[test]
+fn explicit_symlink_operand_renames_the_link_and_never_traverses_directory_symlink() {
+    let tree = TempTree::new();
+    let referent = tree.file_with("outside/12.05.2023.jpg", "real photo");
+    let Some(file_link) = tree.try_symlink("outside/12.05.2023.jpg", "links/05.12.2023.jpg") else {
+        return;
+    };
+    let db_path = tree.join("home/filefind.db");
+    let index = IndexFixture::create(&db_path, tree.path(), &[referent, file_link.clone()]);
+
+    let output = run_flipdate(&tree, &["links/05.12.2023.jpg"]);
+    assert!(output.status.success(), "{output:?}");
+
+    assert_eq!(tree.read("outside/12.05.2023.jpg"), "real photo");
+    assert!(!tree.exists("outside/2023.05.12.jpg"));
+    assert!(std::fs::symlink_metadata(&file_link).is_err());
+    let renamed_link = tree.join("links/2023.12.05.jpg");
+    assert!(
+        std::fs::symlink_metadata(&renamed_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(tree.read("links/2023.12.05.jpg"), "real photo");
+
+    let indexed = index.indexed_paths();
+    assert!(indexed.iter().any(|path| path == "links/2023.12.05.jpg"), "{indexed:?}");
+    assert!(
+        indexed.iter().any(|path| path == "outside/12.05.2023.jpg"),
+        "{indexed:?}"
+    );
+    assert!(
+        !indexed.iter().any(|path| path == "links/05.12.2023.jpg"),
+        "{indexed:?}"
+    );
+
+    // Directory symlink must never be traversed into its target in file mode or directory mode.
+    tree.file_with("target_dir/05.12.2023.jpg", "keep");
+    tree.dir("target_dir/12.06.2023 Trip");
+    let Some(_dir_link) = tree.try_symlink("target_dir", "links/linked_dir") else {
+        return;
+    };
+    let file_mode_rejected = run_flipdate(&tree, &["links/linked_dir", "--recurse"]);
+    assert!(!file_mode_rejected.status.success());
+    assert!(tree.exists("target_dir/05.12.2023.jpg"));
+
+    let dir_mode_rejected = run_flipdate(&tree, &["links/linked_dir", "--dir", "--recurse"]);
+    assert!(!dir_mode_rejected.status.success());
+    assert!(tree.exists("target_dir/12.06.2023 Trip"));
+}

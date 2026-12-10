@@ -202,7 +202,7 @@ impl DotsCli {
     /// Build the config and run the rename operation.
     fn run(self) -> Result<()> {
         let path_given = self.path.is_some();
-        let root = cli_tools_common::resolve_input_path(self.path.as_deref())?;
+        let root = cli_tools_common::resolve_input_path_preserving_symlink(self.path.as_deref())?;
         let config = crate::config::build_config(&self)?;
 
         let mut dots = DotRename::new(root, config, path_given);
