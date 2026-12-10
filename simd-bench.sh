@@ -79,54 +79,7 @@ fi
 PYTHON="$(command -v python3 || command -v python)"
 
 SUMMARY="target/simd-bench-$(uname -s)-$(uname -m).md"
-"$PYTHON" - > "$SUMMARY" << 'EOF'
-import json
-import pathlib
-
-root = pathlib.Path("target/criterion")
-
-
-def median(path):
-    return json.loads(path.read_text())["median"]["point_estimate"]
-
-
-def format_time(nanoseconds):
-    for unit, scale in (("ms", 1e6), ("µs", 1e3)):
-        if nanoseconds >= scale:
-            return f"{nanoseconds / scale:.2f} {unit}"
-    return f"{nanoseconds:.1f} ns"
-
-
-print("Pipeline benchmarks, median time:")
-print()
-print("| benchmark | median |")
-print("|---|---:|")
-for estimate in sorted(root.glob("**/pipeline/estimates.json")):
-    benchmark = estimate.parent.parent.relative_to(root).as_posix()
-    print(f"| {benchmark} | {format_time(median(estimate))} |")
-
-print()
-print("Kernel microbenchmarks, median of the SIMD kernel against the scalar code in the same group:")
-print()
-print("| group | input | scalar variant | scalar | simd | change |")
-print("|---|---|---|---:|---:|---:|")
-for group in sorted(root.glob("simd_*")):
-    simd_dir = group / "simd"
-    if not simd_dir.is_dir():
-        continue
-    for variant in sorted(path for path in group.iterdir() if path.is_dir() and path.name not in ("simd", "report")):
-        for scalar_estimate in sorted(variant.glob("*/kernels/estimates.json")):
-            parameter = scalar_estimate.parent.parent.name
-            simd_estimate = simd_dir / parameter / "kernels" / "estimates.json"
-            if not simd_estimate.exists():
-                continue
-            scalar_time = median(scalar_estimate)
-            simd_time = median(simd_estimate)
-            print(
-                f"| {group.name} | {parameter} | {variant.name} | {format_time(scalar_time)} | "
-                f"{format_time(simd_time)} | {(simd_time / scalar_time - 1) * 100:+.1f}% |"
-            )
-EOF
+"$PYTHON" "$REPO_ROOT/scripts/summarize_simd_bench.py" --root target/criterion > "$SUMMARY"
 
 cat "$SUMMARY"
 print_green "Summary written to $SUMMARY"
