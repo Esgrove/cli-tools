@@ -17,6 +17,9 @@ use crate::torrent::Torrent;
 /// Name of the directory used to store torrent files that have been added to qBittorrent.
 pub const DOWNLOADED_DIRECTORY_NAME: &str = "downloaded";
 
+/// Windows error code `ERROR_INVALID_FUNCTION`, the answer of a file system that does not implement a request.
+const WINDOWS_ERROR_INVALID_FUNCTION: i32 = 1;
+
 // List of known media file extensions
 const KNOWN_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "ts", "mp3", "flac", "wav", "aac", "ogg",
@@ -522,15 +525,22 @@ fn publish_archive_candidate(
 
 /// Whether a direct hard-link error should fall back to staging a copy inside the destination directory.
 fn should_stage_archive_copy(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::Unsupported
-    )
+    error.kind() == std::io::ErrorKind::CrossesDevices || hard_links_are_unsupported(error)
 }
 
 /// Whether a same-directory hard-link error indicates the destination filesystem does not support hard links.
 fn should_fallback_to_exclusive_write(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::Unsupported
+    hard_links_are_unsupported(error)
+}
+
+/// Whether a hard-link error says the file system cannot create hard links.
+///
+/// On Windows, FAT and exFAT volumes answer with `ERROR_INVALID_FUNCTION`, which has no error kind of its own.
+fn hard_links_are_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    cfg!(windows) && error.raw_os_error() == Some(WINDOWS_ERROR_INVALID_FUNCTION)
 }
 
 /// Write `bytes` into an exclusively created hidden temporary file inside `directory`.
@@ -877,6 +887,47 @@ mod test_move_torrent_to_downloaded {
         .unwrap_err();
         assert!(error.to_string().contains("Failed to move"), "{error}");
         assert_eq!(std::fs::read(&failing).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn the_hard_link_error_of_a_fat_volume_falls_back_to_a_copy_on_windows() {
+        let invalid_function = std::io::Error::from_raw_os_error(WINDOWS_ERROR_INVALID_FUNCTION);
+        assert_eq!(hard_links_are_unsupported(&invalid_function), cfg!(windows));
+        assert_eq!(should_stage_archive_copy(&invalid_function), cfg!(windows));
+        assert_eq!(should_fallback_to_exclusive_write(&invalid_function), cfg!(windows));
+
+        let unsupported = std::io::Error::from(std::io::ErrorKind::Unsupported);
+        assert!(should_stage_archive_copy(&unsupported));
+        assert!(should_fallback_to_exclusive_write(&unsupported));
+        let crosses_devices = std::io::Error::from(std::io::ErrorKind::CrossesDevices);
+        assert!(should_stage_archive_copy(&crosses_devices));
+        assert!(!should_fallback_to_exclusive_write(&crosses_devices));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!should_stage_archive_copy(&denied));
+        assert!(!should_fallback_to_exclusive_write(&denied));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn archiving_survives_a_file_system_without_hard_links() {
+        let temporary = tempfile::tempdir().unwrap();
+        let downloaded = temporary.path().join(DOWNLOADED_DIRECTORY_NAME);
+        std::fs::create_dir(&downloaded).unwrap();
+        let source = temporary.path().join("show.torrent");
+        std::fs::write(&source, b"torrent bytes").unwrap();
+
+        let outcome = archive_torrent_to_downloaded_with_linker(&source, &downloaded, |_, _| {
+            Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_INVALID_FUNCTION))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, ArchiveOutcome::Moved(downloaded.join("show.torrent")));
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(downloaded.join("show.torrent")).unwrap(),
+            b"torrent bytes"
+        );
+        assert_eq!(std::fs::read_dir(&downloaded).unwrap().count(), 1);
     }
 
     #[test]
@@ -1744,5 +1795,95 @@ mod test_utils_mutation_gaps {
         let mut chars = "payload\\still\x1bxstill\x1b\\after".chars();
         skip_string_sequence(&mut chars);
         assert_eq!(chars.as_str(), "after");
+    }
+}
+
+/// Tests on a FAT or exFAT volume, which has no hard links.
+///
+/// They run when the `CLI_TOOLS_TEST_FAT_VOLUME` environment variable names the root of such a volume,
+/// for example "E:\", and pass without doing anything when it is not set.
+/// Each test works inside a uniquely named directory that it creates on the volume and removes again.
+#[cfg(test)]
+#[cfg(windows)]
+mod test_fat_volume_archive {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Create a uniquely named scratch directory on the configured volume, removed when dropped.
+    fn fat_scratch_directory() -> Option<TempDir> {
+        let root = std::env::var_os("CLI_TOOLS_TEST_FAT_VOLUME")?;
+        if root.is_empty() {
+            return None;
+        }
+        Some(
+            tempfile::Builder::new()
+                .prefix("cli-tools-fat-test-")
+                .tempdir_in(root)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn hard_link_errors_on_the_volume_fall_back_to_a_copy() {
+        let Some(scratch) = fat_scratch_directory() else {
+            return;
+        };
+        let inside = scratch.path().join("inside.torrent");
+        std::fs::write(&inside, b"torrent bytes").unwrap();
+        let same_volume_error = std::fs::hard_link(&inside, scratch.path().join("link.torrent")).unwrap_err();
+        assert!(
+            should_fallback_to_exclusive_write(&same_volume_error),
+            "{same_volume_error:?}"
+        );
+
+        let temporary = tempfile::tempdir().unwrap();
+        let outside = temporary.path().join("outside.torrent");
+        std::fs::write(&outside, b"torrent bytes").unwrap();
+        let other_volume_error = std::fs::hard_link(&outside, scratch.path().join("other.torrent")).unwrap_err();
+        assert!(should_stage_archive_copy(&other_volume_error), "{other_volume_error:?}");
+    }
+
+    #[test]
+    fn archiving_from_another_volume_copies_the_torrent() {
+        let Some(scratch) = fat_scratch_directory() else {
+            return;
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("show.torrent");
+        std::fs::write(&source, b"torrent bytes").unwrap();
+        let downloaded = scratch.path().join(DOWNLOADED_DIRECTORY_NAME);
+        std::fs::create_dir(&downloaded).unwrap();
+
+        let outcome = archive_torrent_to_downloaded(&source, &downloaded).unwrap();
+
+        assert_eq!(outcome, ArchiveOutcome::Moved(downloaded.join("show.torrent")));
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(downloaded.join("show.torrent")).unwrap(),
+            b"torrent bytes"
+        );
+        assert_eq!(std::fs::read_dir(&downloaded).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn archiving_inside_the_volume_copies_the_torrent() {
+        let Some(scratch) = fat_scratch_directory() else {
+            return;
+        };
+        let source = scratch.path().join("show.torrent");
+        std::fs::write(&source, b"torrent bytes").unwrap();
+        let downloaded = scratch.path().join(DOWNLOADED_DIRECTORY_NAME);
+        std::fs::create_dir(&downloaded).unwrap();
+
+        let outcome = archive_torrent_to_downloaded(&source, &downloaded).unwrap();
+
+        assert_eq!(outcome, ArchiveOutcome::Moved(downloaded.join("show.torrent")));
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(downloaded.join("show.torrent")).unwrap(),
+            b"torrent bytes"
+        );
+        assert_eq!(std::fs::read_dir(&downloaded).unwrap().count(), 1);
     }
 }
