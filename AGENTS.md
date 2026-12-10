@@ -36,6 +36,9 @@ Edit only the canonical files in `.agents/` and `AGENTS.md`.
 - `/code-review [all|<crate>] [changes|base=<ref>] [focus]` reviews current project code without editing.
 - `/guidelines-review [all|<crate>] [changes|path] [check-only]` applies small,
   behavior-preserving organization and style fixes.
+- `/optimize-performance [all|<crate>] [changes|path] [check-only] [focus]` profiles hot paths,
+  evaluates algorithmic, allocation, `Cow`, and `fearless_simd` opportunities,
+  and applies benchmark-backed performance and code-quality improvements.
 - `/plan-workflow [goal or plan to adjust]` creates
   or adjusts an implementation plan with commit, test, guideline, and verification steps.
 - `/update-deps [dependency|all] [version] [check-only]` updates dependencies
@@ -57,6 +60,8 @@ cargo clippy --workspace --all-targets -- -Dwarnings
 cargo test --workspace
 ```
 
+Keep Python helpers in standalone `.py` files (for example under `scripts/`),
+never as inline Python inside shell scripts, so ruff and ty check them automatically.
 After changing the Python scripts, run the ruff and ty versions locked in `uv.lock` from the repository root:
 
 ```shell
@@ -144,8 +149,17 @@ cargo run --bin xtask -- mutants
 # Build with debug symbols for a profiler, since the release profile carries none
 cargo build --profile profiling --bin <name>
 
-# Profile on macOS with the Time Profiler, then demangle the Rust symbols with: xcrun llvm-cxxfilt
+# Capture a CPU profile and print a text hotspot summary (prefers samply, falls back to xctrace on macOS)
+./profile.sh -i 5 -f <name> -- [args]
+
+# Profile on macOS with the Time Profiler directly, then demangle Rust symbols with: xcrun llvm-cxxfilt
 xctrace record --template 'Time Profiler' --output target/<name>.trace --launch -- target/profiling/<name> [args]
+
+# Compare end-to-end CLI runtime with hyperfine (isolate user config and indexes)
+hyperfine --warmup 3 --min-runs 10 'target/bench-before/<name> [args]' 'target/release/<name> [args]'
+
+# Inspect generated NEON or AVX2 assembly for a single function with cargo-show-asm
+cargo asm -p cli-tools-common --lib <symbol_filter>
 
 # Run all benchmarks
 cargo bench
@@ -179,8 +193,9 @@ cargo bench --workspace --bench '*' -- --baseline before
 
 ### Required tools
 
-Update the Rust toolchains and install the cargo tools, the nightly toolchain, slb, the git hooks,
-and on macOS the missing Homebrew tools such as jq, shfmt, and shellcheck with:
+Update the Rust toolchains and install the cargo tools (including `cargo-show-asm` and `samply` on macOS),
+the nightly toolchain, slb, the git hooks, and on macOS the missing Homebrew tools such as `hyperfine`, `jq`, `shfmt`,
+and `shellcheck` with:
 
 ```shell
 ./setup-dev.sh
