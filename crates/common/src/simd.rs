@@ -966,4 +966,27 @@ mod test_byte_set_duplicates {
         }
         assert!(!DUPLICATED.contains(b'B'));
     }
+
+    #[test]
+    fn byte_bitmap_matches_positions_across_word_boundaries() {
+        const SET: ByteSet = ByteSet::new(b".x");
+        for length in [65_usize, 79, 129, 135, 199] {
+            let mut bytes = vec![b'a'; length];
+            let mut expected = Vec::new();
+            for index in [0, 15, 16, 48, 63, 64, 65, 127, 128, 130, 191, 192, 195] {
+                if index < length {
+                    bytes[index] = if index % 2 == 0 { b'.' } else { b'x' };
+                    expected.push(index);
+                }
+            }
+            let bitmap = ByteBitmap::new(&bytes, &SET);
+            let mut found = Vec::new();
+            let mut cursor = 0;
+            while let Some(pos) = bitmap.next_from(cursor) {
+                found.push(pos);
+                cursor = pos + 1;
+            }
+            assert_eq!(found, expected, "mismatch for length {length}");
+        }
+    }
 }
