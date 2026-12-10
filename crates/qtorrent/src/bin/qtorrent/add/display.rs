@@ -17,6 +17,32 @@ use cli_tools_qtorrent::{TorrentInfo, TorrentListItem, find_existing_torrent};
 
 use super::QTorrent;
 
+/// Counts and per-item dispositions computed for a dry-run or offline preview batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DryrunPreview {
+    /// Number of torrents that would be submitted.
+    pub(super) to_add_count: usize,
+    /// Number of torrents skipped as existing on the server or duplicated earlier in the batch.
+    pub(super) duplicate_count: usize,
+    /// Number of torrents skipped because all files were excluded by filters.
+    pub(super) all_excluded_count: usize,
+    /// Per-item disposition in input order.
+    pub(super) statuses: Vec<PreviewItemStatus>,
+}
+
+/// Preview disposition for one torrent in a dry-run or offline batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PreviewItemStatus {
+    /// Eligible to be submitted.
+    ToAdd,
+    /// Skipped because all files were excluded by filters.
+    AllExcluded,
+    /// Skipped because the info hash already exists on qBittorrent.
+    ExistingOnServer(String),
+    /// Skipped because an earlier eligible torrent in the same batch shares this info hash.
+    DuplicateInBatch(String),
+}
+
 impl QTorrent {
     /// Print the dry-run summary and report whether any torrent would be added.
     pub(super) fn print_dryrun_summary(
@@ -25,47 +51,46 @@ impl QTorrent {
         existing_torrents: Option<&HashMap<String, TorrentListItem>>,
     ) -> bool {
         let total = torrents.len();
-
-        let mut duplicate_count = 0;
-        let mut all_excluded_count = 0;
-        for info in torrents {
-            if info.all_files_excluded() {
-                all_excluded_count += 1;
-            } else if existing_torrents.is_some_and(|existing| find_existing_torrent(info, existing).is_some()) {
-                duplicate_count += 1;
-            }
-        }
-
-        let skipped_total = duplicate_count + all_excluded_count;
+        let preview = classify_dryrun_preview(torrents, existing_torrents);
+        let skipped_total = preview.duplicate_count + preview.all_excluded_count;
         let mode_label = if self.config.offline { "OFFLINE" } else { "DRYRUN" };
 
         if skipped_total > 0 {
             print_bold!(
-                "{mode_label} {} torrents, {} to add, {duplicate_count} skipped, excluded {all_excluded_count}:",
-                torrents.len(),
-                torrents.len() - skipped_total,
+                "{mode_label} {total} torrents, {} to add, {} skipped, excluded {}:",
+                preview.to_add_count,
+                preview.duplicate_count,
+                preview.all_excluded_count,
             );
         } else {
-            print_bold!("{mode_label} {} torrents to add:", torrents.len());
+            print_bold!("{mode_label} {total} torrents to add:");
         }
 
         if self.config.verbose {
             self.print_options();
         }
 
-        for (index, info) in torrents.iter().enumerate() {
+        for (index, (info, status)) in torrents.iter().zip(&preview.statuses).enumerate() {
             self.print_torrent_info(info, index + 1, total);
 
-            // Show if all files are excluded by filters
-            if info.all_files_excluded() {
-                println!("  {} All files excluded by filters, skipping torrent", "⊘".yellow());
-            } else if let Some(existing) = existing_torrents
-                && let Some(existing_item) = find_existing_torrent(info, existing)
-            {
-                println!("  {} Already exists as: {}", "⊘".yellow(), existing_item.name.cyan());
+            match status {
+                PreviewItemStatus::ToAdd => {}
+                PreviewItemStatus::AllExcluded => {
+                    println!("  {} All files excluded by filters, skipping torrent", "⊘".yellow());
+                }
+                PreviewItemStatus::ExistingOnServer(existing_name) => {
+                    println!("  {} Already exists as: {}", "⊘".yellow(), existing_name.cyan());
+                }
+                PreviewItemStatus::DuplicateInBatch(earlier_name) => {
+                    println!(
+                        "  {} Duplicate of earlier torrent in batch: {}",
+                        "⊘".yellow(),
+                        earlier_name.cyan()
+                    );
+                }
             }
         }
-        skipped_total < total
+        preview.to_add_count > 0
     }
 
     /// Print information about a single torrent.
@@ -351,5 +376,135 @@ impl QTorrent {
                 "    {size_str:>max_size_width$}  {cross} {dir_name}/{ellipsis} ({file_count} {files_word}) - {reason}"
             );
         }
+    }
+}
+
+/// Classify a preview batch using both initial server hashes and earlier eligible batch hashes.
+pub(super) fn classify_dryrun_preview(
+    torrents: &[TorrentInfo],
+    existing_torrents: Option<&HashMap<String, TorrentListItem>>,
+) -> DryrunPreview {
+    let mut to_add_count = 0;
+    let mut duplicate_count = 0;
+    let mut all_excluded_count = 0;
+    let mut seen_batch_hashes: HashMap<String, String> = HashMap::new();
+    let mut statuses = Vec::with_capacity(torrents.len());
+
+    for info in torrents {
+        if info.all_files_excluded() {
+            all_excluded_count += 1;
+            statuses.push(PreviewItemStatus::AllExcluded);
+            continue;
+        }
+        let info_hash = info.info_hash.to_lowercase();
+        if let Some(existing_item) = existing_torrents.and_then(|existing| find_existing_torrent(info, existing)) {
+            duplicate_count += 1;
+            statuses.push(PreviewItemStatus::ExistingOnServer(existing_item.name.clone()));
+            continue;
+        }
+        if let Some(earlier_name) = seen_batch_hashes.get(&info_hash) {
+            duplicate_count += 1;
+            statuses.push(PreviewItemStatus::DuplicateInBatch(earlier_name.clone()));
+            continue;
+        }
+        seen_batch_hashes.insert(info_hash, info.display_name().into_owned());
+        to_add_count += 1;
+        statuses.push(PreviewItemStatus::ToAdd);
+    }
+
+    DryrunPreview {
+        to_add_count,
+        duplicate_count,
+        all_excluded_count,
+        statuses,
+    }
+}
+
+#[cfg(test)]
+mod test_dryrun_preview {
+    use std::path::PathBuf;
+
+    use cli_tools_qtorrent::torrent::{File, Info, Torrent};
+
+    use super::*;
+
+    fn torrent_info(path: &str, name: &str, hash: &str, all_excluded: bool) -> TorrentInfo {
+        let mut torrent = Torrent::default();
+        torrent.info = Info {
+            name: Some(name.to_owned()),
+            files: Some(vec![File {
+                length: 1000,
+                path: vec!["file.bin".to_owned()],
+                ..Default::default()
+            }]),
+            ..Info::default()
+        };
+        TorrentInfo {
+            path: PathBuf::from(path),
+            torrent,
+            bytes: Vec::new(),
+            info_hash: hash.to_owned(),
+            original_is_multi_file: true,
+            effective_is_multi_file: false,
+            rename_to: None,
+            included_size: if all_excluded { 0 } else { 1000 },
+            excluded_indices: if all_excluded { vec![0] } else { Vec::new() },
+            single_included_file: None,
+            original_name: Some(name.to_owned()),
+            tags: None,
+        }
+    }
+
+    fn server_item(hash: &str, name: &str) -> TorrentListItem {
+        TorrentListItem {
+            hash: hash.to_owned(),
+            name: name.to_owned(),
+            added_on: 1,
+            completion_on: None,
+            progress: 0.0,
+            ratio: 0.0,
+            save_path: "/downloads".to_owned(),
+            size: 1000,
+            tags: String::new(),
+        }
+    }
+
+    #[test]
+    fn counts_same_batch_duplicates_consistently_with_server_matches_and_exclusions() {
+        let batch = vec![
+            torrent_info("first.torrent", "First", "AAAA", false),
+            torrent_info("second.torrent", "Second", "aaaa", false),
+            torrent_info("excluded.torrent", "Excluded", "BBBB", true),
+            torrent_info("eligible.torrent", "Eligible", "bbbb", false),
+            torrent_info("server.torrent", "ServerCopy", "cccc", false),
+        ];
+
+        // Offline preview (no server list): second AAAA is a batch duplicate, eligible BBBB still adds.
+        let offline = classify_dryrun_preview(&batch, None);
+        assert_eq!(offline.to_add_count, 3);
+        assert_eq!(offline.duplicate_count, 1);
+        assert_eq!(offline.all_excluded_count, 1);
+        assert_eq!(
+            offline.statuses,
+            vec![
+                PreviewItemStatus::ToAdd,
+                PreviewItemStatus::DuplicateInBatch("First".to_owned()),
+                PreviewItemStatus::AllExcluded,
+                PreviewItemStatus::ToAdd,
+                PreviewItemStatus::ToAdd,
+            ]
+        );
+
+        // Online preview with cccc already on the server.
+        let mut server = HashMap::new();
+        server.insert("cccc".to_owned(), server_item("cccc", "ExistingOnServer"));
+        let online = classify_dryrun_preview(&batch, Some(&server));
+        assert_eq!(online.to_add_count, 2);
+        assert_eq!(online.duplicate_count, 2);
+        assert_eq!(online.all_excluded_count, 1);
+        assert_eq!(
+            online.statuses[4],
+            PreviewItemStatus::ExistingOnServer("ExistingOnServer".to_owned())
+        );
     }
 }

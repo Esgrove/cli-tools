@@ -196,3 +196,66 @@ async fn dryrun_and_missing_index_do_not_modify_or_create_the_filefind_index() {
     assert_eq!(index.pending_change_count(), 0, "a dry run queues nothing");
     assert_eq!(index.indexed_paths(), vec!["torrents/Preview.torrent"]);
 }
+
+#[tokio::test]
+async fn same_batch_duplicates_produce_one_candidate_in_offline_dryrun_and_add() {
+    let tree = TempTree::new();
+    write_torrent(&tree, "Alpha");
+    let first = tree.join("torrents/Alpha.torrent");
+    let second = tree.join("torrents/Beta.torrent");
+    std::fs::copy(&first, &second).expect("copy duplicate torrent");
+    tree.dir("torrents/downloaded");
+
+    let pending_state = tree.join("home/pending-state.json");
+    let offline_output = run(&tree, &["--offline", "--yes"]).await;
+    assert!(offline_output.status.success(), "{offline_output:?}");
+    let offline_stdout = String::from_utf8_lossy(&offline_output.stdout);
+    assert!(
+        offline_stdout.contains("OFFLINE 2 torrents, 1 to add, 1 skipped, excluded 0:"),
+        "{offline_stdout}"
+    );
+    assert!(
+        offline_stdout.contains("Duplicate of earlier torrent in batch:"),
+        "{offline_stdout}"
+    );
+    assert!(!pending_state.exists());
+
+    let port = serve(vec![
+        route("/api/v2/auth/login", 200, "Ok."),
+        route("/api/v2/auth/logout", 200, ""),
+        route("/api/v2/app/version", 200, "v5.0.0"),
+        route("/api/v2/app/webapiVersion", 200, "2.11.2"),
+        route("/api/v2/torrents/info", 200, "[]"),
+        route("/api/v2/torrents/add", 200, "Ok."),
+    ])
+    .await;
+    let port_text = port.to_string();
+    let dryrun_output = run(
+        &tree,
+        &[
+            "-H",
+            "127.0.0.1",
+            "-P",
+            &port_text,
+            "-u",
+            "user",
+            "-w",
+            "password",
+            "--yes",
+            "--dryrun",
+        ],
+    )
+    .await;
+    assert!(dryrun_output.status.success(), "{dryrun_output:?}");
+    let dryrun_stdout = String::from_utf8_lossy(&dryrun_output.stdout);
+    assert!(
+        dryrun_stdout.contains("DRYRUN 2 torrents, 1 to add, 1 skipped, excluded 0:"),
+        "{dryrun_stdout}"
+    );
+
+    let add_output = run_connected(&tree, port).await;
+    assert!(add_output.status.success(), "{add_output:?}");
+    let add_stdout = String::from_utf8_lossy(&add_output.stdout);
+    assert!(add_stdout.contains("Added:    1"), "{add_stdout}");
+    assert!(add_stdout.contains("Existing: 1"), "{add_stdout}");
+}
