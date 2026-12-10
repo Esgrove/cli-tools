@@ -33,10 +33,11 @@ pub use config::{load_user_config_section, load_user_config_section_at, parse_us
 pub use diff::{color_diff, diff_lines, show_diff};
 pub use drive::{available_disk_space, is_network_path, is_read_only_filesystem, try_available_disk_space};
 pub use file_handling::{
-    CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RenameOutcome, TargetReservations,
-    check_destination_parents, copy_dir_recursive, copy_dir_recursive_exclusive, copy_file_with_times,
-    create_unique_sibling_directory, directory_is_case_sensitive, file_reference, is_case_only_change,
-    move_file_by_copy, paths_refer_to_same_entry, paths_refer_to_same_file, remove_empty_directories, safe_move_file,
+    CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RegularFileIdentity, RenameOutcome,
+    TargetReservations, check_destination_parents, copy_dir_recursive, copy_dir_recursive_exclusive,
+    copy_file_with_times, create_unique_sibling_directory, directory_is_case_sensitive, dispose_verified_regular_file,
+    dispose_verified_regular_file_with, file_reference, is_case_only_change, move_file_by_copy,
+    paths_refer_to_same_entry, paths_refer_to_same_file, remove_empty_directories, safe_move_file,
     safe_move_file_with_progress, safe_rename, stage_dir_copy, unique_sibling_path, write_atomically,
 };
 pub use formatting::{
@@ -50,7 +51,7 @@ pub use paths::{
     get_unique_path_with_reservations, get_unique_path_with_reservations_from, insert_suffix_before_extension,
     is_directory_empty, is_hidden, is_hidden_path, is_system_directory, is_system_directory_path, move_to_trash,
     resolve_input_path, resolve_input_path_str, resolve_output_path, resolve_required_input_path,
-    resolve_required_input_path_str, should_skip_entry, should_skip_path, trash_or_delete,
+    resolve_required_input_path_str, should_skip_entry, should_skip_path, trash_or_delete, trash_or_delete_file,
 };
 #[cfg(feature = "async")]
 pub use paths::{is_hidden_tokio, is_system_directory_tokio};

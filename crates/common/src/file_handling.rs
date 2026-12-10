@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::path::{Component, Path};
 
 use crate::into_nfc;
+use crate::paths::trash_or_delete_file;
 
 mod copy;
 mod identity;
@@ -38,7 +39,7 @@ pub use copy::{
     stage_dir_copy, unique_sibling_path, write_atomically,
 };
 pub use identity::{
-    directory_is_case_sensitive, file_reference, is_case_only_change, paths_refer_to_same_entry,
+    RegularFileIdentity, directory_is_case_sensitive, file_reference, is_case_only_change, paths_refer_to_same_entry,
     paths_refer_to_same_file,
 };
 pub use path_change::PathChange;
@@ -375,6 +376,36 @@ pub fn check_destination_parents(root: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Dispose of a regular file only if it still matches `expected`, using [`trash_or_delete_file`].
+///
+/// The entry is moved into an exclusively created sibling staging directory,
+/// re-verified against `expected`, and only then passed to file-only disposal.
+/// If the entry changed before staging, it is restored without overwriting any replacement at `path`.
+///
+/// # Errors
+/// Returns `InvalidInput` if `path` is not a regular file or no longer matches `expected`,
+/// or any I/O error from staging, verification, disposal, or rollback.
+pub fn dispose_verified_regular_file(path: &Path, expected: RegularFileIdentity) -> io::Result<()> {
+    dispose_verified_regular_file_with(path, expected, trash_or_delete_file)
+}
+
+/// Dispose of a regular file only if it still matches `expected`, using a caller-supplied disposer.
+///
+/// Isolates the candidate in an exclusively claimed sibling directory before invoking `dispose_fn`
+/// so a concurrent replacement at `path` can never be handed to a path-based disposer.
+/// On mismatch or disposal error, restores the staged entry without clobbering any new entry at `path`.
+///
+/// # Errors
+/// Returns `InvalidInput` if `path` is not a regular file or no longer matches `expected`,
+/// or any I/O error from staging, verification, disposal, or rollback.
+pub fn dispose_verified_regular_file_with(
+    path: &Path,
+    expected: RegularFileIdentity,
+    dispose_fn: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    dispose_verified_regular_file_with_hooks(path, expected, || {}, dispose_fn)
+}
+
 /// Remove a temporary staging file, symlink, or directory on rollback or skip.
 pub(super) fn remove_staging_path(path: &Path) {
     if let Ok(metadata) = fs::symlink_metadata(path) {
@@ -534,6 +565,88 @@ fn remove_file_or_symlink(path: &Path) -> io::Result<()> {
         return fs::remove_dir(path);
     }
     fs::remove_file(path)
+}
+
+/// Isolate `path` into a private sibling directory, re-verify `expected`, and dispose or roll back safely.
+fn dispose_verified_regular_file_with_hooks(
+    path: &Path,
+    expected: RegularFileIdentity,
+    before_stage_rename: impl FnOnce(),
+    dispose_fn: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let current = RegularFileIdentity::capture(path)?;
+    if current != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing to dispose changed file: {}", path.display()),
+        ));
+    }
+
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Path has no file name: {}", path.display()),
+        )
+    })?;
+    let staging_dir = create_unique_sibling_directory(path, "dispose-tmp")?;
+    let staged_path = staging_dir.join(file_name);
+
+    before_stage_rename();
+    if let Err(error) = fs::rename(path, &staged_path) {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(error);
+    }
+
+    if RegularFileIdentity::capture(&staged_path).ok() != Some(expected) {
+        return Err(rollback_staged_disposal(
+            &staged_path,
+            path,
+            &staging_dir,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to dispose file that changed before staging: {}",
+                    path.display()
+                ),
+            ),
+        ));
+    }
+
+    if let Err(error) = dispose_fn(&staged_path) {
+        if fs::symlink_metadata(&staged_path).is_ok() {
+            return Err(rollback_staged_disposal(&staged_path, path, &staging_dir, error));
+        }
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(error);
+    }
+
+    let _ = fs::remove_dir(&staging_dir);
+    Ok(())
+}
+
+/// Restore `staged_path` back to `original_path` without overwriting a concurrent entry.
+///
+/// Preserves `staged_path` in `staging_dir` if restoring hits a conflict and reports its location.
+fn rollback_staged_disposal(
+    staged_path: &Path,
+    original_path: &Path,
+    staging_dir: &Path,
+    original_error: io::Error,
+) -> io::Error {
+    match safe_rename(staged_path, original_path, OverwritePolicy::Error) {
+        Ok(_) => {
+            let _ = fs::remove_dir(staging_dir);
+            original_error
+        }
+        Err(restore_error) => io::Error::new(
+            original_error.kind(),
+            format!(
+                "{original_error}; could not restore to {} ({restore_error}), preserved entry at {}",
+                original_path.display(),
+                staged_path.display()
+            ),
+        ),
+    }
 }
 
 /// Rename through a unique temporary sibling of the target, for spelling only changes.
@@ -1916,5 +2029,148 @@ mod test_file_handling_mutation_gaps {
         let mut visited = HashSet::new();
         copy_symlink(&link_a, &link_b, &mut visited).unwrap();
         assert_eq!(fs::read_link(&link_b).unwrap(), PathBuf::from("target.txt"));
+    }
+}
+
+#[cfg(test)]
+mod test_verified_regular_file_disposal {
+    use std::cell::Cell;
+    use std::time::{Duration, SystemTime};
+
+    use crate::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn disposes_unchanged_regular_file_and_cleans_staging_dir() {
+        let tree = TempTree::new();
+        let file = tree.file_with("clip.mp4", "video bytes");
+        let identity = RegularFileIdentity::capture(&file).unwrap();
+
+        let disposed = Cell::new(false);
+        dispose_verified_regular_file_with(&file, identity, |staged| {
+            disposed.set(true);
+            assert_ne!(staged, file.as_path());
+            assert_eq!(fs::read_to_string(staged).unwrap(), "video bytes");
+            fs::remove_file(staged)
+        })
+        .unwrap();
+
+        assert!(disposed.get());
+        assert_eq!(tree.snapshot(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn rejects_directory_symlink_and_same_size_same_mtime_replacement() {
+        let tree = TempTree::new();
+        let path = tree.file_with("victim.mp4", "123456");
+        let fixed_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        let identity = RegularFileIdentity::capture(&path).unwrap();
+
+        // Replace with a brand-new regular file having the exact same size and modification time.
+        let replacement = tree.file_with("replacement.mp4", "654321");
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let err = dispose_verified_regular_file_with(&path, identity, |_| {
+            panic!("disposer must not run for a different file")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(tree.read("victim.mp4"), "654321");
+
+        // Replace with a populated directory.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("child.txt"), "keep").unwrap();
+        let dir_err =
+            dispose_verified_regular_file_with(&path, identity, |_| panic!("disposer must not run for a directory"))
+                .unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(path.join("child.txt")).unwrap(), "keep");
+        assert_eq!(
+            trash_or_delete_file(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Replace with a symlink.
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&path).unwrap();
+            let target = tree.file_with("real.mp4", "123456");
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let link_err =
+                dispose_verified_regular_file_with(&path, identity, |_| panic!("disposer must not run for a symlink"))
+                    .unwrap_err();
+            assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+            assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+            assert_eq!(
+                trash_or_delete_file(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_in_place_modification_of_same_inode() {
+        let tree = TempTree::new();
+        let path = tree.file_with("clip.mp4", "short");
+        let identity = RegularFileIdentity::capture(&path).unwrap();
+
+        fs::write(&path, "longer content written in place").unwrap();
+        let err = dispose_verified_regular_file_with(&path, identity, |_| {
+            panic!("disposer must not run after in-place modification")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(tree.read("clip.mp4"), "longer content written in place");
+    }
+
+    #[test]
+    fn restores_swapped_directory_caught_after_precheck_and_preserves_on_rollback_conflict() {
+        let tree = TempTree::new();
+        let path = tree.file_with("clip.mp4", "original");
+        let identity = RegularFileIdentity::capture(&path).unwrap();
+
+        // Simulate a swap occurring after the initial pre-check and right before staging rename.
+        let err = dispose_verified_regular_file_with_hooks(
+            &path,
+            identity,
+            || {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("important.txt"), "do not lose").unwrap();
+            },
+            |_| panic!("disposer must not run on staged mismatch"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&path).unwrap().is_dir());
+        assert_eq!(fs::read_to_string(path.join("important.txt")).unwrap(), "do not lose");
+
+        // Now simulate a disposer failure with a concurrent replacement occupying the original path.
+        let tree2 = TempTree::new();
+        let file2 = tree2.file_with("clip.mp4", "original");
+        let identity2 = RegularFileIdentity::capture(&file2).unwrap();
+        let err2 = dispose_verified_regular_file_with(&file2, identity2, |_| {
+            fs::write(&file2, "new occupant").unwrap();
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "trash unavailable"))
+        })
+        .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(tree2.read("clip.mp4"), "new occupant");
+        assert!(err2.to_string().contains("preserved entry at"));
     }
 }

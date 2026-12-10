@@ -11,7 +11,7 @@ use itertools::Itertools;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
-use cli_tools_common::{OverwritePolicy, PathChange, RenameOutcome, print_yellow};
+use cli_tools_common::{OverwritePolicy, PathChange, RegularFileIdentity, RenameOutcome, print_yellow};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
 
 use cli_tools_media::video_info::VideoInfo;
@@ -192,6 +192,7 @@ impl Drop for TerminalGuard {
 /// # Errors
 /// Returns an error if terminal setup, rendering, input reading, or terminal restoration fails.
 pub fn run_interactive(duplicates: &[DuplicateGroup], metadata: &HashMap<PathBuf, VideoInfo>) -> anyhow::Result<()> {
+    let reviewed_identities = capture_reviewed_identities(duplicates);
     let mut guard = TerminalGuard::enter()?;
 
     let backend = CrosstermBackend::new(std::io::stdout());
@@ -203,7 +204,7 @@ pub fn run_interactive(duplicates: &[DuplicateGroup], metadata: &HashMap<PathBuf
     guard.restore()?;
 
     if !actions.is_empty() {
-        apply_actions(duplicates, &actions)?;
+        apply_actions(duplicates, &actions, &reviewed_identities)?;
     }
 
     Ok(())
@@ -634,10 +635,33 @@ fn render_ui(
     frame.render_widget(help, help_area);
 }
 
-/// Apply all collected actions, moving deleted files to the trash when possible.
-fn apply_actions(duplicates: &[DuplicateGroup], actions: &[GroupAction]) -> anyhow::Result<()> {
+/// Capture no-follow regular-file identities for every candidate before interactive review begins.
+fn capture_reviewed_identities(duplicates: &[DuplicateGroup]) -> HashMap<PathBuf, RegularFileIdentity> {
+    let mut identities = HashMap::new();
+    for group in duplicates {
+        for file in &group.files {
+            if let Ok(identity) = RegularFileIdentity::capture(&file.path) {
+                identities.insert(file.path.clone(), identity);
+            }
+        }
+    }
+    identities
+}
+
+/// Apply all collected actions, moving verified regular files to the trash when possible.
+fn apply_actions(
+    duplicates: &[DuplicateGroup],
+    actions: &[GroupAction],
+    reviewed_identities: &HashMap<PathBuf, RegularFileIdentity>,
+) -> anyhow::Result<()> {
     let mut changes = Vec::new();
-    let result = apply_actions_with(duplicates, actions, &cli_tools_common::trash_or_delete, &mut changes);
+    let result = apply_actions_with_identities(
+        duplicates,
+        actions,
+        reviewed_identities,
+        &cli_tools_common::trash_or_delete_file,
+        &mut changes,
+    );
     if !cfg!(test) {
         for warning in filefind_common::enqueue_default(&changes) {
             print_yellow!("Could not update the filefind index: {warning}");
@@ -646,13 +670,26 @@ fn apply_actions(duplicates: &[DuplicateGroup], actions: &[GroupAction]) -> anyh
     result
 }
 
-/// Apply all collected actions, removing files with the given delete function.
-///
-/// Failures on one group are recorded and reported without aborting remaining groups.
-/// Completed renames and deletions are appended to `changes`.
+/// Apply all collected actions, capturing current identities and removing files with `delete_file`.
+#[cfg(test)]
 fn apply_actions_with(
     duplicates: &[DuplicateGroup],
     actions: &[GroupAction],
+    delete_file: &dyn Fn(&Path) -> std::io::Result<()>,
+    changes: &mut Vec<PathChange>,
+) -> anyhow::Result<()> {
+    let reviewed_identities = capture_reviewed_identities(duplicates);
+    apply_actions_with_identities(duplicates, actions, &reviewed_identities, delete_file, changes)
+}
+
+/// Apply all collected actions using pre-captured `reviewed_identities` and `delete_file`.
+///
+/// Failures on one group are recorded and reported without aborting remaining groups.
+/// Completed renames and deletions are appended to `changes`.
+fn apply_actions_with_identities(
+    duplicates: &[DuplicateGroup],
+    actions: &[GroupAction],
+    reviewed_identities: &HashMap<PathBuf, RegularFileIdentity>,
     delete_file: &dyn Fn(&Path) -> std::io::Result<()>,
     changes: &mut Vec<PathChange>,
 ) -> anyhow::Result<()> {
@@ -694,6 +731,7 @@ fn apply_actions_with(
         let result = apply_single_group_action(
             &sorted_files,
             &group_action.action,
+            reviewed_identities,
             delete_file,
             lock_store.as_ref(),
             scan_cache.as_mut(),
@@ -715,6 +753,7 @@ fn apply_actions_with(
 fn apply_single_group_action(
     sorted_files: &[&DupeFileInfo],
     action: &DuplicateAction,
+    reviewed_identities: &HashMap<PathBuf, RegularFileIdentity>,
     delete_file: &dyn Fn(&Path) -> std::io::Result<()>,
     lock_store: Option<&ActiveLockStore>,
     mut scan_cache: Option<&mut cli_tools_media::scan_cache::ScanCache>,
@@ -760,10 +799,24 @@ fn apply_single_group_action(
                     if let Some(position) = occupant_position {
                         let occupant = others.remove(position);
                         // The occupant path is already held by `rename_guard`, so do not re-acquire here.
-                        if !delete_duplicate(&occupant.path, delete_file, None, scan_cache.as_deref_mut(), changes) {
+                        if !delete_duplicate(
+                            &occupant.path,
+                            reviewed_identities,
+                            delete_file,
+                            None,
+                            scan_cache.as_deref_mut(),
+                            changes,
+                        ) {
                             print_yellow!("Keeping original name since {} still exists", new_path.display());
                             drop(rename_guard);
-                            delete_all(&others, delete_file, lock_store, scan_cache, changes);
+                            delete_all(
+                                &others,
+                                reviewed_identities,
+                                delete_file,
+                                lock_store,
+                                scan_cache,
+                                changes,
+                            );
                             return Ok(());
                         }
                     }
@@ -777,34 +830,54 @@ fn apply_single_group_action(
                 }
             }
 
-            delete_all(&others, delete_file, lock_store, scan_cache, changes);
+            delete_all(
+                &others,
+                reviewed_identities,
+                delete_file,
+                lock_store,
+                scan_cache,
+                changes,
+            );
         }
         DuplicateAction::RenameOnly { rename_index, new_name } => {
-            let file_to_rename = sorted_files
-                .get(*rename_index)
-                .copied()
-                .context("Selected file to rename is unavailable")?;
-            let new_path = build_renamed_path(&file_to_rename.path, new_name, &file_to_rename.extension)?;
-
-            if new_path != file_to_rename.path {
-                let _rename_guard = match acquire_lock(
-                    lock_store,
-                    &[file_to_rename.path.clone(), new_path.clone()],
-                    "rename",
-                    &file_to_rename.path,
-                ) {
-                    LockAttempt::Proceed(guard) => guard,
-                    LockAttempt::Locked => return Ok(()),
-                };
-                if rename_file(&file_to_rename.path, &new_path)? {
-                    changes.push(PathChange::moved_file(&file_to_rename.path, &new_path));
-                    if let Some(cache) = scan_cache {
-                        let _ = cache.move_cached_path(&file_to_rename.path, &new_path);
-                    }
-                }
-            }
+            apply_rename_only_action(sorted_files, *rename_index, new_name, lock_store, scan_cache, changes)?;
         }
         DuplicateAction::Skip | DuplicateAction::Quit => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Rename one selected duplicate file without deleting any other files in its group.
+fn apply_rename_only_action(
+    sorted_files: &[&DupeFileInfo],
+    rename_index: usize,
+    new_name: &str,
+    lock_store: Option<&ActiveLockStore>,
+    scan_cache: Option<&mut cli_tools_media::scan_cache::ScanCache>,
+    changes: &mut Vec<PathChange>,
+) -> anyhow::Result<()> {
+    let file_to_rename = sorted_files
+        .get(rename_index)
+        .copied()
+        .context("Selected file to rename is unavailable")?;
+    let new_path = build_renamed_path(&file_to_rename.path, new_name, &file_to_rename.extension)?;
+
+    if new_path != file_to_rename.path {
+        let _rename_guard = match acquire_lock(
+            lock_store,
+            &[file_to_rename.path.clone(), new_path.clone()],
+            "rename",
+            &file_to_rename.path,
+        ) {
+            LockAttempt::Proceed(guard) => guard,
+            LockAttempt::Locked => return Ok(()),
+        };
+        if rename_file(&file_to_rename.path, &new_path)? {
+            changes.push(PathChange::moved_file(&file_to_rename.path, &new_path));
+            if let Some(cache) = scan_cache {
+                let _ = cache.move_cached_path(&file_to_rename.path, &new_path);
+            }
+        }
     }
     Ok(())
 }
@@ -842,19 +915,28 @@ fn rename_file(source: &Path, target: &Path) -> anyhow::Result<bool> {
 /// Delete every given file, reporting failures without stopping.
 fn delete_all(
     files: &[&DupeFileInfo],
+    reviewed_identities: &HashMap<PathBuf, RegularFileIdentity>,
     delete_file: &dyn Fn(&Path) -> std::io::Result<()>,
     lock_store: Option<&ActiveLockStore>,
     mut scan_cache: Option<&mut cli_tools_media::scan_cache::ScanCache>,
     changes: &mut Vec<PathChange>,
 ) {
     for file in files {
-        delete_duplicate(&file.path, delete_file, lock_store, scan_cache.as_deref_mut(), changes);
+        delete_duplicate(
+            &file.path,
+            reviewed_identities,
+            delete_file,
+            lock_store,
+            scan_cache.as_deref_mut(),
+            changes,
+        );
     }
 }
 
-/// Delete one duplicate file and return whether it was removed.
+/// Delete one duplicate file after verifying its reviewed regular-file identity under the active lock.
 fn delete_duplicate(
     path: &Path,
+    reviewed_identities: &HashMap<PathBuf, RegularFileIdentity>,
     delete_file: &dyn Fn(&Path) -> std::io::Result<()>,
     lock_store: Option<&ActiveLockStore>,
     scan_cache: Option<&mut cli_tools_media::scan_cache::ScanCache>,
@@ -864,13 +946,20 @@ fn delete_duplicate(
         LockAttempt::Proceed(guard) => guard,
         LockAttempt::Locked => return false,
     };
+    let Some(&expected_identity) = reviewed_identities.get(path) else {
+        print_yellow!(
+            "Skipping {}: regular-file identity could not be verified from review",
+            path.display()
+        );
+        return false;
+    };
     // Network paths are deleted directly since trash doesn't work there
     if cli_tools_common::is_network_path(path) {
         println!("{}: {}", colored::Colorize::red("Delete"), path.display());
     } else {
         println!("{}: {}", colored::Colorize::yellow("Trash"), path.display());
     }
-    if let Err(error) = delete_file(path) {
+    if let Err(error) = cli_tools_common::dispose_verified_regular_file_with(path, expected_identity, delete_file) {
         print_yellow!("Failed to delete {}: {error}", path.display());
         return false;
     }
@@ -1314,7 +1403,7 @@ mod test_apply_actions {
             },
         ];
 
-        apply_actions(&[group], &actions).expect("skipped groups should succeed");
+        apply_actions(&[group], &actions, &HashMap::new()).expect("skipped groups should succeed");
 
         assert!(directory.path().join("movie.mp4").is_file(), "nothing should change");
     }
@@ -1331,7 +1420,7 @@ mod test_apply_actions {
             },
         }];
 
-        apply_actions(&[group], &actions).expect("the rename should succeed");
+        apply_actions(&[group], &actions, &HashMap::new()).expect("the rename should succeed");
 
         assert!(directory.path().join("better.name.mp4").is_file());
         assert!(!directory.path().join("movie.mp4").exists());
@@ -1349,7 +1438,7 @@ mod test_apply_actions {
             },
         }];
 
-        apply_actions(&[group], &actions).expect("the rename should succeed");
+        apply_actions(&[group], &actions, &HashMap::new()).expect("the rename should succeed");
 
         assert!(directory.path().join("movie.mp4").is_file());
     }
@@ -1366,7 +1455,7 @@ mod test_apply_actions {
             },
         }];
 
-        apply_actions(&[group], &actions).expect("the rename should succeed");
+        apply_actions(&[group], &actions, &HashMap::new()).expect("the rename should succeed");
 
         assert!(directory.path().join("kept.mp4").is_file());
         assert_eq!(
@@ -1389,7 +1478,7 @@ mod test_apply_actions {
             },
         }];
 
-        apply_actions(&[group], &actions).expect("the action should succeed");
+        apply_actions(&[group], &actions, &HashMap::new()).expect("the action should succeed");
 
         assert!(directory.path().join("movie.mp4").is_file());
     }
@@ -1404,7 +1493,7 @@ mod test_apply_actions {
             },
         }];
 
-        let error = apply_actions(&[], &actions).expect_err("an unknown group should fail");
+        let error = apply_actions(&[], &actions, &HashMap::new()).expect_err("an unknown group should fail");
 
         assert!(error.to_string().contains("out of bounds"), "{error}");
     }
@@ -1421,7 +1510,7 @@ mod test_apply_actions {
             },
         }];
 
-        let error = apply_actions(&[group], &actions).expect_err("an unknown file should fail");
+        let error = apply_actions(&[group], &actions, &HashMap::new()).expect_err("an unknown file should fail");
 
         assert!(error.to_string().contains("unavailable"), "{error}");
     }
@@ -1672,11 +1761,12 @@ mod test_tui_locking {
             DupeFileInfo::new(kept, "mp4".to_string()),
             DupeFileInfo::new(victim.clone(), "mp4".to_string()),
         ];
+        let identities = capture_reviewed_identities(&[DuplicateGroup::new("movie".to_string(), files.to_vec())]);
         let sorted_files: Vec<&DupeFileInfo> = files.iter().collect();
         let lock_held_during_delete = Cell::new(false);
         let delete_fn = |path: &Path| -> std::io::Result<()> {
             let locked = observer_store
-                .is_locked_by_other(path)
+                .is_locked_by_other(&victim)
                 .ok()
                 .flatten()
                 .is_some_and(|holder| holder.tool == "dupefind");
@@ -1691,6 +1781,7 @@ mod test_tui_locking {
                 keep_index: 0,
                 new_name: None,
             },
+            &identities,
             &delete_fn,
             Some(&dupefind_store),
             None,
@@ -1724,12 +1815,13 @@ mod test_tui_locking {
             DupeFileInfo::new(kept.clone(), "mp4".to_string()),
             DupeFileInfo::new(occupant.clone(), "mp4".to_string()),
         ];
+        let identities = capture_reviewed_identities(&[DuplicateGroup::new("movie".to_string(), files.to_vec())]);
         let sorted_files: Vec<&DupeFileInfo> = files.iter().collect();
         let kept_locked_during_delete = Cell::new(false);
         let occupant_locked_during_delete = Cell::new(false);
         let delete_fn = |path: &Path| -> std::io::Result<()> {
             kept_locked_during_delete.set(observer_store.is_locked_by_other(&kept).unwrap().is_some());
-            occupant_locked_during_delete.set(observer_store.is_locked_by_other(path).unwrap().is_some());
+            occupant_locked_during_delete.set(observer_store.is_locked_by_other(&occupant).unwrap().is_some());
             std::fs::remove_file(path)
         };
         let mut changes = Vec::new();
@@ -1740,6 +1832,7 @@ mod test_tui_locking {
                 keep_index: 0,
                 new_name: Some("b".to_string()),
             },
+            &identities,
             &delete_fn,
             Some(&dupefind_store),
             None,
@@ -1754,5 +1847,200 @@ mod test_tui_locking {
         assert!(!kept.exists());
         assert_eq!(std::fs::read(&occupant).unwrap(), b"A");
         assert!(observer_store.is_locked_by_other(&occupant).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod test_identity_guarded_disposal {
+    use std::cell::Cell;
+    use std::time::{Duration, SystemTime};
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    fn keep_first_action() -> Vec<GroupAction> {
+        vec![GroupAction {
+            group_index: 0,
+            action: DuplicateAction::Keep {
+                keep_index: 0,
+                new_name: None,
+            },
+        }]
+    }
+
+    #[test]
+    fn refuses_to_delete_when_duplicate_is_replaced_by_directory() {
+        let tree = TempTree::new();
+        let kept = tree.file_with("a.mp4", "keeper");
+        let victim = tree.file_with("b.mp4", "victim");
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(kept, "mp4".to_string()),
+                DupeFileInfo::new(victim.clone(), "mp4".to_string()),
+            ],
+        );
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+
+        std::fs::remove_file(&victim).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("important.txt"), "keep").unwrap();
+
+        let disposer_called = Cell::new(false);
+        let disposer = |_: &Path| -> std::io::Result<()> {
+            disposer_called.set(true);
+            Ok(())
+        };
+        let mut changes = Vec::new();
+
+        apply_actions_with_identities(&[group], &keep_first_action(), &identities, &disposer, &mut changes).unwrap();
+
+        assert!(!disposer_called.get(), "disposer must not be called for a directory");
+        assert_eq!(changes, Vec::<PathChange>::new(), "no removal may be queued");
+        assert_eq!(std::fs::read_to_string(victim.join("important.txt")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn refuses_to_delete_when_duplicate_is_replaced_by_same_size_same_mtime_file_or_modified() {
+        let tree = TempTree::new();
+        let kept = tree.file_with("a.mp4", "keeper");
+        let victim = tree.file_with("b.mp4", "123456");
+        let fixed_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(kept, "mp4".to_string()),
+                DupeFileInfo::new(victim.clone(), "mp4".to_string()),
+            ],
+        );
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+
+        let replacement = tree.file_with("replacement.mp4", "654321");
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        std::fs::remove_file(&victim).unwrap();
+        std::fs::rename(&replacement, &victim).unwrap();
+
+        let disposer_called = Cell::new(false);
+        let disposer = |_: &Path| -> std::io::Result<()> {
+            disposer_called.set(true);
+            Ok(())
+        };
+        let mut changes = Vec::new();
+        apply_actions_with_identities(
+            std::slice::from_ref(&group),
+            &keep_first_action(),
+            &identities,
+            &disposer,
+            &mut changes,
+        )
+        .unwrap();
+
+        assert!(!disposer_called.get());
+        assert_eq!(changes, Vec::<PathChange>::new());
+        assert_eq!(tree.read("b.mp4"), "654321");
+
+        // Re-capture identity, then modify the file in place (same inode, new size).
+        let updated_identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        std::fs::write(&victim, "longer in-place update").unwrap();
+        apply_actions_with_identities(
+            &[group],
+            &keep_first_action(),
+            &updated_identities,
+            &disposer,
+            &mut changes,
+        )
+        .unwrap();
+
+        assert!(!disposer_called.get());
+        assert_eq!(changes, Vec::<PathChange>::new());
+        assert_eq!(tree.read("b.mp4"), "longer in-place update");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_delete_when_duplicate_is_replaced_by_symlink_or_missing_identity() {
+        let tree = TempTree::new();
+        let kept = tree.file_with("a.mp4", "keeper");
+        let victim = tree.file_with("b.mp4", "victim");
+        let target = tree.file_with("other.mp4", "target");
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(kept, "mp4".to_string()),
+                DupeFileInfo::new(victim.clone(), "mp4".to_string()),
+            ],
+        );
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+
+        std::fs::remove_file(&victim).unwrap();
+        std::os::unix::fs::symlink(&target, &victim).unwrap();
+
+        let disposer_called = Cell::new(false);
+        let disposer = |_: &Path| -> std::io::Result<()> {
+            disposer_called.set(true);
+            Ok(())
+        };
+        let mut changes = Vec::new();
+        apply_actions_with_identities(
+            std::slice::from_ref(&group),
+            &keep_first_action(),
+            &identities,
+            &disposer,
+            &mut changes,
+        )
+        .unwrap();
+
+        assert!(!disposer_called.get());
+        assert_eq!(changes, Vec::<PathChange>::new());
+        assert!(std::fs::symlink_metadata(&victim).unwrap().file_type().is_symlink());
+
+        // Missing identity must fail closed even when the file is a normal regular file.
+        std::fs::remove_file(&victim).unwrap();
+        std::fs::write(&victim, "fresh regular").unwrap();
+        apply_actions_with_identities(&[group], &keep_first_action(), &HashMap::new(), &disposer, &mut changes)
+            .unwrap();
+        assert!(!disposer_called.get());
+        assert_eq!(changes, Vec::<PathChange>::new());
+        assert_eq!(tree.read("b.mp4"), "fresh regular");
+    }
+
+    #[test]
+    fn deletes_unchanged_reviewed_regular_file_and_records_removal() {
+        let tree = TempTree::new();
+        let kept = tree.file_with("a.mp4", "keeper");
+        let victim = tree.file_with("b.mp4", "victim");
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(kept, "mp4".to_string()),
+                DupeFileInfo::new(victim.clone(), "mp4".to_string()),
+            ],
+        );
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        let mut changes = Vec::new();
+
+        apply_actions_with_identities(
+            &[group],
+            &keep_first_action(),
+            &identities,
+            &|staged| std::fs::remove_file(staged),
+            &mut changes,
+        )
+        .unwrap();
+
+        assert!(!victim.exists());
+        assert_eq!(changes, vec![PathChange::removed_file(&victim)]);
     }
 }

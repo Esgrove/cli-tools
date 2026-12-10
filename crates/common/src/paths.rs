@@ -439,6 +439,29 @@ pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Delete a regular file, moving it to the system trash when possible.
+///
+/// Never follows a final symbolic link and never deletes a directory.
+/// On network paths, removes only a regular file with `remove_file`.
+///
+/// # Errors
+/// Returns `InvalidInput` if `path` is not a regular file,
+/// or any I/O error from metadata lookup, deletion, or trashing.
+pub fn trash_or_delete_file(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to delete non-regular file: {}", path.display()),
+        ));
+    }
+    if is_network_path(path) {
+        std::fs::remove_file(path)
+    } else {
+        move_to_trash(path)
+    }
+}
+
 /// The text in Unicode NFC, returned as is when it already is, which every ASCII name is.
 pub fn into_nfc(text: String) -> String {
     if text.is_ascii() || unicode_normalization::is_nfc_quick(text.chars()) == unicode_normalization::IsNormalized::Yes

@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -25,6 +26,82 @@ use crate::into_nfc;
 /// Mask of the 48-bit MFT record number in an NTFS file reference, without the 16-bit sequence number.
 #[cfg(any(windows, test))]
 const FILE_REFERENCE_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Platform file identity and change metadata of a regular file, captured without following symlinks.
+///
+/// Distinguishes a file replaced by a directory, symbolic link,
+/// different regular file with identical size and modification time, or modified in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RegularFileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index_high: u32,
+    #[cfg(windows)]
+    file_index_low: u32,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl RegularFileIdentity {
+    /// Capture the identity and change metadata of a regular file without following a final symbolic link.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `path` is not a regular file,
+    /// `Unsupported` if platform file identity cannot be verified,
+    /// or any I/O error from reading metadata or file handles.
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Path is not a regular file: {}", path.display()),
+            ));
+        }
+        let size = metadata.len();
+        let modified = metadata.modified()?;
+
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size,
+                modified,
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            let Some(((volume_serial, file_index_high, file_index_low), _)) = windows_file_identity(path, false) else {
+                return Err(io::Error::other(format!(
+                    "Could not establish Windows file identity for {}",
+                    path.display()
+                )));
+            };
+            Ok(Self {
+                volume_serial,
+                file_index_high,
+                file_index_low,
+                size,
+                modified,
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (size, modified);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Regular file identity verification is not supported on this platform",
+            ))
+        }
+    }
+}
 
 /// Check whether two paths refer to the same filesystem entry.
 ///
