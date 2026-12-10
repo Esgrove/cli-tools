@@ -477,6 +477,18 @@ replace = [
 # Do not skip paths ignored by git
 # no_ignore = false
 
+# Maximum non-test lines per file before warning (0 disables)
+# max_lines = 1000
+
+# Skip docstring, # Errors, and member-doc consistency warnings
+# no_docs = false
+
+# Disable all non-order warnings
+# no_warnings = false
+
+# Treat warnings as errors and exit with 1 when any are found
+# deny_warnings = false
+
 # Print every processed file
 # verbose = false
 

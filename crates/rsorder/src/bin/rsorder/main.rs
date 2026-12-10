@@ -17,6 +17,7 @@ use clap::{Parser, Subcommand};
 
 use cli_tools_common::{CompletionArgs, print_error};
 
+/// Command line arguments for `rsorder`.
 #[derive(Parser)]
 #[command(
     author,
