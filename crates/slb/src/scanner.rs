@@ -5,6 +5,7 @@
 //! and carries that state to the next line so multi line strings and comments are followed.
 //! Reports where a comment starts on a line, or that the line cannot be interpreted with certainty.
 
+mod jsx;
 mod line_chars;
 mod literals;
 
@@ -15,6 +16,8 @@ use cli_tools_common::leading_whitespace;
 use cli_tools_common::simd::ByteSet;
 use regex::Regex;
 
+pub use self::jsx::JsxFrame;
+use self::jsx::{JsxOpen, continue_jsx, try_open_jsx};
 pub(super) use self::line_chars::{Backtick, Cursor, LineChars, NormalStep, SingleQuote, rest_starts_with};
 use self::line_chars::{char_at, quote_run_len};
 use self::literals::{
@@ -89,6 +92,8 @@ pub enum ScanState {
     InTemplate,
     /// Inside nested JavaScript template text or interpolation frames.
     InTemplateFrames(Vec<TemplateFrame>),
+    /// Inside nested JSX or TSX elements, opening tags, or embedded JavaScript expressions.
+    InJsx(Vec<JsxFrame>),
     /// Inside a Ruby percent literal, with its delimiter and nesting depth.
     InRubyPercent(char, char, usize),
     /// Inside a Go raw string.
@@ -198,6 +203,9 @@ fn scan_characters(
             ScanState::InTemplateFrames(frames) => {
                 state = continue_template(frames, line, chars, &mut cursor, syntax);
             }
+            ScanState::InJsx(frames) => {
+                state = continue_jsx(frames, line, chars, &mut cursor, syntax);
+            }
             other => state = continue_state(other, chars, &mut cursor.index, syntax),
         }
     }
@@ -264,6 +272,7 @@ const fn significant_set<'a>(state: &ScanState, syntax: &'a StringSyntax) -> Opt
         ScanState::InTemplate => Some(&TEMPLATE_SET),
         ScanState::InBacktickRaw => Some(&BACKTICK_RAW_SET),
         ScanState::InTemplateFrames(_)
+        | ScanState::InJsx(_)
         | ScanState::InRubyPercent(..)
         | ScanState::InDelimitedString(_)
         | ScanState::InHeredoc(_)
@@ -404,11 +413,7 @@ fn continue_state(state: ScanState, chars: LineChars<'_>, index: &mut usize, syn
             if character == '`' { ScanState::Normal } else { state }
         }
         ScanState::InRubyPercent(open, close, depth) => continue_ruby_percent(character, index, open, close, depth),
-        ScanState::Normal
-        | ScanState::InTemplateFrames(_)
-        | ScanState::InHeredoc(_)
-        | ScanState::InBlockScalar(_)
-        | ScanState::Uncertain => state,
+        _ => state,
     }
 }
 
@@ -487,6 +492,13 @@ fn scan_normal(
     }
     if character == '/' {
         return scan_slash(line, chars, cursor, syntax);
+    }
+    if syntax.jsx && character == '<' {
+        match try_open_jsx(line, chars, cursor, true) {
+            JsxOpen::Opened(frame) => return NormalStep::Continue(ScanState::InJsx(vec![frame])),
+            JsxOpen::SelfClosing => return NormalStep::Continue(ScanState::Normal),
+            JsxOpen::NotJsx => {}
+        }
     }
     if syntax.python_expressions {
         match character {

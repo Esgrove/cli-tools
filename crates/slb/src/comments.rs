@@ -14,7 +14,7 @@ use super::markdown;
 use super::markdown::SkipNotice;
 use super::options::FormatOptions;
 use super::paragraph::Region;
-use super::scanner::{ScanState, scan_line_buffered};
+use super::scanner::{JsxFrame, ScanState, scan_line_buffered};
 use super::string_syntax::{StringSyntax, string_syntax};
 use super::violation::{Violation, ViolationKind};
 use cli_tools_common::{leading_whitespace, starts_with_ignore_case};
@@ -116,13 +116,14 @@ pub fn scan_lines(lines: &[&str], kind: FileKind) -> LineScan {
             }
             _ => false,
         };
-        let in_block_comment = matches!(state, ScanState::InBlockComment(_));
+        let in_block_comment = matches!(state, ScanState::InBlockComment(_))
+            || matches!(&state, ScanState::InJsx(frames) if matches!(frames.last(), Some(JsxFrame::BlockComment)));
         scan.inside_block_comment.push(in_block_comment);
         scan.inside_string.push(
             in_block_comment
                 || in_block_scalar
                 || matches!(
-                    state,
+                    &state,
                     ScanState::InString(_)
                         | ScanState::InEscapedString
                         | ScanState::InTripleQuote(_)
@@ -135,6 +136,10 @@ pub fn scan_lines(lines: &[&str], kind: FileKind) -> LineScan {
                         | ScanState::InBacktickRaw
                         | ScanState::InHeredoc(_)
                         | ScanState::Uncertain
+                )
+                || matches!(
+                    &state,
+                    ScanState::InJsx(frames) if !matches!(frames.last(), Some(JsxFrame::Expression(_)))
                 ),
         );
         // A shebang is a comment line of its own, so it holds neither code nor the start of a string.

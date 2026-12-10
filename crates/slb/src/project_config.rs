@@ -103,7 +103,7 @@ pub fn discover_width(file: &Path, kind: FileKind) -> Option<WidthSource> {
         let specific = match kind {
             FileKind::Rust => rustfmt_width(directory),
             FileKind::Python => pyproject_width(directory).or_else(|| flake8_width(directory)),
-            FileKind::JavaScript => prettier_width(directory),
+            FileKind::JavaScript | FileKind::Jsx => prettier_width(directory),
             FileKind::Markdown => markdownlint_width(directory).or_else(|| prettier_width(directory)),
             FileKind::CLike | FileKind::CSharp => clang_format_width(directory),
             _ => None,
