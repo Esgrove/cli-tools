@@ -57,6 +57,7 @@ console = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 cli-tools-common = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -64,6 +65,10 @@ tempfile = { workspace = true }
 [[test]]
 name = "visaparse_cli_tests"
 required-features = ["cli"]
+
+[[bench]]
+name = "statement_rows"
+harness = false
 
 [lints]
 workspace = true
