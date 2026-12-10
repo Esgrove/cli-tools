@@ -48,6 +48,10 @@ enum MoveLockAttempt {
 }
 
 impl DupeFind {
+    /// Build a `DupeFind` runner from CLI arguments and user configuration.
+    ///
+    /// # Errors
+    /// Returns an error if user configuration cannot be loaded or an input path cannot be resolved.
     pub fn new(args: Args) -> anyhow::Result<Self> {
         let user_config = DupeConfig::get_user_config()?;
 
@@ -81,6 +85,10 @@ impl DupeFind {
         Ok(Self { config, roots })
     }
 
+    /// Scan configured paths, group duplicates, and display or process results.
+    ///
+    /// # Errors
+    /// Returns an error if scanning, hashing, interactive handling, or moving files fails.
     pub fn run(&self) -> anyhow::Result<()> {
         self.run_with_hash_matches(|files| {
             helpers::find_hash_matches(

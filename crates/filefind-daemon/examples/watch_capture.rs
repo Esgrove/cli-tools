@@ -37,6 +37,7 @@ struct Arguments {
     paths: Vec<PathBuf>,
 }
 
+/// Watch the requested directories and record raw filesystem events as JSON lines.
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let mut output =

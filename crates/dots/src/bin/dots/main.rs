@@ -14,6 +14,7 @@ use cli_tools_common::CompletionArgs;
 
 use cli_tools_dots::DotRename;
 
+/// Command-line arguments for `dots`.
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Rename files to use dot formatting")]
 struct DotsCli {
@@ -114,6 +115,7 @@ struct DotsCli {
     verbose: bool,
 }
 
+/// Subcommands for `dots`.
 #[derive(Subcommand)]
 enum Command {
     /// Prefix files with a name or parent directory name
@@ -212,6 +214,7 @@ impl DotsCli {
     }
 }
 
+/// Parse arguments and run `dots` renaming or completion generation.
 fn main() -> Result<()> {
     let mut cli = DotsCli::parse();
     cli.apply_subcommand();

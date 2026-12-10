@@ -252,6 +252,7 @@ impl TaskContext {
         Ok(())
     }
 
+    /// Acquire the shared scheduler state mutex, recovering if a worker panicked while holding it.
     fn lock_shared(&self) -> std::sync::MutexGuard<'_, SharedState> {
         self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

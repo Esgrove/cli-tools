@@ -6,6 +6,7 @@
 
 use std::process::ExitCode;
 
+/// Run `xtask` with project runner delegation enabled.
 fn main() -> ExitCode {
     cli_tools_xtask::Runner::new().with_delegation().run()
 }

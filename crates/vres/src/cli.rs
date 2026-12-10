@@ -108,6 +108,9 @@ impl PendingSources {
 }
 
 /// Main entry point for the resolution CLI.
+///
+/// # Errors
+/// Returns an error if `ffprobe` is unavailable, input files cannot be collected, or processing fails.
 pub fn run(config: &Config) -> anyhow::Result<()> {
     if config.debug {
         print_fuzzy_resolution_ranges();

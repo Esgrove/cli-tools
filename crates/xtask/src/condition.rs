@@ -49,16 +49,19 @@ enum Token {
 }
 
 impl Parser {
+    /// Return the current token without consuming it.
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.position)
     }
 
+    /// Consume and return the current token, advancing the cursor.
     fn advance(&mut self) -> Option<Token> {
         let token = self.tokens.get(self.position).cloned();
         self.position = self.position.saturating_add(1);
         token
     }
 
+    /// Parse a sequence of `||` clauses.
     fn parse_or(&mut self) -> Result<Condition> {
         let mut left = self.parse_and()?;
         while self.peek() == Some(&Token::Or) {
@@ -69,6 +72,7 @@ impl Parser {
         Ok(left)
     }
 
+    /// Parse a sequence of `&&` clauses.
     fn parse_and(&mut self) -> Result<Condition> {
         let mut left = self.parse_unary()?;
         while self.peek() == Some(&Token::And) {
@@ -79,6 +83,7 @@ impl Parser {
         Ok(left)
     }
 
+    /// Parse a `!` negation, parenthesized sub-expression, or identifier atom.
     fn parse_unary(&mut self) -> Result<Condition> {
         match self.advance() {
             Some(Token::Not) => Ok(Condition::Not(Box::new(self.parse_unary()?))),
@@ -143,6 +148,7 @@ impl Condition {
         }
     }
 
+    /// Append every identifier referenced by this condition subtree into `names`.
     fn collect_identifiers<'a>(&'a self, names: &mut Vec<&'a str>) {
         match self {
             Self::Identifier(name) => names.push(name),

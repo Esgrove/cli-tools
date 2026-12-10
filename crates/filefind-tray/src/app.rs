@@ -147,6 +147,9 @@ enum TrayWebReuse {
 ///
 /// This function does not return under normal operation until the user selects Quit.
 /// Quitting closes only the tray application and leaves any running daemon intact.
+///
+/// # Errors
+/// Returns an error if the platform event loop, tray icon, or menu cannot be initialized.
 pub fn run() -> Result<()> {
     info!("Starting tray application");
 

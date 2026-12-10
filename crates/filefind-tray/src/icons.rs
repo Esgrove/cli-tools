@@ -12,24 +12,36 @@ const ICON_SIZE: u32 = 32;
 /// Create the default tray icon.
 ///
 /// This creates a simple icon representing a file/search symbol.
+///
+/// # Errors
+/// Returns an error if the RGBA buffer cannot be converted into a tray icon.
 pub fn create_default_icon() -> Result<Icon> {
     let rgba = create_default_icon_rgba();
     Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).context("Failed to create tray icon")
 }
 
 /// Create an icon indicating the daemon is running.
+///
+/// # Errors
+/// Returns an error if the RGBA buffer cannot be converted into a tray icon.
 pub fn create_running_icon() -> Result<Icon> {
     let rgba = create_running_icon_rgba();
     Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).context("Failed to create running icon")
 }
 
 /// Create an icon indicating the daemon is stopped.
+///
+/// # Errors
+/// Returns an error if the RGBA buffer cannot be converted into a tray icon.
 pub fn create_stopped_icon() -> Result<Icon> {
     let rgba = create_stopped_icon_rgba();
     Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).context("Failed to create stopped icon")
 }
 
 /// Create an icon indicating the daemon is scanning.
+///
+/// # Errors
+/// Returns an error if the RGBA buffer cannot be converted into a tray icon.
 pub fn create_scanning_icon() -> Result<Icon> {
     let rgba = create_scanning_icon_rgba();
     Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).context("Failed to create scanning icon")

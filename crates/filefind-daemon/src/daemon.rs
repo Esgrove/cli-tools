@@ -255,6 +255,9 @@ impl Daemon {
     ///
     /// This initializes the database, performs an initial scan if needed,
     /// and starts monitoring for file changes.
+    ///
+    /// # Errors
+    /// Returns an error if the IPC server cannot bind, the database cannot be opened, or initial scanning fails.
     pub async fn start(&mut self) -> Result<()> {
         info!("Starting filefind daemon");
         if self.state != DaemonState::Stopped {
@@ -395,6 +398,9 @@ impl Daemon {
     /// Run the daemon's main loop.
     ///
     /// This runs until shutdown is signaled.
+    ///
+    /// # Errors
+    /// Returns an error if starting the daemon fails.
     pub async fn run(&mut self) -> Result<()> {
         if self.state != DaemonState::Running {
             self.start().await?;
@@ -530,6 +536,7 @@ impl Daemon {
         Ok(())
     }
 
+    /// Rescan configured paths, rebuild the directory path cache, and restart USN monitors.
     async fn rescan_and_restart_usn(&mut self, clean: bool) -> Result<()> {
         let mut scan_config = self.config.clone();
         if clean {
@@ -925,6 +932,7 @@ impl Daemon {
         true
     }
 
+    /// Handle a USN event whose resolved path falls outside the configured index scope.
     fn handle_out_of_scope_change(&mut self, drive_letter: char, change: &UsnChange, path: String) -> bool {
         if change.is_directory {
             let key = DirectoryCacheKey {
@@ -973,6 +981,7 @@ impl Daemon {
         true
     }
 
+    /// Reconcile an indexed file moved or renamed to `path` using its MFT file reference.
     fn update_renamed_file(&self, change: &UsnChange, path: &str) -> bool {
         let Some(volume_id) = self.get_volume_id_for_path(Path::new(path)) else {
             return false;
@@ -1008,6 +1017,7 @@ impl Daemon {
         true
     }
 
+    /// Drain queued filesystem watcher events and apply them to the database and memory index.
     fn process_watcher_events(&mut self) -> bool {
         let mut watcher_events: Vec<FileChangeEvent> = Vec::new();
         if let Some(ref mut receiver) = self.watcher_receiver {
@@ -1088,6 +1098,7 @@ impl Daemon {
         None
     }
 
+    /// Update the database and directory path cache for a USN directory create, rename, or delete.
     fn update_directory_index(&mut self, drive_letter: char, change: &UsnChange, path: &str) -> bool {
         let key = DirectoryCacheKey {
             drive_letter,
@@ -1157,6 +1168,7 @@ impl Daemon {
         true
     }
 
+    /// Return whether `path` is included by the daemon's configured scope and volume roots.
     fn should_index_path(&self, path: &str) -> bool {
         let volume_mount =
             find_most_specific_volume(path, &self.volume_mounts).map(|volume| volume.mount_point.as_str());
@@ -1169,6 +1181,7 @@ impl Daemon {
         let _ = self.handle_change_event_with_reference(event, None);
     }
 
+    /// Apply a filesystem change event with an optional NTFS MFT reference to the database and memory index.
     fn handle_change_event_with_reference(&self, event: FileChangeEvent, file_reference: Option<u64>) -> bool {
         let Some(ref db) = self.database else {
             return false;

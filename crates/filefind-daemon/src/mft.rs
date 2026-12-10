@@ -175,6 +175,9 @@ impl MftScanner {
     }
 
     /// Create a new MFT scanner (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[cfg(not(windows))]
     pub fn new(_drive_letter: char) -> Result<Self> {
         bail!("MFT scanning is only supported on Windows");
@@ -191,6 +194,9 @@ impl MftScanner {
     }
 
     /// Scan the MFT (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[expect(dead_code, reason = "public API for full volume scanning")]
     #[expect(clippy::unused_self, reason = "signature mirrors the Windows implementation")]
     #[cfg(not(windows))]
@@ -247,6 +253,9 @@ impl MftScanner {
     }
 
     /// Scan the MFT with path filters (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[expect(clippy::unused_self, reason = "signature mirrors the Windows implementation")]
     #[cfg(not(windows))]
     pub fn scan_filtered(&self, _path_filters: &[String]) -> Result<Vec<FileEntry>> {
@@ -254,6 +263,9 @@ impl MftScanner {
     }
 
     /// Get volume information for the scanned drive.
+    ///
+    /// # Errors
+    /// Returns an error if the Windows volume information API call fails.
     #[cfg(windows)]
     pub fn get_volume_info(&self) -> Result<IndexedVolume> {
         let root_path: Vec<u16> = format!("{}:\\", self.drive_letter)
@@ -297,6 +309,9 @@ impl MftScanner {
     }
 
     /// Get volume information (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[expect(clippy::unused_self, reason = "signature mirrors the Windows implementation")]
     #[cfg(not(windows))]
     pub fn get_volume_info(&self) -> Result<IndexedVolume> {

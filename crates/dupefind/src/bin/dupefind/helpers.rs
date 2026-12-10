@@ -86,6 +86,9 @@ impl Drop for HashingScopeGuard {
 }
 
 /// Remove stale scan and file-hash cache entries whose files no longer exist on mounted volumes.
+///
+/// # Errors
+/// Returns an error if opening the cache database or removing stale entries fails.
 pub fn clean_cache(verbose: bool) -> Result<()> {
     let mut cache = ScanCache::open()?;
     let stats = cache.cache_stats()?;

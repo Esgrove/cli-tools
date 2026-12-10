@@ -15,6 +15,7 @@ use std::process::Command;
 /// Format of the build time, a date and a time without spaces so the version line splits cleanly on spaces.
 const BUILD_TIME_FORMAT: &str = "%Y-%m-%d_%H:%M:%S";
 
+/// Emit compile-time version and build metadata environment variables for Cargo.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/format.rs");

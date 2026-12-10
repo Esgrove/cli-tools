@@ -114,10 +114,12 @@ impl DaemonSandbox {
         }
     }
 
+    /// Return the canonicalized path of the first temporary root.
     fn root_a_path(&self) -> PathBuf {
         dunce::canonicalize(self.root_a.path()).expect("canonicalize root_a")
     }
 
+    /// Return the canonicalized path of the second temporary root.
     fn root_b_path(&self) -> PathBuf {
         dunce::canonicalize(self.root_b.path()).expect("canonicalize root_b")
     }
@@ -157,10 +159,12 @@ impl DaemonSandbox {
         ChildGuard::new(child)
     }
 
+    /// Build an [`IpcClient`] connected to this sandbox's private Unix socket.
     fn ipc_client(&self) -> IpcClient {
         IpcClient::new().with_pipe_path(self.socket_path.clone())
     }
 
+    /// Open this sandbox's isolated index database.
     fn open_database(&self) -> Database {
         Database::open(&self.database_path).expect("open daemon database")
     }

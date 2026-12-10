@@ -5,6 +5,7 @@
 use cli_tools_dupefind::DupeFileInfo;
 use cli_tools_dupefind::hash::{calculate_file_hash, collect_hash_candidates, group_hash_matches};
 
+/// Build a [`DupeFileInfo`] for an `.mp4` test file at `path`.
 fn file_info(path: std::path::PathBuf) -> DupeFileInfo {
     DupeFileInfo::new(path, "mp4".to_string())
 }

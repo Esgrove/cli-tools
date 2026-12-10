@@ -15,6 +15,7 @@ use cli_tools_common::CompletionArgs;
 
 use config::Config;
 
+/// Command-line arguments for `vres`.
 #[derive(Parser, Debug)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Add video resolution to filenames")]
 pub struct Args {
@@ -67,6 +68,7 @@ enum VideoResolutionCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments, build configuration, and run video resolution processing.
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(VideoResolutionCommand::Completion(completion)) = &args.command {

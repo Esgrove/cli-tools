@@ -359,6 +359,7 @@ impl DotFormat<'_> {
         }
     }
 
+    /// Move configured patterns to the start of the filename.
     fn move_to_start(&self, name: &mut String) {
         for re in &self.config.move_to_start {
             if let Some(matched) = re.find(name) {
@@ -368,6 +369,7 @@ impl DotFormat<'_> {
         }
     }
 
+    /// Move configured patterns to the end of the filename.
     fn move_to_end(&self, name: &mut String) {
         for re in &self.config.move_to_end {
             if let Some(matched) = re.find(name) {
@@ -410,6 +412,7 @@ impl DotFormat<'_> {
         }
     }
 
+    /// Remove configured patterns from the prefix before their last occurrence in the filename.
     fn remove_from_start(&self, name: &mut String) {
         for re in &self.config.remove_from_start {
             if let Some(last_match) = re.find_iter(name).last()

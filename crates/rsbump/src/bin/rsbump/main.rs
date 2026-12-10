@@ -23,6 +23,7 @@ use cli_tools_rsbump::{RustVersion, bump_projects, check_tools, ensure_none_fail
 use crate::config::Config;
 use crate::progress::ProgressPrinter;
 
+/// Command-line arguments for `rsbump`.
 #[derive(Parser)]
 #[command(
     author,
@@ -84,6 +85,7 @@ enum RsbumpCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments and run `rsbump` across discovered Rust projects.
 fn main() -> Result<()> {
     let args = Args::parse();
 

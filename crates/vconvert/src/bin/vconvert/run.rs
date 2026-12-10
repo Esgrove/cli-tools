@@ -20,6 +20,9 @@ use crate::reporter::{Reporter, SharedPathChanges};
 ///
 /// Setting the abort flag stops a conversion run after the current file.
 /// Completed renames and removals are recorded in `path_changes` until they are applied to the filefind index.
+///
+/// # Errors
+/// Returns an error if database operations, tool checks, scanning, or video processing fail.
 pub fn run(config: &Config, abort_flag: &AtomicBool, path_changes: &SharedPathChanges) -> Result<()> {
     match config.database_mode {
         Some(DatabaseMode::Clear) => Database::open_default().and_then(|database| clear_database(&database)),

@@ -19,6 +19,7 @@ use colored::Colorize;
 
 use crate::thumbnail::ThumbnailCreator;
 
+/// Command-line arguments for `thumbs`.
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Create thumbnail sheets for video files using ffmpeg")]
 pub(crate) struct ThumbnailArgs {
@@ -91,6 +92,7 @@ enum ThumbnailCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments, install the Ctrl+C handler, and generate video thumbnail sheets.
 fn main() -> Result<()> {
     let args = ThumbnailArgs::parse();
     if let Some(ThumbnailCommand::Completion(completion)) = &args.command {

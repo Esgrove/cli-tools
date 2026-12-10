@@ -214,10 +214,12 @@ impl CommandSpec {
 }
 
 impl LineSplitter {
+    /// Create an empty incremental line splitter.
     const fn new() -> Self {
         Self { buffer: Vec::new() }
     }
 
+    /// Append raw output bytes and emit completed non-blank lines to `on_line`.
     fn feed_bytes<F: FnMut(&str)>(&mut self, chunk: &[u8], mut on_line: F) {
         for &byte in chunk {
             if byte == b'\n' || byte == b'\r' {
@@ -231,10 +233,12 @@ impl LineSplitter {
         }
     }
 
+    /// Flush any remaining buffered bytes as a final line when output ends.
     fn finish<F: FnMut(&str)>(&mut self, mut on_line: F) {
         self.flush_current(&mut on_line);
     }
 
+    /// Decode, strip ANSI escape sequences from, and emit the current buffer if non-blank.
     fn flush_current<F: FnMut(&str)>(&mut self, on_line: &mut F) {
         if self.buffer.is_empty() {
             return;

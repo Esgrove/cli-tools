@@ -174,6 +174,7 @@ fn repository_with_tasks(task_file: &str) -> TempTree {
     tree
 }
 
+/// Run `xtask` in `directory` with plain, non-colored output and isolated configuration.
 fn run_xtask(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["--output", "plain", "--color", "never"])
@@ -187,6 +188,7 @@ fn run_xtask(directory: &Path, args: &[&str]) -> Output {
         .expect("xtask should start")
 }
 
+/// Decode `output.stdout` as lossy UTF-8.
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -698,6 +700,7 @@ fn help_for_an_unknown_name_fails() {
     assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
 }
 
+/// Decode `output.stderr` as lossy UTF-8.
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -957,6 +960,7 @@ fn failed_bump_commit_rerun_hint_commits_once_without_rebumping_or_taking_unrela
     assert_eq!(staged, "notes.txt", "unrelated staged work must remain staged");
 }
 
+/// Run `xtask clean` in `directory` with an explicit `CLI_TOOLS_CONFIG` path and isolated environment.
 fn run_xtask_clean(directory: &Path, config_path: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["--color", "never", "clean"])

@@ -5,6 +5,7 @@
 use clap::{Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
+/// Command-line arguments for `div`.
 #[derive(Parser)]
 #[command(
     author,
@@ -45,6 +46,7 @@ enum DividerCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments and print the formatted divider lines.
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(DividerCommand::Completion(completion)) = &args.command {

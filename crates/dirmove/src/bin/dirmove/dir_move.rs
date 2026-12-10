@@ -72,6 +72,9 @@ impl DirMove {
     /// All input files
     /// and candidate input directories are matched against directories found under all output roots.
     /// If no output roots are provided, the input roots are also used as output roots.
+    ///
+    /// # Errors
+    /// Returns an error if input or output roots cannot be resolved or user configuration fails to load.
     pub fn try_from_args(args: DirMoveArgs) -> anyhow::Result<Self> {
         let roots = Roots::resolve(&args.path, &args.output)?;
         let config = config_from_args(args)?;
@@ -114,6 +117,9 @@ impl DirMove {
     /// Existing maintenance steps run first, then whole-directory merge offers are made
     /// before normal file-to-directory matching.
     /// Create mode runs last and uses the first output root for newly-created directories.
+    ///
+    /// # Errors
+    /// Returns an error if any unpack, merge, matching, or create pass fails.
     pub fn run(&self) -> anyhow::Result<()> {
         let result = self.run_passes();
         self.apply_completed_changes();

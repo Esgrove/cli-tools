@@ -53,6 +53,7 @@ impl ConditionContext<'_> {
         self.evaluate(&condition, 0)
     }
 
+    /// Evaluate a parsed condition tree with recursion depth tracking to guard against cycles.
     fn evaluate(&self, condition: &Condition, depth: usize) -> Result<bool> {
         if depth > self.conditions.len() {
             bail!("Conditions refer to each other in a cycle");
@@ -60,6 +61,7 @@ impl ConditionContext<'_> {
         condition.evaluate(&mut |name| self.resolve(name, depth))
     }
 
+    /// Resolve a single condition identifier against flags, named conditions, and built-ins.
     fn resolve(&self, name: &str, depth: usize) -> Result<bool> {
         if let Some(enabled) = self.flags.get(name) {
             return Ok(*enabled);

@@ -195,6 +195,9 @@ impl DriveCoverageContext {
 ///   Used for complete rebuilds.
 ///
 /// Clean scan is automatically used when the database is new or empty.
+///
+/// # Errors
+/// Returns an error if opening the database or scanning any target path fails.
 pub async fn run_scan(path: Option<PathBuf>, config: &Config) -> Result<()> {
     let database_path = config.database_path();
 
@@ -238,6 +241,9 @@ pub async fn run_configured_scan(config: &Config) -> Result<ConfiguredScanOutcom
 /// * `database` - Database to store entries in
 /// * `scan_path` - Path to scan
 /// * `config` - Configuration settings
+///
+/// # Errors
+/// Returns an error if `scan_path` is inaccessible or scanning or indexing it fails.
 pub async fn scan_single_path(database: &mut Database, scan_path: &Path, config: &Config) -> Result<()> {
     let clean_scan = should_clean_scan(database, config)?;
 
@@ -361,6 +367,9 @@ pub fn validate_configured_roots(config: &Config) -> Result<()> {
 /// # Arguments
 /// * `database` - Database to store entries in
 /// * `config` - Configuration settings
+///
+/// # Errors
+/// Returns an error if any configured path is inaccessible or fails to scan.
 pub async fn scan_configured_paths(database: &mut Database, config: &Config) -> Result<()> {
     let outcome = scan_configured_paths_outcome(database, config).await?;
     let failed_paths = outcome.inaccessible_paths.len() + outcome.failed_tasks;
@@ -581,6 +590,7 @@ async fn scan_directory_to_db_with_scope(
     Ok(count)
 }
 
+/// Scan local directories on `drive_letter`, preferring NTFS MFT scanning and falling back to directory walks.
 async fn scan_local_directories(drive_letter: char, paths: Vec<String>, scope: Arc<IndexScope>) -> Vec<ScanResult> {
     let label = format!("{drive_letter}:");
     let start = Instant::now();

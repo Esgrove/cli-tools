@@ -105,6 +105,10 @@ enum ThumbnailOutcome {
 
 impl ThumbnailCreator {
     /// Create a new thumbnail creator from command line arguments.
+    ///
+    /// # Errors
+    /// Returns an error if required media tools are missing, the input path cannot be resolved,
+    /// or configuration loading fails.
     pub fn new(args: &ThumbnailArgs) -> Result<Self> {
         Self::check_dependencies()?;
 
@@ -132,6 +136,9 @@ impl ThumbnailCreator {
     }
 
     /// Run the thumbnail creation process, stopping before new files when `abort_flag` is set.
+    ///
+    /// # Errors
+    /// Returns an error if input files cannot be discovered or if thumbnail creation fails.
     pub fn run_with_abort(&self, abort_flag: &AtomicBool) -> Result<()> {
         let video_files = self.gather_video_files()?;
 

@@ -68,6 +68,7 @@ pub enum TrayCommand {
     },
 }
 
+/// Parse arguments, configure logging, and start the `filefind-tray` application.
 fn main() -> Result<()> {
     let args = TrayArgs::parse();
 

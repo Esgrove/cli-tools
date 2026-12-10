@@ -48,6 +48,7 @@ struct DaemonCli {
     verbose: bool,
 }
 
+/// Subcommands for `filefindd`.
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start the daemon and begin indexing
@@ -124,6 +125,7 @@ enum Command {
     },
 }
 
+/// Parse arguments and dispatch the requested `filefindd` command.
 fn main() -> Result<()> {
     let args = DaemonCli::parse();
 

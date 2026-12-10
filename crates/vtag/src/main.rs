@@ -19,6 +19,7 @@ use regex::Regex;
 static CMAKE_VERSION_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[0-9]+(?:\.[0-9]+){0,3}\z").expect("Invalid regex"));
 
+/// Command-line arguments for `vtag`.
 #[derive(Parser, Debug)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Create git version tags for a project (CMake, Python, Rust)")]
 struct Args {
@@ -243,6 +244,7 @@ impl fmt::Display for ProjectType {
     }
 }
 
+/// Parse arguments and create or push project version tags.
 fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(VersionTagCommand::Completion(completion)) = &args.command {

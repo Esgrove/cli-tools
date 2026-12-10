@@ -773,6 +773,7 @@ fn execute_moves(
     )
 }
 
+/// Restore a previously backed-up destination file if a replacement move fails.
 fn restore_destination_backup(backup: Option<DestinationBackup>, destination: &Path) -> Result<()> {
     if let Some(backup) = backup {
         if fs::symlink_metadata(destination).is_ok() {
@@ -796,6 +797,7 @@ fn restore_destination_backup(backup: Option<DestinationBackup>, destination: &P
     Ok(())
 }
 
+/// Compute the BLAKE3 hash of the file at `path`.
 fn hash_file(path: &Path) -> Result<blake3::Hash> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -813,6 +815,7 @@ fn hash_file(path: &Path) -> Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
+/// Return whether `source` and `destination` have identical byte lengths and BLAKE3 hashes.
 fn files_have_same_contents(source: &Path, destination: &Path) -> Result<bool> {
     if fs::metadata(source)?.len() != fs::metadata(destination)?.len() {
         return Ok(false);
@@ -880,6 +883,7 @@ fn deduplicate_identical_file(
     }
 }
 
+/// Fail the move when `destination` appeared on disk after planning and overwrite is disabled.
 fn reject_unexpected_destination(destination: &Path, force_overwrite: bool) -> Result<(), MoveError> {
     if fs::symlink_metadata(destination).is_ok() && !force_overwrite {
         return Err(MoveError::Failed(anyhow::anyhow!(
