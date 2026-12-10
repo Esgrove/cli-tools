@@ -11,36 +11,34 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
+use std::io;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
-};
+use crate::into_nfc;
 
-use crate::{append_extension_to_path, into_nfc};
-
+mod copy;
+mod identity;
 mod path_change;
 mod progress_copy;
 
+use copy::{copy_file_with_times_reporting, copy_symlink, create_unique_sibling_file};
+#[cfg(test)]
+use copy::{replace_target_with_staged_copy, resolve_symlink_target};
+use identity::same_entry_metadata_without_following;
+#[cfg(test)]
+use identity::{
+    has_valid_windows_file_id, paths_refer_to_same_file_by_canonical_path, same_windows_file_id, windows_file_reference,
+};
+
+pub use copy::{copy_dir_recursive, copy_file_with_times, unique_sibling_path, write_atomically};
+pub use identity::{
+    directory_is_case_sensitive, file_reference, is_case_only_change, paths_refer_to_same_entry,
+    paths_refer_to_same_file,
+};
 pub use path_change::PathChange;
 pub use progress_copy::CopyProgress;
-
-/// Mask of the 48-bit MFT record number in an NTFS file reference, without the 16-bit sequence number.
-#[cfg(any(windows, test))]
-const FILE_REFERENCE_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Planned destination paths for one batch of renames or moves.
 ///
@@ -115,77 +113,6 @@ impl TargetReservations {
     /// Comparison key for a path, normalized before applying lowercase mappings.
     fn key(path: &Path) -> String {
         into_nfc(path.to_string_lossy().into_owned()).to_lowercase()
-    }
-}
-
-/// Check whether two paths refer to the same filesystem entry.
-///
-/// Symbolic links are followed, so a link and its target count as the same file.
-/// Paths that do not exist never refer to the same file unless they are identical.
-#[must_use]
-pub fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-
-    paths_refer_to_same_file_by_metadata(left, right) || paths_refer_to_same_file_by_canonical_path(left, right)
-}
-
-/// Check whether the target only changes the capitalization of the source file name.
-///
-/// Both paths must share the same parent directory,
-/// and the file names must differ but be equal after Unicode lowercasing.
-/// Names that are not valid UTF-8 never count as a case only change.
-#[must_use]
-pub fn is_case_only_change(source: &Path, target: &Path) -> bool {
-    if source.parent() != target.parent() {
-        return false;
-    }
-    let (Some(source_name), Some(target_name)) = (
-        source.file_name().and_then(|name| name.to_str()),
-        target.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return false;
-    };
-
-    source_name != target_name && source_name.to_lowercase() == target_name.to_lowercase()
-}
-
-/// Check whether a directory lives on a case-sensitive file system.
-///
-/// Creates and removes a small probe file inside the directory.
-///
-/// # Errors
-/// Returns an error if the probe file cannot be created or removed.
-pub fn directory_is_case_sensitive(directory: &Path) -> io::Result<bool> {
-    let mut counter: u32 = 0;
-    loop {
-        let lower_name = if counter == 0 {
-            ".case-probe.tmp".to_string()
-        } else {
-            format!(".case-probe.{counter}.tmp")
-        };
-        let upper_name = lower_name.to_uppercase();
-        let lower_path = directory.join(&lower_name);
-        let upper_path = directory.join(&upper_name);
-        if fs::symlink_metadata(&upper_path).is_ok() {
-            counter = counter.checked_add(1).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AlreadyExists, "Exhausted case sensitivity probe names")
-            })?;
-            continue;
-        }
-        match fs::OpenOptions::new().write(true).create_new(true).open(&lower_path) {
-            Ok(probe_file) => {
-                drop(probe_file);
-                let case_sensitive = fs::symlink_metadata(&upper_path).is_err();
-                fs::remove_file(&lower_path)?;
-                return Ok(case_sensitive);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                counter = counter.checked_add(1).ok_or(error)?;
-            }
-            Err(error) => return Err(error),
-        }
     }
 }
 
@@ -399,62 +326,6 @@ pub fn remove_empty_directories(root: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
-/// Replace the contents of a file without ever leaving it partly written.
-///
-/// The new contents go to a temporary file next to the target, which takes the permissions of the target
-/// and is then renamed over it, so an interrupted write leaves the original file as it was.
-/// The temporary file is not synced to disk before the rename,
-/// since the rename alone protects against interrupted runs.
-/// On macOS a sync is a full device flush that takes milliseconds per file,
-/// which would dominate the run time of tools that rewrite thousands of files.
-/// A symbolic link is resolved first, so the file it points to is updated and the link stays a link.
-///
-/// # Errors
-/// Returns an error if the temporary file cannot be written or renamed over the target.
-pub fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    let target = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        dunce::canonicalize(path).or_else(|_| resolve_symlink_target(path))?
-    } else {
-        path.to_path_buf()
-    };
-    let target_permissions = fs::metadata(&target).ok().map(|metadata| metadata.permissions());
-
-    let (mut temp_file, temporary) = create_unique_sibling_file(&target, "tmp", target_permissions.as_ref())?;
-    let result = (|| {
-        temp_file.write_all(contents.as_ref())?;
-        drop(temp_file);
-        if let Some(ref permissions) = target_permissions {
-            #[cfg(windows)]
-            if permissions.readonly() {
-                let mut writable = permissions.clone();
-                #[expect(
-                    clippy::permissions_set_readonly_false,
-                    reason = "clearing the read-only flag is intended here"
-                )]
-                writable.set_readonly(false);
-                let _ = fs::set_permissions(&target, writable);
-            }
-            fs::set_permissions(&temporary, permissions.clone())?;
-        }
-        fs::rename(&temporary, &target)
-    })();
-    if result.is_err() {
-        if let Ok(metadata) = fs::metadata(&temporary) {
-            let mut permissions = metadata.permissions();
-            if permissions.readonly() {
-                #[expect(
-                    clippy::permissions_set_readonly_false,
-                    reason = "clearing the read-only flag is intended here"
-                )]
-                permissions.set_readonly(false);
-                let _ = fs::set_permissions(&temporary, permissions);
-            }
-        }
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
 /// Check that the existing parent directories of `target` beneath `root` are real directories.
 ///
 /// The caller supplies a trusted `root`, which is not checked.
@@ -500,123 +371,24 @@ pub fn check_destination_parents(root: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Recursively copy a directory and its contents, keeping file modification times.
-///
-/// Symbolic links are recreated as links on Unix instead of being followed.
-///
-/// # Errors
-/// Returns an `InvalidInput` error without copying anything when the target is the source
-/// or lies inside it, since the copy would never finish.
-/// Otherwise returns an error if directory creation, reading, or file copying fails.
-pub fn copy_dir_recursive(source: &Path, target: &Path) -> io::Result<()> {
-    let canonical_source = dunce::canonicalize(source)?;
-    let canonical_target = canonicalize_existing_prefix(target)?;
-    if canonical_target.starts_with(&canonical_source) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Cannot copy directory {} into itself at {}",
-                source.display(),
-                target.display()
-            ),
-        ));
+/// Remove a temporary staging file, symlink, or directory on rollback or skip.
+pub(super) fn remove_staging_path(path: &Path) {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let mut permissions = metadata.permissions();
+            if !metadata.file_type().is_symlink() && permissions.readonly() {
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "clearing the read-only flag is intended here"
+                )]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(path, permissions);
+            }
+            let _ = remove_file_or_symlink(path);
+        }
     }
-
-    let mut visited = HashSet::new();
-    visited.insert(canonical_source);
-    copy_dir_contents(source, target, &mut visited)
-}
-
-/// Copy one file, keeping its permissions and modification time.
-///
-/// The modification time is applied before read-only permissions so copying read-only files succeeds.
-/// An existing target is replaced through a temporary sibling only once the copy is complete,
-/// so a failed copy removes any new file and leaves a pre-existing target intact.
-///
-/// # Errors
-/// Returns `InvalidInput` if the source and target refer to the same file.
-/// Also returns an error if the copy fails or the metadata cannot be read or applied.
-pub fn copy_file_with_times(source: &Path, target: &Path) -> io::Result<u64> {
-    copy_file_with_times_reporting(source, target, None)
-}
-
-/// Return a path next to `path` with the given extension appended that does not exist yet.
-///
-/// Useful for temporary files that are renamed over the final path once complete.
-#[must_use]
-pub fn unique_sibling_path(path: &Path, extension: &str) -> PathBuf {
-    let mut candidate = append_extension_to_path(path, extension);
-    let mut counter = 1_u32;
-    while fs::symlink_metadata(&candidate).is_ok() {
-        candidate = append_extension_to_path(path, format!("{counter}.{extension}"));
-        let Some(next) = counter.checked_add(1) else {
-            break;
-        };
-        counter = next;
-    }
-    candidate
-}
-
-/// Return the NTFS file reference of an existing path, the MFT record number the filefind index stores.
-///
-/// The 16-bit sequence number is masked out,
-/// matching the references the USN journal and the MFT enumeration report.
-/// A final symbolic link is not followed.
-/// Returns `None` when the path cannot be opened, and on platforms other than Windows.
-#[must_use]
-#[cfg_attr(
-    not(windows),
-    expect(clippy::missing_const_for_fn, reason = "the Windows body calls a non-const function")
-)]
-pub fn file_reference(path: &Path) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        windows_file_identity(path, false).and_then(|(id, _)| windows_file_reference(id))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-/// Check whether two existing paths name the same directory entry without following a final symbolic link.
-///
-/// Two hard links to the same inode in different directories
-/// or under different names in the same directory are separate directory entries,
-/// so this returns `false` for them.
-/// Two spellings of the same directory entry on a case-insensitive
-/// or Unicode-normalizing file system return `true`.
-#[must_use]
-pub fn paths_refer_to_same_entry(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return fs::symlink_metadata(left).is_ok();
-    }
-
-    let (Some(left_parent), Some(right_parent)) = (parent_dir_for_comparison(left), parent_dir_for_comparison(right))
-    else {
-        return false;
-    };
-    if !paths_refer_to_same_file(left_parent, right_parent) {
-        return false;
-    }
-
-    let Some((is_directory, link_count)) = same_entry_metadata_without_following(left, right) else {
-        return false;
-    };
-
-    let (Some(left_name), Some(right_name)) = (left.file_name(), right.file_name()) else {
-        return false;
-    };
-    if left_name == right_name {
-        return true;
-    }
-
-    if !is_directory && link_count > 1 && directory_has_both_entries(left_parent, left_name, right_name) {
-        return false;
-    }
-
-    true
 }
 
 /// Publish a finished copy at `destination` respecting `policy`, and remove `source` once it is published.
@@ -790,258 +562,6 @@ fn remove_file_or_symlink(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// Remove a temporary staging file, symlink, or directory on rollback or skip.
-fn remove_staging_path(path: &Path) {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if metadata.is_dir() {
-            let _ = fs::remove_dir_all(path);
-        } else {
-            let mut permissions = metadata.permissions();
-            if !metadata.file_type().is_symlink() && permissions.readonly() {
-                #[expect(
-                    clippy::permissions_set_readonly_false,
-                    reason = "clearing the read-only flag is intended here"
-                )]
-                permissions.set_readonly(false);
-                let _ = fs::set_permissions(path, permissions);
-            }
-            let _ = remove_file_or_symlink(path);
-        }
-    }
-}
-
-/// Resolve the destination path of a symlink when canonicalization fails, such as for a dangling link.
-fn resolve_symlink_target(link_path: &Path) -> io::Result<PathBuf> {
-    let raw_target = fs::read_link(link_path)?;
-    if raw_target.is_absolute() {
-        Ok(raw_target)
-    } else {
-        Ok(link_path.parent().unwrap_or_else(|| Path::new(".")).join(raw_target))
-    }
-}
-
-/// Create a brand-new sibling temporary file with `O_EXCL` semantics so concurrent writers cannot collide.
-fn create_unique_sibling_file(
-    target: &Path,
-    extension: &str,
-    target_permissions: Option<&fs::Permissions>,
-) -> io::Result<(fs::File, PathBuf)> {
-    let mut counter: u32 = 0;
-    loop {
-        let candidate = if counter == 0 {
-            append_extension_to_path(target, extension)
-        } else {
-            append_extension_to_path(target, format!("{counter}.{extension}"))
-        };
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(permissions) = target_permissions {
-            // Ensure the file starts at least as restrictive as the target while remaining writable during staging.
-            options.mode(permissions.mode() | 0o200);
-        }
-        #[cfg(not(unix))]
-        let _ = target_permissions;
-        match options.open(&candidate) {
-            Ok(file) => return Ok((file, candidate)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                counter = counter.checked_add(1).ok_or(error)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Copy directory contents after the caller has checked that the target is outside the source.
-fn copy_dir_contents(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        let file_type = entry.file_type()?;
-
-        if file_type.is_dir() {
-            copy_dir_contents(&source_path, &target_path, visited)?;
-        } else if file_type.is_symlink() {
-            copy_symlink(&source_path, &target_path, visited)?;
-        } else if file_type.is_file() {
-            copy_file_with_times(&source_path, &target_path)?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Cannot copy special file: {}", source_path.display()),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Copy one file like [`copy_file_with_times`], reporting the copied bytes to `progress` when provided.
-fn copy_file_with_times_reporting(source: &Path, target: &Path, progress: Option<CopyProgress<'_>>) -> io::Result<u64> {
-    let mut source_file = fs::File::open(source)?;
-    let metadata = source_file.metadata()?;
-    let modified = metadata.modified()?;
-    let permissions = metadata.permissions();
-
-    if paths_refer_to_same_file(source, target) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Cannot copy {} onto the same file at {}",
-                source.display(),
-                target.display()
-            ),
-        ));
-    }
-
-    let target_existed = match fs::symlink_metadata(target) {
-        Ok(target_meta) if target_meta.is_dir() => {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                format!("Cannot copy file onto existing directory: {}", target.display()),
-            ));
-        }
-        Ok(_) => true,
-        Err(_) => false,
-    };
-
-    // An existing target (including a dangling symlink) is staged through a sibling temporary file
-    // without opening or mutating the target before the copy finishes.
-    let (mut written_file, temporary_path) = if target_existed {
-        let (temporary_file, temporary_path) = create_unique_sibling_file(target, "copy-tmp", None)?;
-        (temporary_file, Some(temporary_path))
-    } else {
-        match fs::OpenOptions::new().write(true).create_new(true).open(target) {
-            Ok(target_file) => {
-                #[cfg(unix)]
-                let same_file = same_unix_file_identity(&metadata, &target_file.metadata()?);
-                #[cfg(windows)]
-                let same_file = {
-                    let (source_id, _) = windows_file_information(source_file.as_raw_handle())?;
-                    let (target_id, _) = windows_file_information(target_file.as_raw_handle())?;
-                    same_windows_file_id(source_id, target_id)
-                };
-                #[cfg(not(any(unix, windows)))]
-                let same_file = paths_refer_to_same_file(source, target);
-                if same_file {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "Cannot copy {} onto the same file at {}",
-                            source.display(),
-                            target.display()
-                        ),
-                    ));
-                }
-                (target_file, None)
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (temporary_file, temporary_path) = create_unique_sibling_file(target, "copy-tmp", None)?;
-                (temporary_file, Some(temporary_path))
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    let written_path = temporary_path.as_deref().unwrap_or(target);
-
-    let copy_result = (|| -> io::Result<u64> {
-        let bytes = match progress {
-            Some(progress) => progress_copy::copy_with_progress(&mut source_file, &mut written_file, progress)?,
-            None => io::copy(&mut source_file, &mut written_file)?,
-        };
-        written_file.set_modified(modified)?;
-        Ok(bytes)
-    })();
-    drop(written_file);
-
-    let published = copy_result.and_then(|bytes| {
-        fs::set_permissions(written_path, permissions)?;
-        if let Some(temporary_path) = &temporary_path {
-            replace_target_with_staged_copy(temporary_path, target)?;
-        }
-        Ok(bytes)
-    });
-    if published.is_err() {
-        remove_staging_path(written_path);
-    }
-    published
-}
-
-/// Rename a completed `.copy-tmp` file over `target` using the rollback-safe overwrite path of [`safe_rename`].
-fn replace_target_with_staged_copy(temporary_path: &Path, target: &Path) -> io::Result<()> {
-    safe_rename(temporary_path, target, OverwritePolicy::Overwrite).map(|_| ())
-}
-
-/// Recreate a symbolic link at the target.
-#[cfg(unix)]
-fn copy_symlink(source: &Path, target: &Path, _visited: &mut HashSet<PathBuf>) -> io::Result<()> {
-    let link_target = fs::read_link(source)?;
-    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        fs::remove_file(target)?;
-    }
-    std::os::unix::fs::symlink(link_target, target)
-}
-
-/// Copy the target a symbolic link points to, since creating links needs extra privileges on Windows.
-#[cfg(not(unix))]
-fn copy_symlink(source: &Path, target: &Path, visited: &mut HashSet<PathBuf>) -> io::Result<()> {
-    if fs::metadata(source)?.is_dir() {
-        let canonical = dunce::canonicalize(source)?;
-        if !visited.insert(canonical.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Detected symlink directory cycle at {}", source.display()),
-            ));
-        }
-        let result = copy_dir_contents(source, target, visited);
-        visited.remove(&canonical);
-        result
-    } else {
-        copy_file_with_times(source, target).map(|_| ())
-    }
-}
-
-/// Canonicalize the longest existing prefix of a path and apply the remaining components lexically.
-fn canonicalize_existing_prefix(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-
-    let components: Vec<Component<'_>> = absolute.components().collect();
-    for prefix_len in (1..=components.len()).rev() {
-        let prefix: PathBuf = components.get(..prefix_len).unwrap_or_default().iter().collect();
-        if let Ok(mut canonical) = dunce::canonicalize(&prefix) {
-            for component in components.get(prefix_len..).unwrap_or_default() {
-                match component {
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        canonical.pop();
-                    }
-                    other => canonical.push(other.as_os_str()),
-                }
-            }
-            return Ok(canonical);
-        }
-    }
-
-    let mut normalized = PathBuf::new();
-    for component in components {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
-}
-
 /// Rename through a unique temporary sibling of the target, for spelling only changes.
 fn rename_through_temporary(source: &Path, target: &Path) -> io::Result<()> {
     let temporary = unique_sibling_path(target, "rename-tmp");
@@ -1052,201 +572,6 @@ fn rename_through_temporary(source: &Path, target: &Path) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
-}
-
-/// Parent directory used for comparing whether two paths sit in the same directory.
-fn parent_dir_for_comparison(path: &Path) -> Option<&Path> {
-    let parent = path.parent()?;
-    if parent.as_os_str().is_empty() {
-        Some(Path::new("."))
-    } else {
-        Some(parent)
-    }
-}
-
-/// Return whether two distinct directory entries in `directory` match `left_name` and `right_name`.
-///
-/// Matching checks both exact bytes and Unicode-normalized case-folded spellings
-/// so that hard links in the same directory are never collapsed on case-insensitive file systems.
-fn directory_has_both_entries(directory: &Path, left_name: &std::ffi::OsStr, right_name: &std::ffi::OsStr) -> bool {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return false;
-    };
-    let left_key = into_nfc(left_name.to_string_lossy().into_owned()).to_lowercase();
-    let right_key = into_nfc(right_name.to_string_lossy().into_owned()).to_lowercase();
-    let mut matching_entries = 0usize;
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let key = into_nfc(name.to_string_lossy().into_owned()).to_lowercase();
-        let matches = name == left_name || name == right_name || key == left_key || key == right_key;
-        if matches {
-            matching_entries += 1;
-            if matching_entries >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Compare entry identity without following a final symbolic link.
-///
-/// Returns `Some((is_directory, link_count))` when both paths name the same underlying object.
-#[cfg(unix)]
-fn same_entry_metadata_without_following(left: &Path, right: &Path) -> Option<(bool, u64)> {
-    let left_meta = fs::symlink_metadata(left).ok()?;
-    let right_meta = fs::symlink_metadata(right).ok()?;
-    if same_unix_file_identity(&left_meta, &right_meta) {
-        Some((left_meta.is_dir(), left_meta.nlink()))
-    } else {
-        None
-    }
-}
-
-/// Compare entry identity without following a final symbolic link on Windows.
-///
-/// Returns `Some((is_directory, link_count))` when both paths name the same underlying object.
-#[cfg(windows)]
-fn same_entry_metadata_without_following(left: &Path, right: &Path) -> Option<(bool, u64)> {
-    let (left_id, left_links) = windows_file_identity(left, false)?;
-    let (right_id, _) = windows_file_identity(right, false)?;
-    if left_id == right_id {
-        let is_directory = fs::symlink_metadata(left).ok()?.is_dir();
-        Some((is_directory, u64::from(left_links)))
-    } else {
-        None
-    }
-}
-
-/// Fallback when neither Unix nor Windows file identity metadata is available.
-#[cfg(not(any(unix, windows)))]
-const fn same_entry_metadata_without_following(_left: &Path, _right: &Path) -> Option<(bool, u64)> {
-    None
-}
-
-/// Compare device and inode numbers for two sets of Unix file metadata.
-#[cfg(unix)]
-fn same_unix_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-/// Compare device and inode numbers, following symbolic links.
-#[cfg(unix)]
-fn paths_refer_to_same_file_by_metadata(left: &Path, right: &Path) -> bool {
-    match (fs::metadata(left), fs::metadata(right)) {
-        (Ok(left), Ok(right)) => same_unix_file_identity(&left, &right),
-        _ => false,
-    }
-}
-
-/// Compare Windows volume serial number and file index, following symbolic links.
-#[cfg(windows)]
-fn paths_refer_to_same_file_by_metadata(left: &Path, right: &Path) -> bool {
-    let Some((left_id, _)) = windows_file_identity(left, true) else {
-        return false;
-    };
-    let Some((right_id, _)) = windows_file_identity(right, true) else {
-        return false;
-    };
-
-    left_id == right_id
-}
-
-/// Read the Windows volume serial, file index, and link count for `path`.
-#[cfg(windows)]
-fn windows_file_identity(path: &Path, follow_symlinks: bool) -> Option<((u32, u32, u32), u32)> {
-    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let flags = if follow_symlinks {
-        FILE_FLAG_BACKUP_SEMANTICS
-    } else {
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
-    };
-
-    // SAFETY: The path buffer is null terminated and lives for the duration of the calls.
-    // The handle returned by CreateFileW is closed before returning when it is valid.
-    #[expect(unsafe_code, reason = "opening a file handle through the Win32 API")]
-    unsafe {
-        let handle = CreateFileW(
-            path_wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            flags,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-
-        let information = windows_file_information(handle);
-        _ = CloseHandle(handle);
-        information.ok().filter(|(id, _)| has_valid_windows_file_id(*id))
-    }
-}
-
-/// Read the Windows file identity and link count from an open handle.
-#[cfg(windows)]
-fn windows_file_information(handle: std::os::windows::io::RawHandle) -> io::Result<((u32, u32, u32), u32)> {
-    // SAFETY: Callers keep the handle open for the call, and the output points to a writable structure.
-    #[expect(unsafe_code, reason = "reading file information through the Win32 API")]
-    let information = unsafe {
-        let mut information = std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>();
-        if GetFileInformationByHandle(handle, &raw mut information) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        information
-    };
-    Ok((
-        (
-            information.dwVolumeSerialNumber,
-            information.nFileIndexHigh,
-            information.nFileIndexLow,
-        ),
-        information.nNumberOfLinks,
-    ))
-}
-
-/// Fallback when neither Unix nor Windows file identity metadata is available.
-#[cfg(not(any(unix, windows)))]
-const fn paths_refer_to_same_file_by_metadata(_left: &Path, _right: &Path) -> bool {
-    false
-}
-
-/// Compare two paths after canonicalizing both of them.
-fn paths_refer_to_same_file_by_canonical_path(left: &Path, right: &Path) -> bool {
-    match (dunce::canonicalize(left), dunce::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-/// Return whether a Windows `(volume_serial, index_high, index_low)` tuple carries a non-zero file index.
-///
-/// Some Windows network redirectors
-/// and virtual filesystems return a non-zero volume serial number with a zero file index,
-/// which must not collapse distinct files into one identity.
-#[cfg(any(windows, test))]
-const fn has_valid_windows_file_id(id: (u32, u32, u32)) -> bool {
-    let (_, index_high, index_low) = id;
-    index_high != 0 || index_low != 0
-}
-
-/// Compare two Windows `(volume_serial, index_high, index_low)` tuples when both carry usable file indices.
-#[cfg(any(windows, test))]
-fn same_windows_file_id(left: (u32, u32, u32), right: (u32, u32, u32)) -> bool {
-    has_valid_windows_file_id(left) && left == right
-}
-
-/// Extract the 48-bit NTFS file reference from a Windows `(volume_serial, index_high, index_low)` tuple.
-#[cfg(any(windows, test))]
-fn windows_file_reference(id: (u32, u32, u32)) -> Option<u64> {
-    if !has_valid_windows_file_id(id) {
-        return None;
-    }
-    let (_, index_high, index_low) = id;
-    let reference = ((u64::from(index_high) << 32) | u64::from(index_low)) & FILE_REFERENCE_MASK;
-    (reference != 0).then_some(reference)
 }
 
 #[cfg(test)]
