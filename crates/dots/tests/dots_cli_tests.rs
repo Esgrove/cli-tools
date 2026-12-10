@@ -477,3 +477,41 @@ fn explicit_symlink_operand_renames_the_link_and_never_traverses_directory_symli
     assert_eq!(tree.read("target_dir/Should Not Rename.mp4"), "keep");
     assert!(!tree.exists("target_dir/Should.Not.Rename.mp4"));
 }
+
+#[test]
+fn real_rename_error_exits_nonzero_while_recording_completed_moves_and_keeping_skips_nonfatal() {
+    let tree = TempTree::new();
+    let good = tree.file_with("Good Clip.mp4", "good bytes");
+    let blocked = tree.file_with("Some Clip.mp4", "blocked bytes");
+    let blocking_dir = tree.dir("Some.Clip.mp4");
+    tree.file_with("Some.Clip.mp4/keep.txt", "nested");
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[good, blocked, blocking_dir]);
+
+    let output = run_dots(home.path(), &["--force"], tree.path());
+    assert!(
+        !output.status.success(),
+        "real rename error must exit nonzero:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Completed rename succeeds and is queued, while blocked file and directory stay intact.
+    assert_eq!(tree.read("Good.Clip.mp4"), "good bytes");
+    assert!(!tree.exists("Good Clip.mp4"));
+    assert_eq!(tree.read("Some Clip.mp4"), "blocked bytes");
+    assert_eq!(tree.read("Some.Clip.mp4/keep.txt"), "nested");
+
+    let indexed = index.indexed_paths();
+    assert!(indexed.iter().any(|path| path == "Good.Clip.mp4"), "{indexed:?}");
+    assert!(!indexed.iter().any(|path| path == "Good Clip.mp4"), "{indexed:?}");
+    assert!(indexed.iter().any(|path| path == "Some Clip.mp4"), "{indexed:?}");
+
+    // Existing-file skips without --force remain nonfatal.
+    let skip_tree = TempTree::new();
+    skip_tree.file_with("Skip Clip.mp4", "source");
+    skip_tree.file_with("Skip.Clip.mp4", "existing");
+    assert_success(&run_dots(home.path(), &[], skip_tree.path()));
+    assert_eq!(skip_tree.read("Skip Clip.mp4"), "source");
+    assert_eq!(skip_tree.read("Skip.Clip.mp4"), "existing");
+}

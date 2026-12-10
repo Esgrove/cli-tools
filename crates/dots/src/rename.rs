@@ -64,6 +64,15 @@ struct IncludeAnyPattern {
     normalized: Option<String>,
 }
 
+/// Counts of completed and failed operations from one rename batch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RenameBatchCounts {
+    /// Paths successfully renamed, merged, or planned in dry-run mode.
+    renamed: usize,
+    /// Paths that encountered an actual error while renaming, incrementing, or merging.
+    failed: usize,
+}
+
 /// One include or exclude pattern compiled from the config.
 #[derive(Debug)]
 enum PathPattern {
@@ -83,6 +92,14 @@ enum RenameTarget {
     Available,
     MergeDirectory,
     Conflict,
+}
+
+/// Result of attempting to rename a single path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleRenameOutcome {
+    Renamed,
+    Skipped,
+    Failed,
 }
 
 impl DotRename {
@@ -164,10 +181,11 @@ impl DotRename {
             return Ok(());
         }
 
-        let num_renamed = self.rename_paths(&paths_to_rename);
+        let counts = self.rename_paths(&paths_to_rename);
         let message = format!(
-            "{num_renamed} {}",
-            match (self.config.rename_directories, num_renamed > 1) {
+            "{} {}",
+            counts.renamed,
+            match (self.config.rename_directories, counts.renamed > 1) {
                 (true, true) => "directories",
                 (true, false) => "directory",
                 (false, true) => "files",
@@ -179,6 +197,17 @@ impl DotRename {
             println!("Dryrun: would have renamed {message}");
         } else {
             println!("{}", format!("Renamed {message}").green());
+        }
+        if counts.failed > 0 {
+            let (singular, plural) = if self.config.rename_directories {
+                ("directory", "directories")
+            } else {
+                ("file", "files")
+            };
+            anyhow::bail!(
+                "Failed to rename {}",
+                cli_tools_common::count_label(counts.failed, singular, plural)
+            );
         }
         Ok(())
     }
@@ -546,8 +575,8 @@ impl DotRename {
     }
 
     /// Rename all given path pairs or just print changes if dryrun is enabled.
-    fn rename_paths(&self, paths: &[(PathBuf, PathBuf)]) -> usize {
-        let mut num_renamed: usize = 0;
+    fn rename_paths(&self, paths: &[(PathBuf, PathBuf)]) -> RenameBatchCounts {
+        let mut counts = RenameBatchCounts::default();
         let max_items = paths.len();
         let max_chars = paths
             .len()
@@ -578,7 +607,8 @@ impl DotRename {
                             new_str = cli_tools_common::get_relative_path_or_filename(new_path, &self.root);
                         }
                         Err(e) => {
-                            println!("Error while incrementing name: {e}");
+                            eprintln!("{}", format!("Error while incrementing name: {e}").red());
+                            counts.failed += 1;
                             continue;
                         }
                     }
@@ -607,7 +637,7 @@ impl DotRename {
                 if is_directory_merge {
                     println!("Would merge directory: {old_str} -> {new_str}");
                 }
-                num_renamed += 1;
+                counts.renamed += 1;
                 continue;
             }
 
@@ -625,10 +655,11 @@ impl DotRename {
                         if let Err(e) = self.remove_empty_directories(path) {
                             eprintln!("{}", format!("Could not remove empty directories: {e}").red());
                         }
-                        num_renamed += 1;
+                        counts.renamed += 1;
                     }
                     Err(e) => {
                         eprintln!("{}", format!("Error merging directories: {old_str}\n{e}").red());
+                        counts.failed += 1;
                     }
                 }
                 continue;
@@ -642,17 +673,19 @@ impl DotRename {
                 continue;
             }
 
-            if self.rename_path(path, new_path, &old_str, &new_str) {
-                num_renamed += 1;
+            match self.rename_path(path, new_path, &old_str, &new_str) {
+                SingleRenameOutcome::Renamed => counts.renamed += 1,
+                SingleRenameOutcome::Skipped => {}
+                SingleRenameOutcome::Failed => counts.failed += 1,
             }
         }
-        num_renamed
+        counts
     }
 
-    /// Rename one path, record the change, and report whether it counts as renamed.
+    /// Rename one path, record the change, and report whether it succeeded, was skipped, or failed.
     ///
     /// An existing target is replaced only with the overwrite option and skipped otherwise.
-    fn rename_path(&self, path: &Path, new_path: &Path, old_str: &str, new_str: &str) -> bool {
+    fn rename_path(&self, path: &Path, new_path: &Path, old_str: &str, new_str: &str) -> SingleRenameOutcome {
         let policy = if self.config.overwrite {
             OverwritePolicy::Overwrite
         } else {
@@ -664,7 +697,7 @@ impl DotRename {
                     "{}",
                     format!("Skipping rename to already existing file: {new_str}").yellow()
                 );
-                false
+                SingleRenameOutcome::Skipped
             }
             Ok(outcome) => {
                 if matches!(outcome, RenameOutcome::Renamed | RenameOutcome::CaseRenamed) {
@@ -675,11 +708,11 @@ impl DotRename {
                         PathChange::moved_file(path, new_path)
                     });
                 }
-                true
+                SingleRenameOutcome::Renamed
             }
             Err(e) => {
                 eprintln!("{}", format!("Error renaming: {old_str}\n{e}").red());
-                false
+                SingleRenameOutcome::Failed
             }
         }
     }
@@ -2414,7 +2447,8 @@ mod test_rename_conflicts {
         .rename_paths(&paths);
         let real = dots(temporary.path(), DotRenameConfig::default(), false).rename_paths(&paths);
 
-        assert_eq!(real, 0, "the existing target should be skipped");
+        assert_eq!(real.renamed, 0, "the existing target should be skipped");
+        assert_eq!(real.failed, 0);
         assert_eq!(dryrun, real);
     }
 
@@ -2781,12 +2815,12 @@ mod test_nested_trees {
         assert_eq!(tree.snapshot(), before);
 
         let dots = DotRename::new(tree.path().to_path_buf(), config, false);
-        assert_eq!(dots.rename_paths(&paths), 1);
+        assert_eq!(dots.rename_paths(&paths).renamed, 1);
         assert_eq!(
             tree.snapshot(),
             ["nested/", "nested/Alpha.txt: first", "nested/Gamma.txt: second"]
         );
-        assert_eq!(planned, 1);
+        assert_eq!(planned.renamed, 1);
     }
 
     #[test]
@@ -2811,7 +2845,8 @@ mod test_nested_trees {
             dots.rename_paths(&[
                 (tree.join("nested/Alpha.txt"), alias.clone()),
                 (tree.join("nested/beta.txt"), alias),
-            ]),
+            ])
+            .renamed,
             1
         );
         assert_eq!(
@@ -2840,7 +2875,8 @@ mod test_nested_trees {
             dots.rename_paths(&[
                 (tree.join("nested/Alpha.txt"), tree.join("nested/Beta.txt")),
                 (tree.join("nested/Beta.txt"), tree.join("nested/Gamma.txt")),
-            ]),
+            ])
+            .renamed,
             2
         );
         assert_eq!(
@@ -2873,7 +2909,8 @@ mod test_nested_trees {
             dots.rename_paths(&[
                 (tree.join("nested/Alpha"), tree.join("nested/Beta")),
                 (tree.join("nested/Beta"), tree.join("nested/Gamma")),
-            ]),
+            ])
+            .renamed,
             1
         );
         assert_eq!(
@@ -3124,13 +3161,19 @@ mod test_symlinks {
             return;
         }
 
-        run(
-            &tree,
+        let result = DotRename::new(
+            tree.join("root"),
             DotRenameConfig {
                 rename_directories: true,
                 overwrite: true,
                 ..Default::default()
             },
+            false,
+        )
+        .run();
+        assert!(
+            result.is_err(),
+            "refusing to replace an existing directory must report failure"
         );
 
         assert_eq!(tree.read("outside/real/data.txt"), "outside data");
@@ -3172,13 +3215,19 @@ mod test_symlinks {
         }
         let before = tree.snapshot();
 
-        run(
-            &tree,
+        let result = DotRename::new(
+            tree.join("root"),
             DotRenameConfig {
                 rename_directories: true,
                 overwrite: true,
                 ..Default::default()
             },
+            false,
+        )
+        .run();
+        assert!(
+            result.is_err(),
+            "refusing a directory merge through a symlink must report failure"
         );
 
         assert_eq!(tree.snapshot(), before);
@@ -3806,8 +3855,9 @@ mod test_rename_mutation_gaps {
             },
             true,
         );
-        let renamed_count = renamer.rename_paths(&[(source, target)]);
-        assert_eq!(renamed_count, 1);
+        let counts = renamer.rename_paths(&[(source, target)]);
+        assert_eq!(counts.renamed, 1);
+        assert_eq!(counts.failed, 0);
     }
 
     #[test]
