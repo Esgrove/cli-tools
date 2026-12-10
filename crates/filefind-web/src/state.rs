@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
 use filefind_common::{PathMapping, build_path_mappings, resolve_unc_to_mapped_path};
 use tokio::sync::watch;
@@ -51,6 +53,14 @@ pub struct AppState {
     /// Optional shutdown signal closing active SSE streams cleanly during server shutdown.
     pub shutdown_rx: watch::Receiver<bool>,
 }
+
+/// Axum extractor enforcing valid `X-Filefind-Token` CSRF and trusted `Origin` headers on `POST` routes.
+#[derive(Debug, Clone, Copy)]
+pub struct CsrfGuard;
+
+/// Axum extractor enforcing both [`CsrfGuard`] and write-enabled mutation policy (`allow_mutations = true`).
+#[derive(Debug, Clone, Copy)]
+pub struct MutationGuard;
 
 impl TrustedAuthority {
     /// Build a trusted authority from the actual bound [`SocketAddr`] and configured host string.
@@ -267,6 +277,33 @@ impl AppState {
                 "File mutations are disabled (server is running in read-only mode)".to_string(),
             ))
         }
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "CSRF validation is synchronous, but FromRequestParts requires an async fn"
+)]
+impl FromRequestParts<AppState> for CsrfGuard {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        state.validate_post_request(&parts.headers)?;
+        Ok(Self)
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "CSRF and mutation checks are synchronous, but FromRequestParts requires an async fn"
+)]
+impl FromRequestParts<AppState> for MutationGuard {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        state.validate_post_request(&parts.headers)?;
+        state.require_mutations_enabled()?;
+        Ok(Self)
     }
 }
 
@@ -511,5 +548,132 @@ mod test_csrf_and_origin {
                 "expected None for {invalid:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_security_extractors {
+    use std::sync::RwLock;
+
+    use axum::RequestPartsExt;
+    use axum::http::{Request, StatusCode};
+    use filefind_common::MemoryIndex;
+
+    use super::*;
+    use crate::source::InProcessSource;
+
+    fn test_state(allow_mutations: bool) -> AppState {
+        let source = Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
+            Arc::new(RwLock::new(MemoryIndex::new())),
+            None,
+            None,
+        )));
+        AppState::new(source, allow_mutations, 100, &[])
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_accepts_valid_token_and_rejects_missing_wrong_or_cross_origin() {
+        let state = test_state(true);
+
+        let (mut missing_parts, ()) = Request::builder()
+            .uri("/api/index/refresh")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            missing_parts
+                .extract_with_state::<CsrfGuard, _>(&state)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let (mut wrong_parts, ()) = Request::builder()
+            .uri("/api/index/refresh")
+            .header(CSRF_HEADER_NAME, "wrong-token")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            wrong_parts
+                .extract_with_state::<CsrfGuard, _>(&state)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let (mut cross_origin_parts, ()) = Request::builder()
+            .uri("/api/index/refresh")
+            .header(CSRF_HEADER_NAME, state.csrf_token.as_ref())
+            .header(header::ORIGIN, "https://evil.example")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            cross_origin_parts
+                .extract_with_state::<CsrfGuard, _>(&state)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let (mut valid_parts, ()) = Request::builder()
+            .uri("/api/index/refresh")
+            .header(CSRF_HEADER_NAME, state.csrf_token.as_ref())
+            .header(header::ORIGIN, "http://127.0.0.1:7878")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(valid_parts.extract_with_state::<CsrfGuard, _>(&state).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn mutation_guard_enforces_both_csrf_and_read_only_mode() {
+        let read_only = test_state(false);
+        let (mut ro_parts, ()) = Request::builder()
+            .uri("/api/files/trash")
+            .header(CSRF_HEADER_NAME, read_only.csrf_token.as_ref())
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            ro_parts
+                .extract_with_state::<MutationGuard, _>(&read_only)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let writable = test_state(true);
+        let (mut missing_csrf_parts, ()) = Request::builder()
+            .uri("/api/files/trash")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            missing_csrf_parts
+                .extract_with_state::<MutationGuard, _>(&writable)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let (mut valid_parts, ()) = Request::builder()
+            .uri("/api/files/trash")
+            .header(CSRF_HEADER_NAME, writable.csrf_token.as_ref())
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(
+            valid_parts
+                .extract_with_state::<MutationGuard, _>(&writable)
+                .await
+                .is_ok()
+        );
     }
 }
