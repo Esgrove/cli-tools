@@ -144,7 +144,12 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         ScanCache::open_default_optional()?
     };
 
-    let (results, probe_failures) = get_resolutions(files, if config.no_cache { None } else { cache.as_mut() })?;
+    let destructive_delete_limit = if config.dryrun { None } else { config.delete_limit };
+    let (results, probe_failures) = get_resolutions(
+        files,
+        if config.no_cache { None } else { cache.as_mut() },
+        destructive_delete_limit,
+    )?;
     let (remaining, deletions) = match config.delete_limit {
         Some(limit) => delete_low_resolution_files(results, limit, config, cache.as_mut(), lock_store.as_ref()),
         None => (results, OperationCounts::default()),
@@ -467,7 +472,27 @@ fn gather_video_files(path: &Path, recurse: bool) -> anyhow::Result<Vec<PathBuf>
 }
 
 /// Resolve video dimensions via the shared `ScanCache` and parallel `ffprobe` via Rayon.
-fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow::Result<(Vec<FFProbeResult>, usize)> {
+///
+/// When `destructive_delete_limit` is `Some(limit)`, any cached entry smaller than `limit` is re-probed live
+/// so a replacement file with matching size and modification time is never deleted based on stale cached dimensions.
+fn get_resolutions(
+    files: Vec<PathBuf>,
+    cache: Option<&mut ScanCache>,
+    destructive_delete_limit: Option<u32>,
+) -> anyhow::Result<(Vec<FFProbeResult>, usize)> {
+    get_resolutions_with_prober(files, cache, destructive_delete_limit, &VideoInfo::from_path)
+}
+
+/// Resolve video dimensions using an injectable prober function for deterministic testing.
+fn get_resolutions_with_prober<F>(
+    files: Vec<PathBuf>,
+    cache: Option<&mut ScanCache>,
+    destructive_delete_limit: Option<u32>,
+    probe_file: &F,
+) -> anyhow::Result<(Vec<FFProbeResult>, usize)>
+where
+    F: Fn(&Path) -> anyhow::Result<VideoInfo> + Sync,
+{
     let cached_entries: HashMap<String, CachedVideoInfo> = cache
         .as_ref()
         .and_then(|scan_cache| scan_cache.get_all().ok())
@@ -499,11 +524,23 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
             && cached.width > 0
             && cached.height > 0
         {
-            results.push(FFProbeResult {
-                file: path,
-                resolution: Resolution::new(cached.width, cached.height),
-                identity,
-            });
+            let resolution = Resolution::new(cached.width, cached.height);
+            let needs_live_verification =
+                destructive_delete_limit.is_some_and(|limit| resolution.is_smaller_than(limit));
+            if needs_live_verification {
+                cache_misses.push(ProbeCandidate {
+                    path,
+                    fingerprint: Some(fingerprint),
+                    identity,
+                });
+            } else {
+                // Cache hits never establish a live-probed identity for destructive disposal.
+                results.push(FFProbeResult {
+                    file: path,
+                    resolution,
+                    identity: None,
+                });
+            }
         } else {
             cache_misses.push(ProbeCandidate {
                 path,
@@ -515,7 +552,7 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
 
     let mut failed = 0usize;
     if !cache_misses.is_empty() {
-        let (probed_results, probe_failures) = probe_cache_misses(cache_misses, cache)?;
+        let (probed_results, probe_failures) = probe_cache_misses(cache_misses, cache, probe_file)?;
         results.extend(probed_results);
         failed += probe_failures;
     }
@@ -526,10 +563,14 @@ fn get_resolutions(files: Vec<PathBuf>, cache: Option<&mut ScanCache>) -> anyhow
 }
 
 /// Probe cache-miss video files in parallel, verifying their regular-file identity across probing.
-fn probe_cache_misses(
+fn probe_cache_misses<F>(
     cache_misses: Vec<ProbeCandidate>,
     cache: Option<&mut ScanCache>,
-) -> anyhow::Result<(Vec<FFProbeResult>, usize)> {
+    probe_file: &F,
+) -> anyhow::Result<(Vec<FFProbeResult>, usize)>
+where
+    F: Fn(&Path) -> anyhow::Result<VideoInfo> + Sync,
+{
     let progress_bar = if cfg!(test) {
         ProgressBar::hidden()
     } else {
@@ -545,7 +586,7 @@ fn probe_cache_misses(
     let attempts: Vec<ProbeAttempt> = cache_misses
         .into_par_iter()
         .map(|candidate| {
-            let result = VideoInfo::from_path(&candidate.path);
+            let result = probe_file(&candidate.path);
             let post_identity = RegularFileIdentity::capture(&candidate.path).ok();
             let verified_identity = candidate.identity.filter(|before| post_identity == Some(*before));
             progress_bar.inc(1);
@@ -565,7 +606,7 @@ fn probe_cache_misses(
     for attempt in attempts {
         match attempt.result {
             Ok(info) => {
-                if let Some(fingerprint) = attempt.fingerprint {
+                if let (Some(fingerprint), Some(_)) = (attempt.fingerprint, attempt.identity) {
                     newly_probed.push(ProbedCacheEntry {
                         path: attempt.path.clone(),
                         info: info.clone(),
@@ -2252,5 +2293,157 @@ mod test_identity_guarded_delete {
         assert_eq!(counts.failed, 0);
         assert!(!clip.exists());
         assert_eq!(counts.changes, vec![PathChange::removed_file(&clip)]);
+    }
+
+    #[test]
+    fn cached_low_resolution_candidate_is_not_deleted_when_replaced_with_same_size_and_mtime() {
+        let tree = TempTree::new();
+        let clip = tree.file_with("clip.mp4", "123456");
+        let fixed_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&clip)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+
+        let mut cache = ScanCache::open_at(&tree.join("cli-tools.redb")).unwrap();
+        let low_info = VideoInfo {
+            resolution: Some(Resolution::new(320, 240)),
+            size_bytes: Some(6),
+            ..VideoInfo::default()
+        };
+        assert_eq!(cache.batch_upsert(&[(clip.as_path(), &low_info)]).unwrap(), 1);
+
+        // Replace with a high-resolution file having identical length and preserved mtime.
+        let replacement = tree.file_with("clip.mp4.hd", "654321");
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        std::fs::rename(&replacement, &clip).unwrap();
+
+        // Case 1: High-resolution replacement with identical size and mtime is re-probed and preserved.
+        let (results, probe_failures) =
+            get_resolutions_with_prober(vec![clip.clone()], Some(&mut cache), Some(500), &|_| {
+                Ok(VideoInfo {
+                    resolution: Some(Resolution::new(1920, 1080)),
+                    size_bytes: Some(6),
+                    ..VideoInfo::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(probe_failures, 0);
+        let disposer_called = Cell::new(false);
+        let (remaining, counts) = delete_low_resolution_files_with(
+            results,
+            500,
+            &delete_config(tree.path()),
+            Some(&mut cache),
+            None,
+            &|_| {
+                disposer_called.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            !disposer_called.get(),
+            "stale cache entry must never authorize deleting a high-resolution replacement"
+        );
+        assert_eq!(counts.succeeded, 0);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].resolution, Resolution::new(1920, 1080));
+        assert_eq!(tree.read("clip.mp4"), "654321");
+
+        // Case 2: Non-delete run still uses the fast cache path without invoking the prober.
+        let non_delete_probes = std::sync::atomic::AtomicUsize::new(0);
+        let (cached_only, _) = get_resolutions_with_prober(vec![clip.clone()], Some(&mut cache), None, &|_| {
+            non_delete_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(VideoInfo {
+                resolution: Some(Resolution::new(1920, 1080)),
+                size_bytes: Some(6),
+                ..VideoInfo::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(non_delete_probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(cached_only[0].resolution, Resolution::new(1920, 1080));
+        assert!(cached_only[0].identity.is_none());
+    }
+
+    #[test]
+    fn cached_low_resolution_reprobe_refuses_mid_probe_swap_and_deletes_verified_low_res() {
+        let tree = TempTree::new();
+        let fixed_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut cache = ScanCache::open_at(&tree.join("cli-tools.redb")).unwrap();
+        let low_info = VideoInfo {
+            resolution: Some(Resolution::new(320, 240)),
+            size_bytes: Some(6),
+            ..VideoInfo::default()
+        };
+
+        // Cached low-resolution file replaced during probing is refused for deletion.
+        let mid_probe_clip = tree.file_with("swap.mp4", "abcdef");
+        std::fs::File::options()
+            .write(true)
+            .open(&mid_probe_clip)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        cache.batch_upsert(&[(mid_probe_clip.as_path(), &low_info)]).unwrap();
+        let (swapped_results, _) =
+            get_resolutions_with_prober(vec![mid_probe_clip.clone()], Some(&mut cache), Some(500), &|path| {
+                let swapped = tree.file_with("swap.mp4.new", "fedcba");
+                std::fs::rename(&swapped, path).unwrap();
+                Ok(VideoInfo {
+                    resolution: Some(Resolution::new(320, 240)),
+                    size_bytes: Some(6),
+                    ..VideoInfo::default()
+                })
+            })
+            .unwrap();
+        let (_, swap_counts) = delete_low_resolution_files_with(
+            swapped_results,
+            500,
+            &delete_config(tree.path()),
+            Some(&mut cache),
+            None,
+            &|staged| std::fs::remove_file(staged),
+        );
+        assert_eq!(swap_counts.succeeded, 0);
+        assert_eq!(swap_counts.failed, 1);
+        assert_eq!(tree.read("swap.mp4"), "fedcba");
+
+        // Case 4: Genuine unchanged cached low-resolution file is re-probed, verified, and deleted.
+        let genuine_low = tree.file_with("low.mp4", "lowres");
+        std::fs::File::options()
+            .write(true)
+            .open(&genuine_low)
+            .unwrap()
+            .set_modified(fixed_time)
+            .unwrap();
+        cache.batch_upsert(&[(genuine_low.as_path(), &low_info)]).unwrap();
+        let (low_results, _) =
+            get_resolutions_with_prober(vec![genuine_low.clone()], Some(&mut cache), Some(500), &|_| {
+                Ok(VideoInfo {
+                    resolution: Some(Resolution::new(320, 240)),
+                    size_bytes: Some(6),
+                    ..VideoInfo::default()
+                })
+            })
+            .unwrap();
+        let (_, low_counts) = delete_low_resolution_files_with(
+            low_results,
+            500,
+            &delete_config(tree.path()),
+            Some(&mut cache),
+            None,
+            &|staged| std::fs::remove_file(staged),
+        );
+        assert_eq!(low_counts.succeeded, 1);
+        assert_eq!(low_counts.failed, 0);
+        assert!(!genuine_low.exists());
     }
 }
