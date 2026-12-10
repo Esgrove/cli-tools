@@ -215,6 +215,8 @@ pub fn filter_statements(statements: &[ParsedStatement], filter: &DateFilter) ->
 /// Returns an error if any line has an invalid date or currency sum.
 pub fn extract_items(rows: &[String], statement: StatementMonth, rules: &ProcessingRules) -> Result<Vec<VisaItem>> {
     let mut parsed_items: Vec<RawParsedItem> = Vec::with_capacity(rows.len());
+    // The first row for each merchant holds its normalized name and category for the rest of this statement.
+    let mut merchant_rows: HashMap<String, usize> = HashMap::new();
     for line in rows {
         let (date_text, raw_name, sum_text) = split_item_text_checked(line)?;
         let (day_text, month_text) = date_text
@@ -222,8 +224,16 @@ pub fn extract_items(rows: &[String], statement: StatementMonth, rules: &Process
             .with_context(|| format!("Failed to separate day and month: {date_text}"))?;
         let month: i32 = month_text.replace('.', "").parse()?;
         let day: i32 = day_text.parse()?;
-        let name = rules.normalization.normalize(&raw_name);
-        let category = rules.categories.classify(&name);
+        let first_row = merchant_rows.get(&raw_name).and_then(|&index| parsed_items.get(index));
+        let (name, category) = first_row.map_or_else(
+            || {
+                let name = rules.normalization.normalize(&raw_name);
+                let category = rules.categories.classify(&name);
+                merchant_rows.insert(raw_name.clone(), parsed_items.len());
+                (name, category)
+            },
+            |first| (first.name.clone(), first.category.clone()),
+        );
         let sum_cents = parse_sum_cents(&sum_text).with_context(|| format!("Failed format sum: {sum_text}"))?;
         parsed_items.push(RawParsedItem {
             day,
@@ -473,6 +483,30 @@ mod test_extract_items_and_totals {
         assert_eq!(items[2].date, Date::constant(2025, 1, 2));
         assert_eq!(items[2].sum_cents, 999);
         assert_eq!(items[2].category, "Subscriptions & Digital");
+    }
+
+    #[test]
+    fn repeated_merchants_match_individually_parsed_rows_under_each_ruleset() {
+        let rows = [
+            "28.12. Osto Åland Bageri  14,25",
+            "02.01. Osto K-MARKET CITY  1,15",
+            "03.01. Osto Åland Bageri  -2,50",
+            "03.01. Osto Åland Bageri  -2,50",
+            "04.01. Osto K-MARKET OTHER  8,00",
+        ]
+        .map(str::to_owned);
+        let statement = StatementMonth { year: 2025, month: 1 };
+        let custom = ProcessingRules {
+            normalization: crate::NormalizationRules::with_extensions(&[], &[("Åland".into(), "Bakery".into())], &[]),
+            ..ProcessingRules::default()
+        };
+        for rules in [ProcessingRules::default(), custom] {
+            let expected: Vec<_> = rows
+                .iter()
+                .flat_map(|row| extract_items(std::slice::from_ref(row), statement, &rules).unwrap())
+                .collect();
+            assert_eq!(extract_items(&rows, statement, &rules).unwrap(), expected);
+        }
     }
 
     #[test]

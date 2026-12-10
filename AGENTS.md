@@ -177,6 +177,7 @@ cargo bench --bench resolution
 cargo bench --bench rsorder
 cargo bench --bench semantic_line_breaks
 cargo bench --bench simd
+cargo bench --bench statement_rows
 cargo bench --bench subtitle_matching
 
 # Run benchmarks matching a filter pattern.
@@ -240,6 +241,8 @@ so that benchmarks can import them directly without duplicating code.
   comment scanning, whole file checking and formatting, and checking every source of this repository
 - `crates/vconvert/benches/subtitle_matching.rs` - Movie subtitle scoring,
   and matching 500 generated subtitles to 5000 generated videos in 100 directories
+- `crates/visaparse/benches/statement_rows.rs` - Parsing statement rows with repeated and distinct merchants,
+  and the individual merchant normalization and category lookups
 - `crates/xtask/benches/clean.rs` - Parallel multi-repository `xtask clean` target discovery
   and bulk directory scanning across `Whole`, `Children`, and `Files` granularities
 

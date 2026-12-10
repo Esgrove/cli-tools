@@ -979,6 +979,7 @@ dependencies = [
  "cli-tools-web",
  "colored",
  "console",
+ "criterion",
  "encoding_rs",
  "jiff",
  "redb",
