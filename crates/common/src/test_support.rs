@@ -22,6 +22,8 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command;
 
 use tempfile::TempDir;
 use walkdir::WalkDir;
@@ -275,6 +277,31 @@ pub fn create_symlink(target: &Path, link: &Path) -> bool {
     }
 }
 
+/// Create a Windows directory junction at `link` pointing to the existing directory `target`.
+///
+/// A junction needs no privilege, unlike a symlink, so it is available to every Windows test.
+/// Both paths should be absolute, since a junction stores an absolute target.
+#[cfg(windows)]
+pub fn create_junction(target: &Path, link: &Path) {
+    // `mklink` is a `cmd` builtin and accepts only backslash separators.
+    let target: PathBuf = target.components().collect();
+    let link: PathBuf = link.components().collect();
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("cmd should run mklink");
+    assert!(
+        output.status.success(),
+        "junction {} to {} should be created: {}{}",
+        link.display(),
+        target.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(test)]
 mod test_temp_tree {
     use super::*;
@@ -340,6 +367,22 @@ mod test_temp_tree {
         assert_eq!(tree.dirs(), vec!["nested", "real"]);
         assert_eq!(fs::read_to_string(tree.join("nested/link/file.txt")).unwrap(), "hello");
         assert_eq!(fs::read_to_string(file_link).unwrap(), "hello");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_reaches_its_target_and_is_not_a_directory_entry() {
+        let tree = TempTree::new();
+        tree.file_with("real directory/file.txt", "hello");
+        tree.dir("nested");
+        let link = tree.join("nested/link");
+
+        create_junction(&tree.join("real directory"), &link);
+
+        let file_type = fs::symlink_metadata(&link).unwrap().file_type();
+        assert!(file_type.is_symlink());
+        assert!(!file_type.is_dir());
+        assert_eq!(fs::read_to_string(link.join("file.txt")).unwrap(), "hello");
     }
 
     #[cfg(unix)]
