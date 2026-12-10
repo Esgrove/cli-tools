@@ -2053,7 +2053,7 @@ mod test_visa_database {
         let second = db.sync_files(&[path_a.clone(), path_b], &rules, false).unwrap();
         assert_eq!(second.skipped, 2);
 
-        // Overwrite the secondary alias with xml_b; primary of xml_a must stay path_a!
+        // Overwrite the secondary alias with xml_b. Primary of xml_a must stay path_a.
         let hash_a = db.hash_for_source_path(&path_a).unwrap().unwrap();
         std::fs::write(&path_a_copy, xml_b).unwrap();
         let _ = db.sync_files(&[path_a_copy], &rules, true).unwrap();
