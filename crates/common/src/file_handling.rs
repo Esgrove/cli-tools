@@ -25,11 +25,10 @@ mod identity;
 mod path_change;
 mod progress_copy;
 
+#[cfg(all(test, unix))]
+use copy::resolve_symlink_target;
 #[cfg(test)]
-use copy::{
-    copy_dir_contents_exclusive, copy_file_with_times_reporting, replace_target_with_staged_copy,
-    resolve_symlink_target,
-};
+use copy::{copy_dir_contents_exclusive, copy_file_with_times_reporting, replace_target_with_staged_copy};
 use copy::{copy_file_for_move, copy_symlink, create_unique_sibling_file};
 use identity::same_entry_metadata_without_following;
 #[cfg(test)]

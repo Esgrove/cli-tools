@@ -3254,11 +3254,11 @@ mod tests {
                 .expect("delete file"),
             1
         );
-        assert!(
+        assert_eq!(
             database
                 .search_by_path(&file_path.to_string_lossy(), 10)
-                .expect("search file")
-                .is_empty()
+                .expect("search file"),
+            [] as [filefind_common::FileEntry; 0]
         );
     }
 

@@ -23,7 +23,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(unix)]
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Maximum worker threads for filesystem discovery and metadata scanning.
 ///
@@ -629,6 +631,7 @@ fn visit_dir_entries_unix(
 mod test_dir_scan {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use cli_tools_common::test_support::TempTree;
 
