@@ -1100,9 +1100,12 @@ fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names(
 fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconvert_run() {
     let home = TempTree::new();
     let tree = TempTree::with_entries(&["Inbox/Show.Alpha.S01E01.mkv", "Library/Show.Alpha/"]);
-    let canonical_tree = std::fs::canonicalize(tree.path()).unwrap();
-    let source_file = canonical_tree.join("Inbox/Show.Alpha.S01E01.mkv");
-    let expected_dest = canonical_tree.join("Library/Show.Alpha/Show.Alpha.S01E01.mkv");
+    let canonical_tree = dunce::canonicalize(tree.path()).unwrap();
+    let source_file = canonical_tree.join("Inbox").join("Show.Alpha.S01E01.mkv");
+    let expected_dest = canonical_tree
+        .join("Library")
+        .join("Show.Alpha")
+        .join("Show.Alpha.S01E01.mkv");
 
     let db_dir = home.join(".local/share/cli-tools");
     std::fs::create_dir_all(&db_dir).unwrap();

@@ -688,6 +688,7 @@ dependencies = [
  "cli-tools-version",
  "colored",
  "criterion",
+ "dunce",
  "filefind-common",
  "indicatif",
  "proptest",
