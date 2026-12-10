@@ -68,13 +68,11 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 2. Arbitrary trailing amount extraction must never panic and must agree with parse_sum_cents.
+    // 2. Arbitrary trailing amount extraction must never panic and must agree with parse_sum_cents,
+    // including across multiline merchant text.
     if let Some((before, amount)) = extract_trailing_signed_amount(&text) {
         let parsed = parse_sum_cents(amount);
-        if let Ok(expected_cents) = parsed
-            && !before.contains('\n')
-            && !before.contains('\r')
-        {
+        if let Ok(expected_cents) = parsed {
             let synthetic_row = if before.is_empty() {
                 format!("05.02. Osto MERCHANT  {amount}")
             } else {

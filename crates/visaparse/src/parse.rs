@@ -216,7 +216,7 @@ pub fn filter_statements(statements: &[ParsedStatement], filter: &DateFilter) ->
 pub fn extract_items(rows: &[String], statement: StatementMonth, rules: &ProcessingRules) -> Result<Vec<VisaItem>> {
     let mut parsed_items: Vec<RawParsedItem> = Vec::with_capacity(rows.len());
     for line in rows {
-        let (date_text, raw_name, sum_text) = split_item_text(line);
+        let (date_text, raw_name, sum_text) = split_item_text_checked(line)?;
         let (day_text, month_text) = date_text
             .split_once('.')
             .with_context(|| format!("Failed to separate day and month: {date_text}"))?;
@@ -342,34 +342,65 @@ fn clean_whitespaces(text: &str) -> String {
         .to_string()
 }
 
-/// Separate the date, merchant text, and trailing amount before normalizing whitespace within each column.
-fn split_item_text(input: &str) -> (String, String, String) {
+/// Separate the date, merchant text, and trailing amount, rejecting ambiguous single-space thousands fallbacks.
+fn split_item_text_checked(input: &str) -> Result<(String, String, String)> {
     let mut parts = input.splitn(2, char::is_whitespace);
     let first_part = parts.next().unwrap_or("").trim();
     let remainder = parts.next().unwrap_or("");
-    let (second_part, third_part) = split_from_last_whitespaces(remainder);
+    let (second_part, third_part) = split_from_last_whitespaces_checked(remainder)?;
 
-    (
+    Ok((
         clean_whitespaces(first_part),
         clean_whitespaces(second_part),
         clean_whitespaces(third_part),
-    )
+    ))
+}
+
+/// Separate the date, merchant text, and trailing amount before normalizing whitespace within each column.
+#[cfg(test)]
+fn split_item_text(input: &str) -> (String, String, String) {
+    split_item_text_checked(input).expect("valid test item row")
 }
 
 /// Split into `(before, after)` by matching a trailing Finvoice decimal sum first,
-/// then falling back to the last double space or last whitespace.
-fn split_from_last_whitespaces(input: &str) -> (&str, &str) {
+/// then falling back to the last double space or an unambiguous single whitespace split.
+fn split_from_last_whitespaces_checked(input: &str) -> Result<(&str, &str)> {
     let trimmed = input.trim();
     if let Some((before, sum)) = extract_trailing_signed_amount(trimmed) {
-        return (before, sum);
+        return Ok((before, sum));
     }
     if let Some((before, after)) = trimmed.rsplit_once("  ") {
-        (before.trim(), after.trim())
+        Ok((before.trim(), after.trim()))
     } else if let Some((before, after)) = trimmed.rsplit_once(char::is_whitespace) {
-        (before.trim(), after.trim())
+        let before_trimmed = before.trim();
+        let after_trimmed = after.trim();
+        if looks_like_split_thousands_group(before_trimmed, after_trimmed) {
+            anyhow::bail!("Ambiguous grouped currency amount in transaction row: {trimmed}");
+        }
+        Ok((before_trimmed, after_trimmed))
     } else {
-        ("", trimmed)
+        Ok(("", trimmed))
     }
+}
+
+/// Return whether splitting `before` and `after` at a single whitespace separates a signed
+/// or 1-to-3-digit thousands group prefix from a 3-digit trailing group.
+fn looks_like_split_thousands_group(before: &str, after: &str) -> bool {
+    let after_digits = after.len() == 3 && after.bytes().all(|byte| byte.is_ascii_digit());
+    if !after_digits {
+        return false;
+    }
+    let Some(last_token) = before.split_whitespace().next_back() else {
+        return false;
+    };
+    let unsigned = last_token.strip_prefix(['+', '-', '\u{2212}']).unwrap_or(last_token);
+    (1..=3).contains(&unsigned.len()) && unsigned.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Split into `(before, after)` for fallback unit tests.
+#[cfg(test)]
+fn split_from_last_whitespaces(input: &str) -> (&str, &str) {
+    split_from_last_whitespaces_checked(input).expect("unambiguous split")
 }
 
 #[cfg(test)]
@@ -763,5 +794,66 @@ mod test_reconciliation_and_parsing {
             let stored = db.query_items(&crate::types::DateFilter::default(), &rules).unwrap();
             assert_eq!(stored.iter().map(|item| item.sum_cents).sum::<i64>(), -226_006);
         }
+    }
+
+    #[test]
+    fn parses_multiline_grouped_refunds_and_rejects_ambiguous_grouping() {
+        let tree = TempTree::new();
+        let rules = ProcessingRules::default();
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<Finvoice>\n",
+            "  <InvoiceDetails>\n",
+            "    <InvoicingPeriodEndDate Format=\"CCYYMMDD\">20240229</InvoicingPeriodEndDate>\n",
+            "  </InvoiceDetails>\n",
+            "  <SpecificationDetails>\n",
+            "    <SpecificationFreeText>05.02. Hyvitys SHOP\nHELSINKI -1 234,56</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>06.02. Hyvitys NORDIC\nTURKU \u{2212}2\u{202f}000,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>07.02. Osto CAFE\nESPOO 45,00</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>08.02. Osto INTEGER 120</SpecificationFreeText>\n",
+            "    <SpecificationFreeText>KAIKKI TAPAHTUMAT YHTEENSÄ\n-3 069,56</SpecificationFreeText>\n",
+            "  </SpecificationDetails>\n",
+            "</Finvoice>\n",
+        );
+        let xml_path = tree.file_with("multiline.xml", xml);
+        let statement = parse_statement_file(&xml_path, &rules).unwrap();
+
+        assert_eq!(statement.items.len(), 4);
+        assert_eq!(statement.items[0].raw_name, "Hyvitys SHOP HELSINKI");
+        assert_eq!(statement.items[0].sum_cents, -123_456);
+        assert_eq!(statement.items[1].raw_name, "Hyvitys NORDIC TURKU");
+        assert_eq!(statement.items[1].sum_cents, -200_000);
+        assert_eq!(statement.items[2].raw_name, "Osto CAFE ESPOO");
+        assert_eq!(statement.items[2].sum_cents, 4_500);
+        assert_eq!(statement.items[3].raw_name, "Osto INTEGER");
+        assert_eq!(statement.items[3].sum_cents, 12_000);
+        assert_eq!(statement.metadata.declared_total_cents, Some(-306_956));
+        assert_eq!(statement.metadata.parsed_total_cents, -306_956);
+
+        // Verify persistence and CSV export keep exact signed amounts.
+        let mut db = crate::database::VisaDatabase::open_in_memory().unwrap();
+        db.sync_files(std::slice::from_ref(&xml_path), &rules, false).unwrap();
+        let stored = db.query_items(&crate::types::DateFilter::default(), &rules).unwrap();
+        assert_eq!(stored[0].sum_cents, -123_456);
+
+        let csv_path = tree.join("export.csv");
+        crate::export::write_to_csv(&stored, &csv_path).unwrap();
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("-1234,56") || csv.contains("-1234.56"), "{csv}");
+
+        // Forced reparse recovers cached records from the original XML file.
+        let summary = db.sync_files(&[xml_path], &rules, true).unwrap();
+        assert_eq!(summary.updated, 1);
+
+        // Ambiguous single-space thousands grouping without a decimal fraction must fail instead of dropping the sign.
+        let ambiguous = extract_items(
+            &["05.02. Hyvitys SHOP -1 234".to_string()],
+            StatementMonth { year: 2024, month: 2 },
+            &rules,
+        );
+        assert!(
+            ambiguous.is_err(),
+            "ambiguous grouped integer fallback must be rejected"
+        );
     }
 }
