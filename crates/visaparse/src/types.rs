@@ -21,7 +21,7 @@ pub const UNCATEGORIZED: &str = "Other";
 /// as thousands grouping separators.
 static RE_TRAILING_SIGNED_AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?s)(?:(?P<before>\S.*?)\s+)?(?P<sum>[+\-\u{2212}]?(?:\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009}\u{2007}]\d{3})+|\d+)[,.]\d+)\s*$",
+        r"^(?s)(?:(?P<before>\S.*?)\s+)?(?P<sum>(?:[+\-\u{2212}][ \u{00a0}\u{202f}\u{2009}\u{2007}]*)?(?:\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009}\u{2007}]\d{3})+|\d+)[,.]\d+)\s*$",
     )
     .expect("valid trailing signed amount pattern")
 });
