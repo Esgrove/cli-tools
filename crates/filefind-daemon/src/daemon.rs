@@ -5096,6 +5096,75 @@ mod test_daemon_sync_invariants {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn queued_directory_move_spelled_with_different_case_rebases_the_stored_path_cache_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("filefind.redb");
+        let work_dir = temp.path().join("Work");
+        let old_dir = work_dir.join("OldDir");
+        let old_sub = old_dir.join("Sub");
+        let new_dir = work_dir.join("NewDir");
+        let mut config = Config::default();
+        config.daemon.database_path = Some(db_path.clone());
+        config.daemon.paths = vec![work_dir.to_string_lossy().to_string()];
+
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "VOL-LOCAL".to_string(),
+                temp.path().to_string_lossy().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        for path in [&old_dir, &old_sub] {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let entry = FileEntry::new(volume_id, name, path.to_string_lossy().to_string(), true);
+            database.insert_file(&entry).unwrap();
+        }
+
+        let mut daemon = Daemon::new(config.clone(), DaemonOptions::default());
+        daemon.database = Some(Arc::clone(&database));
+        daemon.ipc_state.attach_database(Arc::clone(&database), config);
+        daemon.reload_memory_index().unwrap();
+        let old_dir_string = old_dir.to_string_lossy().to_string();
+        let drive_letter = extract_drive_letter_from_str(&old_dir_string)
+            .unwrap()
+            .to_ascii_uppercase();
+        let old_dir_key = DirectoryCacheKey {
+            drive_letter,
+            mft_reference: 100,
+        };
+        let old_sub_key = DirectoryCacheKey {
+            drive_letter,
+            mft_reference: 101,
+        };
+        daemon.path_cache.insert(old_dir_key, old_dir_string.clone());
+        daemon
+            .path_cache
+            .insert(old_sub_key, old_sub.to_string_lossy().to_string());
+
+        index_queue::enqueue(
+            &database,
+            &[PathChange::moved_directory(
+                PathBuf::from(old_dir_string.to_lowercase()),
+                PathBuf::from(work_dir.to_string_lossy().to_lowercase()).join("NewDir"),
+            )],
+            false,
+        )
+        .unwrap();
+        daemon.apply_queued_path_changes();
+
+        assert_eq!(
+            daemon.path_cache.get(&old_dir_key),
+            Some(new_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            daemon.path_cache.get(&old_sub_key),
+            Some(new_dir.join("Sub").to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
     fn noop_daemon_delete_does_not_consume_external_database_revision() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("filefind.redb");
