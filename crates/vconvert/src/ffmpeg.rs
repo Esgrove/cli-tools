@@ -433,20 +433,88 @@ pub fn probe_video_info(path: &Path) -> Result<VideoInfo> {
     VideoInfo::from_ffprobe_output(&stdout, &stderr, path)
 }
 
-/// Check that an output is not shorter than its input beyond the allowed ratio and allowance.
+/// Probe the primary video stream (`V:0`) duration in seconds, never falling back to container duration.
 ///
-/// An input without a known duration fails, since a truncated output could not be told apart.
+/// Checks `stream=duration` and `TAG:DURATION` / `TAG:DURATION-eng` first,
+/// then falls back to scanning video packet timestamps (`packet=pts_time,dts_time,duration_time`)
+/// when the container omits stream duration.
 ///
 /// # Errors
-/// Returns an error describing the unknown input duration or the shortfall.
+/// Returns an error if `ffprobe` fails or no finite positive primary video duration can be established.
+pub(crate) fn probe_video_stream_duration(path: &Path) -> Result<f64> {
+    let input_path = ffmpeg_input_path(path);
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "V:0",
+            "-show_entries",
+            "stream=duration:stream_tags=DURATION,DURATION-eng",
+            "-output_format",
+            "default=nokey=0:noprint_wrappers=1",
+            "-i",
+        ])
+        .arg(&input_path)
+        .output()
+        .context("Failed to execute ffprobe for primary video duration")?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        anyhow::bail!("ffprobe failed while probing video stream duration: {}", stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(duration) = parse_stream_duration_output(&stdout) {
+        return Ok(duration);
+    }
+
+    let packet_output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "V:0",
+            "-show_entries",
+            "packet=pts_time,dts_time,duration_time",
+            "-output_format",
+            "compact=p=0",
+            "-i",
+        ])
+        .arg(&input_path)
+        .output()
+        .context("Failed to execute ffprobe for video packet timing")?;
+
+    let packet_stderr = String::from_utf8_lossy(&packet_output.stderr);
+    if !packet_output.status.success() {
+        anyhow::bail!(
+            "ffprobe failed while probing video packet timing: {}",
+            packet_stderr.trim()
+        );
+    }
+
+    let packet_stdout = String::from_utf8_lossy(&packet_output.stdout);
+    parse_packet_timeline_duration(&packet_stdout)
+        .ok_or_else(|| anyhow::anyhow!("Could not verify primary video stream duration for {}", path.display()))
+}
+
+/// Check that an output is not shorter than its input beyond the allowed ratio and allowance.
+///
+/// An input or output without a finite positive duration fails, since a truncated output could not be told apart.
+///
+/// # Errors
+/// Returns an error describing the unknown duration or the shortfall.
 pub(crate) fn check_output_duration(
     input_duration: f64,
     output_duration: f64,
     min_ratio: f64,
     allowance_secs: f64,
 ) -> Result<()> {
-    if input_duration.is_nan() || input_duration <= 0.0 {
+    if !input_duration.is_finite() || input_duration <= 0.0 {
         anyhow::bail!("Original duration is unknown, so the output length cannot be validated");
+    }
+    if !output_duration.is_finite() || output_duration <= 0.0 {
+        anyhow::bail!("Output video duration is unknown, so the output length cannot be validated");
     }
     if output_duration + allowance_secs < input_duration * min_ratio {
         anyhow::bail!(
@@ -496,9 +564,13 @@ pub(crate) fn probe_movie_stream_state(input: &Path) -> Result<MovieStreamState>
 ///
 /// # Errors
 /// Returns an error describing why the output cannot replace the input.
-pub fn validate_mux_output(input: &Path, output: &Path, input_info: &VideoInfo) -> Result<VideoInfo> {
+pub fn validate_mux_output(input: &Path, output: &Path, _input_info: &VideoInfo) -> Result<VideoInfo> {
     let output_info = probe_video_info(output).context("Failed to get subtitle mux output info")?;
-    check_output_duration(input_info.duration, output_info.duration, MIN_MUX_DURATION_RATIO, 0.0)
+    let input_video_duration =
+        probe_video_stream_duration(input).context("Failed to verify original primary video stream duration")?;
+    let output_video_duration =
+        probe_video_stream_duration(output).context("Failed to verify muxed primary video stream duration")?;
+    check_output_duration(input_video_duration, output_video_duration, MIN_MUX_DURATION_RATIO, 0.0)
         .context("Muxed output failed duration validation")?;
 
     let input_audio_streams = probe_stream_count(input, "a")?;
@@ -907,6 +979,105 @@ fn add_external_subtitle_maps(command: &mut Command, subtitle_files: &[SubtitleF
     }
 }
 
+/// Parse primary video stream duration from `ffprobe` `default=nokey=0:noprint_wrappers=1` output.
+///
+/// Prefers explicit numeric `duration=` over `TAG:DURATION*=` (`HH:MM:SS.frac`), ignoring `N/A`,
+/// non-finite, or non-positive values.
+fn parse_stream_duration_output(stdout: &str) -> Option<f64> {
+    let mut numeric_duration: Option<f64> = None;
+    let mut tag_duration: Option<f64> = None;
+
+    for line in stdout.lines() {
+        let Some((key, raw_value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = raw_value.trim();
+        if key == "duration" {
+            if let Ok(seconds) = value.parse::<f64>()
+                && seconds.is_finite()
+                && seconds > 0.0
+            {
+                numeric_duration = Some(seconds);
+            }
+        } else if key.to_ascii_uppercase().starts_with("TAG:DURATION")
+            && tag_duration.is_none()
+            && let Some(seconds) = parse_hms_duration(value)
+        {
+            tag_duration = Some(seconds);
+        }
+    }
+
+    numeric_duration.or(tag_duration)
+}
+
+/// Parse an `HH:MM:SS(.frac)` Matroska `TAG:DURATION` string into seconds.
+fn parse_hms_duration(text: &str) -> Option<f64> {
+    let mut parts = text.trim().split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !(hours.is_finite() && minutes.is_finite() && seconds.is_finite())
+        || hours < 0.0
+        || minutes < 0.0
+        || seconds < 0.0
+    {
+        return None;
+    }
+    let total = hours.mul_add(3600.0, minutes.mul_add(60.0, seconds));
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+/// Derive the primary video stream timeline duration from `ffprobe` `compact=p=0` packet timing output.
+fn parse_packet_timeline_duration(stdout: &str) -> Option<f64> {
+    let mut min_start: Option<f64> = None;
+    let mut max_end: Option<f64> = None;
+    let mut duration_sum = 0.0_f64;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut pts_time: Option<f64> = None;
+        let mut dts_time: Option<f64> = None;
+        let mut duration_time: Option<f64> = None;
+
+        for field in trimmed.split('|') {
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            let parsed = value.trim().parse::<f64>().ok().filter(|number| number.is_finite());
+            match key.trim() {
+                "pts_time" => pts_time = parsed,
+                "dts_time" => dts_time = parsed,
+                "duration_time" => duration_time = parsed.filter(|number| *number > 0.0),
+                _ => {}
+            }
+        }
+
+        if let Some(duration) = duration_time {
+            duration_sum += duration;
+        }
+        if let Some(start) = pts_time.or(dts_time) {
+            min_start = Some(min_start.map_or(start, |current| current.min(start)));
+            let end = start + duration_time.unwrap_or(0.0);
+            max_end = Some(max_end.map_or(end, |current| current.max(end)));
+        }
+    }
+
+    if let (Some(start), Some(end)) = (min_start, max_end) {
+        let span = end - start;
+        if span.is_finite() && span > 0.0 {
+            return Some(span);
+        }
+    }
+
+    (duration_sum.is_finite() && duration_sum > 0.0).then_some(duration_sum)
+}
+
 #[cfg(test)]
 mod test_helpers {
     use super::*;
@@ -938,6 +1109,31 @@ mod test_output_duration {
     fn a_truncated_output_fails_and_a_complete_one_passes() {
         assert!(check_output_duration(60.0, 30.0, 0.98, 0.5).is_err());
         assert!(check_output_duration(60.0, 59.5, 0.98, 0.5).is_ok());
+        assert!(check_output_duration(60.0, f64::NAN, 0.98, 0.5).is_err());
+        assert!(check_output_duration(60.0, f64::INFINITY, 0.98, 0.5).is_err());
+        assert!(check_output_duration(60.0, 0.0, 0.98, 0.5).is_err());
+        assert!(check_output_duration(f64::INFINITY, 60.0, 0.98, 0.5).is_err());
+    }
+
+    #[test]
+    fn parses_stream_duration_tags_and_packet_timelines() {
+        assert_eq!(parse_stream_duration_output("duration=600.25\n"), Some(600.25));
+        assert_eq!(
+            parse_stream_duration_output("duration=N/A\nTAG:DURATION=00:10:00.500000000\n"),
+            Some(600.5)
+        );
+        assert_eq!(parse_stream_duration_output("duration=N/A\n"), None);
+        assert_eq!(
+            parse_packet_timeline_duration(
+                "pts_time=10.0|dts_time=10.0|duration_time=0.04\n\
+                 pts_time=609.96|dts_time=609.96|duration_time=0.04\n"
+            ),
+            Some(600.0)
+        );
+        assert_eq!(
+            parse_packet_timeline_duration("pts_time=N/A|dts_time=N/A|duration_time=N/A\n"),
+            None
+        );
     }
 }
 
