@@ -32,6 +32,7 @@ impl PlatformEnv {
             "GOCACHE",
             "CCACHE_DIR",
             "CARGO_HOME",
+            "CARGO_TARGET_DIR",
             "HOMEBREW_CACHE",
             "SCOOP",
             "XDG_CACHE_HOME",
