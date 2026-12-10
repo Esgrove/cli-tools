@@ -48,11 +48,12 @@ pub use formatting::{
 pub(crate) use paths::into_nfc;
 pub use paths::{
     append_extension_to_path, get_normalized_dir_name, get_normalized_file_name_and_extension, get_unique_path,
-    get_unique_path_with_reservations, get_unique_path_with_reservations_from, insert_suffix_before_extension,
-    is_directory_empty, is_hidden, is_hidden_path, is_system_directory, is_system_directory_path, move_to_trash,
-    resolve_input_path, resolve_input_path_preserving_symlink, resolve_input_path_str, resolve_output_path,
-    resolve_required_input_path, resolve_required_input_path_str, should_skip_entry, should_skip_path, trash_or_delete,
-    trash_or_delete_file, without_verbatim_prefix,
+    get_unique_path_with_reservations, get_unique_path_with_reservations_from, has_name_windows_trims,
+    insert_suffix_before_extension, is_directory_empty, is_hidden, is_hidden_path, is_system_directory,
+    is_system_directory_path, move_to_trash, resolve_input_path, resolve_input_path_preserving_symlink,
+    resolve_input_path_str, resolve_output_path, resolve_required_input_path, resolve_required_input_path_str,
+    should_skip_entry, should_skip_path, trash_or_delete, trash_or_delete_file, with_verbatim_prefix,
+    without_verbatim_prefix,
 };
 #[cfg(feature = "async")]
 pub use paths::{is_hidden_tokio, is_system_directory_tokio};
