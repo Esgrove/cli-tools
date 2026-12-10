@@ -1101,7 +1101,7 @@ impl Drop for PipeSecurity {
 ///
 /// # Errors
 /// Returns an error if the IPC endpoint cannot be acquired (for example when another daemon is already running).
-#[allow(dead_code, reason = "used by tests and callers without an embedded web server")]
+#[expect(dead_code, reason = "used by callers without an embedded web server")]
 pub fn spawn_ipc_server(state: Arc<IpcServerState>, shutdown: Arc<AtomicBool>) -> Result<mpsc::Receiver<IpcToDaemon>> {
     spawn_ipc_server_with_path(state, shutdown, None)
 }

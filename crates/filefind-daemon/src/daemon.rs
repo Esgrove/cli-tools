@@ -217,14 +217,14 @@ impl Daemon {
 
     /// Get the current daemon state.
     #[must_use]
-    #[allow(dead_code, reason = "only the tests read the daemon state")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the tests read the daemon state"))]
     pub const fn state(&self) -> DaemonState {
         self.state
     }
 
     /// Return the reported state of the embedded web dashboard.
     #[must_use]
-    #[allow(dead_code, reason = "inspected by daemon startup tests")]
+    #[expect(dead_code, reason = "inspected by daemon startup diagnostics")]
     pub const fn web_dashboard_state(&self) -> &WebDashboardState {
         &self.web_dashboard_state
     }
@@ -237,7 +237,10 @@ impl Daemon {
 
     /// Check if the daemon is running.
     #[must_use]
-    #[allow(dead_code, reason = "only the tests check whether the daemon is running")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests check whether the daemon is running")
+    )]
     pub const fn is_running(&self) -> bool {
         matches!(self.state, DaemonState::Running)
     }

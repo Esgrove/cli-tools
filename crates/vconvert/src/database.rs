@@ -71,7 +71,6 @@ pub struct PendingFile {
     /// Unix timestamp (seconds) when the current lease was taken or refreshed.
     pub claimed_at: Option<i64>,
     /// When the entry was added to the database.
-    #[allow(dead_code, reason = "the field is stored and read back but not used")]
     pub created_time: i64,
     /// File modification time in whole seconds since the Unix epoch, if recorded.
     pub modified_time: Option<i64>,

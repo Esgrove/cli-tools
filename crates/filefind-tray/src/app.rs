@@ -366,7 +366,7 @@ fn drain_status_updates(
         latest = Some(status);
     }
     if let Some(status) = latest {
-        *previous_state = apply_tray_status(tray_icon, menu_items, &status, *previous_state);
+        *previous_state = Some(apply_tray_status(tray_icon, menu_items, &status, *previous_state));
     }
 }
 
@@ -485,13 +485,12 @@ const fn menu_enabled_states(state: DaemonStateInfo) -> MenuEnabledStates {
 }
 
 /// Apply a daemon status snapshot to the tray icon, tooltip, and menu items on the UI thread.
-#[allow(clippy::unnecessary_wraps, reason = "the result is fallible on some platforms only")]
 fn apply_tray_status(
     tray_icon: &TrayIcon,
     menu_items: &MenuItems,
     status: &DaemonStatus,
     previous_state: Option<DaemonStateInfo>,
-) -> Option<DaemonStateInfo> {
+) -> DaemonStateInfo {
     let current_state = status.state;
 
     match previous_state {
@@ -539,7 +538,7 @@ fn apply_tray_status(
     menu_items.stop.set_enabled(enabled.stop);
     menu_items.rescan.set_enabled(enabled.rescan);
 
-    Some(current_state)
+    current_state
 }
 
 /// Format the status for the menu item.
