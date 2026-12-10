@@ -82,6 +82,8 @@ pub struct ActiveLockStore {
     pid: u32,
     hostname: String,
     ttl_secs: i64,
+    #[cfg(feature = "test-support")]
+    injected_acquire_failure: Option<String>,
 }
 
 /// Result of acquiring several independent lock groups with [`ActiveLockStore::try_acquire_each`].
@@ -123,6 +125,19 @@ struct HeartbeatStop {
 /// Result of attempting to acquire a cross-tool lock set.
 #[derive(Debug)]
 pub enum AcquireOutcome {
+    /// All requested paths were locked for this owner.
+    Acquired(FileLockGuard),
+    /// At least one requested path is already held by another live owner.
+    AlreadyLocked(LockInfo),
+}
+
+/// Result of attempting to acquire a cross-tool lock set when locking may be intentionally disabled.
+///
+/// Distinct from `Err(...)`, which indicates that an active lock store failed to complete the transaction.
+#[derive(Debug)]
+pub enum OptionalAcquireOutcome {
+    /// No lock store was configured, for example in dry-run mode or with `CLI_TOOLS_DB=""`.
+    Disabled,
     /// All requested paths were locked for this owner.
     Acquired(FileLockGuard),
     /// At least one requested path is already held by another live owner.
@@ -225,6 +240,8 @@ impl ActiveLockStore {
             pid,
             hostname,
             ttl_secs: DEFAULT_LOCK_TTL_SECS,
+            #[cfg(feature = "test-support")]
+            injected_acquire_failure: None,
         })
     }
 
@@ -232,6 +249,14 @@ impl ActiveLockStore {
     #[must_use]
     pub const fn with_ttl_secs(mut self, ttl_secs: i64) -> Self {
         self.ttl_secs = if ttl_secs < 1 { 1 } else { ttl_secs };
+        self
+    }
+
+    /// Force subsequent [`Self::try_acquire`] and [`Self::try_acquire_each`] calls to fail with `message`.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_injected_acquire_failure(mut self, message: impl Into<String>) -> Self {
+        self.injected_acquire_failure = Some(message.into());
         self
     }
 
@@ -254,6 +279,11 @@ impl ActiveLockStore {
     /// # Errors
     /// Returns an error if the database transaction fails.
     pub fn try_acquire(&self, paths: &[PathBuf], operation: &str) -> Result<AcquireOutcome> {
+        #[cfg(feature = "test-support")]
+        if let Some(ref message) = self.injected_acquire_failure {
+            anyhow::bail!("{message}");
+        }
+
         let normalized_paths = normalize_unique_lock_paths(paths);
         if normalized_paths.is_empty() {
             return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new())));
@@ -312,6 +342,11 @@ impl ActiveLockStore {
     /// # Errors
     /// Returns an error if the database transaction fails. No group is acquired then.
     pub fn try_acquire_each(&self, paths_per_group: &[Vec<PathBuf>], operation: &str) -> Result<BatchAcquire> {
+        #[cfg(feature = "test-support")]
+        if let Some(ref message) = self.injected_acquire_failure {
+            anyhow::bail!("{message}");
+        }
+
         let groups: Vec<Vec<String>> = paths_per_group
             .iter()
             .map(|paths| normalize_unique_lock_paths(paths))
@@ -652,6 +687,27 @@ pub fn is_process_alive(pid: u32) -> bool {
 pub fn normalize_lock_path(path: &Path) -> String {
     let current_dir = env::current_dir().ok();
     normalize_lock_path_with_cwd(path, current_dir.as_deref())
+}
+
+/// Attempt to acquire locks on `paths` when an active lock store is present.
+///
+/// Returns [`OptionalAcquireOutcome::Disabled`] only when `store` is `None`.
+/// Propagates database transaction failures as `Err` so callers never mistake a store error for disabled locking.
+///
+/// # Errors
+/// Returns an error if `store` is `Some` and the lock transaction fails.
+pub fn try_acquire_optional(
+    store: Option<&ActiveLockStore>,
+    paths: &[PathBuf],
+    operation: &str,
+) -> Result<OptionalAcquireOutcome> {
+    let Some(store) = store else {
+        return Ok(OptionalAcquireOutcome::Disabled);
+    };
+    match store.try_acquire(paths, operation)? {
+        AcquireOutcome::Acquired(guard) => Ok(OptionalAcquireOutcome::Acquired(guard)),
+        AcquireOutcome::AlreadyLocked(holder) => Ok(OptionalAcquireOutcome::AlreadyLocked(holder)),
+    }
 }
 
 /// Normalize `path` into a stable lock key using `current_dir` to resolve relative paths.

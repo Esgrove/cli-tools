@@ -66,6 +66,7 @@ toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+cli-tools-db = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
 filefind-common = { workspace = true, features = ["test-support"] }
 toml = { workspace = true }

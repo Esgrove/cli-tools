@@ -12,7 +12,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use cli_tools_common::{OverwritePolicy, PathChange, RegularFileIdentity, RenameOutcome, print_yellow};
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
+use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, OptionalAcquireOutcome, try_acquire_optional};
 
 use cli_tools_media::video_info::VideoInfo;
 
@@ -970,19 +970,17 @@ fn delete_duplicate(
     true
 }
 
-/// Acquire a cross-tool active lock for `paths`, warning and returning [`LockAttempt::Locked`] when held.
+/// Acquire a cross-tool active lock for `paths`, skipping on contention or lock-store errors.
 fn acquire_lock(
     lock_store: Option<&ActiveLockStore>,
     paths: &[PathBuf],
     operation: &str,
     display_path: &Path,
 ) -> LockAttempt {
-    let Some(store) = lock_store else {
-        return LockAttempt::Proceed(None);
-    };
-    match store.try_acquire(paths, operation) {
-        Ok(AcquireOutcome::Acquired(guard)) => LockAttempt::Proceed(Some(guard)),
-        Ok(AcquireOutcome::AlreadyLocked(holder)) => {
+    match try_acquire_optional(lock_store, paths, operation) {
+        Ok(OptionalAcquireOutcome::Disabled) => LockAttempt::Proceed(None),
+        Ok(OptionalAcquireOutcome::Acquired(guard)) => LockAttempt::Proceed(Some(guard)),
+        Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
             print_yellow!(
                 "Skipping locked file (held by {} pid {}): {}",
                 holder.tool,
@@ -991,7 +989,13 @@ fn acquire_lock(
             );
             LockAttempt::Locked
         }
-        Err(_) => LockAttempt::Proceed(None),
+        Err(error) => {
+            cli_tools_common::print_error!(
+                "Skipping {} because active lock could not be acquired: {error:#}",
+                display_path.display()
+            );
+            LockAttempt::Locked
+        }
     }
 }
 
@@ -2042,5 +2046,65 @@ mod test_identity_guarded_disposal {
 
         assert!(!victim.exists());
         assert_eq!(changes, vec![PathChange::removed_file(&victim)]);
+    }
+
+    #[test]
+    fn interactive_lock_fails_closed_on_store_errors_and_skips_deletion() {
+        let tree = TempTree::new();
+        let kept = tree.file_with("a.mp4", "keeper");
+        let victim = tree.file_with("b.mp4", "victim");
+        let db_path = tree.join("locks.redb");
+        let group = DuplicateGroup::new(
+            "movie".to_string(),
+            vec![
+                DupeFileInfo::new(kept, "mp4".to_string()),
+                DupeFileInfo::new(victim.clone(), "mp4".to_string()),
+            ],
+        );
+        let identities = capture_reviewed_identities(std::slice::from_ref(&group));
+        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
+
+        assert!(matches!(
+            acquire_lock(None, std::slice::from_ref(&victim), "delete", &victim),
+            LockAttempt::Proceed(None)
+        ));
+
+        let store = ActiveLockStore::open_at(db_path.clone(), "dupefind").unwrap();
+        assert!(matches!(
+            acquire_lock(Some(&store), std::slice::from_ref(&victim), "delete", &victim),
+            LockAttempt::Proceed(Some(_))
+        ));
+
+        let other = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
+        let busy = other.try_acquire(std::slice::from_ref(&victim), "convert").unwrap();
+        assert!(matches!(
+            acquire_lock(Some(&store), std::slice::from_ref(&victim), "delete", &victim),
+            LockAttempt::Locked
+        ));
+        drop(busy);
+
+        let failing = ActiveLockStore::open_at(db_path, "dupefind")
+            .unwrap()
+            .with_injected_acquire_failure("simulated redb write failure");
+        let mut changes = Vec::new();
+        apply_single_group_action(
+            &sorted_files,
+            &DuplicateAction::Keep {
+                keep_index: 0,
+                new_name: None,
+            },
+            &identities,
+            &|staged| std::fs::remove_file(staged),
+            Some(&failing),
+            None,
+            &mut changes,
+        )
+        .unwrap();
+
+        assert!(victim.is_file(), "victim must survive when lock acquisition fails");
+        assert!(
+            changes.is_empty(),
+            "no path change may be recorded when lock acquisition fails"
+        );
     }
 }
