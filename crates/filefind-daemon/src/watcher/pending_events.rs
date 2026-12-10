@@ -24,6 +24,8 @@ use tracing::warn;
 pub(super) struct PendingEvents {
     /// The latest change for each path, with the time it was first seen.
     changes: HashMap<PathBuf, PendingChange>,
+    /// Deletions of original paths detached from pending renames whose destination was removed or overwritten.
+    detached_deletes: Vec<PendingChange>,
     /// Old names of renames whose new name has not arrived yet, oldest first.
     rename_sources: VecDeque<PendingRenameSource>,
     /// Sequence number given to the next recorded change.
@@ -172,6 +174,14 @@ impl PendingEvents {
                 due.push((pending.sequence, FileChangeEvent::Deleted(pending.path)));
             }
         }
+        self.detached_deletes.retain(|pending| {
+            if now.duration_since(pending.first_seen) >= debounce {
+                due.push((pending.sequence, pending.event.clone()));
+                false
+            } else {
+                true
+            }
+        });
         self.changes.retain(|_path, pending| {
             if now.duration_since(pending.first_seen) >= debounce {
                 due.push((pending.sequence, pending.event.clone()));
@@ -192,6 +202,11 @@ impl PendingEvents {
             .map(|pending| (pending.sequence, FileChangeEvent::Deleted(pending.path)))
             .collect();
         all.extend(
+            self.detached_deletes
+                .drain(..)
+                .map(|pending| (pending.sequence, pending.event)),
+        );
+        all.extend(
             self.changes
                 .drain()
                 .map(|(_, pending)| (pending.sequence, pending.event)),
@@ -201,30 +216,60 @@ impl PendingEvents {
 
     /// Record a rename, folding it into any pending change of the old path.
     fn rename(&mut self, from: PathBuf, to: PathBuf, now: Instant) {
-        let event = match self.changes.remove(&from).map(|pending| pending.event) {
+        let (event, first_seen, sequence) = match self.changes.remove(&from) {
             // A file created and renamed within the debounce period is simply created at its new name.
-            Some(FileChangeEvent::Created(_)) => FileChangeEvent::Created(to.clone()),
-            // A chain of renames keeps the original old name, which is the one in the index.
-            Some(FileChangeEvent::Renamed { from: original, .. }) => FileChangeEvent::Renamed {
-                from: original,
-                to: to.clone(),
-            },
-            _ => FileChangeEvent::Renamed { from, to: to.clone() },
+            Some(PendingChange {
+                event: FileChangeEvent::Created(_),
+                first_seen,
+                ..
+            }) => (FileChangeEvent::Created(to.clone()), first_seen, self.next_sequence()),
+            // A chain of renames keeps the original old name and earliest sequence
+            // so any later reuse of the original path stays ordered after the rename.
+            Some(PendingChange {
+                event: FileChangeEvent::Renamed { from: original, .. },
+                first_seen,
+                sequence,
+            }) => (
+                FileChangeEvent::Renamed {
+                    from: original,
+                    to: to.clone(),
+                },
+                first_seen,
+                sequence,
+            ),
+            _ => (
+                FileChangeEvent::Renamed { from, to: to.clone() },
+                now,
+                self.next_sequence(),
+            ),
         };
-        let sequence = self.next_sequence();
-        self.changes.insert(
+        if let Some(PendingChange {
+            event: FileChangeEvent::Renamed {
+                from: overwritten_origin,
+                ..
+            },
+            first_seen: overwritten_seen,
+            sequence: overwritten_sequence,
+        }) = self.changes.insert(
             to,
             PendingChange {
                 event,
-                first_seen: now,
+                first_seen,
                 sequence,
             },
-        );
+        ) {
+            self.detached_deletes.push(PendingChange {
+                event: FileChangeEvent::Deleted(overwritten_origin),
+                first_seen: overwritten_seen,
+                sequence: overwritten_sequence,
+            });
+        }
     }
 
     /// Record a change for `path`, keeping a pending create, rename, or delete when a stale modify arrives afterwards.
     fn insert(&mut self, path: PathBuf, change: FileChangeEvent, now: Instant) {
         let sequence = self.next_sequence();
+        let mut detached_origin = None;
         self.changes
             .entry(path)
             .and_modify(|pending| {
@@ -238,6 +283,13 @@ impl PendingEvents {
                     _ => false,
                 };
                 if !keeps_existing {
+                    if let FileChangeEvent::Renamed { from: original, .. } = &pending.event {
+                        detached_origin = Some(PendingChange {
+                            event: FileChangeEvent::Deleted(original.clone()),
+                            first_seen: pending.first_seen,
+                            sequence: pending.sequence,
+                        });
+                    }
                     pending.event = change.clone();
                     pending.sequence = sequence;
                 }
@@ -247,6 +299,9 @@ impl PendingEvents {
                 first_seen: now,
                 sequence,
             });
+        if let Some(detached) = detached_origin {
+            self.detached_deletes.push(detached);
+        }
     }
 
     /// Take the sequence number for a newly recorded change.
@@ -624,6 +679,74 @@ mod test_pending_events {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn rename_then_delete_retains_original_path_across_chains_and_source_reuse() {
+        let start = Instant::now();
+
+        // 1. A -> B then Remove(B) must delete A (and B if anything was there).
+        let mut simple = PendingEvents::new();
+        simple.ingest(rename(RenameMode::Both, &["a.txt", "b.txt"]), &[], start);
+        simple.ingest(event(EventKind::Remove(RemoveKind::File), &["b.txt"]), &[], start);
+        assert_eq!(
+            in_order(&simple.take_due(start + DEBOUNCE, DEBOUNCE)),
+            in_order(&[
+                FileChangeEvent::Deleted(PathBuf::from("a.txt")),
+                FileChangeEvent::Deleted(PathBuf::from("b.txt")),
+            ])
+        );
+
+        // 2. Create(A) -> A -> B -> Remove(B) must NOT emit Deleted(A) since A was never indexed.
+        let mut ephemeral = PendingEvents::new();
+        ephemeral.ingest(event(EventKind::Create(CreateKind::File), &["a.txt"]), &[], start);
+        ephemeral.ingest(rename(RenameMode::Both, &["a.txt", "b.txt"]), &[], start);
+        ephemeral.ingest(event(EventKind::Remove(RemoveKind::File), &["b.txt"]), &[], start);
+        assert_eq!(
+            in_order(&ephemeral.take_due(start + DEBOUNCE, DEBOUNCE)),
+            in_order(&[FileChangeEvent::Deleted(PathBuf::from("b.txt"))])
+        );
+
+        // 3. Chained rename A -> B -> C then Remove(C) deletes original A and C.
+        let mut chained = PendingEvents::new();
+        chained.ingest(rename(RenameMode::Both, &["a.txt", "b.txt"]), &[], start);
+        chained.ingest(rename(RenameMode::Both, &["b.txt", "c.txt"]), &[], start);
+        chained.ingest(event(EventKind::Remove(RemoveKind::File), &["c.txt"]), &[], start);
+        assert_eq!(
+            in_order(&chained.take_due(start + DEBOUNCE, DEBOUNCE)),
+            in_order(&[
+                FileChangeEvent::Deleted(PathBuf::from("a.txt")),
+                FileChangeEvent::Deleted(PathBuf::from("c.txt")),
+            ])
+        );
+
+        // 4. Reuse of A between A -> B and Remove(B): Deleted(A) must precede Created(A).
+        let mut reuse_before_delete = PendingEvents::new();
+        reuse_before_delete.ingest(rename(RenameMode::Both, &["dir_a", "dir_b"]), &[], start);
+        reuse_before_delete.ingest(event(EventKind::Create(CreateKind::File), &["dir_a"]), &[], start);
+        reuse_before_delete.ingest(event(EventKind::Remove(RemoveKind::Folder), &["dir_b"]), &[], start);
+        assert_eq!(
+            in_order(&reuse_before_delete.take_due(start + DEBOUNCE, DEBOUNCE)),
+            in_order(&[
+                FileChangeEvent::Deleted(PathBuf::from("dir_a")),
+                FileChangeEvent::Created(PathBuf::from("dir_a")),
+                FileChangeEvent::Deleted(PathBuf::from("dir_b")),
+            ])
+        );
+
+        // 5. Reuse of A after Remove(B): Deleted(A) and Deleted(B) precede Created(A).
+        let mut reuse_after_delete = PendingEvents::new();
+        reuse_after_delete.ingest(rename(RenameMode::Both, &["a.txt", "b.txt"]), &[], start);
+        reuse_after_delete.ingest(event(EventKind::Remove(RemoveKind::File), &["b.txt"]), &[], start);
+        reuse_after_delete.ingest(event(EventKind::Create(CreateKind::File), &["a.txt"]), &[], start);
+        assert_eq!(
+            in_order(&reuse_after_delete.take_due(start + DEBOUNCE, DEBOUNCE)),
+            in_order(&[
+                FileChangeEvent::Deleted(PathBuf::from("a.txt")),
+                FileChangeEvent::Deleted(PathBuf::from("b.txt")),
+                FileChangeEvent::Created(PathBuf::from("a.txt")),
+            ])
+        );
     }
 }
 
