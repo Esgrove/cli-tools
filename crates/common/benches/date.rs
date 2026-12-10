@@ -6,6 +6,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
 use cli_tools_common::date::Date;
 
+/// Benchmark reordering dates in filenames.
 fn bench_reorder_filename_date(c: &mut Criterion) {
     let mut group = c.benchmark_group("date_reorder_filename");
 
@@ -35,6 +36,7 @@ fn bench_reorder_filename_date(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark reordering dates in directory names.
 fn bench_reorder_directory_date(c: &mut Criterion) {
     let mut group = c.benchmark_group("date_reorder_directory");
 
@@ -54,6 +56,7 @@ fn bench_reorder_directory_date(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark swapping year and day positions in filename dates.
 fn bench_swap_year(c: &mut Criterion) {
     let mut group = c.benchmark_group("date_swap_year");
 
@@ -72,6 +75,7 @@ fn bench_swap_year(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark `Date` parsing, validation, and formatting methods.
 fn bench_date_struct_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("date_struct");
 
@@ -110,6 +114,7 @@ fn bench_date_struct_operations(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark replacing a filename date with a directory date format.
 fn bench_replace_file_date_with_directory_date(c: &mut Criterion) {
     let mut group = c.benchmark_group("date_replace_file_with_directory");
 
@@ -128,6 +133,7 @@ fn bench_replace_file_date_with_directory_date(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark converting written month names into numeric dates.
 fn bench_convert_written_dates(c: &mut Criterion) {
     let mut group = c.benchmark_group("date_convert_written");
 

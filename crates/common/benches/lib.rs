@@ -12,6 +12,7 @@ use cli_tools_common::{
     is_system_directory_path, show_diff,
 };
 
+/// Benchmark human-readable byte size formatting.
 fn bench_format_size(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("format_size");
 
@@ -38,6 +39,7 @@ fn bench_format_size(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting `Duration` values.
 fn bench_format_duration(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("format_duration");
 
@@ -56,6 +58,7 @@ fn bench_format_duration(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark formatting floating-point second counts as durations.
 fn bench_format_duration_seconds(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("format_duration_seconds");
 
@@ -78,6 +81,7 @@ fn bench_format_duration_seconds(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark colored inline and stacked rename diff rendering.
 fn bench_color_diff(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("color_diff");
 
@@ -124,6 +128,7 @@ fn bench_color_diff(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark printing aligned rename diffs.
 fn bench_show_diff(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("show_diff");
 
@@ -140,6 +145,7 @@ fn bench_show_diff(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark boolean status colorization.
 fn bench_colorize_bool(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("colorize_bool");
 
@@ -154,6 +160,7 @@ fn bench_colorize_bool(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark path extension and suffix helpers.
 fn bench_path_utilities(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("path_utilities");
 
@@ -180,6 +187,7 @@ fn bench_path_utilities(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark extracting normalized filenames and extensions.
 fn bench_get_normalized_file_name_and_extension(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("get_normalized_file_name_and_extension");
 
@@ -206,6 +214,7 @@ fn bench_get_normalized_file_name_and_extension(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark extracting normalized directory names.
 fn bench_get_normalized_dir_name(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("get_normalized_dir_name");
 
@@ -222,6 +231,7 @@ fn bench_get_normalized_dir_name(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark system directory path detection.
 fn bench_is_system_directory_path(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("is_system_directory_path");
 
@@ -248,6 +258,7 @@ fn bench_is_system_directory_path(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark compiling include and exclude patterns into a [`NameFilter`].
 fn bench_name_filter(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("name_filter");
     let include: Vec<String> = ["*.mp4", "*.{mkv,avi}", "[ab]?_clip*", "trailer"]

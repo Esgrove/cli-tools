@@ -79,6 +79,7 @@ fn scope_for(tree: &TempTree) -> IndexScope {
     IndexScope::new(vec![tree.path().to_string_lossy().into_owned()], Vec::new(), Vec::new())
 }
 
+/// Benchmark parallel directory walks on wide and staircase trees locally and with simulated latency.
 fn bench_walk(c: &mut Criterion) {
     let mut group = c.benchmark_group("walk");
     group.sample_size(20);

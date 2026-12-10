@@ -34,6 +34,7 @@ const FILE_NAMES: &[&str] = &[
     "movie.2024.mkv",
 ];
 
+/// Build a representative Windows [`IndexScope`] with roots, exclusions, and globs.
 fn windows_scope() -> IndexScope {
     IndexScope::new(
         vec![
@@ -57,6 +58,7 @@ fn windows_scope() -> IndexScope {
     )
 }
 
+/// Build a representative Unix [`IndexScope`] with roots, exclusions, and globs.
 fn unix_scope() -> IndexScope {
     IndexScope::new(
         vec!["/Users/me".to_string(), "/Volumes/Media/".to_string()],
@@ -98,6 +100,7 @@ fn generated_paths(roots: &[&str], separator: char, count: usize) -> Vec<String>
         .collect()
 }
 
+/// Benchmark root ownership and exclusion checks across generated Windows and Unix paths.
 fn bench_scope(criterion: &mut Criterion) {
     let windows_paths = generated_paths(
         &[
