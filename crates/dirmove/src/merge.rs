@@ -308,6 +308,25 @@ fn move_directory_with(
     rename_source: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     remove_source: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
+    move_directory_with_staging(
+        source,
+        target,
+        overwrite,
+        rename_source,
+        |src, dst| cli_tools_common::stage_dir_copy(src, dst, "dirmove-copy-tmp"),
+        remove_source,
+    )
+}
+
+/// Move a directory with explicit rename, staging copy, and source removal operations.
+fn move_directory_with_staging(
+    source: &Path,
+    target: &Path,
+    overwrite: bool,
+    rename_source: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    stage_copy: impl FnOnce(&Path, &Path) -> std::io::Result<PathBuf>,
+    remove_source: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let target_meta = std::fs::symlink_metadata(target).ok();
     let backup = if let Some(metadata) = target_meta {
         if !overwrite {
@@ -332,15 +351,17 @@ fn move_directory_with(
             }
             return Err(rename_error.into());
         }
-        // Copy into a fresh temporary sibling directory so a failed copy never deletes an existing target.
-        let temp_target = cli_tools_common::unique_sibling_path(target, "dirmove-copy-tmp");
-        if let Err(error) = cli_tools_common::copy_dir_recursive(source, &temp_target) {
-            let _ = std::fs::remove_dir_all(&temp_target);
-            if let Some(backup_path) = backup {
-                let _ = std::fs::rename(&backup_path, target);
+        // Copy into an exclusively claimed temporary sibling directory
+        // so collisions or failures never clobber an existing sibling or delete the source.
+        let temp_target = match stage_copy(source, target) {
+            Ok(staged) => staged,
+            Err(error) => {
+                if let Some(backup_path) = backup {
+                    let _ = std::fs::rename(&backup_path, target);
+                }
+                return Err(error.into());
             }
-            return Err(error.into());
-        }
+        };
         if let Err(error) = std::fs::rename(&temp_target, target) {
             let _ = std::fs::remove_dir_all(&temp_target);
             if let Some(backup_path) = backup {
@@ -1285,6 +1306,52 @@ mod test_directory_move_cleanup {
                 assert!(error.to_string().contains(backup));
             }
         }
+    }
+
+    #[test]
+    fn preserves_source_and_destination_when_staged_copy_hits_collision() {
+        let tree = TempTree::new();
+        tree.file_with("source/Episode.mkv", "first");
+        tree.file_with("target", "previous destination");
+
+        let error = move_directory_with_staging(
+            &tree.join("source"),
+            &tree.join("target"),
+            true,
+            |_, _| Err(io::ErrorKind::CrossesDevices.into()),
+            |_, _| Err(io::ErrorKind::AlreadyExists.into()),
+            |_| panic!("source must not be removed when staging collides"),
+        )
+        .expect_err("colliding staged copy must fail");
+
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            tree.snapshot(),
+            ["source/", "source/Episode.mkv: first", "target: previous destination",]
+        );
+    }
+
+    #[test]
+    fn preserves_occupied_staging_sibling_on_cross_device_move() {
+        let tree = TempTree::new();
+        tree.file_with("source/nested/ep1.mkv", "video");
+        tree.file_with(".target.dirmove-copy-tmp/sentinel.txt", "keep");
+
+        move_directory_with(
+            &tree.join("source"),
+            &tree.join("target"),
+            false,
+            |_, _| Err(io::ErrorKind::CrossesDevices.into()),
+            |source| std::fs::remove_dir_all(source),
+        )
+        .expect("cross-device move should choose a free staging name and succeed");
+
+        assert!(!tree.exists("source"));
+        assert_eq!(tree.read("target/nested/ep1.mkv"), "video");
+        assert_eq!(tree.read(".target.dirmove-copy-tmp/sentinel.txt"), "keep");
     }
 }
 
