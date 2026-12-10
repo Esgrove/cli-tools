@@ -60,7 +60,10 @@ pub use crate::config::{TASK_FILE_NAME, TaskFile, TaskFileLocation, find_task_fi
 pub use crate::process::{CommandOutput, CommandSpec, command_exists, find_command, require_command, run_capture};
 pub use crate::scheduler::{TaskActionResult, TaskContext};
 
-use crate::cli::{CleanArgs, ColorMode, EnvSnapshot, UserConfig, XtaskCommand, find_config_argument, parse_args};
+use crate::cli::{
+    CleanArgs, ColorMode, EnvSnapshot, OutputMode, ResolvedOutputMode, UserConfig, XtaskCommand, find_config_argument,
+    parse_args,
+};
 use crate::preset::ProjectTasks;
 use crate::ui::StylePalette;
 
@@ -190,6 +193,7 @@ impl Runner {
                 clean_args,
                 parsed.args.dryrun,
                 parsed.args.verbose,
+                parsed.args.output,
                 parsed.args.color,
                 project.as_ref(),
                 &current_dir,
@@ -272,15 +276,17 @@ fn run_clean_subcommand(
     clean_args: CleanArgs,
     dry_run: bool,
     verbose: bool,
+    output_override: Option<OutputMode>,
     color_override: Option<ColorMode>,
     project: Option<&ProjectTasks>,
     current_dir: &Path,
 ) -> Result<ExitCode> {
     let user_config = UserConfig::load()?;
     let env = EnvSnapshot::from_process();
+    let output_mode = output_override.or(user_config.output).unwrap_or_default().resolve(&env);
     let color_mode = color_override.or(user_config.color).unwrap_or_default();
-    let output_mode = user_config.output.unwrap_or_default().resolve(&env);
-    let palette = StylePalette::new(color_mode.resolve(output_mode, &env));
+    let colors_enabled = color_mode.resolve(output_mode, &env);
+    let palette = StylePalette::new(colors_enabled);
 
     let overrides = clean_args.into_overrides(dry_run, verbose);
     let repo_config = project.map(|project| &project.task_file.clean);
@@ -294,8 +300,18 @@ fn run_clean_subcommand(
         false,
     )?;
 
+    let show_progress = !options.quiet && output_mode == ResolvedOutputMode::Rich;
+    let progress = clean::CleanProgressBar::new(show_progress, colors_enabled);
+    progress.start_discovery();
     let discovery = clean::discover_targets(&options, current_dir)?;
-    let report = clean::scan_targets(discovery.targets, discovery.skipped, &options, SystemTime::now());
+    let report = clean::scan_targets_with_progress(
+        discovery.targets,
+        discovery.skipped,
+        &options,
+        SystemTime::now(),
+        &progress,
+    );
+    progress.finish();
     let display_root = project_root.or(Some(current_dir));
 
     {
@@ -307,7 +323,8 @@ fn run_clean_subcommand(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let summary = clean::execute_clean(&report, &options)?;
+    let summary = clean::execute_clean_with_progress(&report, &options, &progress)?;
+    progress.finish();
     {
         let mut stdout = io::stdout().lock();
         clean::write_execution_summary(&mut stdout, &summary, &palette)?;
