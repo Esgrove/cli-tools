@@ -15,12 +15,14 @@ use super::schema::{
     FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE, PENDING_PATH_CHANGES_TABLE, StoredFile,
     StoredPendingBatch, VOLUMES_TABLE, bump_index_revision_in_write, secondary_indexes_active_in_write,
 };
-use super::{DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts};
+use super::{DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, record_committed_revision};
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
 /// An open `redb` write transaction with cached volume metadata for batched index mutations.
 pub struct DatabaseWriteSession {
+    /// Owning [`crate::Database`] instance identifier for revision tracking.
+    database_instance_id: u64,
     /// Underlying `redb` write transaction, dropped on rollback or committed via [`Self::commit`].
     transaction: WriteTransaction,
     /// Snapshot of indexed volumes loaded when the session starts.
@@ -36,13 +38,14 @@ impl DatabaseWriteSession {
     ///
     /// # Errors
     /// Returns an error if the write transaction or volume metadata cannot be opened.
-    pub(crate) fn begin(database: &RedbDatabase) -> Result<Self> {
+    pub(crate) fn begin(database_instance_id: u64, database: &RedbDatabase) -> Result<Self> {
         let transaction = database
             .begin_write()
             .context("Failed to begin index write transaction")?;
         let secondary_indexes_active = secondary_indexes_active_in_write(&transaction)?;
         let volumes = load_volumes_in_write(&transaction)?;
         Ok(Self {
+            database_instance_id,
             transaction,
             volumes,
             secondary_indexes_active,
@@ -57,12 +60,18 @@ impl DatabaseWriteSession {
     /// # Errors
     /// Returns an error if committing the `redb` transaction fails.
     pub(crate) fn commit(self) -> Result<()> {
-        if self.mutated.get() {
-            bump_index_revision_in_write(&self.transaction)?;
-        }
+        let committed_revision = if self.mutated.get() {
+            Some(bump_index_revision_in_write(&self.transaction)?)
+        } else {
+            None
+        };
         self.transaction
             .commit()
-            .context("Failed to commit index write transaction")
+            .context("Failed to commit index write transaction")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.database_instance_id, revision);
+        }
+        Ok(())
     }
 
     /// Return the indexed volumes cached by this session.

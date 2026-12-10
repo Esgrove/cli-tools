@@ -2,8 +2,10 @@
 //!
 //! Handles storing and querying the file index using `ConcurrencyMode::MultiWriter`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -33,9 +35,18 @@ use schema::{
 #[cfg(test)]
 use write_scope::is_unix_path_key;
 
+/// Monotonic counter assigning a unique instance identifier to every opened [`Database`].
+static NEXT_DATABASE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-thread tracker capturing the revision committed by a single `redb` write transaction.
+    static COMMIT_TRACKER: Cell<Option<(u64, CommittedRevision)>> = const { Cell::new(None) };
+}
+
 /// Database wrapper for file index operations.
 pub struct Database {
     database: RedbDatabase,
+    instance_id: u64,
 }
 
 /// Statistics about the database contents.
@@ -130,6 +141,11 @@ pub struct SimultaneousMoveCounts {
     pub not_indexed: usize,
 }
 
+/// RAII guard restoring the previous thread-local commit tracker state when [`Database::with_committed_revision`] exits.
+struct CommitTrackerGuard {
+    previous: Option<(u64, CommittedRevision)>,
+}
+
 /// Outcome of resetting a filefind index database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResetOutcome {
@@ -148,6 +164,14 @@ pub enum ResetOutcome {
         /// Legacy `SQLite` backup files that were preserved untouched.
         legacy_preserved: Vec<PathBuf>,
     },
+}
+
+/// Revision commits observed on the current thread for one [`Database`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommittedRevision {
+    None,
+    Single(u64),
+    Multiple,
 }
 
 impl Database {
@@ -176,7 +200,10 @@ impl Database {
         let database = store::open_in_memory().context("Failed to open in-memory database")?;
         schema::initialize_schema(&database, &[])?;
         debug!("In-memory database schema initialized");
-        Ok(Self { database })
+        Ok(Self {
+            database,
+            instance_id: next_database_instance_id(),
+        })
     }
 
     /// Open or create a database at `path`, optionally checking for a running legacy daemon before migration.
@@ -195,7 +222,10 @@ impl Database {
         }
         schema::initialize_schema(&database, &resolved.legacy_sources)?;
         debug!("Database schema initialized");
-        Ok(Self { database })
+        Ok(Self {
+            database,
+            instance_id: next_database_instance_id(),
+        })
     }
 
     /// Open (or create) an empty initialized v15 `redb` index at `path` without importing any legacy `SQLite` file.
@@ -206,7 +236,32 @@ impl Database {
         let database =
             store::open_at(path).with_context(|| format!("Failed to open empty database: {}", path.display()))?;
         schema::initialize_schema(&database, &[])?;
-        Ok(Self { database })
+        Ok(Self {
+            database,
+            instance_id: next_database_instance_id(),
+        })
+    }
+
+    /// Execute `operation` on this database and return the exact durable revision committed
+    /// when it advanced `index_revision` in a single transaction,
+    /// or `None` for no-op or multi-transaction writes.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `operation`.
+    pub fn with_committed_revision<T, E>(
+        &self,
+        operation: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<(T, Option<u64>), E> {
+        let previous = COMMIT_TRACKER.replace(Some((self.instance_id, CommittedRevision::None)));
+        let guard = CommitTrackerGuard { previous };
+        let value = operation()?;
+        let observed = COMMIT_TRACKER.get();
+        drop(guard);
+        let revision = match observed {
+            Some((id, CommittedRevision::Single(revision))) if id == self.instance_id => Some(revision),
+            _ => None,
+        };
+        Ok((value, revision))
     }
 
     /// Add or update a volume in the database.
@@ -241,8 +296,9 @@ impl Database {
                 next_id
             }
         };
-        bump_index_revision_in_write(&write_transaction)?;
+        let revision = bump_index_revision_in_write(&write_transaction)?;
         write_transaction.commit().context("Failed to commit volume upsert")?;
+        record_committed_revision(self.instance_id, revision);
         Ok(volume_id)
     }
 
@@ -407,8 +463,9 @@ impl Database {
             meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
             entry_id
         };
-        bump_index_revision_in_write(&write_transaction)?;
+        let revision = bump_index_revision_in_write(&write_transaction)?;
         write_transaction.commit().context("Failed to commit file insert")?;
+        record_committed_revision(self.instance_id, revision);
         Ok(assigned_id)
     }
 
@@ -453,12 +510,17 @@ impl Database {
             return Err(err);
         }
 
-        if inserted > 0 {
-            bump_index_revision_in_write(&write_transaction).map_err(batch_tx_error)?;
-        }
+        let committed_revision = if inserted > 0 {
+            Some(bump_index_revision_in_write(&write_transaction).map_err(batch_tx_error)?)
+        } else {
+            None
+        };
         write_transaction.commit().map_err(|error| {
             batch_tx_error(anyhow::Error::new(error).context("Failed to commit the inserted files"))
         })?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
         Ok(inserted)
     }
 
@@ -547,10 +609,11 @@ impl Database {
             }
         }
 
-        bump_index_revision_in_write(&write_transaction)?;
+        let revision = bump_index_revision_in_write(&write_transaction)?;
         write_transaction
             .commit()
             .context("Failed to commit batch file insert")?;
+        record_committed_revision(self.instance_id, revision);
         debug!("Inserted {} files to database", files.len());
         Ok(files.len())
     }
@@ -744,12 +807,17 @@ impl Database {
                 }
             }
         }
-        if count > 0 {
-            bump_index_revision_in_write(&write_transaction)?;
-        }
+        let committed_revision = if count > 0 {
+            Some(bump_index_revision_in_write(&write_transaction)?)
+        } else {
+            None
+        };
         write_transaction
             .commit()
             .context("Failed to commit volume file deletion")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
 
         debug!("Deleted {} files for volume {}", count, volume_id);
         Ok(count)
@@ -937,12 +1005,17 @@ impl Database {
             }
         }
 
-        if total_deleted > 0 {
-            bump_index_revision_in_write(&write_transaction)?;
-        }
+        let committed_revision = if total_deleted > 0 {
+            Some(bump_index_revision_in_write(&write_transaction)?)
+        } else {
+            None
+        };
         write_transaction
             .commit()
             .context("Failed to commit MFT delete transaction")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
 
         if total_deleted > 0 {
             debug!(
@@ -1027,12 +1100,17 @@ impl Database {
             }
         }
 
-        if total_deleted > 0 {
-            bump_index_revision_in_write(&write_transaction)?;
-        }
+        let committed_revision = if total_deleted > 0 {
+            Some(bump_index_revision_in_write(&write_transaction)?)
+        } else {
+            None
+        };
         write_transaction
             .commit()
             .context("Failed to commit stale MFT cleanup")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
         Ok(total_deleted)
     }
 
@@ -1148,12 +1226,17 @@ impl Database {
                 false
             }
         };
-        if updated {
-            bump_index_revision_in_write(&write_transaction)?;
-        }
+        let committed_revision = if updated {
+            Some(bump_index_revision_in_write(&write_transaction)?)
+        } else {
+            None
+        };
         write_transaction
             .commit()
             .context("Failed to commit volume USN update")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
         Ok(())
     }
 
@@ -1190,12 +1273,17 @@ impl Database {
             }
             any_matched
         };
-        if updated {
-            bump_index_revision_in_write(&write_transaction)?;
-        }
+        let committed_revision = if updated {
+            Some(bump_index_revision_in_write(&write_transaction)?)
+        } else {
+            None
+        };
         write_transaction
             .commit()
             .context("Failed to commit drive USN update")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
         Ok(updated)
     }
 
@@ -1239,12 +1327,17 @@ impl Database {
                 false
             }
         };
-        if updated {
-            bump_index_revision_in_write(&write_transaction)?;
-        }
+        let committed_revision = if updated {
+            Some(bump_index_revision_in_write(&write_transaction)?)
+        } else {
+            None
+        };
         write_transaction
             .commit()
             .context("Failed to commit volume online status update")?;
+        if let Some(revision) = committed_revision {
+            record_committed_revision(self.instance_id, revision);
+        }
         Ok(())
     }
 
@@ -1335,7 +1428,7 @@ impl Database {
 
     /// Begin a scoped write session for batching multiple mutations in one transaction.
     pub(crate) fn begin_write_session(&self) -> Result<DatabaseWriteSession> {
-        DatabaseWriteSession::begin(&self.database)
+        DatabaseWriteSession::begin(self.instance_id, &self.database)
     }
 
     /// Append one batch of pending path changes to the queue in one atomic transaction.
@@ -1500,6 +1593,12 @@ impl Database {
     }
 }
 
+impl Drop for CommitTrackerGuard {
+    fn drop(&mut self) {
+        COMMIT_TRACKER.set(self.previous);
+    }
+}
+
 /// Return a canonical string identifying a `filefind` database destination across processes.
 ///
 /// Resolves legacy `.db` overrides to their `redb` destination path
@@ -1539,6 +1638,24 @@ pub fn database_identity(path: &Path) -> String {
     {
         normalized.into_owned()
     }
+}
+
+/// Record a newly committed revision on the current thread when [`Database::with_committed_revision`] is active.
+fn record_committed_revision(database_instance_id: u64, revision: u64) {
+    if let Some((tracked_id, state)) = COMMIT_TRACKER.get()
+        && tracked_id == database_instance_id
+    {
+        let next = match state {
+            CommittedRevision::None => CommittedRevision::Single(revision),
+            CommittedRevision::Single(_) | CommittedRevision::Multiple => CommittedRevision::Multiple,
+        };
+        COMMIT_TRACKER.set(Some((tracked_id, next)));
+    }
+}
+
+/// Allocate a unique process-local identifier for a newly opened [`Database`].
+fn next_database_instance_id() -> u64 {
+    NEXT_DATABASE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Return the `-wal` and `-shm` sidecar paths associated with `database_path`.

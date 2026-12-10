@@ -355,48 +355,51 @@ impl IpcServerState {
         }
     }
 
-    /// Publish an in-place delta when `database` advanced by exactly one revision from the published snapshot,
-    /// otherwise reload a single consistent snapshot from `database`.
+    /// Publish an in-place delta only when `committed_revision` matches the exact next revision
+    /// after the currently published snapshot and no newer durable revision exists in `database`.
+    /// Otherwise skip already represented deltas or reload a single consistent snapshot from `database`.
     ///
     /// # Errors
     /// Returns an error if reading the database revision or falling back to a full reload fails.
     pub fn publish_delta_or_reload(
         &self,
         database: &Database,
+        committed_revision: Option<u64>,
         apply_delta: impl FnOnce(&mut MemoryIndex),
     ) -> Result<()> {
         let durable_revision = database.index_revision()?;
-        let applied_in_place = {
+        let needs_reload = {
             let mut guard = self
                 .memory_index
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current_revision = guard.durable_revision();
-            if durable_revision == current_revision {
-                true
-            } else if durable_revision == current_revision.saturating_add(1) {
+            if let Some(target_revision) = committed_revision
+                && target_revision == current_revision.saturating_add(1)
+                && durable_revision == target_revision
+            {
                 apply_delta(&mut guard);
                 let next_generation = self
                     .published_generation
                     .fetch_add(1, Ordering::AcqRel)
                     .saturating_add(1);
                 guard.set_generation(next_generation);
-                guard.set_durable_revision(durable_revision);
+                guard.set_durable_revision(target_revision);
                 let stats = guard.get_stats();
                 drop(guard);
-                self.published_revision.store(durable_revision, Ordering::Release);
+                self.published_revision.store(target_revision, Ordering::Release);
                 self.indexed_files.store(stats.total_files, Ordering::Relaxed);
                 self.indexed_directories
                     .store(stats.total_directories, Ordering::Relaxed);
                 self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
-                true
+                false
             } else {
                 drop(guard);
-                false
+                durable_revision > current_revision
             }
         };
 
-        if !applied_in_place {
+        if needs_reload {
             let _ = self.reload_memory_index(database)?;
         }
         Ok(())
@@ -3142,8 +3145,9 @@ mod test_published_revisions {
             ))
             .unwrap();
         let mut delta_ran = false;
+        let fourth_revision = database.index_revision().unwrap();
         state
-            .publish_delta_or_reload(&database, |_| {
+            .publish_delta_or_reload(&database, Some(fourth_revision), |_| {
                 delta_ran = true;
             })
             .unwrap();
@@ -3159,6 +3163,138 @@ mod test_published_revisions {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn exact_predecessor_applies_in_place_and_noop_write_skips_reload() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root_dir = temp_dir.path().join("indexed");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = temp_dir.path().join("filefind.redb");
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "SER-EXACT".into(),
+                root_dir.to_string_lossy().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let mut config = filefind_common::Config::default();
+        config.daemon.paths = vec![root_dir.to_string_lossy().to_string()];
+        let state = Arc::new(IpcServerState::new());
+        state.attach_database(Arc::clone(&database), config);
+        assert!(state.reload_memory_index(&database).unwrap());
+
+        let next_entry = FileEntry::new(
+            volume_id,
+            "next.txt".into(),
+            root_dir.join("next.txt").to_string_lossy().to_string(),
+            false,
+        );
+        let (_, next_rev) = database
+            .with_committed_revision(|| database.insert_file(&next_entry))
+            .unwrap();
+        let mut exact_delta_ran = false;
+        state
+            .publish_delta_or_reload(&database, next_rev, |index| {
+                exact_delta_ran = true;
+                index.upsert_file(&next_entry);
+            })
+            .unwrap();
+        assert!(exact_delta_ran, "exact predecessor must apply delta in place");
+        assert_eq!(state.published_revision(), next_rev.unwrap());
+
+        let generation_before_noop = state.published_generation.load(Ordering::Acquire);
+        let (_, noop_rev) = database
+            .with_committed_revision(|| database.delete_file_by_path("/does/not/exist"))
+            .unwrap();
+        assert_eq!(noop_rev, None);
+        let mut noop_delta_ran = false;
+        state
+            .publish_delta_or_reload(&database, noop_rev, |_| {
+                noop_delta_ran = true;
+            })
+            .unwrap();
+        assert!(!noop_delta_ran);
+        assert_eq!(
+            state.published_generation.load(Ordering::Acquire),
+            generation_before_noop
+        );
+    }
+
+    #[test]
+    fn delayed_delta_cannot_claim_newer_external_revision_as_applied() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root_dir = temp_dir.path().join("indexed");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = temp_dir.path().join("filefind.redb");
+        let database = Arc::new(Database::open(&db_path).unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "SER-INTERLEAVE".into(),
+                root_dir.to_string_lossy().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        database
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "first.txt".into(),
+                root_dir.join("first.txt").to_string_lossy().to_string(),
+                false,
+            ))
+            .unwrap();
+
+        let mut config = filefind_common::Config::default();
+        config.daemon.paths = vec![root_dir.to_string_lossy().to_string()];
+        let state = Arc::new(IpcServerState::new());
+        state.attach_database(Arc::clone(&database), config);
+        assert!(state.reload_memory_index(&database).unwrap());
+
+        // Daemon commits watcher.txt at R+1.
+        let watcher_entry = FileEntry::new(
+            volume_id,
+            "watcher.txt".into(),
+            root_dir.join("watcher.txt").to_string_lossy().to_string(),
+            false,
+        );
+        let (_, watcher_revision) = database
+            .with_committed_revision(|| database.insert_file(&watcher_entry))
+            .unwrap();
+        assert!(watcher_revision.is_some());
+
+        // Before the watcher delta publishes, an IPC read reloads snapshot R+1.
+        assert!(state.reload_memory_index(&database).unwrap());
+
+        // An external writer commits external.txt at R+2.
+        let external_handle = Database::open(&db_path).unwrap();
+        let external_path = root_dir.join("external.txt").to_string_lossy().to_string();
+        external_handle
+            .insert_file(&FileEntry::new(
+                volume_id,
+                "external.txt".into(),
+                external_path.clone(),
+                false,
+            ))
+            .unwrap();
+
+        // Delayed R+1 delta arrives when DB is at R+2 and memory is at R+1.
+        let mut stale_delta_ran = false;
+        state
+            .publish_delta_or_reload(&database, watcher_revision, |index| {
+                stale_delta_ran = true;
+                index.upsert_file(&watcher_entry);
+            })
+            .unwrap();
+
+        assert!(!stale_delta_ran, "delayed R+1 delta must not be applied as R+2");
+        let external_visible = state
+            .memory_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_file_by_path(&external_path)
+            .is_some();
+        assert!(external_visible, "external R+2 row must be visible in memory_index");
     }
 }
 
