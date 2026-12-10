@@ -151,6 +151,7 @@ xctrace record --template 'Time Profiler' --output target/<name>.trace --launch 
 cargo bench
 
 # Run a specific benchmark suite
+cargo bench --bench clean
 cargo bench --bench date
 cargo bench --bench dir_move
 cargo bench --bench dupe_find
@@ -224,6 +225,8 @@ so that benchmarks can import them directly without duplicating code.
   comment scanning, whole file checking and formatting, and checking every source of this repository
 - `crates/vconvert/benches/subtitle_matching.rs` - Movie subtitle scoring,
   and matching 500 generated subtitles to 5000 generated videos in 100 directories
+- `crates/xtask/benches/clean.rs` - Parallel multi-repository `xtask clean` target discovery
+  and bulk directory scanning across `Whole`, `Children`, and `Files` granularities
 
 ### SIMD benchmarks
 

@@ -1065,10 +1065,12 @@ dependencies = [
  "cli-tools-common",
  "cli-tools-version",
  "console",
+ "criterion",
  "dirs",
  "dunce",
  "indicatif",
  "jiff",
+ "libc",
  "proptest",
  "rayon",
  "serde",
@@ -1076,7 +1078,6 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
- "walkdir 3.1.0",
 ]
 
 [[package]]
