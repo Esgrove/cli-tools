@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::Deserialize;
 
+use cli_tools_rsorder::{DEFAULT_MAX_LINES, WarningOptions};
+
 use crate::Args;
 
 /// Path skipped in every run, since it only holds build output.
@@ -23,7 +25,11 @@ pub struct Config {
     pub exclude: Vec<String>,
     /// Skip the paths that git ignores.
     pub use_gitignore: bool,
-    /// Only print violations and errors.
+    /// Warning checks to run in check mode, or `None` when warnings are disabled.
+    pub warnings: Option<WarningOptions>,
+    /// Exit with failure when warnings are found.
+    pub deny_warnings: bool,
+    /// Only print violations, errors, and denied warnings.
     pub quiet: bool,
     /// Print every processed file.
     pub verbose: bool,
@@ -39,6 +45,18 @@ struct RsorderConfig {
     /// Do not skip paths ignored by git.
     #[serde(default)]
     no_ignore: bool,
+    /// Maximum allowed non-test lines per file before warning, or 0 to disable.
+    #[serde(default)]
+    max_lines: Option<usize>,
+    /// Skip docstring, `# Errors`, and member-doc consistency warnings.
+    #[serde(default)]
+    no_docs: bool,
+    /// Disable all non-order warnings.
+    #[serde(default)]
+    no_warnings: bool,
+    /// Treat warnings as errors and exit with 1 when any are found.
+    #[serde(default)]
+    deny_warnings: bool,
     /// Print every processed file.
     #[serde(default)]
     verbose: bool,
@@ -62,11 +80,29 @@ impl Config {
                 exclude.push(pattern);
             }
         }
+        let warnings_enabled = if args.no_warnings {
+            false
+        } else if args.deny_warnings {
+            true
+        } else {
+            !user_config.no_warnings
+        };
+        let deny_warnings = warnings_enabled && (args.deny_warnings || user_config.deny_warnings);
+        let max_lines_limit = args.max_lines.or(user_config.max_lines).unwrap_or(DEFAULT_MAX_LINES);
+        let max_lines = (max_lines_limit > 0).then_some(max_lines_limit);
+        let check_docs = !(args.no_docs || user_config.no_docs);
+        let warnings = warnings_enabled.then(|| {
+            WarningOptions::new()
+                .with_max_lines(max_lines)
+                .with_check_docs(check_docs)
+        });
         Self {
             paths: args.paths.clone(),
             fix: args.fix,
             exclude,
             use_gitignore: !(args.no_ignore || user_config.no_ignore),
+            warnings,
+            deny_warnings,
             quiet: args.quiet,
             verbose: !args.quiet && (args.verbose || user_config.verbose),
         }
@@ -86,6 +122,8 @@ mod test_config {
         let config = Config::from_parts(&args, user_config);
         assert_eq!(config.exclude, ["target", "vendor", "fixtures"]);
         assert!(config.use_gitignore);
+        assert_eq!(config.warnings, Some(WarningOptions::default()));
+        assert!(!config.deny_warnings);
     }
 
     #[test]
@@ -102,6 +140,35 @@ mod test_config {
         let args = Args::try_parse_from(["rsorder", "-q"]).unwrap();
         let user_config: RsorderConfig = toml::from_str("verbose = true").unwrap();
         assert!(!Config::from_parts(&args, user_config).verbose);
+    }
+
+    #[test]
+    fn applies_warning_config_and_cli_overrides() {
+        let args = Args::try_parse_from(["rsorder", "--max-lines", "400"]).unwrap();
+        let user_config: RsorderConfig =
+            toml::from_str("max_lines = 800\nno_docs = true\ndeny_warnings = true").unwrap();
+        let config = Config::from_parts(&args, user_config);
+        assert_eq!(
+            config.warnings,
+            Some(WarningOptions::new().with_max_lines(Some(400)).with_check_docs(false))
+        );
+        assert!(config.deny_warnings);
+
+        let zero_args = Args::try_parse_from(["rsorder", "-l", "0"]).unwrap();
+        let zero_config = Config::from_parts(&zero_args, RsorderConfig::default());
+        assert_eq!(zero_config.warnings.unwrap().max_lines, None);
+
+        let disabled_args = Args::try_parse_from(["rsorder", "-W"]).unwrap();
+        let deny_user: RsorderConfig = toml::from_str("deny_warnings = true").unwrap();
+        let disabled_config = Config::from_parts(&disabled_args, deny_user);
+        assert_eq!(disabled_config.warnings, None);
+        assert!(!disabled_config.deny_warnings);
+
+        let deny_args = Args::try_parse_from(["rsorder", "-D"]).unwrap();
+        let muted_user: RsorderConfig = toml::from_str("no_warnings = true").unwrap();
+        let deny_config = Config::from_parts(&deny_args, muted_user);
+        assert!(deny_config.warnings.is_some());
+        assert!(deny_config.deny_warnings);
     }
 
     #[test]

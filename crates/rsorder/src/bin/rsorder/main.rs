@@ -45,6 +45,22 @@ pub struct Args {
     #[arg(short, long)]
     no_ignore: bool,
 
+    /// Warn when a file exceeds this many non-test lines (default: 1000, 0 disables)
+    #[arg(short = 'l', long, value_name = "LINES")]
+    max_lines: Option<usize>,
+
+    /// Skip docstring, `# Errors`, and member-doc consistency warnings
+    #[arg(short = 'd', long)]
+    no_docs: bool,
+
+    /// Disable all non-order warnings
+    #[arg(short = 'W', long, conflicts_with = "deny_warnings")]
+    no_warnings: bool,
+
+    /// Treat warnings as errors and exit with 1 when any are found
+    #[arg(short = 'D', long)]
+    deny_warnings: bool,
+
     /// Only print violations and errors
     #[arg(short, long, conflicts_with = "verbose")]
     quiet: bool,
@@ -95,14 +111,23 @@ mod test_args {
         assert!(!args.fix);
         assert_eq!(args.exclude, [] as [String; 0]);
         assert!(!args.no_ignore);
+        assert_eq!(args.max_lines, None);
+        assert!(!args.no_docs);
+        assert!(!args.no_warnings);
+        assert!(!args.deny_warnings);
     }
 
     #[test]
     fn parses_short_flags() {
-        let args =
-            Args::try_parse_from(["rsorder", "-f", "-n", "-x", "fixtures", "-x", "vendor", "-q", "src"]).unwrap();
+        let args = Args::try_parse_from([
+            "rsorder", "-f", "-n", "-l", "500", "-d", "-D", "-x", "fixtures", "-x", "vendor", "-q", "src",
+        ])
+        .unwrap();
         assert!(args.fix);
         assert!(args.no_ignore);
+        assert_eq!(args.max_lines, Some(500));
+        assert!(args.no_docs);
+        assert!(args.deny_warnings);
         assert!(args.quiet);
         assert_eq!(args.exclude, ["fixtures", "vendor"]);
         assert_eq!(args.paths, [PathBuf::from("src")]);
@@ -111,5 +136,10 @@ mod test_args {
     #[test]
     fn quiet_and_verbose_conflict() {
         assert!(Args::try_parse_from(["rsorder", "-q", "-v"]).is_err());
+    }
+
+    #[test]
+    fn no_warnings_and_deny_warnings_conflict() {
+        assert!(Args::try_parse_from(["rsorder", "-W", "-D"]).is_err());
     }
 }

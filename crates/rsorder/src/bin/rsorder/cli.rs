@@ -13,14 +13,34 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 
 use cli_tools_common::{count_label, print_error, print_green, print_yellow};
-use cli_tools_rsorder::Violation;
+use cli_tools_rsorder::{CheckReport, WarningOptions};
 
 use crate::config::Config;
 
+/// Totals printed at the end of a check or fix run.
+struct RunSummary {
+    /// Total number of Rust files processed.
+    file_count: usize,
+    /// Total number of order violations found.
+    violation_count: usize,
+    /// Number of files containing at least one order violation.
+    files_with_violations: usize,
+    /// Total number of guideline warnings found.
+    warning_count: usize,
+    /// Number of files containing at least one guideline warning.
+    files_with_warnings: usize,
+    /// Number of files rewritten in fix mode.
+    fixed_count: usize,
+    /// Number of files that failed to read, parse, fix, or write.
+    failed_count: usize,
+    /// Whether the run operated in fix mode.
+    fix: bool,
+}
+
 /// Result of processing one file.
 enum FileOutcome {
-    /// The check found these violations.
-    Checked(Vec<Violation>),
+    /// The check found these violations and warnings.
+    Checked(CheckReport),
     /// The fix ran, and moved items when the value is `true`.
     Fixed(bool),
     /// The file could not be read, parsed, fixed, or written.
@@ -29,99 +49,145 @@ enum FileOutcome {
 
 /// Check or fix every Rust file under the configured paths and print the results.
 ///
-/// Quiet mode prints only the violations and the errors, without the summary or the fixed files.
-/// Returns exit code 1 when the check finds violations or any file fails, and success otherwise.
+/// Quiet mode prints only violations, errors, and denied warnings, without the summary or fixed files.
+/// Returns exit code 1 when the check finds violations, any file fails, or `--deny-warnings` sees warnings.
 ///
 /// # Errors
 /// Returns an error if an input path cannot be resolved.
 pub fn run(config: &Config) -> Result<ExitCode> {
     let files = collect_files(config)?;
-    let outcomes: Vec<FileOutcome> = files.par_iter().map(|path| process_file(path, config.fix)).collect();
-    let mut violation_count = 0;
-    let mut files_with_violations = 0;
-    let mut fixed_count = 0;
-    let mut failed_count = 0;
+    let active_warnings = if config.fix || (config.quiet && !config.deny_warnings) {
+        None
+    } else {
+        config.warnings.as_ref()
+    };
+    let outcomes: Vec<FileOutcome> = files
+        .par_iter()
+        .map(|path| process_file(path, config.fix, active_warnings))
+        .collect();
+    let mut summary = RunSummary {
+        file_count: files.len(),
+        violation_count: 0,
+        files_with_violations: 0,
+        warning_count: 0,
+        files_with_warnings: 0,
+        fixed_count: 0,
+        failed_count: 0,
+        fix: config.fix,
+    };
     for (path, outcome) in files.iter().zip(&outcomes) {
         let display_path = cli_tools_common::path_to_string_relative(path);
         if config.verbose {
             println!("{}", display_path.dimmed());
         }
         match outcome {
-            FileOutcome::Checked(violations) => {
-                if !violations.is_empty() {
-                    files_with_violations += 1;
-                    violation_count += violations.len();
+            FileOutcome::Checked(report) => {
+                if !report.violations.is_empty() {
+                    summary.files_with_violations += 1;
+                    summary.violation_count += report.violations.len();
                 }
-                for violation in violations {
+                for violation in &report.violations {
                     println!("{}:{}: {violation}", display_path.bold(), violation.line);
+                }
+                if !report.warnings.is_empty() {
+                    summary.files_with_warnings += 1;
+                    summary.warning_count += report.warnings.len();
+                }
+                for warning in &report.warnings {
+                    println!(
+                        "{}:{}: {}: {warning}",
+                        display_path.bold(),
+                        warning.line,
+                        "warning".yellow()
+                    );
                 }
             }
             FileOutcome::Fixed(changed) => {
                 if *changed {
-                    fixed_count += 1;
+                    summary.fixed_count += 1;
                     if !config.quiet {
                         println!("Fixed {}", display_path.bold());
                     }
                 }
             }
             FileOutcome::Failed(error) => {
-                failed_count += 1;
+                summary.failed_count += 1;
                 print_error!("{display_path}: {error:#}");
             }
         }
     }
     if !config.quiet {
-        print_summary(
-            files.len(),
-            violation_count,
-            files_with_violations,
-            fixed_count,
-            failed_count,
-            config.fix,
-        );
-        if failed_count > 0 {
-            print_error!("{} could not be processed", count_label(failed_count, "file", "files"));
+        print_summary(&summary);
+        if summary.failed_count > 0 {
+            print_error!(
+                "{} could not be processed",
+                count_label(summary.failed_count, "file", "files")
+            );
         }
     }
-    Ok(if failed_count > 0 || violation_count > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(
+        if summary.failed_count > 0
+            || summary.violation_count > 0
+            || (config.deny_warnings && summary.warning_count > 0)
+        {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 /// Print the summary line of a check or fix run.
-fn print_summary(
-    file_count: usize,
-    violation_count: usize,
-    files_with_violations: usize,
-    fixed_count: usize,
-    failed_count: usize,
-    fix: bool,
-) {
-    let checked = count_label(file_count, "file", "files");
-    if fix {
-        if fixed_count == 0 && failed_count == 0 {
+fn print_summary(summary: &RunSummary) {
+    let checked = count_label(summary.file_count, "file", "files");
+    if summary.fix {
+        if summary.fixed_count == 0 && summary.failed_count == 0 {
             print_green!("Checked {checked}, no issues found");
         } else {
             println!(
                 "{}",
-                format!("Checked {checked}, fixed {}", count_label(fixed_count, "file", "files")).yellow()
+                format!(
+                    "Checked {checked}, fixed {}",
+                    count_label(summary.fixed_count, "file", "files")
+                )
+                .yellow()
             );
         }
-    } else if violation_count == 0 {
-        if failed_count == 0 {
+    } else if summary.violation_count == 0 && summary.warning_count == 0 {
+        if summary.failed_count == 0 {
             print_green!("Checked {checked}, no issues found");
         } else {
             println!("Checked {checked}");
         }
-    } else {
+    } else if summary.violation_count == 0 {
         println!(
             "{}",
             format!(
                 "Checked {checked}, found {} in {}",
-                count_label(violation_count, "violation", "violations"),
-                count_label(files_with_violations, "file", "files")
+                count_label(summary.warning_count, "warning", "warnings"),
+                count_label(summary.files_with_warnings, "file", "files")
+            )
+            .yellow()
+        );
+    } else if summary.warning_count == 0 {
+        println!(
+            "{}",
+            format!(
+                "Checked {checked}, found {} in {}",
+                count_label(summary.violation_count, "violation", "violations"),
+                count_label(summary.files_with_violations, "file", "files")
+            )
+            .yellow()
+        );
+    } else {
+        println!(
+            "{}",
+            format!(
+                "Checked {checked}, found {} in {} and {} in {}",
+                count_label(summary.violation_count, "violation", "violations"),
+                count_label(summary.files_with_violations, "file", "files"),
+                count_label(summary.warning_count, "warning", "warnings"),
+                count_label(summary.files_with_warnings, "file", "files")
             )
             .yellow()
         );
@@ -129,11 +195,18 @@ fn print_summary(
 }
 
 /// Check or fix one file.
-fn process_file(path: &Path, fix: bool) -> FileOutcome {
+fn process_file(path: &Path, fix: bool, warnings: Option<&WarningOptions>) -> FileOutcome {
     let result = if fix {
         cli_tools_rsorder::fix_file(path).map(FileOutcome::Fixed)
+    } else if let Some(options) = warnings {
+        cli_tools_rsorder::check_file_with_warnings(path, options).map(FileOutcome::Checked)
     } else {
-        cli_tools_rsorder::check_file(path).map(FileOutcome::Checked)
+        cli_tools_rsorder::check_file(path).map(|violations| {
+            FileOutcome::Checked(CheckReport {
+                violations,
+                warnings: Vec::new(),
+            })
+        })
     };
     result.unwrap_or_else(FileOutcome::Failed)
 }
