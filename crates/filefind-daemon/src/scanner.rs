@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use cli_tools_common::format_number;
 use filefind_common::IndexScope;
+use filefind_common::scope::is_path_within_root;
 use filefind_common::types::{IndexedVolume, VolumeType};
+use filefind_common::walk::WalkReport;
 use filefind_common::{
     Config, Database, FileEntry, PathType, classify_path, extract_drive_letter, get_persistent_drive_mapping,
     is_network_path, is_unc_path,
@@ -34,7 +36,7 @@ use tracing::{debug, info, warn};
 use crate::mft::{MftScanner, detect_ntfs_volumes};
 use crate::pruner::prune_multiple_volumes;
 use crate::usn::{UsnChange, UsnMonitor};
-use crate::watcher::scan_directory_with_scope;
+use crate::watcher::{scan_directory_report_with_scope, scan_directory_with_scope};
 
 /// Progress stage logged when a root's scan finishes.
 const SCANNED: &str = "Scanned";
@@ -563,9 +565,23 @@ async fn scan_directory_to_db_with_scope(
 ) -> Result<usize> {
     let volume_info = create_directory_volume_info(path);
     let volume_id = database.upsert_volume(&volume_info)?;
+    let max_id_before_scan = max_file_id_before_scan(database);
 
-    let scan_entries = scan_directory_with_scope(path, scope).await?;
+    let walk_report = scan_directory_report_with_scope(path, scope).await?;
+    apply_directory_walk_report(database, volume_id, path, walk_report, clean_scan, max_id_before_scan)
+}
 
+/// Apply one walked directory [`WalkReport`] to `database`,
+/// pruning vanished entries on incremental scans only within successfully enumerated coverage
+/// and never removing entries inserted after scan start.
+fn apply_directory_walk_report(
+    database: &mut Database,
+    volume_id: i64,
+    path: &Path,
+    walk_report: WalkReport,
+    clean_scan: bool,
+    max_id_before_scan: i64,
+) -> Result<usize> {
     // Delete existing entries for this volume if doing a clean scan
     if clean_scan {
         let deleted = database.delete_files_for_volume(volume_id)?;
@@ -578,14 +594,46 @@ async fn scan_directory_to_db_with_scope(
         }
     }
 
-    // Convert to file entries
-    let file_entries: Vec<_> = scan_entries
+    let file_entries: Vec<_> = walk_report
+        .entries
         .into_iter()
         .map(|entry| entry.into_file_entry(volume_id))
         .collect();
-
     let count = file_entries.len();
+
+    let seen_paths: HashSet<String> = if clean_scan {
+        HashSet::new()
+    } else {
+        file_entries.iter().map(|entry| entry.full_path.clone()).collect()
+    };
     database.insert_files_batch(&file_entries)?;
+
+    if !clean_scan && max_id_before_scan > 0 {
+        let incomplete_dirs: Vec<String> = walk_report
+            .incomplete_directories
+            .iter()
+            .filter_map(|directory| directory.to_str().map(ToOwned::to_owned))
+            .collect();
+        let existing = database.get_file_summaries(Some(volume_id), Some(max_id_before_scan))?;
+        let stale_paths: Vec<String> = existing
+            .into_iter()
+            .filter(|entry| {
+                !seen_paths.contains(&entry.full_path)
+                    && !incomplete_dirs
+                        .iter()
+                        .any(|incomplete| is_path_within_root(&entry.full_path, incomplete))
+            })
+            .map(|entry| entry.full_path)
+            .collect();
+        if !stale_paths.is_empty() {
+            let deleted = database.delete_files_by_paths(&stale_paths)?;
+            debug!(
+                "Pruned {} stale entries for {} after incremental scan",
+                deleted,
+                path.display()
+            );
+        }
+    }
 
     Ok(count)
 }
@@ -2882,6 +2930,136 @@ mod tests {
         assert!(
             found.is_empty(),
             "Deleted file should not be in database after clean scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_directory_to_db_incremental_scan_removes_vanished_entries() {
+        let temp = tempdir().expect("Failed to create temp directory");
+        let scan_dir = temp.path().join("incremental_delete_test");
+        fs::create_dir(&scan_dir).expect("Failed to create scan directory");
+
+        let db_path = temp.path().join("test.db");
+        let mut database = Database::open(&db_path).expect("Failed to open database");
+
+        fs::write(scan_dir.join("old.txt"), "old").expect("Failed to write old.txt");
+        scan_directory_to_db(&mut database, &scan_dir, &[], true)
+            .await
+            .expect("Initial scan failed");
+
+        fs::rename(scan_dir.join("old.txt"), scan_dir.join("new.txt")).expect("Failed to rename");
+
+        // Incremental explicit directory rescan must remove old.txt and index new.txt.
+        scan_directory_to_db(&mut database, &scan_dir, &[], false)
+            .await
+            .expect("Incremental rescan failed");
+
+        assert!(
+            database.search_by_name("old.txt", 10).unwrap().is_empty(),
+            "vanished file must be removed by explicit incremental rescan"
+        );
+        assert_eq!(database.search_by_name("new.txt", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn incremental_walk_reconcile_preserves_unreadable_subtrees_siblings_and_concurrent_inserts() {
+        struct FailingChildReader {
+            blocked_dir: PathBuf,
+        }
+
+        impl filefind_common::walk::DirectoryReader for FailingChildReader {
+            fn read_directory(
+                &self,
+                directory: &Path,
+                include: &(dyn Fn(&Path) -> bool + Sync),
+            ) -> std::io::Result<Vec<std::io::Result<filefind_common::walk::DirectoryItem>>> {
+                if directory == self.blocked_dir {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated unreadable subdirectory",
+                    ));
+                }
+                filefind_common::walk::FileSystemReader.read_directory(directory, include)
+            }
+        }
+
+        let temp = tempdir().unwrap();
+        let scan_dir = temp.path().join("root");
+        let sibling_dir = temp.path().join("sibling");
+        let readable_sub = scan_dir.join("readable");
+        let restricted_sub = scan_dir.join("restricted");
+        fs::create_dir_all(&readable_sub).unwrap();
+        fs::create_dir_all(&restricted_sub).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+
+        fs::write(readable_sub.join("vanished.txt"), "old").unwrap();
+        fs::write(readable_sub.join("kept.txt"), "stay").unwrap();
+        fs::write(restricted_sub.join("secret.txt"), "locked").unwrap();
+        fs::write(sibling_dir.join("other.txt"), "sibling").unwrap();
+
+        let mut database = Database::open_in_memory().unwrap();
+        let scope = IndexScope::default();
+
+        // Seed both roots with clean scans.
+        let root_vol = database
+            .upsert_volume(&create_directory_volume_info(&scan_dir))
+            .unwrap();
+        let sibling_vol = database
+            .upsert_volume(&create_directory_volume_info(&sibling_dir))
+            .unwrap();
+        let initial_root = filefind_common::walk::walk_directory_report(&scan_dir, &scope).unwrap();
+        apply_directory_walk_report(&mut database, root_vol, &scan_dir, initial_root, true, 0).unwrap();
+        let initial_sibling = filefind_common::walk::walk_directory_report(&sibling_dir, &scope).unwrap();
+        apply_directory_walk_report(&mut database, sibling_vol, &sibling_dir, initial_sibling, true, 0).unwrap();
+
+        // Capture max_id before rescan, remove readable/vanished.txt, and simulate a concurrent insert.
+        let max_id_before_scan = max_file_id_before_scan(&database);
+        fs::remove_file(readable_sub.join("vanished.txt")).unwrap();
+        let concurrent_path = readable_sub.join("concurrent.txt");
+        database
+            .insert_file(&FileEntry::new(
+                root_vol,
+                "concurrent.txt".to_string(),
+                concurrent_path.to_string_lossy().into_owned(),
+                false,
+            ))
+            .unwrap();
+
+        // Walk with `restricted` unreadable, then reconcile incrementally.
+        let reader = FailingChildReader {
+            blocked_dir: restricted_sub.clone(),
+        };
+        let walk_report = filefind_common::walk::walk_directory_report_with(&scan_dir, &scope, &reader, 2).unwrap();
+        assert_eq!(walk_report.incomplete_directories, vec![restricted_sub]);
+        apply_directory_walk_report(
+            &mut database,
+            root_vol,
+            &scan_dir,
+            walk_report,
+            false,
+            max_id_before_scan,
+        )
+        .unwrap();
+
+        assert_eq!(
+            database.search_by_name("vanished.txt", 10).unwrap(),
+            Vec::<FileEntry>::new()
+        );
+        assert_eq!(database.search_by_name("kept.txt", 10).unwrap().len(), 1);
+        assert_eq!(
+            database.search_by_name("secret.txt", 10).unwrap().len(),
+            1,
+            "entries inside an unreadable child directory must not be pruned"
+        );
+        assert_eq!(
+            database.search_by_name("concurrent.txt", 10).unwrap().len(),
+            1,
+            "entries inserted after scan start must not be pruned"
+        );
+        assert_eq!(
+            database.search_by_name("other.txt", 10).unwrap().len(),
+            1,
+            "sibling root entries must stay untouched"
         );
     }
 

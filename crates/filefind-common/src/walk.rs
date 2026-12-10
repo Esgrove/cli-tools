@@ -9,7 +9,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -66,6 +66,15 @@ pub struct DirectoryItem {
     pub created: Option<SystemTime>,
 }
 
+/// Result of walking a directory tree, including any directories whose listing was incomplete.
+#[derive(Debug, Clone, Default)]
+pub struct WalkReport {
+    /// Sorted entries discovered during the walk.
+    pub entries: Vec<ScanEntry>,
+    /// Directories that could not be read or had entry read errors, sorted for deterministic pruning guards.
+    pub incomplete_directories: Vec<PathBuf>,
+}
+
 /// Reader of [`std::fs`] directories, taking entry metadata from the directory listing where the platform provides it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FileSystemReader;
@@ -90,6 +99,8 @@ struct DirectoryListing {
     entries: Vec<ScanEntry>,
     /// Subdirectories to read next.
     subdirectories: Vec<PathBuf>,
+    /// Whether at least one entry in this directory failed to read.
+    had_entry_errors: bool,
 }
 
 /// State shared by every directory read of one walk.
@@ -102,6 +113,8 @@ struct WalkContext<'walk, R> {
     sender: mpsc::Sender<Vec<ScanEntry>>,
     /// Number of directories that could not be read.
     failed_directories: AtomicUsize,
+    /// Directories that failed to read or had entry-level read errors.
+    incomplete_directories: Mutex<Vec<PathBuf>>,
 }
 
 impl ScanEntry {
@@ -170,6 +183,14 @@ pub fn walk_directory(root: &Path, scope: &IndexScope) -> Result<Vec<ScanEntry>>
     walk_directory_with(root, scope, &FileSystemReader, DEFAULT_WALK_THREADS)
 }
 
+/// Walk `root` with the default thread count and return both entries and any incomplete directories.
+///
+/// # Errors
+/// Returns an error if `root` is not valid UTF-8, cannot be read, or the thread pool cannot start.
+pub fn walk_directory_report(root: &Path, scope: &IndexScope) -> Result<WalkReport> {
+    walk_directory_report_with(root, scope, &FileSystemReader, DEFAULT_WALK_THREADS)
+}
+
 /// Walk `root` reading directories through `reader` on a pool of `threads` threads.
 ///
 /// # Errors
@@ -180,6 +201,19 @@ pub fn walk_directory_with(
     reader: &impl DirectoryReader,
     threads: usize,
 ) -> Result<Vec<ScanEntry>> {
+    walk_directory_report_with(root, scope, reader, threads).map(|report| report.entries)
+}
+
+/// Walk `root` reading directories through `reader` and return entries alongside any incomplete directories.
+///
+/// # Errors
+/// Returns an error if `root` is not valid UTF-8, cannot be read, or the thread pool cannot start.
+pub fn walk_directory_report_with(
+    root: &Path,
+    scope: &IndexScope,
+    reader: &impl DirectoryReader,
+    threads: usize,
+) -> Result<WalkReport> {
     debug!("{} Starting file scan", root.display());
 
     let root = normalize_drive_root(root);
@@ -220,6 +254,10 @@ pub fn walk_directory_with(
 
     let root_listing = collect_directory(&root, root_items);
     entries.extend(root_listing.entries);
+    let mut initial_incomplete = Vec::new();
+    if root_listing.had_entry_errors {
+        initial_incomplete.push(root.clone());
+    }
 
     let (sender, receiver) = mpsc::channel();
     let context = WalkContext {
@@ -227,6 +265,7 @@ pub fn walk_directory_with(
         include: &include,
         sender,
         failed_directories: AtomicUsize::new(0),
+        incomplete_directories: Mutex::new(initial_incomplete),
     };
     pool.scope(|walk_scope| {
         for subdirectory in root_listing.subdirectories {
@@ -234,7 +273,11 @@ pub fn walk_directory_with(
         }
     });
     let failed_directories = context.failed_directories.load(Ordering::Relaxed);
-    drop(context);
+    let mut incomplete_directories = context
+        .incomplete_directories
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(context.sender);
     for directory_entries in receiver {
         entries.extend(directory_entries);
     }
@@ -250,7 +293,12 @@ pub fn walk_directory_with(
     // Comparing the path strings gives the same deterministic order as comparing components,
     // at a fraction of the cost, since a component comparison parses both paths on every call.
     entries.sort_unstable_by(|left, right| left.path.as_os_str().cmp(right.path.as_os_str()));
-    Ok(entries)
+    incomplete_directories.sort_unstable();
+    incomplete_directories.dedup();
+    Ok(WalkReport {
+        entries,
+        incomplete_directories,
+    })
 }
 
 /// Read `directory` on the walk pool, then queue each of its subdirectories as its own read.
@@ -266,6 +314,11 @@ fn spawn_directory_read<'walk, R: DirectoryReader>(
         move |inner_scope| match context.reader.read_directory(&directory, context.include) {
             Ok(items) => {
                 let listing = collect_directory(&directory, items);
+                if listing.had_entry_errors
+                    && let Ok(mut incomplete) = context.incomplete_directories.lock()
+                {
+                    incomplete.push(directory);
+                }
                 for subdirectory in listing.subdirectories {
                     spawn_directory_read(inner_scope, context, subdirectory);
                 }
@@ -275,6 +328,9 @@ fn spawn_directory_read<'walk, R: DirectoryReader>(
             Err(error) => {
                 warn!("Error reading directory {}: {error}", directory.display());
                 context.failed_directories.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut incomplete) = context.incomplete_directories.lock() {
+                    incomplete.push(directory);
+                }
             }
         },
     );
@@ -284,11 +340,13 @@ fn spawn_directory_read<'walk, R: DirectoryReader>(
 fn collect_directory(directory: &Path, items: Vec<io::Result<DirectoryItem>>) -> DirectoryListing {
     let mut entries = Vec::with_capacity(items.len());
     let mut subdirectories = Vec::new();
+    let mut had_entry_errors = false;
     for item in items {
         let item = match item {
             Ok(item) => item,
             Err(error) => {
                 warn!("Skipping unreadable entry in {}: {error}", directory.display());
+                had_entry_errors = true;
                 continue;
             }
         };
@@ -316,6 +374,7 @@ fn collect_directory(directory: &Path, items: Vec<io::Result<DirectoryItem>>) ->
     DirectoryListing {
         entries,
         subdirectories,
+        had_entry_errors,
     }
 }
 

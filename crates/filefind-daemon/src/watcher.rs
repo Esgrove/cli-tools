@@ -24,7 +24,7 @@ use filefind_common::IndexScope;
 #[cfg(test)]
 use filefind_common::scope::matches_exclude_rules;
 use filefind_common::types::FileChangeEvent;
-use filefind_common::walk::{ScanEntry, walk_directory};
+use filefind_common::walk::{ScanEntry, WalkReport, walk_directory, walk_directory_report};
 use filefind_common::{extract_drive_letter, get_persistent_drive_mapping, is_unc_path, normalize_drive_root};
 
 mod pending_events;
@@ -481,6 +481,18 @@ pub async fn scan_directory_with_scope(root: &Path, scope: &IndexScope) -> Resul
     let root = root.to_path_buf();
     let scope = scope.clone();
     tokio::task::spawn_blocking(move || walk_directory(&root, &scope))
+        .await
+        .context("Directory walk task failed")?
+}
+
+/// Scan a directory asynchronously using [`IndexScope`] and report any directories with read errors.
+///
+/// # Errors
+/// Returns an error if the directory root cannot be read or the blocking task fails.
+pub async fn scan_directory_report_with_scope(root: &Path, scope: &IndexScope) -> Result<WalkReport> {
+    let root = root.to_path_buf();
+    let scope = scope.clone();
+    tokio::task::spawn_blocking(move || walk_directory_report(&root, &scope))
         .await
         .context("Directory walk task failed")?
 }
