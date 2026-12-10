@@ -2281,3 +2281,142 @@ mod test_verified_regular_file_disposal {
         assert!(err2.to_string().contains("preserved entry at"));
     }
 }
+
+/// Tests on a FAT or exFAT volume, whose file IDs follow the directory entry instead of the file.
+///
+/// They run when the `CLI_TOOLS_TEST_FAT_VOLUME` environment variable names the root of such a volume,
+/// for example "E:\", and pass without doing anything when it is not set.
+/// Each test works inside a uniquely named directory or file that it creates on the volume and removes again.
+#[cfg(test)]
+#[cfg(windows)]
+mod test_fat_volume {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use tempfile::TempDir;
+
+    use crate::test_support::TempTree;
+
+    use super::*;
+
+    /// Environment variable naming the root of a FAT or exFAT volume the tests may write to.
+    const FAT_VOLUME_VARIABLE: &str = "CLI_TOOLS_TEST_FAT_VOLUME";
+
+    /// A file directly in the volume root, removed when dropped.
+    struct RootFile {
+        path: PathBuf,
+    }
+
+    impl Drop for RootFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    /// The configured volume root, or `None` when the tests are not enabled.
+    fn fat_volume_root() -> Option<PathBuf> {
+        let root = std::env::var_os(FAT_VOLUME_VARIABLE)?;
+        (!root.is_empty()).then(|| PathBuf::from(root))
+    }
+
+    /// Create a uniquely named scratch directory on the volume, removed when dropped.
+    fn fat_scratch_directory() -> Option<TempDir> {
+        let root = fat_volume_root()?;
+        Some(
+            tempfile::Builder::new()
+                .prefix("cli-tools-fat-test-")
+                .tempdir_in(root)
+                .unwrap(),
+        )
+    }
+
+    /// Create a uniquely named file with `content` directly in the volume root.
+    fn fat_root_file(content: &str) -> Option<RootFile> {
+        let root = fat_volume_root()?;
+        let nanoseconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = root.join(format!("cli-tools-fat-test-{}-{nanoseconds}.tmp", std::process::id()));
+        fs::write(&path, content).unwrap();
+        Some(RootFile { path })
+    }
+
+    #[test]
+    fn verified_disposal_removes_a_file_in_a_directory() {
+        let Some(scratch) = fat_scratch_directory() else {
+            return;
+        };
+        let file = scratch.path().join("clip.mp4");
+        fs::write(&file, "video bytes").unwrap();
+        let identity = RegularFileIdentity::capture(&file).unwrap();
+
+        dispose_verified_regular_file_with(&file, identity, remove_file_or_symlink).unwrap();
+
+        assert!(!file.exists());
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn verified_disposal_removes_a_file_in_the_volume_root() {
+        let Some(file) = fat_root_file("video bytes") else {
+            return;
+        };
+        let identity = RegularFileIdentity::capture(&file.path).unwrap();
+
+        dispose_verified_regular_file_with(&file.path, identity, remove_file_or_symlink).unwrap();
+
+        assert!(!file.path.exists());
+    }
+
+    #[test]
+    fn verified_disposal_refuses_a_file_replaced_before_staging() {
+        let Some(scratch) = fat_scratch_directory() else {
+            return;
+        };
+        let file = scratch.path().join("clip.mp4");
+        fs::write(&file, "video bytes").unwrap();
+        let identity = RegularFileIdentity::capture(&file).unwrap();
+
+        let error = dispose_verified_regular_file_with_hooks(
+            &file,
+            identity,
+            || {
+                fs::remove_file(&file).unwrap();
+                fs::write(&file, "a longer replacement").unwrap();
+            },
+            |_| panic!("disposer must not run on a replaced file"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a longer replacement");
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_move_to_another_volume_removes_the_source() {
+        let Some(scratch) = fat_scratch_directory() else {
+            return;
+        };
+        let source = scratch.path().join("clip.mp4");
+        fs::write(&source, "video bytes").unwrap();
+        let destination_tree = TempTree::new();
+        let destination = destination_tree.path().join("clip.mp4");
+
+        let result = move_file_by_copy(&source, &destination, OverwritePolicy::Error, None, None).unwrap();
+
+        assert_eq!(result, MoveResult::CopiedAndRemoved);
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "video bytes");
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn same_entry_checks_work_in_the_volume_root() {
+        let Some(file) = fat_root_file("video bytes") else {
+            return;
+        };
+        let name = file.path.file_name().unwrap().to_string_lossy().to_uppercase();
+        let other_spelling = file.path.with_file_name(name);
+
+        assert!(paths_refer_to_same_entry(&file.path, &other_spelling));
+        assert!(paths_refer_to_same_file(&file.path, &other_spelling));
+    }
+}

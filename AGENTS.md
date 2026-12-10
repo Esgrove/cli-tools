@@ -604,6 +604,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
 - CLI tests fake `ffprobe`, `ffmpeg`, and other external tools with `cli_tools_common::test_support::fake_tool`.
   The fake tool directory goes on `PATH` for the binary run.
   On Windows the script runs in Git Bash, so a pattern matching a path separator accepts both "/" and "\".
+- FAT and exFAT behave differently on Windows: file IDs change when a file is renamed, and there are no hard links.
+  The tests for this run only when `CLI_TOOLS_TEST_FAT_VOLUME` names the root of such a volume, for example "E:\".
+  They work inside a uniquely named directory or file that they create on the volume and remove again.
 - Unit tests must not write to the terminal, since the test harness only captures the `print!` family of macros.
   Code that unit tests reach writes to a caller supplied `io::Write` or uses the `print!` macros,
   hides progress bars under `cfg(test)`, and does not let child processes inherit stdio.
