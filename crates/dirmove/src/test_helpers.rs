@@ -237,6 +237,9 @@ pub fn unpack(root: &Path, names: &[&str], recurse: bool, dry_run: bool, overwri
 }
 
 /// Merge every directory under `root` with an ignored prefix into its unprefixed sibling, reporting nothing.
+///
+/// # Errors
+/// Returns an error if scanning prefix pairs or merging a directory fails.
 pub fn merge_prefixed(
     root: &Path,
     prefix_ignores: &[&str],
@@ -253,6 +256,9 @@ pub fn merge_prefixed(
 }
 
 /// Write a file, creating its parent directories.
+///
+/// # Errors
+/// Returns an error if creating parent directories or writing the file fails.
 pub fn write_file(path: &Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

@@ -588,14 +588,17 @@ impl VideoFile {
         has_retained_subtitles && !matches!(self.extension.as_str(), "mkv" | "mp4" | "m4v")
     }
 
+    /// Return whether the filename stem already contains a 10-bit label.
     pub(crate) fn has_10bit_label(&self) -> bool {
         RE_10BIT.is_match(&self.name)
     }
 
+    /// Return whether the filename stem already contains a target codec label (`x265` or `AV1`).
     pub(crate) fn has_target_codec_label(&self) -> bool {
         RE_X265.is_match(&self.name) || RE_AV1.is_match(&self.name)
     }
 
+    /// Strip stale codec or 10-bit labels from the filename stem, returning `None` if unchanged.
     fn name_without_stale_labels(&self, remove_target_codec_labels: bool, remove_10bit_label: bool) -> Option<String> {
         if (!remove_target_codec_labels || !self.has_target_codec_label())
             && (!remove_10bit_label || !self.has_10bit_label())
@@ -620,6 +623,7 @@ impl VideoFile {
         }
     }
 
+    /// Insert a `10bit` label before the codec suffix, or append `.10bit` when absent.
     fn add_10bit_label(stem: &str, suffix: Codec) -> String {
         if RE_10BIT.is_match(stem) {
             return stem.to_string();

@@ -104,6 +104,9 @@ impl Database {
     }
 
     /// Add or update a directory name in the database.
+    ///
+    /// # Errors
+    /// Returns an error if the database is read-only or the write transaction fails.
     pub fn upsert(&self, display_name: &str) -> Result<()> {
         let normalized_name = utils::normalize_name(display_name);
         let write_txn = self
@@ -258,6 +261,9 @@ impl Database {
     }
 
     /// Get all directory entries sorted by display name.
+    ///
+    /// # Errors
+    /// Returns an error if the read transaction or table iteration fails.
     pub fn get_all_entries(&self) -> Result<Vec<DirectoryEntry>> {
         let read_txn = self.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE)? else {

@@ -279,6 +279,9 @@ pub fn entry_matches_drives(full_path: &str, drives: &[String]) -> bool {
 }
 
 /// Search `database` for results matching ANY pattern (OR mode).
+///
+/// # Errors
+/// Returns an error if a regex pattern is invalid or a database query fails.
 pub fn search_any_pattern(config: &CliConfig, database: &Database) -> Result<Vec<FileEntry>> {
     let mut seen_ids: HashSet<i64> = HashSet::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
@@ -308,6 +311,9 @@ pub fn search_any_pattern(config: &CliConfig, database: &Database) -> Result<Vec
 }
 
 /// Search `database` for results matching ALL patterns (AND mode).
+///
+/// # Errors
+/// Returns an error if a regex pattern is invalid or a database query fails.
 pub fn search_all_patterns(config: &CliConfig, database: &Database) -> Result<Vec<FileEntry>> {
     if config.patterns.is_empty() {
         return Ok(Vec::new());
@@ -334,6 +340,9 @@ pub fn search_all_patterns(config: &CliConfig, database: &Database) -> Result<Ve
 }
 
 /// Search `database` for results matching ALL patterns when patterns mix globs and plain substrings.
+///
+/// # Errors
+/// Returns an error if the initial database query or subsequent glob compilation fails.
 pub fn search_all_patterns_mixed(config: &CliConfig, database: &Database) -> Result<Vec<FileEntry>> {
     let Some(first_pattern) = config.patterns.first() else {
         return Ok(Vec::new());

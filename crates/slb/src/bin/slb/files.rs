@@ -18,6 +18,9 @@ use crate::config::Config;
 ///
 /// The file kind is decided during the walk and carried with the path,
 /// so it does not have to be worked out from the name a second time.
+///
+/// # Errors
+/// Returns an error if any input path cannot be resolved.
 pub fn collect_files(paths: &[PathBuf], config: &Config) -> Result<Vec<(PathBuf, FileKind)>> {
     let roots: Vec<PathBuf> = if paths.is_empty() {
         vec![cli_tools_common::resolve_input_path(None)?]

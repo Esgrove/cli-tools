@@ -408,6 +408,7 @@ impl TaskFile {
         }
     }
 
+    /// Validate project flag names, short options, cross-references, and platforms.
     fn validate_flags(&self) -> Result<()> {
         let mut shorts = BTreeMap::new();
         for (name, flag) in &self.flags {
@@ -446,6 +447,7 @@ impl TaskFile {
         Ok(())
     }
 
+    /// Validate a single task definition, its dependencies, conditions, and commands.
     fn validate_task(&self, task: &TaskConfig, builtins: &BTreeSet<String>) -> Result<()> {
         if SUBCOMMANDS.contains(&task.id.as_str()) {
             bail!(
@@ -597,6 +599,7 @@ impl TaskFile {
         Ok(())
     }
 
+    /// Verify every identifier in `condition` resolves to a flag, named condition, or built-in condition.
     fn check_identifiers(&self, condition: &Condition, owner: &str) -> Result<()> {
         for identifier in condition.identifiers() {
             let known = self.flags.contains_key(identifier)
@@ -613,6 +616,7 @@ impl TaskFile {
         Ok(())
     }
 
+    /// Check that named conditions do not reference each other in a cycle.
     fn validate_condition_cycles(conditions: &BTreeMap<String, Condition>) -> Result<()> {
         fn visit<'a>(
             name: &'a str,

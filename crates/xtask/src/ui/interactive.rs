@@ -45,6 +45,7 @@ enum DrawWritePhase {
 }
 
 impl InteractiveState {
+    /// Update completed task counters and advance the overall progress bar.
     pub(super) fn record_outcome(&mut self, outcome: &TaskOutcome) {
         self.completed_tasks = self.completed_tasks.saturating_add(1);
         match outcome {
@@ -57,6 +58,7 @@ impl InteractiveState {
         self.overall_bar.set_position(self.completed_tasks as u64);
     }
 
+    /// Format the live pass, fail, and running counts for the overall status bar.
     pub(super) fn status_message(&self, palette: &StylePalette, active_len: usize) -> String {
         let pass_part = if self.passed_tasks > 0 {
             palette.pass.apply_to(format!("{} pass", self.passed_tasks)).to_string()
@@ -72,6 +74,7 @@ impl InteractiveState {
         format!("{pass_part} │ {fail_part} │ {running_part}")
     }
 
+    /// Return the terminal `(rows, columns)`, using fixed test geometry when configured.
     pub(super) fn terminal_geometry(&self) -> (usize, usize) {
         if let Some(fixed) = self.fixed_geometry {
             return fixed;
@@ -92,6 +95,7 @@ impl InteractiveState {
 }
 
 impl CleanLineTerm {
+    /// Wrap `inner` with line-clearing state initialized at line start.
     pub(super) const fn new(inner: Term) -> Self {
         Self {
             inner,
@@ -99,10 +103,12 @@ impl CleanLineTerm {
         }
     }
 
+    /// Update the tracked redraw write phase.
     fn set_phase(&self, next: DrawWritePhase) {
         *self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
+    /// Advance the redraw write state machine and forward `input` or a clear-line sequence to `write`.
     fn advance_write_str<W: FnMut(&str) -> io::Result<()>>(&self, input: &str, mut write: W) -> io::Result<()> {
         let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if input == "\r" {

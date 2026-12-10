@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
+/// Command-line arguments for `flipdate`.
 #[derive(Parser)]
 #[command(
     author,
@@ -67,6 +68,7 @@ enum FlipDateCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments, run date flipping, and enqueue index updates.
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(FlipDateCommand::Completion(completion)) = &args.command {

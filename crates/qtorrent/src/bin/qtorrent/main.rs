@@ -180,6 +180,7 @@ impl From<SortArgument> for SortOrder {
     }
 }
 
+/// Parse arguments and dispatch the `qtorrent` subcommand or add workflow.
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = QtorrentArgs::parse();

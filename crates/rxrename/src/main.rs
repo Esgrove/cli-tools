@@ -18,6 +18,7 @@ use cli_tools_common::{
 };
 use walkdir::WalkDir;
 
+/// Command-line arguments for `rxrename`.
 #[derive(Parser)]
 #[command(
     author,
@@ -141,6 +142,7 @@ impl ConflictAction {
     }
 }
 
+/// Parse arguments, rename matching files, and enqueue index updates.
 fn main() -> Result<()> {
     let args = Args::parse();
 

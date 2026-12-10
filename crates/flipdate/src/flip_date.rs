@@ -33,6 +33,9 @@ struct RenameItem {
 /// Flip date to start with year for all matching files from the given path.
 ///
 /// Completed renames are appended to `changes`, so callers can update file indexes afterwards.
+///
+/// # Errors
+/// Returns an error if input files cannot be enumerated or if any file rename fails.
 pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathChange>) -> Result<()> {
     let (files, _root) = files_to_rename(path, &config.file_extensions, config.recurse)?;
     if files.is_empty() {
@@ -123,6 +126,9 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
 /// Flip date to start with year for all matching directories from the given path.
 ///
 /// Completed renames are appended to `changes`, so callers can update file indexes afterwards.
+///
+/// # Errors
+/// Returns an error if any directory rename fails.
 pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<PathChange>) -> Result<()> {
     let mut directories = directories_to_rename(path, config.recurse, config.year_first, config.swap_year);
     // Renaming a parent first would leave the stored paths of its subdirectories pointing nowhere,

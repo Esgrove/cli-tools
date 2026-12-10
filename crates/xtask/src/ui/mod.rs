@@ -100,11 +100,13 @@ pub struct Reporter {
     inner: Mutex<ReporterInner>,
 }
 
+/// Mutable reporter state shared behind the reporter mutex.
 struct ReporterInner {
     active: BTreeMap<String, ActiveTask>,
     backend: ReporterBackend,
 }
 
+/// Live progress and buffered output state for one currently running task.
 #[derive(Debug)]
 struct ActiveTask {
     locks: Vec<String>,
@@ -113,11 +115,13 @@ struct ActiveTask {
     bar: Option<ProgressBar>,
 }
 
+/// Output backend selected for a [`Reporter`].
 enum ReporterBackend {
     Interactive(Box<InteractiveState>),
     Line(LineTarget),
 }
 
+/// Destination for line-oriented reporter output.
 #[derive(Clone, Debug)]
 enum LineTarget {
     Stdout,
@@ -192,6 +196,7 @@ impl StylePalette {
         self.duration_style(secs).apply_to(text).to_string()
     }
 
+    /// Select the dim, plain, or slow style for a duration in seconds.
     const fn duration_style(&self, secs: f64) -> &Style {
         if secs < FAST_DURATION_SECS {
             &self.dim
@@ -311,6 +316,7 @@ impl Reporter {
         Self::new_interactive(config, ProgressDrawTarget::hidden(), Some(geometry))
     }
 
+    /// Build an interactive [`Reporter`] writing to `draw_target` with optional fixed terminal geometry.
     fn new_interactive(
         config: UiConfig,
         draw_target: ProgressDrawTarget,
@@ -597,10 +603,12 @@ impl Reporter {
         guard.backend.emit_line(&line);
     }
 
+    /// Acquire the reporter state mutex, recovering if a thread panicked while holding it.
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, ReporterInner> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Refresh interactive task slots or print `start_line` in line-oriented modes.
     fn refresh_or_emit_start(&self, guard: &mut ReporterInner, start_line: &str) {
         if matches!(guard.backend, ReporterBackend::Interactive(_)) {
             self.refresh_all_interactive(guard);
@@ -609,6 +617,7 @@ impl Reporter {
         }
     }
 
+    /// Refresh the overall status bar and every active task slot in interactive mode.
     fn refresh_all_interactive(&self, guard: &ReporterInner) {
         let ReporterBackend::Interactive(interactive) = &guard.backend else {
             return;
@@ -627,6 +636,7 @@ impl Reporter {
         }
     }
 
+    /// Refresh the live tail display for a single active task slot in interactive mode.
     fn refresh_single_interactive_task(&self, guard: &ReporterInner, id: &str) {
         let ReporterBackend::Interactive(interactive) = &guard.backend else {
             return;
@@ -643,6 +653,7 @@ impl Reporter {
         pb.set_message(msg);
     }
 
+    /// Format the lock badge and live output tail message for one active task slot.
     fn format_task_slot_message(&self, id: &str, task: &ActiveTask, effective_tail: usize, cols: usize) -> String {
         // Header prefix is `"  ⠋ <id> (99.9s)"` (~14 columns plus id width).
         let header_used = id.len().saturating_add(16);
@@ -688,6 +699,7 @@ impl Reporter {
         rendered
     }
 
+    /// Format the elapsed timestamp and styled status badge prefix for an emitted log line.
     fn line_prefix(&self, badge_style: &Style, badge: &str) -> String {
         let ts = self
             .palette
@@ -697,6 +709,7 @@ impl Reporter {
         format!("{ts} {styled_badge}")
     }
 
+    /// Format the failure output excerpt and log file path lines printed when a task fails mid-run.
     fn format_mid_run_failure_excerpt(
         &self,
         buffered_tail: &[String],
@@ -727,6 +740,7 @@ impl Reporter {
 }
 
 impl ReporterBackend {
+    /// Emit a single status line to the active interactive or line backend.
     fn emit_line(&mut self, line: &str) {
         match self {
             Self::Interactive(interactive) => {
@@ -736,6 +750,7 @@ impl ReporterBackend {
         }
     }
 
+    /// Emit multiple status lines in order to the active backend.
     fn emit_lines(&mut self, lines: &[String]) {
         match self {
             Self::Interactive(interactive) => {
@@ -753,6 +768,7 @@ impl ReporterBackend {
 }
 
 impl LineTarget {
+    /// Write a single line to stdout, the test buffer, or discard it in silent mode.
     fn write_line(&self, line: &str) {
         match self {
             Self::Stdout => {
@@ -818,6 +834,7 @@ fn display_relative_path(path: &Path, repo_root: &Path) -> String {
     path_to_slash_string(path.strip_prefix(repo_root).unwrap_or(path))
 }
 
+/// Read and sanitize the last `max_lines` non-blank lines from `log_path`.
 fn collect_failure_tail(log_path: &Path, max_lines: usize) -> Vec<String> {
     let raw = read_log_tail(log_path, max_lines.saturating_mul(2));
     let cleaned: Vec<String> = raw

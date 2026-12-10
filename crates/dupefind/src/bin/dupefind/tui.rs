@@ -73,6 +73,7 @@ enum LockAttempt {
 }
 
 impl TuiState {
+    /// Create initial TUI state with the first entry selected.
     const fn new() -> Self {
         Self {
             selected: 0,
@@ -84,22 +85,26 @@ impl TuiState {
         }
     }
 
+    /// Move selection down by one row without exceeding the item count.
     const fn select_next(&mut self, max: usize) {
         if self.selected < max.saturating_sub(1) {
             self.selected += 1;
         }
     }
 
+    /// Move selection up by one row, clamping at zero.
     const fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
     }
 
+    /// Enter inline filename editing mode with `initial` as the buffer contents.
     fn start_editing(&mut self, initial: &str) {
         self.editing = true;
         self.edit_buffer = initial.to_string();
         self.cursor_pos = 0;
     }
 
+    /// Exit inline editing mode and reset the edit buffer and cursor.
     fn stop_editing(&mut self) {
         self.editing = false;
         self.rename_only = false;
@@ -107,23 +112,27 @@ impl TuiState {
         self.cursor_pos = 0;
     }
 
+    /// Move the edit cursor left by one UTF-8 character.
     fn move_cursor_left(&mut self) {
         if self.cursor_pos > 0 {
             self.cursor_pos = self.edit_buffer.floor_char_boundary(self.cursor_pos - 1);
         }
     }
 
+    /// Move the edit cursor right by one UTF-8 character.
     fn move_cursor_right(&mut self) {
         if self.cursor_pos < self.edit_buffer.len() {
             self.cursor_pos = self.edit_buffer.ceil_char_boundary(self.cursor_pos + 1);
         }
     }
 
+    /// Insert `character` at the current cursor byte offset and advance the cursor.
     fn insert_char(&mut self, character: char) {
         self.edit_buffer.insert(self.cursor_pos, character);
         self.cursor_pos += character.len_utf8();
     }
 
+    /// Delete the character immediately before the edit cursor.
     fn delete_char(&mut self) {
         if self.cursor_pos > 0 {
             let previous_position = self.edit_buffer.floor_char_boundary(self.cursor_pos - 1);
@@ -132,6 +141,7 @@ impl TuiState {
         }
     }
 
+    /// Delete the character at the current edit cursor position.
     fn delete_char_forward(&mut self) {
         if let Some(character) = self
             .edit_buffer
@@ -177,7 +187,10 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Run interactive TUI mode for handling duplicates
+/// Run interactive TUI mode for handling duplicates.
+///
+/// # Errors
+/// Returns an error if terminal setup, rendering, input reading, or terminal restoration fails.
 pub fn run_interactive(duplicates: &[DuplicateGroup], metadata: &HashMap<PathBuf, VideoInfo>) -> anyhow::Result<()> {
     let mut guard = TerminalGuard::enter()?;
 

@@ -197,6 +197,7 @@ pub enum SortBy {
     Size,
 }
 
+/// Parse arguments and run the requested `filefind` search or subcommand.
 fn main() -> Result<()> {
     let args = FileFindCli::parse();
 

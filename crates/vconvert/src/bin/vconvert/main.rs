@@ -22,6 +22,7 @@ use crate::cli::{DatabaseMode, EncoderArgument, SortOrderArgument};
 use crate::config::{Config, VideoConvertConfig};
 use crate::reporter::SharedPathChanges;
 
+/// Command-line arguments for `vconvert`.
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Convert video files to HEVC (H.265) format using ffmpeg hardware acceleration")]
 pub(crate) struct VideoConvertArgs {
@@ -179,6 +180,7 @@ impl VideoConvertArgs {
     }
 }
 
+/// Parse arguments, configure Ctrl+C handling, run `vconvert`, and enqueue index updates.
 fn main() -> Result<()> {
     let args = VideoConvertArgs::parse();
     if let Some(VideoConvertCommand::Completion(completion)) = &args.command {

@@ -45,6 +45,9 @@ enum Answer<'a> {
 /// New directories are created under `output_root`.
 /// See `parse_answer` for the accepted answers.
 /// A custom directory name is confirmed separately before it is used.
+///
+/// # Errors
+/// Returns an error if reading from standard input or flushing standard output fails.
 pub fn prompt_for_directory_name(
     output_root: &Path,
     suggested_name: &str,

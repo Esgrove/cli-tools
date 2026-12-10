@@ -554,6 +554,7 @@ impl IpcClient {
         self.pipe_path.as_deref().unwrap_or(get_ipc_path())
     }
 
+    /// Send a framed IPC command over a Windows named pipe with timeout and cancellation support.
     #[cfg(windows)]
     fn send_command_windows(&self, command: DaemonCommand) -> Result<DaemonResponse> {
         const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -598,6 +599,7 @@ impl IpcClient {
         anyhow::bail!("IPC operation timed out after {:?}", self.timeout)
     }
 
+    /// Send a framed IPC command over a Unix domain socket with read and write timeouts.
     #[cfg(not(windows))]
     fn send_command_unix(&self, command: &DaemonCommand) -> Result<DaemonResponse> {
         let socket_path = self.pipe_path();

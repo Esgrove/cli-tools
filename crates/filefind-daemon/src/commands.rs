@@ -28,6 +28,9 @@ use crate::scanner::validate_configured_roots;
 /// Start the daemon process.
 ///
 /// This is the main entry point called from CLI.
+///
+/// # Errors
+/// Returns an error if configured roots are invalid, runtime initialization fails, or daemon startup fails.
 pub fn start_daemon(options: &DaemonOptions, config: &Config) -> Result<()> {
     validate_configured_roots(config)?;
     let mut daemon = Daemon::new(config.clone(), options.clone());
@@ -87,6 +90,9 @@ pub fn stop_daemon() {
 }
 
 /// Show daemon status.
+///
+/// # Errors
+/// Returns an error if database migration checks or database inspection fail.
 pub fn show_status(config: &Config) -> Result<()> {
     println!("{}", "Filefind daemon status".bold());
 
@@ -221,6 +227,9 @@ pub fn detect_drives(config: &Config) {
 }
 
 /// Show index statistics.
+///
+/// # Errors
+/// Returns an error if migration is pending, opening the database fails, or reading statistics fails.
 pub fn show_stats(config: &Config) -> Result<()> {
     let database_path = config.database_path();
     if let Some(pending) = Database::pending_migration(&database_path)? {
@@ -254,6 +263,9 @@ pub fn show_stats(config: &Config) -> Result<()> {
 }
 
 /// List indexed volumes.
+///
+/// # Errors
+/// Returns an error if migration is pending, opening the database fails, or querying volumes fails.
 pub fn list_volumes(database_path: &Path, detailed: bool) -> Result<()> {
     if let Some(pending) = Database::pending_migration(database_path)? {
         anyhow::bail!("{}", pending.format_message("filefind", "filefindd migrate"));

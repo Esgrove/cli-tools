@@ -28,6 +28,7 @@ const SHORT_OPTIONS_WITH_VALUES: &[char] = &['j', 'S', 'C', 'O', 'K', 'T'];
 /// Short options on the `clean` subcommand that take a value.
 const CLEAN_SHORT_OPTIONS_WITH_VALUES: &[char] = &['a', 's', 'w', 't', 'x'];
 
+/// Command-line arguments for `xtask`.
 #[derive(Debug, Parser)]
 #[command(
     name = "xtask",
@@ -471,22 +472,26 @@ impl EnvSnapshot {
             .is_some_and(|val| !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false"))
     }
 
+    /// Return whether `NO_COLOR` is set to a non-empty value.
     fn has_no_color(&self) -> bool {
         self.no_color.as_deref().is_some_and(|val| !val.is_empty())
     }
 
+    /// Return whether `CLICOLOR_FORCE` enables forced ANSI color output.
     fn has_force_color(&self) -> bool {
         self.clicolor_force
             .as_deref()
             .is_some_and(|val| !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false"))
     }
 
+    /// Return whether `GITHUB_ACTIONS` is set to `"true"`.
     fn is_github_actions(&self) -> bool {
         self.github_actions
             .as_deref()
             .is_some_and(|val| val.eq_ignore_ascii_case("true"))
     }
 
+    /// Return whether `TERM` is `"dumb"`.
     fn is_dumb_term(&self) -> bool {
         self.term.as_deref().is_some_and(|val| val.eq_ignore_ascii_case("dumb"))
     }

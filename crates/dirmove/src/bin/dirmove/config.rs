@@ -195,6 +195,10 @@ pub fn config_from_args(args: DirMoveArgs) -> Result<Config> {
 /// Add a group name to `ignored_group_names` in the user config file.
 /// The name is stored as-is (not normalized) so the config stays human-readable.
 /// Returns `Ok(true)` if the name was added, `Ok(false)` if it was already present.
+///
+/// # Errors
+/// Returns an error if the config path cannot be determined, points at a test fixture,
+/// or cannot be read or written.
 pub fn add_ignored_group_name_to_config(name: &str) -> Result<bool> {
     let Some(config_path) = cli_tools_common::config_path() else {
         anyhow::bail!("Could not determine config file path");

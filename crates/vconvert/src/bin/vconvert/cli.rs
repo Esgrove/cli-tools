@@ -91,6 +91,9 @@ impl From<SortOrderArgument> for SortOrder {
 }
 
 /// Remove stale entries from the scan and file-hash caches whose files no longer exist on disk.
+///
+/// # Errors
+/// Returns an error if querying or pruning cache tables fails.
 pub fn clean_scan_cache(database: &mut Database, verbose: bool) -> Result<()> {
     if verbose {
         println!("{}", format!("Database: {}", Database::path().display()).bold());
@@ -123,6 +126,9 @@ pub fn clean_scan_cache(database: &mut Database, verbose: bool) -> Result<()> {
 }
 
 /// Clear all entries from the database.
+///
+/// # Errors
+/// Returns an error if clearing the pending files table fails.
 pub fn clear_database(database: &Database) -> Result<()> {
     let cleared = database.clear()?;
     println!("{}", format!("Cleared {cleared} entries from database").green());
@@ -153,6 +159,9 @@ pub fn migrate_database(database: &Database) -> Result<()> {
 }
 
 /// List file extension counts in the database.
+///
+/// # Errors
+/// Returns an error if querying extension statistics fails.
 pub fn list_extensions(database: Option<&Database>, verbose: bool) -> Result<()> {
     if verbose {
         println!("{}", format!("Database: {}", Database::path().display()).bold());

@@ -23,6 +23,7 @@ use cli_tools_slb::FileKind;
 
 use crate::line_selection::LineSpec;
 
+/// Command-line arguments for `slb`.
 #[derive(Parser)]
 #[command(
     author,

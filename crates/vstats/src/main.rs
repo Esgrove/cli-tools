@@ -17,6 +17,7 @@ use cli_tools_common::CompletionArgs;
 use crate::collector::StatsCollector;
 use crate::config::Config;
 
+/// Command-line arguments for `vstats`.
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Collect and print video file statistics")]
 pub(crate) struct VideoStatsArgs {
@@ -49,6 +50,7 @@ enum VideoStatsCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments and run video statistics collection.
 fn main() -> Result<()> {
     let args = VideoStatsArgs::parse();
     if let Some(VideoStatsCommand::Completion(completion)) = &args.command {

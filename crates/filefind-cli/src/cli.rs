@@ -77,16 +77,25 @@ enum OutputOutcome {
 }
 
 /// List all indexed volumes.
+///
+/// # Errors
+/// Returns an error if querying volumes or writing output fails.
 pub fn list_volumes(backend: &QueryBackend<'_>, sort_by: VolumeSortBy) -> Result<()> {
     write_volumes(backend, sort_by, stdout_output())
 }
 
 /// Run the search with the given configuration.
+///
+/// # Errors
+/// Returns an error if querying the index, writing output, or moving matched files fails.
 pub fn run_search(config: &CliConfig, backend: &QueryBackend<'_>) -> Result<()> {
     run_search_to(config, backend, stdout_output())
 }
 
 /// Show index statistics.
+///
+/// # Errors
+/// Returns an error if querying index statistics fails.
 pub fn show_stats(backend: &QueryBackend<'_>) -> Result<()> {
     let stats = backend.get_stats()?;
 
@@ -104,6 +113,9 @@ pub fn show_stats(backend: &QueryBackend<'_>) -> Result<()> {
 /// Queries the daemon or database for all non-directory files that share a stem.
 /// Displays each group with the stem as a header.
 /// Lists the full paths underneath each header.
+///
+/// # Errors
+/// Returns an error if querying duplicates from the daemon or database fails.
 pub fn show_duplicates(
     backend: &QueryBackend<'_>,
     drives: &[String],

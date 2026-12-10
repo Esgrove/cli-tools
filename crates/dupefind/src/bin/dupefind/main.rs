@@ -12,6 +12,7 @@ use cli_tools_common::CompletionArgs;
 
 use crate::dupe_find::DupeFind;
 
+/// Command-line arguments for `dupefind`.
 #[derive(Parser)]
 #[command(author, version = cli_tools_version::VERSION_INFO, name = env!("CARGO_BIN_NAME"), about = "Find duplicate video files based on identifier patterns")]
 struct Args {
@@ -84,6 +85,7 @@ enum DupeFindCommand {
     Completion(CompletionArgs),
 }
 
+/// Parse arguments and run duplicate discovery, cache cleanup, or shell completion generation.
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(DupeFindCommand::Completion(completion)) = &args.command {

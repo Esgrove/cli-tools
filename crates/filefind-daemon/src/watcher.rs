@@ -137,6 +137,9 @@ impl FileWatcher {
     ///
     /// Events for the same path within `debounce_ms` milliseconds are coalesced into one change.
     /// The old and new names of a rename are paired into one rename change.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying filesystem watcher cannot be created or fails to watch configured paths.
     pub fn start(&self) -> Result<(mpsc::Receiver<FileChangeEvent>, Arc<AtomicBool>)> {
         let (event_tx, event_rx) = mpsc::channel(1000);
         let shutdown = self.shutdown.clone();
@@ -471,6 +474,9 @@ pub fn replay_captured_events(
 }
 
 /// Walk `root` with the shared [`IndexScope`] on the blocking pool, so the walk never stalls a runtime worker.
+///
+/// # Errors
+/// Returns an error if the blocking walk task fails or `root` cannot be read.
 pub async fn scan_directory_with_scope(root: &Path, scope: &IndexScope) -> Result<Vec<ScanEntry>> {
     let root = root.to_path_buf();
     let scope = scope.clone();

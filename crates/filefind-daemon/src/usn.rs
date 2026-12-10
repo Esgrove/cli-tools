@@ -225,12 +225,18 @@ impl UsnMonitor {
     }
 
     /// Create a new USN Journal monitor (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[cfg(not(windows))]
     pub fn new(_drive_letter: char, _last_usn: i64) -> Result<Self> {
         bail!("USN Journal monitoring is only supported on Windows");
     }
 
     /// Query current USN Journal information.
+    ///
+    /// # Errors
+    /// Returns an error if querying the NTFS USN journal fails.
     #[cfg(windows)]
     pub fn query_journal(&self) -> Result<UsnJournalInfo> {
         let journal_data = Self::query_usn_journal_static(self.volume_handle.get())?;
@@ -247,6 +253,9 @@ impl UsnMonitor {
     }
 
     /// Query current USN Journal information (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[expect(clippy::unused_self, reason = "signature mirrors the Windows implementation")]
     #[cfg(not(windows))]
     pub fn query_journal(&self) -> Result<UsnJournalInfo> {
@@ -278,6 +287,9 @@ impl UsnMonitor {
     }
 
     /// Read changes from the USN Journal (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[expect(
         clippy::unused_self,
         clippy::needless_pass_by_ref_mut,
@@ -289,6 +301,9 @@ impl UsnMonitor {
     }
 
     /// Read every change from the USN Journal (non-Windows stub).
+    ///
+    /// # Errors
+    /// Always returns an error on non-Windows platforms.
     #[expect(
         clippy::unused_self,
         clippy::needless_pass_by_ref_mut,
@@ -629,10 +644,12 @@ impl UsnChange {
 
 #[cfg(windows)]
 impl SendableHandle {
+    /// Wrap a raw Windows volume `HANDLE` for sharing across threads.
     const fn new(handle: HANDLE) -> Self {
         Self(handle)
     }
 
+    /// Return the wrapped Windows volume `HANDLE`.
     const fn get(&self) -> HANDLE {
         self.0
     }

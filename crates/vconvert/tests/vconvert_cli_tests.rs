@@ -112,10 +112,12 @@ impl Sandbox {
         sandbox
     }
 
+    /// Return the path to the sandbox videos directory.
     fn videos(&self) -> PathBuf {
         self.root.path().join("videos")
     }
 
+    /// Install a fake executable script under the sandbox `bin/` directory.
     fn write_script(&self, name: &str, contents: &str) {
         fake_tool(&self.root.path().join("bin"), name, contents);
     }

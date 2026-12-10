@@ -865,6 +865,7 @@ impl DotRename {
         Self::get_incremented_path_avoiding(original, &TargetReservations::new())
     }
 
+    /// Find the next available numbered path that neither exists on disk nor is reserved in this batch.
     fn get_incremented_path_avoiding(original: &Path, reservations: &TargetReservations) -> Result<PathBuf> {
         let mut index = 2;
         let parent = original.parent().unwrap_or_else(|| Path::new(""));
