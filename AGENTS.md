@@ -225,6 +225,7 @@ so that benchmarks can import them directly without duplicating code.
   and the full matcher on 1000 and 10000 generated files
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
 - `crates/filefind-common/benches/database.rs` - Index inserts, searches, and duplicate grouping in memory,
+  loading the in-memory index from the database, its subtree deletes, subtree rebases, and exact path lookups,
   and clean and incremental scan writes of 100 000 entries to a file-backed index
 - `crates/filefind-common/benches/index_updates.rs` - Applying 1000 generated renames of unindexed
   and indexed files inside one of ten configured roots, some of them missing like offline drives,

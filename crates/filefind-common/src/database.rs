@@ -144,6 +144,15 @@ pub struct SimultaneousMoveCounts {
     pub not_indexed: usize,
 }
 
+/// Receiver of the one consistent index snapshot that [`Database::read_snapshot`] reads.
+pub(crate) trait SnapshotVisitor {
+    /// Take the durable revision, every volume, and the number of file rows that follow.
+    fn begin(&mut self, revision: u64, volumes: Vec<IndexedVolume>, file_count: usize);
+
+    /// Take one file row. The rows arrive in ascending `full_path` order.
+    fn file(&mut self, full_path: &str, file: StoredFile);
+}
+
 /// RAII guard restoring the previous thread-local commit tracker state when [`Database::with_committed_revision`] exits.
 struct CommitTrackerGuard {
     previous: Option<(u64, CommittedRevision)>,
@@ -345,6 +354,38 @@ impl Database {
         }
 
         Ok((revision, volumes, files))
+    }
+
+    /// Pass the durable revision, all volumes, and every file row to `visitor` in one consistent read transaction.
+    ///
+    /// The rows are handed over as stored, without building a [`FileEntry`] with two owned strings for each,
+    /// so a visitor that copies them into its own storage reads a large index much faster than
+    /// [`Self::load_snapshot_with_revision`].
+    ///
+    /// # Errors
+    /// Returns an error if reading metadata, volumes, or files fails.
+    pub(crate) fn read_snapshot(&self, visitor: &mut impl SnapshotVisitor) -> Result<()> {
+        let read_transaction = self
+            .database
+            .begin_read()
+            .context("Failed to begin snapshot read transaction")?;
+        let revision = read_index_revision_in_read(&read_transaction)?;
+
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        let mut volumes = Vec::new();
+        for row in volumes_table.iter()? {
+            let (id_guard, volume_guard) = row?;
+            volumes.push(volume_guard.value().into_volume(id_guard.value()));
+        }
+
+        let files_table = read_transaction.open_table(FILES_TABLE)?;
+        let file_count = usize::try_from(files_table.len()?).unwrap_or(0);
+        visitor.begin(revision, volumes, file_count);
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            visitor.file(path_guard.value(), file_guard.value());
+        }
+        Ok(())
     }
 
     /// Get a volume by its serial number.
