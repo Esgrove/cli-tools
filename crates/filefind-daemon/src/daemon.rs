@@ -305,7 +305,8 @@ impl Daemon {
         }
 
         // Perform initial scan if requested, if the database is empty, or to reconcile walked roots on restart.
-        if self.options.rescan || self.should_perform_initial_scan()? || has_walked_roots {
+        let scans_at_startup = self.options.rescan || self.should_perform_initial_scan()? || has_walked_roots;
+        if scans_at_startup {
             info!("Performing scan");
             self.ipc_state.state.store(DaemonStateInfo::Scanning);
 
@@ -339,6 +340,17 @@ impl Daemon {
 
         // Start USN monitors (and retry file watcher if it failed above)
         self.start_monitors();
+
+        // A drive whose USN monitor did not start, as without administrator rights, has no journal to catch up from.
+        // Its paths are walked here, so the changes made while the daemon was not running reach the index.
+        if !scans_at_startup && !self.get_non_ntfs_paths().is_empty() {
+            info!("Scanning the paths of drives without a USN monitor");
+            self.ipc_state.state.store(DaemonStateInfo::Scanning);
+            if let Err(error) = self.rescan_and_restart_usn(false).await {
+                warn!("Startup scan incomplete, retrying while running: {error:#}");
+                self.recovery_pending = true;
+            }
+        }
         self.last_periodic_scan = Instant::now();
 
         // Update monitored volumes count (USN volume monitors plus active watched roots).
