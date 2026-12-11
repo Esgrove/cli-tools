@@ -18,6 +18,7 @@ cli-tools-common = { workspace = true }
 cli-tools-db = { workspace = true, default-features = false }
 clap = { workspace = true, optional = true }
 dirs = { workspace = true }
+foldhash = { workspace = true }
 postcard = { workspace = true }
 rayon = { workspace = true }
 redb = { workspace = true }

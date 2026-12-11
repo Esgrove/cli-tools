@@ -88,6 +88,8 @@ The other filefind crates have their own `AGENTS.md`:
   An exact path lookup costs a few string comparisons more than a hash lookup would.
 - Searches and duplicate grouping scan `MemoryIndex` in parallel using `rayon` and `cli_tools_common::simd`.
 - `filefindd` holds `Arc<RwLock<MemoryIndex>>`, keeping it synchronized with every persisted scan,
+- The maps built or probed once per entry, the MFT reference index and the stem, extension,
+  and directory maps of the queries, use `foldhash` instead of the standard hasher.
   USN, watcher, prune, and queued change mutation while answering concurrent IPC queries from `filefind`.
 
 ## Directory walking

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use super::MemoryIndex;
+use super::{FastHashMap, MemoryIndex};
 use crate::web_query::{
     DirectoryListQuery, DirectoryListing, DirectoryNode, DirectoryRollup, DirectoryRollupStats, WebSortDirection,
     WebSortField, build_breadcrumbs, compute_share_bps, normalize_directory_key, parent_directory_of,
@@ -30,7 +30,7 @@ impl MemoryIndex {
     /// and propagating each directory once up its ancestor chain.
     #[must_use]
     pub fn compute_directory_rollup(&self, volume_id: Option<i64>) -> DirectoryRollup {
-        let mut dir_indices: HashMap<String, usize> = HashMap::new();
+        let mut dir_indices: FastHashMap<String, usize> = FastHashMap::default();
         let mut nodes: Vec<RollupNode> = Vec::new();
 
         for volume in self.volumes.values() {
@@ -386,7 +386,7 @@ pub(super) fn display_name_for_path(path: &str) -> String {
 
 /// Ensure a directory node exists for `dir_key`, filling an empty `display_path` if present.
 fn ensure_directory_node(
-    dir_indices: &mut HashMap<String, usize>,
+    dir_indices: &mut FastHashMap<String, usize>,
     nodes: &mut Vec<RollupNode>,
     dir_key: Cow<'_, str>,
     full_path: &str,
@@ -416,7 +416,7 @@ fn ensure_directory_node(
 }
 
 /// Propagate each directory's direct bytes, file counts, and subdirectory counts once up its ancestor chain.
-fn propagate_direct_totals_to_ancestors(dir_indices: &mut HashMap<String, usize>, nodes: &mut Vec<RollupNode>) {
+fn propagate_direct_totals_to_ancestors(dir_indices: &mut FastHashMap<String, usize>, nodes: &mut Vec<RollupNode>) {
     let direct_node_count = nodes.len();
     for index in 0..direct_node_count {
         let (direct_bytes, direct_files, direct_subdirs, node_volume_id, display_path) = {
@@ -468,7 +468,7 @@ fn propagate_direct_totals_to_ancestors(dir_indices: &mut HashMap<String, usize>
 /// Look up or insert a directory node for `parent_key`, checking `last_parent_index` first
 /// so consecutive sibling entries avoid hashing.
 fn lookup_or_insert_parent(
-    dir_indices: &mut HashMap<String, usize>,
+    dir_indices: &mut FastHashMap<String, usize>,
     nodes: &mut Vec<RollupNode>,
     last_parent_index: Option<usize>,
     parent_key: Cow<'_, str>,

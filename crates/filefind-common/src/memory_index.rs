@@ -55,7 +55,7 @@ pub struct MemoryIndex {
     /// so a subtree change visits only the entries of that subtree.
     by_path: BTreeMap<Box<str>, usize>,
     /// Secondary index from `(volume_id, mft_reference)` to live slot indices.
-    by_mft: HashMap<(i64, u64), Vec<usize>>,
+    by_mft: FastHashMap<(i64, u64), Vec<usize>>,
     /// Number of tombstoned entries currently in [`Self::entries`].
     dead_entries: usize,
     /// Cached count of live non-directory files.
@@ -69,6 +69,16 @@ pub struct MemoryIndex {
     /// Durable database revision that this in-memory snapshot reflects.
     durable_revision: u64,
 }
+
+/// Hasher state of the maps the index builds and probes once per entry.
+///
+/// The keys are the user's own file names and references,
+/// so the maps trade the flood resistance of the standard hasher for a hash
+/// that costs a fraction of it on short strings and integers.
+type FastHashState = foldhash::fast::RandomState;
+
+/// Hash map with the fast hasher, for the per-entry maps of the index and its queries.
+type FastHashMap<Key, Value> = HashMap<Key, Value, FastHashState>;
 
 /// Contiguous byte range stored inside one of the UTF-8 arenas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
