@@ -152,8 +152,13 @@ pub(super) fn probe_source_presence(path: &Path) -> SourcePresence {
 }
 
 /// Canonicalize `path` when possible so relative and absolute references share one key.
+///
+/// The key is stored and shown in reports, so on Windows it loses the `\\?\` prefix of a canonical path.
 pub(super) fn normalize_source_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    std::fs::canonicalize(path).map_or_else(
+        |_| path.to_path_buf(),
+        |canonical| cli_tools_common::without_verbatim_prefix(&canonical),
+    )
 }
 
 /// Return current Unix epoch seconds.
@@ -263,4 +268,47 @@ fn file_matches_source(file: &Path, stored: &StoredSourcePath) -> bool {
         return false;
     };
     secs == stored_secs && i64::from(duration.subsec_nanos()) == stored.modified_time_ns
+}
+
+#[cfg(test)]
+mod test_source_path_keys {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn an_existing_file_gets_a_plain_absolute_key() {
+        let tree = TempTree::new();
+        let statement = tree.file_with("statements/2024/march.xml", "<Finvoice/>");
+
+        let key = normalize_source_path(&statement);
+
+        assert!(key.is_absolute());
+        assert!(
+            !key.to_string_lossy().starts_with(r"\\?\"),
+            "the key is stored and printed, so it must not be a verbatim path: {}",
+            key.display()
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "<Finvoice/>");
+    }
+
+    #[test]
+    fn every_spelling_of_one_file_gets_the_same_key() {
+        let tree = TempTree::new();
+        let statement = tree.file_with("statements/2024/march.xml", "<Finvoice/>");
+        let through_parent = tree.join("statements/2024/../2024/march.xml");
+
+        assert_eq!(
+            normalize_source_path(&through_parent),
+            normalize_source_path(&statement)
+        );
+    }
+
+    #[test]
+    fn a_missing_file_keeps_its_path() {
+        let tree = TempTree::new();
+        let missing = tree.join("statements/missing.xml");
+
+        assert_eq!(normalize_source_path(&missing), missing);
+    }
 }
