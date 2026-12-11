@@ -12,7 +12,9 @@ and prints Markdown comparison tables to stdout.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import sys
 from pathlib import Path
 
 NANOSECONDS_PER_MILLISECOND = 1e6
@@ -85,6 +87,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """Run the SIMD benchmark summarizer."""
     args = parse_args()
+    # The report holds "µs". A redirected stdout would otherwise take the code page of the system on Windows.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
     summarize_criterion(args.root)
 
 
