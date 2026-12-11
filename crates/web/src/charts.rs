@@ -20,6 +20,12 @@ pub const SERIES_COLORS: [&str; 10] = [
     "hsl(var(--muted-foreground))",
 ];
 
+/// Narrowest vertical chart column that fits its own axis label, so every column gets one.
+const MIN_LABELED_COLUMN_WIDTH: f64 = 56.0;
+
+/// Most axis labels a vertical chart shows when its columns are too narrow to label each one.
+const MAX_CROWDED_AXIS_LABELS: usize = 12;
+
 /// One bar in a vertical bar chart.
 pub struct VerticalBarItem<'a> {
     /// Short label shown on the X axis beneath the bar.
@@ -279,7 +285,11 @@ pub fn render_vertical_bar_chart_svg(
 
     let column_width = plot_width / items.len() as f64;
     let bar_width = (column_width * options.bar_width_ratio).clamp(4.0, 54.0);
-    let label_step = items.len().div_ceil(12).max(1);
+    let label_step = if column_width >= MIN_LABELED_COLUMN_WIDTH {
+        1
+    } else {
+        items.len().div_ceil(MAX_CROWDED_AXIS_LABELS).max(1)
+    };
 
     for (index, item) in items.iter().enumerate() {
         let column_x = (index as f64).mul_add(column_width, options.pad_left);
@@ -471,6 +481,37 @@ mod test_svg_primitives {
         assert!(svg.contains(r#"data-bucket="mon""#));
         assert!(svg.contains("Mon"));
         assert!(svg.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn vertical_bar_chart_labels_every_wide_column_and_thins_narrow_ones() {
+        let labels: Vec<String> = (0..14).map(|index| format!("bucket{index}")).collect();
+        let items: Vec<VerticalBarItem<'_>> = labels
+            .iter()
+            .map(|label| VerticalBarItem {
+                label,
+                value: 1.0,
+                fill: series_color_at(0),
+                readout: label,
+                tooltip: label,
+                data_attribute: None,
+            })
+            .collect();
+        let count_labels = |svg: &str| svg.matches("chart-axis-label\">bucket").count();
+
+        let wide = VerticalBarOptions {
+            width: 1100.0,
+            ..VerticalBarOptions::default()
+        };
+        let wide_svg = render_vertical_bar_chart_svg(&items, &wide, |val| format!("{val:.0}"));
+        assert_eq!(count_labels(&wide_svg), 14);
+
+        let narrow = VerticalBarOptions {
+            width: 400.0,
+            ..VerticalBarOptions::default()
+        };
+        let narrow_svg = render_vertical_bar_chart_svg(&items, &narrow, |val| format!("{val:.0}"));
+        assert_eq!(count_labels(&narrow_svg), 8);
     }
 
     #[test]

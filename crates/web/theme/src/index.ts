@@ -6,6 +6,25 @@
  * and clipboard copy with a DOM fallback.
  */
 
+/** Chart series colors in the same order as `SERIES_COLORS` in `crates/web/src/charts.rs`. */
+export const SERIES_COLORS: readonly string[] = [
+  "hsl(var(--accent))",
+  "hsl(var(--teal))",
+  "hsl(var(--highlight))",
+  "hsl(var(--purple))",
+  "hsl(var(--positive))",
+  "hsl(var(--series-magenta))",
+  "hsl(var(--series-amber))",
+  "hsl(var(--series-lime))",
+  "hsl(var(--series-coral))",
+  "hsl(var(--muted-foreground))",
+];
+
+/** Returns the series color at `index`, wrapping around the palette like the Rust chart helpers. */
+export function seriesColorAt(index: number): string {
+  return SERIES_COLORS[index % SERIES_COLORS.length] ?? "hsl(var(--accent))";
+}
+
 /** Updates theme toggle button text and aria-label to reflect the active theme. */
 export function syncThemeButtonLabel(buttonId = "btn-theme"): void {
   const button = document.getElementById(buttonId);
@@ -30,6 +49,33 @@ export function initThemeToggle(storageKey: string, buttonId = "btn-theme"): voi
     syncThemeButtonLabel(buttonId);
   });
   syncThemeButtonLabel(buttonId);
+}
+
+/** Checks the theme radio button of `groupName` that matches the active light or dark theme. */
+export function syncThemeRadios(groupName = "theme"): void {
+  const active = document.documentElement.classList.contains("dark") ? "dark" : "light";
+  for (const radio of document.querySelectorAll<HTMLInputElement>(`input[type="radio"][name="${groupName}"]`)) {
+    radio.checked = radio.value === active;
+  }
+}
+
+/** Binds light and dark theme radio buttons of `groupName` with localStorage persistence. */
+export function initThemeRadios(storageKey: string, groupName = "theme"): void {
+  for (const radio of document.querySelectorAll<HTMLInputElement>(`input[type="radio"][name="${groupName}"]`)) {
+    radio.addEventListener("change", () => {
+      if (!radio.checked) {
+        return;
+      }
+      const isDark = radio.value === "dark";
+      document.documentElement.classList.toggle("dark", isDark);
+      try {
+        localStorage.setItem(storageKey, isDark ? "dark" : "light");
+      } catch {
+        // Ignore storage errors in restricted offline browser contexts.
+      }
+    });
+  }
+  syncThemeRadios(groupName);
 }
 
 /** Positions the floating tooltip near the pointer without clipping viewport bounds. */
