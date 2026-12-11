@@ -607,6 +607,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
 - FAT and exFAT behave differently on Windows: file IDs change when a file is renamed, and there are no hard links.
   The tests for this run only when `CLI_TOOLS_TEST_FAT_VOLUME` names the root of such a volume, for example "E:\".
   They work inside a uniquely named directory or file that they create on the volume and remove again.
+- A path on a mapped network drive on Windows canonicalizes to its share path, so input paths keep the drive form.
+  The tests for this run only when `CLI_TOOLS_TEST_NETWORK_PATH` names an existing directory on such a drive,
+  for example "Z:\", and they only read it.
 - Unit tests must not write to the terminal, since the test harness only captures the `print!` family of macros.
   Code that unit tests reach writes to a caller supplied `io::Write` or uses the `print!` macros,
   hides progress bars under `cfg(test)`, and does not let child processes inherit stdio.
