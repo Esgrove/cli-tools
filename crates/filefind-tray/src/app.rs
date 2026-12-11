@@ -12,9 +12,10 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 #[cfg(target_os = "macos")]
@@ -33,7 +34,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SW_HIDE, TranslateMessage, WM_QUIT,
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SW_HIDE, SW_SHOWNORMAL, TranslateMessage, WM_QUIT,
 };
 
 use cli_tools_common::format_number;
@@ -52,6 +53,10 @@ mod menu_ids {
     pub const QUIT: &str = "quit";
 }
 
+/// Highest value `ShellExecuteW` returns for a failure. Any greater value means success.
+#[cfg(windows)]
+const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
+
 /// Timeout for probing whether `filefind-web` is already listening before spawning `filefind web`.
 const WEB_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -63,6 +68,12 @@ const WAIT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Event loop pump slice so menu and status updates stay responsive without busy-spinning.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Longest time quitting waits for the worker thread to stop the web process and end.
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Delay between the checks for the worker thread having ended.
+const WORKER_STOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Holds references to menu items that need dynamic state updates.
 struct MenuItems {
@@ -89,6 +100,8 @@ struct IpcWorkerHandle {
     command_sender: Sender<WorkerCommand>,
     /// Receives daemon status snapshots polled by the worker thread.
     status_receiver: Receiver<DaemonStatus>,
+    /// The worker thread, which stops the web process it started before it ends.
+    thread: JoinHandle<()>,
 }
 
 /// Structured health payload parsed from `filefind-web`'s `GET /api/health` endpoint.
@@ -143,10 +156,27 @@ enum TrayWebReuse {
     Refuse(String),
 }
 
+impl IpcWorkerHandle {
+    /// Ask the worker thread to stop and wait for it, so the web process it started is gone when the tray exits.
+    ///
+    /// The wait is bounded, since the worker can be in the middle of a daemon request when the user quits.
+    fn shut_down(&self) {
+        let _ = self.command_sender.send(WorkerCommand::Shutdown);
+        let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(WORKER_STOP_POLL_INTERVAL);
+        }
+        if !self.thread.is_finished() {
+            warn!("The tray worker did not stop in time, a web process it started may keep running");
+        }
+    }
+}
+
 /// Run the tray application on the platform-native event loop.
 ///
 /// This function does not return under normal operation until the user selects Quit.
-/// Quitting closes only the tray application and leaves any running daemon intact.
+/// Quitting closes the tray application and the `filefind web` process it started,
+/// and leaves any running daemon intact.
 ///
 /// # Errors
 /// Returns an error if the platform event loop, tray icon, or menu cannot be initialized.
@@ -208,7 +238,7 @@ fn run_macos() -> Result<()> {
         });
     }
 
-    let _ = worker.command_sender.send(WorkerCommand::Shutdown);
+    worker.shut_down();
     drop(tray_icon);
     Ok(())
 }
@@ -252,7 +282,7 @@ fn run_windows() -> Result<()> {
         }
     }
 
-    let _ = worker.command_sender.send(WorkerCommand::Shutdown);
+    worker.shut_down();
     drop(tray_icon);
     Ok(())
 }
@@ -282,7 +312,7 @@ fn run_gtk() -> Result<()> {
         std::thread::sleep(EVENT_POLL_INTERVAL);
     }
 
-    let _ = worker.command_sender.send(WorkerCommand::Shutdown);
+    worker.shut_down();
     drop(tray_icon);
     Ok(())
 }
@@ -292,9 +322,10 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
     let (command_sender, command_receiver) = mpsc::channel::<WorkerCommand>();
     let (status_sender, status_receiver) = mpsc::channel::<DaemonStatus>();
 
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("tray-ipc-worker".to_string())
         .spawn(move || {
+            let mut web_process: Option<Child> = None;
             let ipc_client = IpcClient::new();
             info!("Checking initial daemon status...");
             if status_sender.send(get_daemon_status(&ipc_client)).is_err() {
@@ -336,8 +367,16 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
                     }
                     Ok(WorkerCommand::OpenWeb) => {
                         info!("Opening Filefind Web UI...");
-                        if let Err(error) = open_web_ui() {
-                            error!("Failed to open Web UI: {error:#}");
+                        match open_web_ui() {
+                            Ok(Some(started)) => {
+                                // A healthy process from an earlier click would have been reused,
+                                // so the one this replaces is not serving the dashboard and is stopped.
+                                if let Some(mut replaced) = web_process.replace(started) {
+                                    stop_web_process(&mut replaced);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => error!("Failed to open Web UI: {error:#}"),
                         }
                     }
                     Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -348,12 +387,18 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
                     }
                 }
             }
+
+            if let Some(mut started) = web_process {
+                info!("Stopping the filefind web process the tray started");
+                stop_web_process(&mut started);
+            }
         })
         .expect("Failed to spawn tray IPC worker thread");
 
     IpcWorkerHandle {
         command_sender,
         status_receiver,
+        thread,
     }
 }
 
@@ -615,7 +660,10 @@ fn resolve_sibling_executable(current_exe: Option<&Path>, base_name: &str) -> Pa
 }
 
 /// Open the local `filefind` web dashboard, reusing a compatible running server or spawning `filefind web`.
-fn open_web_ui() -> Result<()> {
+///
+/// Returns the `filefind web` process when one was spawned, so the caller can stop it when the tray quits.
+/// The process has no console and no window, so nothing else would ever stop it.
+fn open_web_ui() -> Result<Option<Child>> {
     let user_config = UserConfig::load();
     let host = user_config.web.host.trim();
     let host = if host.is_empty() { "127.0.0.1" } else { host };
@@ -635,7 +683,8 @@ fn open_web_ui() -> Result<()> {
         ) {
             TrayWebReuse::ReuseExisting => {
                 info!("Reusing running filefind web dashboard at {url}");
-                return open_url_in_browser(&url);
+                open_url_in_browser(&url)?;
+                return Ok(None);
             }
             TrayWebReuse::Refuse(reason) => bail!("{reason}"),
             TrayWebReuse::SpawnNew => {}
@@ -663,10 +712,22 @@ fn open_web_ui() -> Result<()> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 
-    command
+    let web_process = command
         .spawn()
         .with_context(|| format!("Failed to spawn {} web", cli_path.display()))?;
-    Ok(())
+    Ok(Some(web_process))
+}
+
+/// Stop a `filefind web` process the tray started and wait until it is gone.
+///
+/// A process that already exited is only reaped.
+fn stop_web_process(web_process: &mut Child) {
+    if let Err(error) = web_process.kill() {
+        warn!("Failed to stop the filefind web process: {error}");
+    }
+    if let Err(error) = web_process.wait() {
+        warn!("Failed to wait for the filefind web process: {error}");
+    }
 }
 
 /// Format an `http://host:port` URL, bracketing IPv6 literals.
@@ -801,15 +862,28 @@ fn open_url_in_browser(url: &str) -> Result<()> {
         Ok(())
     }
 
+    // The shell opens the URL itself.
+    // Going through `cmd` would flash a console window, since the tray has none, and would read "&" as its own.
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to open browser for {url}"))?;
+        let verb = to_wide(OsStr::new("open"));
+        let target = to_wide(OsStr::new(url));
+        // SAFETY: `ShellExecuteW` is a standard Windows API call.
+        // Both strings are null-terminated UTF-16 buffers that outlive the call, and the unused ones are null.
+        #[expect(unsafe_code, reason = "opening a URL through the Win32 shell API")]
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as usize) <= SHELL_EXECUTE_ERROR_LIMIT {
+            bail!("Failed to open browser for {url}: ShellExecuteW failed with code {result:?}");
+        }
         Ok(())
     }
 
@@ -833,11 +907,6 @@ fn open_url_in_browser(url: &str) -> Result<()> {
 /// The daemon is started with `filefindd start` so it spawns detached without a console window.
 #[cfg(windows)]
 fn start_daemon() -> Result<()> {
-    /// Encode an `OsStr` as a null-terminated UTF-16 vector for Windows API calls.
-    fn to_wide(text: &OsStr) -> Vec<u16> {
-        text.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
     let current_exe = std::env::current_exe().context("Failed to get current executable path")?;
     let exe_path = resolve_daemon_executable(Some(&current_exe));
 
@@ -859,11 +928,17 @@ fn start_daemon() -> Result<()> {
         )
     };
 
-    if (result as usize) <= 32 {
+    if (result as usize) <= SHELL_EXECUTE_ERROR_LIMIT {
         anyhow::bail!("ShellExecuteW failed with code {result:?}, UAC prompt may have been declined");
     }
 
     Ok(())
+}
+
+/// Encode an `OsStr` as a null-terminated UTF-16 vector for Windows API calls.
+#[cfg(windows)]
+fn to_wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Start the daemon process on Unix using the sibling `filefindd` binary when present.
@@ -1328,5 +1403,85 @@ mod test_web_launcher {
         // Closed port and ephemeral port 0 return NotRunning.
         assert_eq!(probe_web_health("127.0.0.1", valid_port), TrayWebProbe::NotRunning);
         assert_eq!(probe_web_health("127.0.0.1", 0), TrayWebProbe::NotRunning);
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_windows_process_control {
+    use super::*;
+
+    /// Start a console program without a window that runs for about a minute unless it is stopped.
+    fn spawn_long_running_process() -> Child {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn stops_a_running_web_process_and_reaps_it() {
+        let mut web_process = spawn_long_running_process();
+        assert!(
+            web_process.try_wait().unwrap().is_none(),
+            "the process should be running"
+        );
+        let start = Instant::now();
+
+        stop_web_process(&mut web_process);
+
+        assert!(web_process.try_wait().unwrap().is_some(), "the process should be gone");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stopping_a_process_that_already_exited_only_reaps_it() {
+        let mut web_process = Command::new("cmd")
+            .args(["/C", "exit", "3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let status = web_process.wait().unwrap();
+
+        stop_web_process(&mut web_process);
+
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(web_process.try_wait().unwrap(), Some(status));
+    }
+
+    #[test]
+    fn the_worker_stops_within_the_wait_when_asked_to_shut_down() {
+        let (command_sender, command_receiver) = mpsc::channel::<WorkerCommand>();
+        let (_status_sender, status_receiver) = mpsc::channel::<DaemonStatus>();
+        let thread = std::thread::spawn(move || {
+            let mut web_process = spawn_long_running_process();
+            while !matches!(
+                command_receiver.recv(),
+                Ok(WorkerCommand::Shutdown) | Err(mpsc::RecvError)
+            ) {}
+            stop_web_process(&mut web_process);
+        });
+        let worker = IpcWorkerHandle {
+            command_sender,
+            status_receiver,
+            thread,
+        };
+
+        worker.shut_down();
+
+        assert!(worker.thread.is_finished(), "shutting down should wait for the worker");
+    }
+
+    #[test]
+    fn wide_strings_end_with_a_single_nul() {
+        assert_eq!(to_wide(OsStr::new("open")), [111, 112, 101, 110, 0]);
+        assert_eq!(to_wide(OsStr::new("")), [0]);
     }
 }
