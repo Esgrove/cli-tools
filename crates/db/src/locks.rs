@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cli_tools_common::without_verbatim_prefix;
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -729,7 +730,7 @@ fn normalize_lock_path_with_cwd(path: &Path, current_dir: Option<&Path>) -> Stri
     loop {
         let candidate = components.as_path();
         if !candidate.as_os_str().is_empty()
-            && let Ok(canonical) = dunce::canonicalize(candidate)
+            && let Ok(canonical) = canonicalize_for_lock_key(candidate)
         {
             canonical_base = Some(canonical);
             break;
@@ -753,7 +754,7 @@ fn normalize_lock_path_with_cwd(path: &Path, current_dir: Option<&Path>) -> Stri
             }
             Component::Normal(name) => {
                 normalized.push(name);
-                if saw_parent_dir && let Ok(re_canonicalized) = dunce::canonicalize(&normalized) {
+                if saw_parent_dir && let Ok(re_canonicalized) = canonicalize_for_lock_key(&normalized) {
                     normalized = re_canonicalized;
                 }
             }
@@ -761,6 +762,15 @@ fn normalize_lock_path_with_cwd(path: &Path, current_dir: Option<&Path>) -> Stri
     }
 
     encode_lock_key(&normalized)
+}
+
+/// Canonicalize `path` into the plain form that lock keys are built from.
+///
+/// On Windows a canonical path of 260 characters or more keeps its `\\?\` prefix.
+/// A missing path is built from a shorter existing ancestor and has no prefix,
+/// so the prefix is removed to give a path the same key before and after it exists.
+fn canonicalize_for_lock_key(path: &Path) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path).map(|canonical| without_verbatim_prefix(&canonical))
 }
 
 /// Pop one lexical path segment for `..` without crossing a filesystem root or collapsing leading `..`.
@@ -1184,10 +1194,24 @@ fn unix_now_secs() -> i64 {
 
 /// Best-effort local host name without adding extra crate dependencies.
 fn current_hostname() -> String {
-    env::var("HOSTNAME")
-        .or_else(|_| env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|name| !name.trim().is_empty())
+    hostname_from(|name| env::var(name).ok())
+}
+
+/// Pick the host name from the environment variables that `lookup` reads.
+///
+/// Windows sets `COMPUTERNAME` for every process, while `HOSTNAME` exists only in shells such as Git Bash.
+/// Reading `COMPUTERNAME` first there gives a tool the same owner host from every shell,
+/// which the stale lock check relies on to recognize the locks of this machine.
+fn hostname_from(lookup: impl Fn(&str) -> Option<String>) -> String {
+    let variables: [&str; 2] = if cfg!(windows) {
+        ["COMPUTERNAME", "HOSTNAME"]
+    } else {
+        ["HOSTNAME", "COMPUTERNAME"]
+    };
+    variables
+        .into_iter()
+        .filter_map(lookup)
+        .find(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "localhost".to_string())
 }
 
@@ -2130,5 +2154,131 @@ mod test_lease_timing_after_writer_wait {
         assert!(formatted.contains("workstation"));
         assert!(formatted.contains("/media/movie.mkv"));
         assert!(formatted.contains("/tmp/cli-tools.db"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_windows_lock_keys {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Windows keeps the verbatim form of a canonical path from this length on.
+    const LEGACY_PATH_LIMIT: usize = 260;
+
+    /// A file path under `root` that is longer than the legacy limit, with no single name over 255 characters.
+    fn long_file_path(root: &Path) -> PathBuf {
+        let mut directory = root.to_path_buf();
+        while directory.as_os_str().len() <= LEGACY_PATH_LIMIT {
+            directory.push("a_directory_name_that_makes_the_path_long");
+        }
+        directory.join("file.bin")
+    }
+
+    #[test]
+    fn a_long_path_has_the_same_key_before_and_after_it_exists() {
+        let temp = TempDir::new().unwrap();
+        let file = long_file_path(temp.path());
+        let key_while_missing = normalize_lock_path(&file);
+
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let key_with_parent = normalize_lock_path(&file);
+        fs::write(&file, b"data").unwrap();
+        let key_when_present = normalize_lock_path(&file);
+
+        assert_eq!(key_with_parent, key_while_missing);
+        assert_eq!(key_when_present, key_while_missing);
+        assert!(!key_when_present.starts_with(r"\\?\"), "{key_when_present}");
+    }
+
+    #[test]
+    fn a_verbatim_path_has_the_key_of_its_plain_form() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("file.bin");
+        fs::write(&file, b"data").unwrap();
+        let missing = temp.path().join("missing").join("file.bin");
+
+        assert_eq!(
+            normalize_lock_path(&cli_tools_common::with_verbatim_prefix(&file)),
+            normalize_lock_path(&file)
+        );
+        assert_eq!(
+            normalize_lock_path(&cli_tools_common::with_verbatim_prefix(&missing)),
+            normalize_lock_path(&missing)
+        );
+    }
+
+    #[test]
+    fn a_lock_on_a_long_path_excludes_a_second_acquire_made_before_and_after_the_file_exists() {
+        let temp = TempDir::new().unwrap();
+        let database_path = temp.path().join("cli-tools.redb");
+        let first_owner = ActiveLockStore::open_at(database_path.clone(), "vconvert").unwrap();
+        let second_owner = ActiveLockStore::open_at(database_path, "vres").unwrap();
+        let file = long_file_path(temp.path());
+
+        let AcquireOutcome::Acquired(guard) = first_owner.try_acquire(std::slice::from_ref(&file), "first").unwrap()
+        else {
+            panic!("the first acquire should succeed");
+        };
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"data").unwrap();
+
+        let second = second_owner.try_acquire(std::slice::from_ref(&file), "second").unwrap();
+
+        assert!(
+            matches!(second, AcquireOutcome::AlreadyLocked(_)),
+            "the file was created while it was locked, and the lock must still hold"
+        );
+        drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod test_hostname {
+    use super::*;
+
+    /// Look `name` up in a fixed list of environment variables.
+    fn lookup_in(variables: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    #[test]
+    fn prefers_the_variable_the_platform_always_sets() {
+        let hostname = hostname_from(lookup_in(&[("HOSTNAME", "shell-name"), ("COMPUTERNAME", "MACHINE")]));
+
+        let expected = if cfg!(windows) { "MACHINE" } else { "shell-name" };
+        assert_eq!(hostname, expected);
+    }
+
+    #[test]
+    fn falls_back_to_the_other_variable_and_then_to_localhost() {
+        assert_eq!(hostname_from(lookup_in(&[("HOSTNAME", "shell-name")])), "shell-name");
+        assert_eq!(hostname_from(lookup_in(&[("COMPUTERNAME", "MACHINE")])), "MACHINE");
+        assert_eq!(
+            hostname_from(lookup_in(&[("HOSTNAME", "  "), ("COMPUTERNAME", "")])),
+            "localhost"
+        );
+        assert_eq!(hostname_from(lookup_in(&[])), "localhost");
+    }
+
+    #[test]
+    fn skips_a_blank_preferred_variable() {
+        let hostname = hostname_from(lookup_in(&[("HOSTNAME", " "), ("COMPUTERNAME", " ")]));
+        assert_eq!(hostname, "localhost");
+
+        let preferred_blank = if cfg!(windows) {
+            lookup_in(&[("COMPUTERNAME", ""), ("HOSTNAME", "shell-name")])
+        } else {
+            lookup_in(&[("HOSTNAME", ""), ("COMPUTERNAME", "shell-name")])
+        };
+        assert_eq!(hostname_from(preferred_blank), "shell-name");
     }
 }
