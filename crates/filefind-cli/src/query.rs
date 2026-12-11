@@ -555,3 +555,116 @@ mod test_query_backend_ipc {
         handle.join().unwrap();
     }
 }
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_query_backend_named_pipe {
+    use std::time::Duration;
+
+    use filefind_common::config::OutputFormat;
+    use filefind_common::test_support::PipeDaemon;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+    use filefind_common::{DaemonCommand, DaemonResponse, IndexScope, MemoryIndex, VolumeStatsEntry};
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::SortBy;
+    use crate::hyperlink::Hyperlinker;
+    use crate::test_utils::make_file;
+
+    fn search_config(patterns: &[&str]) -> CliConfig {
+        CliConfig {
+            command: None,
+            patterns: patterns.iter().map(ToString::to_string).collect(),
+            match_all: false,
+            regex: false,
+            case_sensitive: false,
+            drives: Vec::new(),
+            files_only: false,
+            directories_only: false,
+            files_per_dir: 20,
+            max_results: 0,
+            color: false,
+            output_format: OutputFormat::Grouped,
+            sort_by: SortBy::Name,
+            verbose: false,
+            database_path: PathBuf::new(),
+            path_mappings: HashMap::new(),
+            index_scope: IndexScope::default(),
+            move_to: None,
+            force_overwrite: false,
+            hyperlinks: Hyperlinker::disabled(),
+        }
+    }
+
+    /// An in-memory index with one volume and three files, two of which share a stem.
+    fn seeded_memory_index() -> MemoryIndex {
+        let mut memory_index = MemoryIndex::new();
+        let volume = IndexedVolume {
+            id: Some(7),
+            ..IndexedVolume::new("IPC-VOL".into(), "C:".into(), VolumeType::Ntfs)
+        };
+        memory_index.set_volumes(vec![volume]);
+        memory_index.upsert_files(&[
+            FileEntry {
+                volume_id: 7,
+                ..make_file("invoice.pdf", r"C:\docs\invoice.pdf", 300)
+            },
+            FileEntry {
+                volume_id: 7,
+                ..make_file("invoice.txt", r"C:\docs\invoice.txt", 120)
+            },
+            FileEntry {
+                volume_id: 7,
+                ..make_file("notes.md", r"C:\docs\notes.md", 80)
+            },
+        ]);
+        memory_index
+    }
+
+    #[test]
+    fn dispatches_queries_over_the_named_pipe_without_opening_the_database() {
+        let temp = tempdir().unwrap();
+        let memory_index = seeded_memory_index();
+        let daemon = PipeDaemon::start(move |command| match command {
+            DaemonCommand::GetIndexStats => DaemonResponse::IndexStats(memory_index.get_stats()),
+            DaemonCommand::GetVolumes => DaemonResponse::Volumes(memory_index.get_all_volumes()),
+            DaemonCommand::GetVolumeStats { volume_id: None } => DaemonResponse::VolumeStats(
+                memory_index
+                    .get_all_volume_stats()
+                    .into_iter()
+                    .map(|(volume_id, stats)| VolumeStatsEntry { volume_id, stats })
+                    .collect(),
+            ),
+            DaemonCommand::FindDuplicates(query) => {
+                DaemonResponse::DuplicateGroups(memory_index.execute_duplicates(&query))
+            }
+            DaemonCommand::Search(query) => match memory_index.execute_search(&query) {
+                Ok(results) => DaemonResponse::SearchResults(results),
+                Err(error) => DaemonResponse::Error(error.to_string()),
+            },
+            _ => DaemonResponse::Error("Unexpected command".to_string()),
+        });
+
+        let client = IpcClient::with_timeout(Duration::from_secs(2)).with_pipe_path(daemon.pipe_path().to_path_buf());
+        // The database file does not exist, so every answer below came over the pipe.
+        let backend = QueryBackend::with_ipc_client(client, temp.path().join("does-not-exist.redb"));
+
+        let stats = backend.get_stats().unwrap();
+        assert_eq!(stats.volume_count, 1);
+        assert_eq!(stats.total_files, 3);
+        assert_eq!(stats.total_size, 500);
+
+        let (volumes, volume_stats) = backend.get_volumes_with_stats().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volume_stats.get(&7).unwrap().file_count, 3);
+
+        let duplicates = backend.find_duplicates(&[], |_, _| {}).unwrap();
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates[0].0, "invoice");
+        assert_eq!(duplicates[0].1.len(), 2);
+
+        let results = backend.search(&search_config(&["invoice"])).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+}
