@@ -198,7 +198,7 @@ async function runSmoke(serverUrl: string): Promise<void> {
 
       // 1. Overview loads with KPIs, volumes table, and SVG charts.
       await cdp.waitFor(
-        `document.querySelectorAll('#overview-kpis .kpi').length === 4 && document.querySelectorAll('#overview-volumes-table tbody tr').length >= 1`,
+        `document.querySelectorAll('#overview-kpis .kpi-tile').length === 4 && document.querySelectorAll('#overview-volumes-table tbody tr').length >= 1`,
         "Overview KPIs and volumes rendered",
       );
 

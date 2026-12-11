@@ -162,7 +162,6 @@ describe("template and controller DOM selector contract", () => {
       }
     }
 
-    expect(emittedAttrs.has("data-volume-id")).toBe(true);
     expect(emittedAttrs.has("data-category")).toBe(true);
     expect(emittedAttrs.has("data-extension")).toBe(true);
 
@@ -170,7 +169,6 @@ describe("template and controller DOM selector contract", () => {
     expect(overviewSource.includes("[data-key]")).toBe(false);
     expect(metricsSource.includes("[data-key]")).toBe(false);
     expect(overviewSource.includes("[data-category]")).toBe(true);
-    expect(overviewSource.includes("[data-volume-id]")).toBe(true);
     expect(metricsSource.includes("[data-category]")).toBe(true);
     expect(metricsSource.includes("[data-extension]")).toBe(true);
   });

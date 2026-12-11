@@ -30,6 +30,7 @@ export async function apiGet<TResponse>(url: string, signal?: AbortSignal): Prom
   const response = await fetch(url, {
     method: "GET",
     headers: { Accept: "application/json" },
+    cache: "no-store",
     signal,
   });
   return parseJsonResponse<TResponse>(response);

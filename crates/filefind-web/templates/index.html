@@ -16,14 +16,17 @@
 </head>
 <body>
   <header class="app-bar">
-    <div class="app-bar-group">
-      <div class="brand">
+    <div class="app-bar-group app-bar-start">
+      <span class="brand-title">Filefind</span>
+      <span class="status-pill" id="daemon-state-pill" title="Daemon connection and status">
         <span class="pulse-dot is-muted" id="daemon-pulse-dot" aria-hidden="true"></span>
-        <span class="brand-title">FILEFIND</span>
-      </div>
-      <span class="pill" id="daemon-state-pill" title="Daemon connection and status">Connecting…</span>
-      <span class="pill" id="header-files-pill">0 files</span>
-      <span class="pill" id="header-size-pill">0 B</span>
+        <span id="daemon-state-text">Connecting…</span>
+      </span>
+      <span class="header-stats">
+        <span id="header-files-pill">0 files</span>
+        <span class="header-stat-sep" aria-hidden="true">·</span>
+        <span id="header-size-pill">0 B</span>
+      </span>
       <span class="pill pill-accent hidden" id="header-pending-pill">0 queued</span>
     </div>
 
@@ -34,11 +37,20 @@
       <button type="button" class="tab-btn" data-tab="metrics">Filetypes &amp; Metrics</button>
     </nav>
 
-    <div class="app-bar-group">
-      <button type="button" class="btn" id="btn-refresh" title="Refresh index data">Refresh</button>
-      <button type="button" class="btn hidden" id="btn-rescan" title="Trigger daemon rescan">Rescan</button>
+    <div class="app-bar-group app-bar-end">
+      <button type="button" class="btn" id="btn-refresh" title="Reload the index from the database">Refresh</button>
+      <button type="button" class="btn hidden" id="btn-rescan" title="Trigger a daemon rescan">Rescan</button>
       <button type="button" class="btn hidden" id="btn-pause-resume" title="Pause or resume daemon indexing">Pause</button>
-      <button type="button" class="btn" id="btn-theme" data-theme-toggle>Theme</button>
+      <div class="theme-switch" role="radiogroup" aria-label="Color theme">
+        <label class="theme-option" title="Dark theme">
+          <input type="radio" name="theme" value="dark" aria-label="Dark theme">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        </label>
+        <label class="theme-option" title="Light theme">
+          <input type="radio" name="theme" value="light" aria-label="Light theme">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </label>
+      </div>
     </div>
   </header>
 
@@ -47,82 +59,84 @@
     <section class="view-section" id="view-overview" data-view="overview">
       <div class="kpi-grid" id="overview-kpis" aria-label="Index KPIs"></div>
 
-      <div class="grid-2">
-        <section class="panel" data-chart-root>
-          <div class="panel-head">
-            <h2 class="panel-title">Indexed Volumes</h2>
-            <span class="chart-readout" id="volume-chart-readout" data-chart-readout data-default-readout="Hover a volume bar or click to explore">Hover a volume bar or click to explore</span>
-          </div>
-          <div id="overview-volume-chart" class="chart-host"></div>
-          <div class="table-wrap" style="margin-top:0.75rem">
-            <table class="data-table" id="overview-volumes-table">
-              <thead>
-                <tr>
-                  <th>Volume</th>
-                  <th>Root</th>
-                  <th>Type</th>
-                  <th>Status</th>
-                  <th class="num">Files</th>
-                  <th class="num">Dirs</th>
-                  <th class="num">Size</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </section>
+      <div class="split-layout">
+        <div class="split-main">
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Indexed Volumes</h2>
+              <span class="chart-readout">Click a volume to explore</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="overview-volumes-table">
+                <thead>
+                  <tr>
+                    <th>Volume</th>
+                    <th>Type</th>
+                    <th>Status</th>
+                    <th class="num">Files</th>
+                    <th class="num">Dirs</th>
+                    <th class="num">Size</th>
+                    <th class="col-share">Share</th>
+                    <th class="col-actions"></th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
 
-        <section class="panel" data-chart-root>
-          <div class="panel-head">
-            <h2 class="panel-title">Storage by Category</h2>
-            <span class="chart-readout" id="category-chart-readout" data-chart-readout data-default-readout="Click any slice to filter in Search">Click any slice to filter in Search</span>
-          </div>
-          <div id="overview-category-chart" class="chart-host"></div>
-          <div class="category-legend" id="overview-category-legend"></div>
-        </section>
-      </div>
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Top Directories by Size</h2>
+              <span class="chart-readout">Click a directory to explore</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="overview-top-dirs-table">
+                <thead>
+                  <tr>
+                    <th>Directory</th>
+                    <th class="num">Files</th>
+                    <th class="num">Size</th>
+                    <th class="col-share">Share</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
 
-      <div class="grid-2">
-        <section class="panel">
-          <div class="panel-head">
-            <h2 class="panel-title">Daemon &amp; Index Health</h2>
-            <span class="chart-readout" id="health-source-badge">Loading…</span>
-          </div>
-          <dl class="health-grid" id="overview-health-grid"></dl>
-          <div class="health-actions" id="overview-daemon-actions">
-            <button type="button" class="btn" id="btn-health-rescan">Trigger Rescan</button>
-            <button type="button" class="btn" id="btn-health-prune">Prune Offline</button>
-            <button type="button" class="btn" id="btn-health-refresh">Reload Index</button>
-          </div>
-        </section>
+        <div class="split-side">
+          <section class="panel" data-chart-root>
+            <div class="panel-head">
+              <h2 class="panel-title">Storage by Category</h2>
+              <span class="chart-readout" id="category-chart-readout" data-chart-readout data-default-readout="Click a category to search">Click a category to search</span>
+            </div>
+            <div id="overview-category-chart" class="chart-host chart-host-donut"></div>
+            <div class="category-list" id="overview-category-legend"></div>
+          </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2 class="panel-title">Top Directories by Size</h2>
-            <span class="chart-readout">Click any directory to browse</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table" id="overview-top-dirs-table">
-              <thead>
-                <tr>
-                  <th>Directory</th>
-                  <th class="num">Files</th>
-                  <th class="num">Total Size</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </section>
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Daemon &amp; Index Health</h2>
+              <span class="chart-readout" id="health-source-badge">Loading…</span>
+            </div>
+            <dl class="health-list" id="overview-health-grid"></dl>
+            <div class="health-actions" id="overview-daemon-actions">
+              <button type="button" class="btn" id="btn-health-rescan">Trigger Rescan</button>
+              <button type="button" class="btn" id="btn-health-prune">Prune Offline</button>
+              <button type="button" class="btn" id="btn-health-refresh">Reload Index</button>
+            </div>
+          </section>
+        </div>
       </div>
     </section>
 
     <!-- Search View -->
     <section class="view-section hidden" id="view-search" data-view="search">
-      <section class="panel">
+      <section class="panel panel-fill">
         <div class="panel-head">
-          <h2 class="panel-title">Instant Index Search</h2>
+          <h2 class="panel-title">Search</h2>
           <span class="chart-readout" id="search-status-readout">Press / to focus search</span>
         </div>
 
@@ -166,13 +180,13 @@
           </div>
 
           <div class="search-secondary-row">
-            <input type="text" id="search-extensions" class="input-control" placeholder="Extensions (e.g. mkv,mp4)" aria-label="Extensions">
-            <input type="text" id="search-path-prefix" class="input-control" placeholder="Path prefix (e.g. D:\Media)" aria-label="Path prefix">
+            <input type="text" id="search-extensions" class="input-control input-medium" placeholder="Extensions (mkv,mp4)" aria-label="Extensions">
+            <input type="text" id="search-path-prefix" class="input-control input-grow" placeholder="Path prefix (D:\Media)" aria-label="Path prefix">
             <input type="text" id="search-min-size" class="input-control input-narrow" placeholder="Min size (10MB)" aria-label="Minimum size">
             <input type="text" id="search-max-size" class="input-control input-narrow" placeholder="Max size (5GB)" aria-label="Maximum size">
             <label class="checkbox-label"><input type="checkbox" id="search-or"> OR terms</label>
-            <label class="checkbox-label"><input type="checkbox" id="search-case"> Case</label>
-            <label class="checkbox-label"><input type="checkbox" id="search-dots" checked> Dot/space</label>
+            <label class="checkbox-label"><input type="checkbox" id="search-case"> Case sensitive</label>
+            <label class="checkbox-label"><input type="checkbox" id="search-dots" checked> Dot = space</label>
             <button type="button" class="btn" id="btn-search-reset">Reset</button>
           </div>
         </form>
@@ -185,16 +199,17 @@
           <button type="button" class="btn" id="btn-bulk-clear">Clear</button>
         </div>
 
-        <div class="table-wrap" style="margin-top:0.75rem">
+        <div class="table-wrap table-spaced">
           <table class="data-table" id="search-results-table">
             <thead>
               <tr>
                 <th class="col-check"><input type="checkbox" id="search-select-all" aria-label="Select all rows on page"></th>
                 <th class="sortable" data-sort="name">Name</th>
+                <th class="col-type">Type</th>
                 <th class="sortable" data-sort="path">Path</th>
                 <th class="sortable num" data-sort="size">Size</th>
                 <th class="sortable num" data-sort="modified">Modified</th>
-                <th>Actions</th>
+                <th class="col-actions"></th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -213,12 +228,9 @@
 
     <!-- Directory Explorer View -->
     <section class="view-section hidden" id="view-explorer" data-view="explorer">
-      <section class="panel">
+      <section class="panel panel-fill">
         <div class="panel-head">
-          <div class="explorer-head-left">
-            <h2 class="panel-title">Directory Size Explorer</h2>
-            <nav class="breadcrumbs" id="explorer-breadcrumbs" aria-label="Directory path"></nav>
-          </div>
+          <h2 class="panel-title">Directory Explorer</h2>
           <div class="explorer-controls">
             <select id="explorer-volume" class="input-control" aria-label="Explorer volume">
               <option value="">All volumes</option>
@@ -232,9 +244,10 @@
           </div>
         </div>
 
-        <div class="explorer-summary" id="explorer-summary"></div>
+        <nav class="breadcrumbs" id="explorer-breadcrumbs" aria-label="Directory path"></nav>
+        <div class="stat-chips" id="explorer-summary"></div>
 
-        <div class="table-wrap" style="margin-top:0.75rem">
+        <div class="table-wrap table-spaced">
           <table class="data-table" id="explorer-table">
             <thead>
               <tr>
@@ -243,7 +256,7 @@
                 <th class="num">Size</th>
                 <th class="col-share">Share</th>
                 <th class="num">Modified</th>
-                <th>Actions</th>
+                <th class="col-actions"></th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -256,7 +269,7 @@
     <section class="view-section hidden" id="view-metrics" data-view="metrics">
       <div class="metrics-toolbar">
         <div class="app-bar-group">
-          <label for="metrics-volume" class="toolbar-label">Scope:</label>
+          <label for="metrics-volume" class="toolbar-label">Scope</label>
           <select id="metrics-volume" class="input-control" aria-label="Metrics volume scope">
             <option value="">All volumes</option>
           </select>
@@ -272,7 +285,7 @@
         <section class="panel" data-chart-root>
           <div class="panel-head">
             <h2 class="panel-title">Top Extensions</h2>
-            <span class="chart-readout" id="ext-chart-readout" data-chart-readout data-default-readout="Click any bar to filter in Search">Click any bar to filter in Search</span>
+            <span class="chart-readout" id="ext-chart-readout" data-chart-readout data-default-readout="Click a bar to search">Click a bar to search</span>
           </div>
           <div id="metrics-extensions-chart" class="chart-host"></div>
         </section>
@@ -280,10 +293,10 @@
         <section class="panel" data-chart-root>
           <div class="panel-head">
             <h2 class="panel-title">Category Breakdown</h2>
-            <span class="chart-readout" id="metrics-cat-readout" data-chart-readout data-default-readout="Click any slice or row to filter in Search">Click any slice or row to filter in Search</span>
+            <span class="chart-readout" id="metrics-cat-readout" data-chart-readout data-default-readout="Click a slice or row to search">Click a slice or row to search</span>
           </div>
-          <div id="metrics-category-donut" class="chart-host"></div>
-          <div class="table-wrap" style="margin-top:0.75rem">
+          <div id="metrics-category-donut" class="chart-host chart-host-donut"></div>
+          <div class="table-wrap table-spaced">
             <table class="data-table" id="metrics-categories-table">
               <thead>
                 <tr>
@@ -299,21 +312,21 @@
         </section>
       </div>
 
-      <div class="grid-2">
+      <div class="grid-2 grid-wide-start">
         <section class="panel" data-chart-root>
           <div class="panel-head">
             <h2 class="panel-title">File Size Distribution</h2>
-            <span class="chart-readout" id="size-hist-readout" data-chart-readout data-default-readout="Hover a bucket for counts &amp; bytes">Hover a bucket for counts &amp; bytes</span>
+            <span class="chart-readout" id="size-hist-readout" data-chart-readout data-default-readout="Hover a bucket for details">Hover a bucket for details</span>
           </div>
-          <div id="metrics-size-chart" class="chart-host"></div>
+          <div id="metrics-size-chart" class="chart-host chart-host-histogram"></div>
         </section>
 
         <section class="panel" data-chart-root>
           <div class="panel-head">
             <h2 class="panel-title">Modification Age Distribution</h2>
-            <span class="chart-readout" id="age-hist-readout" data-chart-readout data-default-readout="Hover a bucket for counts &amp; bytes">Hover a bucket for counts &amp; bytes</span>
+            <span class="chart-readout" id="age-hist-readout" data-chart-readout data-default-readout="Hover a bucket for details">Hover a bucket for details</span>
           </div>
-          <div id="metrics-age-chart" class="chart-host"></div>
+          <div id="metrics-age-chart" class="chart-host chart-host-histogram"></div>
         </section>
       </div>
 
@@ -328,9 +341,8 @@
               <thead>
                 <tr>
                   <th>File</th>
-                  <th>Path</th>
                   <th class="num">Size</th>
-                  <th>Actions</th>
+                  <th class="col-actions"></th>
                 </tr>
               </thead>
               <tbody></tbody>
@@ -350,7 +362,7 @@
                   <th>Stem</th>
                   <th class="num">Copies</th>
                   <th class="num">Reclaimable</th>
-                  <th>Actions</th>
+                  <th class="col-actions"></th>
                 </tr>
               </thead>
               <tbody></tbody>
@@ -368,12 +380,12 @@
     <form class="modal-dialog" id="action-modal-form">
       <div class="modal-head">
         <h3 class="panel-title" id="modal-title">Confirm Action</h3>
-        <button type="button" class="btn" id="modal-close">Close</button>
+        <button type="button" class="btn btn-ghost" id="modal-close">Close</button>
       </div>
       <div class="modal-body" id="modal-body"></div>
       <div class="modal-actions">
         <button type="button" class="btn" id="modal-cancel">Cancel</button>
-        <button type="submit" class="btn" id="modal-confirm">Confirm</button>
+        <button type="submit" class="btn btn-primary" id="modal-confirm">Confirm</button>
       </div>
     </form>
   </div>

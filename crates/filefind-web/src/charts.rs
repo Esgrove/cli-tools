@@ -10,65 +10,17 @@ use cli_tools_web::charts::{
 };
 use filefind_common::{CategoryBreakdown, ExtensionBreakdown, HistogramBucket};
 
-use crate::source::VolumeOverviewRow;
+/// Width of one histogram column in the SVG viewBox, wide enough for a compact bucket label.
+const HISTOGRAM_COLUMN_WIDTH: f64 = 72.0;
 
-/// Render a horizontal bar chart showing indexed bytes per volume.
-#[must_use]
-pub fn render_volume_breakdown_svg(volumes: &[VolumeOverviewRow]) -> String {
-    let mut rows: Vec<(String, f64, String, String, String, String)> = Vec::with_capacity(volumes.len());
-    for volume in volumes {
-        let size_label = format_size(volume.total_size);
-        let title = match volume.label.as_deref() {
-            Some(label) if !label.is_empty() => format!("{label} ({})", volume.mount_point),
-            _ => volume.mount_point.clone(),
-        };
-        let readout = format!(
-            "{title} · {size_label} · {} files · {} dirs",
-            format_count(volume.file_count),
-            format_count(volume.directory_count)
-        );
-        let tooltip = format!(
-            "{title}\n{size_label}\n{} files · {} directories\n{}",
-            format_count(volume.file_count),
-            format_count(volume.directory_count),
-            if volume.is_online { "Online" } else { "Offline" }
-        );
-        rows.push((
-            title,
-            volume.total_size as f64,
-            size_label,
-            readout,
-            tooltip,
-            volume.id.to_string(),
-        ));
-    }
+/// Narrowest histogram viewBox, so charts with few buckets keep readable bars.
+const HISTOGRAM_MIN_WIDTH: f64 = 560.0;
 
-    let items: Vec<HorizontalBarItem<'_>> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| HorizontalBarItem {
-            label: &row.0,
-            value: row.1,
-            fill: series_color_at(index),
-            right_text: &row.2,
-            readout: &row.3,
-            tooltip: &row.4,
-            data_attribute: Some(("data-volume-id", &row.5)),
-        })
-        .collect();
+/// Left padding of the histogram viewBox reserved for the Y-axis tick labels.
+const HISTOGRAM_PAD_LEFT: f64 = 64.0;
 
-    render_horizontal_bar_chart_svg(
-        &items,
-        &HorizontalBarOptions {
-            width: 720.0,
-            row_height: 26.0,
-            label_width: 240.0,
-            value_width: 110.0,
-            max_label_chars: 32,
-            empty_message: "No volumes indexed yet.",
-        },
-    )
-}
+/// Right padding of the histogram viewBox.
+const HISTOGRAM_PAD_RIGHT: f64 = 16.0;
 
 /// Render a donut chart summarizing bytes by file category.
 #[must_use]
@@ -205,24 +157,31 @@ pub fn render_histogram_svg(buckets: &[HistogramBucket], by_bytes: bool, data_at
 
     let items: Vec<VerticalBarItem<'_>> = prepared
         .iter()
-        .enumerate()
-        .map(|(index, row)| VerticalBarItem {
+        .map(|row| VerticalBarItem {
             label: &row.0,
             value: row.1,
-            fill: series_color_at(index % 4),
+            fill: series_color_at(0),
             readout: &row.2,
             tooltip: &row.3,
             data_attribute: Some((data_attr_name, &row.4)),
         })
         .collect();
 
+    let column_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    let width = f64::mul_add(
+        f64::from(column_count),
+        HISTOGRAM_COLUMN_WIDTH,
+        HISTOGRAM_PAD_LEFT + HISTOGRAM_PAD_RIGHT,
+    )
+    .max(HISTOGRAM_MIN_WIDTH);
+
     render_vertical_bar_chart_svg(
         &items,
         &VerticalBarOptions {
-            width: 560.0,
-            height: 224.0,
-            pad_left: 64.0,
-            pad_right: 16.0,
+            width,
+            height: 240.0,
+            pad_left: HISTOGRAM_PAD_LEFT,
+            pad_right: HISTOGRAM_PAD_RIGHT,
             pad_top: 16.0,
             pad_bottom: 34.0,
             bar_width_ratio: 0.62,
@@ -291,22 +250,7 @@ mod test_charts {
     use super::*;
 
     #[test]
-    fn renders_non_empty_svg_for_volumes_categories_extensions_and_histograms() {
-        let volumes = vec![VolumeOverviewRow {
-            id: 1,
-            mount_point: "C:\\".to_string(),
-            label: Some("System".to_string()),
-            volume_type: "ntfs".to_string(),
-            is_online: true,
-            file_count: 100,
-            directory_count: 10,
-            total_size: 5_000_000,
-            share_bps: 10_000,
-        }];
-        let vol_svg = render_volume_breakdown_svg(&volumes);
-        assert!(vol_svg.starts_with("<svg"));
-        assert!(vol_svg.contains(r#"data-volume-id="1""#));
-
+    fn renders_non_empty_svg_for_categories_extensions_and_histograms() {
         let categories = vec![CategoryBreakdown {
             category: "video".to_string(),
             label: "Video".to_string(),
