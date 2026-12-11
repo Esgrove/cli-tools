@@ -2078,10 +2078,8 @@ mod tests {
     #[test]
     fn test_should_clean_scan_empty_db() {
         let config = Config::default();
-        let db_path = tempdir()
-            .expect("Failed to create temp directory")
-            .path()
-            .join("test.db");
+        let temp = tempdir().expect("Failed to create temp directory");
+        let db_path = temp.path().join("test.db");
         let database = Database::open(&db_path).expect("Failed to open database");
 
         let result = should_clean_scan(&database, &config).expect("should_clean_scan failed");
