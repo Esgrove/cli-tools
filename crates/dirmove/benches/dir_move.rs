@@ -26,9 +26,7 @@ use cli_tools_dirmove::{
     PrefixGrouper, PrefixIndex, Roots, ScanOptions,
 };
 
-// ---------------------------------------------------------------------------
-// Test data sets
-// ---------------------------------------------------------------------------
+// Test data sets.
 
 /// A small set of files sharing a two-part prefix.
 const SMALL_FILE_SET: &[&str] = &[
@@ -114,10 +112,6 @@ const MIXED_CONVENTION_FILES: &[&str] = &[
     "johnsmith.Episode.03.mp4",
 ];
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 /// Create `FileInfo` entries from filenames by applying standard filtering.
 fn make_filtered_files(names: &[&str]) -> Vec<FileInfo> {
     names
@@ -153,10 +147,6 @@ fn scaled_file_names() -> Vec<String> {
     names
 }
 
-// ---------------------------------------------------------------------------
-// normalize_name
-// ---------------------------------------------------------------------------
-
 /// Benchmark normalizing filenames and directory names.
 fn bench_normalize_name(c: &mut Criterion) {
     let mut group = c.benchmark_group("dir_move/normalize_name");
@@ -178,10 +168,6 @@ fn bench_normalize_name(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// filter_numeric_resolution_and_glue_parts
-// ---------------------------------------------------------------------------
 
 /// Benchmark filtering numeric, resolution, and glue parts from filename parts.
 fn bench_filter_numeric_resolution_and_glue_parts(c: &mut Criterion) {
@@ -206,10 +192,6 @@ fn bench_filter_numeric_resolution_and_glue_parts(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// get_all_n_part_sequences
-// ---------------------------------------------------------------------------
 
 /// Benchmark generating all contiguous N-part prefix sequences from a filename.
 fn bench_get_all_n_part_sequences(c: &mut Criterion) {
@@ -236,10 +218,6 @@ fn bench_get_all_n_part_sequences(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// count_prefix_chars
-// ---------------------------------------------------------------------------
-
 /// Benchmark counting non-dot characters in candidate prefixes.
 fn bench_count_prefix_chars(c: &mut Criterion) {
     let mut group = c.benchmark_group("dir_move/count_prefix_chars");
@@ -260,10 +238,6 @@ fn bench_count_prefix_chars(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// FilteredParts::new
-// ---------------------------------------------------------------------------
 
 /// Benchmark constructing filtered filename parts.
 fn bench_filtered_parts_new(c: &mut Criterion) {
@@ -289,10 +263,6 @@ fn bench_filtered_parts_new(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// FilteredParts::prefix_matches_normalized
-// ---------------------------------------------------------------------------
-
 /// Benchmark matching prefixes against normalized filenames.
 fn bench_prefix_matches_normalized(c: &mut Criterion) {
     let mut group = c.benchmark_group("dir_move/prefix_matches_normalized");
@@ -316,10 +286,6 @@ fn bench_prefix_matches_normalized(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// has_word_boundary_at
-// ---------------------------------------------------------------------------
 
 /// Benchmark word-boundary checks on filenames.
 fn bench_has_word_boundary_at(c: &mut Criterion) {
@@ -347,10 +313,6 @@ fn bench_has_word_boundary_at(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// parts_are_contiguous_lowered
-// ---------------------------------------------------------------------------
 
 /// Benchmark contiguity checks for candidate prefix parts.
 fn bench_parts_are_contiguous(c: &mut Criterion) {
@@ -459,10 +421,6 @@ fn bench_parts_are_contiguous(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// prefix_matches_normalized_precomputed
-// ---------------------------------------------------------------------------
-
 /// Benchmark precomputed normalized prefix matching.
 fn bench_prefix_matches_normalized_precomputed(c: &mut Criterion) {
     let mut group = c.benchmark_group("dir_move/prefix_matches_precomputed");
@@ -488,10 +446,6 @@ fn bench_prefix_matches_normalized_precomputed(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// find_prefix_candidates
-// ---------------------------------------------------------------------------
 
 /// Benchmark finding prefix candidates on a small file batch.
 fn bench_find_prefix_candidates_small(c: &mut Criterion) {
@@ -656,9 +610,7 @@ fn bench_find_prefix_candidates_all_files(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Mixed convention handling (concatenated vs dotted)
-// ---------------------------------------------------------------------------
+// Mixed convention handling (concatenated vs dotted).
 
 /// Benchmark prefix grouping across mixed naming conventions.
 fn bench_mixed_conventions(c: &mut Criterion) {
@@ -712,9 +664,7 @@ fn bench_mixed_conventions(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// FileInfo construction (pre-computation of parts)
-// ---------------------------------------------------------------------------
+// FileInfo construction (pre-computation of parts).
 
 /// Benchmark constructing `FileInfo` records from file paths.
 fn bench_file_info_construction(c: &mut Criterion) {
@@ -745,10 +695,6 @@ fn bench_file_info_construction(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// PrefixGroupBuilder
-// ---------------------------------------------------------------------------
 
 /// Benchmark building prefix groups with `PrefixGroupBuilder`.
 fn bench_prefix_group_builder(c: &mut Criterion) {
@@ -845,9 +791,7 @@ fn bench_prefix_group_builder(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// End-to-end: full batch pre-processing (filter + FileInfo creation)
-// ---------------------------------------------------------------------------
+// End-to-end: full batch pre-processing (filter + FileInfo creation).
 
 /// Benchmark batch preprocessing of file names for grouping.
 fn bench_batch_preprocessing(c: &mut Criterion) {
@@ -867,10 +811,6 @@ fn bench_batch_preprocessing(c: &mut Criterion) {
 
     group.finish();
 }
-
-// ---------------------------------------------------------------------------
-// is_unwanted_directory
-// ---------------------------------------------------------------------------
 
 /// Benchmark checking whether directory names match unwanted directory rules.
 fn bench_is_unwanted_directory(c: &mut Criterion) {
@@ -919,9 +859,7 @@ fn bench_find_prefix_candidates_scaled(criterion: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Criterion groups
-// ---------------------------------------------------------------------------
+// Criterion groups.
 
 /// File names for a directory of the given size: series of eight episodes and unrelated files,
 /// each named in one of several conventions.

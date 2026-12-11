@@ -2108,7 +2108,7 @@ mod tests {
         assert_eq!(state.indexed_files.load(Ordering::Relaxed), 15);
     }
 
-    // ==================== Integration Tests ====================
+    // Integration tests.
     // These tests start a real IPC server and connect real clients through named pipes
     // (Windows) or Unix domain sockets (other platforms).
 

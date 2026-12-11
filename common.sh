@@ -1,6 +1,9 @@
 #!/bin/bash
 set -eo pipefail
 
+# Shared helpers sourced by the other scripts:
+# the repository root, platform detection, coloured printing, and Rust build and binary helpers.
+
 # Absolute path to the repo root, which is the directory of this file.
 # It is not taken from the current directory, so running a script from inside another git repository still targets this one.
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
