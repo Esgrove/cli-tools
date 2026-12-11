@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(windows)]
+use filefind_common::test_support::PipeDaemon;
+#[cfg(any(unix, windows))]
 use filefind_common::{DaemonCommand, DaemonResponse, pending_count};
 use filefind_common::{Database, FileEntry, IndexScope, IndexedVolume, MemoryIndex, VolumeType};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use filefind_web::IpcSource;
 use filefind_web::actions::{move_indexed_paths, trash_indexed_paths_with};
 use filefind_web::{
@@ -897,6 +899,97 @@ fn ipc_exact_path_lookup_handles_reports_with_20_children_pending_drain_and_fail
 
     stop_flag.store(true, Ordering::Relaxed);
     server_thread.join().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn ipc_exact_path_lookup_over_a_named_pipe_reports_a_pending_drain_and_fails_closed() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("root");
+    let reports_dir = root.join("Reports");
+    fs::create_dir_all(&reports_dir).unwrap();
+    let target_file = reports_dir.join("z_target.txt");
+    fs::write(&target_file, "data").unwrap();
+
+    // The index holds Reports and 25 children that sort before the target,
+    // so a substring query limited to 20 rows would miss the directory itself.
+    let db_path = temp.path().join("ipc_test.redb");
+    let db = Database::open(&db_path).unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    let vol_id = db
+        .upsert_volume(&IndexedVolume::new(
+            format!("path:{root_str}"),
+            root_str,
+            VolumeType::Local,
+        ))
+        .unwrap();
+    db.insert_file(&make_dir(vol_id, "Reports", &reports_dir)).unwrap();
+    for idx in 1..=25u32 {
+        let child = reports_dir.join(format!("a_{idx:02}.txt"));
+        db.insert_file(&make_file(vol_id, &format!("a_{idx:02}.txt"), &child, 10))
+            .unwrap();
+    }
+    db.insert_file(&make_file(vol_id, "z_target.txt", &target_file, 4))
+        .unwrap();
+    let memory_index = MemoryIndex::load_from_database(&db).unwrap();
+    drop(db);
+
+    let reject_lookup = Arc::new(AtomicBool::new(false));
+    let handler_reject_lookup = Arc::clone(&reject_lookup);
+    let daemon = PipeDaemon::start(move |command| match command {
+        DaemonCommand::GetFileByPath(path) => {
+            if handler_reject_lookup.load(Ordering::Relaxed) {
+                DaemonResponse::Error("unsupported command".to_string())
+            } else {
+                DaemonResponse::FileEntry(memory_index.get_file_by_path(&path))
+            }
+        }
+        DaemonCommand::DrainPendingQueue => DaemonResponse::Error("daemon busy".to_string()),
+        _ => DaemonResponse::Ok,
+    });
+
+    let source = Arc::new(WebDataSource::Ipc(IpcSource::new(
+        db_path.clone(),
+        Some(daemon.pipe_path().to_path_buf()),
+    )));
+    let state = AppState::new(source, true, 50, &[]);
+
+    // The exact lookup finds the directory and reports a missing child as absent.
+    assert!(state.source.contains_path(&reports_dir.to_string_lossy()).unwrap());
+    assert!(
+        !state
+            .source
+            .contains_path(&reports_dir.join("absent.txt").to_string_lossy())
+            .unwrap()
+    );
+
+    // The change is queued but the daemon refuses to drain, so the report says pending instead of failed.
+    let report = trash_indexed_paths_with(&state, &[target_file.to_string_lossy().into_owned()], |path| {
+        fs::remove_file(path)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.index_status, IndexSyncStatus::Pending);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(!target_file.exists());
+    let db_check = Database::open(&db_path).unwrap();
+    assert_eq!(pending_count(&db_check).unwrap(), 1);
+
+    // A daemon that cannot answer the exact lookup makes the action fail before it touches the disk.
+    let untouched = reports_dir.join("a_01.txt");
+    fs::write(&untouched, "keep").unwrap();
+    reject_lookup.store(true, Ordering::Relaxed);
+    let result = trash_indexed_paths_with(&state, &[untouched.to_string_lossy().into_owned()], |path| {
+        fs::remove_file(path)?;
+        Ok(())
+    });
+    assert!(result.is_err(), "an unsupported exact path lookup must fail closed");
+    assert!(
+        untouched.exists(),
+        "an action that failed closed must not change the disk"
+    );
 }
 
 #[tokio::test]
