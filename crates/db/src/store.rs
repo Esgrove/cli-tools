@@ -8,7 +8,7 @@
 //! so already-migrated opens take no write lock.
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,9 +25,6 @@ use redb::{
 /// Unified `redb` database filename stored inside the platform local data directory.
 pub const DATABASE_FILENAME: &str = "cli-tools.redb";
 
-/// Legacy unified `SQLite` database filename checked during one-time migration.
-pub const LEGACY_DATABASE_FILENAME: &str = "cli-tools.db";
-
 /// Environment variable that overrides the unified database path.
 pub const DATABASE_PATH_ENV: &str = "CLI_TOOLS_DB";
 
@@ -40,9 +37,6 @@ const SCHEMA_VERSIONS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("
 /// Magic bytes at the start of every `redb` database file.
 const REDB_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
 
-/// Magic bytes at the start of every `SQLite` 3 database file.
-const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
 /// Maximum retries when racing on initial database file creation across processes or threads.
 const OPEN_RETRY_ATTEMPTS: usize = 20;
 
@@ -53,30 +47,6 @@ const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 #[cfg(windows)]
 const ERROR_LOCK_VIOLATION: i32 = 33;
 
-/// Resolved `redb` destination path paired with ordered legacy `SQLite` source candidates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedDatabasePaths {
-    /// Destination path for the `redb` database file.
-    pub destination: PathBuf,
-    /// Ordered legacy `SQLite` source files to inspect during first-time migration.
-    pub legacy_sources: Vec<PathBuf>,
-    /// True when the requested path pointed directly at an existing `SQLite` database
-    /// and was redirected to a separate sibling `.redb` destination.
-    pub redirected_from_legacy: bool,
-}
-
-/// Description of unmigrated legacy `SQLite` state for a single database component.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingMigrationInfo {
-    /// Target `redb` database path that will receive the migrated component.
-    pub destination: PathBuf,
-    /// Authoritative legacy `SQLite` database files holding unmigrated state for the component.
-    pub legacy_sources: Vec<PathBuf>,
-    /// True when `destination` already exists (for example created by another migrated component),
-    /// false when `destination` has not been created yet.
-    pub destination_exists: bool,
-}
-
 /// Detected on-disk storage format of a database path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseFileFormat {
@@ -86,9 +56,7 @@ pub enum DatabaseFileFormat {
     Empty,
     /// Existing `redb` database file matching the `redb` magic header.
     Redb,
-    /// Existing `SQLite` 3 database file matching the `SQLite format 3` header.
-    Sqlite,
-    /// Existing non-empty file whose header matches neither `redb` nor `SQLite`.
+    /// Existing non-empty file whose header does not match the `redb` magic header.
     Unknown,
 }
 
@@ -99,24 +67,6 @@ pub enum OptionalDatabasePath {
     Path(PathBuf),
     /// Default unified database is disabled by an empty `CLI_TOOLS_DB` override or unisolated test context.
     Disabled,
-}
-
-impl PendingMigrationInfo {
-    /// Format an actionable error message explaining that legacy `SQLite` state has not been migrated yet.
-    #[must_use]
-    pub fn format_message(&self, component_label: &str, migrate_command: &str) -> String {
-        let sources = self
-            .legacy_sources
-            .iter()
-            .map(|path| format!("'{}'", path.display()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "Legacy SQLite data for {component_label} in {sources} has not been migrated to '{}' yet. \
-             Stop any running v14 tools and run '{migrate_command}' to migrate.",
-            self.destination.display()
-        )
-    }
 }
 
 /// Inspect the on-disk format of `path` without modifying it.
@@ -146,7 +96,7 @@ pub fn inspect_database_file(path: &Path) -> Result<DatabaseFileFormat> {
         return Ok(DatabaseFileFormat::Empty);
     }
 
-    let mut header = [0_u8; 16];
+    let mut header = [0_u8; REDB_MAGIC.len()];
     let bytes_read = match File::open(path).and_then(|mut file| read_header_bytes(&mut file, &mut header)) {
         Ok(bytes_read) => bytes_read,
         Err(error) if is_redb_lock_violation(&error) => return Ok(DatabaseFileFormat::Redb),
@@ -155,136 +105,11 @@ pub fn inspect_database_file(path: &Path) -> Result<DatabaseFileFormat> {
         }
     };
 
-    if bytes_read >= REDB_MAGIC.len() && header.starts_with(&REDB_MAGIC) {
+    if bytes_read == REDB_MAGIC.len() && header == REDB_MAGIC {
         Ok(DatabaseFileFormat::Redb)
-    } else if bytes_read >= SQLITE_MAGIC.len() && header == *SQLITE_MAGIC {
-        Ok(DatabaseFileFormat::Sqlite)
     } else {
         Ok(DatabaseFileFormat::Unknown)
     }
-}
-
-/// Resolve a `redb` destination path and ordered legacy `SQLite` source candidates from `requested`.
-///
-/// An existing `SQLite` file at `requested` is preserved as a read-only source for a separate sibling `.redb` file.
-/// An existing `redb` file remains the destination even when its filename ends in `.db`.
-/// Default sibling names in `default_legacy_filenames` are probed only
-/// when `requested` uses `default_redb_filename` or the primary default legacy filename.
-/// Custom `.redb` paths probe only a matching-stem `.db` sibling.
-///
-/// # Errors
-/// Returns an error if `requested` or its derived destination has an unknown format,
-/// is a directory, has a filename and format disagreement, or aliases a legacy source.
-pub fn resolve_database_paths(
-    requested: &Path,
-    default_redb_filename: &str,
-    default_legacy_filenames: &[&str],
-) -> Result<ResolvedDatabasePaths> {
-    let requested_format = inspect_database_file(requested)?;
-    match requested_format {
-        DatabaseFileFormat::Unknown => {
-            anyhow::bail!(
-                "Database path '{}' is neither a valid redb nor a SQLite database",
-                requested.display()
-            );
-        }
-        DatabaseFileFormat::Sqlite => resolve_from_sqlite_override(requested, default_legacy_filenames),
-        DatabaseFileFormat::Missing | DatabaseFileFormat::Empty | DatabaseFileFormat::Redb => {
-            resolve_from_redb_destination(requested, default_redb_filename, default_legacy_filenames)
-        }
-    }
-}
-
-/// Resolve the unified `cli-tools.redb` destination and legacy `SQLite` sources for `requested`.
-///
-/// Extra legacy filenames such as `vconvert.db` or `dirmove.db` are probed only
-/// when `requested` uses the default unified filename (`cli-tools.redb` or `cli-tools.db`).
-///
-/// # Errors
-/// Returns an error if `requested` or its derived destination is invalid, ambiguous, or aliased.
-pub fn resolve_unified_database_paths(
-    requested: &Path,
-    extra_legacy_filenames: &[&str],
-) -> Result<ResolvedDatabasePaths> {
-    let mut default_legacy = Vec::with_capacity(1 + extra_legacy_filenames.len());
-    default_legacy.push(LEGACY_DATABASE_FILENAME);
-    for &filename in extra_legacy_filenames {
-        if filename != LEGACY_DATABASE_FILENAME && !default_legacy.contains(&filename) {
-            default_legacy.push(filename);
-        }
-    }
-    resolve_database_paths(requested, DATABASE_FILENAME, &default_legacy)
-}
-
-/// Inspect whether `component` still has unmigrated legacy `SQLite` state without creating or mutating any files.
-///
-/// Returns `Ok(Some(PendingMigrationInfo))` when `component` has not been migrated into `redb`
-/// yet (either because the `redb` file does not exist
-/// or because `component` is still at schema version 0 in an existing `redb` file created by another component)
-/// and an authoritative legacy `SQLite` source holds state for `component`.
-///
-/// # Errors
-/// Returns an error if database paths cannot be resolved or inspected.
-pub fn pending_component_migration(
-    requested: &Path,
-    default_redb_filename: &str,
-    default_legacy_filenames: &[&str],
-    component: &str,
-    legacy_tables: &[&str],
-) -> Result<Option<PendingMigrationInfo>> {
-    let resolved = resolve_database_paths(requested, default_redb_filename, default_legacy_filenames)?;
-    if resolved.legacy_sources.is_empty() {
-        return Ok(None);
-    }
-
-    let destination_exists = if let Some(database) = open_read_only_at(&resolved.destination)? {
-        if current_component_version(&database, component)? >= 1 {
-            return Ok(None);
-        }
-        true
-    } else {
-        false
-    };
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    let legacy_sources =
-        crate::legacy_sqlite::select_authoritative_legacy_sources(&resolved.legacy_sources, component, legacy_tables)?;
-    #[cfg(not(feature = "legacy-sqlite-import"))]
-    let legacy_sources = {
-        let _ = legacy_tables;
-        resolved.legacy_sources
-    };
-
-    if legacy_sources.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(PendingMigrationInfo {
-        destination: resolved.destination,
-        legacy_sources,
-        destination_exists,
-    }))
-}
-
-/// Inspect whether a unified `cli-tools.redb` component still has unmigrated legacy `SQLite` state
-/// without creating or mutating any files.
-///
-/// # Errors
-/// Returns an error if database paths cannot be resolved or inspected.
-pub fn pending_unified_component_migration(
-    requested: &Path,
-    extra_legacy_filenames: &[&str],
-    component: &str,
-    legacy_tables: &[&str],
-) -> Result<Option<PendingMigrationInfo>> {
-    let mut default_legacy = Vec::with_capacity(1 + extra_legacy_filenames.len());
-    default_legacy.push(LEGACY_DATABASE_FILENAME);
-    for &filename in extra_legacy_filenames {
-        if filename != LEGACY_DATABASE_FILENAME && !default_legacy.contains(&filename) {
-            default_legacy.push(filename);
-        }
-    }
-    pending_component_migration(requested, DATABASE_FILENAME, &default_legacy, component, legacy_tables)
 }
 
 /// Resolve the path to the unified `cli-tools.redb` file.
@@ -317,26 +142,12 @@ pub fn optional_database_path() -> Result<OptionalDatabasePath> {
     resolve_optional_database_path(override_path.as_deref(), in_workspace_test)
 }
 
-/// Return a sibling legacy database path (such as `cli-tools.db`, `vconvert.db`, or `dirmove.db`)
-/// when it exists alongside `db_path` and is a distinct file.
-#[must_use]
-pub fn legacy_database_path(db_path: &Path, legacy_filename: &str) -> Option<PathBuf> {
-    let candidate = db_path.parent()?.join(legacy_filename);
-    if candidate != db_path && candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
-    }
-}
-
 /// Open (or create) the default unified `cli-tools.redb` database configured for concurrent multi-writer access.
 ///
 /// # Errors
 /// Returns an error if the database path cannot be resolved, created, or opened.
 pub fn open_default() -> Result<Database> {
-    let path = database_path()?;
-    let resolved = resolve_unified_database_paths(&path, &[])?;
-    open_at(&resolved.destination)
+    open_at(&database_path()?)
 }
 
 /// Open (or create) a `redb` database at `path` in `MultiWriter` mode with the default cache size.
@@ -355,12 +166,6 @@ pub fn open_at(path: &Path) -> Result<Database> {
 pub fn open_at_with_cache(path: &Path, cache_size_bytes: usize) -> Result<Database> {
     match inspect_database_file(path)? {
         DatabaseFileFormat::Missing | DatabaseFileFormat::Empty | DatabaseFileFormat::Redb => {}
-        DatabaseFileFormat::Sqlite => {
-            anyhow::bail!(
-                "Refusing to open SQLite database '{}' directly as redb; resolve a separate redb destination first",
-                path.display()
-            );
-        }
         DatabaseFileFormat::Unknown => {
             anyhow::bail!(
                 "Refusing to open '{}' because it is not a valid redb database",
@@ -395,9 +200,7 @@ pub fn open_at_with_cache(path: &Path, cache_size_bytes: usize) -> Result<Databa
 /// # Errors
 /// Returns an error if the path cannot be resolved or an existing database cannot be opened.
 pub fn open_read_only_default() -> Result<Option<ReadOnlyDatabase>> {
-    let path = database_path()?;
-    let resolved = resolve_unified_database_paths(&path, &[])?;
-    open_read_only_at(&resolved.destination)
+    open_read_only_at(&database_path()?)
 }
 
 /// Open a `redb` database at `path` in `MultiWriter`-compatible read-only mode,
@@ -421,12 +224,6 @@ pub fn open_read_only_at_with_cache(path: &Path, cache_size_bytes: usize) -> Res
         DatabaseFileFormat::Empty => {
             anyhow::bail!(
                 "Cannot open '{}' read-only because the database file is empty",
-                path.display()
-            );
-        }
-        DatabaseFileFormat::Sqlite => {
-            anyhow::bail!(
-                "Refusing to open SQLite database '{}' directly as redb; resolve a separate redb destination first",
                 path.display()
             );
         }
@@ -567,7 +364,6 @@ where
     Ok(())
 }
 
-/// Read up to `buffer.len()` header bytes from `file`, retrying short reads until EOF or buffer fill.
 /// Whether reading a database header failed because another process holds a `redb` byte-range lock on it.
 ///
 /// `redb` in `MultiWriter` mode locks file regions with `LockFileEx`, which Windows enforces on plain reads,
@@ -587,6 +383,7 @@ const fn is_redb_lock_violation(_error: &std::io::Error) -> bool {
     false
 }
 
+/// Read up to `buffer.len()` header bytes from `file`, retrying short reads until EOF or buffer fill.
 fn read_header_bytes(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
     let mut total_read = 0;
     while let Some(remaining) = buffer.get_mut(total_read..) {
@@ -600,178 +397,6 @@ fn read_header_bytes(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usiz
         total_read += count;
     }
     Ok(total_read)
-}
-
-/// Resolve a sibling `redb` destination and legacy source list when `requested` is an existing `SQLite` database.
-fn resolve_from_sqlite_override(requested: &Path, default_legacy_filenames: &[&str]) -> Result<ResolvedDatabasePaths> {
-    if has_extension_ignore_ascii_case(requested, "redb") {
-        anyhow::bail!(
-            "Database path '{}' uses the .redb extension but contains a SQLite database; \
-             point to a separate .redb path to migrate without overwriting it",
-            requested.display()
-        );
-    }
-
-    let destination = derive_redb_sibling(requested);
-    if destination == requested || paths_alias(requested, &destination) {
-        anyhow::bail!(
-            "Refusing to open '{}' because the derived redb destination '{}' aliases the SQLite source",
-            requested.display(),
-            destination.display()
-        );
-    }
-
-    match inspect_database_file(&destination)? {
-        DatabaseFileFormat::Missing | DatabaseFileFormat::Redb => {}
-        DatabaseFileFormat::Empty => {
-            anyhow::bail!(
-                "Refusing to use '{}' as the redb destination for SQLite source '{}' because it is an empty file",
-                destination.display(),
-                requested.display()
-            );
-        }
-        DatabaseFileFormat::Sqlite => {
-            anyhow::bail!(
-                "Refusing to use '{}' as the redb destination for SQLite source '{}' because it is also a SQLite database",
-                destination.display(),
-                requested.display()
-            );
-        }
-        DatabaseFileFormat::Unknown => {
-            anyhow::bail!(
-                "Refusing to use '{}' as the redb destination for SQLite source '{}' because its format is not recognized",
-                destination.display(),
-                requested.display()
-            );
-        }
-    }
-
-    let mut legacy_sources = vec![requested.to_path_buf()];
-    let primary_legacy_name = default_legacy_filenames.first().copied();
-    let matches_primary_legacy = requested
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| Some(name) == primary_legacy_name);
-
-    if matches_primary_legacy {
-        for &filename in default_legacy_filenames.iter().skip(1) {
-            if let Some(candidate) = distinct_existing_sibling(&destination, filename)?
-                && !legacy_sources
-                    .iter()
-                    .any(|existing| existing == &candidate || paths_alias(existing, &candidate))
-            {
-                legacy_sources.push(candidate);
-            }
-        }
-    }
-
-    Ok(ResolvedDatabasePaths {
-        destination,
-        legacy_sources,
-        redirected_from_legacy: true,
-    })
-}
-
-/// Resolve legacy `SQLite` sources when `requested` is a missing, empty, or existing `redb` destination.
-fn resolve_from_redb_destination(
-    requested: &Path,
-    default_redb_filename: &str,
-    default_legacy_filenames: &[&str],
-) -> Result<ResolvedDatabasePaths> {
-    let destination = requested.to_path_buf();
-    let mut legacy_sources: Vec<PathBuf> = Vec::new();
-
-    let is_default_redb = requested
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| name == default_redb_filename);
-
-    if is_default_redb {
-        for &filename in default_legacy_filenames {
-            if let Some(candidate) = distinct_existing_sibling(&destination, filename)?
-                && !legacy_sources
-                    .iter()
-                    .any(|existing| existing == &candidate || paths_alias(existing, &candidate))
-            {
-                legacy_sources.push(candidate);
-            }
-        }
-    } else if has_extension_ignore_ascii_case(&destination, "redb") {
-        let matching_legacy = destination.with_extension("db");
-        if matching_legacy.exists() {
-            if paths_alias(&destination, &matching_legacy) {
-                anyhow::bail!(
-                    "Refusing to open '{}' because legacy sibling '{}' aliases the redb destination",
-                    destination.display(),
-                    matching_legacy.display()
-                );
-            }
-            match inspect_database_file(&matching_legacy)? {
-                DatabaseFileFormat::Sqlite | DatabaseFileFormat::Unknown => {
-                    legacy_sources.push(matching_legacy);
-                }
-                DatabaseFileFormat::Missing | DatabaseFileFormat::Empty | DatabaseFileFormat::Redb => {}
-            }
-        }
-    }
-
-    Ok(ResolvedDatabasePaths {
-        destination,
-        legacy_sources,
-        redirected_from_legacy: false,
-    })
-}
-
-/// Derive a sibling `.redb` path for a legacy `SQLite` source path.
-///
-/// Replaces a `.db` extension with `.redb`, and appends `.redb` for paths without a `.db` extension
-/// so dotted custom filenames do not collide.
-fn derive_redb_sibling(legacy_path: &Path) -> PathBuf {
-    if has_extension_ignore_ascii_case(legacy_path, "db") {
-        legacy_path.with_extension("redb")
-    } else {
-        let mut raw = OsString::from(legacy_path.as_os_str());
-        raw.push(".redb");
-        PathBuf::from(raw)
-    }
-}
-
-/// Return whether `path` has `expected` as its extension, ignoring ASCII case.
-fn has_extension_ignore_ascii_case(path: &Path, expected: &str) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
-}
-
-/// Return whether `left` and `right` refer to the same existing file on disk.
-fn paths_alias(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    cli_tools_common::paths_refer_to_same_file(left, right)
-}
-
-/// Return an existing sibling file named `filename` next to `destination`,
-/// rejecting symlink or hardlink aliases to `destination` and skipping sibling `redb` files.
-fn distinct_existing_sibling(destination: &Path, filename: &str) -> Result<Option<PathBuf>> {
-    let Some(parent) = destination.parent() else {
-        return Ok(None);
-    };
-    let candidate = parent.join(filename);
-    if candidate == destination || !candidate.exists() {
-        return Ok(None);
-    }
-    if paths_alias(destination, &candidate) {
-        anyhow::bail!(
-            "Refusing to open '{}' because legacy sibling '{}' aliases the redb destination",
-            destination.display(),
-            candidate.display()
-        );
-    }
-    match inspect_database_file(&candidate)? {
-        DatabaseFileFormat::Missing | DatabaseFileFormat::Redb => Ok(None),
-        DatabaseFileFormat::Empty | DatabaseFileFormat::Sqlite | DatabaseFileFormat::Unknown => Ok(Some(candidate)),
-    }
 }
 
 /// Create parent directories for `path` when it has a non-empty parent.
@@ -943,21 +568,6 @@ mod test_store_core {
         let table = open_table_if_exists(&read_txn, SAMPLE_TABLE).unwrap().unwrap();
         assert_eq!(table.get("beta").unwrap().unwrap().value(), 99);
     }
-
-    #[test]
-    fn legacy_database_path_finds_distinct_existing_sibling() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("cli-tools.redb");
-        let legacy_path = dir.path().join("cli-tools.db");
-        assert!(legacy_database_path(&db_path, "cli-tools.db").is_none());
-
-        fs::write(&legacy_path, b"placeholder").unwrap();
-        assert_eq!(
-            legacy_database_path(&db_path, "cli-tools.db").as_deref(),
-            Some(legacy_path.as_path())
-        );
-        assert!(legacy_database_path(&legacy_path, "cli-tools.db").is_none());
-    }
 }
 
 #[cfg(test)]
@@ -1057,23 +667,16 @@ mod test_store_path_isolation {
 }
 
 #[cfg(test)]
-mod test_store_path_resolution {
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-
+mod test_store_file_format {
     use tempfile::TempDir;
 
     use super::*;
 
-    fn write_fake_sqlite(path: &Path) -> Vec<u8> {
-        let mut bytes = Vec::from(*SQLITE_MAGIC);
-        bytes.extend_from_slice(b"fixture-payload");
-        fs::write(path, &bytes).unwrap();
-        bytes
-    }
+    /// Header of an `SQLite` 3 database file, which is not a `redb` database.
+    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
     #[test]
-    fn inspects_missing_empty_redb_sqlite_unknown_and_directory_paths() {
+    fn inspects_missing_empty_redb_unknown_and_directory_paths() {
         let directory = TempDir::new().unwrap();
         let missing = directory.path().join("missing.redb");
         assert_eq!(inspect_database_file(&missing).unwrap(), DatabaseFileFormat::Missing);
@@ -1086,9 +689,12 @@ mod test_store_path_resolution {
         let _database = open_at(&redb_path).unwrap();
         assert_eq!(inspect_database_file(&redb_path).unwrap(), DatabaseFileFormat::Redb);
 
-        let sqlite_path = directory.path().join("legacy.db");
-        write_fake_sqlite(&sqlite_path);
-        assert_eq!(inspect_database_file(&sqlite_path).unwrap(), DatabaseFileFormat::Sqlite);
+        let sqlite_path = directory.path().join("old.db");
+        fs::write(&sqlite_path, SQLITE_HEADER).unwrap();
+        assert_eq!(
+            inspect_database_file(&sqlite_path).unwrap(),
+            DatabaseFileFormat::Unknown
+        );
 
         let unknown_path = directory.path().join("notes.db");
         fs::write(&unknown_path, b"not a database file").unwrap();
@@ -1101,238 +707,33 @@ mod test_store_path_resolution {
     }
 
     #[test]
-    fn resolves_default_locations_with_legacy_siblings_and_custom_locations_without_unrelated_siblings() {
-        let directory = TempDir::new().unwrap();
-        let default_redb = directory.path().join("cli-tools.redb");
-        let default_legacy = directory.path().join("cli-tools.db");
-        let tool_legacy = directory.path().join("vconvert.db");
-        write_fake_sqlite(&default_legacy);
-        write_fake_sqlite(&tool_legacy);
-
-        let resolved_default = resolve_unified_database_paths(&default_redb, &["vconvert.db"]).unwrap();
-        assert_eq!(resolved_default.destination, default_redb);
-        assert_eq!(
-            resolved_default.legacy_sources,
-            vec![default_legacy.clone(), tool_legacy.clone()]
-        );
-        assert!(!resolved_default.redirected_from_legacy);
-
-        let redirected_default = resolve_unified_database_paths(&default_legacy, &["vconvert.db"]).unwrap();
-        assert_eq!(redirected_default.destination, default_redb);
-        assert_eq!(redirected_default.legacy_sources, vec![default_legacy, tool_legacy]);
-        assert!(redirected_default.redirected_from_legacy);
-
-        let custom_sqlite = directory.path().join("custom.db");
-        write_fake_sqlite(&custom_sqlite);
-        let custom_redb = directory.path().join("custom.redb");
-        let resolved_custom_override = resolve_unified_database_paths(&custom_sqlite, &["vconvert.db"]).unwrap();
-        assert_eq!(resolved_custom_override.destination, custom_redb);
-        assert_eq!(resolved_custom_override.legacy_sources, vec![custom_sqlite.clone()]);
-        assert!(resolved_custom_override.redirected_from_legacy);
-
-        let resolved_custom_redb = resolve_unified_database_paths(&custom_redb, &["vconvert.db"]).unwrap();
-        assert_eq!(resolved_custom_redb.destination, custom_redb);
-        assert_eq!(resolved_custom_redb.legacy_sources, vec![custom_sqlite]);
-        assert!(!resolved_custom_redb.redirected_from_legacy);
-
-        let isolated_custom = directory.path().join("isolated.redb");
-        let resolved_isolated = resolve_unified_database_paths(&isolated_custom, &["vconvert.db"]).unwrap();
-        assert_eq!(resolved_isolated.destination, isolated_custom);
-        assert_eq!(resolved_isolated.legacy_sources, Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn keeps_existing_redb_file_named_dot_db_as_destination() {
+    fn opens_an_existing_redb_file_named_dot_db() {
         let directory = TempDir::new().unwrap();
         let redb_named_db = directory.path().join("custom.db");
-        let _database = open_at(&redb_named_db).unwrap();
+        drop(open_at(&redb_named_db).unwrap());
 
-        let resolved = resolve_unified_database_paths(&redb_named_db, &["vconvert.db"]).unwrap();
-        assert_eq!(resolved.destination, redb_named_db);
-        assert_eq!(resolved.legacy_sources, Vec::<PathBuf>::new());
-        assert!(!resolved.redirected_from_legacy);
+        assert!(open_at(&redb_named_db).is_ok());
+        assert!(open_read_only_at(&redb_named_db).unwrap().is_some());
     }
 
     #[test]
-    fn rejects_unknown_format_filename_disagreement_and_ambiguous_destination_without_modifying_files() {
+    fn refuses_files_that_are_not_redb_without_modifying_them() {
         let directory = TempDir::new().unwrap();
 
-        let unknown_path = directory.path().join("corrupt.db");
+        let unknown_path = directory.path().join("corrupt.redb");
         let unknown_bytes = b"plain text content".to_vec();
         fs::write(&unknown_path, &unknown_bytes).unwrap();
-        assert!(resolve_unified_database_paths(&unknown_path, &[]).is_err());
-        assert!(open_at(&unknown_path).is_err());
-        assert_eq!(fs::read(&unknown_path).unwrap(), unknown_bytes);
 
-        let misnamed_sqlite = directory.path().join("wrong.redb");
-        let misnamed_bytes = write_fake_sqlite(&misnamed_sqlite);
-        assert!(resolve_unified_database_paths(&misnamed_sqlite, &[]).is_err());
-        assert!(open_at(&misnamed_sqlite).is_err());
-        assert_eq!(fs::read(&misnamed_sqlite).unwrap(), misnamed_bytes);
+        let mut sqlite_bytes = Vec::from(*SQLITE_HEADER);
+        sqlite_bytes.extend_from_slice(b"fixture-payload");
+        let sqlite_path = directory.path().join("cli-tools.db");
+        fs::write(&sqlite_path, &sqlite_bytes).unwrap();
 
-        let sqlite_source = directory.path().join("ambiguous.db");
-        let source_bytes = write_fake_sqlite(&sqlite_source);
-        let bad_destination = directory.path().join("ambiguous.redb");
-        let bad_destination_bytes = b"not redb bytes".to_vec();
-        fs::write(&bad_destination, &bad_destination_bytes).unwrap();
-        assert!(resolve_unified_database_paths(&sqlite_source, &[]).is_err());
-        assert_eq!(fs::read(&sqlite_source).unwrap(), source_bytes);
-        assert_eq!(fs::read(&bad_destination).unwrap(), bad_destination_bytes);
-
-        let empty_destination_source = directory.path().join("empty_dest.db");
-        let empty_source_bytes = write_fake_sqlite(&empty_destination_source);
-        let empty_destination = directory.path().join("empty_dest.redb");
-        fs::write(&empty_destination, b"").unwrap();
-        assert!(resolve_unified_database_paths(&empty_destination_source, &[]).is_err());
-        assert_eq!(fs::read(&empty_destination_source).unwrap(), empty_source_bytes);
-        assert_eq!(fs::read(&empty_destination).unwrap(), Vec::<u8>::new());
-    }
-
-    #[test]
-    fn derives_distinct_redb_sibling_for_extensionless_and_dotted_sqlite_paths() {
-        let directory = TempDir::new().unwrap();
-        let extensionless = directory.path().join("legacy_store");
-        write_fake_sqlite(&extensionless);
-        let resolved_extensionless = resolve_unified_database_paths(&extensionless, &[]).unwrap();
-        assert_eq!(
-            resolved_extensionless.destination,
-            directory.path().join("legacy_store.redb")
-        );
-        assert_eq!(resolved_extensionless.legacy_sources, vec![extensionless]);
-
-        let dotted = directory.path().join("backup.v1");
-        write_fake_sqlite(&dotted);
-        let resolved_dotted = resolve_unified_database_paths(&dotted, &[]).unwrap();
-        assert_eq!(resolved_dotted.destination, directory.path().join("backup.v1.redb"));
-        assert_eq!(resolved_dotted.legacy_sources, vec![dotted]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_symlink_alias_between_sqlite_source_and_redb_destination() {
-        let directory = TempDir::new().unwrap();
-        let sqlite_source = directory.path().join("aliased.db");
-        let source_bytes = write_fake_sqlite(&sqlite_source);
-        let redb_alias = directory.path().join("aliased.redb");
-        symlink(&sqlite_source, &redb_alias).unwrap();
-
-        assert!(resolve_unified_database_paths(&sqlite_source, &[]).is_err());
-        assert!(resolve_unified_database_paths(&redb_alias, &[]).is_err());
-        assert_eq!(fs::read(&sqlite_source).unwrap(), source_bytes);
-    }
-
-    #[test]
-    fn repeat_opens_of_sqlite_override_reuse_created_redb_sibling_without_touching_sqlite() {
-        let directory = TempDir::new().unwrap();
-        let sqlite_source = directory.path().join("repeat.db");
-        let source_bytes = write_fake_sqlite(&sqlite_source);
-        let expected_redb = directory.path().join("repeat.redb");
-
-        let first = resolve_unified_database_paths(&sqlite_source, &[]).unwrap();
-        assert_eq!(first.destination, expected_redb);
-        let _database = open_at(&first.destination).unwrap();
-        assert!(expected_redb.is_file());
-
-        let second = resolve_unified_database_paths(&sqlite_source, &[]).unwrap();
-        assert_eq!(second.destination, expected_redb);
-        assert!(second.redirected_from_legacy);
-        assert!(open_read_only_at(&second.destination).unwrap().is_some());
-        assert_eq!(fs::read(&sqlite_source).unwrap(), source_bytes);
-    }
-}
-
-#[cfg(all(test, feature = "legacy-sqlite-import"))]
-mod test_pending_component_migration {
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::legacy_sqlite::rusqlite::Connection;
-
-    #[test]
-    fn distinguishes_pending_migration_when_redb_missing_or_partial() {
-        let directory = TempDir::new().unwrap();
-        let redb_path = directory.path().join(DATABASE_FILENAME);
-        let legacy_path = directory.path().join(LEGACY_DATABASE_FILENAME);
-
-        // No legacy SQLite file -> nothing pending.
-        assert!(
-            pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
-                .unwrap()
-                .is_none()
-        );
-
-        // Legacy SQLite has dirmove_names -> pending when redb does not exist, and redb is NOT created.
-        let connection = Connection::open(&legacy_path).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-                 INSERT INTO schema_migrations VALUES ('dirmove_names', 1);
-                 CREATE TABLE directory_names (normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL);
-                 INSERT INTO directory_names VALUES ('alpha', 'Alpha');",
-            )
-            .unwrap();
-        drop(connection);
-
-        let pending = pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
-            .unwrap()
-            .expect("dirmove_names should be pending before migration");
-        assert!(!pending.destination_exists);
-        assert_eq!(pending.destination, redb_path);
-        assert_eq!(pending.legacy_sources, vec![legacy_path.clone()]);
-        assert!(!redb_path.exists(), "read-only check must not create redb file");
-
-        // Another component has no legacy state in cli-tools.db -> not pending.
-        assert!(
-            pending_unified_component_migration(&redb_path, &[], "visaparse", &["visa_statements", "visa_items"])
-                .unwrap()
-                .is_none()
-        );
-
-        // Another component creates cli-tools.redb -> dirmove_names is STILL pending (destination_exists == true).
-        let database = open_at(&redb_path).unwrap();
-        migrate_component(&database, "visaparse", 1, |_txn, _ver| Ok(())).unwrap();
-        drop(database);
-
-        let partial = pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
-            .unwrap()
-            .expect("dirmove_names must remain pending when another component created cli-tools.redb");
-        assert!(partial.destination_exists);
-        assert_eq!(partial.legacy_sources, vec![legacy_path]);
-
-        // Once dirmove_names migrates, it is no longer pending.
-        let database = open_at(&redb_path).unwrap();
-        migrate_component(&database, "dirmove_names", 1, |_txn, _ver| Ok(())).unwrap();
-        drop(database);
-
-        assert!(
-            pending_unified_component_migration(&redb_path, &[], "dirmove_names", &["directory_names"])
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn pending_migration_format_message_and_inspect_errors_report_details() {
-        let directory = tempfile::tempdir().unwrap();
-        let redb_path = directory.path().join("cli-tools.redb");
-        let legacy_path = directory.path().join("cli-tools.db");
-
-        let info = PendingMigrationInfo {
-            destination: redb_path.clone(),
-            destination_exists: false,
-            legacy_sources: vec![legacy_path.clone()],
-        };
-        let message = info.format_message("visaparse", "visaparse migrate");
-        assert!(message.contains("visaparse"));
-        assert!(message.contains("visaparse migrate"));
-        assert!(message.contains(&legacy_path.display().to_string()));
-        assert!(message.contains(&redb_path.display().to_string()));
-
-        // Passing a directory path to inspect_database_file returns an error (not Missing).
-        assert!(inspect_database_file(directory.path()).is_err());
-        assert_eq!(
-            inspect_database_file(&directory.path().join("missing.redb")).unwrap(),
-            DatabaseFileFormat::Missing
-        );
+        for (path, bytes) in [(&unknown_path, &unknown_bytes), (&sqlite_path, &sqlite_bytes)] {
+            let error = open_at(path).expect_err("a file that is not redb must be refused");
+            assert!(error.to_string().contains("not a valid redb database"), "{error}");
+            assert!(open_read_only_at(path).is_err());
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
     }
 }
