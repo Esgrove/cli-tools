@@ -905,10 +905,13 @@ fn apply_rename_only_action(
     Ok(())
 }
 
-/// Build a validated sibling destination path for a TUI rename, rejecting path traversal or separators.
+/// Build a validated sibling destination path for a TUI rename.
+///
+/// Rejects path traversal and separators, and on Windows every name the file system would refuse or alter,
+/// so the recorded path change always names the file that exists afterwards.
 fn build_renamed_path(original: &Path, new_stem: &str, extension: &str) -> anyhow::Result<PathBuf> {
     let trimmed = new_stem.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains(['/', '\\', '\0']) {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         anyhow::bail!("Invalid rename target '{new_stem}': must be a single filename without path separators");
     }
     let file_name = if extension.is_empty() {
@@ -916,6 +919,9 @@ fn build_renamed_path(original: &Path, new_stem: &str, extension: &str) -> anyho
     } else {
         format!("{trimmed}.{extension}")
     };
+    if let Some(problem) = cli_tools_common::file_name_problem(&file_name) {
+        anyhow::bail!("Invalid rename target '{file_name}': the name {problem}");
+    }
     Ok(original.with_file_name(file_name))
 }
 
@@ -1752,6 +1758,26 @@ mod test_apply_actions {
         assert_eq!(
             build_renamed_path(Path::new("/videos/clip"), "renamed", "").expect("empty ext"),
             PathBuf::from("/videos/renamed")
+        );
+    }
+
+    #[test]
+    fn build_renamed_path_rejects_names_windows_cannot_create() {
+        let original = Path::new("/videos/show/clip.mp4");
+        for stem in ["a:b", "what?", "star*", "nul"] {
+            assert_eq!(
+                build_renamed_path(original, stem, "mp4").is_err(),
+                cfg!(windows),
+                "{stem}"
+            );
+        }
+        assert_eq!(
+            build_renamed_path(Path::new("/videos/clip"), "name.", "").is_err(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            build_renamed_path(original, "name.", "mp4").expect("the extension follows the dot"),
+            PathBuf::from("/videos/show/name..mp4")
         );
     }
 
