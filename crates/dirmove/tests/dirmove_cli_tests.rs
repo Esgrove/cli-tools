@@ -13,6 +13,8 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use cli_tools_common::test_support::TempTree;
+#[cfg(windows)]
+use cli_tools_common::test_support::create_junction;
 use cli_tools_db::legacy_sqlite::rusqlite::{Connection, params};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use cli_tools_media::scan_cache::PENDING_FILES_TABLE;
@@ -454,6 +456,24 @@ fn moves_and_unpacks_update_an_index_seeded_through_a_symlink_root() {
     let alias_root = alias_parent.join("alias");
     symlink(tree.path(), &alias_root).expect("symlink to tree root should be created");
 
+    assert_moves_update_an_index_seeded_through(&tree, &home, &alias_root);
+}
+
+#[cfg(windows)]
+#[test]
+fn moves_and_unpacks_update_an_index_seeded_through_a_junction_root() {
+    let tree = library_tree();
+    let home = TempTree::new();
+    let alias_parent = TempTree::new();
+    let alias_root = alias_parent.join("alias");
+    create_junction(tree.path(), &alias_root);
+
+    assert_moves_update_an_index_seeded_through(&tree, &home, &alias_root);
+}
+
+/// Seed an index through `alias_root`, an alias of the root of `tree`, run the binary on the real tree,
+/// and assert that the moves and the unpack reached both the tree and the index.
+fn assert_moves_update_an_index_seeded_through(tree: &TempTree, home: &TempTree, alias_root: &Path) {
     let indexed = [
         "Library/Show Alpha",
         "Library/Show Alpha/Show.Alpha.S01E00.mkv",
@@ -467,7 +487,7 @@ fn moves_and_unpacks_update_an_index_seeded_through_a_symlink_root() {
         "Library/Unrelated.File.mkv",
     ]
     .map(|relative| alias_root.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), &alias_root, &indexed);
+    let index = IndexFixture::create(&home.join("filefind.db"), alias_root, &indexed);
 
     let output = run_dirmove(home.path(), &ARGUMENTS, &tree.join("Library"));
 
@@ -493,7 +513,6 @@ fn moves_and_unpacks_update_an_index_seeded_through_a_symlink_root() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn force_move_of_hard_linked_file_removes_source_and_updates_index() {
     let tree = TempTree::new();
@@ -519,7 +538,7 @@ fn force_move_of_hard_linked_file_removes_source_and_updates_index() {
     assert_success(&output);
     assert!(
         !tree.exists("Library/Show.Alpha.S01E01.mkv"),
-        "hard-linked source must be removed on POSIX force overwrite"
+        "a forced move must remove the hard linked source"
     );
     assert_eq!(
         tree.read("Library/Show Alpha/Show.Alpha.S01E01.mkv"),
