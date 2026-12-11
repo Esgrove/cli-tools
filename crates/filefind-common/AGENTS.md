@@ -29,6 +29,8 @@ The other filefind crates have their own `AGENTS.md`:
   the recycle bin and system folders that are always excluded,
   and UTF-8 path validation
 - `database/write_scope.rs` - Scoped write transaction for batching index reconciliation
+- `database/write_batch.rs` - `IndexWriteBatch`, which applies many index changes in one write transaction
+  and records them for replay on a `MemoryIndex` after the commit
 - `index_updates.rs` - `IndexUpdater`, which applies the moves
   and removals other tools report as `PathChange` with aliased-root resolution
 - `index_updates/root_resolver.rs` - Mapping changed paths to the stored roots,
@@ -48,6 +50,16 @@ The other filefind crates have their own `AGENTS.md`:
   `filefindd reset` deletes the database file.
 - Every query-visible file or volume transaction advances a durable `index_revision` in metadata,
   so `MemoryIndex` snapshots and generation-keyed analytics stay aligned with persisted `redb` commits.
+- Every commit is an fsync of about 7 ms, and only one write transaction is open at a time across all processes.
+  `Database::begin_write_batch` returns an `IndexWriteBatch` that takes any number of inserts, deletes, moves,
+  and USN bookmark updates in one transaction.
+  A failed change returns its error and leaves the batch as it was, so the other changes still commit.
+  The commit advances `index_revision` once, or not at all when nothing changed,
+  and `CommittedIndexBatch::apply_to` replays the changes on a `MemoryIndex` that is at the revision before it.
+  Reads through the batch see its uncommitted changes.
+  No other write method of the same `Database` may be called on the thread that holds an open batch,
+  since it would wait for the batch forever.
+  `benches/change_batches.rs` measures 1000 changes at about 7 s with a commit each and about 20 ms as one batch.
 - Files are keyed by their full path in a B+tree (`files`),
   enabling fast lexicographic prefix range scans for subtree deletes, rebases, and `reconcile_moved_directory`.
   A secondary multimap (`files_by_mft`) maps `(volume_id, mft_reference)` to `full_path` for USN lookups.
