@@ -747,42 +747,7 @@ impl Database {
             .database
             .begin_write()
             .context("Failed to begin volume file deletion")?;
-        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
-        let to_delete: Vec<(String, Option<u64>)> = {
-            let files_table = write_transaction.open_table(FILES_TABLE)?;
-            let mut entries = Vec::new();
-            for row in files_table.iter()? {
-                let (path_guard, file_guard) = row?;
-                let stored = file_guard.value();
-                if stored.volume_id == volume_id {
-                    entries.push((path_guard.value().to_string(), stored.mft_reference));
-                }
-            }
-            entries
-        };
-
-        let count = to_delete.len();
-        if count > 0 {
-            {
-                let mut files_table = write_transaction.open_table(FILES_TABLE)?;
-                for (full_path, _) in &to_delete {
-                    let _ = files_table.remove(full_path.as_str())?;
-                }
-            }
-            if secondary_active {
-                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-                for (full_path, mft_reference) in &to_delete {
-                    if let Some(reference) = mft_reference {
-                        mft_table.remove((volume_id, *reference), full_path.as_str())?;
-                    }
-                }
-                drop(mft_table);
-                remove_folded_paths(
-                    &write_transaction,
-                    to_delete.iter().map(|(full_path, _)| full_path.as_str()),
-                )?;
-            }
-        }
+        let count = delete_volume_files_in_write(&write_transaction, volume_id)?;
         let committed_revision = if count > 0 {
             Some(bump_index_revision_in_write(&write_transaction)?)
         } else {
@@ -797,6 +762,41 @@ impl Database {
 
         debug!("Deleted {} files for volume {}", count, volume_id);
         Ok(count)
+    }
+
+    /// Delete a volume and all of its file entries in one transaction.
+    ///
+    /// Returns the number of deleted file entries,
+    /// or `None` when no volume has the id, in which case nothing changes.
+    ///
+    /// # Errors
+    /// Returns an error if the database operation fails.
+    pub fn delete_volume(&self, volume_id: i64) -> Result<Option<usize>> {
+        let write_transaction = self.database.begin_write().context("Failed to begin volume deletion")?;
+        let removed_volume = {
+            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+            volumes_table.remove(volume_id)?.map(|guard| guard.value())
+        };
+        let Some(volume) = removed_volume else {
+            write_transaction.abort().context("Failed to abort volume deletion")?;
+            return Ok(None);
+        };
+        {
+            let mut serial_table = write_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
+            let maps_to_volume = serial_table
+                .get(volume.serial_number.as_str())?
+                .is_some_and(|guard| guard.value() == volume_id);
+            if maps_to_volume {
+                serial_table.remove(volume.serial_number.as_str())?;
+            }
+        }
+        let count = delete_volume_files_in_write(&write_transaction, volume_id)?;
+        let revision = bump_index_revision_in_write(&write_transaction)?;
+        write_transaction.commit().context("Failed to commit volume deletion")?;
+        record_committed_revision(self.instance_id, revision);
+
+        debug!("Deleted volume {volume_id} ({}) and {count} files", volume.mount_point);
+        Ok(Some(count))
     }
 
     /// Drop the secondary indexes of the files table before rewriting whole volumes.
@@ -1620,6 +1620,48 @@ fn read_volume_id_set(write_transaction: &redb::WriteTransaction) -> Result<Hash
     Ok(ids)
 }
 
+/// Remove every file entry of a volume and its secondary index rows inside an open write transaction.
+///
+/// Returns the number of removed entries. The caller bumps the index revision and commits.
+fn delete_volume_files_in_write(write_transaction: &redb::WriteTransaction, volume_id: i64) -> Result<usize> {
+    let secondary_active = secondary_indexes_active_in_write(write_transaction)?;
+    let to_delete: Vec<(String, Option<u64>)> = {
+        let files_table = write_transaction.open_table(FILES_TABLE)?;
+        let mut entries = Vec::new();
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if stored.volume_id == volume_id {
+                entries.push((path_guard.value().to_string(), stored.mft_reference));
+            }
+        }
+        entries
+    };
+
+    if !to_delete.is_empty() {
+        {
+            let mut files_table = write_transaction.open_table(FILES_TABLE)?;
+            for (full_path, _) in &to_delete {
+                let _ = files_table.remove(full_path.as_str())?;
+            }
+        }
+        if secondary_active {
+            let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            for (full_path, mft_reference) in &to_delete {
+                if let Some(reference) = mft_reference {
+                    mft_table.remove((volume_id, *reference), full_path.as_str())?;
+                }
+            }
+            drop(mft_table);
+            remove_folded_paths(
+                write_transaction,
+                to_delete.iter().map(|(full_path, _)| full_path.as_str()),
+            )?;
+        }
+    }
+    Ok(to_delete.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2261,6 +2303,82 @@ mod tests {
         // Volume 2 files should remain
         let stats = database.get_stats().unwrap();
         assert_eq!(stats.total_files, 3);
+    }
+
+    #[test]
+    fn test_delete_volume_removes_the_volume_and_only_its_files() {
+        let database = Database::open_in_memory().unwrap();
+        let kept_id = database.upsert_volume(&create_test_volume("VOL_KEEP", "C:")).unwrap();
+        let removed_id = database
+            .upsert_volume(&create_test_volume("VOL_GONE", r"D:\scratch\root"))
+            .unwrap();
+        database
+            .insert_file(&create_test_file(kept_id, "keep.txt", r"C:\keep.txt", 10))
+            .unwrap();
+        for index in 0..3 {
+            database
+                .insert_file(&create_test_file(
+                    removed_id,
+                    &format!("gone{index}.txt"),
+                    &format!(r"D:\scratch\root\gone{index}.txt"),
+                    10,
+                ))
+                .unwrap();
+        }
+        let revision_before = database.index_revision().unwrap();
+
+        assert_eq!(database.delete_volume(removed_id).unwrap(), Some(3));
+
+        let volumes = database.get_all_volumes().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].id, Some(kept_id));
+        assert!(database.get_volume_by_serial("VOL_GONE").unwrap().is_none());
+        assert!(
+            database
+                .get_file_by_path(r"D:\scratch\root\gone0.txt")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            database
+                .get_file_by_path_ignoring_case(r"d:\scratch\root\gone1.txt")
+                .unwrap()
+                .is_none()
+        );
+        assert!(database.get_file_by_path(r"C:\keep.txt").unwrap().is_some());
+        assert_eq!(database.get_stats().unwrap().total_files, 1);
+        assert!(database.index_revision().unwrap() > revision_before);
+    }
+
+    #[test]
+    fn test_delete_volume_without_files_still_removes_the_volume() {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database.upsert_volume(&create_test_volume("VOL_EMPTY", "E:")).unwrap();
+
+        assert_eq!(database.delete_volume(volume_id).unwrap(), Some(0));
+        assert_eq!(database.get_all_volumes().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_delete_volume_with_unknown_id_changes_nothing() {
+        let database = Database::open_in_memory().unwrap();
+        database.upsert_volume(&create_test_volume("VOL_ONLY", "C:")).unwrap();
+        let revision_before = database.index_revision().unwrap();
+
+        assert_eq!(database.delete_volume(9999).unwrap(), None);
+        assert_eq!(database.get_all_volumes().unwrap().len(), 1);
+        assert_eq!(database.index_revision().unwrap(), revision_before);
+    }
+
+    #[test]
+    fn test_deleted_serial_gets_a_new_volume_id_when_indexed_again() {
+        let database = Database::open_in_memory().unwrap();
+        let first_id = database.upsert_volume(&create_test_volume("VOL_AGAIN", "F:")).unwrap();
+        database.delete_volume(first_id).unwrap();
+
+        let second_id = database.upsert_volume(&create_test_volume("VOL_AGAIN", "F:")).unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(database.get_all_volumes().unwrap().len(), 1);
     }
 
     #[test]
