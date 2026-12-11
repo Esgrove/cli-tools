@@ -77,10 +77,8 @@ pub fn prompt_for_directory_name(
         }
         Answer::SaveToIgnored => Ok(PromptResult::SaveToIgnored),
         Answer::CustomName(custom_name) => {
-            if !is_safe_directory_name(custom_name) {
-                cli_tools_common::print_error!(
-                    "Invalid directory name '{custom_name}': must be a single directory name without path separators"
-                );
+            if let Some(problem) = directory_name_problem(custom_name) {
+                cli_tools_common::print_error!("Invalid directory name '{custom_name}': the name {problem}");
                 return Ok(PromptResult::Skipped);
             }
             let custom_path = output_root.join(custom_name);
@@ -103,13 +101,26 @@ pub fn format_filename_with_normalized_highlight(file_path: &Path, normalized_na
 }
 
 /// Return whether `name` is a safe single relative directory component without path traversal.
+///
+/// On Windows the name also has to be one the file system creates exactly as written,
+/// so the moves into the directory are recorded with the path the files end up at.
 #[must_use]
 pub fn is_safe_directory_name(name: &str) -> bool {
-    if name.is_empty() || name.contains(['/', '\\', '\0']) {
-        return false;
+    directory_name_problem(name).is_none()
+}
+
+/// Return why `name` is not a safe single directory name, or `None` when it is one.
+///
+/// The result completes a sentence that starts with the name, such as "contains a path separator".
+#[must_use]
+pub fn directory_name_problem(name: &str) -> Option<&'static str> {
+    if let Some(problem) = cli_tools_common::file_name_problem(name) {
+        return Some(problem);
     }
     let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+    let is_single_name =
+        matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
+    (!is_single_name).then_some("is not a single directory name")
 }
 
 /// Parse one answer to the create directory prompt, ignoring surrounding whitespace.
@@ -198,5 +209,12 @@ mod test_parse_answer {
         assert!(!is_safe_directory_name("../escape"));
         assert!(!is_safe_directory_name("/tmp/abs"));
         assert!(!is_safe_directory_name(r"a\b"));
+    }
+
+    #[test]
+    fn safe_directory_name_rejects_names_windows_cannot_create() {
+        for name in ["Show: Part 2", "Show.", "Show ", "What?", "NUL"] {
+            assert_eq!(is_safe_directory_name(name), !cfg!(windows), "{name}");
+        }
     }
 }

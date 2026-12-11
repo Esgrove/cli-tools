@@ -930,10 +930,8 @@ impl DirMove {
             }
         });
         let effective_name = safe_suggestion.unwrap_or(dir_name);
-        if !prompt::is_safe_directory_name(effective_name) {
-            print_error!(
-                "Invalid directory name '{effective_name}': must be a single directory name without path separators"
-            );
+        if let Some(problem) = prompt::directory_name_problem(effective_name) {
+            print_error!("Invalid directory name '{effective_name}': the name {problem}");
             return Ok(Some(PromptResult::Skipped));
         }
         let dir_path = self.roots.first_output().join(effective_name);
