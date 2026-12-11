@@ -15,9 +15,11 @@ use std::process::{Command, Output, Stdio};
 use cli_tools_common::test_support::TempTree;
 #[cfg(windows)]
 use cli_tools_common::test_support::create_junction;
-use cli_tools_db::legacy_sqlite::rusqlite::{Connection, params};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
-use cli_tools_media::scan_cache::PENDING_FILES_TABLE;
+use cli_tools_media::scan_cache::{
+    PENDING_FILES_TABLE, PENDING_META_TABLE, PendingAction, StoredPendingFile, allocate_next_id, encode_pending,
+    ensure_pending_files_schema,
+};
 use filefind_common::test_support::IndexFixture;
 use redb::{ReadableDatabase, ReadableTable};
 
@@ -74,6 +76,42 @@ fn dirmove_command(home: &Path) -> Command {
 /// Return whether the name database exists anywhere under `home`.
 fn database_exists(home: &TempTree) -> bool {
     home.files().iter().any(|file| file.ends_with("cli-tools.redb"))
+}
+
+/// Store one queued `vconvert` conversion for `full_path` in the database at `redb_path`.
+fn seed_pending_file(redb_path: &Path, full_path: &str) {
+    let database = cli_tools_db::store::open_at(redb_path).expect("open cli-tools.redb");
+    ensure_pending_files_schema(&database).expect("create pending_files");
+    let write_txn = database.begin_write().expect("begin write");
+    {
+        let mut pending = write_txn.open_table(PENDING_FILES_TABLE).expect("open pending_files");
+        let mut meta = write_txn.open_table(PENDING_META_TABLE).expect("open pending meta");
+        let record = StoredPendingFile {
+            id: allocate_next_id(&mut meta).expect("allocate pending ID"),
+            extension: "mkv".to_string(),
+            codec: "h264".to_string(),
+            bitrate_kbps: 8500,
+            size_bytes: 4096,
+            duration: 90.0,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 24.0,
+            bit_depth: 8,
+            action: PendingAction::Convert,
+            movie_mode: false,
+            claimed_by: None,
+            claimed_at: None,
+            created_time: 0,
+            modified_time: None,
+            modified_time_ns: 0,
+            disk_size_bytes: None,
+        };
+        let encoded = encode_pending(&record).expect("encode pending file");
+        pending
+            .insert(full_path, encoded.as_slice())
+            .expect("insert pending file");
+    }
+    write_txn.commit().expect("commit pending file");
 }
 
 /// Standard output as text.
@@ -974,102 +1012,13 @@ fn force_unpacks_without_asking() {
 }
 
 #[test]
-fn refuses_moves_when_legacy_sqlite_lock_holder_is_active() {
-    let tree = TempTree::new();
-    tree.file_with("Inbox/Show.Alpha.S01E01.mkv", "episode");
-    tree.dir("Library/Show Alpha");
-    let home = TempTree::new();
-    let legacy_path = home.join(".local/share/cli-tools/cli-tools.db");
-    std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        .cast_signed();
-    let pid = std::process::id();
-    let connection = Connection::open(&legacy_path).unwrap();
-    connection
-        .execute_batch(
-            r"
-            CREATE TABLE active_locks (
-                canonical_path TEXT PRIMARY KEY,
-                owner_id TEXT NOT NULL,
-                tool TEXT NOT NULL,
-                operation TEXT NOT NULL,
-                pid INTEGER NOT NULL,
-                hostname TEXT NOT NULL,
-                started_at INTEGER NOT NULL,
-                heartbeat_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
-            ",
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO active_locks VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                "/videos/active.mkv",
-                format!("remote-host:{pid}:1"),
-                "vconvert",
-                "convert",
-                i64::from(pid),
-                "remote-host",
-                now,
-                now,
-                now + 120
-            ],
-        )
-        .unwrap();
-    drop(connection);
-
-    let output = run_dirmove(
-        home.path(),
-        &["--auto", "--output", &tree.join("Library").to_string_lossy()],
-        &tree.join("Inbox"),
-    );
-
-    assert!(
-        !output.status.success(),
-        "dirmove must fail closed when a legacy v14 worker holds a live lock"
-    );
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.contains("legacy v14 worker"),
-        "expected actionable legacy worker error, got: {combined}"
-    );
-    assert!(
-        tree.exists("Inbox/Show.Alpha.S01E01.mkv"),
-        "no files should be moved when cutover guard rejects the run"
-    );
-}
-
-#[test]
-fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names() {
+fn db_list_reads_a_database_created_by_another_component_without_mutating_it() {
     let home = TempTree::new();
     let db_dir = home.join(".local/share/cli-tools");
     std::fs::create_dir_all(&db_dir).unwrap();
-    let legacy_path = db_dir.join("cli-tools.db");
     let redb_path = db_dir.join("cli-tools.redb");
 
-    let connection = Connection::open(&legacy_path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-             INSERT INTO schema_migrations VALUES ('dirmove_names', 1);
-             CREATE TABLE directory_names (normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL);
-             INSERT INTO directory_names VALUES ('showalpha', 'Show.Alpha');",
-        )
-        .unwrap();
-    drop(connection);
-
     // Another component already created cli-tools.redb.
-    // Dirmove db list must still report pending migration.
     let database = cli_tools_db::store::open_at(&redb_path).unwrap();
     cli_tools_db::store::migrate_component(&database, "visaparse", 1, |_txn, _ver| Ok(())).unwrap();
     drop(database);
@@ -1079,44 +1028,36 @@ fn db_list_reports_pending_migration_without_mutating_and_migrate_imports_names(
         .args(["db", "list"])
         .output()
         .expect("dirmove db list should run");
-    assert!(
-        !list_before.status.success(),
-        "dirmove db list should report pending migration instead of empty database"
-    );
-    let list_stderr = String::from_utf8_lossy(&list_before.stderr);
-    assert!(
-        list_stderr.contains("dirmove database migrate"),
-        "expected actionable migration command, got: {list_stderr}"
-    );
+    assert!(list_before.status.success(), "{list_before:?}");
+    let before_stdout = String::from_utf8_lossy(&list_before.stdout);
+    assert!(before_stdout.contains("Database entries: 0"), "{before_stdout}");
     assert_eq!(
         std::fs::read(&redb_path).unwrap(),
         redb_bytes_before,
         "dirmove db list must not mutate cli-tools.redb"
     );
 
-    let migrate_output = dirmove_command(home.path())
-        .args(["db", "migrate"])
+    let add_output = dirmove_command(home.path())
+        .args(["db", "add", "Show.Alpha"])
         .output()
-        .expect("dirmove db migrate should run");
+        .expect("dirmove db add should run");
     assert!(
-        migrate_output.status.success(),
-        "dirmove db migrate failed: {}",
-        String::from_utf8_lossy(&migrate_output.stderr)
+        add_output.status.success(),
+        "dirmove db add failed: {}",
+        String::from_utf8_lossy(&add_output.stderr)
     );
-    let migrate_stdout = String::from_utf8_lossy(&migrate_output.stdout);
-    assert!(migrate_stdout.contains("1 directory name(s)"), "{migrate_stdout}");
 
     let list_after = dirmove_command(home.path())
         .args(["db", "list"])
         .output()
-        .expect("dirmove db list should run after migration");
+        .expect("dirmove db list should run after adding a name");
     assert!(list_after.status.success(), "{list_after:?}");
     let after_stdout = String::from_utf8_lossy(&list_after.stdout);
     assert!(after_stdout.contains("Show.Alpha"), "{after_stdout}");
 }
 
 #[test]
-fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconvert_run() {
+fn moves_vconvert_pending_jobs_with_their_files() {
     let home = TempTree::new();
     let tree = TempTree::with_entries(&["Inbox/Show.Alpha.S01E01.mkv", "Library/Show.Alpha/"]);
     let canonical_tree = dunce::canonicalize(tree.path()).unwrap();
@@ -1128,40 +1069,8 @@ fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconver
 
     let db_dir = home.join(".local/share/cli-tools");
     std::fs::create_dir_all(&db_dir).unwrap();
-    let legacy_path = db_dir.join("cli-tools.db");
     let redb_path = db_dir.join("cli-tools.redb");
-
-    let connection = Connection::open(&legacy_path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-             INSERT INTO schema_migrations VALUES ('vconvert_pending', 1);
-             CREATE TABLE pending_files (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 full_path TEXT NOT NULL UNIQUE,
-                 extension TEXT NOT NULL,
-                 codec TEXT NOT NULL,
-                 bitrate_kbps INTEGER NOT NULL,
-                 size_bytes INTEGER NOT NULL,
-                 duration REAL NOT NULL,
-                 width INTEGER NOT NULL,
-                 height INTEGER NOT NULL,
-                 frames_per_second REAL NOT NULL,
-                 action TEXT NOT NULL,
-                 created_time INTEGER NOT NULL DEFAULT 0,
-                 modified_time INTEGER NOT NULL DEFAULT 0
-             );",
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO pending_files (
-                 full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, action
-             ) VALUES (?1, 'mkv', 'h264', 8500, 4096, 90.0, 1920, 1080, 24.0, 'convert')",
-            [source_file.to_string_lossy().as_ref()],
-        )
-        .unwrap();
-    drop(connection);
+    seed_pending_file(&redb_path, &source_file.to_string_lossy());
 
     let output = run_dirmove(
         home.path(),
@@ -1177,7 +1086,7 @@ fn preserves_legacy_vconvert_pending_jobs_when_moving_files_before_first_vconver
 
     let redb = cli_tools_db::store::open_read_only_at(&redb_path)
         .unwrap()
-        .expect("cli-tools.redb should be created");
+        .expect("cli-tools.redb should exist");
     let read_txn = redb.begin_read().unwrap();
     let table = read_txn.open_table(PENDING_FILES_TABLE).unwrap();
     let mut paths: Vec<String> = table
