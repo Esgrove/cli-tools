@@ -2158,6 +2158,30 @@ mod test_file_handling_mutation_gaps {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn check_destination_parents_rejects_a_junction_and_a_directory_symlink_parent() {
+        let tree = TempTree::new();
+        tree.file_with("real_parent/nested/existing.txt", "x");
+        let junction = tree.join("junction_parent");
+        crate::test_support::create_junction(&tree.join("real_parent"), &junction);
+
+        let junction_error = check_destination_parents(tree.path(), &junction.join("child.txt"))
+            .expect_err("a junction parent must fail");
+        assert_eq!(junction_error.kind(), io::ErrorKind::NotADirectory);
+        let nested_error = check_destination_parents(tree.path(), &junction.join(r"nested\child.txt"))
+            .expect_err("a junction further up the path must fail");
+        assert_eq!(nested_error.kind(), io::ErrorKind::NotADirectory);
+        assert!(check_destination_parents(tree.path(), &tree.join(r"real_parent\nested\child.txt")).is_ok());
+
+        // Creating a symlink needs Developer Mode or an elevated process.
+        if let Some(link) = tree.try_symlink("real_parent", "link_parent") {
+            let link_error = check_destination_parents(tree.path(), &link.join("child.txt"))
+                .expect_err("a directory symlink parent must fail");
+            assert_eq!(link_error.kind(), io::ErrorKind::NotADirectory);
+        }
+    }
+
     #[test]
     fn copy_file_with_times_rejects_existing_directory_target_and_same_canonical_path() {
         let tree = TempTree::new();
