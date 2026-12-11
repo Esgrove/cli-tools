@@ -5,6 +5,8 @@
 //! and returns the entries as [`ScanEntry`] values sorted by path.
 //! The [`DirectoryReader`] trait lets tests and benchmarks replace the file system,
 //! for example to model the latency of a network share.
+//! [`fill_file_sizes`] reads the sizes of already listed entries on a pool of the same kind,
+//! for scans whose listing carries no sizes, such as an MFT enumeration.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::normalize_drive_root;
@@ -24,6 +27,12 @@ use crate::types::FileEntry;
 /// Directory reads mostly wait on the disk or the network,
 /// so more threads than cores hide HDD seek and network round trip latency.
 pub const DEFAULT_WALK_THREADS: usize = 32;
+
+/// Default number of file sizes read at the same time.
+///
+/// A size read of a cached file is kernel work that contends on shared locks.
+/// On a 16 core machine the reads are fastest on 6 to 8 threads, and slower again on more.
+pub const DEFAULT_SIZE_THREADS: usize = 8;
 
 /// Entry from a directory walk.
 #[derive(Debug, Clone)]
@@ -299,6 +308,39 @@ pub fn walk_directory_report_with(
         entries,
         incomplete_directories,
     })
+}
+
+/// Set the size of every file in `entries` to what `file_size` returns for its full path.
+///
+/// Directories keep the size they have, and `file_size` is never called for them.
+/// Each size is one file system call that mostly waits on the kernel or the disk,
+/// so the calls run side by side on a dedicated pool of `threads` threads,
+/// which also keeps them off the shared pool that answers searches.
+/// With one thread the sizes are read on the calling thread in entry order.
+///
+/// # Errors
+/// Returns an error if the thread pool cannot start.
+pub fn fill_file_sizes(
+    entries: &mut [FileEntry],
+    threads: usize,
+    file_size: impl Fn(&str) -> u64 + Sync,
+) -> Result<()> {
+    let read_size = |entry: &mut FileEntry| {
+        if !entry.is_directory {
+            entry.size = file_size(&entry.full_path);
+        }
+    };
+    if threads <= 1 {
+        entries.iter_mut().for_each(read_size);
+        return Ok(());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("filefind-size-{index}"))
+        .build()
+        .context("Failed to start the file size thread pool")?;
+    pool.install(|| entries.par_iter_mut().for_each(read_size));
+    Ok(())
 }
 
 /// Read `directory` on the walk pool, then queue each of its subdirectories as its own read.
@@ -826,5 +868,110 @@ mod test_walk_order {
             "entries are not in path string order"
         );
         assert_eq!(entries.len(), 1 + 4 * (2 + 3));
+    }
+}
+
+#[cfg(test)]
+mod test_fill_file_sizes {
+    use super::*;
+
+    /// Size every entry holds before its size is read.
+    const UNREAD_SIZE: u64 = 99;
+
+    /// Entry at `full_path` holding the unread size.
+    fn entry(full_path: &str, is_directory: bool) -> FileEntry {
+        FileEntry {
+            id: None,
+            volume_id: 0,
+            parent_id: None,
+            name: full_path.rsplit('/').next().unwrap_or(full_path).to_string(),
+            full_path: full_path.to_string(),
+            is_directory,
+            size: UNREAD_SIZE,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        }
+    }
+
+    /// A root directory followed by `count` entries, of which every tenth is a directory.
+    fn mixed_entries(count: usize) -> Vec<FileEntry> {
+        let mut entries = vec![entry("/root", true)];
+        entries.extend((0..count).map(|index| entry(&format!("/root/entry{index}"), index % 10 == 9)));
+        entries
+    }
+
+    /// Size a fake file system reports for `path`, which differs between the generated paths.
+    fn fake_size(path: &str) -> u64 {
+        path.bytes()
+            .fold(0_u64, |size, byte| size.wrapping_mul(31).wrapping_add(u64::from(byte)))
+    }
+
+    /// The full paths of the files in `entries`, in entry order.
+    fn file_paths(entries: &[FileEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter(|entry| !entry.is_directory)
+            .map(|entry| entry.full_path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn empty_entries_need_no_reads() {
+        for threads in [0, 1, 8] {
+            let mut entries = Vec::new();
+            fill_file_sizes(&mut entries, threads, |_| unreachable!("no entry to read")).unwrap();
+            assert_eq!(entries, Vec::new());
+        }
+    }
+
+    #[test]
+    fn every_thread_count_gives_the_sizes_of_a_sequential_read() {
+        let mut expected = mixed_entries(1000);
+        for entry in &mut expected {
+            if !entry.is_directory {
+                entry.size = fake_size(&entry.full_path);
+            }
+        }
+        for threads in [0, 1, 2, 8, 32] {
+            let mut entries = mixed_entries(1000);
+            fill_file_sizes(&mut entries, threads, fake_size).unwrap();
+            assert_eq!(entries, expected, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn sizes_are_read_once_per_file_and_never_for_directories() {
+        for threads in [1, 8] {
+            let mut entries = mixed_entries(200);
+            let requests = Mutex::new(Vec::new());
+            fill_file_sizes(&mut entries, threads, |path| {
+                requests.lock().unwrap().push(path.to_string());
+                7
+            })
+            .unwrap();
+            let mut requested = requests.into_inner().unwrap();
+            requested.sort_unstable();
+            let mut files = file_paths(&entries);
+            files.sort_unstable();
+            assert_eq!(requested, files, "{threads} threads");
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| entry.size == if entry.is_directory { UNREAD_SIZE } else { 7 })
+            );
+        }
+    }
+
+    #[test]
+    fn one_thread_reads_in_entry_order() {
+        let mut entries = mixed_entries(50);
+        let requests = Mutex::new(Vec::new());
+        fill_file_sizes(&mut entries, 1, |path| {
+            requests.lock().unwrap().push(path.to_string());
+            0
+        })
+        .unwrap();
+        assert_eq!(requests.into_inner().unwrap(), file_paths(&entries));
     }
 }

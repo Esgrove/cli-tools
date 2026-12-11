@@ -4,7 +4,9 @@
 //! and with readers that add a delay per directory to model the round trips of a network share.
 //! The staircase tree puts one slow directory at every depth,
 //! which measures whether a slow directory holds back the directories deeper in the tree.
+//! The file size group reads the size of every file of a walked tree on one thread and on the default thread count.
 
+use std::fs;
 use std::hint::black_box;
 use std::io;
 use std::path::Path;
@@ -12,10 +14,12 @@ use std::thread;
 use std::time::Duration;
 
 use cli_tools_common::test_support::TempTree;
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use filefind_common::IndexScope;
+use filefind_common::types::FileEntry;
 use filefind_common::walk::{
-    DEFAULT_WALK_THREADS, DirectoryItem, DirectoryReader, FileSystemReader, walk_directory_with,
+    DEFAULT_SIZE_THREADS, DEFAULT_WALK_THREADS, DirectoryItem, DirectoryReader, FileSystemReader, fill_file_sizes,
+    walk_directory_with,
 };
 
 /// Delay of every directory read in the network models.
@@ -26,6 +30,12 @@ const SLOW_DIRECTORY_DELAY: Duration = Duration::from_millis(20);
 
 /// Depth of the staircase tree.
 const STAIRCASE_DEPTH: usize = 8;
+
+/// Number of directories in the file size tree.
+const SIZE_TREE_DIRECTORIES: usize = 100;
+
+/// Number of files in each directory of the file size tree.
+const SIZE_TREE_FILES_PER_DIRECTORY: usize = 100;
 
 /// File system reader that waits before each directory read, longer for directories named "slow".
 struct DelayedReader;
@@ -74,6 +84,22 @@ fn staircase_tree() -> TempTree {
     tree
 }
 
+/// Tree of 100 directories with 100 files each.
+fn size_tree() -> TempTree {
+    let tree = TempTree::new();
+    for directory in 0..SIZE_TREE_DIRECTORIES {
+        for file in 0..SIZE_TREE_FILES_PER_DIRECTORY {
+            tree.file(&format!("dir{directory:03}/file{file:03}.txt"));
+        }
+    }
+    tree
+}
+
+/// Size of the file at `path` from the file system, or 0 when it cannot be read.
+fn metadata_size(path: &str) -> u64 {
+    fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
 /// Scope that indexes only the root of `tree`.
 fn scope_for(tree: &TempTree) -> IndexScope {
     IndexScope::new(vec![tree.path().to_string_lossy().into_owned()], Vec::new(), Vec::new())
@@ -104,5 +130,33 @@ fn bench_walk(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_walk);
+/// Benchmark reading the size of every file of a walked tree on one thread and on the default thread count.
+///
+/// This is the size pass of an MFT scan, whose enumeration returns names without sizes.
+fn bench_file_sizes(c: &mut Criterion) {
+    let tree = size_tree();
+    let scope = scope_for(&tree);
+    let entries: Vec<FileEntry> = walk_directory_with(tree.path(), &scope, &FileSystemReader, DEFAULT_WALK_THREADS)
+        .expect("walk tree")
+        .into_iter()
+        .map(|entry| entry.into_file_entry(0))
+        .collect();
+    let file_count = entries.iter().filter(|entry| !entry.is_directory).count();
+
+    let mut group = c.benchmark_group("walk/file_sizes");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(file_count as u64));
+    for threads in [1, DEFAULT_SIZE_THREADS] {
+        group.bench_function(BenchmarkId::new("threads", threads), |bench| {
+            bench.iter_batched_ref(
+                || entries.clone(),
+                |sized| fill_file_sizes(black_box(sized), threads, metadata_size).expect("read sizes"),
+                BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_walk, bench_file_sizes);
 criterion_main!(benches);
