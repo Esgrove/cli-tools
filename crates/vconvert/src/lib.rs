@@ -2,7 +2,7 @@
 //!
 //! Gathers video files, classifies them with ffprobe and a scan cache,
 //! and renames, remuxes, muxes subtitles into, or converts each file with ffmpeg,
-//! keeping the files still to process in a `SQLite` database between runs.
+//! keeping the files still to process in a `redb` database between runs.
 //! Nothing here reads command line arguments or prints.
 //! Progress is reported to a `ConvertObserver`, so other projects decide how to show it.
 

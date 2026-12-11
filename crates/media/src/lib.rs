@@ -2,7 +2,7 @@
 //!
 //! Provides the canonical video extension list, video resolution parsing and labelling,
 //! video metadata from ffprobe, content hashing for files,
-//! and the optional `SQLite` backed scan cache (behind the `scan-cache` feature).
+//! and the optional `redb` backed scan cache (behind the `scan-cache` feature).
 
 #![cfg_attr(test, allow(clippy::panic_in_result_fn))]
 

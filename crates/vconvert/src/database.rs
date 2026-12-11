@@ -13,16 +13,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-#[cfg(all(test, feature = "legacy-sqlite-import"))]
-use cli_tools_db::legacy_sqlite;
 use cli_tools_db::store;
-#[cfg(test)]
-use cli_tools_media::scan_cache::PENDING_SCHEMA_VERSION;
 pub use cli_tools_media::scan_cache::PendingAction;
+#[cfg(test)]
+use cli_tools_media::scan_cache::{PENDING_COMPONENT, PENDING_SCHEMA_VERSION};
 use cli_tools_media::scan_cache::{
-    LEGACY_VCONVERT_DB, PENDING_COMPONENT, PENDING_FILES_TABLE, PENDING_META_TABLE, StoredPendingFile,
-    allocate_next_id, decode_pending, encode_pending, ensure_pending_files_schema,
-    ensure_schema as ensure_media_cache_schema, mount_root_is_available,
+    PENDING_FILES_TABLE, PENDING_META_TABLE, StoredPendingFile, allocate_next_id, decode_pending, encode_pending,
+    ensure_pending_files_schema, ensure_schema as ensure_media_cache_schema, mount_root_is_available,
 };
 use rayon::prelude::*;
 use redb::{Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable};
@@ -189,20 +186,12 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
-        if !resolved.legacy_sources.is_empty() {
-            cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
-        }
-        let database = store::open_at(&resolved.destination)?;
-        #[cfg(feature = "legacy-sqlite-import")]
-        let legacy_paths = resolved.legacy_sources;
-        #[cfg(not(feature = "legacy-sqlite-import"))]
-        let legacy_paths: Vec<PathBuf> = Vec::new();
+        let database = store::open_at(path)?;
         let instance = Self {
             backend: DatabaseBackend::ReadWrite(database),
-            db_path: Some(resolved.destination),
+            db_path: Some(path.to_path_buf()),
         };
-        instance.initialize_with_legacy(&legacy_paths)?;
+        instance.initialize()?;
         Ok(instance)
     }
 
@@ -216,7 +205,7 @@ impl Database {
             backend: DatabaseBackend::ReadWrite(database),
             db_path: None,
         };
-        instance.initialize_with_legacy(&[])?;
+        instance.initialize()?;
         Ok(instance)
     }
 
@@ -234,13 +223,12 @@ impl Database {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
-        let Some(database) = store::open_read_only_at(&resolved.destination)? else {
+        let Some(database) = store::open_read_only_at(path)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             backend: DatabaseBackend::ReadOnly(database),
-            db_path: Some(resolved.destination),
+            db_path: Some(path.to_path_buf()),
         }))
     }
 
@@ -812,46 +800,10 @@ impl Database {
         }
     }
 
-    /// Get the resolved `redb` database path for display purposes.
+    /// Get the `redb` database path for display purposes.
     #[must_use]
     pub fn path() -> PathBuf {
-        store::database_path().map_or_else(
-            |_| PathBuf::from(store::DATABASE_FILENAME),
-            |path| Self::resolve_display_path(&path),
-        )
-    }
-
-    /// Inspect whether legacy `vconvert`
-    /// or shared media cache `SQLite` state is waiting to migrate into the default unified `cli-tools.redb` database
-    /// without creating or mutating any files.
-    ///
-    /// # Errors
-    /// Returns an error if the database path cannot be resolved or inspected.
-    pub fn pending_migration() -> Result<Option<store::PendingMigrationInfo>> {
-        let path = store::database_path()?;
-        Self::pending_migration_at(&path)
-    }
-
-    /// Inspect whether legacy `vconvert` or shared media cache `SQLite` state is waiting to migrate at `path`
-    /// without creating or mutating any files.
-    ///
-    /// # Errors
-    /// Returns an error if database paths cannot be resolved or inspected.
-    pub fn pending_migration_at(path: &Path) -> Result<Option<store::PendingMigrationInfo>> {
-        if let Some(info) = store::pending_unified_component_migration(
-            path,
-            &[LEGACY_VCONVERT_DB],
-            PENDING_COMPONENT,
-            &["pending_files"],
-        )? {
-            return Ok(Some(info));
-        }
-        store::pending_unified_component_migration(
-            path,
-            &[LEGACY_VCONVERT_DB],
-            "media_cache",
-            &["scanned_files", "file_hashes"],
-        )
+        store::database_path().unwrap_or_else(|_| PathBuf::from(store::DATABASE_FILENAME))
     }
 
     /// Release every pending-file claim owned by `owner_id` in the database at `db_path`.
@@ -861,34 +813,18 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or updated.
     pub fn release_all_pending_claims_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
-        let resolved = store::resolve_unified_database_paths(db_path, &[LEGACY_VCONVERT_DB])?;
-        if !resolved.destination.is_file() {
+        if !db_path.is_file() {
             return Ok(0);
         }
-        let database = store::open_at(&resolved.destination)?;
+        let database = store::open_at(db_path)?;
         release_claims_in_database(&database, owner_id)
     }
 
     /// Initialize shared media cache and `pending_files` schemas via versioned migrations.
-    ///
-    /// Legacy `pending_files` rows are imported inside the initial migration transaction
-    /// so a failed import rolls back cleanly instead of recording the schema version as initialized.
-    fn initialize_with_legacy(&self, legacy_paths: &[PathBuf]) -> Result<()> {
-        let database = self.require_writable()?;
-        ensure_media_cache_schema(database, legacy_paths)?;
-        ensure_pending_files_schema(database, legacy_paths)
-    }
-
-    #[cfg(test)]
     fn initialize(&self) -> Result<()> {
-        self.initialize_with_legacy(&[])
-    }
-
-    /// Resolve `requested` to the active `redb` destination path for display, falling back to `requested`.
-    #[must_use]
-    fn resolve_display_path(requested: &Path) -> PathBuf {
-        store::resolve_unified_database_paths(requested, &[LEGACY_VCONVERT_DB])
-            .map_or_else(|_| requested.to_path_buf(), |resolved| resolved.destination)
+        let database = self.require_writable()?;
+        ensure_media_cache_schema(database)?;
+        ensure_pending_files_schema(database)
     }
 }
 
@@ -3155,222 +3091,6 @@ mod test_unified_db_and_leasing {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].full_path, movie_a);
     }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn migrates_legacy_vconvert_db_into_cli_tools_redb() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.redb");
-
-        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        legacy_conn
-            .execute_batch(
-                r"
-                CREATE TABLE pending_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    extension TEXT NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 10,
-                    action TEXT NOT NULL,
-                    created_time INTEGER NOT NULL,
-                    modified_time INTEGER
-                );
-                INSERT INTO pending_files (
-                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                    frames_per_second, bit_depth, action, created_time
-                ) VALUES
-                    ('/legacy/clip.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100),
-                    ('/legacy/bad_fps.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 0.5, 10, 'convert', 100);
-                ",
-            )
-            .unwrap();
-        drop(legacy_conn);
-
-        let db = Database::open_at(&unified_path).unwrap();
-        let row = db
-            .get_pending_file(Path::new("/legacy/clip.mkv"))
-            .unwrap()
-            .expect("legacy pending row imported");
-        assert_eq!(row.bit_depth, 10);
-        assert_eq!(row.action, PendingAction::Convert);
-        assert!(db.get_pending_file(Path::new("/legacy/bad_fps.mkv")).unwrap().is_none());
-        assert!(legacy_path.is_file());
-    }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn failed_legacy_pending_import_rolls_back_schema_version_and_retries_once_repaired() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.redb");
-
-        // Create a legacy database whose pending_files table is malformed (missing required columns).
-        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        legacy_conn
-            .execute_batch("CREATE TABLE pending_files (id INTEGER PRIMARY KEY, full_path TEXT NOT NULL);")
-            .unwrap();
-        drop(legacy_conn);
-
-        assert!(
-            Database::open_at(&unified_path).is_err(),
-            "opening with a broken legacy pending_files schema should fail"
-        );
-        let check_conn = store::open_at(&unified_path).unwrap();
-        assert_eq!(
-            store::current_component_version(&check_conn, PENDING_COMPONENT).unwrap(),
-            0,
-            "failed legacy import must not mark pending schema as initialized"
-        );
-        drop(check_conn);
-
-        // Repair the legacy database and reopen.
-        // The pending row must now import.
-        std::fs::remove_file(&legacy_path).unwrap();
-        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        legacy_conn
-            .execute_batch(
-                r"
-                CREATE TABLE pending_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    extension TEXT NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 10,
-                    action TEXT NOT NULL,
-                    created_time INTEGER NOT NULL,
-                    modified_time INTEGER
-                );
-                INSERT INTO pending_files (
-                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                    frames_per_second, bit_depth, action, created_time
-                ) VALUES ('/legacy/repaired.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100);
-                ",
-            )
-            .unwrap();
-        drop(legacy_conn);
-
-        let db = Database::open_at(&unified_path).unwrap();
-        let row = db
-            .get_pending_file(Path::new("/legacy/repaired.mkv"))
-            .unwrap()
-            .expect("repaired legacy pending row should import on retry");
-        assert_eq!(row.bit_depth, 10);
-
-        // Removing the imported row and reopening must not re-import it from the legacy file.
-        db.remove_pending_file(Path::new("/legacy/repaired.mkv")).unwrap();
-        drop(db);
-
-        let reopened = Database::open_at(&unified_path).unwrap();
-        assert!(
-            reopened
-                .get_pending_file(Path::new("/legacy/repaired.mkv"))
-                .unwrap()
-                .is_none(),
-            "already-initialized database must not re-import removed legacy rows"
-        );
-    }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn cleared_initialized_unified_sqlite_component_does_not_resurrect_standalone_vconvert_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let unified_sqlite = dir.path().join("cli-tools.db");
-        let standalone_sqlite = dir.path().join("vconvert.db");
-        let unified_redb = dir.path().join("cli-tools.redb");
-
-        let unified_conn = legacy_sqlite::rusqlite::Connection::open(&unified_sqlite).unwrap();
-        unified_conn
-            .execute_batch(
-                r"
-                CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-                INSERT INTO schema_migrations (component, version) VALUES ('vconvert_pending', 2);
-                INSERT INTO schema_migrations (component, version) VALUES ('media_cache', 2);
-                CREATE TABLE pending_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    extension TEXT NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 10,
-                    action TEXT NOT NULL,
-                    created_time INTEGER NOT NULL,
-                    modified_time INTEGER
-                );
-                CREATE TABLE scanned_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 8,
-                    scanned_time INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 0
-                );
-                ",
-            )
-            .unwrap();
-        drop(unified_conn);
-
-        let standalone_conn = legacy_sqlite::rusqlite::Connection::open(&standalone_sqlite).unwrap();
-        standalone_conn
-            .execute_batch(
-                r"
-                CREATE TABLE pending_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    extension TEXT NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 10,
-                    action TEXT NOT NULL,
-                    created_time INTEGER NOT NULL,
-                    modified_time INTEGER
-                );
-                INSERT INTO pending_files (
-                    full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                    frames_per_second, bit_depth, action, created_time
-                ) VALUES ('/stale/deleted_in_v14.mkv', 'mkv', 'h264', 9000, 1000, 60.0, 1920, 1080, 24.0, 10, 'convert', 100);
-                ",
-            )
-            .unwrap();
-        drop(standalone_conn);
-
-        let db = Database::open_at(&unified_redb).unwrap();
-        assert!(
-            db.get_pending_file(Path::new("/stale/deleted_in_v14.mkv"))
-                .unwrap()
-                .is_none(),
-            "cleared unified cli-tools.db must be authoritative over stale vconvert.db"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -3692,47 +3412,5 @@ mod test_database_mutation_gaps {
             ..same_secs
         };
         assert!(stale_secs.is_changed_from(&metadata));
-    }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn open_at_refuses_active_legacy_worker_even_when_redb_already_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let redb_path = dir.path().join("cli-tools.redb");
-        let legacy_path = dir.path().join("cli-tools.db");
-
-        // Initialize cli-tools.redb first at schema version 1.
-        drop(Database::open_at(&redb_path).unwrap());
-
-        // Seed an active legacy v14 lock in sibling cli-tools.db.
-        let conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        conn.execute_batch(&format!(
-            "CREATE TABLE active_locks (
-                 canonical_path TEXT PRIMARY KEY,
-                 owner_id TEXT NOT NULL,
-                 tool TEXT NOT NULL,
-                 pid INTEGER NOT NULL,
-                 hostname TEXT NOT NULL,
-                 expires_at INTEGER NOT NULL
-             );
-             INSERT INTO active_locks VALUES (
-                 '/media/clip.mkv', 'owner-1', 'vconvert', {}, 'legacy-host', {}
-             );",
-            std::process::id(),
-            i64::MAX / 2
-        ))
-        .unwrap();
-        drop(conn);
-
-        let Err(error) = Database::open_at(&redb_path) else {
-            panic!("read-write open_at must fail closed when a legacy v14 worker is active");
-        };
-        assert!(error.to_string().contains("legacy v14 worker"), "{error}");
-
-        // Read-only inspection still succeeds.
-        assert!(Database::open_read_only_at(&redb_path).unwrap().is_some());
-
-        // Legacy SQLite display path resolves to the sibling redb destination.
-        assert_eq!(Database::resolve_display_path(&legacy_path), redb_path);
     }
 }

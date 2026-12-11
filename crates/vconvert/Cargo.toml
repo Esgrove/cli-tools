@@ -18,9 +18,7 @@ path = "src/bin/vconvert/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli", "legacy-sqlite-import"]
-# Import existing pending and scan cache rows from legacy `SQLite` files once on first open.
-legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import", "cli-tools-media/legacy-sqlite-import"]
+default = ["cli"]
 # Dependencies of the vconvert binary, left out by library users with `default-features = false`.
 cli = [
     "cli-tools-common/completion",

@@ -25,9 +25,6 @@ serde = { workspace = true, optional = true }
 walkdir = { workspace = true }
 
 [features]
-default = ["legacy-sqlite-import"]
-# Read-only one-time import from legacy SQLite `.db` files when `scan-cache` is enabled.
-legacy-sqlite-import = ["cli-tools-db?/legacy-sqlite-import"]
 scan-cache = ["dep:cli-tools-db", "dep:postcard", "dep:redb", "dep:serde"]
 
 [dev-dependencies]

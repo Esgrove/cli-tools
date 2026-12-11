@@ -1,18 +1,10 @@
-//! Shared `pending_files` table schema, record codec, and one-time legacy `SQLite` import.
+//! Shared `pending_files` table schema and record codec.
 //!
 //! Lives in `cli-tools-media` below `vconvert` so every tool that moves, renames, or deletes media files
-//! (`dirmove`, `dupefind`, `vres`, and `vconvert`) can initialize and import legacy `pending_files` rows
+//! (`dirmove`, `dupefind`, `vres`, and `vconvert`) can initialize the `pending_files` table
 //! before mutating paths on disk, keeping queued conversions synchronized even before `vconvert` runs.
 
-#[cfg(feature = "legacy-sqlite-import")]
-use std::collections::HashSet;
-#[cfg(feature = "legacy-sqlite-import")]
-use std::path::Path;
-use std::path::PathBuf;
-
 use anyhow::{Context, Result};
-#[cfg(feature = "legacy-sqlite-import")]
-use cli_tools_db::legacy_sqlite;
 use cli_tools_db::store;
 use redb::{Database, ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -24,9 +16,6 @@ pub const PENDING_COMPONENT: &str = "vconvert_pending";
 
 /// Current schema version for `pending_files`.
 pub const PENDING_SCHEMA_VERSION: u64 = 1;
-
-/// Legacy `vconvert` database filename imported on first migration into `cli-tools.redb`.
-pub const LEGACY_VCONVERT_DB: &str = "vconvert.db";
 
 /// Metadata table storing monotonic counters for `pending_files`.
 pub const PENDING_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("vconvert_pending_meta");
@@ -87,7 +76,7 @@ pub enum PendingAction {
 }
 
 impl PendingAction {
-    /// Parse action from a legacy string label.
+    /// Parse action from its string label, treating unknown labels as a conversion.
     #[must_use]
     pub fn from_label(value: &str) -> Self {
         match value {
@@ -144,146 +133,27 @@ pub fn allocate_next_id(meta: &mut Table<'_, &str, u64>) -> Result<i64> {
     Ok(i64::try_from(next).unwrap_or(i64::MAX))
 }
 
-/// Ensure the `pending_files` and `vconvert_pending_meta` tables exist
-/// and import legacy `SQLite` `pending_files` rows once.
-///
-/// Enforces the quiescent cutover check before importing from legacy `SQLite` files
-/// and respects `schema_migrations` component authority.
+/// Ensure the `pending_files` and `vconvert_pending_meta` tables exist.
 ///
 /// # Errors
-/// Returns an error if legacy workers are active, if reading legacy `SQLite` rows fails,
-/// or if committing the migration transaction fails.
-pub fn ensure_pending_files_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
+/// Returns an error if committing the schema migration transaction fails.
+pub fn ensure_pending_files_schema(database: &Database) -> Result<()> {
     store::migrate_component(
         database,
         PENDING_COMPONENT,
         PENDING_SCHEMA_VERSION,
         |write_txn, current_version| {
             if current_version < 1 {
-                #[cfg(feature = "legacy-sqlite-import")]
-                {
-                    cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_paths)?;
-                    let mut pending = write_txn
-                        .open_table(PENDING_FILES_TABLE)
-                        .context("Failed to create pending_files table")?;
-                    let mut meta = write_txn
-                        .open_table(PENDING_META_TABLE)
-                        .context("Failed to create vconvert_pending_meta table")?;
-                    let authoritative = legacy_sqlite::select_authoritative_legacy_sources(
-                        legacy_paths,
-                        PENDING_COMPONENT,
-                        &["pending_files"],
-                    )?;
-                    for legacy_path in &authoritative {
-                        import_legacy_pending_files(legacy_path, &mut pending, &mut meta)?;
-                    }
-                }
-                #[cfg(not(feature = "legacy-sqlite-import"))]
-                {
-                    let _ = legacy_paths;
-                    let _ = write_txn
-                        .open_table(PENDING_FILES_TABLE)
-                        .context("Failed to create pending_files table")?;
-                    let _ = write_txn
-                        .open_table(PENDING_META_TABLE)
-                        .context("Failed to create vconvert_pending_meta table")?;
-                }
+                write_txn
+                    .open_table(PENDING_FILES_TABLE)
+                    .context("Failed to create pending_files table")?;
+                write_txn
+                    .open_table(PENDING_META_TABLE)
+                    .context("Failed to create vconvert_pending_meta table")?;
             }
             Ok(())
         },
     )
-}
-
-/// Copy `pending_files` rows from a legacy `SQLite` database file into `redb` during initial migration.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_pending_files(
-    legacy_path: &Path,
-    pending_table: &mut Table<'_, &str, &[u8]>,
-    meta_table: &mut Table<'_, &str, u64>,
-) -> Result<()> {
-    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
-        return Ok(());
-    };
-    if !legacy_sqlite::table_exists(&connection, "pending_files")? {
-        return Ok(());
-    }
-
-    let has_bit_depth = legacy_sqlite::column_exists(&connection, "pending_files", "bit_depth")?;
-    let has_mtime_ns = legacy_sqlite::column_exists(&connection, "pending_files", "modified_time_ns")?;
-    let has_disk_size = legacy_sqlite::column_exists(&connection, "pending_files", "disk_size_bytes")?;
-    let has_movie_mode = legacy_sqlite::column_exists(&connection, "pending_files", "movie_mode")?;
-    let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
-    let mtime_ns_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
-    let disk_size_expr = if has_disk_size { "disk_size_bytes" } else { "NULL" };
-    let movie_mode_expr = if has_movie_mode {
-        "movie_mode"
-    } else {
-        "CASE WHEN action = 'subtitle_mux' THEN 1 ELSE 0 END"
-    };
-
-    let sql = format!(
-        "SELECT full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height,
-                frames_per_second, {bit_depth_expr}, action, {movie_mode_expr},
-                created_time, modified_time, {mtime_ns_expr}, {disk_size_expr}
-         FROM pending_files
-         WHERE frames_per_second >= 1.0 AND frames_per_second <= 240.0"
-    );
-    let mut statement = connection.prepare(&sql).with_context(|| {
-        format!(
-            "Failed to prepare legacy pending_files query on {}",
-            legacy_path.display()
-        )
-    })?;
-    let rows = statement
-        .query_map([], |row| {
-            let action_str: String = row.get(10)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                StoredPendingFile {
-                    id: 0,
-                    extension: row.get(1)?,
-                    codec: row.get(2)?,
-                    bitrate_kbps: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    size_bytes: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    duration: row.get(5)?,
-                    width: u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-                    height: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                    frames_per_second: row.get(8)?,
-                    bit_depth: u8::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
-                    action: PendingAction::from_label(&action_str),
-                    movie_mode: row.get::<_, i64>(11)? != 0,
-                    claimed_by: None,
-                    claimed_at: None,
-                    created_time: row.get(12)?,
-                    modified_time: row.get(13)?,
-                    modified_time_ns: row.get(14)?,
-                    disk_size_bytes: row.get::<_, Option<i64>>(15)?.and_then(|size| u64::try_from(size).ok()),
-                },
-            ))
-        })
-        .with_context(|| format!("Failed to read legacy pending_files from {}", legacy_path.display()))?;
-
-    let mut seen_paths = HashSet::new();
-    for row in rows {
-        let (full_path, mut record) = row.context("Failed to decode legacy pending_files row")?;
-        if !seen_paths.insert(full_path.clone()) {
-            continue;
-        }
-        if pending_table
-            .get(full_path.as_str())
-            .context("Failed to check existing pending file during legacy import")?
-            .is_some()
-        {
-            continue;
-        }
-        record.id = allocate_next_id(meta_table)?;
-        let encoded = encode_pending(&record)?;
-        pending_table
-            .insert(full_path.as_str(), encoded.as_slice())
-            .context("Failed to insert legacy pending file")?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

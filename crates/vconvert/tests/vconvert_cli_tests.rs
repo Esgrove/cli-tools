@@ -15,7 +15,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use cli_tools_common::test_support::{fake_tool, unstartable_tool};
-use cli_tools_db::legacy_sqlite::rusqlite::Connection;
 use filefind_common::test_support::IndexFixture;
 use tempfile::TempDir;
 
@@ -801,46 +800,14 @@ fn log_dir_env_var_redirects_run_log_files() {
 }
 
 #[test]
-fn show_db_and_list_extensions_report_pending_migration_and_migrate_db_runs_without_media_tools() {
+fn show_db_and_list_extensions_run_without_media_tools_or_creating_the_database() {
     let temp = TempDir::new().unwrap();
-    let legacy_db = temp.path().join("cli-tools.db");
     let redb_path = temp.path().join("cli-tools.redb");
     let empty_bin = temp.path().join("empty_bin");
     fs::create_dir_all(&empty_bin).unwrap();
 
-    let connection = Connection::open(&legacy_db).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-             INSERT INTO schema_migrations VALUES ('vconvert_pending', 1);
-             CREATE TABLE pending_files (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 full_path TEXT NOT NULL UNIQUE,
-                 extension TEXT NOT NULL,
-                 codec TEXT NOT NULL,
-                 bitrate_kbps INTEGER NOT NULL,
-                 size_bytes INTEGER NOT NULL,
-                 duration REAL NOT NULL,
-                 width INTEGER NOT NULL,
-                 height INTEGER NOT NULL,
-                 frames_per_second REAL NOT NULL,
-                 action TEXT NOT NULL,
-                 created_time INTEGER NOT NULL DEFAULT 0,
-                 modified_time INTEGER NOT NULL DEFAULT 0,
-                 claimed_by TEXT,
-                 claimed_at INTEGER
-             );
-             INSERT INTO pending_files (
-                 full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, action, created_time, modified_time
-             ) VALUES (
-                 '/videos/pending.mkv', 'mkv', 'h264', 9000, 5000, 120.0, 1920, 1080, 24.0, 'convert', 0, 1700000000
-             );",
-        )
-        .unwrap();
-    drop(connection);
-
-    for flag in ["-S", "-E"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+    let run_vconvert = |flag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_vconvert"))
             .arg(flag)
             .env("CLI_TOOLS_CONFIG", "")
             .env("CLI_TOOLS_DB", &redb_path)
@@ -849,53 +816,49 @@ fn show_db_and_list_extensions_report_pending_migration_and_migrate_db_runs_with
             .env("PATH", &empty_bin)
             .env("NO_COLOR", "1")
             .output()
-            .expect("vconvert should run");
+            .expect("vconvert should run")
+    };
+
+    for flag in ["-S", "-E"] {
+        let output = run_vconvert(flag);
         assert!(
-            !output.status.success(),
-            "vconvert {flag} should report pending migration instead of empty database"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("vconvert --migrate-db"),
-            "expected actionable migration message for {flag}, got: {stderr}"
+            output.status.success(),
+            "vconvert {flag} on a missing database failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(!redb_path.exists(), "vconvert {flag} must not create cli-tools.redb");
     }
 
-    // Explicit migration succeeds even with an empty PATH (no ffmpeg/ffprobe needed).
-    let migrate = Command::new(env!("CARGO_BIN_EXE_vconvert"))
-        .arg("--migrate-db")
-        .env("CLI_TOOLS_CONFIG", "")
-        .env("CLI_TOOLS_DB", &redb_path)
-        .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-        .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
-        .env("PATH", &empty_bin)
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("vconvert --migrate-db should run");
-    assert!(
-        migrate.status.success(),
-        "vconvert --migrate-db failed: {}",
-        String::from_utf8_lossy(&migrate.stderr)
-    );
-    let migrate_stdout = String::from_utf8_lossy(&migrate.stdout);
-    assert!(migrate_stdout.contains("1 pending file(s)"), "{migrate_stdout}");
-    assert!(redb_path.is_file());
+    let db = cli_tools_vconvert::Database::open_at(&redb_path).unwrap();
+    let sample_info = cli_tools_vconvert::VideoInfo {
+        codec: "h264".to_string(),
+        bitrate_kbps: 9000,
+        size_bytes: 5000,
+        duration: 120.0,
+        width: 1920,
+        height: 1080,
+        frames_per_second: 24.0,
+        bit_depth: 8,
+        warning: None,
+    };
+    db.upsert_pending_file(
+        Path::new("/videos/pending.mkv"),
+        "mkv",
+        &sample_info,
+        cli_tools_vconvert::PendingAction::Convert,
+    )
+    .unwrap();
+    drop(db);
 
-    // After migration, -S displays the migrated entry cleanly.
-    let show_after = Command::new(env!("CARGO_BIN_EXE_vconvert"))
-        .arg("-S")
-        .env("CLI_TOOLS_CONFIG", "")
-        .env("CLI_TOOLS_DB", &redb_path)
-        .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-        .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
-        .env("PATH", &empty_bin)
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("vconvert -S should run after migration");
-    assert!(show_after.status.success(), "{show_after:?}");
-    let show_stdout = String::from_utf8_lossy(&show_after.stdout);
+    let show = run_vconvert("-S");
+    assert!(show.status.success(), "{show:?}");
+    let show_stdout = String::from_utf8_lossy(&show.stdout);
     assert!(show_stdout.contains("pending.mkv"), "{show_stdout}");
+
+    let extensions = run_vconvert("-E");
+    assert!(extensions.status.success(), "{extensions:?}");
+    let extensions_stdout = String::from_utf8_lossy(&extensions.stdout);
+    assert!(extensions_stdout.contains(".mkv"), "{extensions_stdout}");
 }
 
 #[test]
@@ -906,7 +869,7 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
     fs::write(&config_path, "[video_convert]\ndryrun = true\n").unwrap();
 
     // 1. Absent database: preview mutating commands must fail without creating cli-tools.redb.
-    for flag in ["--clear-db", "--clean-cache", "--migrate-db"] {
+    for flag in ["--clear-db", "--clean-cache"] {
         let cli_preview = Command::new(env!("CARGO_BIN_EXE_vconvert"))
             .args(["--print", flag])
             .env("CLI_TOOLS_CONFIG", "")
@@ -971,7 +934,7 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
     fs::remove_file(&missing_file).unwrap();
     drop(db);
 
-    for flag in ["--clear-db", "--clean-cache", "--migrate-db"] {
+    for flag in ["--clear-db", "--clean-cache"] {
         let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
             .args(["--print", flag])
             .env("CLI_TOOLS_CONFIG", "")
