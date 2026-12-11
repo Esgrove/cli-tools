@@ -12,7 +12,8 @@ use serde_bytes::ByteBuf;
 use test_server::{route, serve, serve_with};
 use tokio::process::Command;
 
-/// Run the CLI against the test server with no real user configuration, proxy, or host filefind index.
+/// Run the CLI against the test server with no real user configuration, proxy, pending setup state,
+/// or host filefind index.
 async fn run(tree: &TempTree, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_qtorrent"))
         .arg(tree.dir("torrents"))
@@ -21,6 +22,7 @@ async fn run(tree: &TempTree, arguments: &[&str]) -> Output {
         .env("USERPROFILE", tree.join("home"))
         .env("FILEFIND_DB", tree.join("home/filefind.db"))
         .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))
+        .env("QTORRENT_PENDING_STATE", tree.join("home/qtorrent-pending.json"))
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .env("CLI_TOOLS_CONFIG", "")
