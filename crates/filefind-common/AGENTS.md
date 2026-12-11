@@ -18,7 +18,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem
 - `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`,
   with optional one-time read-only legacy `filefind.db` import
-- `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning
+- `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning,
+  keeping only the best `limit` matches of a name ordered search while it scans
 - `memory_index.rs` - Compact arena-backed in-memory index with monotonic generation tracking
 - `memory_index/search.rs` - Rayon and SIMD parallel search and duplicate-grouping queries over `MemoryIndex`
 - `memory_index/web_search.rs` - Filtered, sorted, paginated web search queries over `MemoryIndex`
