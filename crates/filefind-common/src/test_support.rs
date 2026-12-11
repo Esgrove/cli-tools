@@ -5,6 +5,12 @@
 //! Tools queue their changes, so listing applies the queue first the way the daemon would,
 //! and [`IndexFixture::pending_change_count`] shows what a run queued before that.
 //! Run the tool with [`IndexFixture::environment`] to point it at the fixture instead of the user's index.
+//!
+//! On Windows with the `ipc` feature, [`PipeDaemon`]
+//! is a mock daemon on a named pipe for tests of code that talks to the daemon.
+
+#[cfg(all(windows, feature = "ipc"))]
+mod pipe_daemon;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -13,6 +19,9 @@ use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV, UserConfig};
 use crate::database::Database;
 use crate::index_updates::IndexUpdater;
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+#[cfg(all(windows, feature = "ipc"))]
+pub use pipe_daemon::PipeDaemon;
 
 /// A temporary filefind index whose single volume is a test root directory.
 pub struct IndexFixture {

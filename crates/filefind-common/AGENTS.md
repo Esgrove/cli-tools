@@ -36,6 +36,7 @@ The other filefind crates have their own `AGENTS.md`:
 - `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
 - `ipc.rs` - Daemon IPC client and 4-byte framed protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
+- `test_support/pipe_daemon.rs` - `PipeDaemon`, a mock daemon on a Windows named pipe for tests of IPC clients
 - `types.rs` - File entries, volumes, and file change events
 - `walk.rs` - Parallel directory walker behind the `walk` feature, with a replaceable `DirectoryReader`
 
