@@ -11,7 +11,7 @@ use redb::{ReadableDatabase, ReadableTable};
 use regex::{Regex, RegexBuilder};
 
 use super::Database;
-use super::schema::FILES_TABLE;
+use super::schema::{FILES_TABLE, StoredFile};
 use crate::types::FileEntry;
 
 /// Precomputed byte needle paired with a SIMD [`ByteSet`] for its leading byte.
@@ -21,6 +21,21 @@ pub struct CompiledNeedle {
     bytes: Vec<u8>,
     /// Precomputed SIMD set containing `bytes[0]`, or empty when `bytes` is empty.
     first_byte: ByteSet,
+}
+
+/// The matches of a name search, cut down to the best `limit` in `(name, full_path)` order as they arrive.
+///
+/// A match becomes a [`FileEntry`] only when it sorts before the worst match kept so far,
+/// so a pattern that matches most of the index allocates a small multiple of `limit` entries
+/// instead of one entry per match.
+struct TopNameMatches {
+    /// Most entries the search returns.
+    limit: usize,
+    /// The kept entries. After a compaction the first `limit` are the best seen,
+    /// with the worst of them in the last of those positions.
+    entries: Vec<FileEntry>,
+    /// Whether a compaction has run, which makes the entry at `limit - 1` the cutoff for new matches.
+    compacted: bool,
 }
 
 impl CompiledNeedle {
@@ -93,6 +108,43 @@ impl CompiledNeedle {
         } else {
             self.matches_bytes(text.to_lowercase().as_bytes())
         }
+    }
+}
+
+impl TopNameMatches {
+    /// Create an empty set that keeps at most `limit` matches.
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: Vec::new(),
+            compacted: false,
+        }
+    }
+
+    /// Offer the matching row `stored` at `full_path`, keeping it when it can still be among the best `limit`.
+    fn offer(&mut self, stored: StoredFile, full_path: &str) {
+        let Some(worst_position) = self.limit.checked_sub(1) else {
+            return;
+        };
+        if self.compacted
+            && let Some(worst) = self.entries.get(worst_position)
+            && (stored.name.as_str(), full_path) >= (worst.name.as_str(), worst.full_path.as_str())
+        {
+            return;
+        }
+        self.entries.push(stored.into_entry(full_path.to_string()));
+        if self.entries.len() >= self.limit.saturating_mul(2) {
+            // The best `limit` entries move to the front, with the worst of them at `worst_position`.
+            self.entries.select_nth_unstable_by(worst_position, compare_by_name);
+            self.entries.truncate(self.limit);
+            self.compacted = true;
+        }
+    }
+
+    /// Return the kept matches sorted by `(name, full_path)`, at most `limit` of them.
+    fn into_sorted(mut self) -> Vec<FileEntry> {
+        sort_and_truncate_by_name(&mut self.entries, self.limit);
+        self.entries
     }
 }
 
@@ -352,16 +404,15 @@ impl Database {
             .open_table(FILES_TABLE)
             .context("Failed to open files table")?;
 
-        let mut matches = Vec::new();
+        let mut matches = TopNameMatches::new(limit);
         for row in files_table.iter()? {
             let (path_guard, file_guard) = row?;
             let stored = file_guard.value();
             if predicate(&stored.name) {
-                matches.push(stored.into_entry(path_guard.value().to_string()));
+                matches.offer(stored, path_guard.value());
             }
         }
-        sort_and_truncate_by_name(&mut matches, limit);
-        Ok(matches)
+        Ok(matches.into_sorted())
     }
 
     /// Scan `FILES_TABLE` in `full_path` order, stopping once `limit` entries match `predicate(name, full_path)`.
@@ -449,16 +500,18 @@ pub fn sort_and_truncate_by_name(entries: &mut Vec<FileEntry>, limit: usize) {
         entries.clear();
         return;
     }
-    let compare = |left: &FileEntry, right: &FileEntry| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.full_path.cmp(&right.full_path))
-    };
     if entries.len() > limit {
-        entries.select_nth_unstable_by(limit, compare);
+        entries.select_nth_unstable_by(limit, compare_by_name);
         entries.truncate(limit);
     }
-    entries.sort_by(compare);
+    entries.sort_by(compare_by_name);
+}
+
+/// Order two entries by `(name, full_path)`, the order of name search results.
+fn compare_by_name(left: &FileEntry, right: &FileEntry) -> std::cmp::Ordering {
+    left.name
+        .cmp(&right.name)
+        .then_with(|| left.full_path.cmp(&right.full_path))
 }
 
 #[cfg(test)]
@@ -778,5 +831,117 @@ mod test_case_sensitive_search {
         let database = seeded_database(&["/a/\u{212A}", "/b/k"]);
         let matches = names(database.search_by_exact_name_with_case("k", false, 10).unwrap());
         assert_eq!(matches, vec!["\u{212A}", "k"]);
+    }
+}
+
+#[cfg(test)]
+mod test_top_name_matches {
+    use super::*;
+
+    /// Limits around the compaction points of small inputs, past the row count, and unlimited.
+    const LIMITS: [usize; 10] = [0, 1, 2, 3, 7, 50, 119, 120, 125, usize::MAX];
+
+    /// One matching row, the name and full path of a stored file.
+    struct Row {
+        name: String,
+        full_path: String,
+    }
+
+    /// 120 rows whose 13 names repeat across unique paths, in ascending path order.
+    fn rows() -> Vec<Row> {
+        (0..120_usize)
+            .map(|index| Row {
+                name: format!("name{:02}.txt", (index * 7) % 13),
+                full_path: format!("/root/dir{:03}/name{:02}.txt", index, (index * 7) % 13),
+            })
+            .collect()
+    }
+
+    /// The stored value of `row`.
+    fn stored(row: &Row) -> StoredFile {
+        StoredFile {
+            id: 1,
+            volume_id: 1,
+            parent_id: None,
+            name: row.name.clone(),
+            is_directory: false,
+            size: 0,
+            created_time: None,
+            modified_time: None,
+            mft_reference: None,
+        }
+    }
+
+    /// Every row as an entry, sorted and truncated in one step.
+    fn sorted_reference(rows: &[Row], limit: usize) -> Vec<FileEntry> {
+        let mut entries: Vec<FileEntry> = rows
+            .iter()
+            .map(|row| stored(row).into_entry(row.full_path.clone()))
+            .collect();
+        sort_and_truncate_by_name(&mut entries, limit);
+        entries
+    }
+
+    /// The matches kept when the rows are offered one at a time.
+    fn offered(rows: &[Row], limit: usize) -> Vec<FileEntry> {
+        let mut matches = TopNameMatches::new(limit);
+        for row in rows {
+            matches.offer(stored(row), &row.full_path);
+        }
+        matches.into_sorted()
+    }
+
+    #[test]
+    fn no_rows_give_no_matches() {
+        for limit in LIMITS {
+            assert_eq!(offered(&[], limit), Vec::new());
+        }
+    }
+
+    #[test]
+    fn rows_in_path_order_match_sorting_every_row() {
+        let rows = rows();
+        for limit in LIMITS {
+            assert_eq!(offered(&rows, limit), sorted_reference(&rows, limit), "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn rows_in_reverse_and_scrambled_order_match_sorting_every_row() {
+        let mut reversed = rows();
+        reversed.reverse();
+        let mut scrambled = rows();
+        let count = scrambled.len();
+        for index in 0..count {
+            scrambled.swap(index, (index * 37 + 11) % count);
+        }
+        for rows in [&reversed, &scrambled] {
+            for limit in LIMITS {
+                assert_eq!(offered(rows, limit), sorted_reference(rows, limit), "limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_already_in_name_order_match_sorting_every_row() {
+        let mut rows = rows();
+        rows.sort_by(|left, right| (&left.name, &left.full_path).cmp(&(&right.name, &right.full_path)));
+        for limit in LIMITS {
+            assert_eq!(offered(&rows, limit), sorted_reference(&rows, limit), "limit {limit}");
+        }
+        rows.reverse();
+        for limit in LIMITS {
+            assert_eq!(offered(&rows, limit), sorted_reference(&rows, limit), "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn kept_entries_never_exceed_twice_the_limit() {
+        let rows = rows();
+        let mut matches = TopNameMatches::new(5);
+        for row in &rows {
+            matches.offer(stored(row), &row.full_path);
+            assert!(matches.entries.len() < 10);
+        }
     }
 }
