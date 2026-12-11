@@ -19,6 +19,9 @@ const SCAN_WRITE_ENTRIES: usize = 100_000;
 /// Multiplier that scrambles entry order, coprime with `SCAN_WRITE_ENTRIES`.
 const SCRAMBLE_STEP: usize = 7_919;
 
+/// Number of paths each exact path lookup benchmark looks up per iteration.
+const LOOKUPS: usize = 1_000;
+
 /// Create an in-memory benchmark database with a single indexed volume.
 fn database_with_volume() -> (Database, i64) {
     let database = Database::open_in_memory().expect("open benchmark database");
@@ -313,6 +316,70 @@ fn bench_memory_reload(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark subtree changes against [`MemoryIndex`], each restoring the index for the next iteration.
+///
+/// A daemon applies one of these for every directory a program deletes or renames,
+/// so the cost per change matters more than the size of the subtree.
+fn bench_memory_subtree(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_index/subtree");
+    for count in sizes() {
+        let database = fixture(count, 20);
+        let mut index = MemoryIndex::load_from_database(&database).expect("load memory index");
+        let single_file = index
+            .search_by_path(r"C:\folder_042\", 1)
+            .pop()
+            .expect("fixture file in folder 042");
+        group.bench_function(BenchmarkId::new("delete_one_entry_subtree", count), |bench| {
+            bench.iter(|| {
+                black_box(index.delete_files_under_path(black_box(&single_file.full_path)));
+                index.upsert_file(&single_file);
+            });
+        });
+        group.bench_function(BenchmarkId::new("delete_missing_subtree", count), |bench| {
+            bench.iter(|| black_box(index.delete_files_under_path(black_box(r"C:\folder_042\missing"))));
+        });
+        group.bench_function(BenchmarkId::new("rebase_folder_forward_and_back", count), |bench| {
+            bench.iter(|| {
+                black_box(index.rebase_files_under_path(r"C:\folder_042", r"C:\moved_042", "moved_042"));
+                black_box(index.rebase_files_under_path(r"C:\moved_042", r"C:\folder_042", "folder_042"));
+            });
+        });
+    }
+    group.finish();
+}
+
+/// Benchmark exact path lookups against [`MemoryIndex`].
+fn bench_memory_lookup(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_index/lookup");
+    for count in sizes() {
+        let database = fixture(count, 20);
+        let index = MemoryIndex::load_from_database(&database).expect("load memory index");
+        let all_paths: Vec<String> = database
+            .get_all_files()
+            .expect("read fixture files")
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect();
+        let paths: Vec<&str> = (0..LOOKUPS)
+            .filter_map(|position| all_paths.get(position * SCRAMBLE_STEP % all_paths.len()))
+            .map(String::as_str)
+            .collect();
+        group.throughput(Throughput::Elements(LOOKUPS as u64));
+        group.bench_function(BenchmarkId::new("contains_path", count), |bench| {
+            bench.iter(|| paths.iter().filter(|path| index.contains_path(black_box(path))).count());
+        });
+        group.bench_function(BenchmarkId::new("get_file_by_path", count), |bench| {
+            bench.iter(|| {
+                paths
+                    .iter()
+                    .filter_map(|path| index.get_file_by_path(black_box(path)))
+                    .count()
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_insert,
@@ -321,6 +388,8 @@ criterion_group!(
     bench_scan_write,
     bench_memory_search,
     bench_memory_duplicates,
-    bench_memory_reload
+    bench_memory_reload,
+    bench_memory_subtree,
+    bench_memory_lookup
 );
 criterion_main!(benches);

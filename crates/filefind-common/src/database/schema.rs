@@ -110,7 +110,7 @@ pub(super) struct StoredVolume {
 
 /// Persisted representation of a [`FileEntry`] value under its `full_path` key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct StoredFile {
+pub struct StoredFile {
     /// Monotonic entry identifier.
     pub id: i64,
     /// Owning volume identifier.

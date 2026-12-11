@@ -6,14 +6,16 @@
 //! queries in milliseconds across hundreds of thousands of files
 //! while persisting all mutations durably to `filefind.redb`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::time::SystemTime;
 
 use anyhow::Result;
 
-use crate::database::schema::{system_time_to_unix, unix_to_system_time};
+use crate::database::schema::{StoredFile, system_time_to_unix, unix_to_system_time};
 use crate::database::{
-    Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, VolumeStats,
+    Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, SnapshotVisitor,
+    VolumeStats,
 };
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume};
@@ -25,6 +27,12 @@ mod web_search;
 
 /// Minimum number of tombstoned entries before automatic arena compaction triggers.
 const COMPACT_MIN_DEAD_ENTRIES: usize = 8_192;
+
+/// Bytes reserved per entry in each name arena before a snapshot is loaded, a typical file name length.
+const ARENA_NAME_BYTES_PER_ENTRY: usize = 24;
+
+/// Bytes reserved per entry in each full path arena before a snapshot is loaded, a typical path length.
+const ARENA_PATH_BYTES_PER_ENTRY: usize = 72;
 
 /// Compact arena-backed in-memory mirror of the filefind index.
 #[derive(Debug, Default)]
@@ -41,8 +49,11 @@ pub struct MemoryIndex {
     full_paths: String,
     /// Contiguous UTF-8 arena for lowercased full paths.
     lower_full_paths: String,
-    /// Map from exact `full_path` to slot index in [`Self::entries`].
-    by_path: HashMap<String, usize>,
+    /// Sorted map from exact `full_path` to slot index in [`Self::entries`].
+    ///
+    /// The paths below a directory form contiguous ranges of it,
+    /// so a subtree change visits only the entries of that subtree.
+    by_path: BTreeMap<Box<str>, usize>,
     /// Secondary index from `(volume_id, mft_reference)` to live slot indices.
     by_mft: HashMap<(i64, u64), Vec<usize>>,
     /// Number of tombstoned entries currently in [`Self::entries`].
@@ -99,6 +110,42 @@ struct CompactEntry {
     alive: bool,
 }
 
+/// Field values of one entry on their way into the arenas, borrowed from a [`FileEntry`] or a stored row.
+struct EntryFields<'a> {
+    /// Database entry identifier, when assigned.
+    id: Option<i64>,
+    /// Owning volume identifier.
+    volume_id: i64,
+    /// Optional parent directory identifier.
+    parent_id: Option<i64>,
+    /// File or directory name.
+    name: &'a str,
+    /// Full path.
+    full_path: &'a str,
+    /// Whether the entry is a directory.
+    is_directory: bool,
+    /// File size in bytes.
+    size: u64,
+    /// Optional creation time as Unix seconds.
+    created_time: Option<i64>,
+    /// Optional modification time as Unix seconds.
+    modified_time: Option<i64>,
+    /// Optional NTFS MFT reference number.
+    mft_reference: Option<u64>,
+}
+
+/// Fills a new [`MemoryIndex`] from the rows of one [`Database::read_snapshot`] pass.
+///
+/// The rows go straight into the arenas.
+/// They arrive in the order the path index is sorted in, so that index is built once from all of them at the end,
+/// which costs far less than inserting each path on its own.
+struct SnapshotLoader {
+    /// The index being filled, with an empty path index.
+    index: MemoryIndex,
+    /// Path index entries in arrival order.
+    paths: Vec<(Box<str>, usize)>,
+}
+
 impl MemoryIndex {
     /// Create an empty in-memory index.
     #[must_use]
@@ -123,26 +170,17 @@ impl MemoryIndex {
     /// # Errors
     /// Returns an error if reading volumes or files from `database` fails.
     pub fn reload_from_database(&mut self, database: &Database) -> Result<()> {
-        let (revision, volumes, files) = database.load_snapshot_with_revision()?;
+        let mut loader = SnapshotLoader {
+            index: Self::new(),
+            paths: Vec::new(),
+        };
+        database.read_snapshot(&mut loader)?;
 
-        self.clear();
-        self.entries.reserve(files.len());
-        self.by_path.reserve(files.len());
-        self.names.reserve(files.len().saturating_mul(24));
-        self.lower_names.reserve(files.len().saturating_mul(24));
-        self.full_paths.reserve(files.len().saturating_mul(72));
-        self.lower_full_paths.reserve(files.len().saturating_mul(72));
-
-        for volume in volumes {
-            if let Some(volume_id) = volume.id {
-                self.volumes.insert(volume_id, volume);
-            }
-        }
-        for entry in &files {
-            self.append_entry(entry);
-        }
-        self.durable_revision = revision;
-        self.bump_generation();
+        let SnapshotLoader { mut index, paths } = loader;
+        index.by_path = paths.into_iter().collect();
+        // A reload counts as two mutations, clearing the index and filling it again.
+        index.generation = self.generation.wrapping_add(2);
+        *self = index;
         Ok(())
     }
 
@@ -241,7 +279,7 @@ impl MemoryIndex {
 
     /// Insert or replace a single [`FileEntry`] keyed by its `full_path`.
     pub fn upsert_file(&mut self, entry: &FileEntry) {
-        if let Some(existing_slot) = self.by_path.remove(&entry.full_path) {
+        if let Some(existing_slot) = self.by_path.remove(entry.full_path.as_str()) {
             self.tombstone_slot(existing_slot);
         }
         self.append_entry(entry);
@@ -255,7 +293,7 @@ impl MemoryIndex {
             return;
         }
         for entry in entries {
-            if let Some(existing_slot) = self.by_path.remove(&entry.full_path) {
+            if let Some(existing_slot) = self.by_path.remove(entry.full_path.as_str()) {
                 self.tombstone_slot(existing_slot);
             }
             self.append_entry(entry);
@@ -279,7 +317,7 @@ impl MemoryIndex {
     pub fn delete_files_by_paths(&mut self, paths: &[String]) -> usize {
         let mut removed = 0usize;
         for path in paths {
-            if let Some(slot) = self.by_path.remove(path) {
+            if let Some(slot) = self.by_path.remove(path.as_str()) {
                 self.tombstone_slot(slot);
                 removed += 1;
             }
@@ -301,9 +339,8 @@ impl MemoryIndex {
             .collect();
         let removed = slots.len();
         for slot in slots {
-            if let Some(entry) = self.entries.get(slot) {
-                let path = self.full_path_str(entry).to_string();
-                let _ = self.by_path.remove(&path);
+            if let Some(path_range) = self.entries.get(slot).map(|entry| entry.full_path) {
+                let _ = self.by_path.remove(slice_arena(&self.full_paths, path_range));
                 self.tombstone_slot(slot);
             }
         }
@@ -326,11 +363,13 @@ impl MemoryIndex {
         for &reference in references {
             if let Some(slots) = self.by_mft.remove(&(volume_id, reference)) {
                 for slot in slots {
-                    if let Some(entry) = self.entries.get(slot)
-                        && entry.alive
+                    if let Some(path_range) = self
+                        .entries
+                        .get(slot)
+                        .filter(|entry| entry.alive)
+                        .map(|entry| entry.full_path)
                     {
-                        let path = self.full_path_str(entry).to_string();
-                        let _ = self.by_path.remove(&path);
+                        let _ = self.by_path.remove(slice_arena(&self.full_paths, path_range));
                         self.tombstone_slot_without_mft_remove(slot);
                         removed += 1;
                     }
@@ -530,30 +569,22 @@ impl MemoryIndex {
         let mut new_lower_names = String::with_capacity(self.lower_names.len());
         let mut new_full_paths = String::with_capacity(self.full_paths.len());
         let mut new_lower_full_paths = String::with_capacity(self.lower_full_paths.len());
-        let mut new_by_path = HashMap::with_capacity(live_count);
-        let mut new_by_mft: HashMap<(i64, u64), Vec<usize>> = HashMap::with_capacity(self.by_mft.len());
+        // The slot each live entry moves to, by the slot it has before compaction.
+        let mut new_slots: Vec<Option<usize>> = vec![None; self.entries.len()];
 
-        for entry in &self.entries {
+        for (entry, new_slot) in self.entries.iter().zip(&mut new_slots) {
             if !entry.alive {
                 continue;
             }
             let name = push_arena(&mut new_names, slice_arena(&self.names, entry.name));
             let lower_name = push_arena(&mut new_lower_names, slice_arena(&self.lower_names, entry.lower_name));
-            let full_path_str = slice_arena(&self.full_paths, entry.full_path);
-            let full_path = push_arena(&mut new_full_paths, full_path_str);
+            let full_path = push_arena(&mut new_full_paths, slice_arena(&self.full_paths, entry.full_path));
             let lower_full_path = push_arena(
                 &mut new_lower_full_paths,
                 slice_arena(&self.lower_full_paths, entry.lower_full_path),
             );
 
-            let slot = new_entries.len();
-            new_by_path.insert(full_path_str.to_string(), slot);
-            if let Some(mft_reference) = entry.mft_reference {
-                new_by_mft
-                    .entry((entry.volume_id, mft_reference))
-                    .or_default()
-                    .push(slot);
-            }
+            *new_slot = Some(new_entries.len());
             new_entries.push(CompactEntry {
                 name,
                 lower_name,
@@ -563,13 +594,24 @@ impl MemoryIndex {
             });
         }
 
+        // Both lookup maps hold exactly the live entries, so they keep their keys and only renumber the slots.
+        let renumber = |slot: &mut usize| {
+            new_slots.get(*slot).copied().flatten().is_some_and(|new_slot| {
+                *slot = new_slot;
+                true
+            })
+        };
+        self.by_path.retain(|_, slot| renumber(slot));
+        self.by_mft.retain(|_, slots| {
+            slots.retain_mut(renumber);
+            !slots.is_empty()
+        });
+
         self.entries = new_entries;
         self.names = new_names;
         self.lower_names = new_lower_names;
         self.full_paths = new_full_paths;
         self.lower_full_paths = new_lower_full_paths;
-        self.by_path = new_by_path;
-        self.by_mft = new_by_mft;
         self.dead_entries = 0;
     }
 
@@ -648,42 +690,61 @@ impl MemoryIndex {
 
     /// Append one [`FileEntry`] into the arenas and indexes.
     fn append_entry(&mut self, entry: &FileEntry) {
-        let name = push_arena(&mut self.names, &entry.name);
-        let lower_name = push_arena_lowercase(&mut self.lower_names, &entry.name);
-        let full_path = push_arena(&mut self.full_paths, &entry.full_path);
-        let lower_full_path = push_arena_lowercase(&mut self.lower_full_paths, &entry.full_path);
-
-        let slot = self.entries.len();
-        self.entries.push(CompactEntry {
+        let slot = self.push_slot(&EntryFields {
             id: entry.id,
             volume_id: entry.volume_id,
             parent_id: entry.parent_id,
+            name: &entry.name,
+            full_path: &entry.full_path,
+            is_directory: entry.is_directory,
             size: entry.size,
             created_time: entry.created_time.map(system_time_to_unix),
             modified_time: entry.modified_time.map(system_time_to_unix),
             mft_reference: entry.mft_reference,
+        });
+        self.by_path.insert(entry.full_path.as_str().into(), slot);
+    }
+
+    /// Append one entry into the arenas, the MFT index, and the live counters, and return its slot.
+    ///
+    /// The caller adds the slot to [`Self::by_path`].
+    fn push_slot(&mut self, fields: &EntryFields<'_>) -> usize {
+        let name = push_arena(&mut self.names, fields.name);
+        let lower_name = push_arena_lowercase(&mut self.lower_names, fields.name);
+        let full_path = push_arena(&mut self.full_paths, fields.full_path);
+        let lower_full_path = push_arena_lowercase(&mut self.lower_full_paths, fields.full_path);
+
+        let slot = self.entries.len();
+        self.entries.push(CompactEntry {
+            id: fields.id,
+            volume_id: fields.volume_id,
+            parent_id: fields.parent_id,
+            size: fields.size,
+            created_time: fields.created_time,
+            modified_time: fields.modified_time,
+            mft_reference: fields.mft_reference,
             name,
             lower_name,
             full_path,
             lower_full_path,
-            is_directory: entry.is_directory,
+            is_directory: fields.is_directory,
             alive: true,
         });
 
-        self.by_path.insert(entry.full_path.clone(), slot);
-        if let Some(mft_reference) = entry.mft_reference {
+        if let Some(mft_reference) = fields.mft_reference {
             self.by_mft
-                .entry((entry.volume_id, mft_reference))
+                .entry((fields.volume_id, mft_reference))
                 .or_default()
                 .push(slot);
         }
 
-        if entry.is_directory {
+        if fields.is_directory {
             self.live_directories += 1;
         } else {
             self.live_files += 1;
-            self.total_size = self.total_size.saturating_add(entry.size);
+            self.total_size = self.total_size.saturating_add(fields.size);
         }
+        slot
     }
 
     /// Mark `slot` as dead and remove it from the MFT index and live counters.
@@ -738,41 +799,46 @@ impl MemoryIndex {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Collect all live `full_path` keys equal to or strictly nested under `path_prefix`.
+    /// Collect all live `full_path` keys equal to or strictly nested under `path_prefix`, in ascending order.
+    ///
+    /// A Unix path nests only below "/", since "\\" is a file name character there,
+    /// and any other path nests below either separator.
     fn collect_subtree_paths(&self, path_prefix: &str) -> Vec<String> {
-        let mut results = Vec::new();
         if crate::scope::is_unix_path_key(path_prefix) {
             let trimmed = path_prefix.trim_end_matches('/');
             if trimmed.is_empty() {
-                for path in self.by_path.keys() {
-                    if path.starts_with('/') {
-                        results.push(path.clone());
-                    }
-                }
-                return results;
+                return self.paths_with_prefix("/").map(str::to_string).collect();
             }
-            let slash_prefix = format!("{trimmed}/");
-            for path in self.by_path.keys() {
-                if path == path_prefix || path == trimmed || path.starts_with(&slash_prefix) {
-                    results.push(path.clone());
-                }
-            }
-            return results;
+            return self.collect_directory_paths(trimmed, &["/"]);
         }
+        self.collect_directory_paths(path_prefix.trim_end_matches(['\\', '/']), &["/", "\\"])
+    }
 
-        let trimmed = path_prefix.trim_end_matches(['\\', '/']);
-        let slash_prefix = format!("{trimmed}/");
-        let backslash_prefix = format!("{trimmed}\\");
-        for path in self.by_path.keys() {
-            if path == path_prefix
-                || path == trimmed
-                || path.starts_with(&slash_prefix)
-                || path.starts_with(&backslash_prefix)
-            {
-                results.push(path.clone());
-            }
+    /// Collect the path `directory` and every path that continues it with one of `separators`.
+    ///
+    /// `directory` has no trailing separator, and `separators` are in ascending order.
+    /// A spelling of the directory with trailing separators is one of the continuing paths.
+    fn collect_directory_paths(&self, directory: &str, separators: &[&str]) -> Vec<String> {
+        let mut paths = Vec::new();
+        if self.by_path.contains_key(directory) {
+            paths.push(directory.to_string());
         }
-        results
+        let mut child_prefix = String::with_capacity(directory.len() + 1);
+        for separator in separators {
+            child_prefix.clear();
+            child_prefix.push_str(directory);
+            child_prefix.push_str(separator);
+            paths.extend(self.paths_with_prefix(&child_prefix).map(str::to_string));
+        }
+        paths
+    }
+
+    /// Iterate the live paths that start with `prefix`, which are contiguous in the sorted path index.
+    fn paths_with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+        self.by_path
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .map(|(path, _)| path.as_ref())
+            .take_while(move |path| path.starts_with(prefix))
     }
 
     /// Resolve the best matching volume ID for `path`.
@@ -836,6 +902,48 @@ impl MemoryIndex {
     }
 }
 
+impl SnapshotVisitor for SnapshotLoader {
+    fn begin(&mut self, revision: u64, volumes: Vec<IndexedVolume>, file_count: usize) {
+        let index = &mut self.index;
+        index.durable_revision = revision;
+        for volume in volumes {
+            if let Some(volume_id) = volume.id {
+                index.volumes.insert(volume_id, volume);
+            }
+        }
+        index.entries.reserve(file_count);
+        index
+            .names
+            .reserve(file_count.saturating_mul(ARENA_NAME_BYTES_PER_ENTRY));
+        index
+            .lower_names
+            .reserve(file_count.saturating_mul(ARENA_NAME_BYTES_PER_ENTRY));
+        index
+            .full_paths
+            .reserve(file_count.saturating_mul(ARENA_PATH_BYTES_PER_ENTRY));
+        index
+            .lower_full_paths
+            .reserve(file_count.saturating_mul(ARENA_PATH_BYTES_PER_ENTRY));
+        self.paths.reserve(file_count);
+    }
+
+    fn file(&mut self, full_path: &str, file: StoredFile) {
+        let slot = self.index.push_slot(&EntryFields {
+            id: Some(file.id),
+            volume_id: file.volume_id,
+            parent_id: file.parent_id,
+            name: &file.name,
+            full_path,
+            is_directory: file.is_directory,
+            size: file.size,
+            created_time: file.created_time.filter(|&seconds| seconds >= 0),
+            modified_time: file.modified_time.filter(|&seconds| seconds >= 0),
+            mft_reference: file.mft_reference,
+        });
+        self.paths.push((full_path.into(), slot));
+    }
+}
+
 /// Append `text` to `arena` and return its [`ArenaRange`].
 #[inline]
 fn push_arena(arena: &mut String, text: &str) -> ArenaRange {
@@ -848,13 +956,15 @@ fn push_arena(arena: &mut String, text: &str) -> ArenaRange {
 }
 
 /// Append the lowercased form of `text` to `arena` and return its [`ArenaRange`].
+///
+/// ASCII text is copied and lowercased in place, a whole vector of bytes at a time.
 #[inline]
 fn push_arena_lowercase(arena: &mut String, text: &str) -> ArenaRange {
     let offset = arena.len();
     if text.is_ascii() {
-        arena.reserve(text.len());
-        for byte in text.bytes() {
-            arena.push(char::from(byte.to_ascii_lowercase()));
+        arena.push_str(text);
+        if let Some(appended) = arena.get_mut(offset..) {
+            appended.make_ascii_lowercase();
         }
     } else {
         arena.push_str(&text.to_lowercase());
@@ -1252,5 +1362,274 @@ mod test_memory_index_parity {
             database.search_by_glob("*μος 1.txt", 10).unwrap()
         );
         assert_eq!(memory.search_by_glob("*μος 1.txt", 10).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod test_memory_index_path_index {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+    use crate::types::VolumeType;
+
+    /// Paths that share prefixes without nesting, nest under either separator, or only differ in trailing separators.
+    const TRICKY_PATHS: [&str; 22] = [
+        "C:",
+        "C:\\",
+        "C:\\a",
+        "C:\\a\\",
+        "C:\\a\\x",
+        "C:\\a\\x\\deep.txt",
+        "C:/a/y",
+        "C:\\a/z",
+        "C:\\a.b",
+        "C:\\a b",
+        "C:\\ab",
+        "C:\\ab\\x",
+        "C:\\A\\upper",
+        "C:\\ä\\ö.txt",
+        "D:\\a\\x",
+        "\\\\nas\\share\\a",
+        "\\\\nas\\share\\a\\x",
+        "/",
+        "/data/dir",
+        "/data/dir/inside.txt",
+        "/data/dir\\sibling.txt",
+        "/data/dirx",
+    ];
+
+    /// Prefixes that hit, miss, and partly match the tricky paths, with and without trailing separators.
+    const PREFIXES: [&str; 24] = [
+        "",
+        "C:",
+        "C:\\",
+        "C:/",
+        "C:\\a",
+        "C:\\a\\",
+        "C:\\a/",
+        "C:\\a\\\\",
+        "C:/a",
+        "C:\\a\\x",
+        "C:\\a\\x\\deep.txt",
+        "C:\\ab",
+        "C:\\A",
+        "C:\\ä",
+        "C:\\missing",
+        "D:",
+        "E:\\a",
+        "\\\\nas\\share",
+        "\\\\nas\\share\\a\\",
+        "/",
+        "//",
+        "/data/dir",
+        "/data/dir/",
+        "/data",
+    ];
+
+    fn entry(path: &str, reference: u64) -> FileEntry {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+        let mut entry = FileEntry::new(1, name, path.to_string(), reference.is_multiple_of(3));
+        entry.size = reference * 10;
+        entry.mft_reference = Some(reference);
+        entry
+    }
+
+    fn tricky_index() -> MemoryIndex {
+        let mut index = MemoryIndex::new();
+        let entries: Vec<FileEntry> = TRICKY_PATHS
+            .iter()
+            .zip(1..)
+            .map(|(path, reference)| entry(path, reference))
+            .collect();
+        index.upsert_files(&entries);
+        index
+    }
+
+    /// The subtree paths found by checking every indexed path, the reference for the range lookups.
+    fn scanned_subtree_paths(index: &MemoryIndex, path_prefix: &str) -> Vec<String> {
+        let paths = index.by_path.keys().map(ToString::to_string);
+        let mut matching: Vec<String> = if crate::scope::is_unix_path_key(path_prefix) {
+            let trimmed = path_prefix.trim_end_matches('/');
+            if trimmed.is_empty() {
+                paths.filter(|path| path.starts_with('/')).collect()
+            } else {
+                let slash_prefix = format!("{trimmed}/");
+                paths
+                    .filter(|path| path == path_prefix || path == trimmed || path.starts_with(&slash_prefix))
+                    .collect()
+            }
+        } else {
+            let trimmed = path_prefix.trim_end_matches(['\\', '/']);
+            let slash_prefix = format!("{trimmed}/");
+            let backslash_prefix = format!("{trimmed}\\");
+            paths
+                .filter(|path| {
+                    path == path_prefix
+                        || path == trimmed
+                        || path.starts_with(&slash_prefix)
+                        || path.starts_with(&backslash_prefix)
+                })
+                .collect()
+        };
+        matching.sort();
+        matching
+    }
+
+    #[test]
+    fn subtree_paths_match_a_scan_of_every_path() {
+        let index = tricky_index();
+        for prefix in PREFIXES {
+            let mut found = index.collect_subtree_paths(prefix);
+            let unique_count = found.iter().collect::<HashSet<_>>().len();
+            assert_eq!(unique_count, found.len(), "duplicate paths for prefix {prefix:?}");
+            found.sort();
+            assert_eq!(found, scanned_subtree_paths(&index, prefix), "prefix {prefix:?}");
+        }
+    }
+
+    #[test]
+    fn subtree_paths_match_a_scan_after_deletes_and_compaction() {
+        let mut index = tricky_index();
+        assert!(index.delete_file_by_path("C:\\a\\x"));
+        assert!(index.delete_file_by_path("/data/dir"));
+        for prefix in PREFIXES {
+            let mut found = index.collect_subtree_paths(prefix);
+            found.sort();
+            assert_eq!(found, scanned_subtree_paths(&index, prefix), "prefix {prefix:?}");
+        }
+        index.compact();
+        for prefix in PREFIXES {
+            let mut found = index.collect_subtree_paths(prefix);
+            found.sort();
+            assert_eq!(
+                found,
+                scanned_subtree_paths(&index, prefix),
+                "compacted, prefix {prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtree_delete_keeps_siblings_that_share_the_prefix() {
+        let mut index = tricky_index();
+        assert_eq!(index.delete_files_under_path("C:\\a"), 5);
+        for kept in ["C:\\a.b", "C:\\a b", "C:\\ab", "C:\\ab\\x", "C:\\A\\upper", "D:\\a\\x"] {
+            assert!(index.contains_path(kept), "{kept} should be kept");
+        }
+        assert_eq!(index.delete_files_under_path("/data/dir"), 2);
+        assert!(index.contains_path("/data/dir\\sibling.txt"));
+        assert!(index.contains_path("/data/dirx"));
+    }
+
+    #[test]
+    fn compaction_keeps_every_path_and_reference_lookup() {
+        let mut index = tricky_index();
+        let removed = ["C:\\a\\x", "C:\\ab", "/data/dir/inside.txt", "\\\\nas\\share\\a"];
+        for path in removed {
+            assert!(index.delete_file_by_path(path));
+        }
+        index.compact();
+
+        assert_eq!(index.dead_entries, 0);
+        assert_eq!(index.len(), TRICKY_PATHS.len() - removed.len());
+        assert_eq!(index.entries.len(), index.len());
+        for (path, reference) in TRICKY_PATHS.iter().zip(1..) {
+            let found = index.get_file_by_path(path);
+            if removed.contains(path) {
+                assert!(found.is_none(), "{path} was removed");
+                assert!(!index.by_mft.contains_key(&(1, reference)), "{path} keeps a reference");
+            } else {
+                assert_eq!(found, Some(entry(path, reference)), "{path}");
+                let slots = index.by_mft.get(&(1, reference)).unwrap();
+                assert_eq!(slots.len(), 1, "{path}");
+                assert_eq!(index.full_path_str(&index.entries[slots[0]]), *path);
+            }
+        }
+        assert_eq!(index.delete_files_by_mft_references(1, &[3, 4, 5]), 2);
+        assert!(!index.contains_path("C:\\a"));
+        assert!(!index.contains_path("C:\\a\\"));
+    }
+
+    #[test]
+    fn snapshot_load_matches_upserting_every_stored_entry() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let entries: Vec<FileEntry> = TRICKY_PATHS
+            .iter()
+            .zip(1..)
+            .map(|(path, reference)| {
+                let mut stored = entry(path, reference);
+                stored.volume_id = volume_id;
+                stored.created_time = Some(UNIX_EPOCH + Duration::from_secs(reference * 1_000));
+                stored.modified_time = reference
+                    .is_multiple_of(2)
+                    .then(|| UNIX_EPOCH + Duration::from_secs(reference));
+                stored
+            })
+            .collect();
+        database.insert_files_batch(&entries).unwrap();
+
+        let loaded = MemoryIndex::load_from_database(&database).unwrap();
+
+        let (revision, volumes, files) = database.load_snapshot_with_revision().unwrap();
+        let mut upserted = MemoryIndex::new();
+        upserted.set_volumes(volumes);
+        upserted.upsert_files(&files);
+
+        assert_eq!(loaded.durable_revision(), revision);
+        assert_eq!(loaded.len(), TRICKY_PATHS.len());
+        assert_eq!(loaded.get_all_volumes(), upserted.get_all_volumes());
+        assert_eq!(loaded.get_stats(), upserted.get_stats());
+        assert_eq!(loaded.get_all_volume_stats(), upserted.get_all_volume_stats());
+        assert_eq!(
+            loaded.search_by_path("", usize::MAX),
+            upserted.search_by_path("", usize::MAX)
+        );
+        assert_eq!(loaded.find_duplicates(), upserted.find_duplicates());
+        for file in &files {
+            assert_eq!(loaded.get_file_by_path(&file.full_path).as_ref(), Some(file));
+        }
+        for prefix in PREFIXES {
+            assert_eq!(
+                loaded.collect_subtree_paths(prefix),
+                upserted.collect_subtree_paths(prefix),
+                "prefix {prefix:?}"
+            );
+        }
+        let mut loaded = loaded;
+        assert_eq!(loaded.delete_files_by_mft_references(volume_id, &[5, 6]), 2);
+    }
+
+    #[test]
+    fn reload_replaces_the_contents_and_advances_the_generation_twice() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let mut stored = entry("C:\\kept.txt", 7);
+        stored.volume_id = volume_id;
+        database.insert_files_batch(&[stored]).unwrap();
+
+        let mut index = tricky_index();
+        let generation = index.generation();
+        index.reload_from_database(&database).unwrap();
+
+        assert_eq!(index.generation(), generation + 2);
+        assert_eq!(index.len(), 1);
+        assert!(index.contains_path("C:\\kept.txt"));
+        assert!(!index.contains_path("C:\\a"));
+        assert_eq!(index.get_stats().volume_count, 1);
+    }
+
+    #[test]
+    fn ascii_lowercase_is_appended_after_existing_arena_text() {
+        let mut arena = String::from("Kept UPPER ");
+        let ascii = push_arena_lowercase(&mut arena, "MiXeD.TXT");
+        let unicode = push_arena_lowercase(&mut arena, "ÄÖ İ.Txt");
+        assert_eq!(slice_arena(&arena, ascii), "mixed.txt");
+        assert_eq!(slice_arena(&arena, unicode), "ÄÖ İ.Txt".to_lowercase());
+        assert!(arena.starts_with("Kept UPPER "));
     }
 }

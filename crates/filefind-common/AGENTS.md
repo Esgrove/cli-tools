@@ -81,6 +81,11 @@ The other filefind crates have their own `AGENTS.md`:
 
 - `MemoryIndex` loads all volumes and file entries from `filefind.redb` into contiguous UTF-8 arenas
   (`names`, `lower_names`, `full_paths`, `lower_full_paths`) and fixed-size `CompactEntry` records.
+- The load streams the rows of one read transaction straight into the arenas.
+  The rows arrive in `full_path` order, so the path index is built from them without a comparison per insert.
+- The path index is a sorted map from `full_path` to its entry,
+  so the paths below a directory are one contiguous range and a subtree delete or rebase reads only that range.
+  An exact path lookup costs a few string comparisons more than a hash lookup would.
 - Searches and duplicate grouping scan `MemoryIndex` in parallel using `rayon` and `cli_tools_common::simd`.
 - `filefindd` holds `Arc<RwLock<MemoryIndex>>`, keeping it synchronized with every persisted scan,
   USN, watcher, prune, and queued change mutation while answering concurrent IPC queries from `filefind`.
