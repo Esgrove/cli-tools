@@ -63,6 +63,12 @@ pub fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<(
         fs::rename(&temporary, &target)
     })();
     if result.is_err() {
+        // Windows cannot rename over a read-only file, so the flag of the target was cleared above.
+        // The target is still the original file here, and it gets the flag back.
+        #[cfg(windows)]
+        if let Some(permissions) = target_permissions.filter(fs::Permissions::readonly) {
+            let _ = fs::set_permissions(&target, permissions);
+        }
         if let Ok(metadata) = fs::metadata(&temporary) {
             let mut permissions = metadata.permissions();
             if permissions.readonly() {
