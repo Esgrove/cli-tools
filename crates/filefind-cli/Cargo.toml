@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["completion", "test-support"] }
+filefind-common = { workspace = true, features = ["clap", "ipc", "test-support"] }
 
 [lints]
 workspace = true
