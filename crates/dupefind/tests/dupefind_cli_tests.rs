@@ -19,7 +19,7 @@ fn dupefind(arguments: &[&str]) -> Output {
     dupefind_with_environment(
         arguments,
         &[
-            ("FILEFIND_DB", missing.join("missing-filefind.db").into_os_string()),
+            ("FILEFIND_DB", missing.join("missing-filefind.redb").into_os_string()),
             (
                 "FILEFIND_CONFIG",
                 missing.join("missing-filefind.toml").into_os_string(),
@@ -35,7 +35,7 @@ fn dupefind_with_environment(arguments: &[&str], environment: &[(&str, OsString)
         // Keep the scan cache and active locks out of the user database.
         .env(
             "CLI_TOOLS_DB",
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join("dupefind-cli-tests/cli-tools.db"),
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("dupefind-cli-tests/cli-tools.redb"),
         )
         // Skip the user config, since Windows resolves the home directory without HOME.
         .env("CLI_TOOLS_CONFIG", "")
