@@ -3,9 +3,10 @@
  * file size & age histograms, largest files, duplicate candidates, and bytes/count toggles.
  */
 
-import { formatBytes } from "@cli-tools/web-theme";
+import { formatBytes, seriesColorAt } from "@cli-tools/web-theme";
 
 import { apiGet, buildQueryString, escapeHtml, formatCount, formatShareBps, revealPath } from "../api";
+import { extractParentPath } from "./search";
 import type { AppNavigator, DistributionsMetricsResponse, FiletypesMetricsResponse, VolumeOverviewRow } from "../types";
 
 export class MetricsController {
@@ -73,17 +74,25 @@ export class MetricsController {
       if (data.categories.length === 0) {
         catBody.innerHTML = `<tr><td colspan="4" class="empty-state">No categories available.</td></tr>`;
       } else {
+        // The donut skips empty categories, so only those advance the series color index.
+        let colorIndex = 0;
         catBody.innerHTML = data.categories
-          .map(
-            (cat) => `
+          .map((cat) => {
+            const color = cat.total_bytes > 0 ? seriesColorAt(colorIndex++) : "hsl(var(--border))";
+            return `
             <tr>
-              <td><button type="button" class="link-btn" data-action="filter-category" data-category="${escapeHtml(cat.category)}">${escapeHtml(cat.label)}</button></td>
+              <td>
+                <div class="name-cell">
+                  <span class="legend-swatch" style="background:${color}"></span>
+                  <button type="button" class="link-btn" data-action="filter-category" data-category="${escapeHtml(cat.category)}">${escapeHtml(cat.label)}</button>
+                </div>
+              </td>
               <td class="num">${escapeHtml(formatCount(cat.file_count))}</td>
               <td class="num">${escapeHtml(formatBytes(cat.total_bytes))}</td>
               <td class="num">${formatShareBps(cat.share_bps)}</td>
             </tr>
-          `,
-          )
+          `;
+          })
           .join("");
       }
     }
@@ -105,19 +114,25 @@ export class MetricsController {
     const largestBody = document.querySelector<HTMLTableSectionElement>("#metrics-largest-files-table tbody");
     if (largestBody) {
       if (data.largest_files.length === 0) {
-        largestBody.innerHTML = `<tr><td colspan="4" class="empty-state">No indexed files.</td></tr>`;
+        largestBody.innerHTML = `<tr><td colspan="3" class="empty-state">No indexed files.</td></tr>`;
       } else {
         largestBody.innerHTML = data.largest_files
-          .map(
-            (file) => `
+          .map((file) => {
+            const name = escapeHtml(file.name);
+            const displayPath = escapeHtml(file.display_path);
+            return `
             <tr>
-              <td><button type="button" class="link-btn" data-action="search-file" data-name="${escapeHtml(file.name)}">${escapeHtml(file.name)}</button></td>
-              <td class="path-cell" title="${escapeHtml(file.display_path)}">${escapeHtml(file.display_path)}</td>
+              <td>
+                <div class="cell-stack">
+                  <button type="button" class="link-btn truncate truncate-narrow" data-action="search-file" data-name="${name}" title="${name}">${name}</button>
+                  <span class="cell-sub mono truncate truncate-narrow" title="${displayPath}">${escapeHtml(extractParentPath(file.display_path))}</span>
+                </div>
+              </td>
               <td class="num">${escapeHtml(formatBytes(file.size))}</td>
-              <td><button type="button" class="btn btn-sm" data-action="reveal-file" data-path="${escapeHtml(file.full_path)}">Reveal</button></td>
+              <td><button type="button" class="btn btn-sm btn-ghost" data-action="reveal-file" data-path="${escapeHtml(file.full_path)}">Reveal</button></td>
             </tr>
-          `,
-          )
+          `;
+          })
           .join("");
       }
     }
@@ -136,10 +151,10 @@ export class MetricsController {
           .map(
             (group) => `
             <tr>
-              <td><button type="button" class="link-btn mono" data-action="search-dupe" data-stem="${escapeHtml(group.stem)}">${escapeHtml(group.stem)}</button></td>
+              <td><button type="button" class="link-btn truncate truncate-narrow" data-action="search-dupe" data-stem="${escapeHtml(group.stem)}" title="${escapeHtml(group.stem)}">${escapeHtml(group.stem)}</button></td>
               <td class="num">${escapeHtml(formatCount(group.file_count))}</td>
               <td class="num">${escapeHtml(formatBytes(group.reclaimable_bytes))}</td>
-              <td><button type="button" class="btn btn-sm" data-action="search-dupe" data-stem="${escapeHtml(group.stem)}">Search</button></td>
+              <td><button type="button" class="btn btn-sm btn-ghost" data-action="search-dupe" data-stem="${escapeHtml(group.stem)}">Search</button></td>
             </tr>
           `,
           )

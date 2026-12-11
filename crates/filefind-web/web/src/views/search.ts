@@ -16,6 +16,7 @@ import {
   revealPath,
   trashPaths,
 } from "../api";
+import { entryIcon, entryTypeTag } from "../markup";
 import { confirmTrashModal, promptMoveModal } from "../modal";
 import type { AppNavigator, SearchPreset, SearchResponse, SearchResultDto, VolumeOverviewRow } from "../types";
 
@@ -199,36 +200,38 @@ export class SearchController {
     }
 
     if (data.items.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No matching files or directories found.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No matching files or directories found.</td></tr>`;
       return;
     }
 
     const allowMutations = this.nav.config.allowMutations;
     tbody.innerHTML = data.items
       .map((item) => {
+        const fullPath = escapeHtml(item.full_path);
+        const name = escapeHtml(item.name);
         const checked = this.selectedPaths.has(item.full_path) ? "checked" : "";
-        const kindBadge = item.is_directory ? "DIR" : item.extension ? `.${item.extension}` : "FILE";
         const nameMarkup = item.is_directory
-          ? `<button type="button" class="link-btn" data-action="explore-result" data-path="${escapeHtml(item.full_path)}" data-volume="${item.volume_id}"><strong>${escapeHtml(item.name)}</strong></button>`
-          : `<span>${escapeHtml(item.name)}</span>`;
-        const parentPath = extractParentPath(item.display_path);
+          ? `<button type="button" class="link-btn is-strong truncate" data-action="explore-result" data-path="${fullPath}" data-volume="${item.volume_id}" title="${name}">${name}</button>`
+          : `<span class="truncate" title="${name}">${name}</span>`;
+        const parentPath = escapeHtml(extractParentPath(item.display_path));
         const mutationButtons = allowMutations
           ? `
-            <button type="button" class="btn btn-sm" data-action="move-one" data-path="${escapeHtml(item.full_path)}" title="Move">Move</button>
-            <button type="button" class="btn btn-sm btn-danger" data-action="trash-one" data-path="${escapeHtml(item.full_path)}" title="Move to Trash">Trash</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="move-one" data-path="${fullPath}" title="Move">Move</button>
+            <button type="button" class="btn btn-sm btn-ghost btn-danger" data-action="trash-one" data-path="${fullPath}" title="Move to Trash">Trash</button>
           `
           : "";
         return `
           <tr>
-            <td class="col-check"><input type="checkbox" class="search-row-check" data-path="${escapeHtml(item.full_path)}" ${checked} aria-label="Select ${escapeHtml(item.name)}"></td>
-            <td><span class="badge-pill">${escapeHtml(kindBadge)}</span> ${nameMarkup}</td>
-            <td class="path-cell" title="${escapeHtml(item.display_path)}">${escapeHtml(parentPath)}</td>
+            <td class="col-check"><input type="checkbox" class="search-row-check" data-path="${fullPath}" ${checked} aria-label="Select ${name}"></td>
+            <td><div class="name-cell">${entryIcon(item.is_directory)}${nameMarkup}</div></td>
+            <td class="col-type">${entryTypeTag(item.is_directory, item.extension)}</td>
+            <td class="path-cell"><span class="truncate truncate-narrow" title="${escapeHtml(item.display_path)}">${parentPath}</span></td>
             <td class="num">${item.is_directory ? "—" : escapeHtml(formatBytes(item.size))}</td>
             <td class="num">${escapeHtml(formatTimestamp(item.modified_time))}</td>
             <td class="num">
               <div class="row-actions">
-                <button type="button" class="btn btn-sm" data-action="reveal-one" data-path="${escapeHtml(item.full_path)}" title="Reveal in file manager">Reveal</button>
-                <button type="button" class="btn btn-sm" data-action="copy-path" data-path="${escapeHtml(item.display_path)}" title="Copy path">Copy</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-action="reveal-one" data-path="${fullPath}" title="Reveal in file manager">Reveal</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-action="copy-path" data-path="${escapeHtml(item.display_path)}" title="Copy path">Copy</button>
                 ${mutationButtons}
               </div>
             </td>

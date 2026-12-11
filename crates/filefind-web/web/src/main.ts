@@ -1,10 +1,10 @@
 /**
  * Application entry point for the filefind local web dashboard.
- * Wires theme toggling, tab navigation, SVG hover tooltips, SSE live status updates,
+ * Wires the light and dark theme radios, tab navigation, SVG hover tooltips, SSE live status updates,
  * and keyboard shortcuts across the Overview, Search, Explorer, and Metrics views.
  */
 
-import { formatBytes, initChartHoverInteractions, initThemeToggle, positionTooltip } from "@cli-tools/web-theme";
+import { formatBytes, initChartHoverInteractions, initThemeRadios, positionTooltip } from "@cli-tools/web-theme";
 
 import { apiPost, formatCount, readRuntimeConfig } from "./api";
 import { showToast } from "./modal";
@@ -84,7 +84,7 @@ class FilefindApp {
 
   /** Boots the dashboard UI, initial tab data, SSE stream, and keyboard shortcuts. */
   async start(): Promise<void> {
-    initThemeToggle("filefind-web-theme", "btn-theme");
+    initThemeRadios("filefind-web-theme", "theme");
     this.bindTabs();
     this.bindHeaderActions();
     this.bindKeyboardShortcuts();
@@ -288,9 +288,9 @@ class FilefindApp {
   }
 
   private setHeaderStatus(text: string, mode: "online" | "paused" | "offline"): void {
-    const pill = document.getElementById("daemon-state-pill");
-    if (pill) {
-      pill.textContent = text;
+    const label = document.getElementById("daemon-state-text");
+    if (label) {
+      label.textContent = text;
     }
     const dot = document.getElementById("daemon-pulse-dot");
     if (dot) {

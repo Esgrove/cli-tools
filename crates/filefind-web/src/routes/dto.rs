@@ -48,7 +48,6 @@ pub(super) struct OverviewResponse {
     pub(super) total_bytes: u64,
     pub(super) generation: u64,
     pub(super) volumes: Vec<VolumeOverviewRow>,
-    pub(super) volume_chart_svg: String,
     pub(super) categories: Vec<CategoryBreakdown>,
     pub(super) category_donut_svg: String,
     pub(super) top_directories: Vec<DirectorySummaryDto>,

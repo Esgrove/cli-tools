@@ -30,6 +30,23 @@ async fn health_and_overview_return_seeded_index_data() {
 }
 
 #[tokio::test]
+async fn embedded_assets_are_served_with_revalidation() {
+    let app = TestApp::new();
+
+    for (path, content_type) in [
+        ("/assets/theme.css", "text/css; charset=utf-8"),
+        ("/assets/app.css", "text/css; charset=utf-8"),
+        ("/assets/app.js", "application/javascript; charset=utf-8"),
+    ] {
+        let response = app.get(path).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+        assert_eq!(response.header("content-type"), Some(content_type), "{path}");
+        assert_eq!(response.header("cache-control"), Some("no-cache"), "{path}");
+        assert!(!response.text().is_empty(), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn search_and_explorer_return_expected_results() {
     let app = TestApp::new();
 

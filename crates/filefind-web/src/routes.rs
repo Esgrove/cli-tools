@@ -36,9 +36,7 @@ use self::dto::{
     directory_summary_to_dto, largest_file_to_dto, parse_sort_direction, parse_sort_field, system_time_to_unix,
 };
 use crate::actions::{FileActionReport, move_indexed_paths, reveal_indexed_path, trash_indexed_paths};
-use crate::charts::{
-    render_category_donut_svg, render_histogram_svg, render_top_extensions_svg, render_volume_breakdown_svg,
-};
+use crate::charts::{render_category_donut_svg, render_histogram_svg, render_top_extensions_svg};
 use crate::errors::{ApiError, JsonBody, QueryParams};
 use crate::state::{AppState, CsrfGuard, MutationGuard};
 
@@ -56,6 +54,8 @@ static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 const APP_CSS: &str = include_str!("../assets/app.css");
 /// Compiled application TypeScript bundle embedded directly into the binary.
 const APP_JS: &str = include_str!("../assets/app.js");
+/// Cache policy of the embedded assets, so a browser always revalidates and picks up a new build.
+const ASSET_CACHE_CONTROL: &str = "no-cache";
 /// `LocalStorage` key used by the shared theme toggle in the filefind web UI.
 const THEME_STORAGE_KEY: &str = "filefind-web-theme";
 
@@ -160,20 +160,37 @@ async fn index_handler(State(state): State<AppState>) -> Result<Html<String>, Ap
 /// Serve the shared `@cli-tools/web-theme` CSS stylesheet.
 #[axum::debug_handler]
 async fn theme_css_handler() -> Response {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], THEME_CSS).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+        ],
+        THEME_CSS,
+    )
+        .into_response()
 }
 
 /// Serve the filefind web application CSS.
 #[axum::debug_handler]
 async fn app_css_handler() -> Response {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+        ],
+        APP_CSS,
+    )
+        .into_response()
 }
 
 /// Serve the compiled filefind web application JavaScript bundle.
 #[axum::debug_handler]
 async fn app_js_handler() -> Response {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+        ],
         APP_JS,
     )
         .into_response()
@@ -204,7 +221,6 @@ async fn overview_handler(State(state): State<AppState>) -> Result<Json<Overview
         let status = app_state.source.daemon_status();
         let volumes = app_state.source.volumes_with_stats()?;
         let analytics = app_state.source.analytics(None)?;
-        let volume_chart_svg = render_volume_breakdown_svg(&volumes);
         let category_donut_svg = render_category_donut_svg(&analytics.categories, analytics.total_size);
         let top_directories = analytics
             .largest_directories
@@ -220,7 +236,6 @@ async fn overview_handler(State(state): State<AppState>) -> Result<Json<Overview
             total_bytes: analytics.total_size,
             generation: analytics.generation,
             volumes,
-            volume_chart_svg,
             categories: analytics.categories.clone(),
             category_donut_svg,
             top_directories,

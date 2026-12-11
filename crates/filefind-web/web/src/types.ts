@@ -117,7 +117,6 @@ export interface OverviewResponse {
   total_bytes: number;
   generation: number;
   volumes: VolumeOverviewRow[];
-  volume_chart_svg: string;
   categories: CategoryBreakdown[];
   category_donut_svg: string;
   top_directories: DirectorySummaryDto[];

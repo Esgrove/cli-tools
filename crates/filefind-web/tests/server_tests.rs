@@ -239,7 +239,7 @@ async fn serves_html_assets_health_overview_metrics_explorer_and_search() {
     let index_resp = client.get(format!("{base_url}/")).send().await.unwrap();
     assert_eq!(index_resp.status(), 200);
     let html = index_resp.text().await.unwrap();
-    assert!(html.contains("FILEFIND"));
+    assert!(html.contains("Filefind"));
     let csrf_token = extract_csrf_token(&html);
     assert_ne!(csrf_token, "");
 
@@ -260,7 +260,6 @@ async fn serves_html_assets_health_overview_metrics_explorer_and_search() {
     let overview = get_json(&client, &format!("{base_url}/api/overview")).await;
     assert_eq!(overview["total_files"], 3);
     assert_eq!(overview["total_bytes"], 6144);
-    assert!(overview["volume_chart_svg"].as_str().unwrap().contains("<svg"));
     assert!(overview["category_donut_svg"].as_str().unwrap().contains("<svg"));
     assert_eq!(overview["duplicates"]["group_count"], 1);
     assert_eq!(overview["duplicates"]["reclaimable_bytes"], 1024);
