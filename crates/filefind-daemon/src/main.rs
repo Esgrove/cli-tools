@@ -108,6 +108,16 @@ enum Command {
         force: bool,
     },
 
+    /// Remove an indexed volume and all of its entries from the index
+    Remove {
+        /// Volume id from 'filefindd volumes', or the volume's mount point
+        volume: String,
+
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// Remove database entries for files/directories that no longer exist
     Prune,
 
@@ -191,6 +201,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Reset { force }) => reset_database(&config.database_path(), force),
+        Some(Command::Remove { volume, force }) => commands::remove_volume(&config.database_path(), &volume, force),
         Some(Command::Prune) => run_prune(&config),
         Some(Command::Completion { .. }) => unreachable!("Handled above"),
         None => {

@@ -325,6 +325,7 @@ Commands:
   volumes     List indexed volumes
   detect      Detect available drives and their types
   reset       Delete the database and start fresh
+  remove      Remove an indexed volume and all of its entries from the index
   prune       Remove database entries for files/directories that no longer exist
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)

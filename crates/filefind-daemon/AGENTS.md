@@ -8,7 +8,7 @@ and the root `AGENTS.md` for the general workspace rules.
 
 - `main.rs` - Daemon entry point and CLI argument handling
 - `change_batch.rs` - `ChangeBatch`, which writes the index changes of one poll in bounded transactions
-- `commands.rs` - The start, stop, status, detect, stats, and volumes commands run from the CLI
+- `commands.rs` - The start, stop, status, detect, stats, volumes, and remove commands run from the CLI
 - `daemon.rs` - Core daemon logic and lifecycle
 - `ipc_server.rs` - IPC server handling the client commands
 - `mft.rs` - NTFS MFT reading

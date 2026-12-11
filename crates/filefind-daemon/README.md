@@ -35,6 +35,7 @@ Commands:
   volumes     List indexed volumes
   detect      Detect available drives and their types
   reset       Delete the database and start fresh
+  remove      Remove an indexed volume and all of its entries from the index
   prune       Remove database entries for files/directories that no longer exist
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)
@@ -109,6 +110,26 @@ Delete the database and start fresh:
 Delete the database and start fresh
 
 Usage: filefindd reset [OPTIONS]
+
+Options:
+  -f, --force            Skip confirmation prompt
+  -l, --log <LOG_LEVEL>  Set the log level [possible values: error, warn, info, debug, trace]
+  -v, --verbose          Print verbose output
+  -h, --help             Print help (see more with '--help')
+```
+
+#### remove
+
+Remove an indexed volume, such as a folder scanned by mistake, and all of its entries.
+Stop the daemon first, and find the volume id with `filefindd volumes`:
+
+```
+Remove an indexed volume and all of its entries from the index
+
+Usage: filefindd remove [OPTIONS] <VOLUME>
+
+Arguments:
+  <VOLUME>  Volume id from 'filefindd volumes', or the volume's mount point
 
 Options:
   -f, --force            Skip confirmation prompt
