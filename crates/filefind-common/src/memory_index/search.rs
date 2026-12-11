@@ -4,7 +4,6 @@
 //! and structured IPC search queries over the compact UTF-8 arenas of [`MemoryIndex`].
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -17,7 +16,7 @@ use crate::types::FileEntry;
 #[cfg(feature = "ipc")]
 use crate::web_query::SearchMode;
 
-use super::{CompactEntry, MemoryIndex};
+use super::{CompactEntry, FastHashMap, FastHashState, MemoryIndex};
 
 /// Precompiled pattern for [`SearchMode::Auto`] matching.
 #[cfg(feature = "ipc")]
@@ -240,7 +239,8 @@ impl MemoryIndex {
     /// matching [`crate::database::Database::find_duplicates`].
     #[must_use]
     pub fn find_duplicates(&self) -> Vec<(String, Vec<FileEntry>)> {
-        let mut by_stem: HashMap<Cow<'_, str>, StemSlots> = HashMap::new();
+        let mut by_stem: FastHashMap<Cow<'_, str>, StemSlots> =
+            FastHashMap::with_capacity_and_hasher(self.entries.len(), FastHashState::default());
         for (slot, entry) in self.entries.iter().enumerate() {
             if !entry.alive || entry.is_directory {
                 continue;

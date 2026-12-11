@@ -1730,6 +1730,7 @@ dependencies = [
  "cli-tools-db",
  "criterion",
  "dirs",
+ "foldhash",
  "postcard",
  "rayon",
  "redb",

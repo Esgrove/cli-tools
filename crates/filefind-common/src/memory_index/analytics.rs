@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 use super::rollup::{display_name_for_path, extension_slice};
-use super::{CompactEntry, MemoryIndex};
+use super::{CompactEntry, FastHashMap, FastHashState, MemoryIndex};
 use crate::database::duplicates::file_stem;
 use crate::types::FileEntry;
 use crate::web_query::{
@@ -77,7 +77,7 @@ struct AnalyticsAccumulator<'a> {
     /// Byte totals per [`FileCategory`].
     category_bytes: [u64; 9],
     /// Per-extension `(file_count, total_bytes)` totals borrowing directly from the arena when ASCII.
-    extension_totals: HashMap<Cow<'a, str>, (u64, u64)>,
+    extension_totals: FastHashMap<Cow<'a, str>, (u64, u64)>,
     /// File counts per size histogram bucket.
     size_counts: [u64; 7],
     /// Byte totals per size histogram bucket.
@@ -89,7 +89,7 @@ struct AnalyticsAccumulator<'a> {
     /// Min-heap retaining the top [`ANALYTICS_TOP_FILES`] largest files.
     largest_files_heap: BinaryHeap<Reverse<(u64, usize)>>,
     /// Duplicate stem accumulators keyed by lowercase stem, borrowing from the arena when ASCII.
-    stems: HashMap<Cow<'a, str>, StemAccumulator>,
+    stems: FastHashMap<Cow<'a, str>, StemAccumulator>,
 }
 
 impl<'a> AnalyticsAccumulator<'a> {
@@ -103,13 +103,13 @@ impl<'a> AnalyticsAccumulator<'a> {
             last_volume_id: None,
             category_counts: [0; 9],
             category_bytes: [0; 9],
-            extension_totals: HashMap::with_capacity(64),
+            extension_totals: FastHashMap::with_capacity_and_hasher(64, FastHashState::default()),
             size_counts: [0; 7],
             size_bytes: [0; 7],
             age_counts: [0; 6],
             age_bytes: [0; 6],
             largest_files_heap: BinaryHeap::with_capacity(ANALYTICS_TOP_FILES + 1),
-            stems: HashMap::new(),
+            stems: FastHashMap::default(),
         }
     }
 
@@ -325,7 +325,7 @@ fn build_category_breakdown(counts: &[u64; 9], bytes: &[u64; 9], total_size: u64
 
 /// Produce top extension breakdowns sorted by byte size and by file count.
 fn build_extension_breakdowns(
-    extension_totals: HashMap<Cow<'_, str>, (u64, u64)>,
+    extension_totals: FastHashMap<Cow<'_, str>, (u64, u64)>,
     total_size: u64,
 ) -> (Vec<ExtensionBreakdown>, Vec<ExtensionBreakdown>) {
     let mut all_extensions: Vec<ExtensionBreakdown> = extension_totals
@@ -416,7 +416,7 @@ fn build_largest_directories(rollup: &DirectoryRollup, total_size: u64) -> Vec<D
 }
 
 /// Summarize duplicate file stems into [`DuplicateSummary`].
-fn build_duplicate_summary(index: &MemoryIndex, stems: HashMap<Cow<'_, str>, StemAccumulator>) -> DuplicateSummary {
+fn build_duplicate_summary(index: &MemoryIndex, stems: FastHashMap<Cow<'_, str>, StemAccumulator>) -> DuplicateSummary {
     let mut group_count = 0u64;
     let mut duplicate_file_count = 0u64;
     let mut reclaimable_bytes = 0u64;
