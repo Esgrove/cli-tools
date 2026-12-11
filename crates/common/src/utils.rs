@@ -17,6 +17,15 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use walkdir::WalkDir;
 
+/// Characters Windows does not allow in the name of a file or directory, besides the path separators.
+const WINDOWS_FORBIDDEN_NAME_CHARACTERS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+
+/// Device names Windows reserves, which cannot name a file or directory with or without an extension.
+const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// Case-insensitive include and exclude matcher supporting both globs and substring patterns.
 ///
 /// Patterns containing glob metacharacters (`*`, `?`, `[`, `{`) are compiled with [`glob_to_regex`].
@@ -258,6 +267,57 @@ where
 {
     let mut seen = std::collections::HashSet::new();
     values.into_iter().filter(|value| seen.insert(value.clone())).collect()
+}
+
+/// Return why `name` cannot be the name of one new file or directory, or `None` when it can.
+///
+/// Every platform refuses an empty name, "." and "..", a path separator, and a NUL character.
+/// On Windows the rules of [`windows_file_name_problem`] apply as well.
+/// The result completes a sentence that starts with the name, such as "contains a path separator".
+#[must_use]
+pub fn file_name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("is empty");
+    }
+    if name == "." || name == ".." {
+        return Some("refers to a directory instead of naming one");
+    }
+    if name.contains(['/', '\\', '\0']) {
+        return Some("contains a path separator");
+    }
+    if cfg!(windows) {
+        return windows_file_name_problem(name);
+    }
+    None
+}
+
+/// Return why Windows cannot use `name` as the name of one file or directory, or `None` when it can.
+///
+/// Windows rejects the characters `< > : " | ? *` and control characters,
+/// where a colon would even write to an alternate data stream of another file.
+/// It silently removes trailing spaces and dots, so the created name differs from the requested one,
+/// and it reserves device names such as "NUL" and "COM1", also with an extension.
+#[must_use]
+pub fn windows_file_name_problem(name: &str) -> Option<&'static str> {
+    if name
+        .chars()
+        .any(|character| character.is_control() || WINDOWS_FORBIDDEN_NAME_CHARACTERS.contains(&character))
+    {
+        return Some(
+            r#"contains a character that Windows does not allow in names (< > : " | ? * or a control character)"#,
+        );
+    }
+    if name.ends_with([' ', '.']) {
+        return Some("ends with a space or a dot, which Windows removes");
+    }
+    let device_name = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if WINDOWS_RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(device_name))
+    {
+        return Some("is a device name that Windows reserves");
+    }
+    None
 }
 
 /// Return `path` relative to `root`, using filesystem identity when the textual prefixes differ.
@@ -1466,5 +1526,93 @@ mod test_utils_edge_cases {
         assert_eq!(glob_to_regex_source("[abc"), None);
         assert_eq!(glob_to_regex_source("{a,b"), None);
         assert_eq!(glob_to_regex_source("[a\\"), None);
+    }
+}
+
+#[cfg(test)]
+mod test_file_name_problems {
+    use super::*;
+
+    #[test]
+    fn accepts_ordinary_names() {
+        for name in [
+            "My Show",
+            "clip.mp4",
+            "Show (2024) [1080p]",
+            ".hidden",
+            "a.b.c",
+            "ääni & ö",
+            "console",
+            "com10",
+        ] {
+            assert_eq!(file_name_problem(name), None, "{name}");
+            assert_eq!(windows_file_name_problem(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn refuses_empty_names_directory_references_and_separators_everywhere() {
+        assert_eq!(file_name_problem(""), Some("is empty"));
+        for name in [".", ".."] {
+            assert_eq!(
+                file_name_problem(name),
+                Some("refers to a directory instead of naming one"),
+                "{name}"
+            );
+        }
+        for name in ["a/b", r"a\b", "/abs", "../escape", "nul\0byte"] {
+            assert_eq!(file_name_problem(name), Some("contains a path separator"), "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_refuses_its_forbidden_characters() {
+        for name in [
+            "a:b",
+            "what?",
+            "star*",
+            "<tag>",
+            "pipe|name",
+            r#"say "hi""#,
+            "tab\tname",
+            "C:",
+        ] {
+            let problem = windows_file_name_problem(name).unwrap();
+            assert!(problem.starts_with("contains a character"), "{name}: {problem}");
+        }
+    }
+
+    #[test]
+    fn windows_refuses_names_it_would_trim() {
+        for name in ["Show.", "Show ", "Show. .", "clip.mp4 "] {
+            assert_eq!(
+                windows_file_name_problem(name),
+                Some("ends with a space or a dot, which Windows removes"),
+                "{name}"
+            );
+        }
+        assert_eq!(windows_file_name_problem(" leading space"), None);
+    }
+
+    #[test]
+    fn windows_refuses_reserved_device_names_with_and_without_an_extension() {
+        for name in ["NUL", "nul", "Con", "aux.txt", "COM1", "lpt9.tar.gz", "prn .txt"] {
+            assert_eq!(
+                windows_file_name_problem(name),
+                Some("is a device name that Windows reserves"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_windows_rules_apply_only_on_windows() {
+        let expected = if cfg!(windows) {
+            Some("ends with a space or a dot, which Windows removes")
+        } else {
+            None
+        };
+        assert_eq!(file_name_problem("Show."), expected);
+        assert_eq!(file_name_problem("a:b").is_some(), cfg!(windows));
     }
 }
