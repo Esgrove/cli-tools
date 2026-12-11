@@ -626,7 +626,7 @@ mod test_rename_discovery {
         assert_eq!(item.new_name, "new_name.txt");
     }
 
-    // ==================== Config tests ====================
+    // Config tests.
 
     #[test]
     fn test_default_file_extensions() {

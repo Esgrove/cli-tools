@@ -97,9 +97,15 @@ pub struct BatchAcquire {
     pub holders: Vec<Option<LockInfo>>,
 }
 
+/// Stop signal shared between a lock guard and its heartbeat thread.
+///
+/// The guard sets the flag and notifies the condition variable,
+/// so the heartbeat thread wakes from its interval wait and exits at once.
 #[derive(Debug)]
 struct HeartbeatStop {
+    /// Whether the heartbeat thread should stop.
     mutex: Mutex<bool>,
+    /// Wakes the heartbeat thread when the flag is set.
     condvar: Condvar,
 }
 

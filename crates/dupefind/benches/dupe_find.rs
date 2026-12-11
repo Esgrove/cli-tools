@@ -14,9 +14,7 @@ use cli_tools_dupefind::{
     merge_indices_into_groups, normalize_stem,
 };
 
-// ---------------------------------------------------------------------------
-// Benchmarks for normalize_stem
-// ---------------------------------------------------------------------------
+// Benchmarks for normalize_stem.
 
 /// Benchmark normalizing individual filename stems.
 fn bench_normalize_stem(c: &mut Criterion) {
@@ -83,9 +81,7 @@ fn bench_normalize_stem_batch(c: &mut Criterion) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for merge_indices_into_groups
-// ---------------------------------------------------------------------------
+// Benchmarks for merge_indices_into_groups.
 
 /// Benchmark merging duplicate file index sets.
 fn bench_merge_indices(c: &mut Criterion) {
@@ -157,9 +153,7 @@ fn bench_merge_indices(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for full duplicate finding pipeline
-// ---------------------------------------------------------------------------
+// Benchmarks for full duplicate finding pipeline.
 
 /// Run the real library duplicate matcher on a set of filenames.
 fn find_duplicates_by_normalized_name(filenames: &[&str]) -> Vec<DuplicateGroup> {
@@ -266,9 +260,7 @@ fn bench_find_duplicates_large(c: &mut Criterion) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for regex compilation and matching
-// ---------------------------------------------------------------------------
+// Benchmarks for regex compilation and matching.
 
 /// Benchmark identifier regex matching across filenames.
 fn bench_regex_matching(c: &mut Criterion) {
@@ -307,9 +299,7 @@ fn bench_regex_matching(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmark for the full matcher with patterns, prefix ignores, and extra groups at scale
-// ---------------------------------------------------------------------------
+// Benchmark for the full matcher with patterns, prefix ignores, and extra groups at scale.
 
 /// Generate a library of release names in which every title shows up in several variants,
 /// with a resolution or codec tag, an ignored prefix, a different case, or a pattern identifier.
@@ -360,9 +350,7 @@ fn bench_find_duplicates_scaled(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for DuplicateGroup::display_name
-// ---------------------------------------------------------------------------
+// Benchmarks for DuplicateGroup::display_name.
 
 /// Benchmark computing duplicate group display names.
 fn bench_display_name(c: &mut Criterion) {
@@ -415,9 +403,7 @@ fn bench_display_name(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for MatchRange::extract_from
-// ---------------------------------------------------------------------------
+// Benchmarks for MatchRange::extract_from.
 
 /// Benchmark finding matched substring ranges within filenames.
 fn bench_match_range(c: &mut Criterion) {
@@ -433,9 +419,7 @@ fn bench_match_range(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Criterion groups and main
-// ---------------------------------------------------------------------------
+// Criterion groups and main.
 
 criterion_group!(
     benches,

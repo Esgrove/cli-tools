@@ -3845,7 +3845,7 @@ mod test_word_boundary_grouping {
 mod test_varied_prefix_grouping {
     use crate::test_helpers::*;
 
-    // ===== Tests for prefix ignore functionality =====
+    // Tests for prefix ignore functionality.
 
     #[test]
     fn prefix_ignore_groups_files_with_and_without_prefix() {
@@ -3996,7 +3996,7 @@ mod test_varied_prefix_grouping {
         assert_eq!(mc_files.len(), 3, "MainChannel should have exactly 3 files");
     }
 
-    // ===== Tests for near-matches - verifying grouping boundaries =====
+    // Tests for near matches, verifying grouping boundaries.
 
     #[test]
     fn distinct_studio_names_form_separate_groups() {
@@ -4171,7 +4171,7 @@ mod test_varied_prefix_grouping {
         assert_eq!(groups.get("TeamAlpha").unwrap().files.len(), 2);
     }
 
-    // ===== Tests for completely different files not being grouped =====
+    // Tests for completely different files not being grouped.
 
     #[test]
     fn completely_different_files_isolated() {
@@ -4270,7 +4270,7 @@ mod test_varied_prefix_grouping {
         }
     }
 
-    // ===== Complex scenarios combining prefix ignores and near-matches =====
+    // Complex scenarios combining prefix ignores and near-matches.
 
     #[test]
     fn prefix_ignore_with_similar_non_matching_files() {
@@ -4550,7 +4550,7 @@ mod test_min_prefix_chars {
     use super::*;
     use crate::test_helpers::*;
 
-    // ===== Unit tests for find_prefix_candidates =====
+    // Unit tests for find_prefix_candidates.
 
     #[test]
     fn short_prefix_excluded_with_default_min_chars() {
@@ -4702,7 +4702,7 @@ mod test_min_prefix_chars {
         );
     }
 
-    // ===== Integration tests with collect_all_prefix_groups =====
+    // Integration tests with collect_all_prefix_groups.
 
     #[test]
     fn short_names_not_grouped_with_default_config() {
@@ -4891,7 +4891,7 @@ mod test_min_prefix_chars {
         );
     }
 
-    // ===== Tests for dotted prefixes with min_prefix_chars =====
+    // Tests for dotted prefixes with min_prefix_chars.
 
     #[test]
     fn dotted_prefix_char_count_excludes_dots() {

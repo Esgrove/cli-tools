@@ -15,9 +15,7 @@ use cli_tools_dots::{
     remove_extra_dots,
 };
 
-// ---------------------------------------------------------------------------
-// Test input data
-// ---------------------------------------------------------------------------
+// Test input data.
 
 /// Simple filenames that require minimal transformation.
 const SIMPLE_NAMES: &[&str] = &["hello world", "My File Name", "document", "photo_2024", "track01"];
@@ -123,9 +121,7 @@ fn config_with_regex_options() -> DotRenameConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for `format_name`
-// ---------------------------------------------------------------------------
+// Benchmarks for `format_name`.
 
 /// Benchmark formatting simple filenames.
 fn bench_format_name_simple(c: &mut Criterion) {
@@ -223,9 +219,7 @@ fn bench_format_name_written_dates(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for `format_name` with various configs
-// ---------------------------------------------------------------------------
+// Benchmarks for `format_name` with various configs.
 
 /// Benchmark formatting filenames with year-first date ordering enabled.
 fn bench_format_name_year_first(c: &mut Criterion) {
@@ -298,9 +292,7 @@ fn bench_format_name_with_prefix_suffix(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for `format_name_without_prefix_suffix`
-// ---------------------------------------------------------------------------
+// Benchmarks for `format_name_without_prefix_suffix`.
 
 /// Benchmark formatting filenames with prefix and suffix options disabled.
 fn bench_format_name_without_prefix_suffix(c: &mut Criterion) {
@@ -320,9 +312,7 @@ fn bench_format_name_without_prefix_suffix(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for `format_directory_name`
-// ---------------------------------------------------------------------------
+// Benchmarks for `format_directory_name`.
 
 /// Benchmark formatting directory names.
 fn bench_format_directory_name(c: &mut Criterion) {
@@ -350,9 +340,7 @@ fn bench_format_directory_name(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Benchmarks for dot-collapsing utilities
-// ---------------------------------------------------------------------------
+// Benchmarks for dot-collapsing utilities.
 
 /// Benchmark collapsing consecutive dots into a new string.
 fn bench_collapse_consecutive_dots(c: &mut Criterion) {
@@ -419,9 +407,7 @@ fn bench_remove_extra_dots(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// Throughput benchmark: batch formatting
-// ---------------------------------------------------------------------------
+// Throughput benchmark: batch formatting.
 
 /// Benchmark formatting a batch of filenames.
 fn bench_format_name_batch(c: &mut Criterion) {
@@ -446,9 +432,7 @@ fn bench_format_name_batch(c: &mut Criterion) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Criterion groups and main
-// ---------------------------------------------------------------------------
+// Criterion groups and main.
 
 criterion_group!(
     format_benches,
