@@ -220,8 +220,8 @@ pub fn insert_suffix_before_extension(path: &Path, suffix: &str) -> PathBuf {
 #[inline]
 pub fn resolve_input_path(path: Option<&Path>) -> Result<PathBuf> {
     match path.map(trim_path) {
-        Some(input_path) if !input_path.as_os_str().is_empty() => resolve_existing_path(input_path),
-        _ => resolve_existing_path(env::current_dir().context("Failed to get current working directory")?),
+        Some(input_path) if !input_path.as_os_str().is_empty() => resolve_existing_path(&input_path),
+        _ => resolve_existing_path(&env::current_dir().context("Failed to get current working directory")?),
     }
 }
 
@@ -238,11 +238,11 @@ pub fn resolve_input_path(path: Option<&Path>) -> Result<PathBuf> {
 /// the entry does not exist, or parent directory canonicalization fails.
 pub fn resolve_input_path_preserving_symlink(path: Option<&Path>) -> Result<PathBuf> {
     let Some(raw_path) = path else {
-        return resolve_existing_path(env::current_dir().context("Failed to get current working directory")?);
+        return resolve_existing_path(&env::current_dir().context("Failed to get current working directory")?);
     };
     let input_path = trim_path_preserving_symlink(raw_path);
     if input_path.as_os_str().is_empty() {
-        return resolve_existing_path(env::current_dir().context("Failed to get current working directory")?);
+        return resolve_existing_path(&env::current_dir().context("Failed to get current working directory")?);
     }
 
     let metadata = std::fs::symlink_metadata(&input_path).map_err(|_| {
@@ -252,7 +252,7 @@ pub fn resolve_input_path_preserving_symlink(path: Option<&Path>) -> Result<Path
         )
     })?;
     if !metadata.file_type().is_symlink() {
-        return resolve_existing_path(input_path);
+        return resolve_existing_path(&input_path);
     }
 
     let absolute = if input_path.is_absolute() {
@@ -272,7 +272,7 @@ pub fn resolve_input_path_preserving_symlink(path: Option<&Path>) -> Result<Path
             || env::current_dir().context("Failed to get current working directory"),
             |parent| Ok(parent.to_path_buf()),
         )?;
-    let resolved_parent = resolve_existing_path(parent)?;
+    let resolved_parent = resolve_existing_path(&parent)?;
     Ok(resolved_parent.join(file_name))
 }
 
@@ -323,7 +323,7 @@ pub fn resolve_required_input_path(path: &Path) -> Result<PathBuf> {
         anyhow::bail!("Input path cannot be empty");
     }
 
-    resolve_existing_path(input_path)
+    resolve_existing_path(&input_path)
 }
 
 /// Resolves a required input path to an absolute path.
@@ -645,7 +645,7 @@ fn trim_path_preserving_symlink(path: &Path) -> PathBuf {
 }
 
 /// Check that a path exists and return its absolute form.
-fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
+fn resolve_existing_path(filepath: &Path) -> Result<PathBuf> {
     if !filepath.exists() {
         anyhow::bail!(
             "Input path does not exist or is not accessible: '{}'",
@@ -653,18 +653,39 @@ fn resolve_existing_path(filepath: PathBuf) -> Result<PathBuf> {
         );
     }
 
-    let absolute_input_path = dunce::canonicalize(&filepath)?;
+    let absolute_input_path = dunce::canonicalize(filepath)?;
 
-    // Canonicalize fails for network drives on Windows :(
-    if path_to_string(&absolute_input_path).starts_with(r"\\?") && !path_to_string(&filepath).starts_with(r"\\?") {
-        if filepath.is_absolute() {
-            Ok(filepath)
-        } else {
-            Ok(env::current_dir()?.join(filepath))
-        }
+    // On Windows a path on a mapped network drive canonicalizes to the verbatim path of its share.
+    // The drive path is kept instead, made absolute without touching the file system,
+    // which gives one spelling however the path was typed: backslashes, no "." or "..", upper case drive letter.
+    if path_to_string(&absolute_input_path).starts_with(r"\\?") && !path_to_string(filepath).starts_with(r"\\?") {
+        let absolute = std::path::absolute(filepath)
+            .with_context(|| format!("Failed to make the path absolute: '{}'", filepath.display()))?;
+        #[cfg(windows)]
+        let absolute = with_uppercase_drive_letter(&absolute);
+        Ok(absolute)
     } else {
         Ok(absolute_input_path)
     }
+}
+
+/// Return `path` with its drive letter in upper case, the way canonical paths spell it.
+///
+/// Two spellings of one drive are equal as paths and different as text,
+/// which matters for a path that becomes a database key.
+/// A path without a plain drive letter prefix is returned as is.
+#[cfg(windows)]
+fn with_uppercase_drive_letter(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let Prefix::Disk(drive_letter) = prefix.kind() else {
+        return path.to_path_buf();
+    };
+    let mut spelled = OsString::from(format!("{}:", char::from(drive_letter.to_ascii_uppercase())));
+    spelled.push(components.as_path());
+    PathBuf::from(spelled)
 }
 
 #[cfg(test)]
@@ -794,5 +815,90 @@ mod test_windows_path_forms {
         let plain = without_verbatim_prefix(&canonical);
         assert!(plain.starts_with(&ancestor), "{}", plain.display());
         assert_eq!(without_verbatim_prefix(&ancestor), ancestor);
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_drive_letter_spelling {
+    use super::*;
+
+    #[test]
+    fn writes_the_drive_letter_in_upper_case() {
+        assert_eq!(
+            path_to_string(&with_uppercase_drive_letter(Path::new(r"z:\Videos\Show"))),
+            r"Z:\Videos\Show"
+        );
+        assert_eq!(path_to_string(&with_uppercase_drive_letter(Path::new(r"c:\"))), r"C:\");
+    }
+
+    #[test]
+    fn keeps_every_other_path_as_it_is() {
+        for path in [
+            r"Z:\Videos\Show",
+            r"\\server\share\Videos",
+            r"\\?\c:\Videos",
+            r"relative\file.txt",
+            r"\rooted\file.txt",
+            "",
+        ] {
+            assert_eq!(path_to_string(&with_uppercase_drive_letter(Path::new(path))), path);
+        }
+    }
+}
+
+/// Tests of input path resolution on a mapped network drive,
+/// where canonicalizing gives the share path instead of the drive path.
+/// They run when the `CLI_TOOLS_TEST_NETWORK_PATH` environment variable names an existing directory on such a drive,
+/// for example "Z:\", and they only read that directory.
+#[cfg(test)]
+#[cfg(windows)]
+mod test_network_path_resolution {
+    use super::*;
+
+    /// Environment variable naming an existing directory on a mapped network drive.
+    const NETWORK_PATH_VARIABLE: &str = "CLI_TOOLS_TEST_NETWORK_PATH";
+
+    /// The network directory to test with, spelled with an upper case drive letter and backslashes.
+    fn network_directory() -> Option<String> {
+        let directory = PathBuf::from(env::var_os(NETWORK_PATH_VARIABLE)?);
+        assert!(
+            is_network_path(&directory) && directory.is_dir(),
+            "{NETWORK_PATH_VARIABLE} must name an existing directory on a mapped network drive"
+        );
+        let spelled = path_to_string(&directory);
+        let (drive_letter, rest) = spelled.split_at(1);
+        assert!(
+            rest.starts_with(r":\"),
+            "{NETWORK_PATH_VARIABLE} must start with a drive letter"
+        );
+        Some(format!("{}{rest}", drive_letter.to_ascii_uppercase()))
+    }
+
+    #[test]
+    fn a_network_path_resolves_to_one_spelling_however_it_is_typed() {
+        let Some(directory) = network_directory() else {
+            return;
+        };
+        let expected = directory.trim_end_matches('\\').to_string();
+        let expected = if expected.ends_with(':') {
+            format!(r"{expected}\")
+        } else {
+            expected
+        };
+        let (drive_letter, rest) = directory.split_at(1);
+        let lower_case_drive = format!("{}{rest}", drive_letter.to_ascii_lowercase());
+        let typed_spellings = [
+            directory.clone(),
+            lower_case_drive.clone(),
+            lower_case_drive.replace('\\', "/"),
+            format!(r"{}\.", directory.trim_end_matches('\\')),
+            format!(r"{}\missing\..", directory.trim_end_matches('\\')),
+        ];
+
+        for typed in typed_spellings {
+            let resolved = resolve_input_path(Some(Path::new(&typed))).unwrap();
+            assert_eq!(path_to_string(&resolved), expected, "typed as {typed}");
+        }
     }
 }
