@@ -98,9 +98,7 @@ impl IndexUpdater {
     /// Returns an error if the existing database cannot be opened.
     pub fn open_with_config(config: &UserConfig) -> Result<Option<Self>> {
         let database_path = config.database_path();
-        let resolved = Database::resolve_paths(&database_path)
-            .with_context(|| format!("Failed to resolve the filefind index: {}", database_path.display()))?;
-        if !resolved.destination.is_file() && resolved.legacy_sources.is_empty() {
+        if !database_path.is_file() {
             return Ok(None);
         }
         let database = Database::open(&database_path)

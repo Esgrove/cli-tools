@@ -1,6 +1,6 @@
 //! End to end CLI tests for the `filefind` binary.
 //!
-//! Each test builds an isolated SQLite index and configuration under a temporary directory,
+//! Each test builds an isolated `redb` index and configuration under a temporary directory,
 //! setting `FILEFIND_DB`, `FILEFIND_CONFIG`, `CLI_TOOLS_CONFIG`, and `CLI_TOOLS_DB`
 //! so no run touches the user's real index, config, or lock database.
 
@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use cli_tools_common::PathChange;
 use cli_tools_common::test_support::TempTree;
-use cli_tools_db::legacy_sqlite::rusqlite::Connection;
 use filefind_common::{Database, FileEntry, IndexedVolume, VolumeType, index_queue};
 
 /// Test harness holding an isolated temp tree, database path, config path, and lock database path.
@@ -28,7 +27,7 @@ struct CliHarness {
     db_path: PathBuf,
     /// Isolated filefind TOML config path.
     config_path: PathBuf,
-    /// Isolated shared cli-tools SQLite lock database path.
+    /// Isolated shared cli-tools lock database path.
     tools_db_path: PathBuf,
     /// Isolated daemon IPC path that nothing listens on, so a running daemon is never reached.
     ipc_path: PathBuf,
@@ -41,9 +40,9 @@ impl CliHarness {
         let root = canonical_root(tree.path());
         let state_dir = root.join("state");
         fs::create_dir_all(&state_dir).expect("create state dir");
-        let db_path = state_dir.join("filefind.db");
+        let db_path = state_dir.join("filefind.redb");
         let config_path = state_dir.join("filefind.toml");
-        let tools_db_path = state_dir.join("cli-tools.db");
+        let tools_db_path = state_dir.join("cli-tools.redb");
         let ipc_path = state_dir.join("filefindd.sock");
         fs::write(&config_path, "").expect("write empty config");
         Self {
@@ -61,7 +60,7 @@ impl CliHarness {
         fs::write(&self.config_path, contents).expect("write config");
     }
 
-    /// Open or create the isolated filefind SQLite database.
+    /// Open or create the isolated filefind database.
     fn open_database(&self) -> Database {
         Database::open(&self.db_path).expect("open test database")
     }
@@ -569,46 +568,13 @@ fn web_subcommand_help_lists_expected_flags() {
 }
 
 #[test]
-fn offline_search_reports_pending_legacy_migration_without_creating_redb() {
+fn offline_search_without_an_index_reports_it_missing_without_creating_one() {
     let harness = CliHarness::new();
-    let legacy_db = harness.db_path.clone();
-    let redb_path = legacy_db.with_extension("redb");
 
-    let connection = Connection::open(&legacy_db).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE volumes (
-                 id INTEGER PRIMARY KEY,
-                 serial_number TEXT NOT NULL UNIQUE,
-                 label TEXT,
-                 mount_point TEXT NOT NULL,
-                 volume_type TEXT NOT NULL,
-                 is_online INTEGER NOT NULL DEFAULT 1,
-                 last_scan_time INTEGER,
-                 last_usn INTEGER
-             );
-             CREATE TABLE files (
-                 id INTEGER PRIMARY KEY,
-                 volume_id INTEGER NOT NULL,
-                 parent_id INTEGER,
-                 name TEXT NOT NULL,
-                 full_path TEXT NOT NULL UNIQUE,
-                 is_directory INTEGER NOT NULL DEFAULT 0,
-                 size INTEGER NOT NULL DEFAULT 0,
-                 created_time INTEGER,
-                 modified_time INTEGER,
-                 mft_reference INTEGER
-             );
-             INSERT INTO volumes VALUES (1, 'SER-1', 'Data', '/data', 'local', 1, NULL, NULL);
-             INSERT INTO files VALUES (1, 1, NULL, 'legacy.mkv', '/data/legacy.mkv', 0, 123, NULL, NULL, NULL);",
-        )
-        .unwrap();
-    drop(connection);
-
-    let output = harness.run(&["legacy"]);
+    let output = harness.run(&["anything"]);
     assert!(
         !output.status.success(),
-        "offline filefind search should report pending migration instead of mutating or saying missing"
+        "offline filefind search without an index should fail"
     );
     let combined = format!(
         "{}\n{}",
@@ -616,11 +582,11 @@ fn offline_search_reports_pending_legacy_migration_without_creating_redb() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        combined.contains("filefindd migrate"),
-        "expected actionable migration message, got: {combined}"
+        combined.contains("Database not found"),
+        "expected a missing database message, got: {combined}"
     );
     assert!(
-        !redb_path.exists(),
+        !harness.db_path.exists(),
         "read-only offline search must not create filefind.redb"
     );
 }

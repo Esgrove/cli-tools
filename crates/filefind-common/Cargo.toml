@@ -29,13 +29,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, optional = true }
 
 [features]
-default = ["legacy-sqlite-import"]
 # `clap::ValueEnum` derives for configuration enums used by CLI argument parsers.
 clap = ["dep:clap"]
 # The daemon IPC protocol used by the daemon, CLI, and tray.
 ipc = []
-# One-time read-only import of legacy SQLite `filefind.db` databases on first open.
-legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import"]
 # `tracing_subscriber::filter::LevelFilter` conversions for `LogLevel`.
 logging = ["dep:tracing-subscriber"]
 # The index fixture for tests of tools that update the index.

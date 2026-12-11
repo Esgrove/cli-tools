@@ -110,9 +110,6 @@ enum Command {
     /// Remove database entries for files/directories that no longer exist
     Prune,
 
-    /// Migrate a legacy SQLite index into filefind.redb without scanning or starting the daemon
-    Migrate,
-
     /// Generate shell completion scripts
     Completion {
         /// Shell to generate completion for
@@ -194,7 +191,6 @@ fn main() -> Result<()> {
         }
         Some(Command::Reset { force }) => reset_database(&config.database_path(), force),
         Some(Command::Prune) => run_prune(&config),
-        Some(Command::Migrate) => commands::migrate_database(&config),
         Some(Command::Completion { .. }) => unreachable!("Handled above"),
         None => {
             // Default: show status.
@@ -266,23 +262,20 @@ const fn apply_cli_args(
     }
 }
 
-/// Delete the database file and its SQLite sidecars to start fresh, refusing while the daemon is running.
+/// Delete the database file to start fresh, refusing while the daemon is running.
 fn reset_database(database_path: &Path, force: bool) -> Result<()> {
     let daemon_running = IpcClient::new().is_daemon_running();
     reset_database_with_running_check(database_path, force, daemon_running)
 }
 
-/// Reset the database to start fresh, refusing while the daemon is running
-/// or when `database_path` points directly to a legacy `SQLite` backup.
+/// Reset the database to start fresh, refusing while the daemon is running.
 fn reset_database_with_running_check(database_path: &Path, force: bool, daemon_running: bool) -> Result<()> {
     if daemon_running {
         anyhow::bail!("Cannot reset the database while filefindd is running. Stop it first with 'filefindd stop'.");
     }
 
     if !force {
-        let sidecars = sqlite_sidecar_paths(database_path);
-        let pending_legacy = filefind_common::Database::pending_migration(database_path).unwrap_or(None);
-        if !database_path.exists() && !sidecars.iter().any(|path| path.exists()) && pending_legacy.is_none() {
+        if !database_path.exists() {
             tracing::debug!("Database does not exist at: {}", database_path.display());
             return Ok(());
         }
@@ -307,45 +300,20 @@ fn reset_database_with_running_check(database_path: &Path, force: bool, daemon_r
         filefind_common::ResetOutcome::Deleted { path } => {
             println!("Database deleted: {}", path.display());
         }
-        filefind_common::ResetOutcome::ResetEmpty { path, legacy_preserved } => {
-            let preserved = legacy_preserved
-                .iter()
-                .map(|legacy| legacy.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!(
-                "Database reset to empty at {} (legacy SQLite backup preserved at {preserved})",
-                path.display()
-            );
-        }
     }
 
     Ok(())
 }
 
-/// Return the SQLite `-wal` and `-shm` sidecar paths associated with `database_path`.
-fn sqlite_sidecar_paths(database_path: &Path) -> [PathBuf; 2] {
-    let mut wal_path = database_path.as_os_str().to_os_string();
-    wal_path.push("-wal");
-    let mut shm_path = database_path.as_os_str().to_os_string();
-    shm_path.push("-shm");
-    [PathBuf::from(wal_path), PathBuf::from(shm_path)]
-}
-
 /// Prune database entries for files/directories that no longer exist.
 fn run_prune(config: &Config) -> Result<()> {
     let database_path = config.database_path();
-    if let Some(pending) = filefind_common::Database::pending_migration(&database_path)? {
-        anyhow::bail!("{}", pending.format_message("filefind", "filefindd migrate"));
-    }
-
-    let resolved = filefind_common::Database::resolve_paths(&database_path)?;
-    if !resolved.destination.exists() {
-        print_cyan!("Database does not exist at: {}", resolved.destination.display());
+    if !database_path.exists() {
+        print_cyan!("Database does not exist at: {}", database_path.display());
         return Ok(());
     }
 
-    let database = filefind_common::Database::open(&resolved.destination)?;
+    let database = filefind_common::Database::open(&database_path)?;
 
     print_cyan!("Pruning database entries for missing files and directories...");
 
@@ -961,7 +929,7 @@ mod tests {
 
     #[test]
     fn test_reset_database_nonexistent_path_is_noop() {
-        let nonexistent = Path::new("Z:\\nonexistent\\db.sqlite");
+        let nonexistent = Path::new("Z:\\nonexistent\\filefind.redb");
         assert!(!nonexistent.exists(), "Path should not exist before test");
         reset_database_with_running_check(nonexistent, true, false)
             .expect("reset_database should succeed for nonexistent path");
@@ -1005,41 +973,29 @@ mod tests {
 
 #[cfg(test)]
 mod test_reset_database_safety {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
     use super::*;
 
     #[test]
-    fn reset_database_removes_wal_and_shm_sidecars() {
+    fn reset_database_removes_only_the_database_file() {
         let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("filefind.db");
-        let wal_path = temp.path().join("filefind.db-wal");
-        let shm_path = temp.path().join("filefind.db-shm");
+        let db_path = temp.path().join("filefind.redb");
         let unrelated_path = temp.path().join("keep.txt");
 
-        std::fs::write(&db_path, b"db").unwrap();
-        std::fs::write(&wal_path, b"wal").unwrap();
-        std::fs::write(&shm_path, b"shm").unwrap();
+        drop(filefind_common::Database::open(&db_path).unwrap());
         std::fs::write(&unrelated_path, b"keep").unwrap();
 
         reset_database_with_running_check(&db_path, true, false).unwrap();
 
         assert!(!db_path.exists(), "database file should be deleted");
-        assert!(!wal_path.exists(), "WAL sidecar should be deleted");
-        assert!(!shm_path.exists(), "SHM sidecar should be deleted");
         assert!(unrelated_path.exists(), "unrelated files should stay intact");
     }
 
     #[test]
     fn reset_database_refuses_while_daemon_is_running() {
         let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("filefind.db");
-        let wal_path = temp.path().join("filefind.db-wal");
-        let shm_path = temp.path().join("filefind.db-shm");
-
-        std::fs::write(&db_path, b"db").unwrap();
-        std::fs::write(&wal_path, b"wal").unwrap();
-        std::fs::write(&shm_path, b"shm").unwrap();
+        let db_path = temp.path().join("filefind.redb");
+        drop(filefind_common::Database::open(&db_path).unwrap());
+        let bytes_before = std::fs::read(&db_path).unwrap();
 
         let error = reset_database_with_running_check(&db_path, true, true)
             .expect_err("reset must refuse while daemon is running");
@@ -1047,247 +1003,10 @@ mod test_reset_database_safety {
             error.to_string().contains("filefindd stop"),
             "error should tell user how to stop the daemon: {error}"
         );
-        assert!(db_path.exists(), "database file must remain untouched");
-        assert!(wal_path.exists(), "WAL sidecar must remain untouched");
-        assert!(shm_path.exists(), "SHM sidecar must remain untouched");
-    }
-
-    #[test]
-    fn reset_database_files_removes_orphaned_sidecars_when_main_file_missing() {
-        let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("filefind.redb");
-        let wal_path = temp.path().join("filefind.redb-wal");
-        let shm_path = temp.path().join("filefind.redb-shm");
-
-        std::fs::write(&wal_path, b"wal").unwrap();
-        std::fs::write(&shm_path, b"shm").unwrap();
-
-        reset_database_with_running_check(&db_path, true, false).unwrap();
-
-        assert!(!wal_path.exists(), "orphaned WAL sidecar should be deleted");
-        assert!(!shm_path.exists(), "orphaned SHM sidecar should be deleted");
-    }
-
-    #[test]
-    fn reset_persists_empty_redb_without_deleting_sibling_sqlite_backup_or_resurrecting_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy_path = temp.path().join("filefind.db");
-        let redb_path = temp.path().join("filefind.redb");
-
-        let connection = Connection::open(&legacy_path).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE volumes (
-                     id INTEGER PRIMARY KEY,
-                     serial_number TEXT NOT NULL UNIQUE,
-                     label TEXT,
-                     mount_point TEXT NOT NULL,
-                     volume_type TEXT NOT NULL,
-                     is_online INTEGER NOT NULL DEFAULT 1,
-                     last_scan_time INTEGER,
-                     last_usn INTEGER
-                 );
-                 CREATE TABLE files (
-                     id INTEGER PRIMARY KEY,
-                     volume_id INTEGER NOT NULL,
-                     parent_id INTEGER,
-                     name TEXT NOT NULL,
-                     full_path TEXT NOT NULL UNIQUE,
-                     is_directory INTEGER NOT NULL DEFAULT 0,
-                     size INTEGER NOT NULL DEFAULT 0,
-                     created_time INTEGER,
-                     modified_time INTEGER,
-                     mft_reference INTEGER
-                 );
-                 INSERT INTO volumes VALUES (1, 'SER-1', 'Data', '/data', 'local', 1, NULL, NULL);
-                 INSERT INTO files VALUES (1, 1, NULL, 'old.txt', '/data/old.txt', 0, 10, NULL, NULL, NULL);",
-            )
-            .unwrap();
-        drop(connection);
-        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
-
-        // First migrate so filefind.redb has the legacy row.
-        let migrated = filefind_common::Database::open(&redb_path).unwrap();
-        assert_eq!(migrated.get_stats().unwrap().total_files, 1);
-        drop(migrated);
-
-        // Resetting filefind.redb keeps filefind.db intact and persists an empty initialized index.
-        reset_database_with_running_check(&redb_path, true, false).unwrap();
         assert_eq!(
-            std::fs::read(&legacy_path).unwrap(),
-            legacy_bytes,
-            "legacy SQLite backup must remain untouched"
-        );
-        assert!(
-            filefind_common::Database::pending_migration(&redb_path)
-                .unwrap()
-                .is_none(),
-            "reset index must not report pending migration"
-        );
-
-        let reopened = filefind_common::Database::open(&redb_path).unwrap();
-        assert_eq!(
-            reopened.get_stats().unwrap().total_files,
-            0,
-            "reset must not resurrect legacy SQLite data on subsequent opens"
-        );
-        drop(reopened);
-
-        // Refuses resetting when the override path itself points directly to the SQLite backup.
-        let error = reset_database_with_running_check(&legacy_path, true, false)
-            .expect_err("reset must refuse deleting a direct SQLite override");
-        assert!(error.to_string().contains("SQLite backup"), "{error}");
-        assert_eq!(
-            std::fs::read(&legacy_path).unwrap(),
-            legacy_bytes,
-            "SQLite override must stay untouched after refused reset"
-        );
-    }
-}
-
-#[cfg(test)]
-mod test_migrate_and_pending_reporting {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-
-    use super::*;
-
-    fn create_legacy_filefind_sqlite(path: &Path) {
-        let connection = Connection::open(path).expect("create legacy filefind sqlite");
-        connection
-            .execute_batch(
-                "CREATE TABLE volumes (
-                     id INTEGER PRIMARY KEY,
-                     serial_number TEXT NOT NULL UNIQUE,
-                     label TEXT,
-                     mount_point TEXT NOT NULL,
-                     volume_type TEXT NOT NULL,
-                     is_online INTEGER NOT NULL DEFAULT 1,
-                     last_scan_time INTEGER,
-                     last_usn INTEGER
-                 );
-                 CREATE TABLE files (
-                     id INTEGER PRIMARY KEY,
-                     volume_id INTEGER NOT NULL,
-                     parent_id INTEGER,
-                     name TEXT NOT NULL,
-                     full_path TEXT NOT NULL UNIQUE,
-                     is_directory INTEGER NOT NULL DEFAULT 0,
-                     size INTEGER NOT NULL DEFAULT 0,
-                     created_time INTEGER,
-                     modified_time INTEGER,
-                     mft_reference INTEGER
-                 );
-                 INSERT INTO volumes VALUES (1, 'SER-1', 'Data', '/data', 'local', 1, NULL, NULL);
-                 INSERT INTO files VALUES (1, 1, NULL, 'note.txt', '/data/note.txt', 0, 42, NULL, NULL, NULL);",
-            )
-            .expect("seed legacy filefind sqlite");
-    }
-
-    #[test]
-    fn stats_and_volumes_report_pending_migration_and_migrate_imports_without_scanning() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy_path = temp.path().join("filefind.db");
-        let redb_path = temp.path().join("filefind.redb");
-        create_legacy_filefind_sqlite(&legacy_path);
-
-        let mut config = Config::default();
-        config.daemon.database_path = Some(redb_path.clone());
-
-        let stats_error =
-            commands::show_stats(&config).expect_err("show_stats must report pending migration instead of missing DB");
-        assert!(stats_error.to_string().contains("filefindd migrate"), "{stats_error}");
-        assert!(!redb_path.exists(), "show_stats must not create filefind.redb");
-
-        let volumes_error = commands::list_volumes(&redb_path, false)
-            .expect_err("list_volumes must report pending migration instead of missing DB");
-        assert!(
-            volumes_error.to_string().contains("filefindd migrate"),
-            "{volumes_error}"
-        );
-        assert!(!redb_path.exists(), "list_volumes must not create filefind.redb");
-
-        commands::migrate_database(&config).expect("migrate_database should succeed");
-        assert!(redb_path.is_file(), "migrate_database should create filefind.redb");
-
-        commands::show_stats(&config).expect("show_stats should succeed after migration");
-        commands::list_volumes(&redb_path, false).expect("list_volumes should succeed after migration");
-    }
-
-    #[test]
-    fn prune_reports_pending_migration_without_creating_redb() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy_path = temp.path().join("filefind.db");
-        let redb_path = temp.path().join("filefind.redb");
-        create_legacy_filefind_sqlite(&legacy_path);
-
-        let mut config = Config::default();
-        config.daemon.database_path = Some(redb_path.clone());
-
-        let error = run_prune(&config).expect_err("run_prune must report pending migration instead of missing DB");
-        assert!(error.to_string().contains("filefindd migrate"), "{error}");
-        assert!(!redb_path.exists(), "run_prune must not create filefind.redb");
-
-        config.daemon.database_path = Some(legacy_path);
-        let override_error =
-            run_prune(&config).expect_err("run_prune must report pending migration on legacy .db override");
-        assert!(
-            override_error.to_string().contains("filefindd migrate"),
-            "{override_error}"
-        );
-        assert!(
-            !redb_path.exists(),
-            "run_prune must not migrate legacy .db override directly"
-        );
-    }
-
-    #[test]
-    fn prune_resolves_legacy_db_override_to_migrated_redb() {
-        let temp = tempfile::tempdir().unwrap();
-        let mount_dir = temp.path().join("mounted");
-        std::fs::create_dir_all(&mount_dir).unwrap();
-        let missing_file = mount_dir.join("gone.txt");
-
-        let legacy_path = temp.path().join("custom.db");
-        let redb_path = temp.path().join("custom.redb");
-        create_legacy_filefind_sqlite(&legacy_path);
-
-        let mut config = Config::default();
-        config.daemon.database_path = Some(legacy_path.clone());
-        commands::migrate_database(&config).expect("migrate_database should migrate custom.db to custom.redb");
-
-        let database = filefind_common::Database::open(&redb_path).unwrap();
-        let volume_id = database
-            .upsert_volume(&filefind_common::IndexedVolume::new(
-                "SER-PRUNE".to_string(),
-                mount_dir.to_string_lossy().to_string(),
-                filefind_common::VolumeType::Local,
-            ))
-            .unwrap();
-        database
-            .insert_file(&filefind_common::FileEntry::new(
-                volume_id,
-                "gone.txt".to_string(),
-                missing_file.to_string_lossy().to_string(),
-                false,
-            ))
-            .unwrap();
-        drop(database);
-
-        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
-        run_prune(&config).expect("run_prune should resolve custom.db to custom.redb");
-
-        assert_eq!(
-            std::fs::read(&legacy_path).unwrap(),
-            legacy_bytes,
-            "legacy SQLite backup must remain untouched"
-        );
-        let reopened = filefind_common::Database::open(&redb_path).unwrap();
-        assert!(
-            reopened
-                .get_file_by_path(&missing_file.to_string_lossy())
-                .unwrap()
-                .is_none(),
-            "missing entry should be pruned from resolved redb destination"
+            std::fs::read(&db_path).unwrap(),
+            bytes_before,
+            "database file must remain untouched"
         );
     }
 }

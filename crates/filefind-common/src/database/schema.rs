@@ -1,19 +1,12 @@
-//! Versioned `redb` schema and one-time legacy `SQLite` import for the filefind index database.
+//! Versioned `redb` schema for the filefind index database.
 //!
 //! The schema is tracked as a `cli-tools-db` migration component,
 //! so tools outside filefind that update the index share the same schema version checks.
-//! When the `legacy-sqlite-import` feature is enabled and a new `filefind.redb` is initialized,
-//! an existing sibling `filefind.db` is read once in read-only mode and left untouched as a backup.
 
 use std::borrow::Cow;
-#[cfg(feature = "legacy-sqlite-import")]
-use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-#[cfg(feature = "legacy-sqlite-import")]
-use cli_tools_db::legacy_sqlite::{open_legacy_read_only, rusqlite::Connection, table_exists};
 use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
@@ -21,8 +14,6 @@ use redb::{
     ReadableTable, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "legacy-sqlite-import")]
-use tracing::debug;
 
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
@@ -55,9 +46,6 @@ pub(super) const SECONDARY_FOLDED_PATH_INDEX_NAME: &str = "filefind_files_by_fol
 
 /// Default `redb` filefind index filename stored in the local data directory.
 pub const DEFAULT_DATABASE_FILENAME: &str = "filefind.redb";
-
-/// Legacy `SQLite` filefind index filename inspected during first-open migration.
-pub const LEGACY_FILEFIND_DB_FILENAME: &str = "filefind.db";
 
 /// Metadata counters and schema flags.
 pub(super) const META_TABLE: TableDefinition<'_, &str, i64> = TableDefinition::new("filefind_meta");
@@ -237,74 +225,18 @@ impl StoredValue for StoredPendingBatch {
     const TYPE_NAME: &'static str = "filefind_common::StoredPendingBatch";
 }
 
-/// Refuse to migrate a legacy `SQLite` filefind index while a daemon is running on the active IPC endpoint.
-///
-/// Checks IPC only when `FILEFIND_IPC_PATH` is explicitly set or when migrating the default unisolated index path.
+/// Initialize the index schema and restore missing secondary indexes.
 ///
 /// # Errors
-/// Returns an actionable error if a running daemon is detected on the applicable IPC endpoint.
-#[cfg(all(feature = "legacy-sqlite-import", feature = "ipc"))]
-pub(super) fn ensure_no_running_legacy_daemon(destination: &std::path::Path, legacy_sources: &[PathBuf]) -> Result<()> {
-    let Some(legacy_path) = legacy_sources.first() else {
-        return Ok(());
-    };
-    let explicit_ipc = std::env::var_os(crate::ipc::IPC_SOCKET_ENV).is_some_and(|value| !value.is_empty());
-    let unisolated_default = std::env::var_os(crate::config::DATABASE_PATH_ENV).is_none()
-        && std::env::var_os(crate::config::CONFIG_PATH_ENV).is_none()
-        && destination == crate::config::DATABASE_PATH.as_path();
-
-    if !explicit_ipc && !unisolated_default {
-        return Ok(());
-    }
-
-    let client = crate::ipc::IpcClient::with_timeout(Duration::from_millis(500));
-    if client.is_daemon_running() {
-        anyhow::bail!(
-            "Refusing to migrate legacy filefind SQLite index '{}' while a filefindd daemon is running. \
-             Stop the running daemon (for example with 'filefindd stop') before running v15.",
-            legacy_path.display()
-        );
-    }
-    Ok(())
-}
-
-/// No-op when `legacy-sqlite-import` or `ipc` is disabled.
-#[cfg(not(all(feature = "legacy-sqlite-import", feature = "ipc")))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the Result signature used when ipc and legacy-sqlite-import are enabled"
-)]
-pub(super) const fn ensure_no_running_legacy_daemon(
-    _destination: &std::path::Path,
-    _legacy_sources: &[PathBuf],
-) -> Result<()> {
-    Ok(())
-}
-
-/// Initialize the index schema, run any one-time legacy import, and restore missing secondary indexes.
-///
-/// Any pre-migration batches already staged in [`PENDING_PATH_CHANGES_TABLE`] are preserved
-/// and re-appended after legacy `SQLite` pending batches so they replay in chronological order.
-///
-/// # Errors
-/// Returns an error if the schema migration, legacy import, or secondary index rebuild fails.
-pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathBuf]) -> Result<()> {
+/// Returns an error if the schema migration or secondary index rebuild fails.
+pub(super) fn initialize_schema(database: &RedbDatabase) -> Result<()> {
     store::migrate_component(
         database,
         INDEX_SCHEMA_COMPONENT,
         INDEX_SCHEMA_VERSION,
         |write_transaction, from_version| {
             if from_version < 1 {
-                let staged_batches = drain_staged_pre_migration_batches(write_transaction)?;
                 create_version_1(write_transaction)?;
-                #[cfg(feature = "legacy-sqlite-import")]
-                if let Some(legacy_path) = legacy_sources.first() {
-                    import_legacy_sqlite_file(write_transaction, legacy_path)?;
-                    bump_index_revision_in_write(write_transaction)?;
-                }
-                #[cfg(not(feature = "legacy-sqlite-import"))]
-                let _ = legacy_sources;
-                reappend_staged_batches(write_transaction, staged_batches)?;
             }
             Ok(())
         },
@@ -316,41 +248,6 @@ pub(super) fn initialize_schema(database: &RedbDatabase, legacy_sources: &[PathB
     }
 
     Ok(())
-}
-
-/// Durably append a [`StoredPendingBatch`] into [`PENDING_PATH_CHANGES_TABLE`]
-/// without marking `filefind_index` as migrated in `schema_versions`.
-///
-/// Used when a tool finishes file moves or removals while only a legacy `filefind.db` exists,
-/// so those changes are preserved and replayed automatically once `filefindd` migrates the index.
-///
-/// # Errors
-/// Returns an error if the staging transaction cannot be written or committed.
-pub(super) fn stage_pending_batch(database: &RedbDatabase, batch: StoredPendingBatch) -> Result<u64> {
-    let write_transaction = database
-        .begin_write()
-        .context("Failed to begin pre-migration pending batch transaction")?;
-    let batch_id = {
-        let mut meta_table = write_transaction
-            .open_table(META_TABLE)
-            .context("Failed to open metadata table for pre-migration staging")?;
-        let next_batch_id = meta_table
-            .get(META_NEXT_BATCH_ID)?
-            .map_or(1_i64, |guard| guard.value())
-            .max(1);
-        let batch_id = u64::try_from(next_batch_id).unwrap_or(1);
-        meta_table.insert(META_NEXT_BATCH_ID, next_batch_id.saturating_add(1))?;
-
-        let mut pending_table = write_transaction
-            .open_table(PENDING_PATH_CHANGES_TABLE)
-            .context("Failed to open pending path changes table for pre-migration staging")?;
-        pending_table.insert(batch_id, batch)?;
-        batch_id
-    };
-    write_transaction
-        .commit()
-        .context("Failed to commit staged pre-migration pending batch")?;
-    Ok(batch_id)
 }
 
 /// Rebuild the secondary MFT and folded path lookup tables from `FILES_TABLE` and mark secondary indexes active.
@@ -570,44 +467,6 @@ pub fn unix_to_system_time(timestamp: i64) -> Option<SystemTime> {
         .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
-/// Read and remove any pre-migration batches already staged in [`PENDING_PATH_CHANGES_TABLE`].
-fn drain_staged_pre_migration_batches(write_transaction: &WriteTransaction) -> Result<Vec<StoredPendingBatch>> {
-    let mut table = write_transaction
-        .open_table(PENDING_PATH_CHANGES_TABLE)
-        .context("Failed to inspect staged pending path changes")?;
-    let mut staged = Vec::new();
-    let mut keys = Vec::new();
-    for entry in table.iter().context("Failed to iterate staged pending path changes")? {
-        let (key, value) = entry.context("Failed to read staged pending path change")?;
-        keys.push(key.value());
-        staged.push(value.value());
-    }
-    for key in keys {
-        let _ = table.remove(key)?;
-    }
-    Ok(staged)
-}
-
-/// Append staged pre-migration batches after any imported legacy pending batches.
-fn reappend_staged_batches(write_transaction: &WriteTransaction, staged: Vec<StoredPendingBatch>) -> Result<()> {
-    if staged.is_empty() {
-        return Ok(());
-    }
-    let mut meta_table = write_transaction.open_table(META_TABLE)?;
-    let mut next_batch_id = meta_table
-        .get(META_NEXT_BATCH_ID)?
-        .map_or(1_i64, |guard| guard.value())
-        .max(1);
-    let mut pending_table = write_transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
-    for batch in staged {
-        let batch_id = u64::try_from(next_batch_id).unwrap_or(1);
-        pending_table.insert(batch_id, batch)?;
-        next_batch_id = next_batch_id.saturating_add(1);
-    }
-    meta_table.insert(META_NEXT_BATCH_ID, next_batch_id)?;
-    Ok(())
-}
-
 /// Create all version 1 `redb` tables and initialize metadata counters.
 fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
     {
@@ -638,177 +497,6 @@ fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
         .open_table(PENDING_PATH_CHANGES_TABLE)
         .context("Failed to create pending path changes table")?;
     Ok(())
-}
-
-/// Import volumes, files, and queued path changes from a resolved legacy `SQLite` database file.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_sqlite_file(write_transaction: &WriteTransaction, legacy_path: &std::path::Path) -> Result<()> {
-    let Some(connection) = open_legacy_read_only(legacy_path)? else {
-        return Ok(());
-    };
-
-    debug!(
-        "Importing legacy SQLite filefind database from {}",
-        legacy_path.display()
-    );
-
-    let max_volume_id = import_legacy_volumes(write_transaction, &connection)?;
-    let max_file_id = import_legacy_files(write_transaction, &connection)?;
-    let max_batch_id = import_legacy_pending_changes(write_transaction, &connection)?;
-
-    let mut meta_table = write_transaction.open_table(META_TABLE)?;
-    meta_table.insert(META_NEXT_VOLUME_ID, max_volume_id.saturating_add(1))?;
-    meta_table.insert(META_NEXT_FILE_ID, max_file_id.saturating_add(1))?;
-    meta_table.insert(META_NEXT_BATCH_ID, max_batch_id.saturating_add(1))?;
-    Ok(())
-}
-
-/// Import the legacy `volumes` table into `redb`, returning the highest imported volume identifier.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_volumes(write_transaction: &WriteTransaction, connection: &Connection) -> Result<i64> {
-    let mut max_volume_id = 0_i64;
-    if !table_exists(connection, "volumes")? {
-        return Ok(max_volume_id);
-    }
-
-    let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
-    let mut serial_table = write_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
-    let mut statement = connection.prepare(
-        "SELECT id, serial_number, label, mount_point, volume_type, last_scan_time, last_usn, is_online \
-         FROM volumes ORDER BY id",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let serial_number: String = row.get(1)?;
-        let label: Option<String> = row.get(2)?;
-        let mount_point: String = row.get(3)?;
-        let volume_type_str: String = row.get(4)?;
-        let last_scan_time: Option<i64> = row.get(5)?;
-        let last_usn: Option<i64> = row.get(6)?;
-        let is_online: i64 = row.get(7)?;
-
-        let stored = StoredVolume {
-            serial_number: serial_number.clone(),
-            label,
-            mount_point,
-            volume_type: VolumeType::parse(&volume_type_str),
-            is_online: is_online != 0,
-            last_scan_time,
-            last_usn,
-        };
-        volumes_table.insert(id, stored)?;
-        serial_table.insert(serial_number.as_str(), id)?;
-        max_volume_id = max_volume_id.max(id);
-    }
-    Ok(max_volume_id)
-}
-
-/// Import the legacy `files` table into `redb`, returning the highest imported file identifier.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_files(write_transaction: &WriteTransaction, connection: &Connection) -> Result<i64> {
-    let mut max_file_id = 0_i64;
-    if !table_exists(connection, "files")? {
-        return Ok(max_file_id);
-    }
-
-    let mut files_table = write_transaction.open_table(FILES_TABLE)?;
-    let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-    let mut folded_table = write_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
-    let mut statement = connection.prepare(
-        "SELECT id, volume_id, parent_id, name, full_path, is_directory, size, \
-         created_time, modified_time, mft_reference \
-         FROM files ORDER BY full_path",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let volume_id: i64 = row.get(1)?;
-        let parent_id: Option<i64> = row.get(2)?;
-        let name: String = row.get(3)?;
-        let full_path: String = row.get(4)?;
-        let is_directory: i64 = row.get(5)?;
-        let size: i64 = row.get(6)?;
-        let created_time: Option<i64> = row.get(7)?;
-        let modified_time: Option<i64> = row.get(8)?;
-        let mft_reference: Option<i64> = row.get(9)?;
-        let mft_u64 = mft_reference.and_then(|value| u64::try_from(value).ok());
-
-        let stored = StoredFile {
-            id,
-            volume_id,
-            parent_id,
-            name,
-            is_directory: is_directory != 0,
-            size: u64::try_from(size).unwrap_or(0),
-            created_time,
-            modified_time,
-            mft_reference: mft_u64,
-        };
-        files_table.insert(full_path.as_str(), stored)?;
-        if let Some(reference) = mft_u64 {
-            mft_table.insert((volume_id, reference), full_path.as_str())?;
-        }
-        folded_table.insert(fold_path_key(&full_path).as_ref(), full_path.as_str())?;
-        max_file_id = max_file_id.max(id);
-    }
-    Ok(max_file_id)
-}
-
-/// Import the legacy `pending_path_changes` table into `redb`, returning the highest batch identifier.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_pending_changes(write_transaction: &WriteTransaction, connection: &Connection) -> Result<i64> {
-    let mut max_batch_id = 0_i64;
-    if !table_exists(connection, "pending_path_changes")? {
-        return Ok(max_batch_id);
-    }
-
-    let mut batches: BTreeMap<i64, StoredPendingBatch> = BTreeMap::new();
-    let mut statement = connection.prepare(
-        "SELECT batch_id, batch_kind, change_kind, from_path, to_path, is_directory, created_time \
-         FROM pending_path_changes ORDER BY id",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let batch_id: i64 = row.get(0)?;
-        let batch_kind: String = row.get(1)?;
-        let change_kind: String = row.get(2)?;
-        let from_path: String = row.get(3)?;
-        let to_path: Option<String> = row.get(4)?;
-        let is_directory: i64 = row.get(5)?;
-        let created_time: i64 = row.get(6)?;
-
-        let change = match (change_kind.as_str(), to_path) {
-            ("moved", Some(destination)) => StoredPendingChange::Moved {
-                from_path,
-                to_path: destination,
-                is_directory: is_directory != 0,
-            },
-            _ => StoredPendingChange::Removed {
-                from_path,
-                is_directory: is_directory != 0,
-            },
-        };
-
-        batches
-            .entry(batch_id)
-            .or_insert_with(|| StoredPendingBatch {
-                simultaneous: batch_kind == "simultaneous",
-                created_time,
-                changes: Vec::new(),
-            })
-            .changes
-            .push(change);
-        max_batch_id = max_batch_id.max(batch_id);
-    }
-
-    let mut pending_table = write_transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
-    for (batch_id, batch) in batches {
-        if let Ok(key) = u64::try_from(batch_id) {
-            pending_table.insert(key, batch)?;
-        }
-    }
-    Ok(max_batch_id)
 }
 
 #[cfg(test)]
@@ -1192,176 +880,5 @@ mod test_folded_path_index {
             reopened.get_path_by_mft_reference(1, 7).unwrap().as_deref(),
             Some(r"C:\Media\Clip.mkv")
         );
-    }
-}
-
-#[cfg(all(test, feature = "legacy-sqlite-import"))]
-mod test_legacy_sqlite_import {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
-    use tempfile::TempDir;
-
-    use crate::{Database, index_queue};
-
-    #[test]
-    fn imports_volumes_files_and_pending_changes_from_sibling_filefind_db() {
-        let directory = TempDir::new().unwrap();
-        let legacy_path = directory.path().join("filefind.db");
-        let redb_path = directory.path().join("filefind.redb");
-
-        {
-            let connection = Connection::open(&legacy_path).unwrap();
-            connection
-                .execute_batch(
-                    r"
-                    CREATE TABLE volumes (
-                        id INTEGER PRIMARY KEY,
-                        serial_number TEXT NOT NULL UNIQUE,
-                        label TEXT,
-                        mount_point TEXT NOT NULL,
-                        volume_type TEXT NOT NULL,
-                        last_scan_time INTEGER,
-                        last_usn INTEGER,
-                        is_online INTEGER NOT NULL DEFAULT 1
-                    );
-                    CREATE TABLE files (
-                        id INTEGER PRIMARY KEY,
-                        volume_id INTEGER NOT NULL,
-                        parent_id INTEGER,
-                        name TEXT NOT NULL,
-                        full_path TEXT NOT NULL UNIQUE,
-                        is_directory INTEGER NOT NULL,
-                        size INTEGER NOT NULL DEFAULT 0,
-                        created_time INTEGER,
-                        modified_time INTEGER,
-                        mft_reference INTEGER
-                    );
-                    CREATE TABLE pending_path_changes (
-                        id INTEGER PRIMARY KEY,
-                        batch_id INTEGER NOT NULL,
-                        batch_kind TEXT NOT NULL,
-                        change_kind TEXT NOT NULL,
-                        from_path TEXT NOT NULL,
-                        to_path TEXT,
-                        is_directory INTEGER NOT NULL,
-                        created_time INTEGER NOT NULL
-                    );
-                    INSERT INTO volumes (id, serial_number, label, mount_point, volume_type, last_usn, is_online)
-                    VALUES (5, 'SER-1', 'Data', '/data', 'local', 1234, 1);
-                    INSERT INTO files (id, volume_id, name, full_path, is_directory, size, mft_reference)
-                    VALUES (10, 5, 'hello.txt', '/data/hello.txt', 0, 512, 77);
-                    INSERT INTO pending_path_changes (id, batch_id, batch_kind, change_kind, from_path, to_path, is_directory, created_time)
-                    VALUES (1, 3, 'sequential', 'moved', '/data/hello.txt', '/data/world.txt', 0, 1700000000);
-                    ",
-                )
-                .unwrap();
-        }
-
-        let database = Database::open(&redb_path).unwrap();
-        let volumes = database.get_all_volumes().unwrap();
-        assert_eq!(volumes.len(), 1);
-        assert_eq!(volumes[0].id, Some(5));
-        assert_eq!(volumes[0].serial_number, "SER-1");
-        assert_eq!(volumes[0].last_usn, Some(1234));
-
-        let file = database.get_file_by_path("/data/hello.txt").unwrap().unwrap();
-        assert_eq!(file.id, Some(10));
-        assert_eq!(file.size, 512);
-        assert_eq!(file.mft_reference, Some(77));
-        assert_eq!(
-            database.get_path_by_mft_reference(5, 77).unwrap().as_deref(),
-            Some("/data/hello.txt")
-        );
-        assert!(index_queue::has_pending(&database).unwrap());
-        assert_eq!(index_queue::pending_count(&database).unwrap(), 1);
-        assert!(legacy_path.is_file(), "legacy SQLite file must remain untouched");
-    }
-
-    #[test]
-    fn opening_existing_sqlite_override_path_redirects_to_sibling_redb_and_preserves_wal_data() {
-        let directory = TempDir::new().unwrap();
-        let legacy_path = directory.path().join("custom.db");
-        let sibling_redb = directory.path().join("custom.redb");
-        let unrelated_default = directory.path().join("filefind.db");
-
-        {
-            let connection = Connection::open(&legacy_path).unwrap();
-            connection
-                .execute_batch(
-                    r"
-                    PRAGMA journal_mode = WAL;
-                    PRAGMA wal_autocheckpoint = 0;
-                    CREATE TABLE volumes (
-                        id INTEGER PRIMARY KEY,
-                        serial_number TEXT NOT NULL UNIQUE,
-                        label TEXT,
-                        mount_point TEXT NOT NULL,
-                        volume_type TEXT NOT NULL,
-                        last_scan_time INTEGER,
-                        last_usn INTEGER,
-                        is_online INTEGER NOT NULL DEFAULT 1
-                    );
-                    CREATE TABLE files (
-                        id INTEGER PRIMARY KEY,
-                        volume_id INTEGER NOT NULL,
-                        parent_id INTEGER,
-                        name TEXT NOT NULL,
-                        full_path TEXT NOT NULL UNIQUE,
-                        is_directory INTEGER NOT NULL,
-                        size INTEGER NOT NULL DEFAULT 0,
-                        created_time INTEGER,
-                        modified_time INTEGER,
-                        mft_reference INTEGER
-                    );
-                    INSERT INTO volumes (id, serial_number, label, mount_point, volume_type, is_online)
-                    VALUES (1, 'CUSTOM-VOL', 'Custom', '/custom', 'local', 1);
-                    INSERT INTO files (id, volume_id, name, full_path, is_directory, size)
-                    VALUES (1, 1, 'wal.txt', '/custom/wal.txt', 0, 42);
-                    ",
-                )
-                .unwrap();
-
-            let unrelated = Connection::open(&unrelated_default).unwrap();
-            unrelated
-                .execute_batch(
-                    r"
-                    CREATE TABLE volumes (
-                        id INTEGER PRIMARY KEY,
-                        serial_number TEXT NOT NULL UNIQUE,
-                        label TEXT,
-                        mount_point TEXT NOT NULL,
-                        volume_type TEXT NOT NULL,
-                        last_scan_time INTEGER,
-                        last_usn INTEGER,
-                        is_online INTEGER NOT NULL DEFAULT 1
-                    );
-                    CREATE TABLE files (
-                        id INTEGER PRIMARY KEY,
-                        volume_id INTEGER NOT NULL,
-                        parent_id INTEGER,
-                        name TEXT NOT NULL,
-                        full_path TEXT NOT NULL UNIQUE,
-                        is_directory INTEGER NOT NULL,
-                        size INTEGER NOT NULL DEFAULT 0,
-                        created_time INTEGER,
-                        modified_time INTEGER,
-                        mft_reference INTEGER
-                    );
-                    INSERT INTO volumes (id, serial_number, label, mount_point, volume_type, is_online)
-                    VALUES (9, 'UNRELATED', 'Other', '/other', 'local', 1);
-                    INSERT INTO files (id, volume_id, name, full_path, is_directory, size)
-                    VALUES (9, 9, 'other.txt', '/other/other.txt', 0, 1);
-                    ",
-                )
-                .unwrap();
-
-            let database = Database::open(&legacy_path).unwrap();
-            assert!(sibling_redb.is_file());
-            assert!(database.get_file_by_path("/custom/wal.txt").unwrap().is_some());
-            assert!(database.get_file_by_path("/other/other.txt").unwrap().is_none());
-            drop(database);
-
-            let reopened = Database::open(&legacy_path).unwrap();
-            assert!(reopened.get_file_by_path("/custom/wal.txt").unwrap().is_some());
-        }
     }
 }
