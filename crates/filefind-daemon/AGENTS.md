@@ -7,6 +7,7 @@ and the root `AGENTS.md` for the general workspace rules.
 ## Modules
 
 - `main.rs` - Daemon entry point and CLI argument handling
+- `change_batch.rs` - `ChangeBatch`, which writes the index changes of one poll in bounded transactions
 - `commands.rs` - The start, stop, status, detect, stats, and volumes commands run from the CLI
 - `daemon.rs` - Core daemon logic and lifecycle
 - `ipc_server.rs` - IPC server handling the client commands
@@ -44,6 +45,31 @@ and the root `AGENTS.md` for the general workspace rules.
   which also covers POSIX deletes that first move an entry into `$Extend\$Deleted`.
 - Walked folders store the MFT references of their entries on NTFS, so later records inside them resolve.
 
+## Batched index writes
+
+- Every `redb` commit is an fsync, so the records of one journal poll
+  and the events of one watcher drain go through a `ChangeBatch`
+  that writes them in one transaction instead of one per change.
+- The transaction opens with the first write, so a poll that changes nothing takes no write lock and commits nothing.
+- Only one write transaction can be open on the index across all processes,
+  and tools that queue their changes wait for it.
+  A transaction is therefore committed after 1024 changes or 100 ms, whichever comes first,
+  checked between changes and before each directory read of a walk.
+  `ChangeBatchLimits` holds the two limits.
+- A commit advances the index revision once.
+  The changes of the commit are then replayed on the in-memory index as one delta for that revision,
+  with a full reload when another process committed in between.
+- Lookups by path and by MFT reference go through the open transaction,
+  so a record sees the changes of the records before it in the same poll.
+- A change the database rejects is logged and leaves the transaction as it was,
+  so the other changes of the poll still commit and the drive is marked for a recovery rescan.
+- The directory path cache is updated as each record is applied, the same as with a commit per change.
+- Each drive ends with a commit of its own that also stores the USN bookmark of the drive,
+  so the bookmark and the changes before it are durable together.
+  A drive with a failed change or a failed commit keeps its old bookmark.
+- The change handlers write only through the `ChangeBatch`,
+  since a direct `Database` write on the same thread would wait on the open transaction.
+
 ## Scan modes
 
 - **Incremental mode**, the default, scans and upserts entries, then cleans up stale entries.
@@ -78,6 +104,7 @@ and the root `AGENTS.md` for the general workspace rules.
 - Renames become a single rename change when both the old and the new name are known.
   An old name without a new one within the debounce period is a delete, and a new name without an old one is a create.
 - A renamed indexed directory moves its whole subtree in the index, and a deleted one removes it.
+- The events of one drain are written through a `ChangeBatch`, see "Batched index writes".
 
 ## Path types
 

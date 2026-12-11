@@ -21,6 +21,7 @@ use filefind_common::{
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::change_batch::{ChangeBatch, ChangeBatchLimits};
 use crate::ipc_server::{EmbeddedDaemonControl, IpcServerState, IpcToDaemon, spawn_ipc_server_with_control};
 use crate::mft::detect_ntfs_volumes;
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
@@ -100,6 +101,9 @@ pub struct Daemon {
 
     /// NTFS drives whose USN read or apply failed and must be reconciled before advancing again.
     failed_usn_drives: HashSet<char>,
+
+    /// Bounds on one write transaction of the journal and watcher changes.
+    batch_limits: ChangeBatchLimits,
 
     /// Last periodic reconciliation of watched paths.
     last_periodic_scan: Instant,
@@ -211,6 +215,7 @@ impl Daemon {
             recovery_pending: false,
             unavailable_roots_pending: false,
             failed_usn_drives: HashSet::new(),
+            batch_limits: ChangeBatchLimits::default(),
             last_periodic_scan: Instant::now(),
         }
     }
@@ -786,95 +791,44 @@ impl Daemon {
 
     /// Apply the USN changes read from each volume to the index and the directory path cache.
     ///
+    /// The changes of a drive are written in bounded transactions instead of one per change,
+    /// and the USN bookmark of the drive is committed with the last of them.
     /// Each drive's batch is applied and checkpointed independently
     /// so a failure on one volume never blocks healthy volumes from advancing their persisted USN bookmark.
     /// Returns whether any drive failed and needs recovery.
     fn apply_usn_batches(&mut self, batches: Vec<DriveUsnBatch>, read_failed: bool) -> bool {
         let mut any_failed = read_failed;
+        let mut writes = self.begin_changes();
 
         for batch in batches {
             let drive_letter = batch.drive_letter;
             let mut drive_failed = false;
 
             for change in &batch.changes {
-                // Handle deletions specially - use MFT reference directly since path may not be resolvable
-                if change.is_delete() {
-                    if change.is_directory {
-                        let key = DirectoryCacheKey {
-                            drive_letter,
-                            mft_reference: change.file_reference,
-                        };
-                        let path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
-                            let volume_id = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:")))?;
-                            self.database
-                                .as_ref()?
-                                .get_path_by_mft_reference(volume_id, change.file_reference)
-                                .ok()?
-                        });
-                        // A deleted directory that is neither cached nor indexed was outside the index.
-                        if let Some(path) = path {
-                            drive_failed |= !self.update_directory_index(drive_letter, change, &path);
-                        }
-                    } else {
-                        // NTFS reuses the MFT record of a deleted file right away, often within the same batch
-                        // when a copy program moves files, so the delete applies before the records that follow.
-                        drive_failed |= !self.delete_by_reference(drive_letter, change.file_reference);
-                    }
-                    debug!("File deleted: {} (MFT ref {})", change.name, change.file_reference);
-                    continue;
-                }
-
-                if change.is_rename_old() {
-                    continue;
-                }
-
-                // For non-delete events, try to resolve the path from parent reference and name
-                let full_path = self.resolve_usn_path_inner(drive_letter, change.parent_reference, &change.name);
-
-                if let Some(path) = full_path {
-                    if !self.should_index_path(&path) {
-                        drive_failed |= !self.handle_out_of_scope_change(drive_letter, change, path);
-                        continue;
-                    }
-                    if change.is_directory {
-                        drive_failed |= !self.update_directory_index(drive_letter, change, &path);
-                    } else if change.is_rename_new() {
-                        drive_failed |= !self.update_renamed_file(change, &path);
-                    }
-                    // Convert to event
-                    if let Some(event) = Self::usn_change_to_event(change, &path) {
-                        drive_failed |= !self.handle_change_event_with_reference(event, Some(change.file_reference));
-                    }
-                } else if change.is_rename_new() {
-                    // Every indexed directory resolves through the path cache or the index,
-                    // so an unresolvable parent is outside the index,
-                    // such as an unindexed folder or `$Extend\$Deleted` during a POSIX delete.
-                    drive_failed |= !self.remove_moved_out_of_index(drive_letter, change);
-                } else if change.is_create() {
-                    trace!("Ignoring {} created outside the index", change.name);
-                }
+                drive_failed |= !self.apply_usn_change(&mut writes, drive_letter, change);
+                writes.end_change();
             }
+            drive_failed |= writes.take_commit_failure();
 
-            if !drive_failed
-                && !read_failed
-                && let Some(ref db) = self.database
-            {
-                match db.with_committed_revision(|| db.update_volume_usn_by_drive(drive_letter, batch.next_usn)) {
-                    Ok((updated, committed_revision)) => {
-                        if updated {
-                            self.publish_delta(db, committed_revision, |index| {
-                                let _ = index.update_volume_usn_by_drive(drive_letter, batch.next_usn);
-                            });
-                        }
-                        if let Some(monitor) = self.volume_monitors.get_mut(&drive_letter) {
-                            monitor.last_usn = batch.next_usn;
-                        }
-                    }
+            let mut bookmark_written = false;
+            if !drive_failed && !read_failed && writes.has_database() {
+                match writes.update_volume_usn_by_drive(drive_letter, batch.next_usn) {
+                    Ok(_) => bookmark_written = true,
                     Err(error) => {
                         error!("Failed to update USN for drive {drive_letter}: {error}");
                         drive_failed = true;
                     }
                 }
+            }
+            // The commit ends the drive, so the next drive starts in a transaction of its own.
+            writes.flush();
+            drive_failed |= writes.take_commit_failure();
+
+            if bookmark_written
+                && !drive_failed
+                && let Some(monitor) = self.volume_monitors.get_mut(&drive_letter)
+            {
+                monitor.last_usn = batch.next_usn;
             }
 
             if drive_failed {
@@ -888,66 +842,113 @@ impl Daemon {
         any_failed
     }
 
+    /// Apply one USN journal record of `drive_letter` to the index and the directory path cache.
+    ///
+    /// Returns false when a change to the index failed.
+    fn apply_usn_change(&mut self, writes: &mut ChangeBatch, drive_letter: char, change: &UsnChange) -> bool {
+        // Handle deletions specially - use MFT reference directly since path may not be resolvable
+        if change.is_delete() {
+            let applied = if change.is_directory {
+                let key = DirectoryCacheKey {
+                    drive_letter,
+                    mft_reference: change.file_reference,
+                };
+                let path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
+                    let volume_id = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:")))?;
+                    writes
+                        .get_path_by_mft_reference(volume_id, change.file_reference)
+                        .ok()?
+                });
+                // A deleted directory that is neither cached nor indexed was outside the index.
+                path.is_none_or(|path| self.update_directory_index(writes, drive_letter, change, &path))
+            } else {
+                // NTFS reuses the MFT record of a deleted file right away, often within the same batch
+                // when a copy program moves files, so the delete applies before the records that follow.
+                self.delete_by_reference(writes, drive_letter, change.file_reference)
+            };
+            debug!("File deleted: {} (MFT ref {})", change.name, change.file_reference);
+            return applied;
+        }
+
+        if change.is_rename_old() {
+            return true;
+        }
+
+        // For non-delete events, try to resolve the path from parent reference and name
+        let Some(path) = self.resolve_usn_path_inner(writes, drive_letter, change.parent_reference, &change.name)
+        else {
+            if change.is_rename_new() {
+                // Every indexed directory resolves through the path cache or the index,
+                // so an unresolvable parent is outside the index,
+                // such as an unindexed folder or `$Extend\$Deleted` during a POSIX delete.
+                return self.remove_moved_out_of_index(writes, drive_letter, change);
+            }
+            if change.is_create() {
+                trace!("Ignoring {} created outside the index", change.name);
+            }
+            return true;
+        };
+
+        if !self.should_index_path(&path) {
+            return self.handle_out_of_scope_change(writes, drive_letter, change, path);
+        }
+        let mut applied = true;
+        if change.is_directory {
+            applied &= self.update_directory_index(writes, drive_letter, change, &path);
+        } else if change.is_rename_new() {
+            applied &= self.update_renamed_file(writes, change, &path);
+        }
+        // Convert to event
+        if let Some(event) = Self::usn_change_to_event(change, &path) {
+            applied &= self.handle_change_event_with_reference(writes, event, Some(change.file_reference));
+        }
+        applied
+    }
+
     /// Remove an entry renamed into a directory outside the index, and its subtree for a directory.
     ///
     /// Returns false when removing the indexed entries failed.
-    fn remove_moved_out_of_index(&mut self, drive_letter: char, change: &UsnChange) -> bool {
+    fn remove_moved_out_of_index(&mut self, writes: &mut ChangeBatch, drive_letter: char, change: &UsnChange) -> bool {
         let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))) else {
             return true;
         };
-        let Some(ref database) = self.database else {
+        if !writes.has_database() {
             return false;
-        };
+        }
         if change.is_directory {
             let key = DirectoryCacheKey {
                 drive_letter,
                 mft_reference: change.file_reference,
             };
             let old_path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
-                database
+                writes
                     .get_path_by_mft_reference(volume_id, change.file_reference)
                     .ok()
                     .flatten()
             });
             if let Some(old_path) = old_path {
-                match database.with_committed_revision(|| database.delete_files_under_path(&old_path)) {
-                    Ok((deleted, committed_revision)) => {
-                        if deleted > 0 {
-                            self.publish_delta(database, committed_revision, |index| {
-                                index.delete_files_under_path(&old_path);
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        warn!("Could not remove directory moved out of the index: {error:#}");
-                        return false;
-                    }
+                if let Err(error) = writes.delete_files_under_path(&old_path) {
+                    warn!("Could not remove directory moved out of the index: {error:#}");
+                    return false;
                 }
                 debug!("Directory moved out of the index: {old_path}");
                 self.path_cache.remove_subtree(drive_letter, &old_path);
             }
-        } else {
-            match database.with_committed_revision(|| {
-                database.delete_files_by_mft_references(volume_id, &[change.file_reference])
-            }) {
-                Ok((deleted, committed_revision)) => {
-                    if deleted > 0 {
-                        self.publish_delta(database, committed_revision, |index| {
-                            index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
-                        });
-                    }
-                }
-                Err(error) => {
-                    warn!("Could not remove file moved out of the index: {error:#}");
-                    return false;
-                }
-            }
+        } else if let Err(error) = writes.delete_file_by_mft_reference(volume_id, change.file_reference) {
+            warn!("Could not remove file moved out of the index: {error:#}");
+            return false;
         }
         true
     }
 
     /// Handle a USN event whose resolved path falls outside the configured index scope.
-    fn handle_out_of_scope_change(&mut self, drive_letter: char, change: &UsnChange, path: String) -> bool {
+    fn handle_out_of_scope_change(
+        &mut self,
+        writes: &mut ChangeBatch,
+        drive_letter: char,
+        change: &UsnChange,
+        path: String,
+    ) -> bool {
         if change.is_directory {
             let key = DirectoryCacheKey {
                 drive_letter,
@@ -956,74 +957,43 @@ impl Daemon {
             if change.is_rename_new()
                 && let Some(old_path) = self.path_cache.get(&key).map(str::to_string)
             {
-                if let Some(ref database) = self.database {
-                    match database.with_committed_revision(|| database.delete_files_under_path(&old_path)) {
-                        Ok((deleted, committed_revision)) => {
-                            if deleted > 0 {
-                                self.publish_delta(database, committed_revision, |index| {
-                                    index.delete_files_under_path(&old_path);
-                                });
-                            }
-                        }
-                        Err(error) => {
-                            warn!("Could not remove directory moved out of scope: {error:#}");
-                            return false;
-                        }
-                    }
+                if writes.has_database()
+                    && let Err(error) = writes.delete_files_under_path(&old_path)
+                {
+                    warn!("Could not remove directory moved out of scope: {error:#}");
+                    return false;
                 }
                 self.path_cache.rebase_subtree(drive_letter, &old_path, &path);
             }
             self.path_cache.insert(key, path);
         } else if change.is_rename_new()
             && let Some(volume_id) = self.get_volume_id_for_path(Path::new(&path))
-            && let Some(ref database) = self.database
+            && writes.has_database()
+            && let Err(error) = writes.delete_file_by_mft_reference(volume_id, change.file_reference)
         {
-            match database.with_committed_revision(|| {
-                database.delete_files_by_mft_references(volume_id, &[change.file_reference])
-            }) {
-                Ok((deleted, committed_revision)) => {
-                    if deleted > 0 {
-                        self.publish_delta(database, committed_revision, |index| {
-                            index.delete_files_by_mft_references(volume_id, &[change.file_reference]);
-                        });
-                    }
-                }
-                Err(error) => {
-                    warn!("Could not remove file moved out of scope: {error:#}");
-                    return false;
-                }
-            }
+            warn!("Could not remove file moved out of scope: {error:#}");
+            return false;
         }
         true
     }
 
     /// Reconcile an indexed file moved or renamed to `path` using its MFT file reference.
-    fn update_renamed_file(&self, change: &UsnChange, path: &str) -> bool {
+    fn update_renamed_file(&self, writes: &mut ChangeBatch, change: &UsnChange, path: &str) -> bool {
         let Some(volume_id) = self.get_volume_id_for_path(Path::new(path)) else {
             return false;
         };
-        let Some(ref database) = self.database else {
+        if !writes.has_database() {
             return false;
-        };
-        match database.get_path_by_mft_reference(volume_id, change.file_reference) {
+        }
+        match writes.get_path_by_mft_reference(volume_id, change.file_reference) {
             Ok(Some(old_path)) if old_path != path => {
                 // A rename over an existing file replaces it,
                 // so the destination row is replaced in the same transaction.
-                let reference = Some(change.file_reference);
-                match database.with_committed_revision(|| {
-                    database.reconcile_moved_file(&old_path, path, &change.name, true, reference)
-                }) {
-                    Ok((moved, committed_revision)) => {
-                        if moved {
-                            self.publish_delta(database, committed_revision, |index| {
-                                index.reconcile_moved_file(&old_path, path, &change.name, true, reference);
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        error!("Failed to move indexed path {}: {}", old_path, error);
-                        return false;
-                    }
+                if let Err(error) =
+                    writes.reconcile_moved_file(&old_path, path, &change.name, Some(change.file_reference))
+                {
+                    error!("Failed to move indexed path {}: {}", old_path, error);
+                    return false;
                 }
             }
             Err(error) => {
@@ -1036,6 +1006,8 @@ impl Daemon {
     }
 
     /// Drain queued filesystem watcher events and apply them to the database and memory index.
+    ///
+    /// The events of one drain are written in bounded transactions instead of one per event.
     fn process_watcher_events(&mut self) -> bool {
         let mut watcher_events: Vec<FileChangeEvent> = Vec::new();
         if let Some(ref mut receiver) = self.watcher_receiver {
@@ -1049,9 +1021,12 @@ impl Daemon {
         }
 
         let mut needs_rescan = false;
+        let mut writes = self.begin_changes();
         for event in watcher_events {
-            needs_rescan |= !self.handle_change_event_with_reference(event, None);
+            needs_rescan |= !self.handle_change_event_with_reference(&mut writes, event, None);
+            writes.end_change();
         }
+        needs_rescan |= !writes.finish();
 
         self.ipc_state.update_from_memory_index();
 
@@ -1061,20 +1036,17 @@ impl Daemon {
     /// Remove the entry indexed under the MFT `reference` of the volume of `drive_letter`.
     ///
     /// Returns false when the volume is not indexed or the delete fails.
-    fn delete_by_reference(&self, drive_letter: char, reference: u64) -> bool {
-        let Some(ref database) = self.database else {
+    fn delete_by_reference(&self, writes: &mut ChangeBatch, drive_letter: char, reference: u64) -> bool {
+        if !writes.has_database() {
             return false;
-        };
+        }
         let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))) else {
             error!("No indexed volume for USN deletions on {}:", drive_letter);
             return false;
         };
-        match database.with_committed_revision(|| database.delete_files_by_mft_references(volume_id, &[reference])) {
-            Ok((deleted, committed_revision)) => {
+        match writes.delete_file_by_mft_reference(volume_id, reference) {
+            Ok(deleted) => {
                 if deleted > 0 {
-                    self.publish_delta(database, committed_revision, |index| {
-                        index.delete_files_by_mft_references(volume_id, &[reference]);
-                    });
                     debug!("Deleted the entry of MFT reference {reference} from {drive_letter}:");
                 }
                 true
@@ -1087,7 +1059,16 @@ impl Daemon {
     }
 
     /// Resolve a full path from USN change data (inner version that borrows `path_cache`).
-    fn resolve_usn_path_inner(&self, drive_letter: char, parent_reference: u64, name: &str) -> Option<String> {
+    ///
+    /// A parent that is not cached is looked up through `writes`,
+    /// which also finds the directories indexed earlier in the same batch.
+    fn resolve_usn_path_inner(
+        &self,
+        writes: &ChangeBatch,
+        drive_letter: char,
+        parent_reference: u64,
+        name: &str,
+    ) -> Option<String> {
         let key = DirectoryCacheKey {
             drive_letter,
             mft_reference: parent_reference,
@@ -1103,8 +1084,7 @@ impl Daemon {
         }
 
         if let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:")))
-            && let Some(ref database) = self.database
-            && let Ok(Some(parent_path)) = database.get_path_by_mft_reference(volume_id, parent_reference)
+            && let Ok(Some(parent_path)) = writes.get_path_by_mft_reference(volume_id, parent_reference)
         {
             return Some(format!("{parent_path}\\{name}"));
         }
@@ -1117,33 +1097,29 @@ impl Daemon {
     }
 
     /// Update the database and directory path cache for a USN directory create, rename, or delete.
-    fn update_directory_index(&mut self, drive_letter: char, change: &UsnChange, path: &str) -> bool {
+    fn update_directory_index(
+        &mut self,
+        writes: &mut ChangeBatch,
+        drive_letter: char,
+        change: &UsnChange,
+        path: &str,
+    ) -> bool {
         let key = DirectoryCacheKey {
             drive_letter,
             mft_reference: change.file_reference,
         };
         if change.is_delete() {
-            if let Some(ref database) = self.database {
-                match database.with_committed_revision(|| database.delete_files_under_path(path)) {
-                    Ok((deleted, committed_revision)) => {
-                        if deleted > 0 {
-                            self.publish_delta(database, committed_revision, |index| {
-                                index.delete_files_under_path(path);
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        error!("Failed to remove deleted directory subtree {}: {}", path, error);
-                        return false;
-                    }
-                }
+            if writes.has_database()
+                && let Err(error) = writes.delete_files_under_path(path)
+            {
+                error!("Failed to remove deleted directory subtree {}: {}", path, error);
+                return false;
             }
             self.path_cache.remove_subtree(drive_letter, path);
         } else if change.is_rename_new() {
             let old_path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
                 let volume_id = self.get_volume_id_for_path(Path::new(path))?;
-                self.database
-                    .as_ref()?
+                writes
                     .get_path_by_mft_reference(volume_id, change.file_reference)
                     .ok()?
             });
@@ -1151,23 +1127,9 @@ impl Daemon {
                 && old_path != path
             {
                 let mut pruned_directories = Vec::new();
-                if let Some(ref database) = self.database {
-                    match database.with_committed_revision(|| {
-                        database.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope)
-                    }) {
-                        Ok((outcome, committed_revision)) => {
-                            pruned_directories = outcome.pruned_directories;
-                            if outcome.moved > 0 || outcome.pruned > 0 {
-                                self.publish_delta(database, committed_revision, |index| {
-                                    index.reconcile_moved_directory_in_scope(
-                                        &old_path,
-                                        path,
-                                        &change.name,
-                                        &self.scope,
-                                    );
-                                });
-                            }
-                        }
+                if writes.has_database() {
+                    match writes.reconcile_moved_directory_in_scope(&old_path, path, &change.name, &self.scope) {
+                        Ok(outcome) => pruned_directories = outcome.pruned_directories,
                         Err(error) => {
                             error!("Failed to rebase renamed directory {}: {}", old_path, error);
                             return false;
@@ -1198,25 +1160,49 @@ impl Daemon {
     /// Handle a file change event by updating the database.
     #[cfg(test)]
     fn handle_change_event(&self, event: FileChangeEvent) {
-        let _ = self.handle_change_event_with_reference(event, None);
+        let _ = self.apply_change_event(event, None);
     }
 
-    /// Apply a filesystem change event with an optional NTFS MFT reference to the database and memory index.
-    fn handle_change_event_with_reference(&self, event: FileChangeEvent, file_reference: Option<u64>) -> bool {
-        let Some(ref db) = self.database else {
+    /// Apply one filesystem change event in a transaction of its own and publish it to the memory index.
+    #[cfg(test)]
+    fn apply_change_event(&self, event: FileChangeEvent, file_reference: Option<u64>) -> bool {
+        let mut writes = self.begin_changes();
+        let applied = self.handle_change_event_with_reference(&mut writes, event, file_reference);
+        writes.finish() && applied
+    }
+
+    /// Resolve a full path from USN change data against the committed index.
+    #[cfg(test)]
+    fn resolve_usn_path(&self, drive_letter: char, parent_reference: u64, name: &str) -> Option<String> {
+        self.resolve_usn_path_inner(&self.begin_changes(), drive_letter, parent_reference, name)
+    }
+
+    /// Start a batch for the index writes of one poll, with no write transaction open yet.
+    fn begin_changes(&self) -> ChangeBatch {
+        ChangeBatch::new(self.database.clone(), Arc::clone(&self.ipc_state), self.batch_limits)
+    }
+
+    /// Apply a filesystem change event with an optional NTFS MFT reference to the index through `writes`.
+    fn handle_change_event_with_reference(
+        &self,
+        writes: &mut ChangeBatch,
+        event: FileChangeEvent,
+        file_reference: Option<u64>,
+    ) -> bool {
+        if !writes.has_database() {
             return false;
-        };
+        }
 
         match event {
-            FileChangeEvent::Created(path) => self.handle_created_event(db, &path, file_reference),
-            FileChangeEvent::Modified(path) => self.handle_modified_event(db, &path, file_reference),
-            FileChangeEvent::Deleted(path) => self.handle_deleted_event(db, &path),
-            FileChangeEvent::Renamed { from, to } => self.handle_renamed_event(db, &from, &to, file_reference),
+            FileChangeEvent::Created(path) => self.handle_created_event(writes, &path, file_reference),
+            FileChangeEvent::Modified(path) => self.handle_modified_event(writes, &path, file_reference),
+            FileChangeEvent::Deleted(path) => Self::handle_deleted_event(writes, &path),
+            FileChangeEvent::Renamed { from, to } => self.handle_renamed_event(writes, &from, &to, file_reference),
         }
     }
 
     /// Index a newly created file or populated directory tree.
-    fn handle_created_event(&self, db: &Database, path: &Path, file_reference: Option<u64>) -> bool {
+    fn handle_created_event(&self, writes: &mut ChangeBatch, path: &Path, file_reference: Option<u64>) -> bool {
         debug!("File created: {}", path.display());
         let Some(path_str) = path.to_str() else {
             warn!("Skipping non-UTF-8 created path: {}", path.display());
@@ -1237,25 +1223,16 @@ impl Daemon {
         let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
         entry.mft_reference = file_reference;
 
-        let committed_revision = match db.with_committed_revision(|| db.insert_file(&entry)) {
-            Ok((assigned_id, committed_revision)) => {
-                entry.id = Some(assigned_id);
-                committed_revision
-            }
-            Err(error) => {
-                error!("Failed to insert file {}: {}", path.display(), error);
-                return false;
-            }
-        };
-        self.publish_delta(db, committed_revision, |index| {
-            index.upsert_file(&entry);
-        });
+        if let Err(error) = writes.insert_file(&entry) {
+            error!("Failed to insert file {}: {}", path.display(), error);
+            return false;
+        }
 
-        !metadata.is_dir() || self.index_directory_descendants(db, volume_id, path)
+        !metadata.is_dir() || self.index_directory_descendants(writes, volume_id, path)
     }
 
     /// Refresh metadata for a modified entry, or delete it if it is already gone.
-    fn handle_modified_event(&self, db: &Database, path: &Path, file_reference: Option<u64>) -> bool {
+    fn handle_modified_event(&self, writes: &mut ChangeBatch, path: &Path, file_reference: Option<u64>) -> bool {
         debug!("File modified: {}", path.display());
         let Some(path_str) = path.to_str() else {
             warn!("Skipping non-UTF-8 modified path: {}", path.display());
@@ -1272,32 +1249,29 @@ impl Daemon {
                 };
                 let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
                 entry.mft_reference = file_reference;
-                let committed_revision = match db.with_committed_revision(|| db.insert_file(&entry)) {
-                    Ok((assigned_id, committed_revision)) => {
-                        entry.id = Some(assigned_id);
-                        committed_revision
-                    }
-                    Err(error) => {
-                        error!("Failed to update modified file {}: {}", path.display(), error);
-                        return false;
-                    }
-                };
-                self.publish_delta(db, committed_revision, |index| {
-                    index.upsert_file(&entry);
-                });
+                if let Err(error) = writes.insert_file(&entry) {
+                    error!("Failed to update modified file {}: {}", path.display(), error);
+                    return false;
+                }
                 true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.handle_deleted_event(db, path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::handle_deleted_event(writes, path),
             Err(_) => true,
         }
     }
 
     /// Update the index for a renamed file or directory, walking incoming directories if needed.
-    fn handle_renamed_event(&self, db: &Database, from: &Path, to: &Path, file_reference: Option<u64>) -> bool {
+    fn handle_renamed_event(
+        &self,
+        writes: &mut ChangeBatch,
+        from: &Path,
+        to: &Path,
+        file_reference: Option<u64>,
+    ) -> bool {
         debug!("File renamed: {} -> {}", from.display(), to.display());
 
         let from_str = from.to_string_lossy();
-        let previous = match db.get_file_by_path(&from_str) {
+        let previous = match writes.get_file_by_path(&from_str) {
             Ok(previous) => previous,
             Err(error) => {
                 error!("Failed to look up renamed path {}: {}", from.display(), error);
@@ -1306,11 +1280,7 @@ impl Daemon {
         };
         let to_str = to.to_string_lossy();
         if !self.should_index_path(&to_str) {
-            return self.remove_indexed_path_with_delta(
-                db,
-                &from_str,
-                previous.is_some_and(|entry| entry.is_directory),
-            );
+            return Self::remove_indexed_path(writes, &from_str, previous.is_some_and(|entry| entry.is_directory));
         }
 
         let to_metadata = std::fs::metadata(to).ok();
@@ -1318,37 +1288,17 @@ impl Daemon {
         if previous.is_some_and(|entry| entry.is_directory) {
             // Do not rebase an indexed directory subtree under a destination that exists on disk as a regular file.
             if to_metadata.as_ref().is_none_or(std::fs::Metadata::is_dir) {
-                return self.rename_indexed_directory(db, from, to);
+                return self.rename_indexed_directory(writes, from, to);
             }
-            if !from.exists() {
-                match db.with_committed_revision(|| db.delete_files_under_path(&from_str)) {
-                    Ok((deleted, committed_revision)) => {
-                        if deleted > 0 {
-                            self.publish_delta(db, committed_revision, |index| {
-                                index.delete_files_under_path(&from_str);
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        error!("Failed to delete old directory path {}: {}", from.display(), error);
-                        return false;
-                    }
-                }
+            if !from.exists()
+                && let Err(error) = writes.delete_files_under_path(&from_str)
+            {
+                error!("Failed to delete old directory path {}: {}", from.display(), error);
+                return false;
             }
-        } else {
-            match db.with_committed_revision(|| db.delete_file_by_path(&from_str)) {
-                Ok((removed, committed_revision)) => {
-                    if removed {
-                        self.publish_delta(db, committed_revision, |index| {
-                            index.delete_file_by_path(&from_str);
-                        });
-                    }
-                }
-                Err(error) => {
-                    error!("Failed to delete old path {}: {}", from.display(), error);
-                    return false;
-                }
-            }
+        } else if let Err(error) = writes.delete_file_by_path(&from_str) {
+            error!("Failed to delete old path {}: {}", from.display(), error);
+            return false;
         }
 
         let Some(volume_id) = self.get_volume_id_for_path(to) else {
@@ -1360,20 +1310,11 @@ impl Daemon {
             let mut entry = FileEntry::from_metadata(volume_id, to, &metadata);
             entry.mft_reference = file_reference;
 
-            let committed_revision = match db.with_committed_revision(|| db.insert_file(&entry)) {
-                Ok((assigned_id, committed_revision)) => {
-                    entry.id = Some(assigned_id);
-                    committed_revision
-                }
-                Err(error) => {
-                    error!("Failed to insert renamed file {}: {}", to.display(), error);
-                    return false;
-                }
-            };
-            self.publish_delta(db, committed_revision, |index| {
-                index.upsert_file(&entry);
-            });
-            if metadata.is_dir() && !self.index_directory_descendants(db, volume_id, to) {
+            if let Err(error) = writes.insert_file(&entry) {
+                error!("Failed to insert renamed file {}: {}", to.display(), error);
+                return false;
+            }
+            if metadata.is_dir() && !self.index_directory_descendants(writes, volume_id, to) {
                 return false;
             }
         }
@@ -1381,15 +1322,22 @@ impl Daemon {
     }
 
     /// Walk and index all in-scope descendants of a newly arrived or renamed directory.
-    fn index_directory_descendants(&self, db: &Database, volume_id: i64, root_dir: &Path) -> bool {
+    ///
+    /// The walk can take long, so the open write transaction is committed once it reaches its time limit,
+    /// and the entries found are written after the walk.
+    fn index_directory_descendants(&self, writes: &mut ChangeBatch, volume_id: i64, root_dir: &Path) -> bool {
         let mut stack = vec![root_dir.to_path_buf()];
         let mut batch = Vec::new();
         let mut ok = true;
         // Walked entries on NTFS store their file references,
         // so journal records of changes inside walked folders resolve their parent through the index.
-        let reads_references = db.is_on_ntfs_volume(&root_dir.to_string_lossy()).unwrap_or(false);
+        let reads_references = self
+            .database
+            .as_ref()
+            .is_some_and(|database| database.is_on_ntfs_volume(&root_dir.to_string_lossy()).unwrap_or(false));
 
         while let Some(current_dir) = stack.pop() {
+            writes.flush_if_due();
             let entries = match std::fs::read_dir(&current_dir) {
                 Ok(entries) => entries,
                 Err(error) => {
@@ -1433,32 +1381,24 @@ impl Daemon {
         if batch.is_empty() {
             return ok;
         }
-        let committed_revision = match db.with_committed_revision(|| db.insert_files_until_error(&batch)) {
-            Ok((_, committed_revision)) => committed_revision,
-            Err(failure) => {
-                if let Some(failed_path) = failure.failed_path {
-                    error!(
-                        "Failed to index descendant {} of incoming directory {}: {}",
-                        failed_path,
-                        root_dir.display(),
-                        failure.error
-                    );
-                } else {
-                    error!(
-                        "Failed to index descendants of incoming directory {}: {:#}",
-                        root_dir.display(),
-                        failure.error
-                    );
-                }
-                if let Err(reload_error) = self.ipc_state.reload_memory_index(db) {
-                    warn!("Failed to reload in-memory index after partial directory walk: {reload_error:#}");
-                }
-                return false;
+        // The entries inserted before a failed one stay in the index, in the database and in memory.
+        if let Err(failure) = writes.insert_files_until_error(&batch) {
+            if let Some(failed_path) = failure.failed_path {
+                error!(
+                    "Failed to index descendant {} of incoming directory {}: {}",
+                    failed_path,
+                    root_dir.display(),
+                    failure.error
+                );
+            } else {
+                error!(
+                    "Failed to index descendants of incoming directory {}: {:#}",
+                    root_dir.display(),
+                    failure.error
+                );
             }
-        };
-        self.publish_delta(db, committed_revision, |index| {
-            index.upsert_files(&batch);
-        });
+            return false;
+        }
         ok
     }
 
@@ -1725,20 +1665,13 @@ impl Daemon {
 
     /// Move an indexed directory and every entry under it to the renamed path in one transaction,
     /// pruning any descendants that become excluded at their new paths.
-    fn rename_indexed_directory(&self, db: &Database, from: &Path, to: &Path) -> bool {
+    fn rename_indexed_directory(&self, writes: &mut ChangeBatch, from: &Path, to: &Path) -> bool {
         let from_str = from.to_string_lossy();
         let to_str = to.to_string_lossy();
         let new_name = filefind_common::scope::extract_entry_name(&to_str);
 
-        match db.with_committed_revision(|| {
-            db.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope)
-        }) {
-            Ok((outcome, committed_revision)) => {
-                if outcome.moved > 0 || outcome.pruned > 0 {
-                    self.publish_delta(db, committed_revision, |index| {
-                        index.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope);
-                    });
-                }
+        match writes.reconcile_moved_directory_in_scope(&from_str, &to_str, new_name, &self.scope) {
+            Ok(outcome) => {
                 debug!(
                     "Moved {} indexed entries (pruned {}) from {} to {}",
                     outcome.moved,
@@ -1761,46 +1694,31 @@ impl Daemon {
     }
 
     /// Remove a deleted file or directory subtree from the index.
-    fn handle_deleted_event(&self, db: &Database, path: &Path) -> bool {
+    fn handle_deleted_event(writes: &mut ChangeBatch, path: &Path) -> bool {
         debug!("File deleted: {}", path.display());
         let path_str = path.to_string_lossy();
-        let is_directory = match db.get_file_by_path(&path_str) {
+        let is_directory = match writes.get_file_by_path(&path_str) {
             Ok(entry) => entry.is_some_and(|entry| entry.is_directory),
             Err(error) => {
                 error!("Failed to look up deleted path {}: {}", path.display(), error);
                 return false;
             }
         };
-        self.remove_indexed_path_with_delta(db, &path_str, is_directory)
+        Self::remove_indexed_path(writes, &path_str, is_directory)
     }
 
-    /// Delete one indexed file or directory subtree from `db` and publish the matching in-memory delta.
-    fn remove_indexed_path_with_delta(&self, db: &Database, path_str: &str, is_directory: bool) -> bool {
-        let result = db.with_committed_revision(|| {
-            if is_directory {
-                db.delete_files_under_path(path_str).map(|deleted| deleted > 0)
-            } else {
-                db.delete_file_by_path(path_str)
-            }
-        });
-        match result {
-            Ok((changed, committed_revision)) => {
-                if changed {
-                    self.publish_delta(db, committed_revision, |index| {
-                        if is_directory {
-                            index.delete_files_under_path(path_str);
-                        } else {
-                            index.delete_file_by_path(path_str);
-                        }
-                    });
-                }
-                true
-            }
-            Err(error) => {
-                error!("Failed to delete {path_str}: {error}");
-                false
-            }
+    /// Delete one indexed file or directory subtree from the index through `writes`.
+    fn remove_indexed_path(writes: &mut ChangeBatch, path_str: &str, is_directory: bool) -> bool {
+        let result = if is_directory {
+            writes.delete_files_under_path(path_str).map(|_| ())
+        } else {
+            writes.delete_file_by_path(path_str).map(|_| ())
+        };
+        if let Err(error) = result {
+            error!("Failed to delete {path_str}: {error}");
+            return false;
         }
+        true
     }
 
     /// Convert a USN change to a file change event.
@@ -1980,10 +1898,12 @@ mod tests {
             is_directory: false,
         };
 
+        let mut writes = daemon.begin_changes();
         assert!(
-            daemon.update_renamed_file(&change, "C:\\Docs\\saved.txt"),
+            daemon.update_renamed_file(&mut writes, &change, "C:\\Docs\\saved.txt"),
             "a rename over an indexed file must not request a rescan"
         );
+        assert!(writes.finish());
         let database = daemon.database.as_ref().expect("database");
         assert_eq!(
             database.search_by_path("C:\\Docs\\new.txt", 1).expect("search"),
@@ -2122,7 +2042,9 @@ mod tests {
             is_directory: true,
         };
 
-        assert!(daemon.handle_out_of_scope_change('C', &change, "C:\\Other\\Old".into()));
+        let mut writes = daemon.begin_changes();
+        assert!(daemon.handle_out_of_scope_change(&mut writes, 'C', &change, "C:\\Other\\Old".into()));
+        assert!(writes.finish());
         assert_eq!(
             daemon.path_cache.get(&DirectoryCacheKey {
                 drive_letter: 'C',
@@ -2769,6 +2691,13 @@ mod tests {
 
     // --- usn_change_to_event() tests ---
 
+    /// Apply one directory journal record of drive C in a transaction of its own.
+    fn apply_directory_change(daemon: &mut Daemon, change: &UsnChange, path: &str) {
+        let mut writes = daemon.begin_changes();
+        assert!(daemon.update_directory_index(&mut writes, 'C', change, path));
+        assert!(writes.finish());
+    }
+
     /// Helper to create a `UsnChange` with the specified reason flags.
     fn make_usn_change(reason: u32) -> UsnChange {
         UsnChange {
@@ -2896,7 +2825,7 @@ mod tests {
             "C:\\Users\\Documents".to_string(),
         );
 
-        let result = daemon.resolve_usn_path_inner('C', 100, "report.pdf");
+        let result = daemon.resolve_usn_path('C', 100, "report.pdf");
         assert_eq!(result, Some("C:\\Users\\Documents\\report.pdf".to_string()));
     }
 
@@ -2919,11 +2848,11 @@ mod tests {
         );
 
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 100, "file.txt").as_deref(),
+            daemon.resolve_usn_path('C', 100, "file.txt").as_deref(),
             Some("C:\\Data\\file.txt")
         );
         assert_eq!(
-            daemon.resolve_usn_path_inner('D', 100, "file.txt").as_deref(),
+            daemon.resolve_usn_path('D', 100, "file.txt").as_deref(),
             Some("D:\\Backup\\file.txt")
         );
     }
@@ -2949,10 +2878,10 @@ mod tests {
         daemon.database = Some(Arc::new(database));
 
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 123, "new.txt").as_deref(),
+            daemon.resolve_usn_path('C', 123, "new.txt").as_deref(),
             Some("C:\\parent\\new.txt")
         );
-        assert!(daemon.resolve_usn_path_inner('D', 123, "new.txt").is_none());
+        assert!(daemon.resolve_usn_path('D', 123, "new.txt").is_none());
     }
 
     #[test]
@@ -2990,20 +2919,20 @@ mod tests {
         let mut directory = make_usn_change(0x0000_0100);
         directory.is_directory = true;
         directory.file_reference = 100;
-        daemon.update_directory_index('C', &directory, "C:\\old");
+        apply_directory_change(&mut daemon, &directory, "C:\\old");
         directory.file_reference = 200;
-        daemon.update_directory_index('C', &directory, "C:\\old\\child");
+        apply_directory_change(&mut daemon, &directory, "C:\\old\\child");
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 200, "file.txt").as_deref(),
+            daemon.resolve_usn_path('C', 200, "file.txt").as_deref(),
             Some("C:\\old\\child\\file.txt")
         );
 
         directory.file_reference = 100;
         directory.reason = 0x0000_2000;
         directory.name = "new".into();
-        daemon.update_directory_index('C', &directory, "C:\\new");
+        apply_directory_change(&mut daemon, &directory, "C:\\new");
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 200, "file.txt").as_deref(),
+            daemon.resolve_usn_path('C', 200, "file.txt").as_deref(),
             Some("C:\\new\\child\\file.txt")
         );
         let database = daemon.database.as_ref().expect("database");
@@ -3016,7 +2945,7 @@ mod tests {
         );
 
         directory.reason = 0x0000_0200;
-        daemon.update_directory_index('C', &directory, "C:\\new");
+        apply_directory_change(&mut daemon, &directory, "C:\\new");
         assert!(
             daemon
                 .path_cache
@@ -3047,7 +2976,7 @@ mod tests {
         let daemon = Daemon::new(config, options);
 
         // Parent reference 5 is the MFT root directory
-        let result = daemon.resolve_usn_path_inner('C', 5, "boot.ini");
+        let result = daemon.resolve_usn_path('C', 5, "boot.ini");
         assert_eq!(result, Some("C:\\boot.ini".to_string()));
     }
 
@@ -3057,7 +2986,7 @@ mod tests {
         let options = DaemonOptions::default();
         let daemon = Daemon::new(config, options);
 
-        let result = daemon.resolve_usn_path_inner('D', 5, "data.db");
+        let result = daemon.resolve_usn_path('D', 5, "data.db");
         assert_eq!(result, Some("D:\\data.db".to_string()));
     }
 
@@ -3068,7 +2997,7 @@ mod tests {
         let daemon = Daemon::new(config, options);
 
         // Unknown parent reference, not root
-        let result = daemon.resolve_usn_path_inner('C', 999, "unknown.txt");
+        let result = daemon.resolve_usn_path('C', 999, "unknown.txt");
         assert!(result.is_none());
     }
 
@@ -3101,15 +3030,15 @@ mod tests {
         );
 
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 10, "file1.txt"),
+            daemon.resolve_usn_path('C', 10, "file1.txt"),
             Some("C:\\Users\\file1.txt".to_string())
         );
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 20, "file2.doc"),
+            daemon.resolve_usn_path('C', 20, "file2.doc"),
             Some("C:\\Users\\Documents\\file2.doc".to_string())
         );
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 30, "app.exe"),
+            daemon.resolve_usn_path('C', 30, "app.exe"),
             Some("C:\\Program Files\\app.exe".to_string())
         );
     }
@@ -3257,7 +3186,7 @@ mod tests {
         let volume_id = database.upsert_volume(&volume).expect("insert volume");
         daemon.database = Some(Arc::new(database));
 
-        daemon.handle_change_event_with_reference(FileChangeEvent::Created(file_path.clone()), Some(9876));
+        daemon.apply_change_event(FileChangeEvent::Created(file_path.clone()), Some(9876));
 
         let database = daemon.database.as_ref().expect("database exists");
         assert_eq!(
@@ -3905,7 +3834,7 @@ mod tests {
     fn test_watcher_directory_rename_moves_its_descendants() {
         let daemon = daemon_with_indexed_directory();
 
-        assert!(daemon.handle_change_event_with_reference(
+        assert!(daemon.apply_change_event(
             FileChangeEvent::Renamed {
                 from: PathBuf::from(r"C:\old_dir"),
                 to: PathBuf::from(r"C:\new_dir"),
@@ -3938,9 +3867,7 @@ mod tests {
     fn test_watcher_directory_delete_removes_its_descendants() {
         let daemon = daemon_with_indexed_directory();
 
-        assert!(
-            daemon.handle_change_event_with_reference(FileChangeEvent::Deleted(PathBuf::from(r"C:\old_dir")), None)
-        );
+        assert!(daemon.apply_change_event(FileChangeEvent::Deleted(PathBuf::from(r"C:\old_dir")), None));
 
         assert_eq!(indexed_paths(&daemon), vec![r"C:\other\c.txt"]);
     }
@@ -3988,7 +3915,7 @@ mod tests {
         daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().expect("build path cache");
 
-        assert!(daemon.handle_change_event_with_reference(
+        assert!(daemon.apply_change_event(
             FileChangeEvent::Renamed {
                 from: old_path,
                 to: new_path.clone(),
@@ -4069,18 +3996,18 @@ mod tests {
 
         // Now resolve paths using the cache
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 50, "notepad.exe"),
+            daemon.resolve_usn_path('C', 50, "notepad.exe"),
             Some("C:\\Windows\\notepad.exe".to_string())
         );
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 60, "cmd.exe"),
+            daemon.resolve_usn_path('C', 60, "cmd.exe"),
             Some("C:\\Windows\\System32\\cmd.exe".to_string())
         );
         // Unknown parent should return None
-        assert!(daemon.resolve_usn_path_inner('C', 999, "missing.dll").is_none());
+        assert!(daemon.resolve_usn_path('C', 999, "missing.dll").is_none());
         // Root parent should still work
         assert_eq!(
-            daemon.resolve_usn_path_inner('C', 5, "pagefile.sys"),
+            daemon.resolve_usn_path('C', 5, "pagefile.sys"),
             Some("C:\\pagefile.sys".to_string())
         );
     }
@@ -4210,7 +4137,7 @@ mod test_watcher_event_reconciliation {
         daemon.build_path_cache().unwrap();
 
         fs::write(&file_path, "much longer updated contents").unwrap();
-        assert!(daemon.handle_change_event_with_reference(FileChangeEvent::Modified(file_path.clone()), None));
+        assert!(daemon.apply_change_event(FileChangeEvent::Modified(file_path.clone()), None));
 
         let updated = daemon
             .database
@@ -4222,7 +4149,7 @@ mod test_watcher_event_reconciliation {
         assert_eq!(updated.size, 28);
 
         fs::remove_file(&file_path).unwrap();
-        assert!(daemon.handle_change_event_with_reference(FileChangeEvent::Modified(file_path.clone()), None));
+        assert!(daemon.apply_change_event(FileChangeEvent::Modified(file_path.clone()), None));
         assert!(
             daemon
                 .database
@@ -4260,7 +4187,7 @@ mod test_watcher_event_reconciliation {
         daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
-        assert!(daemon.handle_change_event_with_reference(FileChangeEvent::Created(incoming.clone()), None));
+        assert!(daemon.apply_change_event(FileChangeEvent::Created(incoming.clone()), None));
 
         let db = daemon.database.as_ref().unwrap();
         assert!(db.get_file_by_path(&incoming.to_string_lossy()).unwrap().is_some());
@@ -4662,7 +4589,7 @@ mod test_directory_rename_file_collision {
         daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
-        assert!(daemon.handle_change_event_with_reference(
+        assert!(daemon.apply_change_event(
             FileChangeEvent::Renamed {
                 from: old_dir,
                 to: regular_file.clone(),
@@ -4838,7 +4765,7 @@ mod test_moved_directory_exclusions {
         daemon.database = Some(Arc::new(database));
         daemon.build_path_cache().unwrap();
 
-        let applied = daemon.handle_change_event_with_reference(
+        let applied = daemon.apply_change_event(
             FileChangeEvent::Renamed {
                 from: PathBuf::from("/data/Draft"),
                 to: PathBuf::from("/data/Published"),
@@ -4905,7 +4832,9 @@ mod test_moved_directory_exclusions {
             attributes: 0x10,
             is_directory: true,
         };
-        assert!(daemon.update_directory_index('C', &change, "C:\\Work\\Published"));
+        let mut writes = daemon.begin_changes();
+        assert!(daemon.update_directory_index(&mut writes, 'C', &change, "C:\\Work\\Published"));
+        assert!(writes.finish());
 
         let mut remaining: Vec<String> = daemon
             .database
@@ -5218,7 +5147,9 @@ mod test_daemon_sync_invariants {
             .unwrap();
 
         // Daemon processes a no-op delete for an unindexed MFT reference.
-        assert!(daemon.delete_by_reference('C', 999_999));
+        let mut writes = daemon.begin_changes();
+        assert!(daemon.delete_by_reference(&mut writes, 'C', 999_999));
+        assert!(writes.finish());
 
         // Subsequent stale sync must observe and reload the external commit.
         daemon.sync_memory_index_if_stale();
@@ -5291,5 +5222,487 @@ mod test_daemon_sync_invariants {
             .get_all_volumes();
         assert_eq!(volumes.len(), 1);
         assert_eq!(volumes[0].last_usn, Some(500));
+    }
+}
+
+#[cfg(test)]
+mod test_change_batch_equivalence {
+    use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(windows)]
+    use std::fs;
+
+    use filefind_common::MemoryIndex;
+    use filefind_common::types::{IndexedVolume, VolumeType};
+    #[cfg(windows)]
+    use tempfile::tempdir;
+
+    use super::*;
+
+    /// Reason flag of a journal record for a created entry.
+    const CREATE: u32 = 0x0000_0100;
+
+    /// Reason flag of a journal record for a deleted entry.
+    const DELETE: u32 = 0x0000_0200;
+
+    /// Reason flag of a journal record carrying the old name of a renamed entry.
+    const RENAME_OLD: u32 = 0x0000_1000;
+
+    /// Reason flag of a journal record carrying the new name of a renamed entry.
+    const RENAME_NEW: u32 = 0x0000_2000;
+
+    /// Reason flag of a journal record for a file whose data grew.
+    const MODIFY: u32 = 0x0000_0002;
+
+    /// USN the replayed batch asks the daemon to store as the bookmark of its drive.
+    const NEXT_USN: i64 = 4_242;
+
+    /// Time limit no replay reaches, so only the change count closes a write transaction.
+    const NO_TIME_LIMIT: Duration = Duration::from_secs(3600);
+
+    /// Change count no replay reaches, so the whole poll is one write transaction.
+    const ONE_TRANSACTION: usize = usize::MAX;
+
+    /// Reference of the indexed root directory.
+    const ROOT: u64 = 100;
+
+    /// Reference of a directory that the path cache does not hold and the index does not know.
+    const UNINDEXED: u64 = 901;
+
+    /// An index entry or cached directory that exists before the replay.
+    struct SeedEntry {
+        reference: u64,
+        path: String,
+        is_directory: bool,
+    }
+
+    /// A daemon setup and the journal records replayed on it.
+    struct Scenario {
+        /// Daemon configuration with the indexed roots and exclusions.
+        config: Config,
+        /// Drive whose journal is replayed.
+        drive_letter: char,
+        /// Entries in the index before the replay, whose directories are also in the path cache.
+        indexed: Vec<SeedEntry>,
+        /// Directories in the path cache that have no index entry.
+        cached: Vec<SeedEntry>,
+        /// Volume mounts the daemon holds for volumes the database does not have.
+        stale_mounts: Vec<VolumeMount>,
+        /// The journal records to replay.
+        changes: Vec<UsnChange>,
+    }
+
+    /// Everything a replay leaves behind that has to be the same however the changes are committed.
+    #[derive(Debug, PartialEq)]
+    struct ReplayState {
+        /// Whether the replay asked for a recovery rescan.
+        needs_rescan: bool,
+        /// Every entry of the index database.
+        files: Vec<FileEntry>,
+        /// The USN bookmark stored for the replayed drive.
+        bookmark: Option<i64>,
+        /// The cached path of every reference the scenario names, or `None` for one that is not cached.
+        cached_directories: BTreeMap<u64, Option<String>>,
+        /// Number of directories in the path cache.
+        cached_directory_count: usize,
+        /// The in-memory entry at the path of every database entry, without its identifier.
+        memory_files: Vec<Option<FileEntry>>,
+        /// The volumes of the in-memory index, without their scan times.
+        memory_volumes: Vec<IndexedVolume>,
+    }
+
+    /// The state after a replay and the number of commits it took.
+    struct Replay {
+        state: ReplayState,
+        commits: u64,
+    }
+
+    impl ReplayState {
+        /// The indexed paths, sorted.
+        fn paths(&self) -> Vec<&str> {
+            let mut paths: Vec<&str> = self.files.iter().map(|entry| entry.full_path.as_str()).collect();
+            paths.sort_unstable();
+            paths
+        }
+    }
+
+    /// Build a journal record.
+    fn record(reference: u64, parent: u64, name: &str, reason: u32, is_directory: bool) -> UsnChange {
+        UsnChange {
+            usn: 1,
+            file_reference: reference,
+            parent_reference: parent,
+            name: name.into(),
+            reason,
+            attributes: if is_directory { 0x10 } else { 0x20 },
+            is_directory,
+        }
+    }
+
+    /// Build a seeded file entry.
+    fn file(reference: u64, path: &str) -> SeedEntry {
+        SeedEntry {
+            reference,
+            path: path.into(),
+            is_directory: false,
+        }
+    }
+
+    /// Build a seeded directory entry.
+    fn directory(reference: u64, path: &str) -> SeedEntry {
+        SeedEntry {
+            reference,
+            path: path.into(),
+            is_directory: true,
+        }
+    }
+
+    /// Drop the entry identifier, which the in-memory index does not learn for entries inserted several at a time.
+    fn without_id(mut entry: FileEntry) -> FileEntry {
+        entry.id = None;
+        entry
+    }
+
+    /// Drop the scan times, which a bookmark update sets to the current time.
+    fn without_scan_times(mut volumes: Vec<IndexedVolume>) -> Vec<IndexedVolume> {
+        for volume in &mut volumes {
+            volume.last_scan_time = None;
+        }
+        volumes
+    }
+
+    /// Replay the scenario on a fresh daemon whose write transactions take at most `max_changes` changes.
+    ///
+    /// Checks that the published in-memory index matches a fresh load of the database.
+    fn replay(scenario: &Scenario, max_changes: usize) -> Replay {
+        let drive_letter = scenario.drive_letter;
+        let mut daemon = Daemon::new(scenario.config.clone(), DaemonOptions::default());
+        daemon.batch_limits = ChangeBatchLimits {
+            max_changes,
+            max_open_time: NO_TIME_LIMIT,
+        };
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let volume = IndexedVolume::new("BATCH-EQUIVALENCE".into(), format!("{drive_letter}:"), VolumeType::Ntfs);
+        let volume_id = database.upsert_volume(&volume).unwrap();
+        for seed in &scenario.indexed {
+            let name = seed.path.rsplit('\\').next().unwrap().to_string();
+            let mut entry = FileEntry::new(volume_id, name, seed.path.clone(), seed.is_directory);
+            entry.mft_reference = Some(seed.reference);
+            database.insert_file(&entry).unwrap();
+        }
+        daemon.database = Some(Arc::clone(&database));
+        daemon
+            .ipc_state
+            .attach_database(Arc::clone(&database), scenario.config.clone());
+        daemon.build_path_cache().unwrap();
+        for seed in &scenario.cached {
+            daemon.path_cache.insert(
+                DirectoryCacheKey {
+                    drive_letter,
+                    mft_reference: seed.reference,
+                },
+                seed.path.clone(),
+            );
+        }
+        daemon.volume_mounts.extend(scenario.stale_mounts.iter().cloned());
+        daemon.reload_memory_index().unwrap();
+        let revision_before = database.index_revision().unwrap();
+
+        let batch = DriveUsnBatch {
+            drive_letter,
+            changes: scenario.changes.clone(),
+            next_usn: NEXT_USN,
+        };
+        let needs_rescan = daemon.apply_usn_batches(vec![batch], false);
+
+        let revision = database.index_revision().unwrap();
+        assert_eq!(
+            daemon.ipc_state.published_revision(),
+            revision,
+            "the in-memory index is at the last committed revision"
+        );
+        let files = database.get_all_files().unwrap();
+        let fresh = MemoryIndex::load_from_database(&database).unwrap();
+        let published = daemon.ipc_state.memory_index.read().unwrap();
+        assert_eq!(published.len(), fresh.len());
+        let memory_files: Vec<Option<FileEntry>> = files
+            .iter()
+            .map(|entry| published.get_file_by_path(&entry.full_path).map(without_id))
+            .collect();
+        let fresh_files: Vec<Option<FileEntry>> = files
+            .iter()
+            .map(|entry| fresh.get_file_by_path(&entry.full_path).map(without_id))
+            .collect();
+        assert_eq!(memory_files, fresh_files, "the published entries match a fresh load");
+        let memory_volumes = without_scan_times(published.get_all_volumes());
+        assert_eq!(memory_volumes, without_scan_times(fresh.get_all_volumes()));
+        drop(published);
+
+        let references: BTreeSet<u64> = scenario
+            .changes
+            .iter()
+            .flat_map(|change| [change.file_reference, change.parent_reference])
+            .chain(
+                scenario
+                    .indexed
+                    .iter()
+                    .chain(&scenario.cached)
+                    .map(|seed| seed.reference),
+            )
+            .collect();
+        let cached_directories = references
+            .into_iter()
+            .map(|mft_reference| {
+                let key = DirectoryCacheKey {
+                    drive_letter,
+                    mft_reference,
+                };
+                (mft_reference, daemon.path_cache.get(&key).map(str::to_string))
+            })
+            .collect();
+        Replay {
+            state: ReplayState {
+                needs_rescan,
+                files,
+                bookmark: database.get_volume_last_usn(drive_letter).unwrap(),
+                cached_directories,
+                cached_directory_count: daemon.path_cache.len(),
+                memory_files,
+                memory_volumes,
+            },
+            commits: revision - revision_before,
+        }
+    }
+
+    /// Replay the scenario with a commit per change, in chunks, and as one transaction,
+    /// and check that all of them leave the same index, path cache, and in-memory index.
+    ///
+    /// Returns the replay with a commit per change and the replay in one transaction.
+    fn assert_equivalent(scenario: &Scenario) -> (Replay, Replay) {
+        let per_change = replay(scenario, 1);
+        let chunked = replay(scenario, 4);
+        let batched = replay(scenario, ONE_TRANSACTION);
+        assert_eq!(chunked.state, per_change.state, "chunks of four changes");
+        assert_eq!(batched.state, per_change.state, "one transaction");
+        assert!(chunked.commits <= per_change.commits);
+        assert!(batched.commits <= chunked.commits);
+        (per_change, batched)
+    }
+
+    /// A daemon indexing "C:\\Work" with files and nested directories,
+    /// and journal records that rename, move, replace, and delete them.
+    ///
+    /// With `failing_change` the records hold a directory move to a drive that has no indexed volume,
+    /// which the database rejects.
+    fn journal_scenario(failing_change: bool) -> Scenario {
+        /// Reference of a cached directory on a drive that has no indexed volume.
+        const OTHER_DRIVE: u64 = 900;
+
+        let mut config = Config::default();
+        config.daemon.paths = vec!["C:\\Work".into(), "Q:\\Other".into()];
+        config.daemon.exclude_patterns = vec!["*.tmp".into(), "*/Published/secret".into()];
+        let indexed = vec![
+            directory(110, "C:\\Work\\Draft"),
+            file(111, "C:\\Work\\Draft\\keep.txt"),
+            directory(112, "C:\\Work\\Draft\\secret"),
+            file(113, "C:\\Work\\Draft\\secret\\hidden.txt"),
+            directory(120, "C:\\Work\\Shows"),
+            directory(121, "C:\\Work\\Shows\\Season"),
+            file(122, "C:\\Work\\Shows\\Season\\one.mkv"),
+            file(123, "C:\\Work\\Shows\\two.mkv"),
+            file(124, "C:\\Work\\Shows\\three.mkv"),
+            directory(130, "C:\\Work\\Photos"),
+            file(131, "C:\\Work\\Photos\\beach.jpg"),
+            directory(150, "C:\\Work\\Music"),
+            file(151, "C:\\Work\\Music\\song.mp3"),
+            file(152, "C:\\Work\\Music\\other.mp3"),
+            file(140, "C:\\Work\\movie.mkv"),
+            file(141, "C:\\Work\\notes.txt"),
+            file(142, "C:\\Work\\old.txt"),
+        ];
+        let cached = vec![directory(ROOT, "C:\\Work"), directory(OTHER_DRIVE, "Q:\\Other")];
+        let mut changes = vec![
+            // A file renamed in place.
+            record(140, ROOT, "movie.mkv", RENAME_OLD, false),
+            record(140, ROOT, "film.mkv", RENAME_NEW, false),
+            // A file moved into a directory that is renamed right after, pruning its excluded subdirectory.
+            record(141, 110, "notes.txt", RENAME_NEW, false),
+            record(110, ROOT, "Published", RENAME_NEW, true),
+            // A file renamed inside the directory that was renamed earlier in the same poll.
+            record(111, 110, "kept.txt", RENAME_NEW, false),
+            // A deleted file whose path another file takes.
+            record(142, ROOT, "old.txt", DELETE, false),
+            record(123, ROOT, "old.txt", RENAME_NEW, false),
+            // A file renamed over an indexed file.
+            record(151, 130, "beach.jpg", RENAME_NEW, false),
+        ];
+        if failing_change {
+            changes.push(record(130, OTHER_DRIVE, "Photos", RENAME_NEW, true));
+        }
+        changes.extend([
+            // A directory moved out of the index, a nested directory moved up, and a deleted subtree.
+            record(150, UNINDEXED, "Music", RENAME_NEW, true),
+            record(121, ROOT, "Season 1", RENAME_NEW, true),
+            record(120, ROOT, "Shows", DELETE, true),
+            record(120, ROOT, "Shows", DELETE, true),
+            // A changed file that is gone from the disk, a file created outside the index,
+            // a file renamed to an excluded name, and a file renamed in a directory moved earlier.
+            record(151, 130, "beach.jpg", MODIFY, false),
+            record(950, UNINDEXED, "clip.mp4", CREATE, false),
+            record(140, ROOT, "film.tmp", RENAME_NEW, false),
+            record(122, 121, "pilot.mkv", RENAME_NEW, false),
+        ]);
+        Scenario {
+            config,
+            drive_letter: 'C',
+            indexed,
+            cached,
+            stale_mounts: Vec::new(),
+            changes,
+        }
+    }
+
+    /// The paths [`journal_scenario`] leaves in the index.
+    const JOURNAL_SCENARIO_PATHS: [&str; 7] = [
+        "C:\\Work\\Photos",
+        "C:\\Work\\Published",
+        "C:\\Work\\Published\\kept.txt",
+        "C:\\Work\\Published\\notes.txt",
+        "C:\\Work\\Season 1",
+        "C:\\Work\\Season 1\\pilot.mkv",
+        "C:\\Work\\old.txt",
+    ];
+
+    #[test]
+    fn renames_moves_and_subtree_deletes_match_a_commit_per_change() {
+        let (per_change, batched) = assert_equivalent(&journal_scenario(false));
+
+        assert!(!batched.state.needs_rescan);
+        assert_eq!(batched.state.paths(), JOURNAL_SCENARIO_PATHS);
+        assert_eq!(batched.state.bookmark, Some(NEXT_USN));
+        assert_eq!(
+            batched.commits, 1,
+            "the changes and the bookmark of a poll are one commit"
+        );
+        assert_eq!(
+            per_change.commits, 14,
+            "thirteen records change the index, and the bookmark is a commit of its own"
+        );
+    }
+
+    #[test]
+    fn a_failing_change_keeps_the_other_changes_of_its_batch() {
+        let (per_change, batched) = assert_equivalent(&journal_scenario(true));
+
+        assert!(batched.state.needs_rescan, "the failed change asks for a rescan");
+        assert_eq!(batched.state.paths(), JOURNAL_SCENARIO_PATHS);
+        assert_eq!(batched.state.bookmark, None, "a failed drive keeps its bookmark");
+        assert_eq!(batched.commits, 1);
+        assert_eq!(per_change.commits, 13);
+    }
+
+    #[test]
+    fn directory_renames_and_deletes_update_the_path_cache_alike() {
+        let (_, batched) = assert_equivalent(&journal_scenario(false));
+
+        let cached: Vec<(u64, Option<&str>)> = [ROOT, 110, 112, 120, 121, 130, 150]
+            .into_iter()
+            .map(|reference| (reference, batched.state.cached_directories[&reference].as_deref()))
+            .collect();
+        assert_eq!(
+            cached,
+            [
+                (ROOT, Some("C:\\Work")),
+                (110, Some("C:\\Work\\Published")),
+                (112, None),
+                (120, None),
+                (121, Some("C:\\Work\\Season 1")),
+                (130, Some("C:\\Work\\Photos")),
+                (150, None),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_walks_and_a_failed_insert_match_a_commit_per_change() {
+        /// Reference of the cached directory whose volume the database does not have.
+        const STALE: u64 = 205;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("incoming").join("sub")).unwrap();
+        fs::create_dir_all(root.join("Stale")).unwrap();
+        fs::create_dir_all(root.join("short_lived")).unwrap();
+        fs::write(root.join("incoming").join("a.txt"), "alpha").unwrap();
+        fs::write(root.join("incoming").join("late.txt"), "late").unwrap();
+        fs::write(root.join("incoming").join("sub").join("b.txt"), "beta").unwrap();
+        fs::write(root.join("short_lived").join("gone_soon.txt"), "soon").unwrap();
+        fs::write(root.join("Stale").join("x.txt"), "stale").unwrap();
+        fs::write(root.join("new.txt"), "new").unwrap();
+        fs::write(root.join("renamed.txt"), "renamed").unwrap();
+        fs::write(root.join("modified.txt"), "longer contents").unwrap();
+        let root_path = root.to_string_lossy().into_owned();
+        let path = |relative: &str| format!("{root_path}\\{relative}");
+        let drive_letter = root_path.chars().next().unwrap().to_ascii_uppercase();
+
+        let mut config = Config::default();
+        config.daemon.paths = vec![root_path.clone()];
+        let scenario = Scenario {
+            config,
+            drive_letter,
+            indexed: vec![
+                file(203, &path("before.txt")),
+                file(206, &path("modified.txt")),
+                file(207, &path("gone.txt")),
+            ],
+            cached: vec![directory(ROOT, &root_path), directory(STALE, &path("Stale"))],
+            stale_mounts: vec![VolumeMount {
+                volume_id: 999,
+                mount_point: path("Stale"),
+            }],
+            changes: vec![
+                // A created directory, which is walked, a created file, and a file created in the new directory.
+                record(200, ROOT, "incoming", CREATE, true),
+                record(201, ROOT, "new.txt", CREATE, false),
+                record(202, 200, "late.txt", CREATE, false),
+                // A renamed file that exists at its new path.
+                record(203, ROOT, "before.txt", RENAME_OLD, false),
+                record(203, ROOT, "renamed.txt", RENAME_NEW, false),
+                // A file created on a volume the database does not have, whose insert fails.
+                record(204, STALE, "x.txt", CREATE, false),
+                // A file that grew, and a file that is gone from the disk.
+                record(206, ROOT, "modified.txt", MODIFY, false),
+                record(207, ROOT, "gone.txt", MODIFY, false),
+                // A directory created and deleted in the same poll.
+                record(210, ROOT, "short_lived", CREATE, true),
+                record(210, ROOT, "short_lived", DELETE, true),
+            ],
+        };
+
+        let (per_change, batched) = assert_equivalent(&scenario);
+
+        assert!(batched.state.needs_rescan, "the failed insert asks for a rescan");
+        assert_eq!(batched.state.bookmark, None);
+        let mut expected = vec![
+            path("incoming"),
+            path("incoming\\a.txt"),
+            path("incoming\\late.txt"),
+            path("incoming\\sub"),
+            path("incoming\\sub\\b.txt"),
+            path("modified.txt"),
+            path("new.txt"),
+            path("renamed.txt"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(batched.state.paths(), expected);
+        let modified = batched
+            .state
+            .files
+            .iter()
+            .find(|entry| entry.full_path == path("modified.txt"))
+            .unwrap();
+        assert_eq!(modified.size, 15);
+        assert_eq!(batched.commits, 1);
+        assert!(per_change.commits > batched.commits);
     }
 }
