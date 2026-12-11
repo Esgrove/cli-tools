@@ -39,7 +39,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
 - `test_support/pipe_daemon.rs` - `PipeDaemon`, a mock daemon on a Windows named pipe for tests of IPC clients
 - `types.rs` - File entries, volumes, and file change events
-- `walk.rs` - Parallel directory walker behind the `walk` feature, with a replaceable `DirectoryReader`
+- `walk.rs` - Parallel directory walker behind the `walk` feature, with a replaceable `DirectoryReader`,
+  and `fill_file_sizes`, which reads the sizes of listed entries on its own thread pool
 
 ## Database
 
@@ -98,6 +99,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `walk_directory` reads each subdirectory on a dedicated 32 thread pool as soon as its parent has been listed,
   so a slow directory on a network share holds back nothing but its own subtree.
 - Entry metadata comes from the directory listing, which on Windows needs no extra file system call per entry.
+- `fill_file_sizes` reads one size per file on a dedicated pool of 8 threads by default.
+  The reads of cached files contend inside the kernel, so they are fastest on 6 to 8 threads and slower on more.
 - An unreadable subdirectory or entry is skipped with a warning, while an unreadable root fails the walk.
 
 ## IPC

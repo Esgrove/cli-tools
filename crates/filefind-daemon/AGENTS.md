@@ -24,6 +24,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - Requires administrator privileges.
 - Reads the Master File Table directly for fast initial indexing, millions of files in seconds.
 - Works with both full drives and specific directories.
+- Enumeration returns names without sizes, so each kept file costs one size read.
+  The reads run on 8 threads once every path is resolved, since they take most of a scan.
 - Enumeration returns one name per file, so a hard-linked file is indexed under only one of its paths.
   On a system drive most of `C:\Windows\System32` links into `C:\Windows\WinSxS` and is found only there.
   Media drives rarely hold hard links. A survey of about 270 000 files on media drives found none.

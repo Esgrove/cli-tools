@@ -40,7 +40,8 @@ legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import"]
 logging = ["dep:tracing-subscriber"]
 # The index fixture for tests of tools that update the index.
 test-support = []
-# The parallel directory walker the daemon uses for roots without a readable MFT.
+# The parallel directory walker the daemon uses for roots without a readable MFT,
+# and the file size reader of its MFT scans.
 walk = []
 
 [target.'cfg(windows)'.dependencies]
