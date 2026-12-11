@@ -69,7 +69,7 @@ Options:
 | **Stop daemon** | Sends a Stop IPC command to the running daemon |
 | **Rescan** | Sends a Rescan IPC command for all indexed roots |
 | **About Filefind** | Shows the version, git commit and branch, build time, and rustc version |
-| **Quit** | Exits only the tray application and leaves any running daemon intact |
+| **Quit** | Exits the tray application, stops the web dashboard it started, and leaves any running daemon intact |
 
 ## Platform notes
 
