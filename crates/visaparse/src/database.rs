@@ -3,21 +3,17 @@
 //! Stores parsed Finvoice XML statement payloads keyed by BLAKE3 `content_hash` in `visa_statement_content`
 //! and tracks canonical source file paths independently in `visa_source_paths`.
 //! Skips unchanged files on subsequent runs, preserves statements across renames and copies,
-//! imports existing rows from a legacy `SQLite` `cli-tools.db` or v1 `redb` tables once on first open,
+//! migrates v1 `redb` tables in place once on first open,
 //! and re-applies current normalization and category rules dynamically when querying stored items.
 
 mod queries;
 mod sync;
 
 use std::collections::BTreeSet;
-#[cfg(feature = "legacy-sqlite-import")]
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use cli_tools_db::codec::{PostcardValue, StoredValue};
-#[cfg(feature = "legacy-sqlite-import")]
-use cli_tools_db::legacy_sqlite;
 use cli_tools_db::store;
 use redb::{Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -162,16 +158,8 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let resolved = store::resolve_unified_database_paths(path, &[])?;
-        if !resolved.legacy_sources.is_empty() {
-            cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
-        }
-        let database = store::open_at(&resolved.destination)?;
-        #[cfg(feature = "legacy-sqlite-import")]
-        let legacy_paths = resolved.legacy_sources;
-        #[cfg(not(feature = "legacy-sqlite-import"))]
-        let legacy_paths: Vec<PathBuf> = Vec::new();
-        ensure_schema(&database, &legacy_paths)?;
+        let database = store::open_at(path)?;
+        ensure_schema(&database)?;
         Ok(Self {
             backend: DatabaseBackend::ReadWrite(database),
         })
@@ -183,7 +171,7 @@ impl VisaDatabase {
     /// Returns an error if creating or migrating the in-memory database fails.
     pub fn open_in_memory() -> Result<Self> {
         let database = store::open_in_memory()?;
-        ensure_schema(&database, &[])?;
+        ensure_schema(&database)?;
         Ok(Self {
             backend: DatabaseBackend::ReadWrite(database),
         })
@@ -203,8 +191,7 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let resolved = store::resolve_unified_database_paths(path, &[])?;
-        Ok(store::open_read_only_at(&resolved.destination)?.map(|database| Self {
+        Ok(store::open_read_only_at(path)?.map(|database| Self {
             backend: DatabaseBackend::ReadOnly(database),
         }))
     }
@@ -317,25 +304,6 @@ impl VisaDatabase {
 
         write_txn.commit().context("Failed to commit clear_all transaction")?;
         Ok(removed_count)
-    }
-
-    /// Inspect whether legacy `visaparse` `SQLite` state is waiting to migrate into the
-    /// default unified `cli-tools.redb` database without creating or mutating any files.
-    ///
-    /// # Errors
-    /// Returns an error if database paths cannot be resolved or inspected.
-    pub fn pending_migration_default() -> Result<Option<store::PendingMigrationInfo>> {
-        let path = store::database_path()?;
-        Self::pending_migration_at(&path)
-    }
-
-    /// Inspect whether legacy `visaparse` `SQLite` state is waiting to migrate at `path`
-    /// without creating or mutating any files.
-    ///
-    /// # Errors
-    /// Returns an error if database paths cannot be resolved or inspected.
-    pub fn pending_migration_at(path: &Path) -> Result<Option<store::PendingMigrationInfo>> {
-        store::pending_unified_component_migration(path, &[], COMPONENT_NAME, &["visa_statements", "visa_items"])
     }
 
     /// Prune missing statements using a caller-supplied path presence probe.
@@ -461,43 +429,20 @@ impl StoredValue for LegacyStoredStatement {
     const TYPE_NAME: &'static str = "cli_tools_visaparse::StoredStatement";
 }
 
-/// Ensure v2 `visaparse` tables exist, importing legacy `SQLite` or migrating v1 `redb` rows once.
-fn ensure_schema(database: &Database, legacy_paths: &[PathBuf]) -> Result<()> {
+/// Ensure v2 `visaparse` tables exist, migrating v1 `redb` rows once.
+fn ensure_schema(database: &Database) -> Result<()> {
     store::migrate_component(
         database,
         COMPONENT_NAME,
         SCHEMA_VERSION,
         |write_txn, current_version| {
             if current_version == 0 {
-                #[cfg(feature = "legacy-sqlite-import")]
-                {
-                    cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_paths)?;
-                    let mut contents = write_txn
-                        .open_table(VISA_STATEMENT_CONTENT_TABLE)
-                        .context("Failed to create visa_statement_content table")?;
-                    let mut sources = write_txn
-                        .open_table(VISA_SOURCE_PATHS_TABLE)
-                        .context("Failed to create visa_source_paths table")?;
-
-                    let authoritative = cli_tools_db::legacy_sqlite::select_authoritative_legacy_sources(
-                        legacy_paths,
-                        COMPONENT_NAME,
-                        &["visa_statements", "visa_items"],
-                    )?;
-                    for legacy_path in &authoritative {
-                        import_legacy_sqlite_file(legacy_path, &mut contents, &mut sources)?;
-                    }
-                }
-                #[cfg(not(feature = "legacy-sqlite-import"))]
-                {
-                    let _ = legacy_paths;
-                    let _ = write_txn
-                        .open_table(VISA_STATEMENT_CONTENT_TABLE)
-                        .context("Failed to create visa_statement_content table")?;
-                    let _ = write_txn
-                        .open_table(VISA_SOURCE_PATHS_TABLE)
-                        .context("Failed to create visa_source_paths table")?;
-                }
+                write_txn
+                    .open_table(VISA_STATEMENT_CONTENT_TABLE)
+                    .context("Failed to create visa_statement_content table")?;
+                write_txn
+                    .open_table(VISA_SOURCE_PATHS_TABLE)
+                    .context("Failed to create visa_source_paths table")?;
             } else if current_version < 2 {
                 migrate_v1_redb_tables(write_txn)?;
             }
@@ -573,149 +518,6 @@ fn migrate_v1_redb_tables(write_txn: &redb::WriteTransaction) -> Result<()> {
         .delete_table(LEGACY_V1_HASH_INDEX_TABLE)
         .context("Failed to remove migrated v1 visa_hash_index table")?;
     Ok(())
-}
-
-/// Import `visa_statements` and `visa_items` rows from a legacy `SQLite` database file into v2 `redb` tables.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_sqlite_file(
-    legacy_path: &Path,
-    contents_table: &mut redb::Table<'_, &str, PostcardValue<StoredStatementContent>>,
-    sources_table: &mut redb::Table<'_, &str, PostcardValue<StoredSourcePath>>,
-) -> Result<()> {
-    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
-        return Ok(());
-    };
-    if !legacy_sqlite::table_exists(&connection, "visa_statements")? {
-        return Ok(());
-    }
-
-    let mut items_by_statement = load_legacy_visa_items(&connection, legacy_path)?;
-
-    let mut stmt_query = connection
-        .prepare(
-            "SELECT id, source_path, content_hash, file_size, modified_time, modified_time_ns,
-                    invoice_number, period_start, period_end, statement_year, statement_month,
-                    declared_total_cents, parsed_total_cents, card_name, imported_at
-             FROM visa_statements",
-        )
-        .with_context(|| {
-            format!(
-                "Failed to prepare legacy visa_statements query on {}",
-                legacy_path.display()
-            )
-        })?;
-    let stmt_rows = stmt_query
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                LegacyStoredStatement {
-                    content_hash: row.get(2)?,
-                    file_size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    modified_time: row.get(4)?,
-                    modified_time_ns: row.get(5)?,
-                    invoice_number: row.get(6)?,
-                    period_start: row.get(7)?,
-                    period_end: row.get(8)?,
-                    statement_year: row.get(9)?,
-                    statement_month: row.get(10)?,
-                    declared_total_cents: row.get(11)?,
-                    parsed_total_cents: row.get(12)?,
-                    card_name: row.get(13)?,
-                    imported_at: row.get(14)?,
-                    items: Vec::new(),
-                },
-            ))
-        })
-        .with_context(|| format!("Failed to read legacy visa_statements from {}", legacy_path.display()))?;
-
-    for row in stmt_rows {
-        let (id, source_path, record) = row.context("Failed to decode legacy visa_statements row")?;
-
-        if sources_table
-            .get(source_path.as_str())
-            .context("Failed to check existing source path during legacy import")?
-            .is_some()
-        {
-            continue;
-        }
-
-        if contents_table
-            .get(record.content_hash.as_str())
-            .context("Failed to check existing content hash during legacy import")?
-            .is_none()
-        {
-            let content = StoredStatementContent {
-                primary_source_path: source_path.clone(),
-                invoice_number: record.invoice_number,
-                period_start: record.period_start,
-                period_end: record.period_end,
-                statement_year: record.statement_year,
-                statement_month: record.statement_month,
-                declared_total_cents: record.declared_total_cents,
-                parsed_total_cents: record.parsed_total_cents,
-                card_name: record.card_name,
-                imported_at: record.imported_at,
-                items: items_by_statement.remove(&id).unwrap_or_default(),
-            };
-            contents_table
-                .insert(record.content_hash.as_str(), &content)
-                .context("Failed to insert legacy statement content")?;
-        }
-
-        let source_record = StoredSourcePath {
-            content_hash: record.content_hash,
-            file_size: record.file_size,
-            modified_time: record.modified_time,
-            modified_time_ns: record.modified_time_ns,
-        };
-        sources_table
-            .insert(source_path.as_str(), &source_record)
-            .context("Failed to insert legacy source path")?;
-    }
-
-    Ok(())
-}
-
-/// Load legacy `visa_items` grouped by `statement_id` from a `SQLite` connection.
-#[cfg(feature = "legacy-sqlite-import")]
-fn load_legacy_visa_items(
-    connection: &legacy_sqlite::rusqlite::Connection,
-    legacy_path: &Path,
-) -> Result<HashMap<i64, Vec<StoredVisaItem>>> {
-    let mut items_by_statement: HashMap<i64, Vec<StoredVisaItem>> = HashMap::new();
-    if !legacy_sqlite::table_exists(connection, "visa_items")? {
-        return Ok(items_by_statement);
-    }
-
-    let mut item_query = connection
-        .prepare(
-            "SELECT statement_id, item_date, year, month, raw_name, normalized_name, sum_cents
-             FROM visa_items
-             ORDER BY statement_id ASC, row_index ASC",
-        )
-        .with_context(|| format!("Failed to prepare legacy visa_items query on {}", legacy_path.display()))?;
-    let item_rows = item_query
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                StoredVisaItem {
-                    item_date: row.get(1)?,
-                    year: row.get(2)?,
-                    month: row.get(3)?,
-                    raw_name: row.get(4)?,
-                    normalized_name: row.get(5)?,
-                    sum_cents: row.get(6)?,
-                },
-            ))
-        })
-        .with_context(|| format!("Failed to read legacy visa_items from {}", legacy_path.display()))?;
-
-    for row in item_rows {
-        let (statement_id, item) = row.context("Failed to decode legacy visa_items row")?;
-        items_by_statement.entry(statement_id).or_default().push(item);
-    }
-    Ok(items_by_statement)
 }
 
 #[cfg(test)]
@@ -1132,73 +934,6 @@ mod test_visa_database {
         assert_eq!(writable.status().unwrap().item_count, 0);
     }
 
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn migrates_legacy_sqlite_statements_and_items_once() {
-        let tree = TempTree::new();
-        let legacy_path = tree.join("cli-tools.db");
-        let redb_path = tree.join("cli-tools.redb");
-
-        let legacy = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        legacy
-            .execute_batch(
-                r"
-                CREATE TABLE visa_statements (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source_path TEXT NOT NULL UNIQUE,
-                    content_hash TEXT NOT NULL UNIQUE,
-                    file_size INTEGER NOT NULL,
-                    modified_time INTEGER,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 0,
-                    invoice_number TEXT,
-                    period_start TEXT,
-                    period_end TEXT,
-                    statement_year INTEGER NOT NULL,
-                    statement_month INTEGER NOT NULL,
-                    declared_total_cents INTEGER,
-                    parsed_total_cents INTEGER NOT NULL,
-                    card_name TEXT,
-                    imported_at INTEGER NOT NULL
-                );
-                CREATE TABLE visa_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    statement_id INTEGER NOT NULL,
-                    row_index INTEGER NOT NULL,
-                    item_date TEXT NOT NULL,
-                    year INTEGER NOT NULL,
-                    month INTEGER NOT NULL,
-                    raw_name TEXT NOT NULL,
-                    normalized_name TEXT NOT NULL,
-                    sum_cents INTEGER NOT NULL
-                );
-                INSERT INTO visa_statements (
-                    id, source_path, content_hash, file_size, modified_time, modified_time_ns,
-                    invoice_number, period_start, period_end, statement_year, statement_month,
-                    declared_total_cents, parsed_total_cents, card_name, imported_at
-                ) VALUES (
-                    1, '/statements/2024_feb.xml', 'deadbeef', 123, 1700000000, 0,
-                    'INV-1', '2024-02-01', '2024-02-29', 2024, 2,
-                    2550, 2550, 'Gold', 1700000000
-                );
-                INSERT INTO visa_items (
-                    statement_id, row_index, item_date, year, month, raw_name, normalized_name, sum_cents
-                ) VALUES (
-                    1, 0, '2024-02-05', 2024, 2, 'K-MARKET KAMPPI', 'K-MARKET', 2550
-                );
-                ",
-            )
-            .unwrap();
-        drop(legacy);
-
-        let database = VisaDatabase::open_at(&redb_path).unwrap();
-        let status = database.status().unwrap();
-        assert_eq!(status.statement_count, 1);
-        assert_eq!(status.item_count, 1);
-        assert_eq!(status.net_total_cents, 2_550);
-        assert_eq!(status.years, vec![2024]);
-        assert!(legacy_path.is_file());
-    }
-
     fn seed_v1_redb_database(db_path: &Path) {
         let raw = store::open_at(db_path).unwrap();
         store::migrate_component(&raw, COMPONENT_NAME, 1, |write_txn, _current| {
@@ -1406,40 +1141,5 @@ mod test_visa_database {
             .find(|meta| meta.content_hash == hash_a)
             .unwrap();
         assert_eq!(meta_a.source_path, normalize_source_path(&path_a));
-    }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn open_at_refuses_active_legacy_worker_even_when_redb_already_exists() {
-        let directory = tempfile::tempdir().unwrap();
-        let redb_path = directory.path().join("cli-tools.redb");
-        let legacy_path = directory.path().join("cli-tools.db");
-
-        drop(VisaDatabase::open_at(&redb_path).unwrap());
-
-        let conn = cli_tools_db::legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        conn.execute_batch(&format!(
-            "CREATE TABLE active_locks (
-                 canonical_path TEXT PRIMARY KEY,
-                 owner_id TEXT NOT NULL,
-                 tool TEXT NOT NULL,
-                 pid INTEGER NOT NULL,
-                 hostname TEXT NOT NULL,
-                 expires_at INTEGER NOT NULL
-             );
-             INSERT INTO active_locks VALUES (
-                 '/statements/2024.xml', 'owner-1', 'visaparse', {}, 'legacy-host', {}
-             );",
-            std::process::id(),
-            i64::MAX / 2
-        ))
-        .unwrap();
-        drop(conn);
-
-        let Err(error) = VisaDatabase::open_at(&redb_path) else {
-            panic!("read-write VisaDatabase::open_at must fail closed while legacy worker is active");
-        };
-        assert!(error.to_string().contains("legacy v14 worker"), "{error}");
-        assert!(VisaDatabase::open_read_only_at(&redb_path).unwrap().is_some());
     }
 }

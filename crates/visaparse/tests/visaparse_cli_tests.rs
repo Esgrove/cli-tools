@@ -7,7 +7,6 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::TempTree;
-use cli_tools_db::legacy_sqlite::rusqlite::Connection;
 
 /// Build a `visaparse` command isolated to `tree` for config and database state.
 fn run_visaparse(tree: &TempTree, args: &[&str]) -> Output {
@@ -136,72 +135,16 @@ fn import_report_stats_and_status_work_across_multiple_years_from_db() {
 }
 
 #[test]
-fn read_only_commands_report_pending_migration_and_migrate_command_imports_without_xml() {
+fn read_only_commands_never_create_the_database() {
     let tree = TempTree::with_entries(&["home/"]);
-    let legacy_db = tree.join("home/cli-tools.db");
     let redb_path = tree.join("home/cli-tools.redb");
 
-    let connection = Connection::open(&legacy_db).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-             INSERT INTO schema_migrations VALUES ('visaparse', 1);
-             CREATE TABLE visa_statements (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 source_path TEXT NOT NULL UNIQUE,
-                 content_hash TEXT NOT NULL UNIQUE,
-                 file_size INTEGER NOT NULL,
-                 modified_time INTEGER,
-                 modified_time_ns INTEGER NOT NULL DEFAULT 0,
-                 invoice_number TEXT,
-                 period_start TEXT,
-                 period_end TEXT,
-                 statement_year INTEGER NOT NULL,
-                 statement_month INTEGER NOT NULL,
-                 declared_total_cents INTEGER,
-                 parsed_total_cents INTEGER NOT NULL,
-                 card_name TEXT,
-                 imported_at INTEGER NOT NULL
-             );
-             CREATE TABLE visa_items (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 statement_id INTEGER NOT NULL,
-                 row_index INTEGER NOT NULL,
-                 item_date TEXT NOT NULL,
-                 year INTEGER NOT NULL,
-                 month INTEGER NOT NULL,
-                 raw_name TEXT NOT NULL,
-                 normalized_name TEXT NOT NULL,
-                 sum_cents INTEGER NOT NULL
-             );
-             INSERT INTO visa_statements (
-                 id, source_path, content_hash, file_size, modified_time, modified_time_ns,
-                 invoice_number, period_start, period_end, statement_year, statement_month,
-                 declared_total_cents, parsed_total_cents, card_name, imported_at
-             ) VALUES (
-                 1, '/statements/2024_02.xml', 'abc123', 100, 1700000000, 0,
-                 'INV-1', '2024-02-01', '2024-02-29', 2024, 2,
-                 2550, 2550, 'Gold', 1700000000
-             );
-             INSERT INTO visa_items (
-                 statement_id, row_index, item_date, year, month, raw_name, normalized_name, sum_cents
-             ) VALUES (
-                 1, 0, '2024-02-05', 2024, 2, 'K-MARKET', 'K-MARKET', 2550
-             );",
-        )
-        .unwrap();
-    drop(connection);
-
-    for args in [&["status"][..], &["status", "-j"], &["stats"], &["report", "-p"]] {
+    for args in [&["status"][..], &["status", "-j"]] {
         let output = run_visaparse(&tree, args);
         assert!(
-            !output.status.success(),
-            "visaparse {args:?} should report pending migration instead of empty database"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("visaparse migrate"),
-            "expected actionable migration message for {args:?}, got: {stderr}"
+            output.status.success(),
+            "visaparse {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(
             !redb_path.exists(),
@@ -209,26 +152,22 @@ fn read_only_commands_report_pending_migration_and_migrate_command_imports_witho
         );
     }
 
-    let migrate_output = run_visaparse(&tree, &["migrate"]);
-    assert!(
-        migrate_output.status.success(),
-        "visaparse migrate failed: {}",
-        String::from_utf8_lossy(&migrate_output.stderr)
-    );
-    assert!(redb_path.is_file());
-
-    let status_after = run_visaparse(&tree, &["status", "-j"]);
-    assert!(status_after.status.success(), "{status_after:?}");
-    let status_json: serde_json::Value = serde_json::from_slice(&status_after.stdout).expect("valid json");
-    assert_eq!(status_json["statement_count"], 1);
-    assert_eq!(status_json["item_count"], 1);
-
-    let summary_after = run_visaparse(&tree, &["stats"]);
-    assert!(
-        summary_after.status.success(),
-        "visaparse stats after migrate failed: {}",
-        String::from_utf8_lossy(&summary_after.stderr)
-    );
+    for args in [&["stats"][..], &["report", "-p"]] {
+        let output = run_visaparse(&tree, args);
+        assert!(
+            !output.status.success(),
+            "visaparse {args:?} should fail without stored data"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("No stored visaparse data"),
+            "expected a missing data message for {args:?}, got: {stderr}"
+        );
+        assert!(
+            !redb_path.exists(),
+            "read-only visaparse {args:?} must not create cli-tools.redb"
+        );
+    }
 }
 
 #[test]

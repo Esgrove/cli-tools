@@ -18,9 +18,7 @@ path = "src/bin/visaparse/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli", "legacy-sqlite-import"]
-# Import existing visaparse rows from legacy `cli-tools.db` once on first open.
-legacy-sqlite-import = ["cli-tools-db/legacy-sqlite-import"]
+default = ["cli"]
 # Dependencies of the visaparse binary, left out by library users with `default-features = false`.
 cli = [
     "cli-tools-common/completion",

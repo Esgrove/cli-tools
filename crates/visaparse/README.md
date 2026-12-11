@@ -13,9 +13,6 @@ run `visaparse import --reparse <XML_PATHS>`.
 Library users can disable CLI dependencies with `default-features = false`.
 See the [`visaparse` section](../../README.md#visaparse) of the main README for usage.
 
-When upgrading from v14 `SQLite`, stop running v14 workers, run `visaparse migrate`,
-and verify imported statements with `visaparse status`.
-
 ```shell
 cargo run --bin visaparse -- -h
 cargo test -p cli-tools-visaparse
