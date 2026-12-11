@@ -15,8 +15,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 #[cfg(test)]
 use cli_tools_common::PathChange;
-#[cfg(feature = "legacy-sqlite-import")]
-use cli_tools_db::legacy_sqlite;
 use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
@@ -34,8 +32,8 @@ use self::reconcile::collect_table_keys;
 use self::reconcile::volume_mount_root;
 
 pub use self::pending_files::{
-    LEGACY_VCONVERT_DB, NEXT_ID_KEY, PENDING_COMPONENT, PENDING_META_TABLE, PENDING_SCHEMA_VERSION, PendingAction,
-    StoredPendingFile, allocate_next_id, decode_pending, encode_pending, ensure_pending_files_schema,
+    NEXT_ID_KEY, PENDING_COMPONENT, PENDING_META_TABLE, PENDING_SCHEMA_VERSION, PendingAction, StoredPendingFile,
+    allocate_next_id, decode_pending, encode_pending, ensure_pending_files_schema,
 };
 pub use self::reconcile::{is_definitively_missing, mount_root_is_available};
 
@@ -260,10 +258,6 @@ impl StoredValue for FileHashRecord {
 impl ScanCache {
     /// Open (or create) the shared cache inside the default `cli-tools.redb`.
     ///
-    /// On first initialization, imports any existing `scanned_files`, `file_hashes`,
-    /// and `pending_files` rows from sibling legacy `cli-tools.db` or `vconvert.db`
-    /// without modifying the legacy files.
-    ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open() -> Result<Self> {
@@ -274,7 +268,7 @@ impl ScanCache {
     /// Open (or create) the shared cache inside the default `cli-tools.redb`,
     /// returning `Ok(None)` only when the unified database is explicitly disabled.
     ///
-    /// Propagates real open, format, and quiescent cutover errors instead of hiding them.
+    /// Propagates real open and format errors instead of hiding them.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened, migrated, or verified.
@@ -287,26 +281,17 @@ impl ScanCache {
 
     /// Open (or create) the cache database at a specific path.
     ///
-    /// Ensures both the shared media cache and `vconvert`'s `pending_files` table are initialized
-    /// and migrated from authoritative legacy `SQLite` sources before returning.
+    /// Ensures both the shared media cache and `vconvert`'s `pending_files` table are initialized before returning.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
-        if !resolved.legacy_sources.is_empty() {
-            cli_tools_db::locks::ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
-        }
-        let database = store::open_at(&resolved.destination)?;
-        #[cfg(feature = "legacy-sqlite-import")]
-        let legacy_paths = resolved.legacy_sources;
-        #[cfg(not(feature = "legacy-sqlite-import"))]
-        let legacy_paths: Vec<PathBuf> = Vec::new();
-        ensure_schema(&database, &legacy_paths)?;
-        ensure_pending_files_schema(&database, &legacy_paths)?;
+        let database = store::open_at(path)?;
+        ensure_schema(&database)?;
+        ensure_pending_files_schema(&database)?;
         Ok(Self {
             backend: CacheBackend::ReadWrite(database),
-            db_path: Some(resolved.destination),
+            db_path: Some(path.to_path_buf()),
         })
     }
 
@@ -316,8 +301,8 @@ impl ScanCache {
     /// Returns an error if the in-memory database cannot be created.
     pub fn open_in_memory() -> Result<Self> {
         let database = store::open_in_memory()?;
-        ensure_schema(&database, &[])?;
-        ensure_pending_files_schema(&database, &[])?;
+        ensure_schema(&database)?;
+        ensure_pending_files_schema(&database)?;
         Ok(Self {
             backend: CacheBackend::ReadWrite(database),
             db_path: None,
@@ -338,13 +323,12 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let resolved = store::resolve_unified_database_paths(path, &[LEGACY_VCONVERT_DB])?;
-        let Some(database) = store::open_read_only_at(&resolved.destination)? else {
+        let Some(database) = store::open_read_only_at(path)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             backend: CacheBackend::ReadOnly(database),
-            db_path: Some(resolved.destination),
+            db_path: Some(path.to_path_buf()),
         }))
     }
 
@@ -731,152 +715,27 @@ pub fn build_scanned_record(
     }
 }
 
-/// Ensure the `scanned_files` and `file_hashes` tables exist and import legacy `SQLite` rows once.
-///
-/// Legacy rows are imported inside the initial migration transaction so invalid legacy frame rates are skipped
-/// and a failed import rolls back cleanly without marking the schema initialized.
+/// Ensure the `scanned_files` and `file_hashes` tables exist.
 ///
 /// # Errors
-/// Returns an error if schema migration or legacy data import fails.
-pub fn ensure_schema(database: &Database, legacy_db_paths: &[PathBuf]) -> Result<()> {
+/// Returns an error if the schema migration fails.
+pub fn ensure_schema(database: &Database) -> Result<()> {
     store::migrate_component(
         database,
         COMPONENT_NAME,
         SCHEMA_VERSION,
         |write_txn, current_version| {
             if current_version < 1 {
-                #[cfg(feature = "legacy-sqlite-import")]
-                {
-                    cli_tools_db::locks::ensure_no_active_legacy_workers(legacy_db_paths)?;
-                    let mut scanned = write_txn
-                        .open_table(SCANNED_FILES_TABLE)
-                        .context("Failed to create scanned_files table")?;
-                    let mut hashes = write_txn
-                        .open_table(FILE_HASHES_TABLE)
-                        .context("Failed to create file_hashes table")?;
-
-                    let authoritative = legacy_sqlite::select_authoritative_legacy_sources(
-                        legacy_db_paths,
-                        COMPONENT_NAME,
-                        &["scanned_files", "file_hashes"],
-                    )?;
-                    for legacy_path in &authoritative {
-                        import_legacy_sqlite_file(legacy_path, &mut scanned, &mut hashes)?;
-                    }
-                }
-                #[cfg(not(feature = "legacy-sqlite-import"))]
-                {
-                    let _ = legacy_db_paths;
-                    let _ = write_txn
-                        .open_table(SCANNED_FILES_TABLE)
-                        .context("Failed to create scanned_files table")?;
-                    let _ = write_txn
-                        .open_table(FILE_HASHES_TABLE)
-                        .context("Failed to create file_hashes table")?;
-                }
+                write_txn
+                    .open_table(SCANNED_FILES_TABLE)
+                    .context("Failed to create scanned_files table")?;
+                write_txn
+                    .open_table(FILE_HASHES_TABLE)
+                    .context("Failed to create file_hashes table")?;
             }
             Ok(())
         },
     )
-}
-
-/// Import `scanned_files` and `file_hashes` rows from a legacy `SQLite` file read-only.
-#[cfg(feature = "legacy-sqlite-import")]
-fn import_legacy_sqlite_file(
-    legacy_path: &Path,
-    scanned_table: &mut redb::Table<'_, &str, PostcardValue<ScannedFileRecord>>,
-    hashes_table: &mut redb::Table<'_, &str, PostcardValue<FileHashRecord>>,
-) -> Result<()> {
-    let Some(connection) = legacy_sqlite::open_legacy_read_only(legacy_path)? else {
-        return Ok(());
-    };
-
-    if legacy_sqlite::table_exists(&connection, "scanned_files")? {
-        let has_bit_depth = legacy_sqlite::column_exists(&connection, "scanned_files", "bit_depth")?;
-        let has_mtime_ns = legacy_sqlite::column_exists(&connection, "scanned_files", "modified_time_ns")?;
-        let has_coded = legacy_sqlite::column_exists(&connection, "scanned_files", "coded_width")?;
-        let bit_depth_expr = if has_bit_depth { "bit_depth" } else { "0" };
-        let mtime_expr = if has_mtime_ns { "modified_time_ns" } else { "0" };
-        let coded_expr = if has_coded {
-            "coded_width, coded_height, rotation"
-        } else {
-            "width, height, 0"
-        };
-
-        let query = format!(
-            "SELECT full_path, size_bytes, codec, bitrate_kbps, duration, width, height, \
-             {coded_expr}, frames_per_second, {bit_depth_expr}, scanned_time, {mtime_expr} \
-             FROM scanned_files"
-        );
-        let mut statement = connection.prepare(&query).with_context(|| {
-            format!(
-                "Failed to prepare legacy scanned_files query on {}",
-                legacy_path.display()
-            )
-        })?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let full_path: String = row.get(0)?;
-            let frames_per_second: f64 = row.get(10)?;
-            if (frames_per_second != 0.0 && frames_per_second < 1.0) || frames_per_second > 240.0 {
-                continue;
-            }
-            if scanned_table.get(full_path.as_str())?.is_some() {
-                continue;
-            }
-            let width = u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
-            let height = u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
-            let coded_width = u32::try_from(row.get::<_, i64>(7)?).unwrap_or(width);
-            let coded_height = u32::try_from(row.get::<_, i64>(8)?).unwrap_or(height);
-            let record = ScannedFileRecord {
-                size_bytes: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                codec: row.get(2)?,
-                bitrate_kbps: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                duration: row.get(4)?,
-                width,
-                height,
-                coded_width: if coded_width > 0 { coded_width } else { width },
-                coded_height: if coded_height > 0 { coded_height } else { height },
-                rotation: i32::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
-                frames_per_second,
-                bit_depth: u8::try_from(row.get::<_, i64>(11)?).unwrap_or(0),
-                scanned_time: row.get(12)?,
-                modified_time_ns: row.get(13)?,
-            };
-            scanned_table
-                .insert(full_path.as_str(), &record)
-                .context("Failed to import legacy scanned_files entry")?;
-        }
-    }
-
-    if legacy_sqlite::table_exists(&connection, "file_hashes")? {
-        let mut statement = connection
-            .prepare("SELECT full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time FROM file_hashes")
-            .with_context(|| {
-                format!(
-                    "Failed to prepare legacy file_hashes query on {}",
-                    legacy_path.display()
-                )
-            })?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let full_path: String = row.get(0)?;
-            if hashes_table.get(full_path.as_str())?.is_some() {
-                continue;
-            }
-            let record = FileHashRecord {
-                size_bytes: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                modified_time_ns: row.get(2)?,
-                blake3_hash: row.get(3)?,
-                hashed_time: row.get(4)?,
-            };
-            hashes_table
-                .insert(full_path.as_str(), &record)
-                .context("Failed to import legacy file_hashes entry")?;
-        }
-    }
-
-    Ok(())
 }
 
 /// Current Unix timestamp in seconds.
@@ -1079,101 +938,6 @@ mod test_scan_cache_upsert {
         cache.remove_cached_paths(&[]).unwrap();
     }
 
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn migrates_legacy_sqlite_dbs_into_cli_tools_redb() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_unified = dir.path().join("cli-tools.db");
-        let legacy_vconvert = dir.path().join("vconvert.db");
-        let unified_redb = dir.path().join("cli-tools.redb");
-
-        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_vconvert).unwrap();
-        legacy_conn
-            .execute_batch(
-                r"
-                CREATE TABLE scanned_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 8,
-                    scanned_time INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 555
-                );
-                INSERT INTO scanned_files (
-                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                    frames_per_second, bit_depth, scanned_time, modified_time_ns
-                ) VALUES ('/videos/legacy.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 24.0, 10, 100, 555);
-                CREATE TABLE file_hashes (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL,
-                    blake3_hash TEXT NOT NULL,
-                    hashed_time INTEGER NOT NULL
-                );
-                INSERT INTO file_hashes (full_path, size_bytes, modified_time_ns, blake3_hash, hashed_time)
-                VALUES ('/videos/legacy.mkv', 5000, 555, 'deadbeef', 100);
-                ",
-            )
-            .unwrap();
-        drop(legacy_conn);
-
-        let unified_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_unified).unwrap();
-        unified_conn
-            .execute_batch(
-                r"
-                CREATE TABLE scanned_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    coded_width INTEGER NOT NULL DEFAULT 0,
-                    coded_height INTEGER NOT NULL DEFAULT 0,
-                    rotation INTEGER NOT NULL DEFAULT 0,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 8,
-                    scanned_time INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 777
-                );
-                INSERT INTO scanned_files (
-                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                    coded_width, coded_height, rotation, frames_per_second, bit_depth, scanned_time, modified_time_ns
-                ) VALUES ('/videos/unified.mkv', 9000, 'av1', 3000, 90.0, 1080, 1920, 1920, 1080, 90, 30.0, 10, 200, 777);
-                ",
-            )
-            .unwrap();
-        drop(unified_conn);
-
-        let cache = ScanCache::open_at(&unified_redb).unwrap();
-        let videos = cache.get_all().unwrap();
-        let legacy_entry = videos.get("/videos/legacy.mkv").expect("legacy scanned row imported");
-        assert_eq!(legacy_entry.codec, "hevc");
-        assert_eq!(legacy_entry.bit_depth, 10);
-        assert_eq!(legacy_entry.modified_time_ns, 555);
-
-        let unified_entry = videos
-            .get("/videos/unified.mkv")
-            .expect("unified cli-tools.db row imported");
-        assert_eq!(unified_entry.codec, "av1");
-        assert_eq!(unified_entry.rotation, 90);
-        assert_eq!((unified_entry.coded_width, unified_entry.coded_height), (1920, 1080));
-
-        let hashes = cache.get_all_hashes().unwrap();
-        assert_eq!(hashes.get("/videos/legacy.mkv").unwrap().blake3_hash, "deadbeef");
-        assert!(legacy_vconvert.is_file());
-        assert!(legacy_unified.is_file());
-    }
-
     #[test]
     fn remove_missing_prunes_deleted_local_files_and_keeps_existing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1339,85 +1103,6 @@ mod test_scan_cache_bugfixes {
         assert!(pending.get("/videos/deleted.mkv").unwrap().is_none());
         assert!(pending.get("/videos/kept.mkv").unwrap().is_some());
     }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn legacy_import_prunes_invalid_fps_and_retries_after_failed_import() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("vconvert.db");
-        let unified_path = dir.path().join("cli-tools.redb");
-
-        // Write a corrupt legacy database so the initial open fails during legacy import.
-        std::fs::write(&legacy_path, b"not a valid sqlite database").unwrap();
-        assert!(
-            ScanCache::open_at(&unified_path).is_err(),
-            "corrupt legacy vconvert.db should fail schema initialization"
-        );
-
-        // Also verify rollback when legacy table is missing required columns.
-        std::fs::remove_file(&legacy_path).unwrap();
-        let broken_schema_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        broken_schema_conn
-            .execute_batch("CREATE TABLE scanned_files (id INTEGER PRIMARY KEY, full_path TEXT NOT NULL);")
-            .unwrap();
-        drop(broken_schema_conn);
-        assert!(
-            ScanCache::open_at(&unified_path).is_err(),
-            "broken legacy scanned_files schema should roll back migration"
-        );
-
-        // Replace with a valid legacy database containing both valid and out-of-range FPS rows.
-        std::fs::remove_file(&legacy_path).unwrap();
-        let legacy_conn = legacy_sqlite::rusqlite::Connection::open(&legacy_path).unwrap();
-        legacy_conn
-            .execute_batch(
-                r"
-                CREATE TABLE scanned_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL,
-                    codec TEXT NOT NULL,
-                    bitrate_kbps INTEGER NOT NULL,
-                    duration REAL NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    frames_per_second REAL NOT NULL,
-                    bit_depth INTEGER NOT NULL DEFAULT 8,
-                    scanned_time INTEGER NOT NULL,
-                    modified_time_ns INTEGER NOT NULL DEFAULT 123
-                );
-                INSERT INTO scanned_files (
-                    full_path, size_bytes, codec, bitrate_kbps, duration, width, height,
-                    frames_per_second, bit_depth, scanned_time, modified_time_ns
-                ) VALUES
-                    ('/videos/valid.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 24.0, 10, 100, 123),
-                    ('/videos/zero_fps.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 0.0, 10, 100, 123),
-                    ('/videos/too_slow.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 0.5, 10, 100, 123),
-                    ('/videos/too_fast.mkv', 5000, 'hevc', 4000, 60.0, 1920, 1080, 1000.0, 10, 100, 123);
-                ",
-            )
-            .unwrap();
-        drop(legacy_conn);
-
-        let cache = ScanCache::open_at(&unified_path).unwrap();
-        let videos = cache.get_all().unwrap();
-        assert!(
-            videos.contains_key("/videos/valid.mkv"),
-            "retry after failed legacy import must import valid rows"
-        );
-        assert!(
-            videos.contains_key("/videos/zero_fps.mkv"),
-            "unknown 0.0 fps rows must be preserved"
-        );
-        assert!(
-            !videos.contains_key("/videos/too_slow.mkv"),
-            "imported sub-1fps legacy rows must be pruned"
-        );
-        assert!(
-            !videos.contains_key("/videos/too_fast.mkv"),
-            "imported >240fps legacy rows must be pruned"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1559,9 +1244,8 @@ mod test_scan_cache_mutation_gaps {
     }
 }
 
-#[cfg(all(test, feature = "legacy-sqlite-import"))]
+#[cfg(test)]
 mod test_pending_files_reconciliation {
-    use cli_tools_db::legacy_sqlite::rusqlite::Connection;
     use tempfile::TempDir;
 
     use super::*;
@@ -1580,46 +1264,56 @@ mod test_pending_files_reconciliation {
         keys
     }
 
+    fn seed_pending_files(cache: &ScanCache, paths: &[&str]) {
+        let database = cache.require_writable().unwrap();
+        let write_txn = database.begin_write().unwrap();
+        {
+            let mut pending = write_txn.open_table(PENDING_FILES_TABLE).unwrap();
+            let mut meta = write_txn.open_table(PENDING_META_TABLE).unwrap();
+            for path in paths {
+                let record = StoredPendingFile {
+                    id: allocate_next_id(&mut meta).unwrap(),
+                    extension: "mkv".to_string(),
+                    codec: "h264".to_string(),
+                    bitrate_kbps: 8000,
+                    size_bytes: 1000,
+                    duration: 60.0,
+                    width: 1920,
+                    height: 1080,
+                    frames_per_second: 24.0,
+                    bit_depth: 8,
+                    action: PendingAction::Convert,
+                    movie_mode: false,
+                    claimed_by: None,
+                    claimed_at: None,
+                    created_time: 0,
+                    modified_time: None,
+                    modified_time_ns: 0,
+                    disk_size_bytes: None,
+                };
+                let encoded = encode_pending(&record).unwrap();
+                pending.insert(*path, encoded.as_slice()).unwrap();
+            }
+        }
+        write_txn.commit().unwrap();
+    }
+
     #[test]
-    fn preserves_and_reconciles_legacy_pending_jobs_before_vconvert_runs() {
+    fn reconciles_pending_jobs_before_vconvert_runs() {
         let directory = TempDir::new().unwrap();
-        let legacy_path = directory.path().join(store::LEGACY_DATABASE_FILENAME);
         let redb_path = directory.path().join(store::DATABASE_FILENAME);
 
-        let connection = Connection::open(&legacy_path).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE schema_migrations (component TEXT PRIMARY KEY, version INTEGER NOT NULL);
-                 INSERT INTO schema_migrations VALUES ('vconvert_pending', 1);
-                 CREATE TABLE pending_files (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     full_path TEXT NOT NULL UNIQUE,
-                     extension TEXT NOT NULL,
-                     codec TEXT NOT NULL,
-                     bitrate_kbps INTEGER NOT NULL,
-                     size_bytes INTEGER NOT NULL,
-                     duration REAL NOT NULL,
-                     width INTEGER NOT NULL,
-                     height INTEGER NOT NULL,
-                     frames_per_second REAL NOT NULL,
-                     action TEXT NOT NULL,
-                     created_time INTEGER NOT NULL DEFAULT 0,
-                     modified_time INTEGER NOT NULL DEFAULT 0
-                 );
-                 INSERT INTO pending_files (
-                     full_path, extension, codec, bitrate_kbps, size_bytes, duration, width, height, frames_per_second, action
-                 ) VALUES
-                     ('/inbox/move_me.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
-                     ('/inbox/delete_me.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
-                     ('/inbox/Show/ep1.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
-                     ('/inbox/Show2/ep2.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert'),
-                     ('/inbox/Trash/bad.mkv', 'mkv', 'h264', 8000, 1000, 60.0, 1920, 1080, 24.0, 'convert');",
-            )
-            .unwrap();
-        drop(connection);
-
-        // Opening ScanCache before vconvert runs imports pending_files and reconciles moves & removals.
         let mut cache = ScanCache::open_at(&redb_path).unwrap();
+        seed_pending_files(
+            &cache,
+            &[
+                "/inbox/move_me.mkv",
+                "/inbox/delete_me.mkv",
+                "/inbox/Show/ep1.mkv",
+                "/inbox/Show2/ep2.mkv",
+                "/inbox/Trash/bad.mkv",
+            ],
+        );
         assert_eq!(
             read_pending_paths(&cache),
             vec![
@@ -1644,41 +1338,5 @@ mod test_pending_files_reconciliation {
             read_pending_paths(&cache),
             vec!["/inbox/Show2/ep2.mkv", "/library/Show/ep1.mkv", "/library/move_me.mkv",]
         );
-    }
-
-    #[cfg(feature = "legacy-sqlite-import")]
-    #[test]
-    fn open_at_refuses_active_legacy_worker_even_when_redb_already_exists() {
-        let temp = TempDir::new().unwrap();
-        let redb_path = temp.path().join("cli-tools.redb");
-        let legacy_path = temp.path().join("cli-tools.db");
-
-        drop(ScanCache::open_at(&redb_path).unwrap());
-
-        let connection = Connection::open(&legacy_path).unwrap();
-        connection
-            .execute_batch(&format!(
-                "CREATE TABLE active_locks (
-                     canonical_path TEXT PRIMARY KEY,
-                     owner_id TEXT NOT NULL,
-                     tool TEXT NOT NULL,
-                     pid INTEGER NOT NULL,
-                     hostname TEXT NOT NULL,
-                     expires_at INTEGER NOT NULL
-                 );
-                 INSERT INTO active_locks VALUES (
-                     '/media/clip.mkv', 'owner-1', 'vconvert', {}, 'legacy-host', {}
-                 );",
-                std::process::id(),
-                i64::MAX / 2
-            ))
-            .unwrap();
-        drop(connection);
-
-        let Err(error) = ScanCache::open_at(&redb_path) else {
-            panic!("read-write ScanCache::open_at must fail closed while legacy worker is active");
-        };
-        assert!(error.to_string().contains("legacy v14 worker"), "{error}");
-        assert!(ScanCache::open_read_only_at(&redb_path).unwrap().is_some());
     }
 }
