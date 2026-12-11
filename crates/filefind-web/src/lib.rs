@@ -14,6 +14,8 @@ pub mod state;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +42,9 @@ pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Maximum number of bytes read from a health probe HTTP response.
 const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
+/// Windows process creation flag that starts a console program without a console window.
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Configuration options for starting the `filefind-web` HTTP server.
 #[derive(Debug, Clone)]
@@ -229,16 +234,27 @@ where
     serve_with_bounded_shutdown(listener, router, shutdown, sse_shutdown_tx, SHUTDOWN_DRAIN_TIMEOUT).await
 }
 
-/// Register OS shutdown signal handlers eagerly and return a future resolving on `SIGINT` or Unix `SIGTERM`.
+/// Register OS shutdown signal handlers eagerly and return a future resolving on `SIGINT`, Unix `SIGTERM`,
+/// or a Windows console event.
 ///
+/// On Windows the console events are Ctrl+Break, closing the console window, logging off, and system shutdown.
+/// Windows ends the process a few seconds after the last three, which is the time the server has to drain.
 /// Eager registration surfaces platform signal-handler errors at startup rather than panicking during shutdown.
 ///
 /// # Errors
-/// Returns an error if the Unix `SIGTERM` signal handler cannot be installed.
+/// Returns an error if the Unix `SIGTERM` signal handler or a Windows console event handler cannot be installed.
 pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
         .context("Failed to install SIGTERM signal handler")?;
+    #[cfg(windows)]
+    let mut ctrl_break = signal::windows::ctrl_break().context("Failed to install Ctrl+Break handler")?;
+    #[cfg(windows)]
+    let mut ctrl_close = signal::windows::ctrl_close().context("Failed to install console close handler")?;
+    #[cfg(windows)]
+    let mut ctrl_logoff = signal::windows::ctrl_logoff().context("Failed to install logoff handler")?;
+    #[cfg(windows)]
+    let mut ctrl_shutdown = signal::windows::ctrl_shutdown().context("Failed to install shutdown handler")?;
 
     Ok(async move {
         let ctrl_c = async {
@@ -253,7 +269,17 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()> + Send 
             let _ = terminate.recv().await;
         };
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let terminate_future = async {
+            tokio::select! {
+                _ = ctrl_break.recv() => {},
+                _ = ctrl_close.recv() => {},
+                _ = ctrl_logoff.recv() => {},
+                _ = ctrl_shutdown.recv() => {},
+            }
+        };
+
+        #[cfg(not(any(unix, windows)))]
         let terminate_future = std::future::pending::<()>();
 
         tokio::select! {
@@ -411,8 +437,10 @@ pub fn open_in_browser(url: &str) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
+        // Without the flag a caller that has no console, such as the detached daemon, flashes a console window.
         Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -621,6 +649,15 @@ mod test_bounded_shutdown {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_signal_stays_pending_without_a_signal() {
+        let signal = shutdown_signal().expect("shutdown signal should register");
+
+        let waited = tokio::time::timeout(Duration::from_millis(100), signal).await;
+
+        assert!(waited.is_err(), "no signal was sent, so the future must not resolve");
+    }
 
     #[tokio::test]
     async fn shutdown_signal_registers_cleanly() {
