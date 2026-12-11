@@ -46,9 +46,9 @@ Avoid phrases like:
 A reader of the merged file should be able to understand the comment
 without any knowledge of the diff that produced it.
 
-Code that migrates saved settings, caches, or data stays for good,
-such as the legacy database import in `cli-tools-db`.
-Its comments describe what the migration does and why each step exists, not the change that introduced it.
+Comments in code that migrates saved settings, caches, or data,
+such as the v1 to v2 table migration of `visaparse`,
+describe what the migration does and why each step exists, not the change that introduced it.
 
 ## Module and item documentation
 
