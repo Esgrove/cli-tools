@@ -4,12 +4,19 @@
 //! coordinates destructive operations with `cli-tools-db`'s cross-tool [`ActiveLockStore`],
 //! and reconciles successful mutations back into the filefind index.
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::ffi::OsString;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use cli_tools_common::{MoveResult, OverwritePolicy, PathChange, safe_move_file};
+use cli_tools_common::{
+    MoveResult, OverwritePolicy, PathChange, has_name_windows_trims, safe_move_file, with_verbatim_prefix,
+};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
+use filefind_common::normalize_drive_root;
 use serde::Serialize;
 
 use crate::source::ReconcileOutcome;
@@ -79,8 +86,12 @@ where
     }
 
     let path = Path::new(raw_path);
-    if !path.exists() {
+    let on_disk = disk_path(path);
+    if !on_disk.exists() {
         bail!("Path does not exist on disk: {raw_path}");
+    }
+    if on_disk != path {
+        bail!("The file manager cannot show a name that ends in a space or a dot: {raw_path}");
     }
 
     reveal_fn(path)
@@ -93,6 +104,9 @@ where
 /// before any filesystem mutation occurs.
 pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileActionReport> {
     trash_indexed_paths_with(state, paths, |path| {
+        if path_is_verbatim(path) {
+            bail!("The trash cannot take a name that ends in a space or a dot");
+        }
         trash::delete(path).map_err(|error| anyhow::anyhow!("{error}"))
     })
 }
@@ -100,6 +114,8 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
 /// Move one or more indexed files using a caller-supplied trash adapter and reconcile the index.
 ///
 /// Preserves and reconciles earlier successes when later items in the batch encounter errors.
+/// The adapter gets the path to open on disk,
+/// which on Windows is the `\\?\` form of an indexed path with a name that ends in a space or a dot.
 ///
 /// # Errors
 /// Returns an error if the request is empty, locking cannot be initialized,
@@ -147,7 +163,8 @@ where
         }
 
         let path_buf = PathBuf::from(raw_path);
-        let is_directory = path_buf.is_dir();
+        let on_disk = disk_path(&path_buf);
+        let is_directory = on_disk.is_dir();
         let _guard = match acquire_lock_guard(lock_store.as_ref(), std::slice::from_ref(&path_buf), "trash") {
             Ok(guard) => guard,
             Err(message) => {
@@ -157,7 +174,7 @@ where
             }
         };
 
-        match trash_fn(&path_buf) {
+        match trash_fn(&on_disk) {
             Ok(()) => {
                 succeeded += 1;
                 changes.push(PathChange::Removed {
@@ -218,8 +235,13 @@ pub fn move_indexed_paths(
     if destination_dir.is_empty() {
         bail!("Destination directory cannot be empty");
     }
-    let destination_root = Path::new(destination_dir);
-    if !destination_root.is_dir() {
+    // A bare drive such as "D:" names the current directory of that drive, so it is read as the drive root.
+    let destination_root = normalize_drive_root(Path::new(destination_dir));
+    let destination_root = destination_root.as_path();
+    if !destination_root.is_absolute() {
+        bail!("Destination directory must be an absolute path: {destination_dir}");
+    }
+    if !disk_path(destination_root).is_dir() {
         bail!("Destination directory does not exist or is not a directory: {destination_dir}");
     }
 
@@ -330,7 +352,8 @@ fn move_single_indexed_path(
     }
 
     let source_path = PathBuf::from(raw_path);
-    let is_directory = source_path.is_dir();
+    let source_on_disk = disk_path(&source_path);
+    let is_directory = source_on_disk.is_dir();
     let Some(file_name) = source_path.file_name() else {
         return Ok(FileActionItemResult {
             source_path: raw_path.to_string(),
@@ -353,7 +376,7 @@ fn move_single_indexed_path(
         }
     };
 
-    let item = match safe_move_file(&source_path, &target_path, policy, None) {
+    let item = match safe_move_file(&source_on_disk, &disk_path(&target_path), policy, None) {
         Ok(MoveResult::Renamed | MoveResult::CopiedAndRemoved) => {
             let dest_str = target_path.to_string_lossy().into_owned();
             changes.push(PathChange::Moved {
@@ -428,12 +451,44 @@ fn spawn_file_manager_reveal(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The path to open on disk for an indexed path.
+///
+/// Windows trims trailing spaces and dots from every name of a path it opens,
+/// so an indexed path with such a name would reach a sibling without them.
+/// That path is opened in its `\\?\` form, which Windows takes as spelled.
+/// Every other path, and every path on other platforms, is opened as it is.
+fn disk_path(indexed: &Path) -> PathBuf {
+    if cfg!(windows) && has_name_windows_trims(indexed) {
+        with_verbatim_prefix(indexed)
+    } else {
+        indexed.to_path_buf()
+    }
+}
+
+/// Whether `path` is in the Windows `\\?\` form, which only [`disk_path`] produces from an indexed path.
+fn path_is_verbatim(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+}
+
+/// Build the Explorer argument that opens the folder of `path` with the entry selected.
+///
+/// The path alone is quoted, since Explorer does not find the path when the whole argument is in quotes.
+/// A path cannot hold a quote on Windows, and a quoted path may hold spaces and commas.
+#[cfg(target_os = "windows")]
+fn explorer_select_argument(path: &Path) -> OsString {
+    // Explorer only reads backslash separators after the switch.
+    let normalized: PathBuf = path.components().collect();
+    let mut argument = OsString::from("/select,\"");
+    argument.push(normalized);
+    argument.push("\"");
+    argument
+}
+
 /// Launch the OS file manager highlighting `path` without inheriting stdio.
 #[cfg(target_os = "windows")]
 fn spawn_file_manager_reveal(path: &Path) -> Result<()> {
-    let argument = format!("/select,{}", path.display());
     Command::new("explorer")
-        .arg(argument)
+        .raw_arg(explorer_select_argument(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -650,8 +705,212 @@ mod test_exact_path_preservation {
 
         assert_eq!(report.succeeded, 1);
         assert_eq!(report.failed, 0);
-        assert_eq!(trashed, vec![spaced]);
+        assert_eq!(trashed, vec![with_verbatim_prefix(&spaced)]);
         assert_eq!(report.results[0].source_path, spaced_str);
+    }
+
+    #[test]
+    fn move_requires_an_absolute_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("report.txt");
+        std::fs::write(&file, "report").unwrap();
+        let state = state_with_indexed_paths(std::slice::from_ref(&file));
+        let paths = [file.to_string_lossy().into_owned()];
+
+        for destination in ["relative/destination", ".", "..", "destination"] {
+            let error = move_indexed_paths(&state, &paths, destination, false).unwrap_err();
+            assert!(error.to_string().contains("absolute path"), "{destination}: {error}");
+        }
+        assert!(file.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_reads_a_bare_drive_as_the_drive_root_and_refuses_a_rooted_path_without_a_drive() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("report.txt");
+        std::fs::write(&file, "report").unwrap();
+        let state = state_with_indexed_paths(std::slice::from_ref(&file));
+        let unindexed = [directory.path().join("unindexed.txt").to_string_lossy().into_owned()];
+        let system_drive = std::env::var("SystemDrive").unwrap();
+
+        let report = move_indexed_paths(&state, &unindexed, &system_drive, false).unwrap();
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            report.results[0].message.as_deref(),
+            Some("Path is not in the filefind index")
+        );
+
+        for destination in [r"\Windows", "/Windows", "C:Windows"] {
+            let error =
+                move_indexed_paths(&state, &[file.to_string_lossy().into_owned()], destination, false).unwrap_err();
+            assert!(error.to_string().contains("absolute path"), "{destination}: {error}");
+        }
+        assert!(file.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_explorer_argument_quotes_only_the_path() {
+        let cases = [
+            (r"C:\Media\clip.mp4", r#"/select,"C:\Media\clip.mp4""#),
+            (r"C:\My Files\a, b (1).txt", r#"/select,"C:\My Files\a, b (1).txt""#),
+            (r"C:/Media/My Show/clip.mp4", r#"/select,"C:\Media\My Show\clip.mp4""#),
+            (r"\\server\share\My Show", r#"/select,"\\server\share\My Show""#),
+            (r"C:\Media\Show\", r#"/select,"C:\Media\Show""#),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                explorer_select_argument(Path::new(path)),
+                OsString::from(expected),
+                "{path}"
+            );
+        }
+    }
+
+    /// The `\\?\` form of an absolute path, which Windows opens without trimming trailing spaces and dots.
+    #[cfg(windows)]
+    fn exact(path: &Path) -> PathBuf {
+        PathBuf::from(format!(r"\\?\{}", path.display()))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trash_removes_the_trailing_space_or_dot_entry_and_keeps_its_sibling() {
+        for suffix in [" ", ".", ". ."] {
+            let directory = tempfile::tempdir().unwrap();
+            let plain = directory.path().join("report");
+            let exotic = directory.path().join(format!("report{suffix}"));
+            std::fs::write(&plain, "plain").unwrap();
+            std::fs::write(exact(&exotic), "exotic").unwrap();
+            let state = state_with_indexed_paths(&[plain.clone(), exotic.clone()]);
+            let exotic_str = exotic.to_string_lossy().into_owned();
+
+            let report = trash_indexed_paths_with(&state, std::slice::from_ref(&exotic_str), |path| {
+                std::fs::remove_file(path)?;
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(report.succeeded, 1, "{suffix:?}: {:?}", report.results);
+            assert_eq!(report.results[0].source_path, exotic_str);
+            assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain", "{suffix:?}");
+            assert!(std::fs::symlink_metadata(exact(&exotic)).is_err(), "{suffix:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trash_of_a_missing_trailing_space_entry_does_not_touch_its_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("report");
+        let spaced = directory.path().join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+        let state = state_with_indexed_paths(&[plain.clone(), spaced.clone()]);
+
+        let report = trash_indexed_paths_with(&state, &[spaced.to_string_lossy().into_owned()], |path| {
+            std::fs::remove_file(path)?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_preserves_a_trailing_space_in_the_source_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_dir = directory.path().join("src");
+        let destination = directory.path().join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let plain = source_dir.join("report");
+        let spaced = source_dir.join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+        std::fs::write(exact(&spaced), "spaced").unwrap();
+        let state = state_with_indexed_paths(&[plain.clone(), spaced.clone()]);
+        let spaced_str = spaced.to_string_lossy().into_owned();
+
+        let report = move_indexed_paths(
+            &state,
+            std::slice::from_ref(&spaced_str),
+            &destination.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(report.succeeded, 1, "{:?}", report.results);
+        assert_eq!(report.results[0].source_path, spaced_str);
+        assert_eq!(
+            report.results[0].destination_path.as_deref(),
+            Some(destination.join("report ").to_string_lossy().as_ref())
+        );
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain");
+        assert!(std::fs::symlink_metadata(exact(&spaced)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(exact(&destination.join("report "))).unwrap(),
+            "spaced"
+        );
+        assert!(!destination.join("report").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_of_a_missing_trailing_space_entry_does_not_touch_its_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_dir = directory.path().join("src");
+        let destination = directory.path().join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let plain = source_dir.join("report");
+        let spaced = source_dir.join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+        let state = state_with_indexed_paths(&[plain.clone(), spaced.clone()]);
+
+        let report = move_indexed_paths(
+            &state,
+            &[spaced.to_string_lossy().into_owned()],
+            &destination.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(report.succeeded, 0, "{:?}", report.results);
+        assert_eq!(report.failed, 1);
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain");
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reveal_of_a_trailing_space_entry_never_shows_its_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("report");
+        let spaced = directory.path().join("report ");
+        std::fs::write(&plain, "plain").unwrap();
+        let state = state_with_indexed_paths(&[plain, spaced.clone()]);
+        let spaced_str = spaced.to_string_lossy().into_owned();
+
+        let mut revealed = None;
+        let missing = reveal_indexed_path_with(&state, &spaced_str, |path| {
+            revealed = Some(path.to_path_buf());
+            Ok(())
+        });
+        assert!(missing.is_err());
+        assert_eq!(revealed, None);
+
+        std::fs::write(exact(&spaced), "spaced").unwrap();
+        let unsupported = reveal_indexed_path_with(&state, &spaced_str, |path| {
+            revealed = Some(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(unsupported.to_string().contains("space or a dot"), "{unsupported}");
+        assert_eq!(revealed, None);
     }
 
     #[cfg(unix)]
