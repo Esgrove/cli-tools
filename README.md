@@ -660,7 +660,7 @@ and export CSV, multi-sheet Excel workbooks with embedded charts,
 and self-contained offline interactive HTML reports across one or more years.
 Pass a directory to `-o` for `VISA.csv`, `VISA.xlsx`, and `VISA.html`,
 or pass `report.csv`, `report.xlsx`, or `report.html` to write matching files side by side.
-Use `visaparse import`, `visaparse report`, `visaparse stats`, `visaparse status`, and `visaparse migrate`
+Use `visaparse import`, `visaparse report`, `visaparse stats`, and `visaparse status`
 for stored multi-year statements.
 Stored statements let you generate reports without re-parsing unchanged XML files.
 
@@ -674,7 +674,6 @@ Commands:
   report      Generate HTML, Excel, or CSV reports from stored `cli-tools.redb` data
   stats       Print terminal statistics and charts from `cli-tools.redb` or an XML path
   status      Inspect or maintain stored statement data in `cli-tools.redb`
-  migrate     Migrate legacy `SQLite` statement data into `cli-tools.redb` without importing new XML files
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 
