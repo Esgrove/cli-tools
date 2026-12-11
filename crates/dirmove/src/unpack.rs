@@ -533,7 +533,7 @@ impl Unpacker {
             if !crate::mover::is_cross_device_error(&rename_error) {
                 return Err(rename_error.into());
             }
-            copy_file_via_temp_and_remove(source, target, policy)?;
+            copy_file_via_temp_and_remove(source, target, policy, None)?;
         }
 
         Ok(EntryMove::Moved)
@@ -567,21 +567,15 @@ fn copy_file_via_temp_and_remove(
     source: &Path,
     target: &Path,
     policy: cli_tools_common::OverwritePolicy,
+    progress: Option<cli_tools_common::CopyProgress<'_>>,
 ) -> Result<()> {
     if std::fs::symlink_metadata(source).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return crate::mover::move_symlink_via_temp(source, target, policy);
     }
 
-    let temporary = cli_tools_common::unique_sibling_path(target, "dirmove-tmp");
-    if let Err(error) = cli_tools_common::copy_file_with_times(source, &temporary) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.into());
-    }
-    if let Err(error) = cli_tools_common::safe_rename(&temporary, target, policy) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.into());
-    }
-    std::fs::remove_file(source)?;
+    // The shared move removes the source only while it still is the file that was copied,
+    // so a file put in its place during the copy is kept and reported instead of deleted.
+    cli_tools_common::move_file_by_copy(source, target, policy, None, progress)?;
     Ok(())
 }
 
@@ -1633,12 +1627,14 @@ mod test_unpack_trees {
             &tree.join("source_link.txt"),
             &tree.join("dest_link.txt"),
             cli_tools_common::OverwritePolicy::Error,
+            None,
         )
         .expect("recreate symlink");
         super::copy_file_via_temp_and_remove(
             &tree.join("broken_link.txt"),
             &tree.join("dest_broken.txt"),
             cli_tools_common::OverwritePolicy::Error,
+            None,
         )
         .expect("recreate broken symlink");
 
@@ -1658,6 +1654,49 @@ mod test_unpack_trees {
         );
         assert!(!tree.exists("source_link.txt"));
         assert!(tree.join("broken_link.txt").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn cross_device_fallback_moves_a_regular_file() {
+        let tree = TempTree::new();
+        let source = tree.file_with("Example/Videos/clip.mp4", "video bytes");
+        let target = tree.dir("Example").join("clip.mp4");
+
+        super::copy_file_via_temp_and_remove(&source, &target, cli_tools_common::OverwritePolicy::Error, None)
+            .expect("the copy fallback should move the file");
+
+        assert!(!source.exists());
+        assert_eq!(
+            tree.snapshot(),
+            ["Example/", "Example/Videos/", "Example/clip.mp4: video bytes"],
+            "the file moves and no temporary file stays behind"
+        );
+    }
+
+    #[test]
+    fn cross_device_fallback_keeps_a_file_that_replaced_the_source_during_the_copy() {
+        let tree = TempTree::new();
+        let original = vec![b'A'; 2 * 1024 * 1024];
+        let source = tree.file_with("Example/Videos/clip.mp4", original.clone());
+        let target = tree.dir("Example").join("clip.mp4");
+        let replaced = std::cell::Cell::new(false);
+
+        let result = super::copy_file_via_temp_and_remove(
+            &source,
+            &target,
+            cli_tools_common::OverwritePolicy::Error,
+            Some(&|_| {
+                if !replaced.replace(true) {
+                    let replacement = tree.file_with("Example/Videos/clip.mp4.new", "replacement bytes");
+                    std::fs::rename(&replacement, &source).unwrap();
+                }
+                true
+            }),
+        );
+
+        assert!(result.is_err(), "a replaced source must be reported, not removed");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "replacement bytes");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
     }
 
     #[test]
