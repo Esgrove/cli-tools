@@ -396,6 +396,8 @@ pub fn check_destination_parents(root: &Path, target: &Path) -> io::Result<()> {
 /// The entry is moved into an exclusively created sibling staging directory,
 /// re-verified against `expected`, and only then passed to file-only disposal.
 /// If the entry changed before staging, it is restored without overwriting any replacement at `path`.
+/// A trashed file is trashed from the staging directory,
+/// so the trash records that directory as its original location and restores the file into it, next to `path`.
 ///
 /// # Errors
 /// Returns `InvalidInput` if `path` is not a regular file or no longer matches `expected`,
@@ -1957,10 +1959,64 @@ mod test_copy_dir_recursive_exclusive {
 mod test_write_atomically {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
 
     use super::*;
 
     use tempfile::TempDir;
+
+    /// Mark the file at `path` read-only.
+    #[cfg(windows)]
+    fn make_read_only(path: &Path) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_read_only_file_and_keeps_it_read_only() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("notes.md");
+        fs::write(&path, "old").unwrap();
+        make_read_only(&path);
+
+        write_atomically(&path, "new").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_write_leaves_a_read_only_file_unchanged_and_read_only() {
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("notes.md");
+        fs::write(&path, "old").unwrap();
+        make_read_only(&path);
+        // A handle that does not share deletion keeps the rename from replacing the file.
+        let open_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        let result = write_atomically(&path, "new");
+        drop(open_handle);
+
+        assert!(result.is_err(), "the rename over an open file should fail");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert!(
+            fs::metadata(&path).unwrap().permissions().readonly(),
+            "the file must stay read-only when the write fails"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn replaces_contents_and_leaves_no_temporary_file() {
