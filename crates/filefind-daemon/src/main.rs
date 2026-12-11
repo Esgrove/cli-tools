@@ -2,6 +2,7 @@
 //!
 //! This daemon monitors file systems and keeps the file index up to date.
 
+mod change_batch;
 mod commands;
 mod daemon;
 mod ipc_server;
