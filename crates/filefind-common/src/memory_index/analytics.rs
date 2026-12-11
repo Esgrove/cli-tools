@@ -21,15 +21,55 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// Maximum number of representative file paths retained per duplicate stem group.
 const MAX_DUPLICATE_SAMPLE_PATHS: usize = 5;
 
-/// Labels and keys for the logarithmic file size histogram buckets.
-const SIZE_BUCKET_SPECS: [(&str, &str); 7] = [
+/// Number of file size histogram buckets.
+const SIZE_BUCKET_COUNT: usize = 14;
+
+/// Bytes in one binary kilobyte, the base of the size bucket bounds.
+const KIB: u64 = 1_024;
+
+/// Bytes in one binary megabyte.
+const MIB: u64 = 1_024 * KIB;
+
+/// Bytes in one binary gigabyte.
+const GIB: u64 = 1_024 * MIB;
+
+/// Keys and labels of the file size histogram buckets.
+///
+/// Small files share a few coarse buckets,
+/// while the range from 100 MB to 16 GB, where video files and most of the indexed bytes sit,
+/// is split into roughly doubling steps so the shape of a media library stays visible.
+const SIZE_BUCKET_SPECS: [(&str, &str); SIZE_BUCKET_COUNT] = [
     ("empty", "0 B"),
-    ("tiny", "< 10 KB"),
-    ("small", "10 KB – 1 MB"),
-    ("medium", "1 – 100 MB"),
-    ("large", "100 MB – 1 GB"),
-    ("xlarge", "1 – 10 GB"),
-    ("huge", "≥ 10 GB"),
+    ("under_100k", "< 100K"),
+    ("100k_1m", "100K–1M"),
+    ("1m_10m", "1–10M"),
+    ("10m_50m", "10–50M"),
+    ("50m_100m", "50–100M"),
+    ("100m_250m", "100–250M"),
+    ("250m_500m", "250–500M"),
+    ("500m_1g", "500M–1G"),
+    ("1g_2g", "1–2G"),
+    ("2g_4g", "2–4G"),
+    ("4g_8g", "4–8G"),
+    ("8g_16g", "8–16G"),
+    ("16g_plus", "≥ 16G"),
+];
+
+/// Exclusive upper bound of every size bucket except the last, which has no upper bound.
+const SIZE_BUCKET_UPPER_BOUNDS: [u64; SIZE_BUCKET_COUNT - 1] = [
+    1,
+    100 * KIB,
+    MIB,
+    10 * MIB,
+    50 * MIB,
+    100 * MIB,
+    250 * MIB,
+    500 * MIB,
+    GIB,
+    2 * GIB,
+    4 * GIB,
+    8 * GIB,
+    16 * GIB,
 ];
 
 /// Labels and keys for the file modification-age histogram buckets.
@@ -79,9 +119,9 @@ struct AnalyticsAccumulator<'a> {
     /// Per-extension `(file_count, total_bytes)` totals borrowing directly from the arena when ASCII.
     extension_totals: FastHashMap<Cow<'a, str>, (u64, u64)>,
     /// File counts per size histogram bucket.
-    size_counts: [u64; 7],
+    size_counts: [u64; SIZE_BUCKET_COUNT],
     /// Byte totals per size histogram bucket.
-    size_bytes: [u64; 7],
+    size_bytes: [u64; SIZE_BUCKET_COUNT],
     /// File counts per age histogram bucket.
     age_counts: [u64; 6],
     /// Byte totals per age histogram bucket.
@@ -104,8 +144,8 @@ impl<'a> AnalyticsAccumulator<'a> {
             category_counts: [0; 9],
             category_bytes: [0; 9],
             extension_totals: FastHashMap::with_capacity_and_hasher(64, FastHashState::default()),
-            size_counts: [0; 7],
-            size_bytes: [0; 7],
+            size_counts: [0; SIZE_BUCKET_COUNT],
+            size_bytes: [0; SIZE_BUCKET_COUNT],
             age_counts: [0; 6],
             age_bytes: [0; 6],
             largest_files_heap: BinaryHeap::with_capacity(ANALYTICS_TOP_FILES + 1),
@@ -497,27 +537,16 @@ const fn category_to_index(category: FileCategory) -> usize {
 
 /// Map a file byte size to its bucket index in [`SIZE_BUCKET_SPECS`].
 const fn size_bucket_index(size: u64) -> usize {
-    const TEN_KB: u64 = 10 * 1_024;
-    const ONE_MB: u64 = 1_024 * 1_024;
-    const HUNDRED_MB: u64 = 100 * ONE_MB;
-    const ONE_GB: u64 = 1_024 * ONE_MB;
-    const TEN_GB: u64 = 10 * ONE_GB;
-
-    if size == 0 {
-        0
-    } else if size < TEN_KB {
-        1
-    } else if size < ONE_MB {
-        2
-    } else if size < HUNDRED_MB {
-        3
-    } else if size < ONE_GB {
-        4
-    } else if size < TEN_GB {
-        5
-    } else {
-        6
+    let mut remaining: &[u64] = &SIZE_BUCKET_UPPER_BOUNDS;
+    let mut index = 0;
+    while let [upper_bound, rest @ ..] = remaining {
+        if size < *upper_bound {
+            return index;
+        }
+        index += 1;
+        remaining = rest;
     }
+    index
 }
 
 /// Map an optional modification Unix timestamp to its bucket index in [`AGE_BUCKET_SPECS`].
@@ -662,5 +691,64 @@ mod test_memory_index_analytics {
         assert_eq!(analytics.duplicate_summary.group_count, 2);
         let duplicates = index.find_duplicates();
         assert!(duplicates.iter().any(|(stem, files)| stem == "αβς" && files.len() == 2));
+    }
+}
+
+#[cfg(test)]
+mod test_size_buckets {
+    use super::*;
+
+    #[test]
+    fn specs_and_upper_bounds_line_up() {
+        assert_eq!(SIZE_BUCKET_SPECS.len(), SIZE_BUCKET_UPPER_BOUNDS.len() + 1);
+        assert!(SIZE_BUCKET_UPPER_BOUNDS.is_sorted());
+    }
+
+    #[test]
+    fn empty_files_get_their_own_bucket() {
+        assert_eq!(size_bucket_index(0), 0);
+        assert_eq!(size_bucket_index(1), 1);
+    }
+
+    #[test]
+    fn upper_bounds_are_exclusive() {
+        assert_eq!(size_bucket_index(100 * KIB - 1), 1);
+        assert_eq!(size_bucket_index(100 * KIB), 2);
+        assert_eq!(size_bucket_index(GIB - 1), 8);
+        assert_eq!(size_bucket_index(GIB), 9);
+        assert_eq!(size_bucket_index(16 * GIB - 1), 12);
+        assert_eq!(size_bucket_index(16 * GIB), 13);
+    }
+
+    #[test]
+    fn typical_video_sizes_spread_across_buckets() {
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(180 * MIB)].0, "100m_250m");
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(400 * MIB)].0, "250m_500m");
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(700 * MIB)].0, "500m_1g");
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(1536 * MIB)].0, "1g_2g");
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(3 * GIB)].0, "2g_4g");
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(6 * GIB)].0, "4g_8g");
+        assert_eq!(SIZE_BUCKET_SPECS[size_bucket_index(12 * GIB)].0, "8g_16g");
+    }
+
+    #[test]
+    fn largest_sizes_land_in_the_open_bucket() {
+        assert_eq!(size_bucket_index(u64::MAX), SIZE_BUCKET_COUNT - 1);
+    }
+
+    #[test]
+    fn histogram_counts_files_and_bytes_per_bucket() {
+        let mut counts = [0; SIZE_BUCKET_COUNT];
+        let mut bytes = [0; SIZE_BUCKET_COUNT];
+        for size in [300 * MIB, 400 * MIB, 3 * GIB] {
+            increment_bucket(&mut counts, &mut bytes, size_bucket_index(size), size);
+        }
+        let histogram = build_histogram(&SIZE_BUCKET_SPECS, &counts, &bytes);
+        assert_eq!(histogram.len(), SIZE_BUCKET_COUNT);
+        let mid = histogram.iter().find(|bucket| bucket.key == "250m_500m").unwrap();
+        assert_eq!(mid.count, 2);
+        assert_eq!(mid.total_bytes, 700 * MIB);
+        let large = histogram.iter().find(|bucket| bucket.key == "2g_4g").unwrap();
+        assert_eq!(large.count, 1);
     }
 }
