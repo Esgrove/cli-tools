@@ -268,7 +268,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli-tools-common"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-db"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "anyhow",
  "cli-tools-common",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-dots"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-slb"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -360,14 +360,14 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-version"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "jiff",
 ]
 
 [[package]]
 name = "cli-tools-visaparse"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-web"
-version = "15.0.0"
+version = "16.0.0"
 
 [[package]]
 name = "cobs"
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "filefind-common"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "anyhow",
  "cli-tools-common",
