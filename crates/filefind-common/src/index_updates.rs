@@ -1730,6 +1730,273 @@ mod test_aliased_index_roots {
 }
 
 #[cfg(test)]
+#[cfg(windows)]
+mod test_windows_aliased_index_roots {
+    use std::fs;
+    use std::process::{Command, Stdio};
+
+    use cli_tools_common::test_support::{TempTree, create_junction};
+
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    /// Drive letters tried for the `subst` drive, picked from those rarely in use.
+    const SUBST_LETTERS: [char; 6] = ['W', 'V', 'U', 'T', 'R', 'Q'];
+
+    /// An index whose only configured root is `stored_root`, with the database in a directory outside it.
+    struct RootIndex {
+        stored_root: PathBuf,
+        config: UserConfig,
+    }
+
+    /// A `subst` drive that is removed again when dropped.
+    struct SubstDrive {
+        letter: char,
+    }
+
+    impl RootIndex {
+        /// Create an empty index in `database_directory` that stores `stored_root` as its root and volume.
+        fn new(database_directory: &Path, stored_root: &Path) -> Self {
+            let mut config = UserConfig::default();
+            config.daemon.database_path = Some(database_directory.join("filefind.redb"));
+            config.daemon.paths = vec![stored_root.to_string_lossy().into_owned()];
+            let index = Self {
+                stored_root: stored_root.to_path_buf(),
+                config,
+            };
+            index
+                .open_database()
+                .upsert_volume(&IndexedVolume {
+                    id: None,
+                    serial_number: "WINDOWS-ALIASED-ROOT".into(),
+                    label: None,
+                    mount_point: stored_root.to_string_lossy().into_owned(),
+                    volume_type: VolumeType::Local,
+                    is_online: true,
+                    last_scan_time: None,
+                    last_usn: None,
+                })
+                .unwrap();
+            index
+        }
+
+        fn open_database(&self) -> Database {
+            Database::open(&self.config.database_path()).unwrap()
+        }
+
+        /// Index the given paths relative to the stored root, marking those ending in a slash as directories.
+        fn index(&self, entries: &[&str]) {
+            let database = self.open_database();
+            let volume_id = database
+                .get_volume_id_for_path(&self.stored_root.to_string_lossy())
+                .unwrap()
+                .unwrap();
+            for entry in entries {
+                let full_path = entry
+                    .split('/')
+                    .filter(|component| !component.is_empty())
+                    .fold(self.stored_root.clone(), |path, component| path.join(component));
+                database
+                    .insert_file(&FileEntry {
+                        id: None,
+                        volume_id,
+                        parent_id: None,
+                        name: full_path.file_name().unwrap().to_string_lossy().into_owned(),
+                        full_path: full_path.to_string_lossy().into_owned(),
+                        is_directory: entry.ends_with('/'),
+                        size: 10,
+                        created_time: None,
+                        modified_time: None,
+                        mft_reference: None,
+                    })
+                    .unwrap();
+            }
+        }
+
+        /// The indexed paths relative to the stored root, with forward slashes, sorted.
+        fn indexed(&self) -> Vec<String> {
+            let root = self.stored_root.to_string_lossy().into_owned();
+            let mut paths: Vec<String> = self
+                .open_database()
+                .search_by_path("", 1000)
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    entry
+                        .full_path
+                        .strip_prefix(&root)
+                        .unwrap_or(&entry.full_path)
+                        .trim_start_matches('\\')
+                        .replace('\\', "/")
+                })
+                .collect();
+            paths.sort();
+            paths
+        }
+
+        fn updater(&self) -> IndexUpdater {
+            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+        }
+    }
+
+    impl SubstDrive {
+        /// Map a free drive letter to `target`, or return `None` when no letter is free or `subst` fails.
+        fn create(target: &Path) -> Option<Self> {
+            let letter = SUBST_LETTERS
+                .into_iter()
+                .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())?;
+            let created = Command::new("subst")
+                .arg(format!("{letter}:"))
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            created.then_some(Self { letter })
+        }
+
+        /// The root directory of the drive, which is the `subst` target.
+        fn root(&self) -> PathBuf {
+            PathBuf::from(format!(r"{}:\", self.letter))
+        }
+    }
+
+    impl Drop for SubstDrive {
+        fn drop(&mut self) {
+            let _ = Command::new("subst")
+                .arg(format!("{}:", self.letter))
+                .arg("/D")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    /// The plain canonical path of a directory in `tree`, created when missing.
+    fn canonical_directory(tree: &TempTree, relative: &str) -> PathBuf {
+        cli_tools_common::without_verbatim_prefix(&fs::canonicalize(tree.dir(relative)).unwrap())
+    }
+
+    #[test]
+    fn physical_changes_resolve_against_a_root_stored_as_a_junction() {
+        let tree = TempTree::new();
+        let real_root = canonical_directory(&tree, "real");
+        let junction = canonical_directory(&tree, "links").join("alias");
+        create_junction(&real_root, &junction);
+        tree.file_with("real/Show Alpha/ep1.mkv", "ep1");
+        tree.file_with("real/Movie/forced/forced.srt", "fr");
+        let index = RootIndex::new(&canonical_directory(&tree, "data"), &junction);
+        index.index(&[
+            "Show Alpha/",
+            "ep1.mkv",
+            "Movie/",
+            "Movie/subs/",
+            "Movie/subs/forced/",
+            "Movie/subs/forced/forced.srt",
+        ]);
+        let changes = [
+            PathChange::moved_file(real_root.join("ep1.mkv"), real_root.join(r"Show Alpha\ep1.mkv")),
+            PathChange::moved_directory(real_root.join(r"Movie\subs\forced"), real_root.join(r"Movie\forced")),
+            PathChange::removed_directory(real_root.join(r"Movie\subs")),
+        ];
+
+        let updater = index.updater();
+        let report = updater.apply(&changes);
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.moved, report.removed), (2, 1));
+        assert_eq!(
+            index.indexed(),
+            [
+                "Movie",
+                "Movie/forced",
+                "Movie/forced/forced.srt",
+                "Show Alpha",
+                "Show Alpha/ep1.mkv"
+            ]
+        );
+        let replay = updater.apply(&changes);
+        assert_eq!((replay.moved, replay.removed, replay.not_indexed), (0, 0, 3));
+    }
+
+    #[test]
+    fn changes_through_a_junction_resolve_against_a_physical_root() {
+        let tree = TempTree::new();
+        let real_root = canonical_directory(&tree, "real");
+        let junction = canonical_directory(&tree, "links").join("alias");
+        create_junction(&real_root, &junction);
+        tree.file_with("real/renamed.txt", "data");
+        let index = RootIndex::new(&canonical_directory(&tree, "data"), &real_root);
+        index.index(&["original.txt", "kept.txt"]);
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            junction.join("original.txt"),
+            junction.join("renamed.txt"),
+        )]);
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.moved, 1);
+        assert_eq!(index.indexed(), ["kept.txt", "renamed.txt"]);
+    }
+
+    #[test]
+    fn a_junction_outside_the_root_and_a_similarly_named_sibling_do_not_match_the_root() {
+        let tree = TempTree::new();
+        let real_root = canonical_directory(&tree, "real");
+        let sibling_root = canonical_directory(&tree, "real-sibling");
+        let outside_junction = canonical_directory(&tree, "outside").join("link-to-root");
+        create_junction(&real_root, &outside_junction);
+        tree.file_with("real-sibling/sibling.txt", "sib");
+        let index = RootIndex::new(&canonical_directory(&tree, "data"), &real_root);
+        index.index(&["kept.txt"]);
+
+        let report = index.updater().apply(&[
+            PathChange::removed_file(sibling_root.join("sibling.txt")),
+            PathChange::removed_directory(outside_junction),
+        ]);
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.removed, report.not_indexed), (0, 2));
+        assert_eq!(index.indexed(), ["kept.txt"]);
+    }
+
+    #[test]
+    fn changes_resolve_between_a_subst_drive_and_its_target_directory() {
+        let tree = TempTree::new();
+        let real_root = canonical_directory(&tree, "real");
+        let Some(drive) = SubstDrive::create(&real_root) else {
+            return;
+        };
+        tree.file_with("real/Show/ep1.mkv", "ep1");
+        tree.file_with("real/renamed.txt", "data");
+
+        // The drive is the stored root, and a tool reports the directory the drive maps to.
+        let drive_index = RootIndex::new(&canonical_directory(&tree, "drive data"), &drive.root());
+        drive_index.index(&["Show/", "ep1.mkv"]);
+        let report = drive_index.updater().apply(&[PathChange::moved_file(
+            real_root.join("ep1.mkv"),
+            real_root.join(r"Show\ep1.mkv"),
+        )]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.moved, 1);
+        assert_eq!(drive_index.indexed(), ["Show", "Show/ep1.mkv"]);
+
+        // The directory is the stored root, and a tool reports paths on the drive.
+        let directory_index = RootIndex::new(&canonical_directory(&tree, "directory data"), &real_root);
+        directory_index.index(&["original.txt"]);
+        let report = directory_index.updater().apply(&[PathChange::moved_file(
+            drive.root().join("original.txt"),
+            drive.root().join("renamed.txt"),
+        )]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.moved, 1);
+        assert_eq!(directory_index.indexed(), ["renamed.txt"]);
+    }
+}
+
+#[cfg(test)]
 mod test_shared_scope_and_volumes {
     #[cfg(unix)]
     use std::ffi::OsStr;
