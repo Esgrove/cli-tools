@@ -293,8 +293,6 @@ A binary only crate keeps its binary in `src/main.rs`.
 - `crates/db/` → `cli-tools-db` - Shared `redb` database and concurrency primitives:
     - `store.rs` - Unified `cli-tools.redb` opener (`ConcurrencyMode::MultiWriter`),
       per-component schema versions, and `PostcardValue` typed table wrapper
-    - `legacy_sqlite.rs` - Read-only one-time import helpers for legacy `SQLite` `.db` files,
-      behind the default `legacy-sqlite-import` feature
     - `locks.rs` - Cross-tool `active_locks` lease store with background heartbeats and PID liveness checks,
       and batch acquisition of independent lock groups in one transaction
 - `crates/media/` → `cli-tools-media` - Media helpers:
