@@ -63,7 +63,6 @@ redb = "5.0.1"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["cookies", "form", "multipart"] }
 roxmltree = "0.21.2"
-rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust_xlsxwriter = { version = "0.105.0", features = ["jiff", "serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bencode = "0.2.4"

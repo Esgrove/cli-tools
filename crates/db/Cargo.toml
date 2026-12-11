@@ -13,9 +13,6 @@ readme = "README.md"
 path = "src/lib.rs"
 
 [features]
-default = ["legacy-sqlite-import"]
-# Read-only one-time import from legacy SQLite `.db` files on first migration.
-legacy-sqlite-import = ["dep:rusqlite"]
 # Deterministic lock-failure injection for cross-crate tests.
 test-support = []
 
@@ -25,7 +22,6 @@ cli-tools-common = { workspace = true }
 dunce = { workspace = true }
 postcard = { workspace = true }
 redb = { workspace = true }
-rusqlite = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -97,26 +97,6 @@ pub struct BatchAcquire {
     pub holders: Vec<Option<LockInfo>>,
 }
 
-/// Summary of a live legacy worker discovered in a `SQLite` database before v15 cutover.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveLegacyWorker {
-    /// Legacy `SQLite` database file holding the live lease or claim.
-    pub database_path: PathBuf,
-    /// Table reporting the live worker (`"active_locks"` or `"pending_files"`).
-    pub source_table: &'static str,
-    /// File path protected by the legacy worker.
-    pub path: String,
-    /// Legacy owner identifier.
-    pub owner_id: String,
-    /// Tool holding the lease or claim.
-    pub tool: String,
-    /// Operating system process ID, when known.
-    pub pid: Option<u32>,
-    /// Host name of the worker, when known.
-    pub hostname: Option<String>,
-}
-
-/// Shared state used to stop a guard's background heartbeat thread promptly on drop.
 #[derive(Debug)]
 struct HeartbeatStop {
     mutex: Mutex<bool>,
@@ -190,8 +170,7 @@ impl ActiveLockStore {
     /// Open the cross-tool lock store against the default `cli-tools.redb`.
     ///
     /// # Errors
-    /// Returns an error if the database path cannot be resolved or initialized,
-    /// or if a live legacy v14 worker is detected.
+    /// Returns an error if the database path cannot be resolved or initialized.
     pub fn open_default(tool: impl Into<String>) -> Result<Self> {
         let db_path = store::database_path()?;
         Self::open_at(db_path, tool)
@@ -201,10 +180,10 @@ impl ActiveLockStore {
     ///
     /// Returns `Ok(None)` only when the database is explicitly disabled (such as `CLI_TOOLS_DB=""`)
     /// or inside an unisolated workspace test without `CLI_TOOLS_DB`.
-    /// Propagates errors for active legacy workers, corrupt files, or unreadable lock stores.
+    /// Propagates errors for corrupt files or unreadable lock stores.
     ///
     /// # Errors
-    /// Returns an error if the lock store cannot be opened or if a live legacy v14 worker is detected.
+    /// Returns an error if the lock store cannot be opened.
     pub fn open_default_optional(tool: impl Into<String>) -> Result<Option<Self>> {
         match store::optional_database_path()? {
             store::OptionalDatabasePath::Disabled => Ok(None),
@@ -215,17 +194,9 @@ impl ActiveLockStore {
     /// Open the cross-tool lock store against a specific database path.
     ///
     /// # Errors
-    /// Returns an error if the database cannot be opened or migrated,
-    /// or if a live legacy v14 worker is detected in a legacy `SQLite` sibling.
+    /// Returns an error if the database cannot be opened or migrated.
     pub fn open_at(db_path: PathBuf, tool: impl Into<String>) -> Result<Self> {
-        let resolved = store::resolve_unified_database_paths(&db_path, &["vconvert.db"])?;
-        ensure_no_active_legacy_workers(&resolved.legacy_sources)?;
-        let destination = if resolved.destination == db_path {
-            db_path
-        } else {
-            resolved.destination
-        };
-        let database = store::open_at(&destination)?;
+        let database = store::open_at(&db_path)?;
         ensure_schema(&database)?;
 
         let pid = std::process::id();
@@ -234,7 +205,7 @@ impl ActiveLockStore {
         let owner_id = format!("{hostname}:{pid}:{seq}");
 
         Ok(Self {
-            db_path: destination,
+            db_path,
             database: Arc::new(database),
             owner_id,
             tool: tool.into(),
@@ -526,61 +497,6 @@ impl ActiveLockStore {
     }
 }
 
-/// Inspect legacy `SQLite` databases for any live v14 `active_locks` leases or `pending_files` claims.
-///
-/// Expired entries and dead same-host PIDs are ignored.
-/// Live local workers and unexpired remote-host leases or claims are returned so callers can refuse unsafe cutover.
-///
-/// # Errors
-/// Returns an error if an existing legacy `SQLite` file cannot be inspected or read.
-#[cfg_attr(
-    not(feature = "legacy-sqlite-import"),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "inspects SQLite files at runtime when legacy-sqlite-import is enabled"
-    )
-)]
-pub fn find_active_legacy_workers(legacy_paths: &[PathBuf]) -> Result<Vec<ActiveLegacyWorker>> {
-    #[cfg(feature = "legacy-sqlite-import")]
-    {
-        let now = unix_now_secs();
-        let hostname = current_hostname();
-        find_active_legacy_workers_at(legacy_paths, now, &hostname, is_process_alive)
-    }
-    #[cfg(not(feature = "legacy-sqlite-import"))]
-    {
-        let _ = legacy_paths;
-        Ok(Vec::new())
-    }
-}
-
-/// Refuse to proceed when any legacy `SQLite` database holds a live v14 lock or pending-file claim.
-///
-/// # Errors
-/// Returns an actionable error listing active legacy workers or any failure inspecting a legacy `SQLite` store.
-pub fn ensure_no_active_legacy_workers(legacy_paths: &[PathBuf]) -> Result<()> {
-    let active = find_active_legacy_workers(legacy_paths)?;
-    if active.is_empty() {
-        return Ok(());
-    }
-    let summary = active
-        .iter()
-        .take(5)
-        .map(format_active_legacy_worker)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let extra = active.len().saturating_sub(5);
-    let suffix = if extra > 0 {
-        format!(" and {extra} more")
-    } else {
-        String::new()
-    };
-    anyhow::bail!(
-        "Refusing to proceed while legacy v14 worker(s) are active ({summary}{suffix}). \
-         Stop all running v14 cli-tools processes and wait for active jobs to finish before running v15."
-    );
-}
-
 /// Ensure the `active_locks` table exists in `database`.
 ///
 /// # Errors
@@ -608,11 +524,10 @@ pub fn ensure_schema(database: &Database) -> Result<()> {
 /// # Errors
 /// Returns an error if the database cannot be opened or updated.
 pub fn release_owner_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
-    let resolved = store::resolve_unified_database_paths(db_path, &[])?;
-    if !resolved.destination.is_file() {
+    if !db_path.is_file() {
         return Ok(0);
     }
-    let database = store::open_at(&resolved.destination)?;
+    let database = store::open_at(db_path)?;
     release_owner_in_database(&database, owner_id)
 }
 
@@ -623,8 +538,7 @@ pub fn release_owner_in_db(db_path: &Path, owner_id: &str) -> Result<usize> {
 #[must_use]
 pub fn is_path_locked_in_default_db(path: &Path) -> Option<LockInfo> {
     let db_path = store::database_path().ok()?;
-    let resolved = store::resolve_unified_database_paths(&db_path, &[]).ok()?;
-    let database = store::open_read_only_at(&resolved.destination).ok()??;
+    let database = store::open_read_only_at(&db_path).ok()??;
     let read_txn = database.begin_read().ok()?;
     let table = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE).ok()??;
     let key = normalize_lock_path(path);
@@ -901,186 +815,6 @@ fn refresh_heartbeat(database: &Database, owner_id: &str, locked_paths: &[String
     }
     write_txn.commit().context("Failed to commit heartbeat refresh")?;
     Ok(())
-}
-
-/// Format one [`ActiveLegacyWorker`] entry for diagnostic error messages.
-fn format_active_legacy_worker(worker: &ActiveLegacyWorker) -> String {
-    let process_detail = match (worker.pid, worker.hostname.as_deref()) {
-        (Some(pid), Some(host)) => format!("pid {pid} on {host}"),
-        (Some(pid), None) => format!("pid {pid}"),
-        (None, Some(host)) => format!("host {host}"),
-        (None, None) => format!("owner {}", worker.owner_id),
-    };
-    format!(
-        "{} ({}, {}, path '{}', db '{}')",
-        worker.tool,
-        worker.source_table,
-        process_detail,
-        worker.path,
-        worker.database_path.display()
-    )
-}
-
-/// Inspect legacy `SQLite` files for live leases and pending claims using caller-supplied clock and liveness check.
-#[cfg(feature = "legacy-sqlite-import")]
-fn find_active_legacy_workers_at<F>(
-    legacy_paths: &[PathBuf],
-    now: i64,
-    current_host: &str,
-    mut check_pid: F,
-) -> Result<Vec<ActiveLegacyWorker>>
-where
-    F: FnMut(u32) -> bool,
-{
-    let mut active = Vec::new();
-    for legacy_path in legacy_paths {
-        match store::inspect_database_file(legacy_path)? {
-            store::DatabaseFileFormat::Sqlite => {}
-            store::DatabaseFileFormat::Missing
-            | store::DatabaseFileFormat::Empty
-            | store::DatabaseFileFormat::Redb
-            | store::DatabaseFileFormat::Unknown => continue,
-        }
-        let Some(connection) = crate::legacy_sqlite::open_legacy_read_only(legacy_path)? else {
-            continue;
-        };
-        collect_legacy_active_locks(legacy_path, &connection, now, current_host, &mut check_pid, &mut active)?;
-        collect_legacy_pending_claims(legacy_path, &connection, now, current_host, &mut check_pid, &mut active)?;
-    }
-    Ok(active)
-}
-
-/// Collect live `active_locks` rows from a legacy `SQLite` database connection.
-#[cfg(feature = "legacy-sqlite-import")]
-fn collect_legacy_active_locks<F>(
-    legacy_path: &Path,
-    connection: &crate::legacy_sqlite::rusqlite::Connection,
-    now: i64,
-    current_host: &str,
-    check_pid: &mut F,
-    active: &mut Vec<ActiveLegacyWorker>,
-) -> Result<()>
-where
-    F: FnMut(u32) -> bool,
-{
-    if !crate::legacy_sqlite::table_exists(connection, "active_locks")? {
-        return Ok(());
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT canonical_path, owner_id, tool, pid, hostname, expires_at \
-             FROM active_locks",
-        )
-        .with_context(|| format!("Failed to inspect legacy active_locks in {}", legacy_path.display()))?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let canonical_path: String = row.get(0)?;
-        let owner_id: String = row.get(1)?;
-        let tool: String = row.get(2)?;
-        let pid_raw: i64 = row.get(3)?;
-        let hostname: String = row.get(4)?;
-        let expires_at: i64 = row.get(5)?;
-
-        if expires_at <= now {
-            continue;
-        }
-        let pid = u32::try_from(pid_raw).unwrap_or(0);
-        if hostname == current_host && !check_pid(pid) {
-            continue;
-        }
-        active.push(ActiveLegacyWorker {
-            database_path: legacy_path.to_path_buf(),
-            source_table: "active_locks",
-            path: canonical_path,
-            owner_id,
-            tool,
-            pid: Some(pid),
-            hostname: Some(hostname),
-        });
-    }
-    Ok(())
-}
-
-/// Collect live `pending_files` claims from a legacy `SQLite` database connection.
-#[cfg(feature = "legacy-sqlite-import")]
-fn collect_legacy_pending_claims<F>(
-    legacy_path: &Path,
-    connection: &crate::legacy_sqlite::rusqlite::Connection,
-    now: i64,
-    current_host: &str,
-    check_pid: &mut F,
-    active: &mut Vec<ActiveLegacyWorker>,
-) -> Result<()>
-where
-    F: FnMut(u32) -> bool,
-{
-    if !crate::legacy_sqlite::table_exists(connection, "pending_files")?
-        || !crate::legacy_sqlite::column_exists(connection, "pending_files", "claimed_by")?
-        || !crate::legacy_sqlite::column_exists(connection, "pending_files", "claimed_at")?
-    {
-        return Ok(());
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT full_path, claimed_by, claimed_at \
-             FROM pending_files \
-             WHERE claimed_by IS NOT NULL AND claimed_by != ''",
-        )
-        .with_context(|| {
-            format!(
-                "Failed to inspect legacy pending_files claims in {}",
-                legacy_path.display()
-            )
-        })?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let full_path: String = row.get(0)?;
-        let owner_id: String = row.get(1)?;
-        let claimed_at: Option<i64> = row.get(2)?;
-
-        let Some(timestamp) = claimed_at else {
-            continue;
-        };
-        if timestamp.saturating_add(DEFAULT_LOCK_TTL_SECS) <= now {
-            continue;
-        }
-
-        let (hostname, pid) = match parse_owner_host_and_pid(&owner_id) {
-            Some((host, parsed_pid)) => {
-                if host == current_host && !check_pid(parsed_pid) {
-                    continue;
-                }
-                (Some(host.to_string()), Some(parsed_pid))
-            }
-            None => (None, None),
-        };
-
-        active.push(ActiveLegacyWorker {
-            database_path: legacy_path.to_path_buf(),
-            source_table: "pending_files",
-            path: full_path,
-            owner_id,
-            tool: "vconvert".to_string(),
-            pid,
-            hostname,
-        });
-    }
-    Ok(())
-}
-
-/// Parse an owner identifier formatted as `hostname:pid:sequence` into `(hostname, pid)`.
-#[cfg(feature = "legacy-sqlite-import")]
-fn parse_owner_host_and_pid(owner_id: &str) -> Option<(&str, u32)> {
-    let (host_and_pid, seq) = owner_id.rsplit_once(':')?;
-    if seq.parse::<u64>().is_err() {
-        return None;
-    }
-    let (hostname, pid_text) = host_and_pid.rsplit_once(':')?;
-    if hostname.is_empty() {
-        return None;
-    }
-    let pid = pid_text.parse::<u32>().ok()?;
-    Some((hostname, pid))
 }
 
 /// Delete the specified locked paths owned by `owner_id`.
@@ -1809,221 +1543,6 @@ mod test_batch_locks {
     }
 }
 
-#[cfg(all(test, feature = "legacy-sqlite-import"))]
-mod test_quiescent_cutover {
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::legacy_sqlite::rusqlite::{Connection, params};
-
-    fn create_legacy_locks_db(path: &Path) -> Connection {
-        let connection = Connection::open(path).expect("open legacy sqlite db");
-        connection
-            .execute_batch(
-                r"
-                CREATE TABLE active_locks (
-                    canonical_path TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    tool TEXT NOT NULL,
-                    operation TEXT NOT NULL,
-                    pid INTEGER NOT NULL,
-                    hostname TEXT NOT NULL,
-                    started_at INTEGER NOT NULL,
-                    heartbeat_at INTEGER NOT NULL,
-                    expires_at INTEGER NOT NULL
-                );
-                ",
-            )
-            .expect("create active_locks table");
-        connection
-    }
-
-    #[test]
-    fn refuses_lock_store_open_when_legacy_sqlite_has_live_local_lock() {
-        let dir = TempDir::new().unwrap();
-        let legacy_path = dir.path().join("cli-tools.db");
-        let redb_path = dir.path().join("cli-tools.redb");
-        let now = unix_now_secs();
-        let pid = std::process::id();
-        let host = current_hostname();
-
-        let connection = create_legacy_locks_db(&legacy_path);
-        connection
-            .execute(
-                "INSERT INTO active_locks VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    "/videos/movie.mkv",
-                    format!("{host}:{pid}:1"),
-                    "vconvert",
-                    "convert",
-                    i64::from(pid),
-                    host,
-                    now,
-                    now,
-                    now + 120
-                ],
-            )
-            .unwrap();
-        drop(connection);
-
-        let error = ActiveLockStore::open_at(redb_path, "dirmove")
-            .expect_err("live legacy SQLite lock must block v15 lock store open");
-        assert!(
-            error.to_string().contains("legacy"),
-            "error should explain active legacy worker: {error:#}"
-        );
-    }
-
-    #[test]
-    fn distinguishes_live_local_live_remote_expired_and_dead_pid_legacy_locks() {
-        let dir = TempDir::new().unwrap();
-        let legacy_path = dir.path().join("cli-tools.db");
-        let now = 1_700_000_000_i64;
-        let current_host = "workstation";
-        let live_pid = 4242_u32;
-        let dead_pid = 9999_u32;
-
-        let connection = create_legacy_locks_db(&legacy_path);
-        for (path, owner, tool, pid, host, expires_at) in [
-            (
-                "/locks/live-local.mkv",
-                format!("{current_host}:{live_pid}:1"),
-                "vconvert",
-                live_pid,
-                current_host,
-                now + 60,
-            ),
-            (
-                "/locks/live-remote.mkv",
-                "other-host:1234:2".to_string(),
-                "dirmove",
-                1234,
-                "other-host",
-                now + 60,
-            ),
-            (
-                "/locks/expired.mkv",
-                format!("{current_host}:{live_pid}:3"),
-                "vres",
-                live_pid,
-                current_host,
-                now - 10,
-            ),
-            (
-                "/locks/dead-pid.mkv",
-                format!("{current_host}:{dead_pid}:4"),
-                "thumbs",
-                dead_pid,
-                current_host,
-                now + 60,
-            ),
-        ] {
-            connection
-                .execute(
-                    "INSERT INTO active_locks VALUES (?1, ?2, ?3, 'work', ?4, ?5, ?6, ?6, ?7)",
-                    params![path, owner, tool, i64::from(pid), host, now, expires_at],
-                )
-                .unwrap();
-        }
-        drop(connection);
-
-        let workers = find_active_legacy_workers_at(&[legacy_path], now, current_host, |pid| pid == live_pid).unwrap();
-        let mut paths: Vec<&str> = workers.iter().map(|worker| worker.path.as_str()).collect();
-        paths.sort_unstable();
-        assert_eq!(paths, ["/locks/live-local.mkv", "/locks/live-remote.mkv"]);
-    }
-
-    #[test]
-    fn distinguishes_live_local_live_remote_expired_dead_pid_and_custom_legacy_pending_claims() {
-        let dir = TempDir::new().unwrap();
-        let legacy_path = dir.path().join("cli-tools.db");
-        let now = 1_700_000_000_i64;
-        let current_host = "workstation";
-        let live_pid = 4242_u32;
-        let dead_pid = 9999_u32;
-
-        let connection = Connection::open(&legacy_path).unwrap();
-        connection
-            .execute_batch(
-                r"
-                CREATE TABLE pending_files (
-                    id INTEGER PRIMARY KEY,
-                    full_path TEXT NOT NULL UNIQUE,
-                    claimed_by TEXT,
-                    claimed_at INTEGER
-                );
-                ",
-            )
-            .unwrap();
-        for (path, owner, claimed_at) in [
-            (
-                "/claims/live-local.mkv",
-                format!("{current_host}:{live_pid}:5"),
-                now - 10,
-            ),
-            ("/claims/live-remote.mkv", "remote-box:77:1".to_string(), now - 10),
-            (
-                "/claims/expired.mkv",
-                format!("{current_host}:{live_pid}:6"),
-                now - DEFAULT_LOCK_TTL_SECS - 1,
-            ),
-            ("/claims/dead-pid.mkv", format!("{current_host}:{dead_pid}:7"), now - 10),
-            ("/claims/custom-owner.mkv", "worker-alpha".to_string(), now - 10),
-        ] {
-            connection
-                .execute(
-                    "INSERT INTO pending_files (full_path, claimed_by, claimed_at) VALUES (?1, ?2, ?3)",
-                    params![path, owner, claimed_at],
-                )
-                .unwrap();
-        }
-        drop(connection);
-
-        let workers = find_active_legacy_workers_at(&[legacy_path], now, current_host, |pid| pid == live_pid).unwrap();
-        let mut paths: Vec<&str> = workers.iter().map(|worker| worker.path.as_str()).collect();
-        paths.sort_unstable();
-        assert_eq!(
-            paths,
-            [
-                "/claims/custom-owner.mkv",
-                "/claims/live-local.mkv",
-                "/claims/live-remote.mkv",
-            ]
-        );
-    }
-
-    #[test]
-    fn allows_lock_store_open_when_legacy_sqlite_has_only_expired_or_dead_entries() {
-        let dir = TempDir::new().unwrap();
-        let legacy_path = dir.path().join("cli-tools.db");
-        let redb_path = dir.path().join("cli-tools.redb");
-        let now = unix_now_secs();
-        let host = current_hostname();
-
-        let connection = create_legacy_locks_db(&legacy_path);
-        connection
-            .execute(
-                "INSERT INTO active_locks VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    "/videos/stale.mkv",
-                    format!("{host}:99999999:1"),
-                    "vconvert",
-                    "convert",
-                    99_999_999_i64,
-                    host,
-                    now - 500,
-                    now - 500,
-                    now - 100
-                ],
-            )
-            .unwrap();
-        drop(connection);
-
-        let store = ActiveLockStore::open_at(redb_path, "dirmove").unwrap();
-        assert_eq!(store.tool, "dirmove");
-    }
-}
-
 #[cfg(test)]
 mod test_lease_timing_after_writer_wait {
     use std::sync::mpsc;
@@ -2134,26 +1653,6 @@ mod test_lease_timing_after_writer_wait {
 
         drop(batch);
         drop(guard_one);
-    }
-
-    #[test]
-    fn format_active_legacy_worker_includes_source_pid_host_and_details() {
-        let worker = ActiveLegacyWorker {
-            database_path: PathBuf::from("/tmp/cli-tools.db"),
-            source_table: "active_locks",
-            tool: "vconvert".to_string(),
-            path: "/media/movie.mkv".to_string(),
-            owner_id: "owner-42".to_string(),
-            pid: Some(4242),
-            hostname: Some("workstation".to_string()),
-        };
-        let formatted = format_active_legacy_worker(&worker);
-        assert!(formatted.contains("active_locks"));
-        assert!(formatted.contains("vconvert"));
-        assert!(formatted.contains("4242"));
-        assert!(formatted.contains("workstation"));
-        assert!(formatted.contains("/media/movie.mkv"));
-        assert!(formatted.contains("/tmp/cli-tools.db"));
     }
 }
 
