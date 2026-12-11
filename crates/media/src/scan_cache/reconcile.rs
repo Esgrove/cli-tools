@@ -472,18 +472,50 @@ fn remove_directory_pending_keys(table: &mut redb::Table<'_, &str, &[u8]>, direc
 }
 
 /// Rebase `path_str` from `old_dir` to `new_dir` when it lies beneath `old_dir` on a component boundary.
+///
+/// On Windows the rest of the key takes the backslashes of a `new_dir` that is written with them,
+/// which is the spelling tools look entries up with.
 fn rebase_directory_prefix(path_str: &str, old_dir: &str, new_dir: &str) -> Option<String> {
     let old_trimmed = old_dir.trim_end_matches(['/', '\\']);
     let new_trimmed = new_dir.trim_end_matches(['/', '\\']);
     if old_trimmed.is_empty() || old_trimmed == new_trimmed {
         return None;
     }
-    let rest = path_str.strip_prefix(old_trimmed)?;
-    if rest.starts_with('/') || rest.starts_with('\\') {
-        Some(format!("{new_trimmed}{rest}"))
-    } else {
-        None
+    let rest = strip_directory_prefix(path_str, old_trimmed)?;
+    if !(rest.starts_with('/') || rest.starts_with('\\')) {
+        return None;
     }
+    if cfg!(windows) && new_trimmed.contains('\\') {
+        Some(format!("{new_trimmed}{}", rest.replace('/', "\\")))
+    } else {
+        Some(format!("{new_trimmed}{rest}"))
+    }
+}
+
+/// Return the rest of `path_str` after `directory` when `path_str` starts with it.
+///
+/// On Windows both separators match each other and letters match without regard to case,
+/// since one directory reaches the cache in the spelling each tool run was given,
+/// such as `z:/Videos` and `Z:\Videos` on a network drive.
+/// On other platforms the text has to match exactly.
+fn strip_directory_prefix<'path>(path_str: &'path str, directory: &str) -> Option<&'path str> {
+    if !cfg!(windows) {
+        return path_str.strip_prefix(directory);
+    }
+    let mut path_characters = path_str.chars();
+    for expected in directory.chars() {
+        let actual = path_characters.next()?;
+        if !windows_path_characters_match(actual, expected) {
+            return None;
+        }
+    }
+    Some(path_characters.as_str())
+}
+
+/// Return whether two characters of a Windows path stand for the same thing.
+fn windows_path_characters_match(first: char, second: char) -> bool {
+    let is_separator = |character: char| character == '/' || character == '\\';
+    first == second || (is_separator(first) && is_separator(second)) || first.to_lowercase().eq(second.to_lowercase())
 }
 
 /// Return whether `path_str` equals `directory` or lies beneath it on a component boundary.
@@ -492,7 +524,139 @@ fn is_under_directory(path_str: &str, directory: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    path_str
-        .strip_prefix(trimmed)
+    strip_directory_prefix(path_str, trimmed)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+}
+
+#[cfg(test)]
+mod test_directory_prefixes {
+    use super::*;
+
+    #[test]
+    fn rebases_only_on_a_component_boundary() {
+        assert_eq!(
+            rebase_directory_prefix("/media/show/ep.mkv", "/media/show", "/media/other").as_deref(),
+            Some("/media/other/ep.mkv")
+        );
+        assert_eq!(
+            rebase_directory_prefix("/media/show/ep.mkv", "/media/show/", "/media/other/").as_deref(),
+            Some("/media/other/ep.mkv")
+        );
+        assert_eq!(
+            rebase_directory_prefix("/media/showcase/ep.mkv", "/media/show", "/media/other"),
+            None
+        );
+        assert_eq!(
+            rebase_directory_prefix("/media/show", "/media/show", "/media/other"),
+            None
+        );
+        assert_eq!(
+            rebase_directory_prefix("/media/show/ep.mkv", "/media/show", "/media/show"),
+            None
+        );
+        assert_eq!(rebase_directory_prefix("/media/show/ep.mkv", "", "/media/other"), None);
+    }
+
+    #[test]
+    fn a_path_is_under_itself_and_under_its_ancestors_only() {
+        assert!(is_under_directory("/media/show/ep.mkv", "/media/show"));
+        assert!(is_under_directory("/media/show", "/media/show/"));
+        assert!(!is_under_directory("/media/showcase/ep.mkv", "/media/show"));
+        assert!(!is_under_directory("/media", "/media/show"));
+        assert!(!is_under_directory("/media/show/ep.mkv", ""));
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_windows_directory_prefixes {
+    use super::super::CachedFileHash;
+    use super::*;
+
+    /// A cache whose hash table holds one entry per key in `keys`.
+    fn cache_with_keys(keys: &[&str]) -> ScanCache {
+        let hash = CachedFileHash {
+            size_bytes: 10,
+            modified_time_ns: 42,
+            blake3_hash: "abc123".to_string(),
+        };
+        let mut cache = ScanCache::open_in_memory().unwrap();
+        let entries: Vec<(&Path, &CachedFileHash)> = keys.iter().map(|key| (Path::new(key), &hash)).collect();
+        cache.batch_upsert_hashes(&entries).unwrap();
+        cache
+    }
+
+    /// The keys of the hash table in sorted order.
+    fn sorted_keys(cache: &ScanCache) -> Vec<String> {
+        let mut keys: Vec<String> = cache.get_all_hashes().unwrap().into_keys().collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn matches_a_directory_spelled_with_other_separators_and_letter_case() {
+        assert_eq!(
+            rebase_directory_prefix(r"z:/Videos\Show\ep.mkv", r"Z:\Videos\Show", r"Z:\Videos\Other").as_deref(),
+            Some(r"Z:\Videos\Other\ep.mkv")
+        );
+        assert_eq!(
+            rebase_directory_prefix("z:/videos/show/season 1/ep.mkv", r"Z:\Videos\Show", r"Z:\Videos\Other").as_deref(),
+            Some(r"Z:\Videos\Other\season 1\ep.mkv")
+        );
+        assert_eq!(
+            rebase_directory_prefix(r"Z:\Videos\ÄÄNI\ep.mkv", r"Z:\Videos\ääni", r"Z:\Videos\Other").as_deref(),
+            Some(r"Z:\Videos\Other\ep.mkv")
+        );
+        assert_eq!(
+            rebase_directory_prefix(r"z:/Videos\Showcase\ep.mkv", r"Z:\Videos\Show", r"Z:\Videos\Other"),
+            None
+        );
+        assert!(is_under_directory(r"z:/Videos\Show\ep.mkv", r"Z:\Videos\Show"));
+        assert!(is_under_directory("z:/videos/show", r"Z:\Videos\Show\"));
+        assert!(!is_under_directory(r"z:/Videos\Showcase\ep.mkv", r"Z:\Videos\Show"));
+    }
+
+    #[test]
+    fn a_directory_move_rebases_keys_spelled_with_other_separators_and_letter_case() {
+        let mut cache = cache_with_keys(&[
+            r"z:/Videos\Show\ep.mkv",
+            r"Z:\Videos\Show\Season 1\ep2.mkv",
+            r"Z:\Videos\Showcase\other.mkv",
+        ]);
+
+        cache
+            .reconcile_path_changes(&[PathChange::Moved {
+                from: PathBuf::from(r"Z:\Videos\Show"),
+                to: PathBuf::from(r"Z:\Videos\Renamed"),
+                is_directory: true,
+            }])
+            .unwrap();
+
+        assert_eq!(
+            sorted_keys(&cache),
+            [
+                r"Z:\Videos\Renamed\Season 1\ep2.mkv",
+                r"Z:\Videos\Renamed\ep.mkv",
+                r"Z:\Videos\Showcase\other.mkv",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_directory_removal_deletes_keys_spelled_with_other_separators_and_letter_case() {
+        let mut cache = cache_with_keys(&[
+            r"z:/Videos\Show\ep.mkv",
+            r"Z:\videos\show\Season 1\ep2.mkv",
+            r"Z:\Videos\Showcase\other.mkv",
+        ]);
+
+        cache
+            .reconcile_path_changes(&[PathChange::Removed {
+                path: PathBuf::from(r"Z:\Videos\Show"),
+                is_directory: true,
+            }])
+            .unwrap();
+
+        assert_eq!(sorted_keys(&cache), [r"Z:\Videos\Showcase\other.mkv"]);
+    }
 }
