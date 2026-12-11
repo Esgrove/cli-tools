@@ -165,6 +165,7 @@ cargo asm -p cli-tools-common --lib <symbol_filter>
 cargo bench
 
 # Run a specific benchmark suite
+cargo bench --bench change_batches
 cargo bench --bench clean
 cargo bench --bench date
 cargo bench --bench dir_move
@@ -224,6 +225,8 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/dupefind/benches/dupe_find.rs` - Stem normalization, duplicate grouping, regex matching,
   and the full matcher on 1000 and 10000 generated files
 - `crates/dots/benches/format.rs` - Dot-rename formatting pipeline
+- `crates/filefind-common/benches/change_batches.rs` - Applying 1000 generated creates, renames,
+  and deletes to a file-backed index of 100 000 entries with one commit per change and as one write batch
 - `crates/filefind-common/benches/database.rs` - Index inserts, searches, and duplicate grouping in memory,
   loading the in-memory index from the database, its subtree deletes, subtree rebases, and exact path lookups,
   and clean and incremental scan writes of 100 000 entries to a file-backed index

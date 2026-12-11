@@ -7,16 +7,21 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use redb::{Database as RedbDatabase, ReadableMultimapTable, ReadableTable, Table, WriteTransaction};
 
 use super::schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
-    PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, VOLUMES_TABLE, bump_index_revision_in_write,
-    fold_path_key, secondary_indexes_active_in_write, unique_stored_path_ignoring_case,
+    PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUMES_TABLE,
+    bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
+    system_time_to_unix, unique_stored_path_ignoring_case,
 };
-use super::{DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, record_committed_revision};
+use super::{
+    BatchInsertError, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, allocate_entry_id,
+    insert_files_until_error_in_tx, record_committed_revision,
+};
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
@@ -32,6 +37,14 @@ pub struct DatabaseWriteSession {
     secondary_indexes_active: bool,
     /// Whether any query-visible file or volume row changed in this transaction.
     mutated: Cell<bool>,
+}
+
+/// The outcome of [`DatabaseWriteSession::insert_files_until_error`].
+pub struct PartialInsert {
+    /// Number of entries inserted before the failure, or all of them without one.
+    pub(crate) inserted: usize,
+    /// The first failed insert, after which no further entry was inserted.
+    pub(crate) failure: Option<BatchInsertError>,
 }
 
 impl DatabaseWriteSession {
@@ -73,6 +86,29 @@ impl DatabaseWriteSession {
             record_committed_revision(self.database_instance_id, revision);
         }
         Ok(())
+    }
+
+    /// Commit the session when any query-visible row changed, and discard the transaction otherwise.
+    ///
+    /// Returns the durable index revision the commit advanced to, or `None` when nothing was committed.
+    /// A discarded transaction costs no fsync,
+    /// so this suits sessions whose every write is a query-visible file or volume change.
+    ///
+    /// # Errors
+    /// Returns an error if committing or discarding the `redb` transaction fails.
+    pub(crate) fn commit_if_mutated(self) -> Result<Option<u64>> {
+        if !self.mutated.get() {
+            self.transaction
+                .abort()
+                .context("Failed to discard unchanged index write transaction")?;
+            return Ok(None);
+        }
+        let revision = bump_index_revision_in_write(&self.transaction)?;
+        self.transaction
+            .commit()
+            .context("Failed to commit index write transaction")?;
+        record_committed_revision(self.database_instance_id, revision);
+        Ok(Some(revision))
     }
 
     /// Return the indexed volumes cached by this session.
@@ -209,6 +245,201 @@ impl DatabaseWriteSession {
     pub(crate) fn has_entries_under_path(&self, path: &str) -> Result<bool> {
         let files_table = self.transaction.open_table(FILES_TABLE)?;
         has_subtree_entries(&files_table, path)
+    }
+
+    /// Find an indexed path by volume and MFT reference inside the current transaction.
+    ///
+    /// Reads the MFT index, and scans the files table only while the secondary indexes are dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the MFT index or the files table cannot be read.
+    pub(crate) fn get_path_by_mft_reference(&self, volume_id: i64, reference: u64) -> Result<Option<String>> {
+        if self.secondary_indexes_active {
+            let mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            let Some(first) = mft_table.get((volume_id, reference))?.next() else {
+                return Ok(None);
+            };
+            return Ok(Some(first?.value().to_string()));
+        }
+
+        let files_table = self.transaction.open_table(FILES_TABLE)?;
+        for row in files_table.iter()? {
+            let (path_guard, file_guard) = row?;
+            let stored = file_guard.value();
+            if stored.volume_id == volume_id && stored.mft_reference == Some(reference) {
+                return Ok(Some(path_guard.value().to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Insert or replace the entry stored at `file.full_path`, returning its entry identifier.
+    ///
+    /// A replaced entry keeps its identifier, and a new one takes the next free identifier.
+    ///
+    /// # Errors
+    /// Returns an error if `file.volume_id` does not exist or a table cannot be updated.
+    pub(crate) fn insert_file(&self, file: &FileEntry) -> Result<i64> {
+        if !self.volumes.iter().any(|volume| volume.id == Some(file.volume_id)) {
+            anyhow::bail!(
+                "FOREIGN KEY constraint failed: volume {} does not exist",
+                file.volume_id
+            );
+        }
+
+        let mut next_file_id = self.read_meta(META_NEXT_FILE_ID, 1)?;
+        let previous = self.get_stored_file(&file.full_path)?;
+        let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
+        {
+            let mut files_table = self.transaction.open_table(FILES_TABLE)?;
+            files_table.insert(file.full_path.as_str(), StoredFile::from_entry(entry_id, file))?;
+        }
+
+        if self.secondary_indexes_active {
+            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            if let Some(old_entry) = previous
+                && let Some(old_reference) = old_entry.mft_reference
+                && (old_entry.volume_id != file.volume_id || old_entry.mft_reference != file.mft_reference)
+            {
+                mft_table.remove((old_entry.volume_id, old_reference), file.full_path.as_str())?;
+            }
+            if let Some(new_reference) = file.mft_reference {
+                mft_table.insert((file.volume_id, new_reference), file.full_path.as_str())?;
+            }
+            drop(mft_table);
+            let mut folded_table = self.transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+            folded_table.insert(fold_path_key(&file.full_path).as_ref(), file.full_path.as_str())?;
+        }
+
+        self.write_meta(META_NEXT_FILE_ID, next_file_id)?;
+        self.mutated.set(true);
+        Ok(entry_id)
+    }
+
+    /// Insert `files` one at a time, stopping at the first failed insert.
+    ///
+    /// The entries inserted before a failure stay in the transaction, as with a series of [`Self::insert_file`] calls,
+    /// and the entries after it are not inserted.
+    pub(crate) fn insert_files_until_error(&self, files: &[FileEntry]) -> PartialInsert {
+        if files.is_empty() {
+            return PartialInsert {
+                inserted: 0,
+                failure: None,
+            };
+        }
+        let valid_volumes: HashSet<i64> = self.volumes.iter().filter_map(|volume| volume.id).collect();
+        match insert_files_until_error_in_tx(&self.transaction, files, &valid_volumes, self.secondary_indexes_active) {
+            Ok((inserted, failure)) => {
+                if inserted > 0 {
+                    self.mutated.set(true);
+                }
+                PartialInsert { inserted, failure }
+            }
+            Err(error) => PartialInsert {
+                inserted: 0,
+                failure: Some(error),
+            },
+        }
+    }
+
+    /// Delete the entries of `volume_id` stored under any of `mft_references`, returning the number of deleted rows.
+    ///
+    /// Reads the MFT index, and scans the files table only while the secondary indexes are dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the files table or a secondary index table cannot be updated.
+    pub(crate) fn delete_files_by_mft_references(&self, volume_id: i64, mft_references: &[u64]) -> Result<usize> {
+        if mft_references.is_empty() {
+            return Ok(0);
+        }
+
+        let mut to_delete: Vec<(String, u64)> = Vec::new();
+        if self.secondary_indexes_active {
+            let mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            let mut seen = HashSet::new();
+            for &reference in mft_references {
+                for value in mft_table.get((volume_id, reference))? {
+                    let full_path = value?.value().to_string();
+                    if seen.insert(full_path.clone()) {
+                        to_delete.push((full_path, reference));
+                    }
+                }
+            }
+        } else {
+            let target_references: HashSet<u64> = mft_references.iter().copied().collect();
+            let files_table = self.transaction.open_table(FILES_TABLE)?;
+            for row in files_table.iter()? {
+                let (path_guard, file_guard) = row?;
+                let stored = file_guard.value();
+                if stored.volume_id == volume_id
+                    && let Some(reference) = stored.mft_reference
+                    && target_references.contains(&reference)
+                {
+                    to_delete.push((path_guard.value().to_string(), reference));
+                }
+            }
+        }
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        {
+            let mut files_table = self.transaction.open_table(FILES_TABLE)?;
+            for (full_path, _) in &to_delete {
+                let _ = files_table.remove(full_path.as_str())?;
+            }
+        }
+        if self.secondary_indexes_active {
+            let mut mft_table = self.transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
+            for (full_path, reference) in &to_delete {
+                mft_table.remove((volume_id, *reference), full_path.as_str())?;
+            }
+            drop(mft_table);
+            remove_folded_paths(
+                &self.transaction,
+                to_delete.iter().map(|(full_path, _)| full_path.as_str()),
+            )?;
+        }
+        self.mutated.set(true);
+        Ok(to_delete.len())
+    }
+
+    /// Update the last USN value and scan time of the volumes mounted at `drive_letter`.
+    ///
+    /// Returns whether at least one matching volume row was updated.
+    ///
+    /// # Errors
+    /// Returns an error if the volumes table cannot be updated.
+    pub(crate) fn update_volume_usn_by_drive(&mut self, drive_letter: char, usn: i64) -> Result<bool> {
+        let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
+        let mount_point_with_slash = format!("{mount_point}\\");
+        let now = SystemTime::now();
+        let now_unix = system_time_to_unix(now);
+
+        let mut volumes_table = self.transaction.open_table(VOLUMES_TABLE)?;
+        let mut matching: Vec<(i64, StoredVolume)> = Vec::new();
+        for row in volumes_table.iter()? {
+            let (id_guard, volume_guard) = row?;
+            let stored = volume_guard.value();
+            if stored.mount_point == mount_point || stored.mount_point == mount_point_with_slash {
+                matching.push((id_guard.value(), stored));
+            }
+        }
+        if matching.is_empty() {
+            return Ok(false);
+        }
+        for (volume_id, mut stored) in matching {
+            stored.last_usn = Some(usn);
+            stored.last_scan_time = Some(now_unix);
+            volumes_table.insert(volume_id, stored)?;
+            if let Some(cached) = self.volumes.iter_mut().find(|volume| volume.id == Some(volume_id)) {
+                cached.last_usn = Some(usn);
+                cached.last_scan_time = Some(now);
+            }
+        }
+        drop(volumes_table);
+        self.mutated.set(true);
+        Ok(true)
     }
 
     /// Delete the entry stored at exact `path`, returning whether a row was removed.

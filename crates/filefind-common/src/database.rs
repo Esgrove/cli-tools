@@ -19,9 +19,11 @@ use crate::types::{FileEntry, IndexedVolume, VolumeType};
 pub(crate) mod duplicates;
 pub(crate) mod schema;
 pub(crate) mod search;
+mod write_batch;
 mod write_scope;
 
 pub use schema::{DEFAULT_DATABASE_FILENAME, INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION};
+pub use write_batch::{CommittedIndexBatch, IndexWriteBatch};
 pub(crate) use write_scope::DatabaseWriteSession;
 
 #[cfg(test)]
@@ -416,54 +418,9 @@ impl Database {
     /// # Errors
     /// Returns an error if `file.volume_id` does not exist or the database operation fails.
     pub fn insert_file(&self, file: &FileEntry) -> Result<i64> {
-        let write_transaction = self
-            .database
-            .begin_write()
-            .context("Failed to begin file insert transaction")?;
-        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
-        let assigned_id = {
-            let volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
-            if volumes_table.get(file.volume_id)?.is_none() {
-                anyhow::bail!(
-                    "FOREIGN KEY constraint failed: volume {} does not exist",
-                    file.volume_id
-                );
-            }
-            drop(volumes_table);
-
-            let mut meta_table = write_transaction.open_table(META_TABLE)?;
-            let mut next_file_id = meta_table.get(META_NEXT_FILE_ID)?.map_or(1, |guard| guard.value());
-            let mut files_table = write_transaction.open_table(FILES_TABLE)?;
-
-            let previous = files_table.get(file.full_path.as_str())?.map(|guard| guard.value());
-            let entry_id = allocate_entry_id(previous.as_ref(), &mut next_file_id);
-
-            let stored = StoredFile::from_entry(entry_id, file);
-            files_table.insert(file.full_path.as_str(), stored)?;
-            drop(files_table);
-
-            if secondary_active {
-                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-                if let Some(old_entry) = previous
-                    && let Some(old_ref) = old_entry.mft_reference
-                    && (old_entry.volume_id != file.volume_id || old_entry.mft_reference != file.mft_reference)
-                {
-                    mft_table.remove((old_entry.volume_id, old_ref), file.full_path.as_str())?;
-                }
-                if let Some(new_ref) = file.mft_reference {
-                    mft_table.insert((file.volume_id, new_ref), file.full_path.as_str())?;
-                }
-                drop(mft_table);
-                let mut folded_table = write_transaction.open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
-                folded_table.insert(fold_path_key(&file.full_path).as_ref(), file.full_path.as_str())?;
-            }
-
-            meta_table.insert(META_NEXT_FILE_ID, next_file_id)?;
-            entry_id
-        };
-        let revision = bump_index_revision_in_write(&write_transaction)?;
-        write_transaction.commit().context("Failed to commit file insert")?;
-        record_committed_revision(self.instance_id, revision);
+        let session = self.begin_write_session()?;
+        let assigned_id = session.insert_file(file)?;
+        session.commit()?;
         Ok(assigned_id)
     }
 
@@ -975,71 +932,9 @@ impl Database {
             return Ok(0);
         }
 
-        let write_transaction = self
-            .database
-            .begin_write()
-            .context("Failed to begin MFT delete transaction")?;
-        let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
-        let mut to_delete: Vec<(String, u64)> = Vec::new();
-
-        if secondary_active {
-            let mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-            let mut seen = HashSet::new();
-            for &reference in mft_references {
-                for value in mft_table.get((volume_id, reference))? {
-                    let full_path = value?.value().to_string();
-                    if seen.insert(full_path.clone()) {
-                        to_delete.push((full_path, reference));
-                    }
-                }
-            }
-        } else {
-            let target_refs: HashSet<u64> = mft_references.iter().copied().collect();
-            let files_table = write_transaction.open_table(FILES_TABLE)?;
-            for row in files_table.iter()? {
-                let (path_guard, file_guard) = row?;
-                let stored = file_guard.value();
-                if stored.volume_id == volume_id
-                    && let Some(reference) = stored.mft_reference
-                    && target_refs.contains(&reference)
-                {
-                    to_delete.push((path_guard.value().to_string(), reference));
-                }
-            }
-        }
-
-        let total_deleted = to_delete.len();
-        if total_deleted > 0 {
-            {
-                let mut files_table = write_transaction.open_table(FILES_TABLE)?;
-                for (full_path, _) in &to_delete {
-                    let _ = files_table.remove(full_path.as_str())?;
-                }
-            }
-            if secondary_active {
-                let mut mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-                for (full_path, reference) in &to_delete {
-                    mft_table.remove((volume_id, *reference), full_path.as_str())?;
-                }
-                drop(mft_table);
-                remove_folded_paths(
-                    &write_transaction,
-                    to_delete.iter().map(|(full_path, _)| full_path.as_str()),
-                )?;
-            }
-        }
-
-        let committed_revision = if total_deleted > 0 {
-            Some(bump_index_revision_in_write(&write_transaction)?)
-        } else {
-            None
-        };
-        write_transaction
-            .commit()
-            .context("Failed to commit MFT delete transaction")?;
-        if let Some(revision) = committed_revision {
-            record_committed_revision(self.instance_id, revision);
-        }
+        let session = self.begin_write_session()?;
+        let total_deleted = session.delete_files_by_mft_references(volume_id, mft_references)?;
+        session.commit()?;
 
         if total_deleted > 0 {
             debug!(
@@ -1276,43 +1171,9 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn update_volume_usn_by_drive(&self, drive_letter: char, usn: i64) -> Result<bool> {
-        let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
-        let mount_point_with_slash = format!("{mount_point}\\");
-        let now_unix = system_time_to_unix(SystemTime::now());
-
-        let write_transaction = self
-            .database
-            .begin_write()
-            .context("Failed to begin drive USN update")?;
-        let updated = {
-            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
-            let mut matching: Vec<(i64, StoredVolume)> = Vec::new();
-            for row in volumes_table.iter()? {
-                let (id_guard, vol_guard) = row?;
-                let stored = vol_guard.value();
-                if stored.mount_point == mount_point || stored.mount_point == mount_point_with_slash {
-                    matching.push((id_guard.value(), stored));
-                }
-            }
-            let any_matched = !matching.is_empty();
-            for (id, mut stored) in matching {
-                stored.last_usn = Some(usn);
-                stored.last_scan_time = Some(now_unix);
-                volumes_table.insert(id, stored)?;
-            }
-            any_matched
-        };
-        let committed_revision = if updated {
-            Some(bump_index_revision_in_write(&write_transaction)?)
-        } else {
-            None
-        };
-        write_transaction
-            .commit()
-            .context("Failed to commit drive USN update")?;
-        if let Some(revision) = committed_revision {
-            record_committed_revision(self.instance_id, revision);
-        }
+        let mut session = self.begin_write_session()?;
+        let updated = session.update_volume_usn_by_drive(drive_letter, usn)?;
+        session.commit()?;
         Ok(updated)
     }
 
@@ -1453,6 +1314,17 @@ impl Database {
         let updated = session.reconcile_identical_file(old_path, new_path, new_name)?;
         session.commit()?;
         Ok(updated)
+    }
+
+    /// Begin a write batch that applies many index changes in one transaction.
+    ///
+    /// The batch holds the one write transaction of the database until it is committed or dropped,
+    /// so every other writer, in this process or another, waits for it.
+    ///
+    /// # Errors
+    /// Returns an error if the write transaction cannot be opened.
+    pub fn begin_write_batch(&self) -> Result<IndexWriteBatch> {
+        IndexWriteBatch::begin(self)
     }
 
     /// Begin a scoped write session for batching multiple mutations in one transaction.

@@ -57,6 +57,10 @@ criterion = { workspace = true }
 tempfile = { workspace = true }
 
 [[bench]]
+name = "change_batches"
+harness = false
+
+[[bench]]
 name = "database"
 harness = false
 
