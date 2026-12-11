@@ -121,8 +121,6 @@ enum DatabaseAction {
     },
     /// Clear all directory names from the database
     Clear,
-    /// Migrate legacy SQLite directory names into cli-tools.redb
-    Migrate,
 }
 
 /// Subcommands for dirmove.
@@ -153,7 +151,6 @@ fn main() -> anyhow::Result<()> {
             Some(DatabaseAction::Add { name }) => database::add_entry(name),
             Some(DatabaseAction::Remove { name }) => database::remove_entry(name),
             Some(DatabaseAction::Clear) => database::clear_entries(),
-            Some(DatabaseAction::Migrate) => database::migrate_entries(),
         },
         None => DirMove::try_from_args(args)?.run(),
     }
