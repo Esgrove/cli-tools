@@ -70,6 +70,8 @@ The other filefind crates have their own `AGENTS.md`:
 - Volume serial numbers identify drives, so a reconnected drive keeps its entries.
 - The schema version is recorded in `schema_versions` through `cli_tools_db::store`.
   Bump `INDEX_SCHEMA_VERSION` and add a migration step for every schema change.
+- `delete_volume()` removes a volume, its serial mapping, and all of its entries in one transaction.
+  `filefindd remove` uses it for a volume that should not be indexed, such as a folder scanned by mistake.
 - `update_file_path()` updates a file's stored path after a move and clears its MFT reference.
 - `reconcile_moved_file()` moves a file entry and stores the file reference it has at its new path.
   The daemon passes the reference of the journal record,
