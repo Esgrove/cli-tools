@@ -875,8 +875,12 @@ mod test_move_helpers {
 mod test_move_files {
     #[cfg(unix)]
     use std::ffi::OsStr;
+    #[cfg(windows)]
+    use std::ffi::OsString;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
 
     use super::test_observer::EventRecorder;
     use super::*;
@@ -1103,6 +1107,53 @@ mod test_move_files {
         if fs::write(&first, "first").is_err() {
             return Ok(());
         }
+        fs::write(&second, "second")?;
+
+        let report = move_files_to_target_dir(&output, &[first.clone(), second.clone()], true, &mut ())?;
+
+        assert_eq!(report.moved_files, vec![first]);
+        assert_eq!(report.skipped_files, vec![second.clone()]);
+        assert_eq!(fs::read_to_string(output.join("Show.E01.mkv"))?, "first");
+        assert_eq!(fs::read_to_string(&second)?, "second");
+        Ok(())
+    }
+
+    /// A file name holding an unpaired surrogate, which NTFS stores but UTF-8 cannot represent.
+    #[cfg(windows)]
+    fn name_with_unpaired_surrogate(surrogate: u16) -> OsString {
+        let mut units: Vec<u16> = "Show.E01".encode_utf16().collect();
+        units.push(surrogate);
+        units.extend(".mkv".encode_utf16());
+        OsString::from_wide(&units)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_name_with_an_unpaired_surrogate_is_sanitized() -> anyhow::Result<()> {
+        let temp_directory = tempfile::TempDir::new()?;
+        let input = temp_directory.path().join("input");
+        let output = temp_directory.path().join("output");
+        fs::create_dir(&input)?;
+        let source = input.join(name_with_unpaired_surrogate(0xD800));
+        fs::write(&source, "episode")?;
+
+        let report = move_files_to_target_dir(&output, std::slice::from_ref(&source), false, &mut ())?;
+
+        assert_eq!(report.moved_files, vec![source]);
+        assert_eq!(fs::read_to_string(output.join("Show.E01.mkv"))?, "episode");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_with_unpaired_surrogates_that_sanitize_alike_never_overwrite_each_other() -> anyhow::Result<()> {
+        let temp_directory = tempfile::TempDir::new()?;
+        let input = temp_directory.path().join("input");
+        let output = temp_directory.path().join("output");
+        fs::create_dir(&input)?;
+        let first = input.join(name_with_unpaired_surrogate(0xD800));
+        let second = input.join(name_with_unpaired_surrogate(0xD801));
+        fs::write(&first, "first")?;
         fs::write(&second, "second")?;
 
         let report = move_files_to_target_dir(&output, &[first.clone(), second.clone()], true, &mut ())?;
