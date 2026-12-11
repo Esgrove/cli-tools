@@ -329,7 +329,7 @@ fn unix_daemon_full_lifecycle_watches_two_roots_and_reconciles_across_restart() 
             let old_gone = db.get_file_by_path(&expected_old_pack).ok().flatten().is_none();
             live_ok && beta_ok && clip_ok && old_gone
         }),
-        "watcher did not reconcile live create, modify, and directory rename into SQLite"
+        "watcher did not reconcile live create, modify, and directory rename into the index"
     );
     assert!(
         sandbox
@@ -532,7 +532,7 @@ fn seed_offline_root_row(database_path: &Path, missing_root: &Path) -> String {
 }
 
 /// Create `missing_root`, verify the retry scan indexes it and registers a watch,
-/// and verify subsequent live creates under it reach SQLite.
+/// and verify subsequent live creates under it reach the index.
 fn verify_restored_root_recovery(missing_root: &Path, database_path: &Path, client: &IpcClient) {
     fs::create_dir_all(missing_root).expect("create restored root");
     let recovered_file = missing_root.join("recovered.txt");

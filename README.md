@@ -380,7 +380,6 @@ Commands:
   detect      Detect available drives and their types
   reset       Delete the database and start fresh
   prune       Remove database entries for files/directories that no longer exist
-  migrate     Migrate a legacy SQLite index into filefind.redb without scanning or starting the daemon
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)
 

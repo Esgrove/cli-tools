@@ -16,8 +16,7 @@ The other filefind crates have their own `AGENTS.md`:
   (`daemon`, `cli`, and `web` sections, with `clap` and `logging` adapters as optional Cargo features)
 - `database.rs` - `redb` index database operations
 - `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem
-- `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`,
-  with optional one-time read-only legacy `filefind.db` import
+- `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`
 - `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning,
   keeping only the best `limit` matches of a name ordered search while it scans
 - `memory_index.rs` - Compact arena-backed in-memory index with monotonic generation tracking
@@ -46,12 +45,7 @@ The other filefind crates have their own `AGENTS.md`:
 
 - `redb` (`ConcurrencyMode::MultiWriter`) stores the persistent index,
   by default in `filefind/filefind.redb` under the local data directory.
-  On first creation with the default `legacy-sqlite-import` feature enabled,
-  an existing sibling `filefind.db` (or a `FILEFIND_DB` / `database_path` override pointing at valid `SQLite`)
-  is imported once in read-only mode into `filefind.redb` and left untouched as a backup.
-  Run `filefindd migrate` after stopping v14 `filefindd` to migrate without scanning or starting the daemon.
-  Pre-migration external tool changes stage durably in `pending_path_changes` without marking the index migrated,
-  and `filefindd reset` preserves an initialized empty state without deleting legacy `SQLite` backups.
+  `filefindd reset` deletes the database file.
 - Every query-visible file or volume transaction advances a durable `index_revision` in metadata,
   so `MemoryIndex` snapshots and generation-keyed analytics stay aligned with persisted `redb` commits.
 - Files are keyed by their full path in a B+tree (`files`),

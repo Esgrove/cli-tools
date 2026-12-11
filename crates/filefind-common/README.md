@@ -22,10 +22,8 @@ This crate provides common functionality used by all filefind crates and by sibl
 
 ## Cargo features
 
-`legacy-sqlite-import` is enabled by default for one-time read-only migration of existing `filefind.db` files.
-All other optional adapters are off by default so index-only consumers avoid extra dependencies:
+All optional adapters are off by default so index-only consumers avoid extra dependencies:
 
-- `legacy-sqlite-import` (default): Enables one-time read-only import from a sibling legacy `filefind.db`
 - `clap`: Derives `clap::ValueEnum` on `HyperlinkMode` and `LogLevel`
 - `ipc`: Enables `postcard` serialization and the daemon IPC protocol and client
 - `logging`: Enables `tracing_subscriber::filter::LevelFilter` conversions on `LogLevel`
