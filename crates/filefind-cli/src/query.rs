@@ -151,7 +151,12 @@ impl QueryBackend<'_> {
     ///
     /// # Errors
     /// Returns an error if the daemon rejects the request or the fallback database cannot be opened or read.
-    pub fn find_duplicates<F>(&self, drives: &[String], on_progress: F) -> Result<Vec<(String, Vec<FileEntry>)>>
+    pub fn find_duplicates<F>(
+        &self,
+        drives: &[String],
+        options: &DuplicateOptions,
+        on_progress: F,
+    ) -> Result<Vec<(String, Vec<FileEntry>)>>
     where
         F: FnMut(u64, u64),
     {
@@ -159,7 +164,7 @@ impl QueryBackend<'_> {
             let query = DuplicatesQuery {
                 drives: drives.to_vec(),
                 limit: None,
-                options: DuplicateOptions::default(),
+                options: *options,
             };
             match client.send_command(DaemonCommand::FindDuplicates(query)) {
                 Ok(DaemonResponse::DuplicateGroups(groups)) => {
@@ -172,7 +177,7 @@ impl QueryBackend<'_> {
 
         let all_groups = self
             .open_direct_database()?
-            .find_duplicates_with_progress(on_progress)?;
+            .find_duplicates_with_options(options, on_progress)?;
         if drives.is_empty() {
             return Ok(all_groups);
         }
@@ -411,7 +416,9 @@ mod test_query_backend_fallback {
         assert_eq!(volumes.len(), 1);
         assert_eq!(volume_stats.get(&volume_id).unwrap().file_count, 2);
 
-        let duplicates = backend.find_duplicates(&[], |_, _| {}).unwrap();
+        let duplicates = backend
+            .find_duplicates(&[], &DuplicateOptions::default(), |_, _| {})
+            .unwrap();
         assert_eq!(duplicates.len(), 1);
         assert_eq!(duplicates[0].0, "report");
     }
@@ -539,7 +546,9 @@ mod test_query_backend_ipc {
         assert_eq!(volumes.len(), 1);
         assert_eq!(volume_stats.get(&7).unwrap().file_count, 3);
 
-        let duplicates = backend.find_duplicates(&[], |_, _| {}).unwrap();
+        let duplicates = backend
+            .find_duplicates(&[], &DuplicateOptions::default(), |_, _| {})
+            .unwrap();
         assert_eq!(duplicates.len(), 1);
         assert_eq!(duplicates[0].0, "invoice");
         assert_eq!(duplicates[0].1.len(), 2);
@@ -655,7 +664,9 @@ mod test_query_backend_named_pipe {
         assert_eq!(volumes.len(), 1);
         assert_eq!(volume_stats.get(&7).unwrap().file_count, 3);
 
-        let duplicates = backend.find_duplicates(&[], |_, _| {}).unwrap();
+        let duplicates = backend
+            .find_duplicates(&[], &DuplicateOptions::default(), |_, _| {})
+            .unwrap();
         assert_eq!(duplicates.len(), 1);
         assert_eq!(duplicates[0].0, "invoice");
         assert_eq!(duplicates[0].1.len(), 2);

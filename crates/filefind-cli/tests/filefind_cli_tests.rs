@@ -236,6 +236,104 @@ fn search_applies_queued_index_changes_first() {
     assert_eq!(index_queue::pending_count(&database).unwrap(), 0);
 }
 
+/// Index files with the given relative paths and contents under one volume, writing them to disk.
+fn index_written_files(harness: &CliHarness, files: &[(&str, &[u8])]) -> Vec<PathBuf> {
+    let mut database = harness.open_database();
+    let indexed = harness.root.join("indexed");
+    fs::create_dir_all(&indexed).expect("create indexed dir");
+    let volume_id = database
+        .upsert_volume(&IndexedVolume::new(
+            "DUPE-VOL".into(),
+            indexed.to_string_lossy().into_owned(),
+            VolumeType::Local,
+        ))
+        .expect("upsert volume");
+    let mut paths = Vec::new();
+    let mut entries = Vec::new();
+    for (relative, contents) in files {
+        let path = indexed.join(relative);
+        fs::create_dir_all(path.parent().expect("file has a parent")).expect("create parent dir");
+        fs::write(&path, contents).expect("write file");
+        entries.push(indexed_file(volume_id, &path, contents.len() as u64));
+        paths.push(path);
+    }
+    database.insert_files_batch(&entries).expect("insert files");
+    paths
+}
+
+#[test]
+fn duplicates_match_normalized_names() {
+    let harness = CliHarness::new();
+    index_written_files(
+        &harness,
+        &[
+            ("a/Movie.2160p.x265.mkv", b"one"),
+            ("b/Movie.1080p.mp4", b"two!"),
+            ("c/Other.mkv", b"three"),
+        ],
+    );
+
+    let stem = harness.run(&["duplicates"]);
+    assert!(stem.status.success(), "{stem:?}");
+    assert_eq!(stdout_text(&stem), "");
+
+    let normalized = harness.run(&["duplicates", "-m", "normalized"]);
+    assert!(normalized.status.success(), "{normalized:?}");
+    let text = stdout_text(&normalized);
+    assert!(text.starts_with("movie (2)"), "{text}");
+    assert!(!text.contains("Other.mkv"), "{text}");
+}
+
+#[test]
+fn duplicates_match_size_with_a_minimum() {
+    let harness = CliHarness::new();
+    index_written_files(
+        &harness,
+        &[
+            ("small_a.bin", b"ab"),
+            ("small_b.bin", b"cd"),
+            ("large_a.bin", b"0123456789"),
+            ("large_b.dat", b"9876543210"),
+        ],
+    );
+
+    let all_sizes = harness.run(&["duplicates", "-m", "size"]);
+    assert!(all_sizes.status.success(), "{all_sizes:?}");
+    assert_eq!(stdout_text(&all_sizes).matches("(2)").count(), 2);
+
+    let large_only = harness.run(&["duplicates", "-m", "size", "-z", "5"]);
+    assert!(large_only.status.success(), "{large_only:?}");
+    let text = stdout_text(&large_only);
+    assert_eq!(text.matches("(2)").count(), 1, "{text}");
+    assert!(text.contains("large_a.bin") && text.contains("large_b.dat"), "{text}");
+}
+
+#[test]
+fn duplicates_hash_keeps_only_identical_contents() {
+    let harness = CliHarness::new();
+    let paths = index_written_files(
+        &harness,
+        &[
+            ("one/first.bin", b"same contents"),
+            ("two/renamed copy.bin", b"same contents"),
+            ("three/same size.bin", b"diff contents"),
+        ],
+    );
+
+    let output = harness.run(&["duplicates", "-H"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout_text(&output);
+    assert!(text.starts_with("identical, "), "{text}");
+    assert!(text.contains(&*paths[0].to_string_lossy()), "{text}");
+    assert!(text.contains(&*paths[1].to_string_lossy()), "{text}");
+    assert!(!text.contains(&*paths[2].to_string_lossy()), "{text}");
+    assert!(
+        harness.tools_db_path.exists(),
+        "hashes are cached in the isolated cli-tools database"
+    );
+}
+
 #[test]
 fn literal_underscore_search_does_not_act_as_wildcard() {
     let harness = CliHarness::new();

@@ -281,7 +281,7 @@ Usage: filefind [OPTIONS] [PATTERNS]... [COMMAND]
 Commands:
   stats       Show index statistics
   volumes     List all indexed volumes
-  duplicates  Find duplicate files (same name ignoring extension, case-insensitive)
+  duplicates  Find duplicate files (same name ignoring extension and case by default)
   web         Launch the local web dashboard
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)

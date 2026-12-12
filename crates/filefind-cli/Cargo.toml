@@ -17,6 +17,8 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true, features = ["completion"] }
 cli-tools-db = { workspace = true }
+cli-tools-dupefind = { workspace = true, default-features = false, features = ["scan-cache"] }
+cli-tools-media = { workspace = true, features = ["scan-cache"] }
 cli-tools-version = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }

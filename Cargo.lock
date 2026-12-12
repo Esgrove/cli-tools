@@ -1696,6 +1696,8 @@ dependencies = [
  "clap_complete",
  "cli-tools-common",
  "cli-tools-db",
+ "cli-tools-dupefind",
+ "cli-tools-media",
  "cli-tools-version",
  "colored",
  "ctrlc",

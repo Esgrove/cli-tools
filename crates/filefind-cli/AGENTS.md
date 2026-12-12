@@ -9,6 +9,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - `main.rs` - CLI entry point and subcommand dispatch
 - `cli.rs` - Search execution, result display, and move dispatch
 - `config.rs` - CLI configuration merging the user config with the CLI arguments
+- `content_hash.rs` - BLAKE3 content confirmation of same-size duplicates for `duplicates --hash`,
+  through the dupefind library and its shared hash cache
 - `hyperlink.rs` - OSC 8 terminal hyperlinks for result paths
 - `mover.rs` - Move planning, progress, database reconciliation, and abort handling
 - `mover/transfer.rs` - File system rename, copy, and verification
@@ -29,9 +31,17 @@ and the root `AGENTS.md` for the general workspace rules.
 - **Exact matching**: `-e` disables pattern expansion.
 - **Duplicates**: `filefind duplicates` finds files sharing the same case-insensitive stem,
   the file name without its extension, and shows them as groups.
+  `--match normalized` (`-m`) drops resolution and codec tags with dupefind's `normalize_stem`,
+  and `--match size` groups files of equal size.
+  `--min-size` (`-z`) leaves out smaller files.
   It scans the indexed files in two linear passes with an `indicatif` progress bar.
-  The first pass counts stems, and the second collects the duplicate groups.
+  The first pass counts keys, and the second collects the duplicate groups.
   It supports `--drive` filtering, `--limit` to cap the number of groups shown, and `--verbose` for stats.
+- **Identical contents**: `filefind duplicates --hash` (`-H`) groups by size,
+  then hashes the files of each size group with `cli_tools_dupefind::hash::find_cached_hash_matches`.
+  Hashes cached by dupefind or an earlier run in `cli-tools.redb` are reused while the file is unchanged.
+  Unreadable files, such as files on an offline drive, are counted and left out.
+  The first Ctrl+C stops hashing and keeps the computed hashes, and a second one quits.
 
 ## Queued index changes
 
