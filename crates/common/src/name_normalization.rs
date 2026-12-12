@@ -3,6 +3,7 @@
 //! `normalize_stem` removes resolution and codec tags so that different releases of the same video share one key,
 //! and `strip_ignored_prefixes` removes configured dot delimited prefixes before matching.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -12,8 +13,14 @@ use crate::{RE_RESOLUTION, collapse_repeated_separators};
 /// Common codec patterns removed during normalization.
 pub const CODEC_PATTERNS: &[&str] = &["x264", "x265", "h264", "h265", "hevc", "av1", "avc", "vp9"];
 
-/// Codec patterns that contain no digit, so a stem without digits can only hold these tags.
-const LETTER_ONLY_CODEC_PATTERNS: &[&str] = &["hevc", "avc"];
+/// Codec tags without a digit, which a stem without digits can still hold.
+const LETTER_CODEC_TAGS: &[&str] = &["hevc", "avc"];
+
+/// Substrings one of which every codec tag with a digit contains, including the dotted `h.264` and `h.265` forms.
+const DIGIT_CODEC_MARKERS: &[&str] = &["264", "265", "av1", "vp9"];
+
+/// Bytes that `collapse_repeated_separators` collapses and trims in ASCII text.
+const SEPARATOR_BYTES: &[u8] = b".-_ \t\n\x0b\x0c\r";
 
 /// Regex matching codec patterns (including `h.264`/`h.265`) removed during normalization.
 static RE_CODEC: LazyLock<Regex> = LazyLock::new(|| {
@@ -65,14 +72,31 @@ pub fn strip_ignored_prefixes<'a>(value: &'a str, prefix_ignores: &[String]) -> 
 /// Trimming separators can expose a tag that an underscore hid from the word boundary, as in "_x265.movie",
 /// so the removal repeats until nothing changes, which keeps the result the same for every spelling.
 /// Falls back to the lowercased original stem if normalization would produce an empty string.
-/// A stem that cannot contain any tag, one without digits and without a letter only codec name,
-/// skips the tag regexes and only has its separators cleaned.
+/// A stem without the shape of a resolution tag and without a codec name skips the tag regexes
+/// and only has its separators cleaned.
+/// `normalize_stem_cow` returns the same text without allocating when nothing changes.
 #[must_use]
 pub fn normalize_stem(stem: &str) -> String {
-    let lowercase = stem.to_lowercase();
+    normalize_stem_cow(stem).into_owned()
+}
+
+/// Normalize a file stem like `normalize_stem`, borrowing the input when it is already normalized.
+///
+/// A lowercase stem without tags and without separators to clean is returned without allocating,
+/// which makes normalizing many already clean names, such as every stem of a file index, cheap.
+#[must_use]
+pub fn normalize_stem_cow(stem: &str) -> Cow<'_, str> {
+    let lowercase = lowercase_cow(stem);
     if !may_contain_tags(&lowercase) {
+        if has_clean_separators(&lowercase) {
+            return lowercase;
+        }
         let collapsed = collapse_repeated_separators(&lowercase);
-        return if collapsed.is_empty() { lowercase } else { collapsed };
+        return if collapsed.is_empty() {
+            lowercase
+        } else {
+            Cow::Owned(collapsed)
+        };
     }
     let mut normalized = remove_tags(&lowercase);
     if normalized.is_empty() {
@@ -80,13 +104,13 @@ pub fn normalize_stem(stem: &str) -> String {
     }
     // A pass that changes nothing has reached the fixpoint, so the loop would only repeat it.
     if normalized == lowercase {
-        return normalized;
+        return lowercase;
     }
     // Every pass that changes the text makes it shorter, so this ends.
     loop {
         let next = remove_tags(&normalized);
         if next == normalized || next.is_empty() {
-            return normalized;
+            return Cow::Owned(normalized);
         }
         normalized = next;
     }
@@ -94,15 +118,77 @@ pub fn normalize_stem(stem: &str) -> String {
 
 /// Whether lowercase text could hold a resolution or codec tag.
 ///
-/// Every resolution and every codec tag except the letter only ones contains a digit.
-/// The regexes match Unicode digits, so any numeric character counts.
+/// A resolution tag is a run of three or four digits followed by "p" or "x",
+/// and every codec tag is one of `LETTER_CODEC_TAGS` or contains one of `DIGIT_CODEC_MARKERS`.
+/// The regexes match Unicode digits, so text with any non-ASCII numeric character always counts.
 fn may_contain_tags(lowercase: &str) -> bool {
-    let has_digit = if lowercase.is_ascii() {
-        lowercase.bytes().any(|byte| byte.is_ascii_digit())
+    if LETTER_CODEC_TAGS.iter().any(|tag| lowercase.contains(tag)) {
+        return true;
+    }
+    if !lowercase.is_ascii()
+        && lowercase
+            .chars()
+            .any(|character| !character.is_ascii() && character.is_numeric())
+    {
+        return true;
+    }
+    let bytes = lowercase.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_digit) {
+        return false;
+    }
+    DIGIT_CODEC_MARKERS.iter().any(|marker| lowercase.contains(marker)) || has_resolution_shape(bytes)
+}
+
+/// Lowercase text, borrowing it when it has no uppercase characters.
+fn lowercase_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(text.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        }
     } else {
-        lowercase.chars().any(char::is_numeric)
-    };
-    has_digit || LETTER_ONLY_CODEC_PATTERNS.iter().any(|codec| lowercase.contains(codec))
+        let lowercase = text.to_lowercase();
+        if lowercase == text {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(lowercase)
+        }
+    }
+}
+
+/// Whether `collapse_repeated_separators` would return ASCII text unchanged.
+///
+/// That holds when the text neither starts nor ends with a separator and has no two separators in a row.
+/// Other text returns false, so the caller collapses it.
+fn has_clean_separators(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !text.is_ascii() {
+        return false;
+    }
+    let is_separator = |byte: &u8| SEPARATOR_BYTES.contains(byte);
+    if bytes.first().is_some_and(is_separator) || bytes.last().is_some_and(is_separator) {
+        return false;
+    }
+    !bytes
+        .windows(2)
+        .any(|pair| pair.iter().all(|byte| SEPARATOR_BYTES.contains(byte)))
+}
+
+/// Whether the bytes hold a run of three or four ASCII digits directly followed by "p" or "x".
+fn has_resolution_shape(bytes: &[u8]) -> bool {
+    let mut run_length = 0_usize;
+    for &byte in bytes {
+        if byte.is_ascii_digit() {
+            run_length += 1;
+            continue;
+        }
+        if matches!(run_length, 3 | 4) && matches!(byte, b'p' | b'x') {
+            return true;
+        }
+        run_length = 0;
+    }
+    false
 }
 
 /// Whether the texts are equal once both are lowercased, without allocating the lowercase forms.
@@ -277,12 +363,26 @@ mod test_normalize_stem_fast_path {
     }
 
     #[test]
-    fn may_contain_tags_detects_digits_and_letter_codecs() {
-        assert!(may_contain_tags("movie.2024"));
+    fn may_contain_tags_detects_resolution_shapes_and_codec_names() {
+        assert!(may_contain_tags("movie.1080p"));
+        assert!(may_contain_tags("movie.1920x1080"));
+        assert!(may_contain_tags("movie.720p.final"));
         assert!(may_contain_tags("movie.hevc"));
+        assert!(may_contain_tags("movie.h.264"));
+        assert!(may_contain_tags("movie.av1"));
         assert!(may_contain_tags("movie.\u{0661}"));
         assert!(!may_contain_tags("plain.movie"));
         assert!(!may_contain_tags("école"));
+        assert!(!may_contain_tags("movie.2024"));
+        assert!(!may_contain_tags("project_00001234"));
+        assert!(!may_contain_tags("img_20240101_1080"));
+    }
+
+    #[test]
+    fn digits_without_a_tag_shape_only_collapse_separators() {
+        assert_eq!(normalize_stem("Movie..2024"), "movie.2024");
+        assert_eq!(normalize_stem("IMG_20240101_1080"), "img_20240101_1080");
+        assert_eq!(normalize_stem("Show.10800p"), "show.10800p");
     }
 }
 
@@ -323,5 +423,63 @@ mod test_strip_ignored_prefixes_borrowing {
         assert!(equals_ignoring_case("k", "\u{212A}"));
         assert!(equals_ignoring_case("\u{212A}", "K"));
         assert!(!equals_ignoring_case("ä", "a"));
+    }
+}
+
+#[cfg(test)]
+mod test_normalize_stem_properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Normalize without the precheck, always running the tag regexes.
+    fn normalize_with_regexes(stem: &str) -> String {
+        let lowercase = stem.to_lowercase();
+        let mut normalized = remove_tags(&lowercase);
+        if normalized.is_empty() {
+            return lowercase;
+        }
+        loop {
+            let next = remove_tags(&normalized);
+            if next == normalized || next.is_empty() {
+                return normalized;
+            }
+            normalized = next;
+        }
+    }
+
+    /// Stems built from tag fragments, digits, letters, and separators.
+    fn tag_like_stem() -> impl Strategy<Value = String> {
+        let fragment = prop_oneof![
+            Just("1080p".to_string()),
+            Just("720P".to_string()),
+            Just("1920x1080".to_string()),
+            Just("x265".to_string()),
+            Just("H.264".to_string()),
+            Just("HEVC".to_string()),
+            Just("av1".to_string()),
+            Just("vertical".to_string()),
+            "[0-9]{1,6}[px]?",
+            "[a-zA-Z]{1,6}",
+            r"[.\-_ ]{1,2}",
+            r"\PC{1,3}",
+        ];
+        prop::collection::vec(fragment, 0..8).prop_map(|parts| parts.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn precheck_never_changes_the_result(stem in tag_like_stem()) {
+            prop_assert_eq!(normalize_stem(&stem), normalize_with_regexes(&stem), "{:?}", stem);
+        }
+
+        #[test]
+        fn borrowing_only_when_the_stem_is_already_normalized(stem in tag_like_stem()) {
+            let normalized = normalize_stem_cow(&stem);
+            if matches!(normalized, Cow::Borrowed(_)) {
+                prop_assert_eq!(normalized.as_ref(), stem.as_str());
+            }
+            prop_assert_eq!(normalized.into_owned(), normalize_with_regexes(&stem));
+        }
     }
 }
