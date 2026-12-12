@@ -239,12 +239,17 @@ fn moving_duplicates_moves_their_entries_in_an_existing_filefind_index() {
 #[test]
 fn the_index_mode_finds_duplicates_only_among_indexed_files() {
     let tree = TempTree::new();
-    let first = tree.file_with("shows/Some.Show.mp4", "one");
-    let second = tree.file_with("archive/deep/Some.Show.mkv", "two");
+    tree.file_with("shows/Some.Show.mp4", "one");
+    tree.file_with("archive/deep/Some.Show.mkv", "two");
     tree.file_with("unindexed/Other.Thing.mp4", "three");
     tree.file_with("unindexed/deeper/Other.Thing.mkv", "four");
+    // The binary resolves its input roots, which on macOS turns the temporary "/var" path into "/private/var",
+    // so the index lists the files under the same resolved root that the binary reads.
+    let resolved_root = cli_tools_common::resolve_required_input_path(tree.path()).unwrap();
+    let first = resolved_root.join("shows").join("Some.Show.mp4");
+    let second = resolved_root.join("archive").join("deep").join("Some.Show.mkv");
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[first, second]);
+    let index = IndexFixture::create(&home.join("filefind.db"), &resolved_root, &[first, second]);
     let root = tree.path().to_string_lossy().into_owned();
 
     let output = dupefind_with_environment(&[&root, "-I", "-r", "-p"], &index.environment());
