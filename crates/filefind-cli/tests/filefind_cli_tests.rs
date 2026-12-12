@@ -329,6 +329,10 @@ fn duplicates_hash_keeps_only_identical_contents() {
     assert!(text.contains(&*paths[1].to_string_lossy()), "{text}");
     assert!(!text.contains(&*paths[2].to_string_lossy()), "{text}");
     assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("Skipped") && !text.contains("Skipped"),
+        "every file was readable: {output:?}"
+    );
+    assert!(
         harness.tools_db_path.exists(),
         "hashes are cached in the isolated cli-tools database"
     );
