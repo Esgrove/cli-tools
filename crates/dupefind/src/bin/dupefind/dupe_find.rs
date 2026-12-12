@@ -31,6 +31,7 @@ use cli_tools_media::video_info::VideoInfo;
 use crate::config::{Config, DupeConfig};
 #[cfg(not(test))]
 use crate::helpers::SPINNER_TEMPLATE;
+use crate::index_source::{self, IndexSelection};
 use crate::{Args, helpers};
 
 /// Duplicate file finder that scans directories for duplicate video files.
@@ -54,6 +55,7 @@ impl DupeFind {
     /// Returns an error if user configuration cannot be loaded or an input path cannot be resolved.
     pub fn new(args: Args) -> anyhow::Result<Self> {
         let user_config = DupeConfig::get_user_config()?;
+        let use_index = args.index || user_config.use_index;
 
         // Resolve all input paths:
         // - If default flag is set, use default_paths from config
@@ -75,6 +77,8 @@ impl DupeFind {
                 .iter()
                 .map(|path| cli_tools_common::resolve_required_input_path(path))
                 .collect::<anyhow::Result<Vec<_>>>()?
+        } else if use_index {
+            Vec::new()
         } else {
             vec![cli_tools_common::resolve_input_path(None)?]
         };
@@ -119,35 +123,13 @@ impl DupeFind {
         &self,
         find_hashes: impl FnOnce(&[DupeFileInfo]) -> helpers::HashSearchOutcome,
     ) -> anyhow::Result<()> {
-        if self.config.verbose {
-            let paths_display = self
-                .roots
-                .iter()
-                .map(|path| cli_tools_common::path_to_string(path))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("Scanning paths: {}", paths_display.magenta());
-        }
+        self.print_settings();
 
-        if self.config.debug {
-            println!("Extensions: {:?}", self.config.extensions);
-            if !self.config.patterns.is_empty() {
-                println!("Patterns:");
-                for pattern in &self.config.patterns {
-                    println!("  {}", pattern.as_str());
-                }
-            }
-            if !self.config.ignore_matches.is_empty() {
-                println!("Ignore matches: {:?}", self.config.ignore_matches);
-            }
-            if !self.config.prefix_ignores.is_empty() {
-                println!("Prefix ignores: {:?}", self.config.prefix_ignores);
-            }
-            println!("Hash comparison: {}", self.config.hash_compare);
-            println!("Hash only: {}", self.config.hash_only);
-        }
-
-        let files = self.gather_files();
+        let files = if self.config.use_index {
+            self.gather_indexed_files()?
+        } else {
+            self.gather_files()
+        };
         if self.config.verbose {
             println!("Checking {} files for duplicates...", files.len());
         }
@@ -178,6 +160,11 @@ impl DupeFind {
             }
         }
         let duplicates = filter_ignored_groups(duplicates, &self.config.ignore_matches);
+        let duplicates = if self.config.use_index {
+            index_source::drop_missing_files(duplicates)
+        } else {
+            duplicates
+        };
 
         if duplicates.is_empty() {
             println!("{}", "No duplicates found".green());
@@ -224,9 +211,47 @@ impl DupeFind {
         Ok(())
     }
 
+    /// Print the roots in verbose mode, and the extensions, patterns, and options in debug mode.
+    fn print_settings(&self) {
+        if self.config.verbose && self.roots.is_empty() {
+            println!("Scanning {}", "every indexed volume".magenta());
+        } else if self.config.verbose {
+            let paths_display = self
+                .roots
+                .iter()
+                .map(|path| cli_tools_common::path_to_string(path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Scanning paths: {}", paths_display.magenta());
+        }
+
+        if self.config.debug {
+            println!("Extensions: {:?}", self.config.extensions);
+            if !self.config.patterns.is_empty() {
+                println!("Patterns:");
+                for pattern in &self.config.patterns {
+                    println!("  {}", pattern.as_str());
+                }
+            }
+            if !self.config.ignore_matches.is_empty() {
+                println!("Ignore matches: {:?}", self.config.ignore_matches);
+            }
+            if !self.config.prefix_ignores.is_empty() {
+                println!("Prefix ignores: {:?}", self.config.prefix_ignores);
+            }
+            println!("Hash comparison: {}", self.config.hash_compare);
+            println!("Hash only: {}", self.config.hash_only);
+        }
+    }
+
     /// Collect all video files from all root directories in parallel.
-    /// Shows a spinner progress bar while scanning.
     fn gather_files(&self) -> Vec<DupeFileInfo> {
+        self.walk_roots(&self.roots)
+    }
+
+    /// Walk the given root directories in parallel and collect their video files.
+    /// Shows a spinner progress bar while scanning.
+    fn walk_roots(&self, roots: &[PathBuf]) -> Vec<DupeFileInfo> {
         #[cfg(not(test))]
         let progress_bar = {
             let pb = ProgressBar::new_spinner();
@@ -242,7 +267,7 @@ impl DupeFind {
         let files: Mutex<Vec<DupeFileInfo>> = Mutex::new(Vec::new());
 
         // Process each root directory in parallel
-        self.roots.par_iter().for_each(|root| {
+        roots.par_iter().for_each(|root| {
             let collected_files = self.collect_video_files_from_root(
                 root,
                 #[cfg(not(test))]
@@ -262,6 +287,44 @@ impl DupeFind {
         files.sort_by(|left, right| left.path.cmp(&right.path));
         files.dedup_by(|left, right| left.path == right.path);
         files
+    }
+
+    /// Collect the video files from the filefind index, walking the roots it does not cover.
+    ///
+    /// When the index cannot be read, the roots are walked instead with a warning.
+    ///
+    /// # Errors
+    /// Returns an error if the index cannot be read and there are no roots to walk instead.
+    fn gather_indexed_files(&self) -> anyhow::Result<Vec<DupeFileInfo>> {
+        let selection = IndexSelection {
+            roots: &self.roots,
+            recurse: self.config.recurse,
+            extensions: &self.config.extensions,
+        };
+        let candidates = match index_source::read_indexed_candidates(&selection) {
+            Ok(candidates) => candidates,
+            Err(error) if self.roots.is_empty() => return Err(error),
+            Err(error) => {
+                print_yellow!("Scanning the directories, since the filefind index could not be read: {error:#}");
+                return Ok(self.gather_files());
+            }
+        };
+        for warning in &candidates.warnings {
+            print_yellow!("{warning}");
+        }
+        for root in &candidates.unindexed_roots {
+            print_yellow!(
+                "Scanning {}, since the filefind index does not cover it",
+                cli_tools_common::path_to_string(root)
+            );
+        }
+        let mut files = candidates.files;
+        if !candidates.unindexed_roots.is_empty() {
+            files.extend(self.walk_roots(&candidates.unindexed_roots));
+            files.sort_by(|left, right| left.path.cmp(&right.path));
+            files.dedup_by(|left, right| left.path == right.path);
+        }
+        Ok(files)
     }
 
     /// Collect video files from a single root directory.
@@ -539,6 +602,7 @@ mod test_gather_files {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse,
+                use_index: false,
                 verbose: false,
             },
         }
@@ -612,6 +676,7 @@ mod test_move_duplicates {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse: false,
+                use_index: false,
                 verbose: false,
             },
         }
@@ -864,6 +929,7 @@ mod test_run {
                 patterns: vec![Regex::new(r"ID\d+").expect("valid regex")],
                 prefix_ignores: vec!["Studio".to_string()],
                 recurse: true,
+                use_index: false,
                 verbose: true,
             },
         }
@@ -956,6 +1022,7 @@ mod test_gather_nested_trees {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse,
+                use_index: false,
                 verbose: false,
             },
         }
@@ -1100,6 +1167,7 @@ mod test_move_duplicates_in_trees {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse: true,
+                use_index: false,
                 verbose: false,
             },
         }

@@ -235,3 +235,71 @@ fn moving_duplicates_moves_their_entries_in_an_existing_filefind_index() {
     );
     assert_eq!(index.indexed_paths(), expected);
 }
+
+#[test]
+fn the_index_mode_finds_duplicates_only_among_indexed_files() {
+    let tree = TempTree::new();
+    let first = tree.file_with("shows/Some.Show.mp4", "one");
+    let second = tree.file_with("archive/deep/Some.Show.mkv", "two");
+    tree.file_with("unindexed/Other.Thing.mp4", "three");
+    tree.file_with("unindexed/deeper/Other.Thing.mkv", "four");
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[first, second]);
+    let root = tree.path().to_string_lossy().into_owned();
+
+    let output = dupefind_with_environment(&[&root, "-I", "-r", "-p"], &index.environment());
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Some.Show"), "{text}");
+    assert!(!text.contains("Other.Thing"), "{text}");
+}
+
+#[test]
+fn the_index_mode_drops_files_that_were_deleted_after_indexing() {
+    let tree = TempTree::new();
+    let first = tree.file_with("a/Some.Show.mp4", "one");
+    let second = tree.file_with("b/Some.Show.mp4", "two");
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[first, second.clone()]);
+    std::fs::remove_file(&second).unwrap();
+    let root = tree.path().to_string_lossy().into_owned();
+
+    let output = dupefind_with_environment(&[&root, "--index", "--recurse", "--print"], &index.environment());
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("No duplicates found"), "{text}");
+}
+
+#[test]
+fn the_index_mode_walks_a_root_outside_the_index() {
+    let indexed = TempTree::new();
+    let indexed_file = indexed.file_with("Indexed.Only.mp4", "indexed");
+    let outside = TempTree::new();
+    outside.file_with("a/Some.Show.mp4", "one");
+    outside.file_with("b/Some.Show.mkv", "two");
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.db"), indexed.path(), &[indexed_file]);
+    let root = outside.path().to_string_lossy().into_owned();
+
+    let output = dupefind_with_environment(&[&root, "-I", "-r", "-p"], &index.environment());
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("filefind index does not cover"), "{text}");
+    assert!(text.contains("Some.Show"), "{text}");
+}
+
+#[test]
+fn the_index_mode_walks_the_roots_when_there_is_no_index() {
+    let tree = tree_with_duplicates();
+    let root = tree.path().to_string_lossy().into_owned();
+
+    let output = dupefind(&[&root, "-I", "-r", "-p"]);
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("could not be read"), "{text}");
+    assert!(text.contains("Some.Show"), "{text}");
+}
