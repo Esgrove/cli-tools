@@ -484,4 +484,54 @@ mod test_cached_hash_interruption {
             "the hash computed before interruption must be flushed while remaining files are skipped"
         );
     }
+
+    /// Observer that sets the abort flag once the last of `total` files is hashed, and records file positions.
+    struct AbortAfterLastFile<'flag> {
+        abort_flag: &'flag AtomicBool,
+        total: usize,
+        positions: Vec<(usize, usize)>,
+        interrupted: bool,
+    }
+
+    impl HashProgressObserver for AbortAfterLastFile<'_> {
+        fn file_started(&mut self, position: usize, total_files: usize, _path: &Path) {
+            self.positions.push((position, total_files));
+        }
+
+        fn file_hashed(&mut self, index: usize) {
+            if index + 1 == self.total {
+                self.abort_flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn interrupted(&mut self) {
+            self.interrupted = true;
+        }
+    }
+
+    #[test]
+    fn an_interruption_during_the_last_file_is_still_reported() {
+        let temp_directory = tempfile::TempDir::new().unwrap();
+        let files: Vec<DupeFileInfo> = ["first.mp4", "second.mp4", "third.mp4"]
+            .iter()
+            .map(|name| {
+                let path = temp_directory.path().join(name);
+                fs::write(&path, b"same bytes").unwrap();
+                DupeFileInfo::new(path, "mp4".to_string())
+            })
+            .collect();
+        let abort_flag = AtomicBool::new(false);
+        let mut observer = AbortAfterLastFile {
+            abort_flag: &abort_flag,
+            total: files.len(),
+            positions: Vec::new(),
+            interrupted: false,
+        };
+
+        let outcome = find_cached_hash_matches(&files, None, &abort_flag, &mut observer);
+
+        assert_eq!(outcome, HashSearchOutcome::Interrupted);
+        assert!(observer.interrupted);
+        assert_eq!(observer.positions, [(1, 3), (2, 3), (3, 3)]);
+    }
 }
