@@ -15,7 +15,9 @@ The other filefind crates have their own `AGENTS.md`:
 - `config.rs` - User configuration file handling
   (`daemon`, `cli`, and `web` sections, with `clap` and `logging` adapters as optional Cargo features)
 - `database.rs` - `redb` index database operations
-- `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem
+- `database/duplicates.rs` - Duplicate detection grouping files by case-insensitive file stem,
+  by the stem without resolution and codec tags (`DuplicateMatch::Normalized`), or by size,
+  with an optional minimum size in `DuplicateOptions`
 - `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`
 - `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning,
   keeping only the best `limit` matches of a name ordered search while it scans

@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use filefind_common::database::Database;
+use filefind_common::database::{Database, DuplicateMatch, DuplicateOptions};
 use filefind_common::memory_index::MemoryIndex;
 use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
 use tempfile::TempDir;
@@ -284,7 +284,7 @@ fn bench_memory_search(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark duplicate stem grouping against [`MemoryIndex`].
+/// Benchmark duplicate grouping by stem, normalized name, and size against [`MemoryIndex`].
 fn bench_memory_duplicates(c: &mut Criterion) {
     let mut group = c.benchmark_group("memory_index/duplicates");
     for count in sizes() {
@@ -298,6 +298,18 @@ fn bench_memory_duplicates(c: &mut Criterion) {
                     bench.iter(|| black_box(index.find_duplicates()));
                 },
             );
+            for (mode_name, match_mode) in [
+                ("normalized", DuplicateMatch::Normalized),
+                ("size", DuplicateMatch::Size),
+            ] {
+                let options = DuplicateOptions::new(match_mode);
+                group.bench_function(
+                    BenchmarkId::new(format!("{mode_name}_{duplicate_percent}_percent"), count),
+                    |bench| {
+                        bench.iter(|| black_box(index.find_duplicates_with_options(black_box(&options))));
+                    },
+                );
+            }
         }
     }
     group.finish();

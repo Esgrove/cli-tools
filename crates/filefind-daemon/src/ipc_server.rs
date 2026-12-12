@@ -2780,7 +2780,9 @@ mod test_unix_socket_ownership {
 
 #[cfg(test)]
 mod test_ipc_queries {
-    use filefind_common::{DuplicatesQuery, FileEntry, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeType};
+    use filefind_common::{
+        DuplicateOptions, DuplicatesQuery, FileEntry, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeType,
+    };
 
     use super::*;
 
@@ -2866,6 +2868,7 @@ mod test_ipc_queries {
             .find_duplicates(DuplicatesQuery {
                 drives: Vec::new(),
                 limit: None,
+                options: DuplicateOptions::default(),
             })
             .unwrap();
         assert_eq!(duplicates.len(), 1);

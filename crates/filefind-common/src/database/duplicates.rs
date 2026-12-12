@@ -1,12 +1,20 @@
-//! Duplicate detection that groups indexed files by their case-insensitive file stem.
+//! Duplicate detection that groups indexed files by a key chosen with `DuplicateOptions`.
 //!
+//! The key is the case-insensitive file stem by default,
+//! the stem without resolution and codec tags with `DuplicateMatch::Normalized`,
+//! or the file size with `DuplicateMatch::Size`.
 //! The scan reads non-directory entries once in `full_path` order,
-//! counts stems in a first pass, and collects every stem occurring more than once.
+//! counts keys in a first pass, and collects every key occurring more than once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
+#[cfg(feature = "clap")]
+use clap::ValueEnum;
+use cli_tools_common::normalize_stem;
 use redb::{ReadableDatabase, ReadableTable};
+use serde::{Deserialize, Serialize};
 
 use super::Database;
 use super::schema::{FILES_TABLE, StoredFile};
@@ -14,6 +22,75 @@ use crate::types::FileEntry;
 
 /// Number of processed files between duplicate scan progress updates.
 const DUPLICATE_PROGRESS_UPDATE_INTERVAL: u64 = 1_000;
+
+/// Number of digits a size key is padded to, so that size keys sort in numeric order.
+const SIZE_KEY_WIDTH: usize = 20;
+
+/// Which files a duplicate search considers the same.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateOptions {
+    /// The key files are grouped by.
+    pub match_mode: DuplicateMatch,
+    /// Files smaller than this many bytes are left out.
+    pub min_size: u64,
+}
+
+/// The key that duplicate files share.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateMatch {
+    /// The lowercase file stem, the name without its extension.
+    #[default]
+    Stem,
+    /// The lowercase file stem without resolution and codec tags, as dupefind matches names.
+    Normalized,
+    /// The file size. Empty files are left out.
+    Size,
+}
+
+impl DuplicateOptions {
+    /// Options that group files by `match_mode` and keep files of every size.
+    #[must_use]
+    pub const fn new(match_mode: DuplicateMatch) -> Self {
+        Self {
+            match_mode,
+            min_size: 0,
+        }
+    }
+
+    /// Write the duplicate key of a file with this `name` and `size` into `buffer`.
+    ///
+    /// Returns false, leaving `buffer` unspecified, when the file is left out of duplicate grouping.
+    /// A size key is zero padded, so size keys sort in numeric order.
+    pub fn write_key(&self, name: &str, size: u64, buffer: &mut String) -> bool {
+        if size < self.min_size {
+            return false;
+        }
+        match self.match_mode {
+            DuplicateMatch::Stem => lowercase_into(file_stem(name), buffer),
+            DuplicateMatch::Normalized => {
+                buffer.clear();
+                buffer.push_str(&normalize_stem(file_stem(name)));
+            }
+            DuplicateMatch::Size => {
+                if size == 0 {
+                    return false;
+                }
+                buffer.clear();
+                // Writing to a `String` cannot fail.
+                let _ = write!(buffer, "{size:0SIZE_KEY_WIDTH$}");
+            }
+        }
+        true
+    }
+
+    /// The file size that a size mode key written by `write_key` stands for.
+    #[must_use]
+    pub fn size_of_key(key: &str) -> Option<u64> {
+        key.parse().ok()
+    }
+}
 
 impl Database {
     /// Find all duplicate files grouped by case-insensitive file stem.
@@ -38,7 +115,26 @@ impl Database {
     ///
     /// # Errors
     /// Returns an error if the database operation fails.
-    pub fn find_duplicates_with_progress<F>(&self, mut update_progress: F) -> Result<Vec<(String, Vec<FileEntry>)>>
+    pub fn find_duplicates_with_progress<F>(&self, update_progress: F) -> Result<Vec<(String, Vec<FileEntry>)>>
+    where
+        F: FnMut(u64, u64),
+    {
+        self.find_duplicates_with_options(&DuplicateOptions::default(), update_progress)
+    }
+
+    /// Find duplicate files grouped by the key `options` choose, and report scan progress.
+    ///
+    /// Groups are ordered by key, and the files of a group by `full_path`.
+    /// Size keys are zero padded, so size groups are ordered from the smallest size.
+    /// The progress callback receives `(processed, total)` counts as in `find_duplicates_with_progress`.
+    ///
+    /// # Errors
+    /// Returns an error if the database operation fails.
+    pub fn find_duplicates_with_options<F>(
+        &self,
+        options: &DuplicateOptions,
+        mut update_progress: F,
+    ) -> Result<Vec<(String, Vec<FileEntry>)>>
     where
         F: FnMut(u64, u64),
     {
@@ -51,14 +147,21 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let duplicate_stems = find_duplicate_stems(&files, total_work, &mut update_progress);
+        let duplicate_stems = find_duplicate_stems(&files, options, total_work, &mut update_progress);
 
         if duplicate_stems.is_empty() {
             update_progress(total_work, total_work);
             return Ok(Vec::new());
         }
 
-        let groups = collect_duplicate_groups(files, &duplicate_stems, total_files, total_work, &mut update_progress);
+        let groups = collect_duplicate_groups(
+            files,
+            options,
+            &duplicate_stems,
+            total_files,
+            total_work,
+            &mut update_progress,
+        );
         update_progress(total_work, total_work);
 
         Ok(groups.into_iter().collect())
@@ -112,8 +215,13 @@ pub fn lowercase_into(text: &str, buffer: &mut String) {
     }
 }
 
-/// Count stems across `files` and return the lowercased stems that occur more than once.
-fn find_duplicate_stems<F>(files: &[(String, StoredFile)], total_work: u64, update_progress: &mut F) -> HashSet<String>
+/// Count keys across `files` and return the keys that occur more than once.
+fn find_duplicate_stems<F>(
+    files: &[(String, StoredFile)],
+    options: &DuplicateOptions,
+    total_work: u64,
+    update_progress: &mut F,
+) -> HashSet<String>
 where
     F: FnMut(u64, u64),
 {
@@ -122,13 +230,16 @@ where
     let mut stem = String::new();
 
     for (_, stored) in files {
-        lowercase_into(file_stem(&stored.name), &mut stem);
+        processed += 1;
+        if !options.write_key(&stored.name, stored.size, &mut stem) {
+            report_duplicate_progress(processed, total_work, update_progress);
+            continue;
+        }
         if let Some(count) = stem_counts.get_mut(stem.as_str()) {
             *count += 1;
         } else {
             stem_counts.insert(stem.clone(), 1);
         }
-        processed += 1;
         report_duplicate_progress(processed, total_work, update_progress);
     }
     update_progress(processed, total_work);
@@ -139,9 +250,10 @@ where
         .collect()
 }
 
-/// Collect entries whose stems belong to `duplicate_stems`, preserving ascending `full_path` order.
+/// Collect entries whose keys belong to `duplicate_stems`, preserving ascending `full_path` order.
 fn collect_duplicate_groups<F>(
     files: Vec<(String, StoredFile)>,
+    options: &DuplicateOptions,
     duplicate_stems: &HashSet<String>,
     total_files: u64,
     total_work: u64,
@@ -155,8 +267,7 @@ where
     let mut stem = String::new();
 
     for (full_path, stored) in files {
-        lowercase_into(file_stem(&stored.name), &mut stem);
-        if duplicate_stems.contains(stem.as_str()) {
+        if options.write_key(&stored.name, stored.size, &mut stem) && duplicate_stems.contains(stem.as_str()) {
             let entry = stored.into_entry(full_path);
             if let Some(group) = groups.get_mut(stem.as_str()) {
                 group.push(entry);
@@ -295,10 +406,161 @@ mod test_duplicate_progress_reporting {
         ];
         let duplicate_stems = HashSet::from(["clip".to_string()]);
         let mut direct_progress = Vec::new();
-        let direct_groups = collect_duplicate_groups(entries, &duplicate_stems, 3, 6, &mut |done, total| {
-            direct_progress.push((done, total));
-        });
+        let direct_groups = collect_duplicate_groups(
+            entries,
+            &DuplicateOptions::default(),
+            &duplicate_stems,
+            3,
+            6,
+            &mut |done, total| {
+                direct_progress.push((done, total));
+            },
+        );
         assert_eq!(direct_groups.len(), 1);
         assert_eq!(direct_progress, vec![(6, 6)]);
+    }
+}
+
+#[cfg(test)]
+mod test_duplicate_options {
+    use super::*;
+    use crate::memory_index::MemoryIndex;
+    use crate::types::{IndexedVolume, VolumeType};
+
+    /// Build an in-memory database holding files with the given names and sizes under `/data`.
+    fn database_with(files: &[(&str, u64)]) -> Database {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "vol".to_string(),
+                "/data".to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        for (index, (name, size)) in files.iter().enumerate() {
+            let mut entry = FileEntry::new(volume_id, (*name).to_string(), format!("/data/{index}/{name}"), false);
+            entry.size = *size;
+            database.insert_file(&entry).unwrap();
+        }
+        database
+    }
+
+    /// Group with both the database scan and the memory index and check that they agree.
+    fn group_names(database: &Database, options: &DuplicateOptions) -> Vec<(String, Vec<String>)> {
+        let from_database = database.find_duplicates_with_options(options, |_, _| {}).unwrap();
+        let memory_index = MemoryIndex::load_from_database(database).unwrap();
+        assert_eq!(memory_index.find_duplicates_with_options(options), from_database);
+        from_database
+            .into_iter()
+            .map(|(key, files)| (key, files.into_iter().map(|file| file.name).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn stem_mode_is_the_default_and_keeps_exact_stems_apart() {
+        let database = database_with(&[("Movie.1080p.mkv", 10), ("Movie.720p.mp4", 20), ("movie.1080p.MP4", 30)]);
+
+        let groups = group_names(&database, &DuplicateOptions::default());
+
+        assert_eq!(
+            groups,
+            vec![(
+                "movie.1080p".to_string(),
+                vec!["Movie.1080p.mkv".to_string(), "movie.1080p.MP4".to_string()]
+            )]
+        );
+        assert_eq!(database.find_duplicates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn normalized_mode_groups_resolution_and_codec_variants() {
+        let database = database_with(&[
+            ("Movie.2160p.x265.mkv", 10),
+            ("Movie.1080p.mp4", 20),
+            ("movie.mkv", 30),
+            ("Other.mkv", 40),
+        ]);
+
+        let groups = group_names(&database, &DuplicateOptions::new(DuplicateMatch::Normalized));
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "movie");
+        assert_eq!(groups[0].1.len(), 3);
+    }
+
+    #[test]
+    fn normalized_mode_handles_dotfiles_and_unicode() {
+        let database = database_with(&[
+            (".gitignore", 1),
+            (".GITIGNORE", 2),
+            ("Élan.1080p.mkv", 3),
+            ("élan.mp4", 4),
+        ]);
+
+        let groups = group_names(&database, &DuplicateOptions::new(DuplicateMatch::Normalized));
+
+        let keys: Vec<&str> = groups.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["gitignore", "élan"],
+            "normalizing trims leading separators like dupefind"
+        );
+    }
+
+    #[test]
+    fn size_mode_groups_equal_sizes_and_skips_empty_files() {
+        let database = database_with(&[
+            ("a.bin", 2048),
+            ("b.dat", 2048),
+            ("c.txt", 0),
+            ("d.txt", 0),
+            ("e.bin", 10),
+        ]);
+
+        let groups = group_names(&database, &DuplicateOptions::new(DuplicateMatch::Size));
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(DuplicateOptions::size_of_key(&groups[0].0), Some(2048));
+        assert_eq!(groups[0].1, vec!["a.bin".to_string(), "b.dat".to_string()]);
+    }
+
+    #[test]
+    fn size_groups_are_ordered_by_numeric_size() {
+        let database = database_with(&[("a", 900), ("b", 900), ("c", 10_000), ("d", 10_000)]);
+
+        let groups = group_names(&database, &DuplicateOptions::new(DuplicateMatch::Size));
+
+        let sizes: Vec<Option<u64>> = groups
+            .iter()
+            .map(|(key, _)| DuplicateOptions::size_of_key(key))
+            .collect();
+        assert_eq!(sizes, vec![Some(900), Some(10_000)]);
+    }
+
+    #[test]
+    fn min_size_leaves_out_small_files_in_every_mode() {
+        let database = database_with(&[("clip.mkv", 100), ("clip.mp4", 100), ("clip.avi", 5000)]);
+
+        for match_mode in [DuplicateMatch::Stem, DuplicateMatch::Normalized, DuplicateMatch::Size] {
+            let options = DuplicateOptions {
+                match_mode,
+                min_size: 1000,
+            };
+            assert!(group_names(&database, &options).is_empty(), "{match_mode:?}");
+        }
+        let stem_groups = group_names(&database, &DuplicateOptions::default());
+        assert_eq!(stem_groups[0].1.len(), 3);
+    }
+
+    #[test]
+    fn write_key_reports_excluded_files() {
+        let mut buffer = String::new();
+        let size_options = DuplicateOptions::new(DuplicateMatch::Size);
+
+        assert!(!size_options.write_key("empty.txt", 0, &mut buffer));
+        assert!(size_options.write_key("data.bin", 42, &mut buffer));
+        assert_eq!(buffer, "00000000000000000042");
+        assert!(DuplicateOptions::default().write_key("Report.PDF", 0, &mut buffer));
+        assert_eq!(buffer, "report");
     }
 }

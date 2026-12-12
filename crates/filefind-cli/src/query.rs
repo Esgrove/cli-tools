@@ -14,8 +14,8 @@ use cli_tools_common::{print_error, print_yellow};
 use filefind_common::config::UserConfig;
 use filefind_common::types::FileEntry;
 use filefind_common::{
-    CONFIG_PATH_ENV, DATABASE_PATH_ENV, DaemonCommand, DaemonResponse, Database, DatabaseStats, DuplicatesQuery,
-    IPC_QUERY_TIMEOUT, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeStats, index_queue,
+    CONFIG_PATH_ENV, DATABASE_PATH_ENV, DaemonCommand, DaemonResponse, Database, DatabaseStats, DuplicateOptions,
+    DuplicatesQuery, IPC_QUERY_TIMEOUT, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeStats, index_queue,
 };
 
 use crate::config::CliConfig;
@@ -159,6 +159,7 @@ impl QueryBackend<'_> {
             let query = DuplicatesQuery {
                 drives: drives.to_vec(),
                 limit: None,
+                options: DuplicateOptions::default(),
             };
             match client.send_command(DaemonCommand::FindDuplicates(query)) {
                 Ok(DaemonResponse::DuplicateGroups(groups)) => {
