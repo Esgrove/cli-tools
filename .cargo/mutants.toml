@@ -2,6 +2,9 @@
 # See https://mutants.rs/ for the schema and option reference.
 
 test_tool = "nextest"
+# Build every crate with all of its features, the way the workspace test run unifies them,
+# so code behind optional features such as the filefind IPC protocol is mutated and tested too.
+all_features = true
 cap_lints = true
 build_timeout_multiplier = 4.0
 timeout_multiplier = 3.0
