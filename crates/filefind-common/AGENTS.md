@@ -19,6 +19,7 @@ The other filefind crates have their own `AGENTS.md`:
 - `database/schema.rs` - Versioned `redb` index schema, tracked as `filefind_index` in `cli-tools-db`
 - `database/search.rs` - Name, exact name, glob, regex, and path searches with SIMD byte scanning,
   keeping only the best `limit` matches of a name ordered search while it scans
+- `database/subtree.rs` - `files_under_path`, the files below a directory read with prefix range scans
 - `memory_index.rs` - Compact arena-backed in-memory index with monotonic generation tracking
 - `memory_index/search.rs` - Rayon and SIMD parallel search and duplicate-grouping queries over `MemoryIndex`
 - `memory_index/web_search.rs` - Filtered, sorted, paginated web search queries over `MemoryIndex`
@@ -36,6 +37,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `index_updates/root_resolver.rs` - Mapping changed paths to the stored roots,
   touching only the drives the change is on
 - `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
+- `index_read.rs` - `read_default_index_files`,
+  which reads the indexed files below chosen roots for tools that skip their own directory walk
 - `ipc.rs` - Daemon IPC client and 4-byte framed protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
 - `test_support/pipe_daemon.rs` - `PipeDaemon`, a mock daemon on a Windows named pipe for tests of IPC clients
@@ -195,3 +198,23 @@ so a tool finishes without waiting on the index.
 The updater only moves and removes entries that are already indexed and never adds new ones,
 since the daemon's exclude rules decide what belongs in the index.
 A move out of the configured `paths` removes the entries, and a change the daemon already applied changes nothing.
+
+## Reading files from the index
+
+Tools such as dupefind can take their candidate files from the index instead of walking slow network shares.
+
+- `Database::files_under_path` returns the files strictly below a root, without directories,
+  from prefix range scans of `files` in one read transaction.
+  Matches stop at component boundaries, so `/data/a` never matches `/data/ab`.
+  A Windows-style root matches regardless of letter case and separator style.
+  Its stored spelling comes from its own entry, from the mount point of the volume it is the root of,
+  or from the folded path index, and Unix roots compare exactly.
+- `read_default_index_files` loads the filefind config and reads the index it names with `read_index_files_with_config`.
+  It fails when the database does not exist and never creates it,
+  and drains the pending queue first, the same way the CLI does.
+  `IndexedFiles` holds the files, each listed once even when roots overlap,
+  the roots that are outside every indexed volume or on an offline volume, which the caller walks itself,
+  and the warnings of the drain.
+  With no roots it returns every file of every online volume.
+- Its tests set `FILEFIND_DB` and `FILEFIND_CONFIG` for a child run of the test binary,
+  since the environment of the test process cannot change without unsafe code.
