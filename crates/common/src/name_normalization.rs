@@ -384,6 +384,24 @@ mod test_normalize_stem_fast_path {
         assert_eq!(normalize_stem("IMG_20240101_1080"), "img_20240101_1080");
         assert_eq!(normalize_stem("Show.10800p"), "show.10800p");
     }
+
+    #[test]
+    fn clean_ascii_stems_are_borrowed() {
+        for stem in ["plain.movie", "some-show_s01", "movie.2024", "a"] {
+            assert!(matches!(normalize_stem_cow(stem), Cow::Borrowed(_)), "{stem}");
+        }
+        for stem in ["Plain.Movie", ".movie", "movie-", "movie..2024", "movie.1080p"] {
+            assert!(matches!(normalize_stem_cow(stem), Cow::Owned(_)), "{stem}");
+        }
+    }
+
+    #[test]
+    fn separator_check_matches_the_collapse() {
+        for text in ["movie", "a.b-c_d", "école", ".a", "a.", "a..b", "a._b", "a b", " ", ""] {
+            let unchanged = collapse_repeated_separators(text) == text;
+            assert_eq!(has_clean_separators(text), text.is_ascii() && unchanged, "{text:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +496,8 @@ mod test_normalize_stem_properties {
             let normalized = normalize_stem_cow(&stem);
             if matches!(normalized, Cow::Borrowed(_)) {
                 prop_assert_eq!(normalized.as_ref(), stem.as_str());
+            } else if stem.is_ascii() {
+                prop_assert_ne!(normalized.as_ref(), stem.as_str());
             }
             prop_assert_eq!(normalized.into_owned(), normalize_with_regexes(&stem));
         }

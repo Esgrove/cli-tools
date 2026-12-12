@@ -109,6 +109,12 @@ mod test_desktop_commands {
     }
 
     #[test]
+    fn a_missing_program_is_an_error() {
+        let command = Command::new("cli-tools-no-such-program-for-desktop-tests");
+        assert!(spawn_detached(command).is_err());
+    }
+
+    #[test]
     fn opening_passes_the_path_as_one_argument() {
         let path = PathBuf::from("folder with spaces").join("movie & more.mp4");
         let command = open_command(&path);
