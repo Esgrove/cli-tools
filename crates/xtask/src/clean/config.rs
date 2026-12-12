@@ -774,7 +774,7 @@ fn windows_system_directories(env_lookup: &dyn Fn(&str) -> Option<String>) -> Wi
 }
 
 /// Split `path` into lowercase components, the form Windows compares paths in.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn folded_components(path: &Path) -> Vec<String> {
     path.components()
         .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
