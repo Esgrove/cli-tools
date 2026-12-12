@@ -702,7 +702,13 @@ mod test_remove_volume {
         let temp = TempDir::new().unwrap();
         let (db_path, stray_id) = seeded_database(&temp);
 
-        remove_volume_with_running_check(&db_path, r"c:\temp\scratch\root", true, false).unwrap();
+        // Windows matches mount points ignoring case, other platforms need the exact case.
+        let selector = if cfg!(windows) {
+            r"c:\temp\scratch\root"
+        } else {
+            r"C:\Temp\scratch\root"
+        };
+        remove_volume_with_running_check(&db_path, selector, true, false).unwrap();
 
         let database = Database::open(&db_path).unwrap();
         let volumes = database.get_all_volumes().unwrap();
