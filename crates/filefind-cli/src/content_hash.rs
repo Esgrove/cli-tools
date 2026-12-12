@@ -275,4 +275,16 @@ mod test_identical_content_groups {
     fn no_groups_hash_nothing() {
         assert_eq!(identical_content_groups(&[], false).unwrap(), Vec::new());
     }
+
+    #[test]
+    fn failed_inspections_and_hashes_are_counted_as_unreadable() {
+        let mut progress = HashProgress::new(false);
+        let error = anyhow::anyhow!("offline");
+
+        progress.inspect_failed(Path::new("first.bin"), &error);
+        progress.hash_failed(Path::new("second.bin"), &error);
+        progress.hash_failed(Path::new("third.bin"), &error);
+
+        assert_eq!(progress.unreadable_files, 3);
+    }
 }
