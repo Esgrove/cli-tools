@@ -1,13 +1,15 @@
 //! Metadata collection and exact content hash helpers for `dupefind`.
 //!
-//! This module owns ffprobe cache integration, BLAKE3 hash calculation, file fingerprinting,
-//! and cache aware grouping of files with identical contents.
+//! This module owns ffprobe cache integration, the Ctrl+C handling and progress bar of the hash search,
+//! and the cache selection for the library hash search that groups files with identical contents.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(test))]
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use colored::Colorize;
@@ -17,16 +19,12 @@ use indicatif::ProgressStyle;
 use rayon::prelude::*;
 
 use cli_tools_common::print_yellow;
-use cli_tools_dupefind::hash::{
-    CalculatedFileHash, IndexedFileHash, calculate_file_hash_with_progress, collect_hash_candidates, group_hash_matches,
-};
+pub use cli_tools_dupefind::hash::HashSearchOutcome;
+use cli_tools_dupefind::hash::{HashProgressObserver, find_cached_hash_matches};
 use cli_tools_dupefind::{DupeFileInfo, DuplicateGroup};
 use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
-use cli_tools_media::scan_cache::{CachedFileHash, ScanCache};
+use cli_tools_media::scan_cache::ScanCache;
 use cli_tools_media::video_info::VideoInfo;
-
-/// Flush newly computed hashes to `cli-tools.redb` every this many files so interrupted runs keep progress.
-const HASH_CHECKPOINT_INTERVAL: usize = 16;
 
 #[cfg(not(test))]
 pub const PROGRESS_BAR_CHARS: &str = "=>-";
@@ -65,17 +63,87 @@ struct ProbedMetadata {
     fingerprint: Option<FileFingerprint>,
 }
 
+/// Hash progress observer that drives a byte progress bar and prints problems in yellow.
+struct ProgressBarHashObserver {
+    /// Bar showing hashed bytes, hidden in tests.
+    progress_bar: ProgressBar,
+    /// Whether to print the cache hit and miss counts.
+    verbose: bool,
+}
+
 /// RAII guard that marks exact content hashing inactive when the hash pass exits.
 #[cfg(not(test))]
 struct HashingScopeGuard;
 
-/// Outcome of exact content hashing for duplicate detection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HashSearchOutcome {
-    /// Hashing completed and produced these exact content duplicate groups.
-    Completed(Vec<Vec<usize>>),
-    /// Hashing was interrupted after flushing computed hashes to the cache.
-    Interrupted,
+impl ProgressBarHashObserver {
+    /// Create an observer whose bar is sized once hashing starts.
+    fn new(verbose: bool) -> Self {
+        #[cfg(test)]
+        let progress_bar = ProgressBar::hidden();
+        #[cfg(not(test))]
+        let progress_bar = {
+            let progress_bar = ProgressBar::new(0);
+            progress_bar.set_style(
+                ProgressStyle::default_bar()
+                    .template(HASH_PROGRESS_BAR_TEMPLATE)
+                    .expect("Failed to set hash progress bar template")
+                    .progress_chars(PROGRESS_BAR_CHARS),
+            );
+            progress_bar
+        };
+        Self { progress_bar, verbose }
+    }
+}
+
+impl HashProgressObserver for ProgressBarHashObserver {
+    fn inspect_failed(&mut self, path: &Path, error: &anyhow::Error) {
+        print_yellow!("Could not inspect {} for hashing: {error}", path.display());
+    }
+
+    fn cache_read_failed(&mut self, error: &anyhow::Error) {
+        print_yellow!("Could not read hash cache: {error}");
+    }
+
+    fn cache_lookup_finished(&mut self, hits: usize, misses: usize) {
+        if self.verbose {
+            println!(
+                "Hash cache: {}, {}",
+                cli_tools_common::count_label(hits, "hit", "hits"),
+                cli_tools_common::count_label(misses, "miss", "misses")
+            );
+        }
+    }
+
+    fn hashing_started(&mut self, _total_files: usize, total_bytes: u64) {
+        self.progress_bar.set_length(total_bytes);
+    }
+
+    fn file_started(&mut self, position: usize, total_files: usize, path: &Path) {
+        self.progress_bar.set_message(format!(
+            "[{position}/{total_files}] {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+
+    fn bytes_hashed(&mut self, bytes: u64) {
+        self.progress_bar.inc(bytes);
+    }
+
+    fn hash_failed(&mut self, _path: &Path, error: &anyhow::Error) {
+        print_yellow!("Could not hash file: {error:#}");
+    }
+
+    fn cache_write_failed(&mut self, error: &anyhow::Error) {
+        print_yellow!("Failed to write hash cache: {error}");
+    }
+
+    fn interrupted(&mut self) {
+        print_yellow!("Interrupted while hashing, flushing computed hashes to cache...");
+    }
+
+    fn hashing_finished(&mut self) {
+        self.progress_bar.finish_and_clear();
+    }
 }
 
 #[cfg(not(test))]
@@ -192,7 +260,8 @@ pub fn find_hash_matches_with_abort(
         None
     };
 
-    find_hash_matches_with_cache_and_abort(files, verbose, hash_cache.as_mut(), abort_flag)
+    let mut observer = ProgressBarHashObserver::new(verbose);
+    find_cached_hash_matches(files, hash_cache.as_mut(), abort_flag, &mut observer)
 }
 
 /// Install the process `Ctrl+C` handler once so hashing flushes its checkpoint on the first interrupt
@@ -283,167 +352,6 @@ fn collect_metadata_for_groups_with_cache(
     metadata
 }
 
-/// Find hash matches while incrementally checkpointing computed hashes to `hash_cache`.
-#[cfg(test)]
-fn find_hash_matches_with_cache(
-    files: &[DupeFileInfo],
-    verbose: bool,
-    hash_cache: Option<&mut ScanCache>,
-) -> Vec<Vec<usize>> {
-    let abort_flag = AtomicBool::new(false);
-    match find_hash_matches_with_cache_and_abort(files, verbose, hash_cache, &abort_flag) {
-        HashSearchOutcome::Completed(matches) => matches,
-        HashSearchOutcome::Interrupted => Vec::new(),
-    }
-}
-
-/// Find hash matches while incrementally checkpointing computed hashes and observing `abort_flag`.
-fn find_hash_matches_with_cache_and_abort(
-    files: &[DupeFileInfo],
-    verbose: bool,
-    hash_cache: Option<&mut ScanCache>,
-    abort_flag: &AtomicBool,
-) -> HashSearchOutcome {
-    find_hash_matches_inner(files, verbose, hash_cache, abort_flag, |_| {})
-}
-
-/// Inner hashing loop with a per-file hook for deterministic interruption tests.
-fn find_hash_matches_inner(
-    files: &[DupeFileInfo],
-    verbose: bool,
-    mut hash_cache: Option<&mut ScanCache>,
-    abort_flag: &AtomicBool,
-    mut on_file_hashed: impl FnMut(usize),
-) -> HashSearchOutcome {
-    let collection = collect_hash_candidates(files);
-    for (path, error) in collection.errors {
-        print_yellow!("Could not inspect {} for hashing: {error}", path.display());
-    }
-    if collection.candidates.is_empty() {
-        return HashSearchOutcome::Completed(Vec::new());
-    }
-
-    let cached_entries = hash_cache
-        .as_deref()
-        .map_or_else(|| Ok(HashMap::new()), ScanCache::get_all_hashes)
-        .unwrap_or_else(|error| {
-            print_yellow!("Could not read hash cache: {error}");
-            HashMap::new()
-        });
-
-    let mut hash_values = Vec::with_capacity(collection.candidates.len());
-    let mut cache_misses = Vec::new();
-    for candidate in collection.candidates {
-        // Like cache writes, lookups require a lossless path key.
-        if let Some(path_key) = candidate.path.to_str()
-            && let Some(cached) = cached_entries.get(path_key)
-            && cached.is_current(candidate.fingerprint.size_bytes, candidate.fingerprint.modified_time_ns)
-        {
-            hash_values.push(IndexedFileHash {
-                index: candidate.index,
-                size_bytes: cached.size_bytes,
-                blake3_hash: cached.blake3_hash.clone(),
-            });
-        } else {
-            cache_misses.push(candidate);
-        }
-    }
-
-    let cache_hit_count = hash_values.len();
-    if verbose {
-        println!(
-            "Hash cache: {}, {}",
-            cli_tools_common::count_label(cache_hit_count, "hit", "hits"),
-            cli_tools_common::count_label(cache_misses.len(), "miss", "misses")
-        );
-    }
-
-    #[cfg(not(test))]
-    let total_hash_bytes: u64 = cache_misses
-        .iter()
-        .map(|candidate| candidate.fingerprint.size_bytes)
-        .sum();
-    #[cfg(test)]
-    let progress_bar = ProgressBar::hidden();
-    #[cfg(not(test))]
-    let progress_bar = {
-        let progress_bar = ProgressBar::new(total_hash_bytes);
-        progress_bar.set_style(
-            ProgressStyle::default_bar()
-                .template(HASH_PROGRESS_BAR_TEMPLATE)
-                .expect("Failed to set hash progress bar template")
-                .progress_chars(PROGRESS_BAR_CHARS),
-        );
-        progress_bar
-    };
-
-    let total_hash_files = cache_misses.len();
-    let mut pending_checkpoint: Vec<CalculatedFileHash> = Vec::with_capacity(HASH_CHECKPOINT_INTERVAL);
-    let mut interrupted = false;
-    for (index, candidate) in cache_misses.iter().enumerate() {
-        if abort_flag.load(Ordering::SeqCst) {
-            print_yellow!("Interrupted while hashing, flushing computed hashes to cache...");
-            interrupted = true;
-            break;
-        }
-        progress_bar.set_message(format!(
-            "[{}/{}] {}",
-            index + 1,
-            total_hash_files,
-            candidate.path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        match calculate_file_hash_with_progress(candidate, |bytes_read| progress_bar.inc(bytes_read)) {
-            Ok(calculated) => {
-                hash_values.push(calculated.indexed_hash());
-                pending_checkpoint.push(calculated);
-                if pending_checkpoint.len() >= HASH_CHECKPOINT_INTERVAL {
-                    flush_hash_checkpoint(hash_cache.as_deref_mut(), &mut pending_checkpoint);
-                }
-                on_file_hashed(index);
-            }
-            Err(error) => print_yellow!("Could not hash file: {error:#}"),
-        }
-    }
-    if !interrupted && abort_flag.load(Ordering::SeqCst) {
-        print_yellow!("Interrupted while hashing, flushing computed hashes to cache...");
-        interrupted = true;
-    }
-    progress_bar.finish_and_clear();
-    flush_hash_checkpoint(hash_cache, &mut pending_checkpoint);
-
-    if interrupted {
-        HashSearchOutcome::Interrupted
-    } else {
-        HashSearchOutcome::Completed(group_hash_matches(&hash_values))
-    }
-}
-
-/// Flush accumulated calculated hashes into the shared `ScanCache` and clear the buffer.
-fn flush_hash_checkpoint(hash_cache: Option<&mut ScanCache>, buffer: &mut Vec<CalculatedFileHash>) {
-    if buffer.is_empty() {
-        return;
-    }
-    if let Some(cache) = hash_cache {
-        let cache_values: Vec<CachedFileHash> = buffer
-            .iter()
-            .map(|calculated| CachedFileHash {
-                size_bytes: calculated.fingerprint.size_bytes,
-                modified_time_ns: calculated.fingerprint.modified_time_ns,
-                blake3_hash: calculated.hash.to_string(),
-            })
-            .collect();
-        let entries: Vec<(&Path, &CachedFileHash)> = buffer
-            .iter()
-            .zip(&cache_values)
-            .map(|(calculated, cached)| (calculated.path.as_path(), cached))
-            .collect();
-        if let Err(error) = cache.batch_upsert_hashes(&entries) {
-            print_yellow!("Failed to write hash cache: {error}");
-        }
-    }
-    buffer.clear();
-}
-
 /// Collect video metadata in parallel using Rayon.
 fn collect_metadata_parallel(files: Vec<ProbeCandidate>) -> Vec<ProbedMetadata> {
     #[cfg(not(test))]
@@ -520,151 +428,6 @@ mod test_hash_matches {
     use super::*;
 
     #[test]
-    fn finds_identical_files_with_different_filenames_and_reuses_cache() {
-        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
-        let first_path = temp_directory.path().join("first.mp4");
-        let second_path = temp_directory.path().join("completely.different.name.mp4");
-        let unique_path = temp_directory.path().join("unique.mp4");
-        fs::write(&first_path, b"same bytes").expect("should write first file");
-        fs::write(&second_path, b"same bytes").expect("should write second file");
-        fs::write(&unique_path, b"different!").expect("should write unique file");
-
-        let files = vec![
-            DupeFileInfo::new(first_path, "mp4".to_string()),
-            DupeFileInfo::new(second_path, "mp4".to_string()),
-            DupeFileInfo::new(unique_path, "mp4".to_string()),
-        ];
-        let database_path = temp_directory.path().join("hash-cache.db");
-        let mut cache = ScanCache::open_at(&database_path).expect("should open hash cache");
-
-        let matches = find_hash_matches_with_cache(&files, false, Some(&mut cache));
-
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0], vec![0, 1]);
-        assert_eq!(cache.get_all_hashes().expect("should read hashes").len(), 3);
-
-        let cached_matches = find_hash_matches_with_cache(&files, false, Some(&mut cache));
-        assert_eq!(cached_matches, matches);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_path_does_not_use_the_literal_replacement_characters_cached_hash() {
-        let tree = cli_tools_common::test_support::TempTree::new();
-        let Some(raw_path) = tree.non_utf8_file("videos", "clip", "mp4") else {
-            return;
-        };
-        fs::write(&raw_path, b"RAW").unwrap();
-        let replacement_path = tree.file_with("videos/clip\u{fffd}.mp4", b"UTF");
-        let matching_path = tree.file_with("videos/matching.mp4", b"RAW");
-        assert!(raw_path.to_str().is_none());
-        assert_eq!(raw_path.to_string_lossy(), replacement_path.to_str().unwrap());
-
-        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        for path in [&raw_path, &replacement_path] {
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(modified)
-                .unwrap();
-        }
-        let fingerprint = fingerprint_file(&replacement_path).unwrap();
-        assert_eq!(fingerprint_file(&raw_path).unwrap(), fingerprint);
-        let replacement_hash = CachedFileHash {
-            size_bytes: fingerprint.size_bytes,
-            modified_time_ns: fingerprint.modified_time_ns,
-            blake3_hash: blake3::hash(b"UTF").to_string(),
-        };
-        let mut cache = ScanCache::open_at(&tree.join("hash-cache.db")).unwrap();
-        assert_eq!(
-            cache
-                .batch_upsert_hashes(&[(&replacement_path, &replacement_hash)])
-                .unwrap(),
-            1
-        );
-        let files = [
-            DupeFileInfo::new(raw_path, "mp4".to_string()),
-            DupeFileInfo::new(replacement_path, "mp4".to_string()),
-            DupeFileInfo::new(matching_path, "mp4".to_string()),
-        ];
-
-        let matches = find_hash_matches_with_cache(&files, false, Some(&mut cache));
-
-        assert_eq!(matches, vec![vec![0, 2]]);
-    }
-
-    #[test]
-    fn replaces_stale_cached_hash_after_file_changes() {
-        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
-        let first_path = temp_directory.path().join("first.mp4");
-        let second_path = temp_directory.path().join("second.mp4");
-        fs::write(&first_path, b"same bytes").expect("should write first file");
-        fs::write(&second_path, b"same bytes").expect("should write second file");
-        let files = vec![
-            DupeFileInfo::new(first_path, "mp4".to_string()),
-            DupeFileInfo::new(second_path.clone(), "mp4".to_string()),
-        ];
-        let database_path = temp_directory.path().join("hash-cache.db");
-        let mut cache = ScanCache::open_at(&database_path).expect("should open hash cache");
-        assert_eq!(
-            find_hash_matches_with_cache(&files, false, Some(&mut cache)),
-            vec![vec![0, 1]]
-        );
-
-        fs::write(&second_path, b"different!").expect("should change second file");
-        let current_fingerprint =
-            cli_tools_media::file_hash::fingerprint_file(&second_path).expect("should fingerprint changed file");
-        let stale_hash = CachedFileHash {
-            size_bytes: current_fingerprint.size_bytes,
-            modified_time_ns: current_fingerprint.modified_time_ns.saturating_sub(1),
-            blake3_hash: blake3::hash(b"same bytes").to_string(),
-        };
-        cache
-            .batch_upsert_hashes(&[(&second_path, &stale_hash)])
-            .expect("should write stale hash entry");
-
-        let matches = find_hash_matches_with_cache(&files, false, Some(&mut cache));
-        let cached_entries = cache.get_all_hashes().expect("should read refreshed hashes");
-        let refreshed = cached_entries
-            .get(second_path.to_string_lossy().as_ref())
-            .expect("expected refreshed second file hash");
-
-        assert_eq!(matches, [] as [Vec<usize>; 0]);
-        assert_eq!(refreshed.blake3_hash, blake3::hash(b"different!").to_string());
-        assert_eq!(refreshed.modified_time_ns, current_fingerprint.modified_time_ns);
-    }
-
-    #[test]
-    fn preserves_file_order_with_mixed_cache_hits_and_misses() {
-        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
-        let first_path = temp_directory.path().join("first.mp4");
-        let second_path = temp_directory.path().join("second.mp4");
-        fs::write(&first_path, b"same bytes").expect("should write first file");
-        fs::write(&second_path, b"same bytes").expect("should write second file");
-        let files = vec![
-            DupeFileInfo::new(first_path, "mp4".to_string()),
-            DupeFileInfo::new(second_path.clone(), "mp4".to_string()),
-        ];
-        let database_path = temp_directory.path().join("hash-cache.db");
-        let mut cache = ScanCache::open_at(&database_path).expect("should open hash cache");
-        let fingerprint =
-            cli_tools_media::file_hash::fingerprint_file(&second_path).expect("should fingerprint second file");
-        let cached_hash = CachedFileHash {
-            size_bytes: fingerprint.size_bytes,
-            modified_time_ns: fingerprint.modified_time_ns,
-            blake3_hash: blake3::hash(b"same bytes").to_string(),
-        };
-        cache
-            .batch_upsert_hashes(&[(&second_path, &cached_hash)])
-            .expect("should cache second file hash");
-
-        let matches = find_hash_matches_with_cache(&files, false, Some(&mut cache));
-
-        assert_eq!(matches, vec![vec![0, 1]]);
-    }
-
-    #[test]
     fn disabled_hash_comparison_finds_nothing() {
         let files = vec![DupeFileInfo::new(PathBuf::from("missing.mp4"), "mp4".to_string())];
 
@@ -675,7 +438,7 @@ mod test_hash_matches {
     }
 
     #[test]
-    fn verbose_hashing_without_cache_still_groups_identical_files() {
+    fn hashing_without_cache_groups_identical_files() {
         let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
         let first_path = temp_directory.path().join("first.mp4");
         let second_path = temp_directory.path().join("second.mp4");
@@ -686,18 +449,10 @@ mod test_hash_matches {
             DupeFileInfo::new(second_path, "mp4".to_string()),
         ];
 
-        assert_eq!(find_hash_matches_with_cache(&files, true, None), vec![vec![0, 1]]);
-    }
-
-    #[test]
-    fn missing_files_are_reported_and_skipped() {
-        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
-        let files = vec![
-            DupeFileInfo::new(temp_directory.path().join("missing.mp4"), "mp4".to_string()),
-            DupeFileInfo::new(temp_directory.path().join("also-missing.mp4"), "mp4".to_string()),
-        ];
-
-        assert_eq!(find_hash_matches_with_cache(&files, true, None), [] as [Vec<usize>; 0]);
+        assert_eq!(
+            find_hash_matches(&files, true, false, true),
+            HashSearchOutcome::Completed(vec![vec![0, 1]])
+        );
     }
 }
 
@@ -779,47 +534,6 @@ mod test_collect_metadata {
                 .get(&path)
                 .is_none_or(|info| info.codec.as_deref() != Some("hevc") && info.size_bytes == Some(11)),
             "a size mismatch should not use the cached entry"
-        );
-    }
-}
-
-#[cfg(test)]
-mod test_hash_interruption {
-    use std::fs;
-
-    use super::*;
-
-    #[test]
-    fn interruption_flushes_computed_hashes_and_returns_interrupted() {
-        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
-        let first_path = temp_directory.path().join("first.mp4");
-        let second_path = temp_directory.path().join("second.mp4");
-        let third_path = temp_directory.path().join("third.mp4");
-        fs::write(&first_path, b"same bytes").unwrap();
-        fs::write(&second_path, b"same bytes").unwrap();
-        fs::write(&third_path, b"same bytes").unwrap();
-
-        let files = vec![
-            DupeFileInfo::new(first_path, "mp4".to_string()),
-            DupeFileInfo::new(second_path, "mp4".to_string()),
-            DupeFileInfo::new(third_path, "mp4".to_string()),
-        ];
-        let database_path = temp_directory.path().join("hash-cache.db");
-        let mut cache = ScanCache::open_at(&database_path).expect("should open hash cache");
-        let abort_flag = AtomicBool::new(false);
-
-        let outcome = find_hash_matches_inner(&files, false, Some(&mut cache), &abort_flag, |index| {
-            if index == 0 {
-                abort_flag.store(true, Ordering::SeqCst);
-            }
-        });
-
-        assert_eq!(outcome, HashSearchOutcome::Interrupted);
-        let cached = cache.get_all_hashes().expect("should read flushed hash cache");
-        assert_eq!(
-            cached.len(),
-            1,
-            "the hash computed before interruption must be flushed while remaining files are skipped"
         );
     }
 }
