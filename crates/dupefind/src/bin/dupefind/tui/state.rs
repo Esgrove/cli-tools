@@ -20,6 +20,19 @@ pub(super) struct TuiState {
     pub(super) cursor_pos: usize,
     /// Whether to show confirmation dialog
     pub(super) confirming: bool,
+    /// Whether the help overlay is shown.
+    pub(super) show_help: bool,
+    /// Outcome of the last open or reveal, shown until the next key press.
+    pub(super) message: Option<StatusMessage>,
+}
+
+/// A short note in the key hint line about the last open or reveal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StatusMessage {
+    /// Text of the note.
+    pub(super) text: String,
+    /// The action failed.
+    pub(super) is_error: bool,
 }
 
 /// Action to perform on a duplicate group
@@ -38,6 +51,13 @@ pub(super) enum DuplicateAction {
     Quit,
 }
 
+/// Desktop action on the selected file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Launch {
+    Open,
+    Reveal,
+}
+
 impl TuiState {
     /// Create initial TUI state with the first entry selected.
     pub(super) const fn new() -> Self {
@@ -48,7 +68,23 @@ impl TuiState {
             edit_buffer: String::new(),
             cursor_pos: 0,
             confirming: false,
+            show_help: false,
+            message: None,
         }
+    }
+
+    /// Show the outcome of opening or revealing `file` in the key hint line.
+    pub(super) fn report_launch(&mut self, launch: Launch, file: &DupeFileInfo, result: std::io::Result<()>) {
+        self.message = Some(match result {
+            Ok(()) => StatusMessage {
+                text: format!("{} {}", launch.past_tense(), file.filename),
+                is_error: false,
+            },
+            Err(error) => StatusMessage {
+                text: format!("Could not {} {}: {error}", launch.verb(), file.filename),
+                is_error: true,
+            },
+        });
     }
 
     /// Move selection down by one row without exceeding the item count.
@@ -120,6 +156,24 @@ impl TuiState {
     }
 }
 
+impl Launch {
+    /// The action as a verb.
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Reveal => "reveal",
+        }
+    }
+
+    /// The finished action.
+    const fn past_tense(self) -> &'static str {
+        match self {
+            Self::Open => "Opened",
+            Self::Reveal => "Revealed",
+        }
+    }
+}
+
 /// Handle a key press while the inline rename editor is active.
 pub(super) fn handle_editing_key(
     code: KeyCode,
@@ -166,6 +220,36 @@ pub(super) fn handle_editing_key(
         _ => {}
     }
     None
+}
+
+#[cfg(test)]
+mod test_report_launch {
+    use super::*;
+    use crate::tui::test_helpers::file;
+
+    #[test]
+    fn success_and_failure_are_reported_with_the_file_name() {
+        let info = file("/videos/movie.mp4");
+        let mut state = TuiState::new();
+
+        state.report_launch(Launch::Open, &info, Ok(()));
+        assert_eq!(
+            state.message,
+            Some(StatusMessage {
+                text: "Opened movie.mp4".to_string(),
+                is_error: false,
+            })
+        );
+
+        state.report_launch(Launch::Reveal, &info, Err(std::io::Error::other("no file manager")));
+        assert_eq!(
+            state.message,
+            Some(StatusMessage {
+                text: "Could not reveal movie.mp4: no file manager".to_string(),
+                is_error: true,
+            })
+        );
+    }
 }
 
 #[cfg(test)]

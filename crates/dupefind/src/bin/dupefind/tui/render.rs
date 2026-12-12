@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::prelude::*;
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, List, ListItem, ListState, Padding, Paragraph, Row, Table, TableState,
+    Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Table, TableState,
 };
 
 use cli_tools_common::MatchRange;
@@ -35,6 +35,21 @@ const DETAIL_LABEL_WIDTH: usize = 10;
 const MIN_NAME_WIDTH: u16 = 36;
 /// Width the marker column, the borders, and the padding of the table take.
 const TABLE_FRAME_WIDTH: u16 = 6;
+/// Every key of the review and what it does, as the help overlay lists them.
+const HELP_KEYS: [(&str, &str); 12] = [
+    ("↑ ↓  k j", "select a file"),
+    ("Enter", "keep the selected file and remove the others"),
+    ("r", "rename the selected file, keep it, and remove the others"),
+    ("n", "rename the selected file and keep every file"),
+    ("s", "skip the group"),
+    ("o", "open the selected file"),
+    ("e", "reveal the selected file in the file manager"),
+    ("?", "show this help"),
+    ("q  Esc", "stop reviewing and apply the decisions so far"),
+    ("Ctrl+C", "stop reviewing"),
+    ("y  n", "answer the confirmation"),
+    ("Esc", "cancel renaming"),
+];
 /// Separator between the header figures.
 const SEPARATOR: &str = " │ ";
 
@@ -181,6 +196,9 @@ pub(super) fn render_ui(
     if prompting {
         render_prompt(frame, session, group, state, prompt_area);
     }
+    if state.show_help {
+        render_help(frame, &session.theme, area);
+    }
 }
 
 /// Lines of the detail pane for the selected file.
@@ -259,7 +277,13 @@ fn header_line(session: &ReviewSession, group: &GroupView) -> Line<'static> {
 
 /// The key hints for the current mode.
 fn key_hints(theme: &TuiTheme, state: &TuiState) -> Line<'static> {
-    let hints: &[(&str, &str)] = if state.editing {
+    if let Some(message) = &state.message {
+        let style = if message.is_error { theme.danger } else { theme.positive };
+        return Line::from(vec![Span::raw(" "), Span::styled(message.text.clone(), style)]);
+    }
+    let hints: &[(&str, &str)] = if state.show_help {
+        &[("any key", "close the help")]
+    } else if state.editing {
         &[("⏎", "confirm"), ("esc", "cancel"), ("←→", "move cursor")]
     } else if state.confirming {
         &[("y", "keep and remove the others"), ("n", "cancel")]
@@ -270,6 +294,9 @@ fn key_hints(theme: &TuiTheme, state: &TuiState) -> Line<'static> {
             ("r", "rename and keep"),
             ("n", "rename only"),
             ("s", "skip"),
+            ("o", "open"),
+            ("e", "reveal"),
+            ("?", "help"),
             ("q", "quit"),
         ]
     };
@@ -466,6 +493,27 @@ fn render_prompt(frame: &mut Frame, session: &ReviewSession, group: &GroupView, 
     frame.render_widget(
         Paragraph::new(line).block(panel(theme, Span::styled(title, theme.accent), true)),
         area,
+    );
+}
+
+/// The help overlay listing every key, centered over `area`.
+fn render_help(frame: &mut Frame, theme: &TuiTheme, area: Rect) {
+    let key_width = HELP_KEYS.iter().map(|(key, _)| key.chars().count()).max().unwrap_or(0) + 2;
+    let lines: Vec<Line> = HELP_KEYS
+        .iter()
+        .map(|(key, description)| {
+            Line::from(vec![
+                Span::styled(format!("{key:<key_width$}"), theme.accent),
+                Span::styled(*description, theme.text),
+            ])
+        })
+        .collect();
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_add(2);
+    let popup = area.centered(Constraint::Max(72), Constraint::Max(height));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(panel(theme, Span::styled(" Keys ", theme.accent), true)),
+        popup,
     );
 }
 
@@ -777,6 +825,7 @@ mod test_highlighted_name {
 #[cfg(test)]
 mod test_render_ui {
     use super::*;
+    use crate::tui::state::Launch;
     use crate::tui::test_helpers::*;
 
     #[test]
@@ -913,6 +962,31 @@ mod test_render_ui {
         };
         assert_eq!(cell_style("3840x2160").fg, best.fg);
         assert_ne!(cell_style("1280x720").fg, best.fg);
+    }
+
+    #[test]
+    fn the_help_overlay_lists_the_keys() {
+        let only = file("/videos/movie.mp4");
+        let fixture = SessionFixture::new(&[&only]);
+        let mut state = TuiState::new();
+        state.show_help = true;
+
+        let rows = fixture.render(&state, 120, 40).join("\n");
+
+        assert!(rows.contains("reveal the selected file in the file manager"), "{rows}");
+        assert!(rows.contains("close the help"), "{rows}");
+    }
+
+    #[test]
+    fn a_status_message_replaces_the_key_hints() {
+        let only = file("/videos/movie.mp4");
+        let fixture = SessionFixture::new(&[&only]);
+        let mut state = TuiState::new();
+        state.report_launch(Launch::Open, &only, Ok(()));
+
+        let rows = fixture.render(&state, 120, 40);
+
+        assert_eq!(rows.last().map(String::as_str), Some(" Opened movie.mp4"));
     }
 
     #[test]

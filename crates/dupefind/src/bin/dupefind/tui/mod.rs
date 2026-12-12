@@ -31,7 +31,7 @@ use cli_tools_media::video_info::VideoInfo;
 use self::actions::{GroupAction, apply_actions, capture_reviewed_identities};
 use self::render::render_ui;
 use self::session::{GroupStatus, GroupView, ReviewSession};
-use self::state::{DuplicateAction, TuiState, handle_editing_key};
+use self::state::{DuplicateAction, Launch, TuiState, handle_editing_key};
 use self::theme::TuiTheme;
 
 /// RAII guard that leaves the alternate screen and disables raw mode on drop.
@@ -154,7 +154,10 @@ fn handle_duplicate_group(
                 return Ok(DuplicateAction::Quit);
             }
 
-            if state.editing {
+            state.message = None;
+            if state.show_help {
+                state.show_help = false;
+            } else if state.editing {
                 if let Some(action) = handle_editing_key(key_event.code, &mut state, files) {
                     return Ok(action);
                 }
@@ -189,6 +192,23 @@ fn handle_duplicate_group(
                         state.start_editing(&selected_file.stem);
                         state.rename_only = true;
                     }
+                    KeyCode::Char('o') => {
+                        let selected_file = files.get(state.selected).context("Selected file is unavailable")?;
+                        state.report_launch(
+                            Launch::Open,
+                            selected_file,
+                            cli_tools_common::open_path(&selected_file.path),
+                        );
+                    }
+                    KeyCode::Char('e') => {
+                        let selected_file = files.get(state.selected).context("Selected file is unavailable")?;
+                        state.report_launch(
+                            Launch::Reveal,
+                            selected_file,
+                            cli_tools_common::reveal_path(&selected_file.path),
+                        );
+                    }
+                    KeyCode::Char('?') => state.show_help = true,
                     _ => {}
                 }
             }
