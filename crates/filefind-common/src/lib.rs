@@ -21,6 +21,7 @@ use windows_sys::Win32::System::Registry::{
 pub mod config;
 pub mod database;
 pub mod index_queue;
+pub mod index_read;
 pub mod index_updates;
 #[cfg(feature = "ipc")]
 pub mod ipc;
@@ -43,6 +44,7 @@ pub use database::{
 pub use index_queue::{
     DrainReport, drain_pending, enqueue, enqueue_default, enqueue_default_simultaneous_file_moves, pending_count,
 };
+pub use index_read::{IndexedFiles, read_default_index_files, read_index_files_with_config};
 pub use index_updates::{
     IndexUpdateReport, IndexUpdater, update_default_index, update_default_index_simultaneous_file_moves,
 };

@@ -19,6 +19,7 @@ use crate::types::{FileEntry, IndexedVolume, VolumeType};
 pub(crate) mod duplicates;
 pub(crate) mod schema;
 pub(crate) mod search;
+mod subtree;
 mod write_batch;
 mod write_scope;
 

@@ -1,0 +1,423 @@
+//! Reading the indexed files below chosen roots, for tools that take their candidate files from the index.
+//!
+//! A directory walk is slow on a network share, while the index already lists every file of its volumes.
+//! [`read_default_index_files`] reads the user's index the way the filefind CLI does:
+//! it never creates the database, applies the queued path changes first,
+//! and reports the roots the index cannot answer for, so the caller can walk those itself.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::UserConfig;
+use crate::database::Database;
+use crate::index_queue::drain_with_config;
+use crate::scope::{find_volume_id_for_path, path_to_utf8};
+use crate::types::FileEntry;
+
+/// The indexed files below the requested roots, and the roots the index does not cover.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IndexedFiles {
+    /// Files below the covered roots, without directories, each listed once even when roots overlap.
+    pub files: Vec<FileEntry>,
+    /// Requested roots, as given, that are not inside any indexed volume or whose volume is offline.
+    pub uncovered_roots: Vec<PathBuf>,
+    /// Errors of applying the queued path changes, which leave the read itself intact.
+    pub warnings: Vec<String>,
+}
+
+/// Read the files below `roots` from the user's filefind index.
+///
+/// Loads the filefind config, which `FILEFIND_CONFIG` and `FILEFIND_DB` can redirect,
+/// and reads the index it names with [`read_index_files_with_config`].
+///
+/// # Errors
+/// Returns an error if the index database does not exist, cannot be opened or read,
+/// or a root is not valid UTF-8.
+pub fn read_default_index_files(roots: &[PathBuf]) -> Result<IndexedFiles> {
+    read_index_files_with_config(&UserConfig::load(), roots)
+}
+
+/// Read the files below `roots` from the index database that `config` names.
+///
+/// Never creates the database.
+/// Applies the queued path changes first, the same way the filefind CLI does before it reads the index.
+/// Relative roots are resolved against the current directory.
+/// A root is uncovered when it is not inside any indexed volume or when its volume is offline.
+/// With no roots, returns every file of every online volume.
+///
+/// # Errors
+/// Returns an error if the index database does not exist, cannot be opened or read,
+/// or a root is not valid UTF-8.
+pub fn read_index_files_with_config(config: &UserConfig, roots: &[PathBuf]) -> Result<IndexedFiles> {
+    let database_path = config.database_path();
+    if !database_path.is_file() {
+        bail!("The filefind index does not exist: {}", database_path.display());
+    }
+    let warnings = drain_with_config(config);
+    let database = Database::open(&database_path)
+        .with_context(|| format!("Failed to open the filefind index: {}", database_path.display()))?;
+    let volumes = database.get_all_volumes()?;
+    let online_volume_ids: HashSet<i64> = volumes
+        .iter()
+        .filter(|volume| volume.is_online)
+        .filter_map(|volume| volume.id)
+        .collect();
+
+    if roots.is_empty() {
+        let files = database
+            .get_all_files()?
+            .into_iter()
+            .filter(|entry| !entry.is_directory && online_volume_ids.contains(&entry.volume_id))
+            .collect();
+        return Ok(IndexedFiles {
+            files,
+            uncovered_roots: Vec::new(),
+            warnings,
+        });
+    }
+
+    let mut indexed = IndexedFiles {
+        warnings,
+        ..IndexedFiles::default()
+    };
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for root in roots {
+        let absolute_root = std::path::absolute(root)
+            .with_context(|| format!("Failed to resolve the absolute path of {}", root.display()))?;
+        let root_string = path_to_utf8(&absolute_root)?;
+        let is_covered = find_volume_id_for_path(root_string, &volumes)
+            .is_some_and(|volume_id| online_volume_ids.contains(&volume_id));
+        if !is_covered {
+            indexed.uncovered_roots.push(root.clone());
+            continue;
+        }
+        for entry in database.files_under_path(root_string)? {
+            if online_volume_ids.contains(&entry.volume_id) && seen_paths.insert(entry.full_path.clone()) {
+                indexed.files.push(entry);
+            }
+        }
+    }
+    Ok(indexed)
+}
+
+#[cfg(test)]
+mod test_read_index_files_with_config {
+    use std::path::Path;
+
+    use cli_tools_common::PathChange;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::types::{IndexedVolume, VolumeType};
+
+    /// A temporary index database with two volumes, each a directory of the temporary directory.
+    struct TestIndex {
+        temp: TempDir,
+        database_path: PathBuf,
+        online_volume_id: i64,
+        offline_volume_id: i64,
+    }
+
+    impl TestIndex {
+        /// Create the database with an online volume at `online` and an offline volume at `offline`.
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let database_path = temp.path().join("filefind.redb");
+            let database = Database::open(&database_path).unwrap();
+            let online_volume_id = database
+                .upsert_volume(&IndexedVolume::new(
+                    "ONLINE".into(),
+                    path_string(&temp.path().join("online")),
+                    VolumeType::Local,
+                ))
+                .unwrap();
+            let offline_volume_id = database
+                .upsert_volume(&IndexedVolume::new(
+                    "OFFLINE".into(),
+                    path_string(&temp.path().join("offline")),
+                    VolumeType::Local,
+                ))
+                .unwrap();
+            database.set_volume_online(offline_volume_id, false).unwrap();
+            Self {
+                temp,
+                database_path,
+                online_volume_id,
+                offline_volume_id,
+            }
+        }
+
+        /// The path of `relative` below the temporary directory.
+        fn path(&self, relative: &str) -> PathBuf {
+            relative
+                .split('/')
+                .fold(self.temp.path().to_path_buf(), |path, part| path.join(part))
+        }
+
+        /// Index `relative` paths on the volume `volume_id`, with directories ending in a slash.
+        fn insert(&self, volume_id: i64, relative_paths: &[&str]) {
+            let database = Database::open(&self.database_path).unwrap();
+            for relative in relative_paths {
+                let is_directory = relative.ends_with('/');
+                let path = self.path(relative.trim_end_matches('/'));
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                database
+                    .insert_file(&FileEntry::new(volume_id, name, path_string(&path), is_directory))
+                    .unwrap();
+            }
+        }
+
+        /// A config that points at this database.
+        fn config(&self) -> UserConfig {
+            let mut config = UserConfig::default();
+            config.daemon.database_path = Some(self.database_path.clone());
+            config
+        }
+
+        /// The files read below `roots`, relative to the temporary directory with forward slashes, sorted.
+        fn read_relative(&self, roots: &[PathBuf]) -> (Vec<String>, IndexedFiles) {
+            let indexed = read_index_files_with_config(&self.config(), roots).unwrap();
+            let mut relative: Vec<String> = indexed
+                .files
+                .iter()
+                .map(|entry| {
+                    Path::new(&entry.full_path)
+                        .strip_prefix(self.temp.path())
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            relative.sort();
+            (relative, indexed)
+        }
+    }
+
+    /// The UTF-8 string of a test path.
+    fn path_string(path: &Path) -> String {
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn reads_the_files_of_nested_trees_below_each_root() {
+        let index = TestIndex::new();
+        index.insert(
+            index.online_volume_id,
+            &[
+                "online/a/",
+                "online/a/one.txt",
+                "online/a/nested/",
+                "online/a/nested/two.txt",
+                "online/a/nested/deeper/three.txt",
+                "online/ab/sibling.txt",
+                "online/b/four.txt",
+            ],
+        );
+
+        let (files, indexed) = index.read_relative(&[index.path("online/a"), index.path("online/b")]);
+
+        assert_eq!(
+            files,
+            vec![
+                "online/a/nested/deeper/three.txt",
+                "online/a/nested/two.txt",
+                "online/a/one.txt",
+                "online/b/four.txt",
+            ]
+        );
+        assert_eq!(indexed.uncovered_roots, Vec::<PathBuf>::new());
+        assert_eq!(indexed.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn overlapping_roots_list_each_file_once() {
+        let index = TestIndex::new();
+        index.insert(index.online_volume_id, &["online/a/one.txt", "online/a/nested/two.txt"]);
+
+        let (files, _) = index.read_relative(&[index.path("online"), index.path("online/a/nested")]);
+
+        assert_eq!(files, vec!["online/a/nested/two.txt", "online/a/one.txt"]);
+    }
+
+    #[test]
+    fn a_covered_root_without_entries_returns_no_files() {
+        let index = TestIndex::new();
+        index.insert(index.online_volume_id, &["online/a/one.txt"]);
+
+        let (files, indexed) = index.read_relative(&[index.path("online/empty")]);
+
+        assert_eq!(files, Vec::<String>::new());
+        assert_eq!(indexed.uncovered_roots, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn roots_of_offline_volumes_and_outside_the_index_are_uncovered() {
+        let index = TestIndex::new();
+        index.insert(index.online_volume_id, &["online/one.txt"]);
+        index.insert(index.offline_volume_id, &["offline/two.txt"]);
+        let offline_root = index.path("offline");
+        let outside_root = index.path("elsewhere");
+
+        let (files, indexed) = index.read_relative(&[offline_root.clone(), index.path("online"), outside_root.clone()]);
+
+        assert_eq!(files, vec!["online/one.txt"]);
+        assert_eq!(indexed.uncovered_roots, vec![offline_root, outside_root]);
+    }
+
+    #[test]
+    fn no_roots_reads_every_file_of_the_online_volumes() {
+        let index = TestIndex::new();
+        index.insert(
+            index.online_volume_id,
+            &["online/dir/", "online/dir/one.txt", "online/two.txt"],
+        );
+        index.insert(index.offline_volume_id, &["offline/three.txt"]);
+
+        let (files, indexed) = index.read_relative(&[]);
+
+        assert_eq!(files, vec!["online/dir/one.txt", "online/two.txt"]);
+        assert_eq!(indexed.uncovered_roots, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn applies_the_queued_path_changes_before_reading() {
+        let index = TestIndex::new();
+        index.insert(index.online_volume_id, &["online/old.txt"]);
+        let database = Database::open(&index.database_path).unwrap();
+        crate::index_queue::enqueue(
+            &database,
+            &[PathChange::moved_file(
+                index.path("online/old.txt"),
+                index.path("online/new.txt"),
+            )],
+            false,
+        )
+        .unwrap();
+        drop(database);
+
+        let (files, indexed) = index.read_relative(&[index.path("online")]);
+
+        assert_eq!(files, vec!["online/new.txt"]);
+        assert_eq!(indexed.warnings, Vec::<String>::new());
+        let database = Database::open(&index.database_path).unwrap();
+        assert_eq!(crate::index_queue::pending_count(&database).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_missing_database_is_an_error_and_is_not_created() {
+        let temp = TempDir::new().unwrap();
+        let database_path = temp.path().join("missing.redb");
+        let mut config = UserConfig::default();
+        config.daemon.database_path = Some(database_path.clone());
+
+        let error = read_index_files_with_config(&config, &[]).unwrap_err();
+
+        assert!(format!("{error:#}").contains("does not exist"));
+        assert!(!database_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod test_read_default_index_files {
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV};
+    use crate::types::{IndexedVolume, VolumeType};
+
+    /// Environment variable that tells the child test it runs inside a parent test.
+    const CHILD_MARKER_ENV: &str = "FILEFIND_INDEX_READ_TEST_CHILD";
+
+    /// Full name of the child test, which reads the index that the environment names.
+    const CHILD_TEST_NAME: &str = "index_read::test_read_default_index_files::child_reads_the_environment_index";
+
+    /// Run the child test in a new process of this test binary with `FILEFIND_DB` set to `database_path`
+    /// and `FILEFIND_CONFIG` set to a missing file, and return its standard output.
+    ///
+    /// The environment of this process cannot change without unsafe code,
+    /// and the config path is read once per process.
+    fn run_child(temp: &TempDir, database_path: &Path) -> String {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                CHILD_TEST_NAME,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_MARKER_ENV, "1")
+            .env(DATABASE_PATH_ENV, database_path)
+            .env(CONFIG_PATH_ENV, temp.path().join("missing-filefind.toml"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            output.status.success(),
+            "child test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "child test did not run:\n{stdout}");
+        stdout
+    }
+
+    #[test]
+    fn a_missing_environment_database_is_an_error_and_is_not_created() {
+        let temp = TempDir::new().unwrap();
+        let database_path = temp.path().join("missing.redb");
+
+        let stdout = run_child(&temp, &database_path);
+
+        assert!(
+            stdout.contains("index read error: The filefind index does not exist"),
+            "{stdout}"
+        );
+        assert!(!database_path.exists());
+    }
+
+    #[test]
+    fn reads_the_database_the_environment_names() {
+        let temp = TempDir::new().unwrap();
+        let database_path = temp.path().join("filefind.redb");
+        let root = temp.path().join("root");
+        let database = Database::open(&database_path).unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "TEST".into(),
+                root.to_str().unwrap().to_string(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        for name in ["one.txt", "two.txt"] {
+            database
+                .insert_file(&FileEntry::new(
+                    volume_id,
+                    name.into(),
+                    root.join(name).to_str().unwrap().to_string(),
+                    false,
+                ))
+                .unwrap();
+        }
+        drop(database);
+
+        let stdout = run_child(&temp, &database_path);
+
+        assert!(stdout.contains("indexed files: 2"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "runs only as the child process of the other tests in this module"]
+    fn child_reads_the_environment_index() {
+        if std::env::var_os(CHILD_MARKER_ENV).is_none() {
+            return;
+        }
+        match read_default_index_files(&[]) {
+            Ok(indexed) => println!("indexed files: {}", indexed.files.len()),
+            Err(error) => println!("index read error: {error:#}"),
+        }
+    }
+}

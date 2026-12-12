@@ -1105,7 +1105,7 @@ where
 /// ignoring letter case.
 ///
 /// Reads at most `entry_limit` entries, and stops as soon as two entries disagree on the spelling.
-fn descendant_directory_spellings<T>(folded_table: &T, path: &str, entry_limit: usize) -> Result<Vec<String>>
+pub(super) fn descendant_directory_spellings<T>(folded_table: &T, path: &str, entry_limit: usize) -> Result<Vec<String>>
 where
     T: ReadableMultimapTable<&'static str, &'static str>,
 {
