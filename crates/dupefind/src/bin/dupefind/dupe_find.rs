@@ -32,6 +32,7 @@ use crate::config::{Config, DupeConfig};
 #[cfg(not(test))]
 use crate::helpers::SPINNER_TEMPLATE;
 use crate::index_source::{self, IndexSelection};
+use crate::tui::{self, InteractiveOptions};
 use crate::{Args, helpers};
 
 /// Duplicate file finder that scans directories for duplicate video files.
@@ -174,7 +175,13 @@ impl DupeFind {
         // Interactive mode when not moving and not in print/dryrun mode
         if !self.config.dryrun && !self.config.move_files {
             let metadata = helpers::collect_metadata_for_groups(&duplicates, !self.config.no_cache);
-            return crate::tui::run_interactive(&duplicates, &metadata);
+            let options = InteractiveOptions {
+                theme: self.config.tui_theme,
+                content_classes: tui::content_classes(&files, &hash_matches),
+                hash_mode: self.config.hash_compare,
+                index_mode: self.config.use_index,
+            };
+            return tui::run_interactive(&duplicates, &metadata, &options);
         }
 
         // Print-only or move mode:
@@ -398,7 +405,7 @@ impl DupeFind {
             let group_name = sanitize_group_dir_name(&group.display_name());
             let target_dir = duplicates_dir.join(&group_name);
             let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
-            let best_index = crate::tui::find_best_file_index_with_metadata(&sorted_files, metadata);
+            let best_index = tui::find_best_file_index_with_metadata(&sorted_files, metadata);
             if let Some(best) = sorted_files.get(best_index) {
                 println!(
                     "{}: {}",
@@ -602,6 +609,7 @@ mod test_gather_files {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse,
+                tui_theme: tui::ThemeMode::default(),
                 use_index: false,
                 verbose: false,
             },
@@ -676,6 +684,7 @@ mod test_move_duplicates {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse: false,
+                tui_theme: tui::ThemeMode::default(),
                 use_index: false,
                 verbose: false,
             },
@@ -929,6 +938,7 @@ mod test_run {
                 patterns: vec![Regex::new(r"ID\d+").expect("valid regex")],
                 prefix_ignores: vec!["Studio".to_string()],
                 recurse: true,
+                tui_theme: tui::ThemeMode::default(),
                 use_index: false,
                 verbose: true,
             },
@@ -1022,6 +1032,7 @@ mod test_gather_nested_trees {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse,
+                tui_theme: tui::ThemeMode::default(),
                 use_index: false,
                 verbose: false,
             },
@@ -1167,6 +1178,7 @@ mod test_move_duplicates_in_trees {
                 patterns: vec![],
                 prefix_ignores: vec![],
                 recurse: true,
+                tui_theme: tui::ThemeMode::default(),
                 use_index: false,
                 verbose: false,
             },

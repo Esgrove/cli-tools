@@ -141,6 +141,10 @@ replace = [
 # Directories the index does not cover are still scanned.
 # use_index = false
 
+# Color scheme of the interactive view: "dark" and "light" use the web dashboard colors,
+# "ansi" uses the terminal's own colors. Setting NO_COLOR turns colors off.
+# tui_theme = "dark"
+
 # Paths to search when --default flag is used
 # default_paths = []
 
