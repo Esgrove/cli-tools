@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod content_hash;
 mod hyperlink;
 mod mover;
 mod query;
@@ -18,7 +19,9 @@ use clap_complete::Shell;
 
 use cli_tools_common::generate_shell_completion;
 use filefind_common::config::{HyperlinkMode, UserConfig};
+use filefind_common::{DuplicateMatch, DuplicateOptions};
 
+use crate::cli::DuplicatesRequest;
 use crate::config::CliConfig;
 use crate::query::QueryBackend;
 
@@ -120,7 +123,7 @@ pub enum Command {
         sort: Option<VolumeSortBy>,
     },
 
-    /// Find duplicate files (same name ignoring extension, case-insensitive)
+    /// Find duplicate files (same name ignoring extension and case by default)
     Duplicates {
         /// Search only in specific drives. Accepts: "C", "C:", or "C:\"
         #[arg(short = 'd', long, name = "DRIVE", action = clap::ArgAction::Append)]
@@ -129,6 +132,18 @@ pub enum Command {
         /// Maximum number of duplicate groups to show
         #[arg(short = 'n', long, name = "COUNT")]
         limit: Option<usize>,
+
+        /// What duplicate files share: the name stem, the stem without resolution and codec tags, or the size
+        #[arg(short = 'm', long = "match", value_enum, default_value_t = DuplicateMatch::Stem, name = "MODE")]
+        match_mode: DuplicateMatch,
+
+        /// Ignore files smaller than this size, for example "100M" or "1.5GB"
+        #[arg(short = 'z', long, name = "SIZE", value_parser = parse_size_argument)]
+        min_size: Option<u64>,
+
+        /// Group same-size files by a BLAKE3 hash of their contents
+        #[arg(short = 'H', long)]
+        hash: bool,
     },
 
     /// Launch the local web dashboard
@@ -241,12 +256,33 @@ fn main() -> Result<()> {
     match &config.command {
         Some(Command::Stats) => cli::show_stats(&backend),
         Some(Command::Volumes { sort }) => cli::list_volumes(&backend, sort.unwrap_or(VolumeSortBy::Name)),
-        Some(Command::Duplicates { drive, limit }) => {
-            cli::show_duplicates(&backend, drive, *limit, config.verbose, &config.hyperlinks)
+        Some(Command::Duplicates {
+            drive,
+            limit,
+            match_mode,
+            min_size,
+            hash,
+        }) => {
+            let request = DuplicatesRequest {
+                drives: drive.clone(),
+                limit: *limit,
+                options: DuplicateOptions {
+                    match_mode: *match_mode,
+                    min_size: min_size.unwrap_or(0),
+                },
+                hash: *hash,
+                verbose: config.verbose,
+            };
+            cli::show_duplicates(&backend, &request, &config.hyperlinks)
         }
         Some(Command::Web { .. } | Command::Completion { .. }) => unreachable!("Handled above"),
         None => cli::run_search(&config, &backend),
     }
+}
+
+/// Parse a human readable size such as "100M" or "1.5GB" for clap.
+fn parse_size_argument(text: &str) -> Result<u64, String> {
+    cli_tools_common::parse_size(text).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -661,6 +697,9 @@ mod tests {
             Some(Command::Duplicates {
                 drive,
                 limit: None,
+                match_mode: DuplicateMatch::Stem,
+                min_size: None,
+                hash: false,
             }) if drive.is_empty()
         ));
     }
@@ -669,7 +708,7 @@ mod tests {
     fn test_duplicates_with_drive_filter() {
         let cli = parse(&["duplicates", "-d", "C"]);
         match &cli.command {
-            Some(Command::Duplicates { drive, limit }) => {
+            Some(Command::Duplicates { drive, limit, .. }) => {
                 assert_eq!(drive, &["C"]);
                 assert!(limit.is_none());
             }
@@ -686,6 +725,29 @@ mod tests {
             }
             other => panic!("Expected Duplicates command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_duplicates_with_match_mode_min_size_and_hash() {
+        let cli = parse(&["duplicates", "-m", "normalized", "-z", "100M", "-H"]);
+        match &cli.command {
+            Some(Command::Duplicates {
+                match_mode,
+                min_size,
+                hash,
+                ..
+            }) => {
+                assert_eq!(*match_mode, DuplicateMatch::Normalized);
+                assert_eq!(*min_size, Some(100_000_000));
+                assert!(*hash);
+            }
+            other => panic!("Expected Duplicates command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_duplicates_rejects_an_invalid_min_size() {
+        assert!(FileFindCli::try_parse_from(["filefind", "duplicates", "-z", "lots"]).is_err());
     }
 
     #[test]
@@ -722,7 +784,7 @@ mod tests {
         let cli = parse(&["duplicates", "-d", "C", "-n", "5", "-v"]);
         assert!(cli.verbose);
         match &cli.command {
-            Some(Command::Duplicates { drive, limit }) => {
+            Some(Command::Duplicates { drive, limit, .. }) => {
                 assert_eq!(drive, &["C"]);
                 assert_eq!(*limit, Some(5));
             }
@@ -735,7 +797,7 @@ mod tests {
         let cli = parse(&["duplicates", "--drive", "D", "--limit", "20", "--verbose"]);
         assert!(cli.verbose);
         match &cli.command {
-            Some(Command::Duplicates { drive, limit }) => {
+            Some(Command::Duplicates { drive, limit, .. }) => {
                 assert_eq!(drive, &["D"]);
                 assert_eq!(*limit, Some(20));
             }

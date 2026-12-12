@@ -14,14 +14,30 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use cli_tools_common::{format_number, format_size, print_error};
 use filefind_common::config::OutputFormat;
 use filefind_common::types::FileEntry;
-use filefind_common::{IndexedVolume, VolumeStats};
+use filefind_common::{DuplicateMatch, DuplicateOptions, IndexedVolume, VolumeStats};
 
 use crate::config::CliConfig;
+use crate::content_hash;
 use crate::hyperlink::Hyperlinker;
 use crate::mover::{self, MoveCandidate};
 use crate::query::{QueryBackend, entry_matches_drives};
 use crate::utils::{DirectoryFileCounts, HighlightPatterns};
 use crate::{SortBy, VolumeSortBy, utils};
+
+/// What the duplicates command looks for and how much it shows.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DuplicatesRequest {
+    /// Drive prefixes to restrict results to, empty for all volumes.
+    pub drives: Vec<String>,
+    /// Maximum number of duplicate groups to show.
+    pub limit: Option<usize>,
+    /// The key duplicate files share and the smallest file size considered.
+    pub options: DuplicateOptions,
+    /// Confirm duplicates by hashing the contents of same-size files.
+    pub hash: bool,
+    /// Print warnings for every file and the timing summary.
+    pub verbose: bool,
+}
 
 /// Data for displaying volume information.
 struct VolumeDisplayData {
@@ -76,6 +92,56 @@ enum OutputOutcome {
     PipeClosed,
 }
 
+/// How a duplicate group header names the key its files share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateLabel {
+    /// The key as it is, a stem or normalized name.
+    Key,
+    /// The file size the zero padded size key stands for.
+    Size,
+    /// Files with identical contents, named by their shared size.
+    IdenticalContent,
+}
+
+impl DuplicatesRequest {
+    /// The query options, grouping by size when the contents are hashed.
+    #[must_use]
+    pub const fn query_options(&self) -> DuplicateOptions {
+        if self.hash {
+            DuplicateOptions {
+                match_mode: DuplicateMatch::Size,
+                min_size: self.options.min_size,
+            }
+        } else {
+            self.options
+        }
+    }
+}
+
+impl DuplicateLabel {
+    /// The label of groups found with `match_mode`.
+    const fn from_match(match_mode: DuplicateMatch) -> Self {
+        match match_mode {
+            DuplicateMatch::Stem | DuplicateMatch::Normalized => Self::Key,
+            DuplicateMatch::Size => Self::Size,
+        }
+    }
+
+    /// The header text of a group with this key and these files.
+    fn header(self, key: &str, files: &[FileEntry]) -> String {
+        let size = || {
+            DuplicateOptions::size_of_key(key)
+                .or_else(|| files.first().map(|file| file.size))
+                .map_or_else(|| key.to_string(), format_size)
+        };
+        match self {
+            Self::Key => key.to_string(),
+            Self::Size => size(),
+            Self::IdenticalContent => format!("identical, {}", size()),
+        }
+    }
+}
+
 /// List all indexed volumes.
 ///
 /// # Errors
@@ -107,23 +173,22 @@ pub fn show_stats(backend: &QueryBackend<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Show duplicate files grouped by case-insensitive file stem.
+/// Show duplicate files grouped by the key the request chooses.
 ///
-/// The stem is the name without extension.
-/// Queries the daemon or database for all non-directory files that share a stem.
-/// Displays each group with the stem as a header.
-/// Lists the full paths underneath each header.
+/// The key is the case-insensitive file stem by default,
+/// the stem without resolution and codec tags, or the file size.
+/// With `hash` the files are grouped by size and then by the BLAKE3 hash of their contents,
+/// so only files with identical contents are shown.
+/// Displays each group with its key as a header and lists the full paths underneath.
 ///
 /// # Errors
 /// Returns an error if querying duplicates from the daemon or database fails.
 pub fn show_duplicates(
     backend: &QueryBackend<'_>,
-    drives: &[String],
-    limit: Option<usize>,
-    verbose: bool,
+    request: &DuplicatesRequest,
     hyperlinks: &Hyperlinker,
 ) -> Result<()> {
-    show_duplicates_to(backend, drives, limit, verbose, hyperlinks, stdout_output())
+    show_duplicates_to(backend, request, hyperlinks, stdout_output())
 }
 
 /// Write the indexed volumes to `output`, aligned in columns.
@@ -300,16 +365,17 @@ fn run_search_to(config: &CliConfig, backend: &QueryBackend<'_>, output: impl Wr
 /// Find the duplicate file groups and write them to `output`.
 fn show_duplicates_to(
     backend: &QueryBackend<'_>,
-    drives: &[String],
-    limit: Option<usize>,
-    verbose: bool,
+    request: &DuplicatesRequest,
     hyperlinks: &Hyperlinker,
     output: impl Write,
 ) -> Result<()> {
     let start_time = Instant::now();
+    let limit = request.limit;
+    let verbose = request.verbose;
+    let options = request.query_options();
 
     let progress_bar = duplicate_progress_bar();
-    let groups_result = backend.find_duplicates(drives, |processed, total| {
+    let groups_result = backend.find_duplicates(&request.drives, &options, |processed, total| {
         if total == 0 {
             progress_bar.set_message("No files to scan");
             return;
@@ -324,7 +390,13 @@ fn show_duplicates_to(
         }
     });
     progress_bar.finish_and_clear();
-    let groups = groups_result?;
+    let mut groups = groups_result?;
+    let label = if request.hash {
+        groups = content_hash::identical_content_groups(&groups, verbose)?;
+        DuplicateLabel::IdenticalContent
+    } else {
+        DuplicateLabel::from_match(options.match_mode)
+    };
 
     let search_duration = start_time.elapsed();
 
@@ -342,7 +414,7 @@ fn show_duplicates_to(
     let display_groups = limit.map_or(groups.as_slice(), |max| groups.get(..max).unwrap_or(&groups));
 
     write_output(output, |output| {
-        write_duplicate_groups(output, display_groups, hyperlinks)?;
+        write_duplicate_groups(output, display_groups, label, hyperlinks)?;
 
         if let Some(max) = limit
             && total_groups > max
@@ -403,17 +475,19 @@ fn output_outcome(result: io::Result<()>) -> Result<OutputOutcome> {
     }
 }
 
-/// Write each duplicate group with its stem header and the size and path of every file.
+/// Write each duplicate group with its key header and the size and path of every file.
 fn write_duplicate_groups(
     output: &mut impl Write,
     groups: &[(String, Vec<FileEntry>)],
+    label: DuplicateLabel,
     hyperlinks: &Hyperlinker,
 ) -> io::Result<()> {
-    for (index, (stem, files)) in groups.iter().enumerate() {
+    for (index, (key, files)) in groups.iter().enumerate() {
         if index > 0 {
             writeln!(output)?;
         }
-        writeln!(output, "{}", format!("{} ({})", stem, files.len()).magenta().bold())?;
+        let header = label.header(key, files);
+        writeln!(output, "{}", format!("{header} ({})", files.len()).magenta().bold())?;
         for file in files {
             writeln!(
                 output,
@@ -967,7 +1041,13 @@ mod tests {
     fn duplicates_output(database: &Database, drives: &[String], limit: Option<usize>, verbose: bool) -> String {
         let mut output = Vec::new();
         let backend = QueryBackend::from_database_ref(database);
-        show_duplicates_to(&backend, drives, limit, verbose, &Hyperlinker::disabled(), &mut output).unwrap();
+        let request = DuplicatesRequest {
+            drives: drives.to_vec(),
+            limit,
+            verbose,
+            ..DuplicatesRequest::default()
+        };
+        show_duplicates_to(&backend, &request, &Hyperlinker::disabled(), &mut output).unwrap();
         plain_text(output)
     }
 
@@ -2759,7 +2839,7 @@ mod test_buffered_output {
             ("song".to_string(), vec![make_file("song.mp3", "C:\\song.mp3", 1)]),
         ];
         let mut output = Vec::new();
-        write_duplicate_groups(&mut output, &groups, &Hyperlinker::disabled()).unwrap();
+        write_duplicate_groups(&mut output, &groups, DuplicateLabel::Key, &Hyperlinker::disabled()).unwrap();
         let text = strip_ansi_codes(&String::from_utf8(output).unwrap());
         assert_eq!(
             text.lines().collect::<Vec<_>>(),

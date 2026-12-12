@@ -17,7 +17,8 @@ This is the main user-facing tool for searching files indexed by the filefind da
 - **Sorting**: Sort results by name or file size
 - **File moving**: Move matching files to a directory with `--move`,
   with progress bar, disk space checks, and graceful abort
-- **Duplicate detection**: Find files sharing the same name (ignoring extension, case-insensitive) with `filefind duplicates`
+- **Duplicate detection**: Find files sharing the same name (ignoring extension, case-insensitive),
+  the same name without resolution and codec tags, the same size, or identical contents with `filefind duplicates`
 
 ## Usage
 
@@ -92,18 +93,25 @@ Options:
 #### duplicates
 
 Find duplicate files that share the same name (ignoring file extension, case-insensitive).
-Files are grouped by their stem (filename without extension):
+Files are grouped by their stem (filename without extension) by default.
+`-m normalized` also drops resolution and codec tags from the stem the way dupefind does,
+and `-m size` groups files of equal size.
+`-H` hashes same-size files and shows only those with identical contents,
+reusing the hashes dupefind caches in `cli-tools.redb`:
 
 ```
-Find duplicate files (same name ignoring extension, case-insensitive)
+Find duplicate files (same name ignoring extension and case by default)
 
 Usage: filefind duplicates [OPTIONS]
 
 Options:
-  -d, --drive <DRIVE>  Search only in specific drives. Accepts: "C", "C:", or "C:\"
-  -n, --limit <COUNT>  Maximum number of duplicate groups to show
-  -v, --verbose        Print verbose output
-  -h, --help           Print help
+  -d, --drive <DRIVE>    Search only in specific drives. Accepts: "C", "C:", or "C:\"
+  -n, --limit <COUNT>    Maximum number of duplicate groups to show
+  -m, --match <MODE>     What duplicate files share: the name stem, the stem without resolution and codec tags, or the size [default: stem] [possible values: stem, normalized, size]
+  -z, --min-size <SIZE>  Ignore files smaller than this size, for example "100M" or "1.5GB"
+  -H, --hash             Group same-size files by a BLAKE3 hash of their contents
+  -v, --verbose          Print verbose output
+  -h, --help             Print help (see more with '--help')
 ```
 
 #### completion
@@ -208,6 +216,12 @@ filefind duplicates -n 10
 
 # Show duplicates with timing stats
 filefind duplicates -v
+
+# Group releases of the same video regardless of resolution and codec tags
+filefind duplicates -m normalized
+
+# Find files of 100 MB or more with identical contents
+filefind duplicates -H -z 100M
 
 # Show index statistics
 filefind stats

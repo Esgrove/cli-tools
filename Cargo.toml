@@ -15,6 +15,7 @@ rust-version = "1.100"
 cli-tools-common = { path = "crates/common" }
 cli-tools-db = { path = "crates/db" }
 cli-tools-dots = { path = "crates/dots" }
+cli-tools-dupefind = { path = "crates/dupefind" }
 cli-tools-media = { path = "crates/media" }
 cli-tools-version = { path = "crates/version" }
 cli-tools-web = { path = "crates/web" }
