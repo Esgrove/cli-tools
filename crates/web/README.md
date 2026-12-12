@@ -8,6 +8,9 @@ such as `visaparse` and `filefind-web`.
 - `src/lib.rs` exports the embedded `THEME_CSS` stylesheet and `theme_bootstrap_script()` for early dark-mode detection.
 - `src/charts.rs` provides theme-token-styled SVG primitives
   (palette colors, XML escaping, Y-axis grids, vertical bars, horizontal bars, and donut charts).
+- `src/palette.rs` provides `LIGHT_PALETTE` and `DARK_PALETTE`,
+  the base color tokens of `theme/src/tokens.css` as `RgbColor` values for terminal user interfaces.
+  Its tests parse the token file, so the constants cannot drift from the CSS.
 - `theme/` is the `@cli-tools/web-theme` Bun package containing light and dark HSL color tokens,
   shared component CSS, and browser interaction helpers.
 

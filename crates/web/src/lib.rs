@@ -4,6 +4,9 @@
 //! so they share one cohesive light and dark design system without duplicating CSS or SVG helpers.
 
 pub mod charts;
+pub mod palette;
+
+pub use palette::{DARK_PALETTE, LIGHT_PALETTE, Palette, RgbColor};
 
 /// Shared light and dark CSS tokens and base component styles built from `crates/web/theme/`.
 pub const THEME_CSS: &str = include_str!("../assets/theme.css");
