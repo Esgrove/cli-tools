@@ -137,6 +137,10 @@ replace = [
 # Recurse into subdirectories
 # recurse = false
 
+# Read the files from the filefind index instead of scanning the directories.
+# Directories the index does not cover are still scanned.
+# use_index = false
+
 # Paths to search when --default flag is used
 # default_paths = []
 

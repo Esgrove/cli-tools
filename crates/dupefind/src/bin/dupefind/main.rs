@@ -3,6 +3,7 @@
 mod config;
 mod dupe_find;
 mod helpers;
+mod index_source;
 mod tui;
 
 use std::path::PathBuf;
@@ -67,6 +68,10 @@ struct Args {
     /// Use default paths from config file
     #[arg(short = 'd', long)]
     default: bool,
+
+    /// Read the files from the filefind index instead of scanning, all indexed volumes without paths
+    #[arg(short = 'I', long)]
+    index: bool,
 
     /// Print verbose output
     #[arg(short = 'v', long, global = true)]
@@ -305,6 +310,16 @@ mod config_from_args_tests {
         let args = Args::try_parse_from(["test", "-v"]).expect("should parse");
         let config = Config::from_args(args).expect("should create config");
         assert!(config.verbose);
+    }
+
+    #[test]
+    fn config_index_flag_enables_the_index_source() {
+        let short = Config::from_args(Args::try_parse_from(["test", "-I"]).unwrap()).unwrap();
+        let long = Config::from_args(Args::try_parse_from(["test", "--index"]).unwrap()).unwrap();
+        let without = Config::from_args(Args::try_parse_from(["test"]).unwrap()).unwrap();
+        assert!(short.use_index);
+        assert!(long.use_index);
+        assert!(!without.use_index);
     }
 
     #[test]

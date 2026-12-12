@@ -37,6 +37,8 @@ pub struct DupeConfig {
     #[serde(default)]
     recurse: bool,
     #[serde(default)]
+    pub(crate) use_index: bool,
+    #[serde(default)]
     verbose: bool,
 }
 
@@ -66,6 +68,8 @@ pub struct Config {
     pub(crate) prefix_ignores: Vec<String>,
     /// Recurse into subdirectories.
     pub(crate) recurse: bool,
+    /// Read the candidate files from the filefind index instead of walking the roots.
+    pub(crate) use_index: bool,
     /// Print verbose output.
     pub(crate) verbose: bool,
 }
@@ -154,6 +158,7 @@ impl Config {
             patterns,
             prefix_ignores,
             recurse: args.recurse || user_config.recurse,
+            use_index: args.index || user_config.use_index,
             verbose: args.verbose || user_config.verbose,
         })
     }
@@ -178,6 +183,17 @@ mod dupe_config_tests {
         assert_eq!(config.prefix_ignores, [] as [String; 0]);
         assert_eq!(config.paths, [] as [PathBuf; 0]);
         assert_eq!(config.default_paths, [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn from_toml_str_parses_use_index() {
+        let config = DupeConfig::from_toml_str(
+            "[dupefind]
+use_index = true
+",
+        )
+        .expect("should parse config");
+        assert!(config.use_index);
     }
 
     #[test]

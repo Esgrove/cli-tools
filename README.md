@@ -246,6 +246,7 @@ Options:
   -p, --print                  Only print changes without moving files
   -r, --recurse                Recurse into subdirectories
   -d, --default                Use default paths from config file
+  -I, --index                  Read the files from the filefind index instead of scanning, all indexed volumes without paths
   -v, --verbose                Print verbose output
   -D, --debug                  Print debug output (extensions, patterns, etc.)
   -h, --help                   Print help
