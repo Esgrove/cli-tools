@@ -4,6 +4,9 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use cli_tools_common::normalize_stem_cow;
+use rayon::prelude::*;
+
 use super::rollup::{display_name_for_path, extension_slice};
 use super::{CompactEntry, FastHashMap, FastHashState, MemoryIndex};
 use crate::database::duplicates::file_stem;
@@ -130,6 +133,24 @@ struct AnalyticsAccumulator<'a> {
     largest_files_heap: BinaryHeap<Reverse<(u64, usize)>>,
     /// Duplicate stem accumulators keyed by lowercase stem, borrowing from the arena when ASCII.
     stems: FastHashMap<Cow<'a, str>, StemAccumulator>,
+}
+
+impl StemAccumulator {
+    /// Add the counts, sizes, and samples of another accumulator for the same duplicate name.
+    fn merge(&mut self, other: &Self) {
+        self.file_count += other.file_count;
+        self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
+        self.max_file_bytes = self.max_file_bytes.max(other.max_file_bytes);
+        let other_samples = other.sample_slots.get(..usize::from(other.sample_count)).unwrap_or(&[]);
+        for &slot in other_samples {
+            let sample_index = usize::from(self.sample_count);
+            let Some(target_slot) = self.sample_slots.get_mut(sample_index) else {
+                break;
+            };
+            *target_slot = slot;
+            self.sample_count += 1;
+        }
+    }
 }
 
 impl<'a> AnalyticsAccumulator<'a> {
@@ -273,7 +294,7 @@ impl<'a> AnalyticsAccumulator<'a> {
             .collect();
 
         let largest_directories = build_largest_directories(rollup, self.total_size);
-        let duplicate_summary = build_duplicate_summary(index, self.stems);
+        let duplicate_summary = build_duplicate_summary(index, merge_normalized_stems(self.stems));
 
         IndexAnalytics {
             generation: index.generation,
@@ -453,6 +474,36 @@ fn build_largest_directories(rollup: &DirectoryRollup, total_size: u64) -> Vec<D
             share_bps: compute_share_bps(stats.recursive_bytes, total_size),
         })
         .collect()
+}
+
+/// Merge the stem accumulators whose stems normalize to the same name.
+///
+/// Each distinct stem is normalized once, in parallel, with the resolution and codec tag removal dupefind uses,
+/// so the duplicate summary groups releases of the same video under one name.
+/// Only the stems that normalization changes move to a new key, the others stay in place.
+fn merge_normalized_stems(
+    mut stems: FastHashMap<Cow<'_, str>, StemAccumulator>,
+) -> FastHashMap<Cow<'_, str>, StemAccumulator> {
+    let keys: Vec<&str> = stems.keys().map(AsRef::as_ref).collect();
+    let renames: Vec<(String, String)> = keys
+        .into_par_iter()
+        .filter_map(|stem| match normalize_stem_cow(stem) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(normalized_stem) => (normalized_stem != stem).then(|| (stem.to_string(), normalized_stem)),
+        })
+        .collect();
+
+    for (stem, normalized_stem) in renames {
+        let Some(accumulator) = stems.remove(stem.as_str()) else {
+            continue;
+        };
+        if let Some(existing) = stems.get_mut(normalized_stem.as_str()) {
+            existing.merge(&accumulator);
+        } else {
+            stems.insert(Cow::Owned(normalized_stem), accumulator);
+        }
+    }
+    stems
 }
 
 /// Summarize duplicate file stems into [`DuplicateSummary`].
@@ -691,6 +742,75 @@ mod test_memory_index_analytics {
         assert_eq!(analytics.duplicate_summary.group_count, 2);
         let duplicates = index.find_duplicates();
         assert!(duplicates.iter().any(|(stem, files)| stem == "αβς" && files.len() == 2));
+    }
+}
+
+#[cfg(test)]
+mod test_normalized_duplicate_summary {
+    use super::*;
+    use crate::types::{IndexedVolume, VolumeType};
+
+    fn video(full_path: &str, size: u64) -> FileEntry {
+        let name = full_path.rsplit('/').next().unwrap_or(full_path).to_string();
+        let mut entry = FileEntry::new(1, name, full_path.to_string(), false);
+        entry.size = size;
+        entry
+    }
+
+    #[test]
+    fn releases_with_different_resolution_and_codec_tags_share_one_group() {
+        let mut index = MemoryIndex::new();
+        index.upsert_volume(IndexedVolume {
+            id: Some(1),
+            serial_number: "VOL1".to_string(),
+            label: None,
+            mount_point: "/media".to_string(),
+            volume_type: VolumeType::Local,
+            is_online: true,
+            last_scan_time: None,
+            last_usn: None,
+        });
+        index.upsert_files(&[
+            video("/media/a/Movie.2160p.x265.mkv", 8_000),
+            video("/media/b/Movie.1080p.mp4", 3_000),
+            video("/media/c/movie.mkv", 1_000),
+            video("/media/d/Other.mkv", 500),
+        ]);
+
+        let summary = index.compute_analytics(None, 0).duplicate_summary;
+
+        assert_eq!(summary.group_count, 1);
+        assert_eq!(summary.duplicate_file_count, 3);
+        assert_eq!(summary.reclaimable_bytes, 4_000);
+        let group = &summary.top_groups[0];
+        assert_eq!(group.stem, "movie");
+        assert_eq!(group.total_bytes, 12_000);
+        assert_eq!(group.sample_paths.len(), 3);
+    }
+
+    #[test]
+    fn merging_keeps_at_most_the_sample_limit() {
+        let mut first = StemAccumulator {
+            file_count: 3,
+            total_bytes: 30,
+            max_file_bytes: 20,
+            sample_slots: [1; MAX_DUPLICATE_SAMPLE_PATHS],
+            sample_count: 3,
+        };
+        let second = StemAccumulator {
+            file_count: u64::try_from(MAX_DUPLICATE_SAMPLE_PATHS).unwrap(),
+            total_bytes: 100,
+            max_file_bytes: 50,
+            sample_slots: [2; MAX_DUPLICATE_SAMPLE_PATHS],
+            sample_count: u8::try_from(MAX_DUPLICATE_SAMPLE_PATHS).unwrap(),
+        };
+
+        first.merge(&second);
+
+        assert_eq!(first.file_count, 3 + u64::try_from(MAX_DUPLICATE_SAMPLE_PATHS).unwrap());
+        assert_eq!(first.total_bytes, 130);
+        assert_eq!(first.max_file_bytes, 50);
+        assert_eq!(usize::from(first.sample_count), MAX_DUPLICATE_SAMPLE_PATHS);
     }
 }
 

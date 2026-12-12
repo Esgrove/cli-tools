@@ -145,7 +145,7 @@ export class MetricsController {
     const dupesBody = document.querySelector<HTMLTableSectionElement>("#metrics-duplicates-table tbody");
     if (dupesBody) {
       if (data.duplicates.top_groups.length === 0) {
-        dupesBody.innerHTML = `<tr><td colspan="4" class="empty-state">No duplicate filename stems detected.</td></tr>`;
+        dupesBody.innerHTML = `<tr><td colspan="4" class="empty-state">No duplicate file names detected.</td></tr>`;
       } else {
         dupesBody.innerHTML = data.duplicates.top_groups
           .map(

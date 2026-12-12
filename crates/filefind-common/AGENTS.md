@@ -25,7 +25,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `memory_index.rs` - Compact arena-backed in-memory index with monotonic generation tracking
 - `memory_index/search.rs` - Rayon and SIMD parallel search and duplicate-grouping queries over `MemoryIndex`
 - `memory_index/web_search.rs` - Filtered, sorted, paginated web search queries over `MemoryIndex`
-- `memory_index/analytics.rs` - Single-pass index analytics aggregation over `MemoryIndex`
+- `memory_index/analytics.rs` - Single-pass index analytics aggregation over `MemoryIndex`,
+  with a duplicate summary that groups stems by their normalized name
 - `memory_index/rollup.rs` - Directory rollups and drill-down listings over `MemoryIndex`
 - `web_query.rs` - Shared web filter, sorting, histogram, category, and directory explorer types
 - `scope.rs` - Shared component-aware root ownership, `exclude`, `exclude_patterns`, hidden checks,

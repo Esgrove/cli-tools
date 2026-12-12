@@ -94,7 +94,7 @@
               <td class="num">${i(m(r.size))}</td>
               <td><button type="button" class="btn btn-sm btn-ghost" data-action="reveal-file" data-path="${i(r.full_path)}">Reveal</button></td>
             </tr>
-          `}).join("");let a=document.getElementById("metrics-dupes-summary");if(a)a.textContent=`${d(e.duplicates.group_count)} groups · ${m(e.duplicates.reclaimable_bytes)} reclaimable`;let o=document.querySelector("#metrics-duplicates-table tbody");if(o)if(e.duplicates.top_groups.length===0)o.innerHTML='<tr><td colspan="4" class="empty-state">No duplicate filename stems detected.</td></tr>';else o.innerHTML=e.duplicates.top_groups.map((r)=>`
+          `}).join("");let a=document.getElementById("metrics-dupes-summary");if(a)a.textContent=`${d(e.duplicates.group_count)} groups · ${m(e.duplicates.reclaimable_bytes)} reclaimable`;let o=document.querySelector("#metrics-duplicates-table tbody");if(o)if(e.duplicates.top_groups.length===0)o.innerHTML='<tr><td colspan="4" class="empty-state">No duplicate file names detected.</td></tr>';else o.innerHTML=e.duplicates.top_groups.map((r)=>`
             <tr>
               <td><button type="button" class="link-btn truncate truncate-narrow" data-action="search-dupe" data-stem="${i(r.stem)}" title="${i(r.stem)}">${i(r.stem)}</button></td>
               <td class="num">${i(d(r.file_count))}</td>
