@@ -749,6 +749,7 @@ dependencies = [
  "cli-tools-db",
  "cli-tools-media",
  "cli-tools-version",
+ "cli-tools-web",
  "colored",
  "criterion",
  "crossterm",

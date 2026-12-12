@@ -5,11 +5,15 @@
 mod actions;
 mod ranking;
 mod render;
+mod session;
 mod state;
 #[cfg(test)]
 mod test_helpers;
+mod theme;
 
 pub use self::ranking::find_best_file_index_with_metadata;
+pub use self::session::{InteractiveOptions, content_classes};
+pub use self::theme::ThemeMode;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,16 +22,17 @@ use anyhow::Context;
 use crossterm::ExecutableCommand;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
-use itertools::Itertools;
 use ratatui::prelude::*;
-use ratatui::widgets::ListState;
+use ratatui::widgets::TableState;
 
-use cli_tools_dupefind::{DupeFileInfo, DuplicateGroup};
+use cli_tools_dupefind::DuplicateGroup;
 use cli_tools_media::video_info::VideoInfo;
 
 use self::actions::{GroupAction, apply_actions, capture_reviewed_identities};
 use self::render::render_ui;
+use self::session::{GroupStatus, GroupView, ReviewSession};
 use self::state::{DuplicateAction, TuiState, handle_editing_key};
+use self::theme::TuiTheme;
 
 /// RAII guard that leaves the alternate screen and disables raw mode on drop.
 struct TerminalGuard {
@@ -71,14 +76,19 @@ impl Drop for TerminalGuard {
 ///
 /// # Errors
 /// Returns an error if terminal setup, rendering, input reading, or terminal restoration fails.
-pub fn run_interactive(duplicates: &[DuplicateGroup], metadata: &HashMap<PathBuf, VideoInfo>) -> anyhow::Result<()> {
+pub fn run_interactive(
+    duplicates: &[DuplicateGroup],
+    metadata: &HashMap<PathBuf, VideoInfo>,
+    options: &InteractiveOptions,
+) -> anyhow::Result<()> {
     let reviewed_identities = capture_reviewed_identities(duplicates);
+    let mut session = ReviewSession::new(duplicates, metadata, options, TuiTheme::from_environment(options.theme));
     let mut guard = TerminalGuard::enter()?;
 
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let actions = interactive_loop(&mut terminal, duplicates, metadata)?;
+    let actions = interactive_loop(&mut terminal, duplicates, &mut session)?;
 
     // Restore terminal before applying actions so warnings display correctly.
     guard.restore()?;
@@ -94,45 +104,24 @@ pub fn run_interactive(duplicates: &[DuplicateGroup], metadata: &HashMap<PathBuf
 fn interactive_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     duplicates: &[DuplicateGroup],
-    metadata: &HashMap<PathBuf, VideoInfo>,
+    session: &mut ReviewSession,
 ) -> anyhow::Result<Vec<GroupAction>> {
-    let mut group_index = 0;
     let mut actions: Vec<GroupAction> = Vec::new();
 
-    while group_index < duplicates.len() {
-        let group = duplicates
-            .get(group_index)
-            .with_context(|| format!("Duplicate group index {group_index} is out of bounds"))?;
-        let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
-
-        let action = handle_duplicate_group(
-            terminal,
-            &group.display_name(),
-            &sorted_files,
-            group_index,
-            duplicates.len(),
-            metadata,
-        )?;
-
-        match action {
+    for (group_index, group) in duplicates.iter().enumerate() {
+        let view = GroupView::new(group_index, group, session.metadata);
+        let action = handle_duplicate_group(terminal, session, &view)?;
+        let status = match &action {
             DuplicateAction::Quit => break,
-            DuplicateAction::Skip => {
-                group_index += 1;
+            DuplicateAction::Skip => GroupStatus::Skipped,
+            DuplicateAction::Keep { new_name: None, .. } => GroupStatus::Kept,
+            DuplicateAction::Keep { new_name: Some(_), .. } | DuplicateAction::RenameOnly { .. } => {
+                GroupStatus::Renamed
             }
-            DuplicateAction::Keep { keep_index, new_name } => {
-                actions.push(GroupAction {
-                    group_index,
-                    action: DuplicateAction::Keep { keep_index, new_name },
-                });
-                group_index += 1;
-            }
-            DuplicateAction::RenameOnly { rename_index, new_name } => {
-                actions.push(GroupAction {
-                    group_index,
-                    action: DuplicateAction::RenameOnly { rename_index, new_name },
-                });
-                group_index += 1;
-            }
+        };
+        session.set_status(group_index, status);
+        if status != GroupStatus::Skipped {
+            actions.push(GroupAction { group_index, action });
         }
     }
 
@@ -142,34 +131,19 @@ fn interactive_loop(
 /// Handle a single duplicate group interactively
 fn handle_duplicate_group(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    key: &str,
-    files: &[&DupeFileInfo],
-    current_group: usize,
-    total_groups: usize,
-    metadata: &HashMap<PathBuf, VideoInfo>,
+    session: &ReviewSession,
+    group: &GroupView,
 ) -> anyhow::Result<DuplicateAction> {
+    let files = group.files.as_slice();
     if files.is_empty() {
         return Ok(DuplicateAction::Skip);
     }
-    let best_index = find_best_file_index_with_metadata(files, metadata);
     let mut state = TuiState::new();
-    state.selected = best_index;
-    let mut list_state = ListState::default();
-    list_state.select(Some(best_index));
+    state.selected = group.best_index;
+    let mut table_state = TableState::default();
 
     loop {
-        terminal.draw(|frame| {
-            render_ui(
-                frame,
-                key,
-                files,
-                &state,
-                &mut list_state,
-                current_group,
-                total_groups,
-                metadata,
-            );
-        })?;
+        terminal.draw(|frame| render_ui(frame, session, group, &state, &mut table_state))?;
 
         if let Event::Key(key_event) = event::read()? {
             if key_event.kind != KeyEventKind::Press {
@@ -200,14 +174,8 @@ fn handle_duplicate_group(
             } else {
                 match key_event.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(DuplicateAction::Quit),
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        state.select_prev();
-                        list_state.select(Some(state.selected));
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        state.select_next(files.len());
-                        list_state.select(Some(state.selected));
-                    }
+                    KeyCode::Up | KeyCode::Char('k') => state.select_prev(),
+                    KeyCode::Down | KeyCode::Char('j') => state.select_next(files.len()),
                     KeyCode::Char('s') => return Ok(DuplicateAction::Skip),
                     KeyCode::Enter => {
                         state.confirming = true;

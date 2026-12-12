@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::Args;
+use crate::tui::ThemeMode;
 use cli_tools_dupefind::FILE_EXTENSIONS;
 
 /// Config from the `[dupefind]` section of the user config file.
@@ -36,6 +37,8 @@ pub struct DupeConfig {
     prefix_ignores: Vec<String>,
     #[serde(default)]
     recurse: bool,
+    #[serde(default)]
+    tui_theme: ThemeMode,
     #[serde(default)]
     pub(crate) use_index: bool,
     #[serde(default)]
@@ -68,6 +71,8 @@ pub struct Config {
     pub(crate) prefix_ignores: Vec<String>,
     /// Recurse into subdirectories.
     pub(crate) recurse: bool,
+    /// Color scheme of the interactive view.
+    pub(crate) tui_theme: ThemeMode,
     /// Read the candidate files from the filefind index instead of walking the roots.
     pub(crate) use_index: bool,
     /// Print verbose output.
@@ -158,6 +163,7 @@ impl Config {
             patterns,
             prefix_ignores,
             recurse: args.recurse || user_config.recurse,
+            tui_theme: user_config.tui_theme,
             use_index: args.index || user_config.use_index,
             verbose: args.verbose || user_config.verbose,
         })

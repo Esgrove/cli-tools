@@ -9,6 +9,13 @@ which is much faster on network shares and large libraries.
 Directories the index does not cover are walked as usual,
 and files deleted since they were indexed are left out of the groups.
 Without paths it searches every indexed volume.
+
+Without `-p/--print` or `-m/--move`, an interactive view walks through the groups one at a time.
+It lists every group with its decision and reclaimable size beside a table of the current group's files,
+highlights the best value of each column, marks the suggested file to keep with "★",
+and marks files with identical contents with "≡" when hashing.
+It uses the web dashboard colors as true color in terminals that support it,
+and `tui_theme` in the `[dupefind]` config section selects "dark", "light", or "ansi".
 See the [`dupefind` section](../../README.md#dupefind) of the main README for usage.
 
 ```shell
