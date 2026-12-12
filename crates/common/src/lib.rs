@@ -46,7 +46,7 @@ pub use formatting::{
     format_duration_seconds, format_number, format_size, format_text_with_highlight, format_timestamp, parse_size,
     pluralize,
 };
-pub use name_normalization::{CODEC_PATTERNS, normalize_stem, strip_ignored_prefixes};
+pub use name_normalization::{CODEC_PATTERNS, normalize_stem, normalize_stem_cow, strip_ignored_prefixes};
 pub(crate) use paths::into_nfc;
 pub use paths::{
     append_extension_to_path, get_normalized_dir_name, get_normalized_file_name_and_extension, get_unique_path,
