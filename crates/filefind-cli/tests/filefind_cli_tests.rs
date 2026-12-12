@@ -335,6 +335,28 @@ fn duplicates_hash_keeps_only_identical_contents() {
 }
 
 #[test]
+fn duplicates_hash_counts_files_it_cannot_read() {
+    let harness = CliHarness::new();
+    let paths = index_written_files(
+        &harness,
+        &[
+            ("one/first.bin", b"same contents"),
+            ("two/copy.bin", b"same contents"),
+            ("three/gone.bin", b"same contents"),
+        ],
+    );
+    fs::remove_file(&paths[2]).expect("remove an indexed file");
+
+    let output = harness.run(&["duplicates", "-H"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let text = format!("{}{}", stdout_text(&output), String::from_utf8_lossy(&output.stderr));
+    assert!(text.contains("Skipped 1 file that could not be read"), "{text}");
+    assert!(text.contains(&*paths[0].to_string_lossy()), "{text}");
+    assert!(!text.contains(&*paths[2].to_string_lossy()), "{text}");
+}
+
+#[test]
 fn literal_underscore_search_does_not_act_as_wildcard() {
     let harness = CliHarness::new();
     let mut database = harness.open_database();
