@@ -14,6 +14,7 @@ Without `-p/--print` or `-m/--move`, an interactive view walks through the group
 It lists every group with its decision and reclaimable size beside a table of the current group's files,
 highlights the best value of each column, marks the suggested file to keep with "★",
 and marks files with identical contents with "≡" when hashing.
+"o" opens the selected file, "e" shows it in the file manager, and "?" lists every key.
 It uses the web dashboard colors as true color in terminals that support it,
 and `tui_theme` in the `[dupefind]` config section selects "dark", "light", or "ansi".
 See the [`dupefind` section](../../README.md#dupefind) of the main README for usage.
