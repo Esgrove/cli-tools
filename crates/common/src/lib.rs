@@ -12,6 +12,7 @@ pub mod completion;
 #[cfg(feature = "config")]
 pub mod config;
 pub mod date;
+mod desktop;
 #[cfg(feature = "diff")]
 pub mod diff;
 mod drive;
@@ -30,6 +31,7 @@ pub use batch_rename::{BatchRenameEntry, BatchRenameError, BatchRenameOutcome, B
 pub use completion::{CompletionArgs, generate_shell_completion};
 #[cfg(feature = "config")]
 pub use config::{load_user_config_section, load_user_config_section_at, parse_user_config_section};
+pub use desktop::{open_path, reveal_path};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
 pub use drive::{available_disk_space, is_network_path, is_read_only_filesystem, try_available_disk_space};

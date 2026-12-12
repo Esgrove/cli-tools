@@ -4,12 +4,7 @@
 //! coordinates destructive operations with `cli-tools-db`'s cross-tool [`ActiveLockStore`],
 //! and reconciles successful mutations back into the filefind index.
 
-#[cfg(target_os = "windows")]
-use std::ffi::OsString;
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use cli_tools_common::{
@@ -438,17 +433,9 @@ fn acquire_lock_guard(
 }
 
 /// Launch the OS file manager highlighting `path` without inheriting stdio.
-#[cfg(target_os = "macos")]
 fn spawn_file_manager_reveal(path: &Path) -> Result<()> {
-    Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Failed to reveal {} in Finder", path.display()))?;
-    Ok(())
+    cli_tools_common::reveal_path(path)
+        .with_context(|| format!("Failed to reveal {} in the file manager", path.display()))
 }
 
 /// The path to open on disk for an indexed path.
@@ -468,51 +455,6 @@ fn disk_path(indexed: &Path) -> PathBuf {
 /// Whether `path` is in the Windows `\\?\` form, which only [`disk_path`] produces from an indexed path.
 fn path_is_verbatim(path: &Path) -> bool {
     matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
-}
-
-/// Build the Explorer argument that opens the folder of `path` with the entry selected.
-///
-/// The path alone is quoted, since Explorer does not find the path when the whole argument is in quotes.
-/// A path cannot hold a quote on Windows, and a quoted path may hold spaces and commas.
-#[cfg(target_os = "windows")]
-fn explorer_select_argument(path: &Path) -> OsString {
-    // Explorer only reads backslash separators after the switch.
-    let normalized: PathBuf = path.components().collect();
-    let mut argument = OsString::from("/select,\"");
-    argument.push(normalized);
-    argument.push("\"");
-    argument
-}
-
-/// Launch the OS file manager highlighting `path` without inheriting stdio.
-#[cfg(target_os = "windows")]
-fn spawn_file_manager_reveal(path: &Path) -> Result<()> {
-    Command::new("explorer")
-        .raw_arg(explorer_select_argument(path))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Failed to reveal {} in Explorer", path.display()))?;
-    Ok(())
-}
-
-/// Launch the OS file manager opening the parent directory of `path` without inheriting stdio.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn spawn_file_manager_reveal(path: &Path) -> Result<()> {
-    let target = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    Command::new("xdg-open")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Failed to open {} in file manager", target.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -748,25 +690,6 @@ mod test_exact_path_preservation {
             assert!(error.to_string().contains("absolute path"), "{destination}: {error}");
         }
         assert!(file.is_file());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_explorer_argument_quotes_only_the_path() {
-        let cases = [
-            (r"C:\Media\clip.mp4", r#"/select,"C:\Media\clip.mp4""#),
-            (r"C:\My Files\a, b (1).txt", r#"/select,"C:\My Files\a, b (1).txt""#),
-            (r"C:/Media/My Show/clip.mp4", r#"/select,"C:\Media\My Show\clip.mp4""#),
-            (r"\\server\share\My Show", r#"/select,"\\server\share\My Show""#),
-            (r"C:\Media\Show\", r#"/select,"C:\Media\Show""#),
-        ];
-        for (path, expected) in cases {
-            assert_eq!(
-                explorer_select_argument(Path::new(path)),
-                OsString::from(expected),
-                "{path}"
-            );
-        }
     }
 
     /// The `\\?\` form of an absolute path, which Windows opens without trimming trailing spaces and dots.
