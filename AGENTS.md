@@ -286,6 +286,8 @@ A binary only crate keeps its binary in `src/main.rs`.
       `PathChange` records of completed moves and removals, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)
     - `date.rs` - Date parsing and formatting utilities
+    - `name_normalization.rs` - Resolution and codec tag removal and dot prefix stripping,
+      the duplicate name keys that dupefind and filefind share
     - `simd.rs` - SIMD byte scanning kernels on `fearless_simd`, precomputed `ByteSet` classes, and `ByteBitmap`
     - The `completion` feature adds `completion.rs` with shell completion generation,
       so library crates that take no command line arguments avoid clap
@@ -315,6 +317,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `charts.rs` - Shared SVG chart primitives
       (`SERIES_COLORS`, XML escaping, horizontal/vertical bar charts, and donut charts)
       used by `visaparse` and `filefind-web`
+    - `palette.rs` - `LIGHT_PALETTE` and `DARK_PALETTE`, the base color tokens as `RgbColor` values for terminal UIs,
+      with tests that parse `theme/src/tokens.css` so the constants cannot drift from it
     - `theme/` - `@cli-tools/web-theme` CSS tokens and TypeScript helpers shared by `crates/visaparse/web/`
       and `crates/filefind-web/web/`
 - `crates/dirmove/` → `dirmove` - Move files to matching directories.
@@ -337,7 +341,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `types.rs` - The destination directory information shared by scanning and matching
     - `utils.rs` - Name normalization and filtering
 - `crates/dots/` → `dots` - Rename files to use dot formatting. The library holds formatting and renaming.
-- `crates/dupefind/` → `dupefind` - Find duplicate files. The library holds normalization and grouping.
+- `crates/dupefind/` → `dupefind` - Find duplicate files. The library holds grouping and content hashing,
+  and re-exports the name normalization of `cli-tools-common`.
 - `crates/slb/` → `slb` - Check and format prose with semantic line breaks. The library modules:
     - `options.rs` - Rule set and the options controlling checking and formatting
     - `paragraph.rs` - Hard break markers and the paragraph built from prose lines
