@@ -1,13 +1,19 @@
-//! Filename prefix stripping and duplicate name normalization.
+//! Filename prefix stripping and the duplicate name normalization shared by dupefind and filefind.
+//!
+//! `normalize_stem` removes resolution and codec tags so that different releases of the same video share one key,
+//! and `strip_ignored_prefixes` removes configured dot delimited prefixes before matching.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use cli_tools_common::RE_RESOLUTION;
+use crate::{RE_RESOLUTION, collapse_repeated_separators};
 
 /// Common codec patterns removed during normalization.
 pub const CODEC_PATTERNS: &[&str] = &["x264", "x265", "h264", "h265", "hevc", "av1", "avc", "vp9"];
+
+/// Codec patterns that contain no digit, so a stem without digits can only hold these tags.
+const LETTER_ONLY_CODEC_PATTERNS: &[&str] = &["hevc", "avc"];
 
 /// Regex matching codec patterns (including `h.264`/`h.265`) removed during normalization.
 static RE_CODEC: LazyLock<Regex> = LazyLock::new(|| {
@@ -59,9 +65,15 @@ pub fn strip_ignored_prefixes<'a>(value: &'a str, prefix_ignores: &[String]) -> 
 /// Trimming separators can expose a tag that an underscore hid from the word boundary, as in "_x265.movie",
 /// so the removal repeats until nothing changes, which keeps the result the same for every spelling.
 /// Falls back to the lowercased original stem if normalization would produce an empty string.
+/// A stem that cannot contain any tag, one without digits and without a letter only codec name,
+/// skips the tag regexes and only has its separators cleaned.
 #[must_use]
 pub fn normalize_stem(stem: &str) -> String {
     let lowercase = stem.to_lowercase();
+    if !may_contain_tags(&lowercase) {
+        let collapsed = collapse_repeated_separators(&lowercase);
+        return if collapsed.is_empty() { lowercase } else { collapsed };
+    }
     let mut normalized = remove_tags(&lowercase);
     if normalized.is_empty() {
         return lowercase;
@@ -80,6 +92,19 @@ pub fn normalize_stem(stem: &str) -> String {
     }
 }
 
+/// Whether lowercase text could hold a resolution or codec tag.
+///
+/// Every resolution and every codec tag except the letter only ones contains a digit.
+/// The regexes match Unicode digits, so any numeric character counts.
+fn may_contain_tags(lowercase: &str) -> bool {
+    let has_digit = if lowercase.is_ascii() {
+        lowercase.bytes().any(|byte| byte.is_ascii_digit())
+    } else {
+        lowercase.chars().any(char::is_numeric)
+    };
+    has_digit || LETTER_ONLY_CODEC_PATTERNS.iter().any(|codec| lowercase.contains(codec))
+}
+
 /// Whether the texts are equal once both are lowercased, without allocating the lowercase forms.
 fn equals_ignoring_case(left: &str, right: &str) -> bool {
     if left.is_ascii() && right.is_ascii() {
@@ -95,7 +120,7 @@ fn remove_tags(text: &str) -> String {
     let without_vertical_res = RE_VERTICAL_RESOLUTION.replace_all(text, "");
     let without_resolution = RE_RESOLUTION.replace_all(&without_vertical_res, "");
     let without_codec = RE_CODEC.replace_all(&without_resolution, "");
-    cli_tools_common::collapse_repeated_separators(&without_codec)
+    collapse_repeated_separators(&without_codec)
 }
 
 #[cfg(test)]
@@ -225,6 +250,39 @@ mod test_normalize_stem_passes {
     #[test]
     fn empty_stem_stays_empty() {
         assert_eq!(normalize_stem(""), "");
+    }
+}
+
+#[cfg(test)]
+mod test_normalize_stem_fast_path {
+    use super::*;
+
+    #[test]
+    fn letter_only_codecs_are_still_removed() {
+        assert_eq!(normalize_stem("Movie.HEVC"), "movie");
+        assert_eq!(normalize_stem("Movie.AVC.Remux"), "movie.remux");
+    }
+
+    #[test]
+    fn unicode_digits_still_reach_the_resolution_regex() {
+        let arabic_indic_resolution = "Movie.\u{0661}\u{0660}\u{0668}\u{0660}p";
+
+        assert_eq!(normalize_stem(arabic_indic_resolution), "movie");
+    }
+
+    #[test]
+    fn separators_of_a_tagless_stem_are_collapsed() {
+        assert_eq!(normalize_stem("Movie..Name__Final"), "movie.name_final");
+        assert_eq!(normalize_stem("..."), "...");
+    }
+
+    #[test]
+    fn may_contain_tags_detects_digits_and_letter_codecs() {
+        assert!(may_contain_tags("movie.2024"));
+        assert!(may_contain_tags("movie.hevc"));
+        assert!(may_contain_tags("movie.\u{0661}"));
+        assert!(!may_contain_tags("plain.movie"));
+        assert!(!may_contain_tags("école"));
     }
 }
 

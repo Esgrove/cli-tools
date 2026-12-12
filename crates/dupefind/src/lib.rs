@@ -4,15 +4,13 @@
 
 pub mod hash;
 mod matcher;
-mod normalization;
 mod types;
 
-pub use cli_tools_common::{MatchRange, RE_RESOLUTION};
+pub use cli_tools_common::{CODEC_PATTERNS, MatchRange, RE_RESOLUTION, normalize_stem, strip_ignored_prefixes};
 pub use matcher::{
     DuplicateMatchOptions, filter_ignored_groups, find_duplicates, find_hash_only_duplicates, group_matches_ignore,
     merge_indices_into_groups,
 };
-pub use normalization::{CODEC_PATTERNS, normalize_stem, strip_ignored_prefixes};
 pub use types::{DupeFileInfo, DuplicateGroup, FILE_EXTENSIONS};
 
 /// Format a filename with optional pattern match highlighting.
