@@ -553,6 +553,53 @@ mod test_duplicate_options {
     }
 
     #[test]
+    fn directories_and_deleted_files_are_left_out_in_every_mode() {
+        let database = database_with(&[("clip.mkv", 100), ("clip.mp4", 100), ("clip.avi", 100)]);
+        let volume_id = database.get_all_volumes().unwrap()[0].id.unwrap();
+        let mut directory = FileEntry::new(volume_id, "clip".to_string(), "/data/clip".to_string(), true);
+        directory.size = 100;
+        database.insert_file(&directory).unwrap();
+        let mut memory_index = MemoryIndex::load_from_database(&database).unwrap();
+        assert!(memory_index.delete_file_by_path("/data/2/clip.avi"));
+
+        for match_mode in [DuplicateMatch::Stem, DuplicateMatch::Normalized, DuplicateMatch::Size] {
+            for min_size in [0, 1] {
+                let options = DuplicateOptions { match_mode, min_size };
+                let groups = memory_index.find_duplicates_with_options(&options);
+                let names: Vec<&str> = groups
+                    .iter()
+                    .flat_map(|(_, files)| files.iter().map(|file| file.name.as_str()))
+                    .collect();
+                assert_eq!(names, ["clip.mkv", "clip.mp4"], "{match_mode:?} {min_size}");
+            }
+        }
+    }
+
+    #[cfg(feature = "ipc")]
+    #[test]
+    fn ipc_queries_filter_by_drive_and_limit_the_groups() {
+        use crate::ipc::DuplicatesQuery;
+
+        let database = database_with(&[("a.mkv", 10), ("a.mp4", 10), ("b.mkv", 20), ("b.mp4", 20)]);
+        let memory_index = MemoryIndex::load_from_database(&database).unwrap();
+        let query = |drives: Vec<String>, limit: Option<usize>| DuplicatesQuery {
+            drives,
+            limit,
+            options: DuplicateOptions::default(),
+        };
+
+        let all = memory_index.execute_duplicates(&query(Vec::new(), None));
+        let limited = memory_index.execute_duplicates(&query(Vec::new(), Some(1)));
+        let other_drive = memory_index.execute_duplicates(&query(vec!["Q:".to_string()], None));
+
+        let stems: Vec<&str> = all.iter().map(|group| group.stem.as_str()).collect();
+        assert_eq!(stems, ["a", "b"]);
+        assert!(all.iter().all(|group| group.files.len() == 2));
+        assert_eq!(limited.len(), 1);
+        assert_eq!(other_drive, Vec::new());
+    }
+
+    #[test]
     fn write_key_reports_excluded_files() {
         let mut buffer = String::new();
         let size_options = DuplicateOptions::new(DuplicateMatch::Size);
