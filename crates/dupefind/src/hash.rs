@@ -1,4 +1,10 @@
 //! Hash candidate discovery, calculation, and exact content grouping.
+//!
+//! The `scan-cache` feature adds `find_cached_hash_matches`,
+//! which reuses and fills the shared hash cache in `cli-tools.redb`.
+
+#[cfg(feature = "scan-cache")]
+mod cached;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,6 +16,11 @@ use cli_tools_media::file_hash::{
 };
 
 use super::DupeFileInfo;
+
+#[cfg(feature = "scan-cache")]
+pub use cached::{
+    HASH_CHECKPOINT_INTERVAL, HashProgressObserver, HashSearchOutcome, SilentHashObserver, find_cached_hash_matches,
+};
 
 /// A file that needs a BLAKE3 hash for exact content comparison.
 #[derive(Debug, Clone)]

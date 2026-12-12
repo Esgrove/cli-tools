@@ -24,7 +24,7 @@ cli = [
     "cli-tools-common/completion",
     "cli-tools-common/config",
     "cli-tools-common/diff",
-    "cli-tools-media/scan-cache",
+    "scan-cache",
     "dep:clap",
     "dep:clap_complete",
     "dep:cli-tools-db",
@@ -39,6 +39,8 @@ cli = [
     "dep:toml",
     "dep:walkdir",
 ]
+# The cached hash search, which reuses and fills the shared hash cache in `cli-tools.redb`.
+scan-cache = ["cli-tools-media/scan-cache"]
 
 [dependencies]
 anyhow = { workspace = true }
