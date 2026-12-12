@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::database::{DatabaseStats, VolumeStats};
+use crate::database::{DatabaseStats, DuplicateOptions, VolumeStats};
 use crate::types::{FileEntry, IndexedVolume};
 pub use crate::web_query::SearchMode;
 use crate::web_query::{
@@ -133,12 +133,14 @@ pub struct DuplicatesQuery {
     pub drives: Vec<String>,
     /// Optional maximum number of duplicate groups to return.
     pub limit: Option<usize>,
+    /// The key duplicate files share and the smallest file size considered.
+    pub options: DuplicateOptions,
 }
 
-/// One group of duplicate files sharing the same case-insensitive stem.
+/// One group of duplicate files sharing the same duplicate key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DuplicateGroup {
-    /// Lowercase stem shared by all files in `files`.
+    /// Key shared by all files in `files`, the lowercase stem unless the query chose another key.
     pub stem: String,
     /// Files sharing `stem`.
     pub files: Vec<FileEntry>,
@@ -903,6 +905,7 @@ mod tests {
     #[cfg(windows)]
     use std::thread;
 
+    use crate::database::DuplicateMatch;
     use crate::types::VolumeType;
 
     use super::*;
@@ -934,6 +937,10 @@ mod tests {
             DaemonCommand::FindDuplicates(DuplicatesQuery {
                 drives: vec!["C:".to_string()],
                 limit: Some(25),
+                options: DuplicateOptions {
+                    match_mode: DuplicateMatch::Size,
+                    min_size: 1024,
+                },
             }),
             DaemonCommand::GetIndexStats,
             DaemonCommand::GetVolumes,

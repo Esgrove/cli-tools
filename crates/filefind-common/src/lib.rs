@@ -38,8 +38,9 @@ pub use config::{
     CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config, WebConfig,
 };
 pub use database::{
-    CommittedIndexBatch, Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, FileSummary,
-    IndexWriteBatch, ResetOutcome, SimultaneousFileMove, SimultaneousMoveCounts, VolumeStats, database_identity,
+    CommittedIndexBatch, Database, DatabaseStats, DirectoryMftEntry, DirectoryMoveOutcome, DuplicateMatch,
+    DuplicateOptions, FileSummary, IndexWriteBatch, ResetOutcome, SimultaneousFileMove, SimultaneousMoveCounts,
+    VolumeStats, database_identity,
 };
 pub use index_queue::{
     DrainReport, drain_pending, enqueue, enqueue_default, enqueue_default_simultaneous_file_moves, pending_count,

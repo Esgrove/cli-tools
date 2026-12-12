@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::database::duplicates::file_stem;
+use crate::database::duplicates::{DuplicateMatch, DuplicateOptions, file_stem};
 use crate::database::search::{CompiledNeedle, compile_regex, glob_matches};
 #[cfg(feature = "ipc")]
 use crate::ipc::{DuplicateGroup, DuplicatesQuery, SearchQuery};
@@ -33,6 +33,16 @@ enum StemSlots {
     Single(usize),
     /// Stem shared by two or more live files.
     Multiple(Vec<usize>),
+}
+
+impl StemSlots {
+    /// Add one more slot that shares the key.
+    fn push(&mut self, slot: usize) {
+        match self {
+            Self::Single(first_slot) => *self = Self::Multiple(vec![*first_slot, slot]),
+            Self::Multiple(slots) => slots.push(slot),
+        }
+    }
 }
 
 impl MemoryIndex {
@@ -239,51 +249,45 @@ impl MemoryIndex {
     /// matching [`crate::database::Database::find_duplicates`].
     #[must_use]
     pub fn find_duplicates(&self) -> Vec<(String, Vec<FileEntry>)> {
-        let mut by_stem: FastHashMap<Cow<'_, str>, StemSlots> =
-            FastHashMap::with_capacity_and_hasher(self.entries.len(), FastHashState::default());
-        for (slot, entry) in self.entries.iter().enumerate() {
-            if !entry.alive || entry.is_directory {
-                continue;
-            }
-            let name = self.name_str(entry);
-            let stem: Cow<'_, str> = if name.is_ascii() {
-                Cow::Borrowed(file_stem(self.lower_name_str(entry)))
-            } else {
-                Cow::Owned(file_stem(name).to_lowercase())
-            };
-            if let Some(existing) = by_stem.get_mut(stem.as_ref()) {
-                match existing {
-                    StemSlots::Single(first_slot) => {
-                        *existing = StemSlots::Multiple(vec![*first_slot, slot]);
-                    }
-                    StemSlots::Multiple(slots) => slots.push(slot),
-                }
-            } else {
-                by_stem.insert(stem, StemSlots::Single(slot));
-            }
-        }
+        self.find_duplicates_with_options(&DuplicateOptions::default())
+    }
 
-        let mut groups: Vec<(String, Vec<FileEntry>)> = by_stem
-            .into_iter()
-            .filter_map(|(stem, slots)| match slots {
-                StemSlots::Single(_) => None,
-                StemSlots::Multiple(mut slot_indices) => {
-                    slot_indices.sort_unstable_by(|&left, &right| {
-                        self.entries
-                            .get(left)
-                            .map(|entry| self.full_path_str(entry))
-                            .cmp(&self.entries.get(right).map(|entry| self.full_path_str(entry)))
-                    });
-                    let files = slot_indices
-                        .into_iter()
-                        .filter_map(|slot| self.entries.get(slot).map(|entry| self.materialize_entry(entry)))
-                        .collect();
-                    Some((stem.into_owned(), files))
+    /// Find all duplicate non-directory files grouped by the key `options` choose.
+    ///
+    /// Groups are ordered by key, and files inside each group by `full_path`,
+    /// matching [`crate::database::Database::find_duplicates_with_options`].
+    /// Stem keys of every file size reuse the lowercase name arena,
+    /// other keys are computed in parallel.
+    #[must_use]
+    pub fn find_duplicates_with_options(&self, options: &DuplicateOptions) -> Vec<(String, Vec<FileEntry>)> {
+        if options.match_mode == DuplicateMatch::Stem && options.min_size == 0 {
+            return self.find_stem_duplicates();
+        }
+        let keyed_slots: Vec<(String, usize)> = self
+            .entries
+            .par_iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                if !entry.alive || entry.is_directory {
+                    return None;
                 }
+                let mut key = String::new();
+                options
+                    .write_key(self.name_str(entry), entry.size, &mut key)
+                    .then_some((key, slot))
             })
             .collect();
-        groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        groups
+
+        let mut by_key: FastHashMap<String, StemSlots> =
+            FastHashMap::with_capacity_and_hasher(keyed_slots.len(), FastHashState::default());
+        for (key, slot) in keyed_slots {
+            if let Some(existing) = by_key.get_mut(key.as_str()) {
+                existing.push(slot);
+            } else {
+                by_key.insert(key, StemSlots::Single(slot));
+            }
+        }
+        self.materialize_duplicate_groups(by_key.into_iter())
     }
 
     /// Execute a structured IPC [`SearchQuery`] in parallel across the in-memory index.
@@ -311,7 +315,7 @@ impl MemoryIndex {
     #[must_use]
     pub fn execute_duplicates(&self, query: &DuplicatesQuery) -> Vec<DuplicateGroup> {
         let mut groups: Vec<DuplicateGroup> = self
-            .find_duplicates()
+            .find_duplicates_with_options(&query.options)
             .into_iter()
             .filter_map(|(stem, files)| {
                 let filtered: Vec<FileEntry> = if query.drives.is_empty() {
@@ -330,6 +334,56 @@ impl MemoryIndex {
             groups.truncate(limit);
         }
 
+        groups
+    }
+
+    /// Group live files by lowercase stem, borrowing ASCII stems from the lowercase name arena.
+    fn find_stem_duplicates(&self) -> Vec<(String, Vec<FileEntry>)> {
+        let mut by_stem: FastHashMap<Cow<'_, str>, StemSlots> =
+            FastHashMap::with_capacity_and_hasher(self.entries.len(), FastHashState::default());
+        for (slot, entry) in self.entries.iter().enumerate() {
+            if !entry.alive || entry.is_directory {
+                continue;
+            }
+            let name = self.name_str(entry);
+            let stem: Cow<'_, str> = if name.is_ascii() {
+                Cow::Borrowed(file_stem(self.lower_name_str(entry)))
+            } else {
+                Cow::Owned(file_stem(name).to_lowercase())
+            };
+            if let Some(existing) = by_stem.get_mut(stem.as_ref()) {
+                existing.push(slot);
+            } else {
+                by_stem.insert(stem, StemSlots::Single(slot));
+            }
+        }
+        self.materialize_duplicate_groups(by_stem.into_iter().map(|(stem, slots)| (stem.into_owned(), slots)))
+    }
+
+    /// Turn the slots of every key seen more than once into entries ordered by path, with groups ordered by key.
+    fn materialize_duplicate_groups(
+        &self,
+        groups_by_key: impl Iterator<Item = (String, StemSlots)>,
+    ) -> Vec<(String, Vec<FileEntry>)> {
+        let mut groups: Vec<(String, Vec<FileEntry>)> = groups_by_key
+            .filter_map(|(stem, slots)| match slots {
+                StemSlots::Single(_) => None,
+                StemSlots::Multiple(mut slot_indices) => {
+                    slot_indices.sort_unstable_by(|&left, &right| {
+                        self.entries
+                            .get(left)
+                            .map(|entry| self.full_path_str(entry))
+                            .cmp(&self.entries.get(right).map(|entry| self.full_path_str(entry)))
+                    });
+                    let files = slot_indices
+                        .into_iter()
+                        .filter_map(|slot| self.entries.get(slot).map(|entry| self.materialize_entry(entry)))
+                        .collect();
+                    Some((stem, files))
+                }
+            })
+            .collect();
+        groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         groups
     }
 

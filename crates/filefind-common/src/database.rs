@@ -23,6 +23,7 @@ mod subtree;
 mod write_batch;
 mod write_scope;
 
+pub use duplicates::{DuplicateMatch, DuplicateOptions};
 pub use schema::{DEFAULT_DATABASE_FILENAME, INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION};
 pub use write_batch::{CommittedIndexBatch, IndexWriteBatch};
 pub(crate) use write_scope::DatabaseWriteSession;
