@@ -306,6 +306,28 @@ mod test_read_index_files_with_config {
     }
 
     #[test]
+    fn a_queued_change_that_fails_is_returned_as_a_warning() {
+        let index = TestIndex::new();
+        index.insert(index.online_volume_id, &["online/kept.txt"]);
+        let database = Database::open(&index.database_path).unwrap();
+        crate::index_queue::enqueue(
+            &database,
+            &[PathChange::Removed {
+                path: index.path("online/kept.txt"),
+                is_directory: false,
+            }],
+            true,
+        )
+        .unwrap();
+        drop(database);
+
+        let (files, indexed) = index.read_relative(&[index.path("online")]);
+
+        assert_eq!(files, vec!["online/kept.txt"]);
+        assert_eq!(indexed.warnings.len(), 1, "{:?}", indexed.warnings);
+    }
+
+    #[test]
     fn a_missing_database_is_an_error_and_is_not_created() {
         let temp = TempDir::new().unwrap();
         let database_path = temp.path().join("missing.redb");
