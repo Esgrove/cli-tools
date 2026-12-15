@@ -18,7 +18,7 @@ use crate::cli::{EnvSnapshot, RunOptions};
 use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, RequiredCommandConfig, TaskConfig, TaskFile};
 use crate::flag_usage::flags_used_by;
-use crate::listing::{ListedTask, TaskListSection, print_task_lists};
+use crate::listing::{ListedTask, TaskListOrder, TaskListSection, print_task_lists};
 use crate::process::CommandSpec;
 use crate::scheduler::{
     SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, run_schedule, validate_graph,
@@ -156,6 +156,7 @@ pub fn run(
         print_task_lists(
             list_sections(task_file, root, options, builtins, env.is_ci())?,
             &palette,
+            options.verbose,
         );
         return Ok(true);
     }
@@ -269,7 +270,14 @@ fn list_sections(
             && task_file.settings.default_group.as_ref() == options.groups.first();
         let selection = Selection::new(task_file, &options.groups, &options.task_ids, scope)?;
         let tasks = plan(task_file, root, options, builtins, is_ci)?;
-        return Ok(vec![list_section(task_file, &selection, title, is_default, &tasks)]);
+        return Ok(vec![list_section(
+            task_file,
+            &selection,
+            title,
+            is_default,
+            TaskListOrder::Priority,
+            &tasks,
+        )]);
     }
 
     let condition_context = ConditionContext {
@@ -293,6 +301,7 @@ fn list_sections(
             &selection,
             group.to_owned(),
             is_default,
+            TaskListOrder::Priority,
             &tasks,
         ));
     }
@@ -304,6 +313,7 @@ fn list_sections(
         &ungrouped,
         "Ungrouped tasks".to_owned(),
         false,
+        TaskListOrder::Alphabetical,
         &tasks,
     ));
     sections.retain(|section| !section.tasks.is_empty());
@@ -317,6 +327,7 @@ fn list_section(
     selection: &Selection,
     title: String,
     is_default: bool,
+    order: TaskListOrder,
     tasks: &[TaskSpec],
 ) -> TaskListSection {
     let planned: BTreeSet<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
@@ -341,6 +352,7 @@ fn list_section(
     TaskListSection {
         title,
         is_default,
+        order,
         tasks: listed,
         conditions,
     }

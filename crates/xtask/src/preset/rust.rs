@@ -276,7 +276,7 @@ fn tasks() -> Vec<TaskConfig> {
             priority: 1,
             ..task(
                 CLEAN_TASK,
-                "No uncommitted Cargo.toml or Cargo.lock changes",
+                "Check Cargo files are clean",
                 "git status --porcelain -- **/Cargo.toml **/Cargo.lock",
             )
         },
@@ -290,7 +290,7 @@ fn tasks() -> Vec<TaskConfig> {
                 .collect(),
             ..task(
                 BUMP_TASK,
-                "Bump the version and update the lock file",
+                "Bump version and lock file",
                 "Bump the versions in Cargo.toml files and cargo update --workspace",
             )
         }),
@@ -299,7 +299,7 @@ fn tasks() -> Vec<TaskConfig> {
             deps: strings(&[BUMP_TASK]),
             ..task(
                 COMMIT_TASK,
-                "Commit the version bump",
+                "Commit version bump",
                 "git commit -- **/Cargo.toml **/Cargo.lock",
             )
         },
@@ -307,14 +307,14 @@ fn tasks() -> Vec<TaskConfig> {
             after: strings(&[CLEAN_TASK]),
             ..task(
                 UPGRADE_TASK,
-                "Upgrade the dependencies including incompatible versions",
+                "Upgrade dependencies",
                 "cargo upgrade --incompatible, skipped without cargo-upgrade",
             )
         }),
         // Ordering instead of a prerequisite, so the lock file update still runs when the upgrade is skipped.
         locked(TaskConfig {
             after: strings(&[UPGRADE_TASK]),
-            ..task(UPDATE_TASK, "Update the lock file", &steps_summary(UPDATE_STEPS))
+            ..task(UPDATE_TASK, "Update lock file", &steps_summary(UPDATE_STEPS))
         }),
         TaskConfig {
             when: Some(COMMIT_FLAG.to_owned()),
@@ -322,7 +322,7 @@ fn tasks() -> Vec<TaskConfig> {
             after: strings(&[TEST_TASK]),
             ..task(
                 COMMIT_DEPENDENCIES_TASK,
-                "Commit the dependency updates",
+                "Commit dependency updates",
                 "git commit -- **/Cargo.toml **/Cargo.lock",
             )
         },

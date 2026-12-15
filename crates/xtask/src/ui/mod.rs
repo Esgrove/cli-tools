@@ -63,6 +63,8 @@ pub struct UiConfig {
 /// Precomputed `console::Style` instances honoring [`UiConfig::colors_enabled`].
 #[derive(Clone, Debug)]
 pub struct StylePalette {
+    /// Whether ANSI styling is enabled on this palette.
+    pub colors_enabled: bool,
     /// Bold green badge (`PASS`).
     pub pass: Style,
     /// Bold red badge and failure headers (`FAIL`).
@@ -175,6 +177,7 @@ impl StylePalette {
     #[must_use]
     pub const fn new(colors_enabled: bool) -> Self {
         Self {
+            colors_enabled,
             pass: Style::new().green().bold().force_styling(colors_enabled),
             fail: Style::new().red().bold().force_styling(colors_enabled),
             skip: Style::new().yellow().bold().force_styling(colors_enabled),
