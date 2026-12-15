@@ -1012,7 +1012,7 @@ Usage: xtask [OPTIONS] [TASK|GROUP]... [COMMAND]
 
 Commands:
   clean       Inspect and clean build artifacts and toolchain or package manager caches
-  list        List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
+  list        List the resolved tasks of every group, or of the named groups and tasks, without running them
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 

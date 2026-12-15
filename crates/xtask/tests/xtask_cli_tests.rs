@@ -754,8 +754,161 @@ fn list_shows_the_tasks_their_conditions_turn_off_in_place() {
     assert!(output.status.success(), "{text}");
     assert_eq!(
         text,
+        "update (1 task, 1 off):\n  upgrade         Upgrade\n  commit-changes  Commit (off)\n"
+    );
+
+    let verbose = run_xtask(repository.path(), &["list", "--verbose", "update"]);
+    let verbose_text = stdout(&verbose);
+    assert!(verbose.status.success(), "{verbose_text}");
+    assert_eq!(
+        verbose_text,
         "update (1 task, 1 off):\n  upgrade         Upgrade\n  commit-changes  Commit (off, when commit; needs upgrade)\n"
     );
+}
+
+#[test]
+fn list_uses_dimmed_styling_with_colors_and_off_marker_only_without_colors() {
+    let repository = repository_with_tasks(FLAGGED_TASK_FILE);
+
+    let run_list = |extra_args: &[&str], env_vars: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        command
+            .args(["list", "update"])
+            .args(extra_args)
+            .current_dir(repository.path())
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env("CLI_TOOLS_CONFIG", "")
+            .env("HOME", repository.path());
+        for (key, value) in env_vars {
+            command.env(key, value);
+        }
+        command.output().expect("xtask should start")
+    };
+
+    // With ANSI colors enabled, disabled tasks are dimmed and omit `(off)`.
+    let colored = run_list(&["--color", "always"], &[]);
+    let colored_text = stdout(&colored);
+    assert!(colored.status.success(), "{colored_text}");
+    let colored_lines: Vec<&str> = colored_text.lines().collect();
+    assert_eq!(colored_lines[1], "  upgrade         Upgrade");
+    assert!(colored_lines[2].starts_with("\x1b[2m"), "{:?}", colored_lines[2]);
+    assert!(
+        colored_lines[2].contains("commit-changes  Commit"),
+        "{:?}",
+        colored_lines[2]
+    );
+    assert!(!colored_lines[2].contains("(off)"), "{:?}", colored_lines[2]);
+
+    // Non-TTY default, `--color never`, and `NO_COLOR=1` disable colors and append `(off)`.
+    for (args, envs) in [
+        (&[][..], &[][..]),
+        (&["--color", "never"][..], &[][..]),
+        (&[][..], &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")][..]),
+    ] {
+        let plain = run_list(args, envs);
+        let plain_text = stdout(&plain);
+        assert!(plain.status.success(), "{plain_text}");
+        assert_eq!(
+            plain_text,
+            "update (1 task, 1 off):\n  upgrade         Upgrade\n  commit-changes  Commit (off)\n"
+        );
+    }
+}
+
+#[test]
+fn list_sorts_ungrouped_tasks_alphabetically_and_keeps_groups_in_priority_order() {
+    let repository = repository_with_tasks(
+        r#"
+[groups.build]
+tasks = ["pack", "compile", "lint"]
+
+[tasks.pack]
+label = "Pack"
+priority = 1
+deps = ["compile"]
+locks = ["target"]
+command = ["true"]
+
+[tasks.compile]
+label = "Compile"
+priority = 4
+command = ["true"]
+
+[tasks.lint]
+label = "Lint"
+priority = 2
+command = ["true"]
+
+[tasks.zebra]
+label = "Zebra"
+priority = 1
+locks = ["target"]
+command = ["true"]
+
+[tasks.alpha]
+label = "Alpha"
+priority = 9
+after = ["zebra"]
+command = ["true"]
+
+[tasks.middle]
+label = "Middle"
+priority = 5
+command = ["true"]
+"#,
+    );
+    let output = run_xtask(repository.path(), &["list"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("(locks "), "{text}");
+    assert!(!text.contains("(needs "), "{text}");
+    assert!(!text.contains("(after "), "{text}");
+
+    let build_section = text
+        .split("\n\n")
+        .find(|section| section.starts_with("build ("))
+        .expect("build section should be present");
+    let build_ids: Vec<&str> = build_section
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(build_ids, ["lint", "compile", "pack"]);
+
+    let ungrouped_section = text
+        .split("\n\n")
+        .find(|section| section.starts_with("Ungrouped tasks ("))
+        .expect("ungrouped section should be present");
+    let ungrouped_ids: Vec<&str> = ungrouped_section
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(ungrouped_ids, ["alpha", "middle", "zebra"]);
+}
+
+#[test]
+fn list_builtin_preset_lines_fit_within_120_columns() {
+    let cargo_repo = TempTree::with_entries(&[".git/"]);
+    cargo_repo.file_with(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    cargo_repo.file("src/lib.rs");
+
+    let output = run_xtask(cargo_repo.path(), &["list"]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    for line in text.lines() {
+        assert!(
+            line.len() <= 120,
+            "line exceeded 120 columns ({} chars): {line}",
+            line.len()
+        );
+    }
 }
 
 #[test]

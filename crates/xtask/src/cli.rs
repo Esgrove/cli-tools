@@ -233,7 +233,7 @@ pub enum XtaskCommand {
     #[command(name = "clean")]
     Clean(CleanArgs),
 
-    /// List the resolved tasks of every group, or of the named groups and tasks, in priority order without running them
+    /// List the resolved tasks of every group, or of the named groups and tasks, without running them
     #[command(name = "list")]
     List {
         /// Task groups and task IDs to list with their prerequisites, instead of every group
