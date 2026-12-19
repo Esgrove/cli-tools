@@ -8,6 +8,8 @@ pub mod formatting;
 pub mod genre;
 /// Reading an `ID3v2` tag one frame at a time, so a malformed frame removes only itself.
 pub mod id3_frames;
+/// Repairing `ID3v2` frames whose content is clearly wrong.
+mod id3_repair;
 /// Placing an encoded `ID3v2` tag in an MP3 or AIFF file.
 pub mod id3_write;
 /// Rename diffs and divider lines printed to the terminal.

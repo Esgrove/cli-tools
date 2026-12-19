@@ -364,6 +364,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `genre.rs` - Genre normalization with lookup tables
     - `tags.rs` - ID3, Vorbis comment, and MP4 tag reading and writing through lofty
     - `id3_frames.rs` - Reading an `ID3v2` tag one frame at a time, so a malformed frame affects only itself
+    - `id3_repair.rs` - Repairing or removing `ID3v2` date and volume frames whose content is clearly wrong
     - `id3_write.rs` - Placing an encoded `ID3v2` tag in an MP3 or AIFF file without lofty's file writers
     - `track.rs` - The track of one audio file and its file operations
     - `state.rs` - SQLite state of the processed files, so unchanged files are skipped on the next run

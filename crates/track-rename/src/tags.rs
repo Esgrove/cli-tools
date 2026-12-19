@@ -2,7 +2,8 @@
 //!
 //! MP3 and AIFF files keep their tags in `ID3v2`, FLAC files in Vorbis comments, and M4A files in an `ilst` atom.
 //! `ID3v2` tags are read one frame at a time as `id3_frames` describes,
-//! so a malformed frame is reported and kept undecoded instead of failing or cutting short the whole tag.
+//! so a malformed frame is reported and repaired, removed, or kept undecoded
+//! instead of failing or cutting short the whole tag.
 //! Tags are written to a staged copy of the file, which replaces the original only after every write succeeds.
 
 use std::borrow::Cow;
@@ -26,7 +27,7 @@ use lofty::prelude::{Accessor, TagExt};
 use tempfile::Builder;
 
 use crate::file_format::FileFormat;
-use crate::id3_frames::{self, UnreadableFrame};
+use crate::id3_frames::{self, FrameOutcome, UnreadableFrame};
 use crate::id3_write;
 use crate::output::{print_diff, print_stacked_diff};
 use crate::track::Track;
@@ -64,14 +65,18 @@ pub struct TrackTags {
     pub formatted_genre: String,
     /// Whether downstream processing marked the tags for update.
     pub update_needed: bool,
+    /// `ID3v2` frames with clearly wrong content that reading repaired or removed,
+    /// which a write puts in the file.
+    pub repaired_frames: Vec<String>,
 }
 
 /// Tags read from a file, with the `ID3v2` frames that lofty could not decode.
-struct ReadTags {
+#[derive(Debug, Clone)]
+pub struct ReadTags {
     /// The tags that were read.
-    tags: FileTags,
+    pub tags: FileTags,
     /// The `ID3v2` frames that lofty rejected even on their own.
-    unreadable: Vec<UnreadableFrame>,
+    pub unreadable: Vec<UnreadableFrame>,
 }
 
 /// The tag of an audio file in the native format of its container.
@@ -148,10 +153,11 @@ impl TrackTags {
     }
 
     /// Returns true if any of the formatted tag fields differ from their current value,
-    /// or artist and/or title tag is missing.
+    /// or artist and/or title tag is missing, or reading repaired `ID3v2` frames.
     #[must_use]
     pub fn changed(&self) -> bool {
-        self.current_name != self.formatted_name
+        !self.repaired_frames.is_empty()
+            || self.current_name != self.formatted_name
             || self.current_artist != self.formatted_artist
             || self.current_title != self.formatted_title
             || self.current_album != self.formatted_album
@@ -173,6 +179,29 @@ impl TrackTags {
             print!("{}: ", "Genre".bold());
             print_diff(&self.current_genre, &self.formatted_genre);
         }
+        for repair in &self.repaired_frames {
+            println!("{}: {}", "Repair".bold(), repair.yellow());
+        }
+    }
+}
+
+impl From<FileTags> for ReadTags {
+    fn from(tags: FileTags) -> Self {
+        Self {
+            tags,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+impl ReadTags {
+    /// Return the repairs of the `ID3v2` frames with clearly wrong content, one line per frame.
+    #[must_use]
+    pub fn repairs(&self) -> Vec<String> {
+        self.unreadable
+            .iter()
+            .filter_map(|frame| frame.repair().map(|repair| format!("{} {repair}", frame.id)))
+            .collect()
     }
 }
 
@@ -185,27 +214,7 @@ impl FileTags {
     /// Returns `None` when no tag data could be read.
     #[must_use]
     pub fn read(track: &Track, verbose: bool) -> Option<Self> {
-        match read_tags(track) {
-            Ok(read) if read.unreadable.is_empty() => Some(read.tags),
-            Ok(read) => {
-                eprintln!("\n{}", format!("Unreadable ID3 frames in: {track}").yellow());
-                for frame in &read.unreadable {
-                    let action = if frame.kept { "Kept undecoded" } else { "Left out" };
-                    eprintln!(
-                        "{}",
-                        format!("  {action} {} frame: {}", frame.id, frame.reason).yellow()
-                    );
-                }
-                if verbose {
-                    print_tag_data(&read.tags);
-                }
-                Some(read.tags)
-            }
-            Err(error) => {
-                eprintln!("\n{}", format!("Failed to read tags for: {track}\n{error:#}").red());
-                None
-            }
-        }
+        Self::read_reporting(track, verbose).map(|read| read.tags)
     }
 
     /// Read tags without printing anything.
@@ -354,6 +363,34 @@ impl FileTags {
         }
         Ok(())
     }
+
+    /// Try to read tags from the given track as [`FileTags::read`] does,
+    /// returning the `ID3v2` frames that lofty rejected with the tags.
+    #[must_use]
+    pub fn read_reporting(track: &Track, verbose: bool) -> Option<ReadTags> {
+        match read_tags(track) {
+            Ok(read) if read.unreadable.is_empty() => Some(read),
+            Ok(read) => {
+                eprintln!("\n{}", format!("Unreadable ID3 frames in: {track}").yellow());
+                for frame in &read.unreadable {
+                    let message = match &frame.outcome {
+                        FrameOutcome::Repaired(description) => format!("  Repaired {} frame: {description}", frame.id),
+                        FrameOutcome::KeptUndecoded => format!("  Kept undecoded {} frame: {}", frame.id, frame.reason),
+                        FrameOutcome::LeftOut => format!("  Left out {} frame: {}", frame.id, frame.reason),
+                    };
+                    eprintln!("{}", message.yellow());
+                }
+                if verbose {
+                    print_tag_data(&read.tags);
+                }
+                Some(read)
+            }
+            Err(error) => {
+                eprintln!("\n{}", format!("Failed to read tags for: {track}\n{error:#}").red());
+                None
+            }
+        }
+    }
 }
 
 /// Print all tag data.
@@ -436,10 +473,7 @@ fn read_tags(track: &Track) -> anyhow::Result<ReadTags> {
                 .unwrap_or_default(),
         ),
     };
-    Ok(ReadTags {
-        tags,
-        unreadable: Vec::new(),
-    })
+    Ok(ReadTags::from(tags))
 }
 
 /// Read the `ID3v2` tag of an MP3 or AIFF file one frame at a time.

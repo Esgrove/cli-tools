@@ -80,6 +80,14 @@ fn undecoded_body(tags: &FileTags, id: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Return the recording date of the tag, if it has a valid one.
+fn recording_date(tags: &FileTags) -> Option<String> {
+    frames_with_id(tags, "TDRC").into_iter().find_map(|frame| match frame {
+        Frame::Timestamp(timestamp) => Some(timestamp.timestamp.to_string()),
+        _ => None,
+    })
+}
+
 /// Write formatted artist and title tags to the file and return the track.
 fn write_artist_and_title(path: &Path, artist: &str, title: &str) -> Track {
     let mut track = Track::try_from_path(path).expect("Failed to create Track");
@@ -228,11 +236,12 @@ fn reads_frames_after_a_url_frame_that_starts_with_a_null() {
 
 #[test]
 fn writing_keeps_unreadable_frames_unchanged() {
-    let release_date = b"\0www.example.com";
+    // A popularimeter whose email is a control character, written by an unknown tagger.
+    let popularimeter = b"\x01\0\x2b";
     let path = temp_mp3_with_tag(&id3v23_tag(&[
         text_frame(*b"TPE1", "artist"),
         id3v23_frame(*b"COMM", BROKEN_COMMENT),
-        id3v23_frame(*b"TDRL", release_date),
+        id3v23_frame(*b"POPM", popularimeter),
     ]));
 
     write_artist_and_title(&path, "Artist", "Title");
@@ -242,7 +251,49 @@ fn writing_keeps_unreadable_frames_unchanged() {
     assert_eq!(tags.artist().as_deref(), Some("Artist"));
     assert_eq!(tags.title().as_deref(), Some("Title"));
     assert_eq!(undecoded_body(&tags, "COMM"), Some(BROKEN_COMMENT.to_vec()));
-    assert_eq!(undecoded_body(&tags, "TDRL"), Some(release_date.to_vec()));
+    assert_eq!(undecoded_body(&tags, "POPM"), Some(popularimeter.to_vec()));
+}
+
+#[test]
+fn repairs_clearly_wrong_date_and_volume_frames() {
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        text_frame(*b"TPE1", "Artist"),
+        text_frame(*b"TDRL", "www.example.com"),
+        text_frame(*b"TYER", "19.4.2016"),
+        id3v23_frame(*b"RVA2", b"\0\x10\0\0\0\0\0\0\0\0"),
+    ]));
+    let track = Track::try_from_path(&path).expect("Failed to create Track");
+
+    let read = FileTags::read_reporting(&track, false).expect("Tags should be read");
+
+    assert_eq!(
+        read.repairs(),
+        [
+            "TDRL removed \"www.example.com\", which is not a date",
+            "TYER replaced \"19.4.2016\" with TDRC 2016-04-19",
+            "RVA2 removed invalid relative volume adjustment",
+        ]
+    );
+    assert_eq!(read.tags.artist().as_deref(), Some("Artist"));
+    assert_eq!(frames_with_id(&read.tags, "TDRL"), [] as [Frame<'_>; 0]);
+    assert_eq!(frames_with_id(&read.tags, "RVA2"), [] as [Frame<'_>; 0]);
+    assert_eq!(recording_date(&read.tags), Some(String::from("2016-04-19")));
+}
+
+#[test]
+fn writing_puts_repaired_frames_in_the_file() {
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        text_frame(*b"TPE1", "Artist"),
+        text_frame(*b"TDRL", "www.example.com"),
+        text_frame(*b"TYER", "19.4.2016"),
+    ]));
+
+    let track = write_artist_and_title(&path, "Artist", "Title");
+
+    let read = FileTags::read_reporting(&track, false).expect("The written tag should read");
+    assert_eq!(read.unreadable, []);
+    assert_eq!(frames_with_id(&read.tags, "TDRL"), [] as [Frame<'_>; 0]);
+    assert_eq!(recording_date(&read.tags), Some(String::from("2016-04-19")));
 }
 
 #[test]

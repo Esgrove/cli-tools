@@ -7,7 +7,8 @@
 //! because the rest of that frame is then read as the next frame header.
 //! This module walks the raw tag frame by frame using only the frame sizes,
 //! and decodes each frame in its own isolated tag, so a malformed frame affects only itself.
-//! A frame lofty rejects is kept undecoded as a binary frame when its body is stored as is,
+//! A frame lofty rejects is repaired or removed when its content is clearly wrong, as `id3_repair` describes.
+//! Otherwise it is kept undecoded as a binary frame when its body is stored as is,
 //! so writing the tag back leaves it unchanged.
 //! Walking the raw tag also reads only the tag, where lofty's whole-file read scans the audio as well.
 //! The approach follows the AudioBatch tag reader.
@@ -24,6 +25,8 @@ use lofty::file::AudioFile;
 use lofty::id3::v2::util::synchsafe::UnsynchronizedStream;
 use lofty::id3::v2::{BinaryFrame, Frame, FrameId, Id3v2Tag};
 use lofty::iff::wav::WavFile;
+
+use crate::id3_repair;
 
 /// Length of an `ID3v2` tag header.
 const TAG_HEADER_BYTES: usize = 10;
@@ -73,10 +76,8 @@ pub struct UnreadableFrame {
     pub id: String,
     /// Why lofty rejected the frame.
     pub reason: String,
-    /// Whether the frame is kept in the tag undecoded, as a binary frame that a write keeps unchanged.
-    /// Frames whose body is compressed, encrypted, or otherwise transformed,
-    /// and frames of `ID3v2.2` tags, cannot be kept and are left out.
-    pub kept: bool,
+    /// What was done with the frame.
+    pub outcome: FrameOutcome,
 }
 
 /// The frames of a tag, and the frames among them that lofty could not decode.
@@ -98,6 +99,30 @@ struct RawTag {
     frames: Vec<Range<usize>>,
 }
 
+/// What was done with a frame that lofty could not decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// The frame's content was clearly wrong, so it was replaced with a valid frame or removed.
+    /// The description says what was wrong and what the repair does.
+    Repaired(String),
+    /// The frame is kept in the tag undecoded, as a binary frame that a write keeps unchanged.
+    KeptUndecoded,
+    /// The frame is left out, since its body is compressed, encrypted, or otherwise transformed,
+    /// or it is from an `ID3v2.2` tag, and it cannot be kept as is.
+    LeftOut,
+}
+
+impl UnreadableFrame {
+    /// Return what the repair of the frame did, or `None` when the frame was not repaired.
+    #[must_use]
+    pub fn repair(&self) -> Option<&str> {
+        match &self.outcome {
+            FrameOutcome::Repaired(description) => Some(description),
+            FrameOutcome::KeptUndecoded | FrameOutcome::LeftOut => None,
+        }
+    }
+}
+
 impl RawTag {
     /// Return the complete frames, headers included, in file order.
     fn frames(&self) -> impl Iterator<Item = &[u8]> {
@@ -107,19 +132,23 @@ impl RawTag {
     /// Return a frame as a binary frame holding its body undecoded,
     /// or `None` when the body is not stored as is or the frame is from an `ID3v2.2` tag.
     fn undecoded_frame(&self, frame: &[u8]) -> Option<Frame<'static>> {
+        let (id, body) = self.plain_frame(frame)?;
+        let id = FrameId::new(Cow::Owned(id.to_string())).ok()?;
+        Some(Frame::Binary(BinaryFrame::new(id, body.to_vec())))
+    }
+
+    /// Return the id and body of a frame whose body is stored as is,
+    /// or `None` when the body is transformed or the frame is from an `ID3v2.2` tag.
+    fn plain_frame<'frame>(&self, frame: &'frame [u8]) -> Option<(&'frame str, &'frame [u8])> {
         if self.header.get(VERSION_OFFSET) == Some(&VERSION_2_2) {
             return None;
         }
-        let [id_0, id_1, id_2, id_3, _, _, _, _, _status_flags, format_flags] = *frame.get(..FRAME_HEADER_BYTES)?
-        else {
-            return None;
-        };
-        if format_flags != 0 {
+        let (header, body) = frame.split_at_checked(FRAME_HEADER_BYTES)?;
+        let (id, flags) = header.split_at_checked(FRAME_ID_BYTES)?;
+        if flags.last() != Some(&0) {
             return None;
         }
-        let id = FrameId::new(Cow::Owned(String::from_utf8([id_0, id_1, id_2, id_3].to_vec()).ok()?)).ok()?;
-        let body = frame.get(FRAME_HEADER_BYTES..)?.to_vec();
-        Some(Frame::Binary(BinaryFrame::new(id, body)))
+        Some((std::str::from_utf8(id).ok()?, body))
     }
 
     /// Return the length of a frame id in this tag's version.
@@ -192,14 +221,24 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
             }
             Ok(None) => {}
             Err(error) => {
-                let kept = raw.undecoded_frame(frame).is_some_and(|binary| {
+                let repair = raw
+                    .plain_frame(frame)
+                    .and_then(|(id, body)| id3_repair::repair_frame(id, body, &tag));
+                let outcome = if let Some(repair) = repair {
+                    if let Some(repaired) = repair.frame {
+                        tag.insert(repaired);
+                    }
+                    FrameOutcome::Repaired(repair.description)
+                } else if let Some(binary) = raw.undecoded_frame(frame) {
                     tag.insert(binary);
-                    true
-                });
+                    FrameOutcome::KeptUndecoded
+                } else {
+                    FrameOutcome::LeftOut
+                };
                 unreadable.push(UnreadableFrame {
                     id: String::from_utf8_lossy(frame.get(..raw.frame_id_length()).unwrap_or_default()).into_owned(),
                     reason: error_chain(&error),
-                    kept,
+                    outcome,
                 });
             }
         }

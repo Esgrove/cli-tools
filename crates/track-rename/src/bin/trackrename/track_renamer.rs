@@ -28,7 +28,7 @@ use track_rename::serato::SeratoCrate;
 use track_rename::serato::serato_crate;
 use track_rename::state::State;
 use track_rename::tags;
-use track_rename::tags::FileTags;
+use track_rename::tags::{FileTags, ReadTags};
 use track_rename::track::{DJ_MUSIC_PATH, Track};
 use track_rename::utils;
 
@@ -298,10 +298,15 @@ impl TrackRenamer {
             return Ok(());
         }
 
-        let file_tags = prefetch.file_tags.or_else(|| self.read_tags_or_convert(track));
-        let Some(mut file_tags) = file_tags else {
+        let read = prefetch
+            .file_tags
+            .map(ReadTags::from)
+            .or_else(|| self.read_tags_or_convert(track));
+        let Some(read) = read else {
             return Ok(());
         };
+        let repaired_frames = read.repairs();
+        let mut file_tags = read.tags;
 
         *self.tag_versions.entry(file_tags.version_label()).or_insert(0) += 1;
 
@@ -312,6 +317,7 @@ impl TrackRenamer {
         }
 
         track.format_tags(&file_tags);
+        track.tags.repaired_frames = repaired_frames;
         let formatted_name = track.formatted_filename();
         if formatted_name.is_empty() {
             print_error!("\nFormatted name should never be empty: {}", track.path.display());
@@ -425,17 +431,17 @@ impl TrackRenamer {
     }
 
     /// Read tags, converting unreadable MP3 files to AIF if enabled.
-    fn read_tags_or_convert(&mut self, track: &mut Track) -> Option<FileTags> {
+    fn read_tags_or_convert(&mut self, track: &mut Track) -> Option<ReadTags> {
         let verbose = self.config.verbose || self.config.debug;
         // Zero-size files have already been skipped, so read directly without checking the size again.
-        let mut tag_result = FileTags::read(track, verbose);
+        let mut tag_result = FileTags::read_reporting(track, verbose);
         if tag_result.is_none() && self.config.convert_failed && track.format == FileFormat::Mp3 {
             println!("Converting MP3 to AIF...");
             match track.convert_mp3_to_aif() {
                 Ok(aif_track) => {
                     self.stats.converted += 1;
                     *track = aif_track;
-                    tag_result = track.read_tags(verbose);
+                    tag_result = FileTags::read_reporting(track, verbose);
                 }
                 Err(error) => {
                     eprintln!("{error}");
@@ -1005,6 +1011,38 @@ mod test_track_renamer {
             utils::get_file_modified_time(&temp_file).expect("Failed to read file time")
         );
         assert!(track.metadata.modified > 1_600_000_000);
+        fs::remove_file(&temp_file).expect("Failed to remove temp fixture");
+        fs::remove_dir(temp_file.parent().expect("Temp fixture should have a parent"))
+            .expect("Failed to remove temp directory");
+    }
+
+    #[test]
+    fn repaired_frames_are_written_when_other_tags_are_unchanged() {
+        let source = NO_TAGS_DIRECTORY.join("No Tags - Song - 16-44.mp3");
+        let temp_file = temp_test_file(&source).expect("Failed to create temp file path");
+        let mut body = Vec::new();
+        for (id, text) in [(b"TPE1", "No Tags"), (b"TIT2", "Song"), (b"TDRL", "www.example.com")] {
+            body.extend_from_slice(id);
+            body.extend_from_slice(&u32::try_from(text.len() + 1).expect("Frame fits in u32").to_be_bytes());
+            body.extend_from_slice(&[0, 0, 0]);
+            body.extend_from_slice(text.as_bytes());
+        }
+        let mut contents = b"ID3\x03\x00\x00\x00\x00\x00".to_vec();
+        contents.push(u8::try_from(body.len()).expect("Tag fits in one syncsafe byte"));
+        contents.extend(body);
+        contents.extend(fs::read(&source).expect("Failed to read untagged audio"));
+        fs::write(&temp_file, contents).expect("Failed to write tagged audio");
+
+        let mut config = Config::new_for_tests();
+        config.tags_only = true;
+        let mut renamer = TrackRenamer::new_with_config(temp_file.clone(), config);
+        renamer.run().expect("Failed to repair track tags");
+
+        assert_eq!(renamer.stats.tags_fixed, 1);
+        let track = Track::try_from_path(&temp_file).expect("Failed to create track");
+        let read = FileTags::read_reporting(&track, false).expect("Failed to read repaired tags");
+        assert_eq!(read.unreadable, Vec::new());
+        assert_eq!(read.tags.title().as_deref(), Some("Song"));
         fs::remove_file(&temp_file).expect("Failed to remove temp fixture");
         fs::remove_dir(temp_file.parent().expect("Temp fixture should have a parent"))
             .expect("Failed to remove temp directory");

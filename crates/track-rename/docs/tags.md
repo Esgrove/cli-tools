@@ -31,11 +31,25 @@ lofty reads an `ID3v2` tag as a whole, which fails in two ways on real files:
 It handles `ID3v2.2` to `ID3v2.4`, extended headers, and the tag-wide unsynchronisation of `ID3v2.3`.
 Each frame is decoded on its own, wrapped in a minimal tag with the original header,
 so lofty's verdict on one frame cannot affect another.
-A frame lofty rejects is kept undecoded, as a binary frame holding its body,
+
+A frame lofty rejects is repaired when its content is clearly wrong, which `id3_repair` decides:
+
+- A date frame whose text holds exactly one year from 1900 to 2100 is replaced with a valid date,
+  keeping the month and day when their order is unambiguous.
+  "19.4.2016" in `TYER` becomes the `TDRC` date 2016-04-19, and "2010 08/04/2010" becomes 2010.
+- A date frame without a single year, such as a `TDRL` holding "www.PromoTorrents.com", is removed.
+  So is a date frame that would replace a valid date frame the tag already has.
+- An `RVA2` relative volume adjustment frame that lofty cannot parse is removed,
+  since no player can apply it either.
+
+trackrename writes the tags of a file with repaired frames even when its other tags are already formatted,
+and shows the repairs with its tag changes.
+
+Any other rejected frame is kept undecoded, as a binary frame holding its body,
 so writing the tag back leaves it unchanged.
 Frames that are compressed, encrypted, or otherwise transformed, and frames of `ID3v2.2` tags, cannot be kept that way,
 and are left out.
-`FileTags::read` reports every frame lofty rejected and whether it was kept.
+`FileTags::read` reports every frame lofty rejected and what was done with it.
 
 An MP3 tag must start the file, and an AIFF tag is read from its `ID3 ` chunk.
 When the raw tag cannot be walked, for example because a frame size runs past the end of the tag,
