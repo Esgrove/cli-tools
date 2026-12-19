@@ -3,16 +3,17 @@
 //! lofty encodes the tag, and this module puts the encoded bytes in place itself,
 //! because lofty's own file writers fail on files that other tools read and write without trouble.
 //! It cannot identify an MP3 whose tag is followed by zeros before the first audio frame,
-//! and it leaves a stray byte behind when an AIFF `ID3 ` chunk is longer than the tag in it,
-//! which misaligns every chunk after it.
+//! and when an AIFF has a stray byte after its last chunk,
+//! it writes the new `ID3 ` chunk after that byte, out of alignment, so the tag cannot be found again.
 //! An MP3 tag replaces the tag at the start of the file,
 //! and an AIFF tag replaces the first `ID3 ` chunk, or is appended as a new chunk.
 //! Every other byte of the file is kept as it is.
 //!
 //! The frames are written
 //! without the grouping, compression, unsynchronisation, and data length flags they were read with,
-//! since lofty has already decoded their contents, and its encoder does not size a frame to match those flags.
-//! Encrypted frames are left out, because nothing can decode them and lofty cannot write them back intact.
+//! since lofty has already decoded their contents.
+//! Encrypted frames are left out, because nothing can decode them,
+//! and lofty writes them with a frame size that leaves out their data length bytes, which corrupts the frames after them.
 
 use std::io;
 use std::ops::Range;

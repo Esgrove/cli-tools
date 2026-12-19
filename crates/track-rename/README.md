@@ -16,7 +16,8 @@ The crate builds three binaries:
 The Serato tag parsers come from the [`cli-tools-serato`](../serato) crate.
 The formatting rules are in [`src/formatting.rs`](./src/formatting.rs),
 and [`tests/test_formatting.rs`](./tests/test_formatting.rs) shows examples of them.
-[`docs/`](./docs) holds the notes on tag reading and writing and on the Serato overview format.
+[`docs/`](./docs) holds the notes on tag reading and writing, the lofty bugs worked around with drafted reports,
+and the Serato overview format.
 
 ## User config
 

@@ -25,6 +25,8 @@ lofty reads an `ID3v2` tag as a whole, which fails in two ways on real files:
   A `WFED` URL frame whose text starts with a null byte does this,
   and every frame after it is lost, often including the artist, title, and cover art.
 
+[`lofty-bugs.md`](./lofty-bugs.md) describes these and the write problems below, with reports drafted for lofty.
+
 `id3_frames` avoids both by walking the raw tag one frame at a time using only the frame sizes.
 It handles `ID3v2.2` to `ID3v2.4`, extended headers, and the tag-wide unsynchronisation of `ID3v2.3`.
 Each frame is decoded on its own, wrapped in a minimal tag with the original header,
@@ -48,9 +50,9 @@ lofty's file writers fail on two kinds of files that occur in DJ libraries:
 
 - An MP3 whose tag is followed by zeros before the first audio frame.
   lofty cannot identify the file type from its content, and refuses to write.
-- An AIFF whose `ID3 ` chunk is longer than the tag inside it.
-  lofty replaces only the tag's length, leaves the rest of the old chunk behind,
-  and every chunk after it is then misaligned.
+- An AIFF with a stray byte after its last chunk, counted in the FORM size.
+  lofty writes the new `ID3 ` chunk after that byte, one byte out of alignment,
+  so neither lofty nor other readers find the tag again.
 
 An MP3 tag replaces the tag at the start of the file.
 An AIFF tag replaces the first `ID3 ` chunk with a correctly padded chunk, other `ID3 ` chunks are removed,
@@ -58,10 +60,10 @@ the tag is appended when the file has none, and the FORM size is updated.
 Every other byte of the file is kept.
 Tags are always written as `ID3v2.4`.
 
-The frames are written without the grouping, compression, unsynchronisation, and data length flags they were read with.
-lofty has already decoded their contents, and its encoder does not size a frame to match those flags,
-which corrupts the frames after it.
-Encrypted frames are left out, because nothing can decode them and lofty cannot write them back intact.
+The frames are written without the grouping, compression, unsynchronisation, and data length flags they were read with,
+since lofty has already decoded their contents.
+Encrypted frames are left out, because nothing can decode them,
+and lofty writes them with a frame size that leaves out their data length bytes, which corrupts the frames after them.
 
 All formats are written to a staged copy next to the file, which replaces the original only after the write succeeds.
 
