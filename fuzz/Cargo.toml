@@ -78,3 +78,10 @@ path = "fuzz_targets/track_rename_crate.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "track_rename_id3"
+path = "fuzz_targets/track_rename_id3.rs"
+test = false
+doc = false
+bench = false
