@@ -965,6 +965,7 @@ dependencies = [
  "id3",
  "itertools 0.16.0",
  "metaflac",
+ "proptest",
  "rand 0.10.5",
  "rayon",
  "regex",

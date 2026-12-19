@@ -627,7 +627,7 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
 - Mutation testing uses `cargo-mutants` configured in `.cargo/mutants.toml`,
   with `./mutants.sh` and the opt-in `xtask` groups (`mutants`, `mutants-core`, `mutants-all`)
   running diff checks or the high-value pure-logic target presets (`common`, `media`, `dupefind`, `dots`, `rsorder`,
-  `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `slb`).
+  `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `serato`, `track-rename`, `slb`).
 - Tests of tools that update the filefind index set `FILEFIND_DB` and `FILEFIND_CONFIG` for every binary run,
   since Windows ignores `HOME` for the config and data directories.
   Use `filefind_common::test_support::IndexFixture` to seed an index and check it afterwards,

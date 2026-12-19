@@ -1194,8 +1194,8 @@ cargo install --locked cargo-fuzz
 
 Mutation testing uses [cargo-mutants](https://github.com/sourcefrog/cargo-mutants), configured in `.cargo/mutants.toml`.
 `./mutants.sh` runs diff-scoped checks or named high-value pure-logic target presets
-(`common`, `media`, `dupefind`, `dots`, `rsorder`, `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `slb`,
-`core`, or `all`),
+(`common`, `media`, `dupefind`, `dots`, `rsorder`, `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`,
+`serato`, `track-rename`, `slb`, `core`, or `all`),
 and `xtask` exposes opt-in `mutants`, `mutants-core`, and `mutants-all` groups.
 
 ```shell

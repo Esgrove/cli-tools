@@ -18,6 +18,7 @@ clap = "4.6.10"
 cli-tools-common = { path = "../crates/common" }
 cli-tools-dots = { path = "../crates/dots" }
 cli-tools-slb = { path = "../crates/slb" }
+cli-tools-track-rename = { path = "../crates/track-rename", default-features = false }
 cli-tools-visaparse = { path = "../crates/visaparse", default-features = false }
 filefind-common = { path = "../crates/filefind-common", default-features = false }
 libfuzzer-sys = "0.4.13"
@@ -60,6 +61,20 @@ bench = false
 [[bin]]
 name = "filefind_index_parity"
 path = "fuzz_targets/filefind_index_parity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "track_rename_format"
+path = "fuzz_targets/track_rename_format.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "track_rename_crate"
+path = "fuzz_targets/track_rename_crate.rs"
 test = false
 doc = false
 bench = false

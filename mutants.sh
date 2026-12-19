@@ -30,6 +30,8 @@ CORE_TARGETS=(
     filefind-common
     filefind-daemon
     dirmove
+    serato
+    track-rename
 )
 
 ALL_TARGETS=(
@@ -52,7 +54,7 @@ OPTIONS: All options are optional
     -t | --target <NAME>
         Run a named high-value target preset. May be repeated.
         Targets: common, media, dupefind, dots, rsorder, vconvert,
-                 filefind-common, filefind-daemon, dirmove, slb, core, all.
+                 filefind-common, filefind-daemon, dirmove, serato, track-rename, slb, core, all.
 
     -l | --list
         List generated mutants without building or running tests.
@@ -97,7 +99,7 @@ expand_target() {
         all)
             RESOLVED_TARGETS+=("${ALL_TARGETS[@]}")
             ;;
-        common | media | dupefind | dots | rsorder | vconvert | filefind-common | filefind-daemon | dirmove | slb)
+        common | media | dupefind | dots | rsorder | vconvert | filefind-common | filefind-daemon | dirmove | serato | track-rename | slb)
             RESOLVED_TARGETS+=("$target")
             ;;
         *)
@@ -220,6 +222,20 @@ run_target() {
             args=(
                 -p cli-tools-dirmove
                 --no-default-features
+            )
+            ;;
+        serato)
+            args=(
+                -p cli-tools-serato
+            )
+            ;;
+        track-rename)
+            args=(
+                -p cli-tools-track-rename
+                --no-default-features
+                -f crates/track-rename/src/formatting.rs
+                -f crates/track-rename/src/genre.rs
+                -f crates/track-rename/src/serato/serato_crate.rs
             )
             ;;
         slb)

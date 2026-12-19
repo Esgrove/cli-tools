@@ -71,6 +71,7 @@ rand = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+proptest = { workspace = true }
 
 [[bench]]
 name = "formatting"

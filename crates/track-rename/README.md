@@ -29,3 +29,8 @@ See [`cli-tools.toml`](../../cli-tools.toml) for the supported options.
 cargo test -p cli-tools-track-rename
 cargo bench -p cli-tools-track-rename --bench formatting
 ```
+
+The property tests in [`tests/track_rename_property_tests.rs`](./tests/track_rename_property_tests.rs)
+check that formatting never panics and gives trimmed output, and that crate files round trip.
+The fuzz targets `track_rename_format` and `track_rename_crate` in [`fuzz/`](../../fuzz) check the same properties further,
+and `./mutants.sh --target track-rename` runs mutation testing on the formatting, genre, and crate file code.

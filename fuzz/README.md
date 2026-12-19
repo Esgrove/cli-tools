@@ -12,6 +12,8 @@ The crate is its own workspace, so the stable workspace builds never compile it.
 | `common_simd`      | Every SIMD byte scanning kernel returns what the plain iterator code returns                         |
 | `visaparse_amounts`| Signed currency extraction, integer-cent parsing, and formatting round trips agree and never panic   |
 | `filefind_index_parity` | In-memory `redb` database and `MemoryIndex` stay identical across upserts, moves, deletes, and searches |
+| `track_rename_format` | Tag, album, genre, and file name formatting never panics, trims, and leaves no forbidden file name characters |
+| `track_rename_crate` | Serato crate parsing never panics, and a parsed crate reads back the same after writing |
 
 The proptest suites in each crate check the same properties on every `cargo test`.
 Fuzzing explores much further from the same starting point.
