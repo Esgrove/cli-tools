@@ -864,10 +864,11 @@ fn wrap_text_after_parentheses(text: &mut String) {
         .replace_all(rest, |captures: &Captures| format!(") ({}) (", &captures[1]))
         .to_string();
 
+    // Wrap the text after the last closing parenthesis, skipping the separator character that follows it.
     if let Some(index) = result.rfind(')')
-        && index < result.len() - 1
+        && let Some(separator) = result.get(index + 1..).and_then(|rest| rest.chars().next())
     {
-        result.insert(index + 2, '(');
+        result.insert(index + 1 + separator.len_utf8(), '(');
         result.push(')');
     }
 
@@ -980,6 +981,19 @@ mod test_formatting_helpers {
             wrap_text_after_parentheses(&mut input_string);
             assert_eq!(input_string, expected);
         }
+    }
+
+    #[test]
+    fn wraps_text_after_parenthesis_followed_by_multibyte_character() {
+        let mut text = String::from("Title (Remix)¡Extra");
+        wrap_text_after_parentheses(&mut text);
+        assert_eq!(text, "Title (Remix)¡(Extra)");
+    }
+
+    #[test]
+    fn formats_title_with_multibyte_character_after_parenthesis() {
+        let (_, title) = format_tags_for_artist_and_title("", "!{]¡");
+        assert_eq!(title, "!¡");
     }
 
     #[test]
