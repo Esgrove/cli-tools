@@ -12,30 +12,16 @@ use clap_complete::Shell;
 
 use crate::track_renamer::TrackRenamer;
 
-/// Subcommands for trackrename.
-#[derive(Subcommand)]
-enum RenamerCommand {
-    /// Generate shell completion script
-    #[command(name = "completion")]
-    Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install completion script to the shell's completion directory
-        #[arg(short = 'I', long)]
-        install: bool,
-
-        /// Print verbose output
-        #[arg(short, long)]
-        verbose: bool,
-    },
-}
-
 /// Command line arguments for trackrename.
 #[derive(Parser)]
-#[command(author, about, version)]
+#[command(
+    author,
+    version = cli_tools_version::VERSION_INFO,
+    name = env!("CARGO_BIN_NAME"),
+    about = "Format and rename audio tracks"
+)]
 pub struct RenamerArgs {
+    /// Optional subcommand
     #[command(subcommand)]
     command: Option<RenamerCommand>,
 
@@ -100,6 +86,27 @@ pub struct RenamerArgs {
     verbose: bool,
 }
 
+/// Subcommands for trackrename.
+#[derive(Subcommand)]
+enum RenamerCommand {
+    /// Generate shell completion script
+    #[command(name = "completion")]
+    Completion {
+        /// Shell to generate completion for
+        #[arg(value_enum)]
+        shell: Shell,
+
+        /// Install completion script to the shell's completion directory
+        #[arg(short = 'I', long)]
+        install: bool,
+
+        /// Print verbose output
+        #[arg(short, long)]
+        verbose: bool,
+    },
+}
+
+/// Parse the command line arguments and run the command.
 fn main() -> Result<()> {
     let args = RenamerArgs::parse();
     if let Some(RenamerCommand::Completion {
@@ -108,7 +115,7 @@ fn main() -> Result<()> {
         verbose,
     }) = &args.command
     {
-        return track_rename::completion::generate_shell_completion(
+        return cli_tools_common::generate_shell_completion(
             *shell,
             RenamerArgs::command(),
             *install,

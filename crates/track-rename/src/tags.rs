@@ -1,8 +1,11 @@
+//! Reading, repairing, formatting, and writing the ID3 and FLAC tags of audio files.
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
+use cli_tools_common::print_yellow;
 use colored::Colorize;
 use id3::Tag as Id3Tag;
 use id3::{Error, ErrorKind, FrameErrorKind, TagLike};
@@ -23,15 +26,6 @@ const FLAC_ARTIST: &str = "ARTIST";
 const FLAC_TITLE: &str = "TITLE";
 const FLAC_ALBUM: &str = "ALBUM";
 const FLAC_GENRE: &str = "GENRE";
-
-/// Backend-specific (ID3/FLAC) tag container for supported audio formats.
-#[derive(Debug, Clone)]
-pub enum FileTags {
-    /// ID3 metadata read from MP3 or AIFF files.
-    Id3(Id3Tag),
-    /// Vorbis comments and pictures read from FLAC files.
-    Flac(FlacTag),
-}
 
 /// Track tag data with current and formatted field values.
 #[derive(Debug, Default, Clone)]
@@ -58,6 +52,106 @@ pub struct TrackTags {
     pub formatted_genre: String,
     /// Whether downstream processing marked the tags for update.
     pub update_needed: bool,
+}
+
+/// Backend-specific (ID3/FLAC) tag container for supported audio formats.
+#[derive(Debug, Clone)]
+pub enum FileTags {
+    /// ID3 metadata read from MP3 or AIFF files.
+    Id3(Id3Tag),
+    /// Vorbis comments and pictures read from FLAC files.
+    Flac(FlacTag),
+}
+
+impl TrackTags {
+    /// Create a tag snapshot from the current raw values.
+    #[must_use]
+    pub fn new(name: String, artist: String, title: String, album: String, genre: String) -> Self {
+        Self {
+            current_name: name,
+            current_artist: artist,
+            current_title: title,
+            current_album: album,
+            current_genre: genre,
+            ..Default::default()
+        }
+    }
+
+    /// Try to read tags such as artist and title from tags.
+    ///
+    /// Fallback to parsing them from filename if tags are empty.
+    #[must_use]
+    pub fn parse_tag_data(track: &Track, tag: &FileTags) -> Self {
+        let mut artist = String::new();
+        let mut title = String::new();
+
+        // Tags might be formatted correctly but a missing field needs to be written.
+        // Store formatted name before parsing missing fields from filename.
+        let current_name: String;
+
+        match (tag.artist(), tag.title()) {
+            (Some(artist_tag), Some(title_tag)) => {
+                artist = normalize_str(artist_tag);
+                title = normalize_str(title_tag);
+                current_name = format!("{artist} - {title}");
+            }
+            (None, None) => {
+                print_yellow!("\nMissing tags: {}", track.path.display());
+                current_name = format!("{artist} - {title}");
+                if let Some((parsed_artist, parsed_title)) = crate::utils::get_tags_from_filename(&track.name) {
+                    artist = parsed_artist;
+                    title = parsed_title;
+                }
+            }
+            (None, Some(title_tag)) => {
+                print_yellow!("\nMissing artist tag: {}", track.path.display());
+                title = normalize_str(title_tag);
+                current_name = format!("{artist} - {title}");
+                if let Some((parsed_artist, _)) = crate::utils::get_tags_from_filename(&track.name) {
+                    artist = parsed_artist;
+                }
+            }
+            (Some(artist_tag), None) => {
+                print_yellow!("\nMissing title tag: {}", track.path.display());
+                artist = normalize_str(artist_tag);
+                current_name = format!("{artist} - {title}");
+                if let Some((_, parsed_title)) = crate::utils::get_tags_from_filename(&track.name) {
+                    title = parsed_title;
+                }
+            }
+        }
+        let album = normalize_str(tag.album().unwrap_or_default());
+        let genre = normalize_str(tag.genre_parsed().unwrap_or_default().as_ref());
+        Self::new(current_name, artist, title, album, genre)
+    }
+
+    /// Returns true if any of the formatted tag fields differ from their current value,
+    /// or artist and/or title tag is missing.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.current_name != self.formatted_name
+            || self.current_artist != self.formatted_artist
+            || self.current_title != self.formatted_title
+            || self.current_album != self.formatted_album
+            || self.current_genre != self.formatted_genre
+    }
+
+    /// Print coloured diff for changes in tags.
+    ///
+    /// Prints nothing if there are no changes.
+    pub fn show_diff(&self) {
+        if self.current_name != self.formatted_name {
+            print_stacked_diff(&self.current_name, &self.formatted_name);
+        }
+        if self.current_album != self.formatted_album {
+            print!("{}: ", "Album".bold());
+            print_diff(&self.current_album, &self.formatted_album);
+        }
+        if self.current_genre != self.formatted_genre {
+            print!("{}: ", "Genre".bold());
+            print_diff(&self.current_genre, &self.formatted_genre);
+        }
+    }
 }
 
 impl FileTags {
@@ -175,97 +269,6 @@ impl FileTags {
         match self {
             Self::Id3(tag) => Some(tag),
             Self::Flac(_) => None,
-        }
-    }
-}
-
-impl TrackTags {
-    /// Create a tag snapshot from the current raw values.
-    #[must_use]
-    pub fn new(name: String, artist: String, title: String, album: String, genre: String) -> Self {
-        Self {
-            current_name: name,
-            current_artist: artist,
-            current_title: title,
-            current_album: album,
-            current_genre: genre,
-            ..Default::default()
-        }
-    }
-
-    /// Try to read tags such as artist and title from tags.
-    ///
-    /// Fallback to parsing them from filename if tags are empty.
-    #[must_use]
-    pub fn parse_tag_data(track: &Track, tag: &FileTags) -> Self {
-        let mut artist = String::new();
-        let mut title = String::new();
-
-        // Tags might be formatted correctly but a missing field needs to be written.
-        // Store formatted name before parsing missing fields from filename.
-        let current_name: String;
-
-        match (tag.artist(), tag.title()) {
-            (Some(artist_tag), Some(title_tag)) => {
-                artist = normalize_str(artist_tag);
-                title = normalize_str(title_tag);
-                current_name = format!("{artist} - {title}");
-            }
-            (None, None) => {
-                print_yellow!("\nMissing tags: {}", track.path.display());
-                current_name = format!("{artist} - {title}");
-                if let Some((parsed_artist, parsed_title)) = crate::utils::get_tags_from_filename(&track.name) {
-                    artist = parsed_artist;
-                    title = parsed_title;
-                }
-            }
-            (None, Some(title_tag)) => {
-                print_yellow!("\nMissing artist tag: {}", track.path.display());
-                title = normalize_str(title_tag);
-                current_name = format!("{artist} - {title}");
-                if let Some((parsed_artist, _)) = crate::utils::get_tags_from_filename(&track.name) {
-                    artist = parsed_artist;
-                }
-            }
-            (Some(artist_tag), None) => {
-                print_yellow!("\nMissing title tag: {}", track.path.display());
-                artist = normalize_str(artist_tag);
-                current_name = format!("{artist} - {title}");
-                if let Some((_, parsed_title)) = crate::utils::get_tags_from_filename(&track.name) {
-                    title = parsed_title;
-                }
-            }
-        }
-        let album = normalize_str(tag.album().unwrap_or_default());
-        let genre = normalize_str(tag.genre_parsed().unwrap_or_default().as_ref());
-        Self::new(current_name, artist, title, album, genre)
-    }
-
-    /// Returns true if any of the formatted tag fields differ from their current value,
-    /// or artist and/or title tag is missing.
-    #[must_use]
-    pub fn changed(&self) -> bool {
-        self.current_name != self.formatted_name
-            || self.current_artist != self.formatted_artist
-            || self.current_title != self.formatted_title
-            || self.current_album != self.formatted_album
-            || self.current_genre != self.formatted_genre
-    }
-
-    /// Print coloured diff for changes in tags.
-    ///
-    /// Prints nothing if there are no changes.
-    pub fn show_diff(&self) {
-        if self.current_name != self.formatted_name {
-            print_stacked_diff(&self.current_name, &self.formatted_name);
-        }
-        if self.current_album != self.formatted_album {
-            print!("{}: ", "Album".bold());
-            print_diff(&self.current_album, &self.formatted_album);
-        }
-        if self.current_genre != self.formatted_genre {
-            print!("{}: ", "Genre".bold());
-            print_diff(&self.current_genre, &self.formatted_genre);
         }
     }
 }

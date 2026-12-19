@@ -16,6 +16,7 @@ on:
       - "crates/visaparse/web/**"
       - "crates/visaparse/templates/**"
       - "crates/visaparse/src/html_report/**"
+      - "crates/track-rename/tests/files/**"
   pull_request:
     paths:
       - ".github/workflows/rust.yml"
@@ -29,6 +30,7 @@ on:
       - "crates/visaparse/web/**"
       - "crates/visaparse/templates/**"
       - "crates/visaparse/src/html_report/**"
+      - "crates/track-rename/tests/files/**"
 
 # Cancel previous runs for PRs but not pushes to main
 concurrency:

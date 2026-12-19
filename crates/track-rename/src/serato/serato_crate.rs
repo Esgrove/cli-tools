@@ -1,3 +1,8 @@
+//! Reading and writing Serato `.crate` files.
+//!
+//! A crate file is a sequence of tag, length, and value entries with UTF-16BE strings,
+//! holding the version header, the column definitions, and the track paths.
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +25,7 @@ const DEFAULT_COLUMNS: &[(&str, &str)] = &[
 ];
 
 /// A parsed Serato `.crate` file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeratoCrate {
     /// The crate name (derived from filename, `%%` hierarchy decoded to ` > `).
     pub name: String,
@@ -62,6 +67,15 @@ impl SeratoCrate {
 
         ensure!(!data.is_empty(), "Crate file is empty: {}", path.display());
 
+        Self::from_bytes(name, &data).with_context(|| format!("Failed to parse crate file: {}", path.display()))
+    }
+
+    /// Parse the contents of a Serato `.crate` file, giving the crate the given name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data has a malformed or incorrectly encoded crate header or entry.
+    pub fn from_bytes(name: String, data: &[u8]) -> Result<Self> {
         let mut offset = 0;
         let mut version = String::new();
         let mut columns = Vec::new();
@@ -69,14 +83,14 @@ impl SeratoCrate {
 
         // Parse the version header — must be the first tag.
         if offset < data.len() {
-            let (tag, value) = read_tag(&data, &mut offset)?;
+            let (tag, value) = read_tag(data, &mut offset)?;
             ensure!(tag == "vrsn", "Expected 'vrsn' header tag, found '{tag}'");
             version = decode_utf16be(&value).context("Failed to decode version string")?;
         }
 
         // Parse remaining tags.
         while offset < data.len() {
-            let (tag, value) = read_tag(&data, &mut offset)?;
+            let (tag, value) = read_tag(data, &mut offset)?;
             match tag.as_str() {
                 "ovct" => {
                     // Column definition block containing tvcn + tvcw sub-tags.

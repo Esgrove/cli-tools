@@ -1,16 +1,18 @@
-use std::path::PathBuf;
-use std::{fmt, fs};
+//! Run settings of trackrename.
+//!
+//! Combines the command line flags with the `[track_rename]` section of the user config file.
 
-use anyhow::{Context, anyhow};
+use std::fmt;
+
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
 use crate::RenamerArgs;
 
-use track_rename::output::colorize_bool;
+use cli_tools_common::colorize_bool;
 
-const CONFIG_FILE_DIRECTORY: &str = ".config";
-const CONFIG_FILE_NAME: &str = "track-rename.toml";
+/// Section of the shared `cli-tools.toml` user config that holds the trackrename settings.
+const CONFIG_SECTION: &str = "track_rename";
 
 /// Renamer settings combined from CLI options and user config file.
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -33,27 +35,34 @@ pub struct Config {
     pub overwrite_existing: bool,
 }
 
-/// User config options from a config file.
+/// User config options from the `[track_rename]` section of the user config file.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct UserConfig {
     /// Filenames to ignore
     pub exclude: Vec<String>,
     /// Convert files that could not be read to AIFF
     #[serde(default)]
     pub convert_failed: bool,
+    /// Collect and print genre statistics
     #[serde(default)]
     pub genre_statistics: bool,
+    /// Log the files that could not be read
     #[serde(default)]
     pub log_failures: bool,
+    /// Process all files instead of skipping the ones unchanged since the last run
     #[serde(default)]
     pub no_state: bool,
 }
 
 impl Config {
     /// Create config from given command line args and user config file.
-    pub fn from_args(args: &RenamerArgs) -> Self {
-        let user_config = UserConfig::get_user_config();
-        Self {
+    ///
+    /// # Errors
+    /// Returns an error if the user config file cannot be read or its `[track_rename]` section is invalid.
+    pub fn from_args(args: &RenamerArgs) -> anyhow::Result<Self> {
+        let user_config = UserConfig::get_user_config()?;
+        Ok(Self {
             convert_failed: args.convert || user_config.convert_failed,
             debug: args.debug,
             excluded_tracks: user_config.exclude,
@@ -70,7 +79,7 @@ impl Config {
             verbose: args.verbose,
             write_all_tags: args.all_tags,
             overwrite_existing: args.overwrite,
-        }
+        })
     }
 
     /// Used in test cases.
@@ -81,33 +90,6 @@ impl Config {
             rename_files: true,
             test_mode: true,
             ..Default::default()
-        }
-    }
-}
-
-impl UserConfig {
-    /// Try to read user config from file if it exists.
-    /// Otherwise, fall back to default config.
-    fn get_user_config() -> Self {
-        Self::read_user_config().unwrap_or_default()
-    }
-
-    /// Read and parse user config if it exists.
-    fn read_user_config() -> Option<Self> {
-        Self::user_config_file_path()
-            .ok()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|config_string| toml::from_str(&config_string).ok())
-    }
-
-    /// Get user config file if it exists.
-    fn user_config_file_path() -> anyhow::Result<PathBuf> {
-        let home_directory = dirs::home_dir().context("Failed to get home directory path")?;
-        let config_path = home_directory.join(CONFIG_FILE_DIRECTORY).join(CONFIG_FILE_NAME);
-        if config_path.exists() {
-            Ok(config_path)
-        } else {
-            Err(anyhow!("Config file not found: {}", config_path.display()))
         }
     }
 }
@@ -146,6 +128,15 @@ impl fmt::Display for Config {
             writeln!(formatter, "  excluded_tracks:\n{excluded_tracks}")?;
         }
         Ok(())
+    }
+}
+
+impl UserConfig {
+    /// Read the `[track_rename]` section of the user config file.
+    ///
+    /// Returns the default config when there is no config file or no such section.
+    fn get_user_config() -> anyhow::Result<Self> {
+        cli_tools_common::load_user_config_section(CONFIG_SECTION)
     }
 }
 
@@ -288,7 +279,7 @@ mod test_config {
 
     #[test]
     fn default_args_produce_all_false_config() {
-        let config = Config::from_args(&default_args());
+        let config = Config::from_args(&default_args()).unwrap();
         assert!(!config.force);
         assert!(!config.rename_files);
         assert!(!config.sort_files);
@@ -307,105 +298,105 @@ mod test_config {
     #[test]
     fn force_flag_sets_force() {
         let args = RenamerArgs::parse_from(["trackrename", "--force"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.force);
     }
 
     #[test]
     fn silent_flag_sets_silent() {
         let args = RenamerArgs::parse_from(["trackrename", "--silent"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.silent);
     }
 
     #[test]
     fn rename_flag_sets_rename_files() {
         let args = RenamerArgs::parse_from(["trackrename", "--rename"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.rename_files);
     }
 
     #[test]
     fn sort_flag_sets_sort_files() {
         let args = RenamerArgs::parse_from(["trackrename", "--sort"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.sort_files);
     }
 
     #[test]
     fn print_flag_sets_print_only() {
         let args = RenamerArgs::parse_from(["trackrename", "--print"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.print_only);
     }
 
     #[test]
     fn tags_only_flag_sets_tags_only() {
         let args = RenamerArgs::parse_from(["trackrename", "--tags-only"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.tags_only);
     }
 
     #[test]
     fn verbose_flag_sets_verbose() {
         let args = RenamerArgs::parse_from(["trackrename", "--verbose"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.verbose);
     }
 
     #[test]
     fn debug_flag_sets_debug() {
         let args = RenamerArgs::parse_from(["trackrename", "--debug"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.debug);
     }
 
     #[test]
     fn log_flag_sets_log_failures() {
         let args = RenamerArgs::parse_from(["trackrename", "--log"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.log_failures);
     }
 
     #[test]
     fn convert_flag_sets_convert_failed() {
         let args = RenamerArgs::parse_from(["trackrename", "--convert"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.convert_failed);
     }
 
     #[test]
     fn all_tags_flag_sets_write_all_tags() {
         let args = RenamerArgs::parse_from(["trackrename", "--all-tags"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.write_all_tags);
     }
 
     #[test]
     fn overwrite_flag_sets_overwrite_existing() {
         let args = RenamerArgs::parse_from(["trackrename", "--overwrite"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.overwrite_existing);
     }
 
     #[test]
     fn no_state_flag_sets_no_state() {
         let args = RenamerArgs::parse_from(["trackrename", "--no-state"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.no_state);
     }
 
     #[test]
     fn genre_flag_sets_genre_statistics() {
         let args = RenamerArgs::parse_from(["trackrename", "--genre"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.genre_statistics);
     }
 
     #[test]
     fn multiple_flags_combined() {
         let args = RenamerArgs::parse_from(["trackrename", "-f", "-r", "-v", "-d", "-s"]);
-        let config = Config::from_args(&args);
+        let config = Config::from_args(&args).unwrap();
         assert!(config.force);
         assert!(config.rename_files);
         assert!(config.verbose);
@@ -692,16 +683,27 @@ exclude = ["a.mp3", "b.mp3", "c.aif", "d.aif", "e.mp3"]
     }
 
     #[test]
-    fn returns_default_when_no_config_file() {
-        // get_user_config should never panic; it falls back to default
-        let user_config = UserConfig::get_user_config();
-        // We can only assert the default values since the config file may or may not exist
-        // If the config file doesn't exist, all booleans should be false
-        // If it does exist, the values depend on the file content
-        // Either way, this should not panic
-        assert!(
-            user_config.exclude.is_empty() || !user_config.exclude.is_empty(),
-            "get_user_config should return a valid UserConfig"
-        );
+    fn reads_track_rename_section() {
+        let toml_content = r#"
+[dots]
+convert_failed = true
+
+[track_rename]
+exclude = ["a.mp3"]
+log_failures = true
+"#;
+        let user_config: UserConfig =
+            cli_tools_common::parse_user_config_section(toml_content, CONFIG_SECTION).unwrap();
+        assert_eq!(user_config.exclude, ["a.mp3"]);
+        assert!(user_config.log_failures);
+        assert!(!user_config.convert_failed);
+    }
+
+    #[test]
+    fn returns_default_without_track_rename_section() {
+        let user_config: UserConfig =
+            cli_tools_common::parse_user_config_section("[dots]\nconvert_failed = true\n", CONFIG_SECTION).unwrap();
+        assert_eq!(user_config.exclude, [] as [std::string::String; 0]);
+        assert!(!user_config.convert_failed);
     }
 }

@@ -1,6 +1,7 @@
+//! Track collection, file name parsing, renaming, and other file system helpers.
+
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
@@ -8,6 +9,10 @@ use colored::Colorize;
 use rayon::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
+
+pub use cli_tools_common::{
+    get_relative_path_from_current_working_directory, path_to_string, path_to_string_relative, resolve_input_path,
+};
 
 use crate::track::Track;
 
@@ -100,12 +105,6 @@ pub fn contains_subpath(path: &Path, subpath: &Path) -> bool {
     false
 }
 
-/// Check ffmpeg is found in PATH.
-#[must_use]
-pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok()
-}
-
 /// Get file modified time as seconds since unix epoch.
 ///
 /// # Errors
@@ -119,16 +118,6 @@ pub fn get_file_modified_time(path: &Path) -> anyhow::Result<u64> {
         .duration_since(UNIX_EPOCH)
         .context("Failed to get duration since unix epoch")?;
     Ok(duration.as_secs())
-}
-
-/// Convert the given path to be relative to the current working directory.
-/// Returns the original path if the relative path cannot be created.
-#[must_use]
-pub fn get_relative_path_from_current_working_directory(path: &Path) -> PathBuf {
-    std::env::current_dir().map_or_else(
-        |_| path.to_path_buf(),
-        |current_dir| path.strip_prefix(&current_dir).unwrap_or(path).to_path_buf(),
-    )
 }
 
 /// Convert filename to artist and title tags.
@@ -162,27 +151,6 @@ pub fn normalize_str(input: &str) -> String {
     input.nfc().collect::<String>()
 }
 
-/// Convert a path to string with invalid Unicode handling.
-#[allow(clippy::unnecessary_debug_formatting)]
-pub fn path_to_string(path: &Path) -> String {
-    path.to_str().map_or_else(
-        || {
-            let string = path.to_string_lossy().to_string().replace('\u{FFFD}', "");
-            eprintln!("{}", "Path contains invalid unicode:".red());
-            eprintln!("{path:?}");
-            eprintln!("{string}");
-            string
-        },
-        ToString::to_string,
-    )
-}
-
-/// Get the relative path and convert to string with invalid unicode handling.
-#[must_use]
-pub fn path_to_string_relative(path: &Path) -> String {
-    path_to_string(&get_relative_path_from_current_working_directory(path))
-}
-
 /// Rename track from given path to new path.
 ///
 /// # Errors
@@ -203,27 +171,6 @@ pub fn rename_track(path: &Path, new_path: &Path, test_mode: bool) -> anyhow::Re
         anyhow::bail!("{message}");
     }
     Ok(())
-}
-
-/// Resolve optional input path or otherwise use current working directory.
-///
-/// # Errors
-///
-/// Returns an error if the working directory cannot be determined or the
-/// input path does not exist or cannot be canonicalized.
-pub fn resolve_input_path(path: Option<&Path>) -> anyhow::Result<PathBuf> {
-    let filepath = match path {
-        Some(input_path) => input_path.to_path_buf(),
-        None => std::env::current_dir().context("Failed to get current working directory")?,
-    };
-    if !filepath.exists() {
-        anyhow::bail!(
-            "Input path does not exist or is not accessible: '{}'",
-            dunce::simplified(&filepath).display()
-        );
-    }
-    let absolute_input_path = dunce::canonicalize(filepath)?;
-    Ok(absolute_input_path)
 }
 
 /// Write a txt log file for failed tracks to current working directory.
@@ -477,28 +424,5 @@ mod test_file_operations {
         let _ = fs::remove_file(&source_path);
 
         let _ = rename_track(&source_path, &destination_path, true);
-    }
-
-    #[test]
-    fn none_input_returns_current_working_directory() {
-        let result = resolve_input_path(None).expect("should resolve None to cwd");
-        let expected = dunce::canonicalize(std::env::current_dir().expect("should get current dir"))
-            .expect("should canonicalize cwd");
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn nonexistent_path_returns_error() {
-        let nonexistent = Path::new("/this/path/should/not/exist/anywhere");
-        let result = resolve_input_path(Some(nonexistent));
-        assert!(result.is_err(), "nonexistent path should return an error");
-    }
-
-    #[test]
-    fn valid_existing_path_returns_canonicalized_path() {
-        let temp_directory = std::env::temp_dir();
-        let result = resolve_input_path(Some(&temp_directory)).expect("should resolve temp directory");
-        let expected = dunce::canonicalize(&temp_directory).expect("should canonicalize temp directory");
-        assert_eq!(result, expected);
     }
 }

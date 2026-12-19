@@ -2,8 +2,8 @@
 
 ## Payload Interpretation
 
-On 2026-10-13, read-only comparisons of matching source tags and Serato overview screenshots
-supported an indexed-color raster interpretation for the tested `01 05` payloads.
+On 2026-10-13, read-only comparisons of matching source tags
+and Serato overview screenshots supported an indexed-color raster interpretation for the tested `01 05` payloads.
 Each 16-byte block is a time column containing 16 vertical palette indices,
 not sixteen independent frequency strengths or amplitude measurements.
 The observed payloads had 240 columns, or 3,842 bytes including the two-byte header.
@@ -19,8 +19,8 @@ blue  = (index % 6) * 51
 ```
 
 Examples include index 121 as RGB (153, 102, 51) and index 115 as RGB (153, 51, 51).
-The zero-based RGB mapping fit the three compared AIFF overview references better
-than the tested palette offsets, channel permutations and component reversals.
+The zero-based RGB mapping fit the three compared AIFF overview references better than the tested palette offsets,
+channel permutations and component reversals.
 Timed color regions supported interpreting successive blocks as whole-track time columns.
 This evidence supports the decoding hypothesis, not exact compatibility with every Serato version or color mode.
 
@@ -32,21 +32,19 @@ but its exact gray level and the rest of the reserved palette are unknown.
 
 ## Current Rust Behavior
 
-`src/serato/overview.rs` retains the raw column bytes.
-Its parser skips two header bytes without checking their value,
-accepts header-only input and ignores an incomplete trailing column.
-These permissive behaviors are covered by existing tests and were not changed by this documentation correction.
+`cli-tools-serato` parses the payload in `crates/serato/src/overview.rs`.
+It requires the `01 05` header and at least one complete slice,
+and rejects a partial trailing slice and payloads of more than 65 536 slices.
+`crates/serato/src/colouring.rs` decodes the indices with the cube above,
+skipping the background indices 0 and 1 and the unverified indices 216 to 255,
+and averages the decoded colours of the valid cells, never the indices themselves.
 
-The terminal renderer is a legacy heuristic.
-It averages numeric indices into eight rows, downsamples columns, normalizes those values
-and selects blue, cyan, green, yellow or red by thresholds.
-Those values are not audio levels, and the output is not a palette-faithful Serato visualization.
-The existing identifier names mentioning bands or frequencies do not establish the payload's semantics.
-No terminal rendering behavior is changed here.
-
-Any future palette-faithful rendering must decode indices before averaging or interpolation.
-Adjacent numeric indices can cross RGB cube planes, so blending the numbers directly gives unrelated colors.
-Background and unknown entries need an explicit policy instead of numeric level normalization.
+trackprint draws the raster in `crates/track-rename/src/serato/mod.rs`.
+Each terminal column covers one or more slices, at most one per column of the terminal width.
+A cell row is drawn where any covered slice has a foreground index from 2 to 215,
+with two cell rows per text row as half blocks, top to bottom,
+so the drawn shape is the raster itself and not a level derived from the index values.
+Each column takes the decoded mean colour of the slices it covers.
 
 ## Scope And Limits
 

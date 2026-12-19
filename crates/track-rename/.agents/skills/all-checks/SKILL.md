@@ -1,1 +1,0 @@
-../../commands/all-checks.md

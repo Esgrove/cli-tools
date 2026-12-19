@@ -39,6 +39,13 @@ overwrite = false
 swap_year = false
 year_first = false
 
+[track_rename]
+exclude = []
+convert_failed = false
+genre_statistics = false
+log_failures = false
+no_state = false
+
 [dupefind]
 dryrun = false
 move_files = false

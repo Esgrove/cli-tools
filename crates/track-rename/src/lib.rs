@@ -1,17 +1,13 @@
 //! Library support for formatting, renaming, and inspecting audio track metadata.
 
-#[macro_use]
-/// Colored output helpers and printing macros.
-pub mod output;
-
-/// Shell completion generation utilities.
-pub mod completion;
 /// Audio file format detection and display.
 pub mod file_format;
 /// Artist, title, album, and filename formatting helpers.
 pub mod formatting;
 /// Genre normalization utilities and lookup tables.
 pub mod genre;
+/// Rename diffs and divider lines printed to the terminal.
+pub mod output;
 /// Serato metadata parsing and crate file support.
 pub mod serato;
 /// Persistent state storage for processed tracks.

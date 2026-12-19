@@ -1,3 +1,8 @@
+//! Normalization rules for artist, title, album, and file name strings.
+//!
+//! `format_tags_for_artist_and_title` applies literal and regex substitutions
+//! and the parenthesis, featured artist, and article rules in a fixed order.
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::LazyLock;

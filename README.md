@@ -4,6 +4,8 @@ Various CLI helper tools in one Rust workspace.
 Each tool is its own crate under [`crates/`](./crates) that produces a separate binary.
 Shared helpers live in the [`cli-tools-common`](./crates/common), [`cli-tools-db`](./crates/db),
 [`cli-tools-media`](./crates/media), and [`cli-tools-version`](./crates/version) library crates.
+[`cli-tools-serato`](./crates/serato) parses the Serato DJ tags of audio files
+for track-rename and [AudioBatch](https://github.com/Esgrove/AudioBatch).
 
 ```shell
 ./build.sh
@@ -383,6 +385,81 @@ Options:
   -v, --verbose                 Print verbose output
   -h, --help                    Print help
   -V, --version                 Print version
+```
+
+## Track Rename
+
+Format the artist and title tags of audio files and rename the files to match,
+with `trackprint` for printing tags including the Serato data, and `crateprint` for printing Serato crates.
+See the [crate README](./crates/track-rename/README.md) for details and the `[track_rename]` config section.
+
+```console
+Format and rename audio tracks
+
+Usage: trackrename [OPTIONS] [PATH] [COMMAND]
+
+Commands:
+  completion  Generate shell completion script
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PATH]  Optional input directory or audio file to format
+
+Options:
+  -a, --all-tags   Resave tags for all files with ID3v2.4
+  -c, --convert    Convert failed MP3 files to AIFF using ffmpeg
+  -g, --genre      Collect and save genre statistics
+  -d, --debug      Enable debug prints
+  -f, --force      Do not ask for confirmation
+  -l, --log        Log files that can't be read
+  -n, --no-state   Don't skip unchanged files since last run
+  -o, --overwrite  Overwrite existing files when renaming
+  -p, --print      Only print changes without modifying files
+  -r, --rename     Rename all audio files
+  -S, --silent     Suppress running index and directory output
+  -s, --sort       Sort audio files by name
+  -t, --tags-only  Only fix tags without renaming files
+  -v, --verbose    Verbose output
+  -h, --help       Print help
+  -V, --version    Print version
+```
+
+```console
+Print tag data
+
+Usage: trackprint [OPTIONS] [PATHS]... [COMMAND]
+
+Commands:
+  completion  Generate shell completion script
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PATHS]...  Optional input directories or audio files
+
+Options:
+  -d, --debug    Enable debug prints
+  -v, --verbose  Verbose output
+  -h, --help     Print help
+  -V, --version  Print version
+```
+
+```console
+Print Serato crate contents
+
+Usage: crateprint [OPTIONS] [PATH] [COMMAND]
+
+Commands:
+  completion  Generate shell completion script
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PATH]  Optional path to a .crate file or Serato Subcrates directory. Defaults to ~/Music/_Serato_/Subcrates
+
+Options:
+  -t, --tracks   Show track file paths
+  -v, --verbose  Verbose output (show columns and version)
+  -h, --help     Print help
+  -V, --version  Print version
 ```
 
 ## Vconvert
@@ -1118,7 +1195,8 @@ cargo install --locked cargo-fuzz
 Mutation testing uses [cargo-mutants](https://github.com/sourcefrog/cargo-mutants), configured in `.cargo/mutants.toml`.
 `./mutants.sh` runs diff-scoped checks or named high-value pure-logic target presets
 (`common`, `media`, `dupefind`, `dots`, `rsorder`, `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `slb`,
-`core`, or `all`), and `xtask` exposes opt-in `mutants`, `mutants-core`, and `mutants-all` groups.
+`core`, or `all`),
+and `xtask` exposes opt-in `mutants`, `mutants-core`, and `mutants-all` groups.
 
 ```shell
 # Mutate only lines touched relative to HEAD

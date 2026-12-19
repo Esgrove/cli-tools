@@ -1,3 +1,5 @@
+//! The track of one audio file, with its path, name parts, format, and file operations.
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -425,19 +427,6 @@ impl PartialEq<&str> for Track {
     }
 }
 
-// Symmetry for comparisons (String == Track and &str == Track)
-impl PartialEq<Track> for String {
-    fn eq(&self, other: &Track) -> bool {
-        other.name == *self || other.matches_filename(self)
-    }
-}
-
-impl PartialEq<Track> for &str {
-    fn eq(&self, other: &Track) -> bool {
-        other.name == *self || other.matches_filename(self)
-    }
-}
-
 impl fmt::Display for Track {
     // Try to print full filepath relative to current working directory,
     // otherwise fallback to the original path.
@@ -448,6 +437,19 @@ impl fmt::Display for Track {
             "{}",
             dunce::simplified(&relative_path).join(self.filename()).display()
         )
+    }
+}
+
+// Symmetry for comparisons (String == Track and &str == Track)
+impl PartialEq<Track> for String {
+    fn eq(&self, other: &Track) -> bool {
+        other.name == *self || other.matches_filename(self)
+    }
+}
+
+impl PartialEq<Track> for &str {
+    fn eq(&self, other: &Track) -> bool {
+        other.name == *self || other.matches_filename(self)
     }
 }
 

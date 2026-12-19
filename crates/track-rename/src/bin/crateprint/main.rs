@@ -7,8 +7,29 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use colored::Colorize;
 
-use track_rename::completion;
 use track_rename::serato::serato_crate::{self, SeratoCrate};
+
+/// Command line arguments for crateprint.
+#[derive(Parser)]
+#[command(author, version = cli_tools_version::VERSION_INFO, about = "Print Serato crate contents", name = "crateprint")]
+struct Args {
+    /// Optional subcommand
+    #[command(subcommand)]
+    command: Option<CrateprintCommand>,
+
+    /// Optional path to a .crate file or Serato Subcrates directory.
+    /// Defaults to ~/Music/_Serato_/Subcrates
+    #[arg(value_hint = clap::ValueHint::AnyPath)]
+    path: Option<PathBuf>,
+
+    /// Show track file paths
+    #[arg(short, long)]
+    tracks: bool,
+
+    /// Verbose output (show columns and version)
+    #[arg(short, long)]
+    verbose: bool,
+}
 
 /// Subcommands for crateprint.
 #[derive(Subcommand)]
@@ -30,27 +51,7 @@ enum CrateprintCommand {
     },
 }
 
-/// Command line arguments for crateprint.
-#[derive(Parser)]
-#[command(author, version, about = "Print Serato crate contents", name = "crateprint")]
-struct Args {
-    #[command(subcommand)]
-    command: Option<CrateprintCommand>,
-
-    /// Optional path to a .crate file or Serato Subcrates directory.
-    /// Defaults to ~/Music/_Serato_/Subcrates
-    #[arg(value_hint = clap::ValueHint::AnyPath)]
-    path: Option<PathBuf>,
-
-    /// Show track file paths
-    #[arg(short, long)]
-    tracks: bool,
-
-    /// Verbose output (show columns and version)
-    #[arg(short, long)]
-    verbose: bool,
-}
-
+/// Parse the command line arguments and run the command.
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -60,7 +61,7 @@ fn main() -> Result<()> {
         verbose,
     }) = &args.command
     {
-        return completion::generate_shell_completion(
+        return cli_tools_common::generate_shell_completion(
             *shell,
             Args::command(),
             *install,

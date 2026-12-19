@@ -1,1 +1,0 @@
-../../commands/guidelines-review.md

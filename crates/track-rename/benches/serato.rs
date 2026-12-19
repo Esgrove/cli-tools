@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use track_rename::serato::{SeratoCrate, SeratoData};
+use track_rename::serato::{self, SeratoCrate};
 
 /// Test file that contains all Serato GEOB frames.
 fn serato_mp3_path() -> PathBuf {
@@ -27,7 +27,7 @@ fn synthetic_crate(track_count: usize) -> SeratoCrate {
 fn bench_serato_tags(criterion: &mut Criterion) {
     let tag = id3::Tag::read_from_path(serato_mp3_path()).expect("Failed to read Serato test file");
     criterion.bench_function("serato_data_parse", |bencher| {
-        bencher.iter(|| SeratoData::parse(black_box(&tag)));
+        bencher.iter(|| serato::parse_serato_data(black_box(&tag)));
     });
 }
 

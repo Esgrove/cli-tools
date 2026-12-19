@@ -1,57 +1,76 @@
 [package]
-name = "track-rename"
-version = "3.0.2"
-edition = "2024"
-authors = ["Esgrove <esgrove@outlook.com>"]
-description = "CLI tool for formatting and renaming audio tracks"
-license = "MIT"
+name = "cli-tools-track-rename"
+description = "Format the artist and title tags of audio tracks and rename the files to match"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 readme = "README.md"
-repository = "https://github.com/Esgrove/track-rename"
 keywords = ["cli", "music", "audio", "rename"]
 categories = ["command-line-utilities"]
 default-run = "trackrename"
-rust-version = "1.100"
 
-[dependencies]
-anyhow = { version = "1.0.105", features = ["backtrace"] }
-base64 = "0.23.1"
-byteorder = "1.5.0"
-clap = { version = "4.6.10", features = ["derive"] }
-clap_complete = "4.6.12"
-colored = "3.1.1"
-crossterm = "0.29.0"
-difference = "2.0.0"
-dirs = "7.0.0"
-dunce = "1.0.5"
-id3 = { git = "https://github.com/Esgrove/rust-id3/" }
-itertools = "0.15.0"
-metaflac = "0.2.8"
-rand = "0.10.4"
-rayon = "1.12.0"
-regex = "1.13.2"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-serde = { version = "1.0.229", features = ["derive"] }
-tempfile = "3.27.0"
-titlecase = "3.6.0"
-toml = "1.2.3"
-trash = "5.4.0"
-unicode-normalization = "0.1.26"
-walkdir = "2.5.1"
-
-[dev-dependencies]
-criterion = "0.8.2"
+[lib]
+name = "track_rename"
+path = "src/lib.rs"
 
 [[bin]]
 name = "trackrename"
-path = "src/main.rs"
+path = "src/bin/trackrename/main.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "trackprint"
-path = "src/bin/trackprint.rs"
+path = "src/bin/trackprint/main.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "crateprint"
-path = "src/bin/crateprint.rs"
+path = "src/bin/crateprint/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# Dependencies of the binaries, left out by library users with `default-features = false`.
+cli = [
+    "cli-tools-common/completion",
+    "dep:clap",
+    "dep:clap_complete",
+    "dep:cli-tools-version",
+    "dep:rand",
+]
+
+[dependencies]
+anyhow = { workspace = true }
+cli-tools-common = { workspace = true, features = ["config", "diff"] }
+cli-tools-serato = { workspace = true }
+cli-tools-version = { workspace = true, optional = true }
+colored = { workspace = true }
+crossterm = { workspace = true }
+dirs = { workspace = true }
+dunce = { workspace = true }
+id3 = { workspace = true }
+itertools = { workspace = true }
+metaflac = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+titlecase = { workspace = true }
+toml = { workspace = true }
+trash = { workspace = true }
+unicode-normalization = { workspace = true }
+walkdir = { workspace = true }
+
+clap = { workspace = true, optional = true }
+clap_complete = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
 
 [[bench]]
 name = "formatting"
@@ -65,40 +84,5 @@ harness = false
 name = "io"
 harness = false
 
-[profile.dev]
-incremental = true
-
-[profile.release]
-lto = true
-# https://doc.rust-lang.org/rustc/codegen-options/index.html#codegen-units
-codegen-units = 1
-
-[lints.rust]
-missing_docs = "warn"
-unsafe_code = "deny"
-
-[lints.clippy]
-# https://rust-lang.github.io/rust-clippy/master/index.html
-fn_params_excessive_bools = "allow"
-struct_excessive_bools = "allow"
-cast_possible_truncation = "allow"
-cast_precision_loss = "allow"
-cast_sign_loss = "allow"
-
-cast_possible_wrap = "deny"
-char_lit_as_u8 = "deny"
-enum_glob_use = "deny"
-exit = "deny"
-fn_to_numeric_cast = "deny"
-fn_to_numeric_cast_with_truncation = "deny"
-indexing_slicing = "deny"
-panic = "deny"
-panic_in_result_fn = "deny"
-ptr_as_ptr = "deny"
-string_slice = "deny"
-unchecked_time_subtraction = "deny"
-unimplemented = "deny"
-unnecessary_cast = "deny"
-unwrap_used = "deny"
-nursery = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true

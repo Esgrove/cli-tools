@@ -1,505 +1,434 @@
+//! Serato metadata of audio tracks: tag printing and crate files.
+//!
+//! The tag parsers live in `cli-tools-serato`, which this module re-exports.
+//! This module reads the Serato `GEOB` frames from an ID3 tag,
+//! and renders the parsed data for the terminal with colors and a drawn waveform overview.
+//! `serato_crate` reads and writes Serato `.crate` files.
+
 /// Serato crate file reading and writing helpers.
 pub mod serato_crate;
 
-mod analysis;
-mod autotags;
-mod beatgrid;
-mod markers;
-mod overview;
-
-use std::fmt::Display;
 use std::fmt::Write as _;
-use std::str::FromStr;
 
-use anyhow::{Result, anyhow};
-use colored::Colorize;
+use cli_tools_common::print_error;
+use colored::{ColoredString, Colorize};
+use crossterm::terminal;
 use id3::Tag;
 
-use crate::output::print_error;
-use crate::serato::analysis::AnalysisVersion;
-use crate::serato::autotags::AutoTags;
-use crate::serato::beatgrid::BeatGrid;
-use crate::serato::markers::Markers;
-use crate::serato::overview::Overview;
+pub use cli_tools_serato::colouring::{OverviewColour, column_colours};
+pub use cli_tools_serato::{
+    AnalysisVersion, AutoTags, BAND_COUNT, BeatGrid, BpmLock, Color, Cue, Loop, Markers, Overview, SeratoData,
+    SeratoTag, Slice, format_position_timestamp,
+};
 
 pub use crate::serato::serato_crate::SeratoCrate;
 
-/// Serato tag types.
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub enum SeratoTag {
-    /// Serato analysis version number
-    Analysis,
-    /// BPM, auto gain, and manual gain values
-    Autotags,
-    /// Beatgrid markers
-    BeatGrid,
-    /// Cue points, loops, track color, and BPM lock status
-    Markers,
-    /// Waveform overview data.
-    Overview,
-}
+/// Number of rows in the rendered terminal waveform, each showing two raster cells.
+const WAVEFORM_HEIGHT: usize = BAND_COUNT / 2;
 
-/// Contains all Serato custom tag data in the file.
-#[derive(Debug, Clone, Default)]
-pub struct SeratoData {
-    /// Parsed Serato analysis version tag.
-    pub analysis: Option<AnalysisVersion>,
-    /// Parsed Serato autotags data.
-    pub autotags: Option<AutoTags>,
-    /// Parsed Serato beatgrid data.
-    pub beatgrid: Option<BeatGrid>,
-    /// Parsed Serato cue, loop, color, and BPM lock markers.
-    pub markers: Vec<Markers>,
-    /// Parsed Serato waveform overview data.
-    pub overview: Option<Overview>,
-}
+/// Terminal width used when the output is not a terminal.
+const DEFAULT_TERMINAL_WIDTH: u16 = 120;
 
-impl FromStr for SeratoTag {
-    type Err = anyhow::Error;
+/// Lowest palette index drawn as foreground. Index 0 is black and 1 is the background.
+const FIRST_FOREGROUND_INDEX: u8 = 2;
 
-    fn from_str(description: &str) -> Result<Self, Self::Err> {
-        match description {
-            "Serato Analysis" => Ok(Self::Analysis),
-            "Serato Autotags" => Ok(Self::Autotags),
-            "Serato BeatGrid" => Ok(Self::BeatGrid),
-            "Serato Markers2" => Ok(Self::Markers),
-            "Serato Overview" => Ok(Self::Overview),
-            _ => Err(anyhow!("Unknown tag description: {description}")),
-        }
-    }
-}
+/// Highest palette index drawn as foreground. The indices above the 6x6x6 color cube are unverified.
+const LAST_FOREGROUND_INDEX: u8 = 215;
 
-impl Display for SeratoTag {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{}",
-            match self {
-                Self::Analysis => "SeratoAnalysis",
-                Self::Autotags => "SeratoAutotags",
-                Self::BeatGrid => "SeratoBeatGrid",
-                Self::Markers => "SeratoMarkers",
-                Self::Overview => "SeratoOverview",
-            }
-        )
-    }
-}
-
-impl SeratoData {
-    /// Parse Serato custom tags from tag data.
-    #[must_use]
-    pub fn parse(file_tags: &Tag) -> Option<Self> {
-        let mut serato_data = Self::default();
-        let mut parsed_any = false;
-
-        for frame in file_tags.frames() {
-            if let Some(object) = frame.content().encapsulated_object()
-                && let Ok(tag) = SeratoTag::from_str(&object.description)
-            {
-                match tag {
-                    SeratoTag::Analysis => match AnalysisVersion::parse(&object.data) {
-                        Ok(data) => {
-                            serato_data.analysis = Some(data);
-                            parsed_any = true;
-                        }
-                        Err(error) => print_error(&error.to_string()),
-                    },
-                    SeratoTag::Autotags => match AutoTags::parse(&object.data) {
-                        Ok(data) => {
-                            serato_data.autotags = Some(data);
-                            parsed_any = true;
-                        }
-                        Err(error) => print_error(&error.to_string()),
-                    },
-                    SeratoTag::BeatGrid => match BeatGrid::parse(&object.data) {
-                        Ok(data) => {
-                            serato_data.beatgrid = Some(data);
-                            parsed_any = true;
-                        }
-                        Err(error) => print_error(&error.to_string()),
-                    },
-                    SeratoTag::Markers => match Markers::parse(&object.data) {
-                        Ok(data) => {
-                            serato_data.markers = data;
-                            parsed_any = true;
-                        }
-                        Err(error) => print_error(&error.to_string()),
-                    },
-                    SeratoTag::Overview => match Overview::parse(&object.data) {
-                        Ok(data) => {
-                            serato_data.overview = Some(data);
-                            parsed_any = true;
-                        }
-                        Err(error) => print_error(&error.to_string()),
-                    },
-                }
-            }
-        }
-        if parsed_any { Some(serato_data) } else { None }
-    }
-}
-
-impl Display for SeratoData {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        writeln!(formatter, "{}", "Serato tags:".cyan().bold())?;
-        if let Some(autotags) = &self.autotags {
-            writeln!(formatter, "{}: {}", SeratoTag::Autotags, autotags)?;
-        } else {
-            writeln!(formatter, "{}: None", SeratoTag::Autotags)?;
-        }
-        if let Some(analysis) = &self.analysis {
-            writeln!(formatter, "{}: {}", SeratoTag::Analysis, analysis)?;
-        } else {
-            writeln!(formatter, "{}: None", SeratoTag::Analysis)?;
-        }
-        if let Some(beatgrid) = &self.beatgrid {
-            writeln!(formatter, "{}: {}", SeratoTag::BeatGrid, beatgrid)?;
-        } else {
-            writeln!(formatter, "{}: None", SeratoTag::BeatGrid)?;
-        }
-        if let Some(overview) = &self.overview {
-            write!(formatter, "{}:\n{}", SeratoTag::Overview, overview)?;
-        } else {
-            writeln!(formatter, "{}: None", SeratoTag::Overview)?;
-        }
-        if self.markers.is_empty() {
-            writeln!(formatter, "{}: None", SeratoTag::Markers)?;
-        } else {
-            writeln!(formatter, "{}:", SeratoTag::Markers)?;
-            for marker in &self.markers {
-                writeln!(formatter, "  {marker}")?;
-            }
-        }
-
-        Ok(())
-    }
+/// Parse the Serato tags among the `GEOB` frames of an ID3 tag.
+///
+/// Returns `None` when the tag has no Serato frames.
+#[must_use]
+pub fn parse_serato_data(file_tags: &Tag) -> Option<SeratoData> {
+    SeratoData::parse(file_tags.encapsulated_objects().map(|object| {
+        let description: &str = &object.description;
+        let data: &[u8] = &object.data;
+        (description, data)
+    }))
 }
 
 /// Parse and print Serato tag data if any is present.
+///
+/// Tags that could not be parsed are printed as errors after the parsed data.
 pub fn print_serato_tags(file_tags: &Tag) {
-    if let Some(serato_data) = SeratoData::parse(file_tags) {
-        print!("{serato_data}");
+    if let Some(serato_data) = parse_serato_data(file_tags) {
+        let terminal_width = terminal::size().map_or(DEFAULT_TERMINAL_WIDTH, |(width, _)| width);
+        print!("{}", format_serato_data(&serato_data, terminal_width));
+        for error in &serato_data.errors {
+            print_error(error);
+        }
     }
 }
 
-/// Format duration in milliseconds as `MM:SS:T` to match Serato.
-fn format_position_timestamp(position_in_ms: u32) -> String {
-    let minutes = position_in_ms / 60000;
-    let seconds = (position_in_ms % 60000) / 1000;
-    let tenths = (f64::from(position_in_ms % 1000) / 100.0).round();
-
-    format!("{minutes:02}:{seconds:02}.{tenths}")
+/// Format the parsed Serato data for the terminal, drawing the overview at most `terminal_width` columns wide.
+#[must_use]
+pub fn format_serato_data(serato_data: &SeratoData, terminal_width: u16) -> String {
+    let mut output = String::new();
+    let _ = writeln!(output, "{}", "Serato tags:".cyan().bold());
+    write_optional(&mut output, SeratoTag::Autotags, serato_data.autotags.as_ref());
+    write_optional(&mut output, SeratoTag::Analysis, serato_data.analysis.as_ref());
+    write_optional(&mut output, SeratoTag::BeatGrid, serato_data.beatgrid.as_ref());
+    match &serato_data.overview {
+        Some(overview) => {
+            let _ = write!(
+                output,
+                "{}:\n{}",
+                SeratoTag::Overview,
+                draw_overview(overview, usize::from(terminal_width))
+            );
+        }
+        None => {
+            let _ = writeln!(output, "{}: None", SeratoTag::Overview);
+        }
+    }
+    if serato_data.markers.is_empty() {
+        let _ = writeln!(output, "{}: None", SeratoTag::Markers);
+    } else {
+        let _ = writeln!(output, "{}:", SeratoTag::Markers);
+        for marker in &serato_data.markers {
+            let _ = writeln!(output, "  {}", format_marker(marker));
+        }
+    }
+    output
 }
 
-/// Debug function to print bytes as hexadecimal
-#[allow(dead_code)]
-fn format_as_byte_string(data: &[u8]) -> String {
-    data.iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<String>>()
-        .join(" ")
+/// Format one Markers2 entry, with cue points, loops, and the track color in their own colors.
+#[must_use]
+pub fn format_marker(marker: &Markers) -> String {
+    match marker {
+        Markers::BpmLock(bpm_lock) => bpm_lock.to_string(),
+        Markers::Color(color) => format!("Color: {}", colorize(&color.to_string(), *color)),
+        Markers::Cue(cue) => format_cue(cue),
+        Markers::Loop(saved_loop) => format_loop(saved_loop),
+    }
 }
 
-/// Debug function to print formatted hexdump
-#[allow(dead_code)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the hexdump loop bounds each output line by the input length"
-)]
-fn hexdump(buffer: &[u8], ascii: bool) -> String {
-    let mut offset = 0;
-    let mut result = String::new();
-    while offset < buffer.len() {
-        let end = std::cmp::min(buffer.len(), offset + 16);
-        let line = &buffer[offset..end];
+/// Draw the overview raster as a waveform at most `maximum_width` columns wide.
+///
+/// Each cell is a palette index, not a level, so the shape comes from the foreground cells
+/// and each column takes the decoded palette color of the slices it covers.
+/// Every text row shows two cells with half blocks, top to bottom.
+#[must_use]
+pub fn draw_overview(overview: &Overview, maximum_width: usize) -> String {
+    let slices = overview.slices();
+    let width = maximum_width.min(slices.len());
+    if width == 0 {
+        return String::new();
+    }
+    let colours = column_colours(overview, 0.0, 1.0, width);
+    let masks: Vec<[bool; BAND_COUNT]> = (0..width)
+        .map(|column| {
+            let first = column * slices.len() / width;
+            let last = ((column + 1) * slices.len() / width).max(first + 1);
+            foreground_mask(slices.get(first..last).unwrap_or_default())
+        })
+        .collect();
 
-        // Format the offset
-        let _ = write!(result, "    {offset:08x}  ");
-
-        // Format the hexadecimal values
-        for byte in line {
-            let _ = write!(result, "{byte:02x} ");
-        }
-        // Add padding if the line is less than 16 bytes
-        if line.len() < 16 {
-            for _ in 0..(16 - line.len()) {
-                result.push_str("   ");
-            }
-        }
-        if ascii {
-            // Format the ASCII representation
-            result.push_str(" |");
-            for &byte in line {
-                if byte.is_ascii_graphic() || byte == b' ' {
-                    result.push(byte as char);
-                } else {
-                    result.push('.');
+    let mut waveform = String::new();
+    for row in 0..WAVEFORM_HEIGHT {
+        for (mask, colour) in masks.iter().zip(&colours) {
+            let top = mask.get(2 * row).copied().unwrap_or(false);
+            let bottom = mask.get(2 * row + 1).copied().unwrap_or(false);
+            let symbol = match (top, bottom) {
+                (true, true) => "█",
+                (true, false) => "▀",
+                (false, true) => "▄",
+                (false, false) => " ",
+            };
+            match colour {
+                Some(colour) => {
+                    let [red, green, blue] = colour_components(*colour);
+                    let _ = write!(waveform, "{}", symbol.truecolor(red, green, blue));
                 }
+                None => waveform.push_str(symbol),
             }
-            result.push('|');
         }
-        result.push('\n');
-        offset += 16;
+        waveform.push('\n');
     }
-    result
+    waveform
 }
 
-#[cfg(test)]
-mod test_serato_tag {
-    use super::*;
+/// Format a cue point with its name in the cue color.
+fn format_cue(cue: &Cue) -> String {
+    let name = if cue.name.is_empty() {
+        format_position_timestamp(cue.position)
+    } else {
+        cue.name.clone()
+    };
+    let seconds = f64::from(cue.position) / 1000.0;
+    format!(
+        "Cue {}: {:<12} {seconds:>7.3}s",
+        u16::from(cue.index) + 1,
+        colorize(&name, cue.color)
+    )
+}
 
-    #[test]
-    fn parses_analysis() {
-        let tag = SeratoTag::from_str("Serato Analysis").expect("Should parse 'Serato Analysis'");
-        assert_eq!(tag, SeratoTag::Analysis);
-    }
+/// Format a saved loop with its title in the loop color.
+fn format_loop(saved_loop: &Loop) -> String {
+    let name = if saved_loop.name.is_empty() {
+        let sign = if saved_loop.start_position < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}",
+            format_position_timestamp(saved_loop.start_position.unsigned_abs())
+        )
+    } else {
+        saved_loop.name.clone()
+    };
+    let title = colorize(&format!("Loop {}", u16::from(saved_loop.index) + 1), saved_loop.color);
+    format!(
+        "{title}: {name} [{:.2}s - {:.2}s] {}",
+        f64::from(saved_loop.start_position) / 1000.0,
+        f64::from(saved_loop.end_position) / 1000.0,
+        if saved_loop.locked { "locked" } else { "unlocked" }
+    )
+}
 
-    #[test]
-    fn parses_autotags() {
-        let tag = SeratoTag::from_str("Serato Autotags").expect("Should parse 'Serato Autotags'");
-        assert_eq!(tag, SeratoTag::Autotags);
-    }
+/// Color text with a Serato marker color.
+fn colorize(text: &str, color: Color) -> ColoredString {
+    text.truecolor(color.red, color.green, color.blue)
+}
 
-    #[test]
-    fn parses_beatgrid() {
-        let tag = SeratoTag::from_str("Serato BeatGrid").expect("Should parse 'Serato BeatGrid'");
-        assert_eq!(tag, SeratoTag::BeatGrid);
-    }
+/// Return which raster rows have a foreground cell in any of the slices.
+fn foreground_mask(slices: &[Slice]) -> [bool; BAND_COUNT] {
+    std::array::from_fn(|row| {
+        slices.iter().any(|slice| {
+            slice
+                .get(row)
+                .is_some_and(|index| (FIRST_FOREGROUND_INDEX..=LAST_FOREGROUND_INDEX).contains(index))
+        })
+    })
+}
 
-    #[test]
-    fn parses_markers() {
-        let tag = SeratoTag::from_str("Serato Markers2").expect("Should parse 'Serato Markers2'");
-        assert_eq!(tag, SeratoTag::Markers);
-    }
+/// Return the 8-bit RGB components of an overview colour.
+fn colour_components(colour: OverviewColour) -> [u8; 3] {
+    let [_, red, green, blue] = colour.to_rgb_u32().to_be_bytes();
+    [red, green, blue]
+}
 
-    #[test]
-    fn parses_overview() {
-        let tag = SeratoTag::from_str("Serato Overview").expect("Should parse 'Serato Overview'");
-        assert_eq!(tag, SeratoTag::Overview);
-    }
-
-    #[test]
-    fn rejects_unknown_tag() {
-        let result = SeratoTag::from_str("Unknown Tag");
-        assert!(result.is_err(), "Should reject unknown tag description");
-    }
-
-    #[test]
-    fn rejects_empty_string() {
-        let result = SeratoTag::from_str("");
-        assert!(result.is_err(), "Should reject empty string");
-    }
-
-    #[test]
-    fn displays_analysis() {
-        assert_eq!(SeratoTag::Analysis.to_string(), "SeratoAnalysis");
-    }
-
-    #[test]
-    fn displays_autotags() {
-        assert_eq!(SeratoTag::Autotags.to_string(), "SeratoAutotags");
-    }
-
-    #[test]
-    fn displays_beatgrid() {
-        assert_eq!(SeratoTag::BeatGrid.to_string(), "SeratoBeatGrid");
-    }
-
-    #[test]
-    fn displays_markers() {
-        assert_eq!(SeratoTag::Markers.to_string(), "SeratoMarkers");
-    }
-
-    #[test]
-    fn displays_overview() {
-        assert_eq!(SeratoTag::Overview.to_string(), "SeratoOverview");
-    }
+/// Write one tag line, with "None" when the tag is missing.
+fn write_optional(output: &mut String, tag: SeratoTag, value: Option<&impl std::fmt::Display>) {
+    let _ = match value {
+        Some(value) => writeln!(output, "{tag}: {value}"),
+        None => writeln!(output, "{tag}: None"),
+    };
 }
 
 #[cfg(test)]
 mod test_serato_data {
+    use std::path::{Path, PathBuf};
+
+    use cli_tools_common::utils::strip_ansi_codes;
+
     use super::*;
-    use std::path::Path;
 
     /// Return the path to the extended tags MP3 test file.
-    fn extended_tags_mp3_path() -> std::path::PathBuf {
+    fn extended_tags_mp3_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/extended_tags/Extended Tags - Song - 16-44.mp3")
+    }
+
+    /// Read the Serato data of the extended tags MP3 test file.
+    fn extended_tags_serato_data() -> SeratoData {
+        let tag = Tag::read_from_path(extended_tags_mp3_path()).expect("Failed to read ID3 tags from test file");
+        parse_serato_data(&tag).expect("SeratoData should be present in test file")
     }
 
     #[test]
     fn parses_serato_data_from_real_file() {
-        let test_path = extended_tags_mp3_path();
-        assert!(test_path.exists(), "Test fixture not found: {}", test_path.display());
-        let tag = id3::Tag::read_from_path(&test_path).expect("Failed to read ID3 tags from test file");
-        let serato_data = SeratoData::parse(&tag);
-        assert!(
-            serato_data.is_some(),
-            "SeratoData::parse should return Some for file with Serato tags"
-        );
-
-        let serato_data = serato_data.expect("SeratoData should be present");
-        assert!(serato_data.analysis.is_some(), "Analysis should be present");
-        assert!(serato_data.autotags.is_some(), "Autotags should be present");
-
-        let autotags = serato_data.autotags.as_ref().expect("Autotags should be present");
-        assert!(
-            autotags.bpm > 0.0,
-            "BPM should be greater than zero, got: {}",
-            autotags.bpm
-        );
-
-        assert!(serato_data.beatgrid.is_some(), "BeatGrid should be present");
-        assert!(serato_data.overview.is_some(), "Overview should be present");
-        assert!(!serato_data.markers.is_empty(), "Markers should not be empty");
+        let serato_data = extended_tags_serato_data();
+        assert_eq!(serato_data.errors, Vec::<String>::new());
+        assert_eq!(serato_data.analysis.expect("analysis").to_string(), "Version 2.1");
+        let autotags = serato_data.autotags.expect("autotags");
+        assert!((autotags.bpm - 120.0).abs() < f64::EPSILON);
+        assert!(serato_data.beatgrid.is_some());
+        assert_eq!(serato_data.overview.expect("overview").slices().len(), 240);
+        assert_eq!(serato_data.markers.len(), 3);
     }
 
     #[test]
     fn returns_none_for_file_without_serato_data() {
         let test_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/basic_tags/Basic Tags - Song - 16-44.mp3");
-        assert!(test_path.exists(), "Test fixture not found: {}", test_path.display());
-        let tag = id3::Tag::read_from_path(&test_path).expect("Failed to read ID3 tags from test file");
-        let serato_data = SeratoData::parse(&tag);
-        assert!(
-            serato_data.is_none(),
-            "SeratoData::parse should return None for file without Serato tags"
+        let tag = Tag::read_from_path(&test_path).expect("Failed to read ID3 tags from test file");
+        assert!(parse_serato_data(&tag).is_none());
+    }
+
+    #[test]
+    fn formats_all_tag_sections() {
+        let output = strip_ansi_codes(&format_serato_data(&extended_tags_serato_data(), 80));
+        for expected in [
+            "Serato tags:",
+            "SeratoAutotags: BPM: 120.000, Auto Gain: 2.995 dB, Gain: 0.000 dB",
+            "SeratoAnalysis: Version 2.1",
+            "SeratoBeatGrid: Empty",
+            "SeratoOverview:\n",
+            "SeratoMarkers:\n",
+            "  Color: [255,255,255]",
+            "  Cue 1: 1              0.042s",
+            "  BPM Lock: false",
+        ] {
+            assert!(output.contains(expected), "missing {expected:?} in:\n{output}");
+        }
+    }
+
+    #[test]
+    fn formats_none_for_missing_tags() {
+        let output = strip_ansi_codes(&format_serato_data(&SeratoData::default(), 80));
+        for tag in [
+            "SeratoAutotags",
+            "SeratoAnalysis",
+            "SeratoBeatGrid",
+            "SeratoOverview",
+            "SeratoMarkers",
+        ] {
+            assert!(output.contains(&format!("{tag}: None")), "missing {tag} in:\n{output}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_markers {
+    use cli_tools_common::utils::strip_ansi_codes;
+
+    use super::*;
+
+    /// Format a marker without the color escape codes.
+    fn plain_marker(marker: &Markers) -> String {
+        strip_ansi_codes(&format_marker(marker))
+    }
+
+    #[test]
+    fn formats_cue_with_timestamp_when_unnamed() {
+        let cue = Cue {
+            index: 1,
+            position: 61_500,
+            color: Color::new([0xcc, 0, 0]),
+            name: String::new(),
+        };
+        assert_eq!(plain_marker(&Markers::Cue(cue)), "Cue 2: 01:01.5       61.500s");
+    }
+
+    #[test]
+    fn formats_named_loop() {
+        let saved_loop = Loop {
+            index: 0,
+            start_position: 1000,
+            end_position: 3500,
+            color: Color::new([0x27, 0xaa, 0xe1]),
+            locked: true,
+            name: String::from("Intro"),
+        };
+        assert_eq!(
+            plain_marker(&Markers::Loop(saved_loop)),
+            "Loop 1: Intro [1.00s - 3.50s] locked"
         );
     }
 
     #[test]
-    fn display_contains_all_tag_sections() {
-        let test_path = extended_tags_mp3_path();
-        assert!(test_path.exists(), "Test fixture not found: {}", test_path.display());
-        let tag = id3::Tag::read_from_path(&test_path).expect("Failed to read ID3 tags from test file");
-        let serato_data = SeratoData::parse(&tag).expect("SeratoData should be present in test file");
-
-        let display_output = format!("{serato_data}");
-        assert!(
-            display_output.contains("Serato tags:"),
-            "Display should contain 'Serato tags:', got: {display_output}"
-        );
-        assert!(
-            display_output.contains("SeratoAutotags"),
-            "Display should contain 'SeratoAutotags', got: {display_output}"
-        );
-        assert!(
-            display_output.contains("SeratoAnalysis"),
-            "Display should contain 'SeratoAnalysis', got: {display_output}"
-        );
-        assert!(
-            display_output.contains("SeratoBeatGrid"),
-            "Display should contain 'SeratoBeatGrid', got: {display_output}"
-        );
-        assert!(
-            display_output.contains("SeratoOverview"),
-            "Display should contain 'SeratoOverview', got: {display_output}"
-        );
-        assert!(
-            display_output.contains("SeratoMarkers"),
-            "Display should contain 'SeratoMarkers', got: {display_output}"
-        );
-        assert!(
-            display_output.contains("BPM"),
-            "Display should contain 'BPM', got: {display_output}"
+    fn formats_unnamed_loop_with_negative_start() {
+        let saved_loop = Loop {
+            index: 2,
+            start_position: -500,
+            end_position: 1500,
+            color: Color::new([0, 0, 0]),
+            locked: false,
+            name: String::new(),
+        };
+        assert_eq!(
+            plain_marker(&Markers::Loop(saved_loop)),
+            "Loop 3: -00:00.5 [-0.50s - 1.50s] unlocked"
         );
     }
 
     #[test]
-    fn display_shows_none_for_all_fields() {
-        let serato_data = SeratoData::default();
-        let display_output = format!("{serato_data}");
-        assert!(
-            display_output.contains("None"),
-            "Display of empty SeratoData should contain 'None', got: {display_output}"
+    fn formats_color_and_bpm_lock() {
+        assert_eq!(plain_marker(&Markers::Color(Color::new([1, 2, 3]))), "Color: [1,2,3]");
+        assert_eq!(
+            plain_marker(&Markers::BpmLock(BpmLock { enabled: true })),
+            "BPM Lock: true"
         );
     }
 }
 
 #[cfg(test)]
-mod test_helper_functions {
+mod test_overview {
+    use cli_tools_common::utils::strip_ansi_codes;
+
     use super::*;
 
-    #[test]
-    fn formats_zero_milliseconds() {
-        assert_eq!(format_position_timestamp(0), "00:00.0");
+    /// Background palette index.
+    const BACKGROUND: u8 = 1;
+
+    /// A foreground palette index, RGB (153, 102, 51).
+    const FOREGROUND: u8 = 121;
+
+    /// Build a slice whose cells from `first_row` to `last_row` are foreground.
+    fn slice_with_rows(first_row: usize, last_row: usize) -> Slice {
+        std::array::from_fn(|row| {
+            if (first_row..=last_row).contains(&row) {
+                FOREGROUND
+            } else {
+                BACKGROUND
+            }
+        })
     }
 
     #[test]
-    fn formats_one_second() {
-        assert_eq!(format_position_timestamp(1000), "00:01.0");
+    fn draws_one_column_per_slice_when_wide_enough() {
+        let overview = Overview::from_slices(vec![slice_with_rows(0, 15), slice_with_rows(4, 11)]);
+        let waveform = strip_ansi_codes(&draw_overview(&overview, 80));
+        let rows: Vec<&str> = waveform.lines().collect();
+        assert_eq!(rows.len(), WAVEFORM_HEIGHT);
+        assert_eq!(rows, ["█ ", "█ ", "██", "██", "██", "██", "█ ", "█ "]);
     }
 
     #[test]
-    fn formats_one_minute() {
-        assert_eq!(format_position_timestamp(60000), "01:00.0");
+    fn uses_half_blocks_for_odd_rows() {
+        let overview = Overview::from_slices(vec![slice_with_rows(1, 2)]);
+        let rows: Vec<String> = strip_ansi_codes(&draw_overview(&overview, 80))
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(rows.first().map(String::as_str), Some("▄"));
+        assert_eq!(rows.get(1).map(String::as_str), Some("▀"));
+        assert!(rows.iter().skip(2).all(|row| row == " "));
     }
 
     #[test]
-    fn formats_one_minute_one_second_five_tenths() {
-        assert_eq!(format_position_timestamp(61500), "01:01.5");
+    fn combines_slices_into_narrower_width() {
+        let slices = (0..6).map(|index| slice_with_rows(index, index)).collect();
+        let waveform = strip_ansi_codes(&draw_overview(&Overview::from_slices(slices), 3));
+        let rows: Vec<&str> = waveform.lines().collect();
+        assert_eq!(&rows[..3], ["█  ", " █ ", "  █"]);
+        assert!(rows.iter().all(|row| row.chars().count() == 3));
     }
 
     #[test]
-    fn formats_two_minutes_five_seconds_three_tenths() {
-        assert_eq!(format_position_timestamp(125_300), "02:05.3");
+    fn ignores_reserved_and_black_cells() {
+        let mut slice = [0_u8; BAND_COUNT];
+        slice[0] = 255;
+        slice[1] = 216;
+        let waveform = strip_ansi_codes(&draw_overview(&Overview::from_slices(vec![slice]), 80));
+        assert!(waveform.lines().all(|row| row == " "));
     }
 
     #[test]
-    fn formats_large_value() {
-        // 10 minutes exactly
-        assert_eq!(format_position_timestamp(600_000), "10:00.0");
-    }
-
-    #[test]
-    fn formats_three_bytes() {
-        let result = format_as_byte_string(&[0x00, 0xff, 0xab]);
-        assert_eq!(result, "00 ff ab");
-    }
-
-    #[test]
-    fn formats_empty_slice() {
-        let result = format_as_byte_string(&[]);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn contains_hex_values_without_ascii() {
-        let data = [0x48, 0x65, 0x6c, 0x6c, 0x6f];
-        let result = hexdump(&data, false);
-        assert!(
-            result.contains("48"),
-            "Hexdump should contain hex value '48', got: {result}"
+    fn draws_nothing_without_width_or_slices() {
+        assert_eq!(
+            draw_overview(&Overview::from_slices(vec![slice_with_rows(0, 1)]), 0),
+            ""
         );
-        assert!(
-            result.contains("65"),
-            "Hexdump should contain hex value '65', got: {result}"
-        );
-        assert!(
-            result.contains("6c"),
-            "Hexdump should contain hex value '6c', got: {result}"
-        );
-        assert!(
-            result.contains("6f"),
-            "Hexdump should contain hex value '6f', got: {result}"
-        );
+        assert_eq!(draw_overview(&Overview::default(), 80), "");
     }
 
     #[test]
-    fn contains_ascii_delimiters_when_enabled() {
-        let data = [0x48, 0x65, 0x6c, 0x6c, 0x6f];
-        let result = hexdump(&data, true);
-        assert!(
-            result.contains('|'),
-            "Hexdump with ASCII should contain '|' delimiters, got: {result}"
-        );
-    }
-
-    #[test]
-    fn returns_empty_for_empty_slice() {
-        let result = hexdump(&[], false);
-        assert_eq!(result, "");
-
-        let result_ascii = hexdump(&[], true);
-        assert_eq!(result_ascii, "");
+    fn colours_columns_with_decoded_palette() {
+        let overview = Overview::from_slices(vec![slice_with_rows(0, 15)]);
+        let colours = column_colours(&overview, 0.0, 1.0, 1);
+        let colour = colours
+            .first()
+            .copied()
+            .flatten()
+            .expect("foreground column has a colour");
+        assert_eq!(colour_components(colour), [153, 102, 51]);
     }
 }

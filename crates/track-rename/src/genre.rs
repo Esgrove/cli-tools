@@ -1,3 +1,5 @@
+//! Genre normalization with lookup tables and regex rules.
+
 use std::collections::HashMap;
 use std::sync::LazyLock;
 

@@ -10,6 +10,7 @@
 /*.xlsx
 
 # Binaries
+/crateprint
 /dirmove
 /div
 /dots
@@ -20,6 +21,8 @@
 /rxrename
 /slb
 /thumbs
+/trackprint
+/trackrename
 /vconvert
 /visaparse
 /vres

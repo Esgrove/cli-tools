@@ -1,3 +1,8 @@
+//! SQLite state of processed tracks.
+//!
+//! Stores the modified time and the formatter version of each processed file,
+//! so the next run skips the files that have not changed since.
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,6 +63,33 @@ impl State {
     pub fn open_in_memory() -> Result<Self> {
         let connection = Connection::open_in_memory().context("Failed to open in-memory database")?;
         Self::initialize(connection, PathBuf::from(":memory:"))
+    }
+
+    /// Initialize connection pragmas and create the schema.
+    fn initialize(conn: Connection, db_path: PathBuf) -> Result<Self> {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
+            .context("Failed to set WAL journal mode")?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")
+            .context("Failed to set synchronous mode")?;
+        conn.execute_batch("PRAGMA cache_size = -2000;")
+            .context("Failed to set cache size")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("Failed to set busy timeout")?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tracks (
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                modified INTEGER NOT NULL,
+                version TEXT NOT NULL
+            );",
+        )
+        .context("Failed to initialize database schema")?;
+
+        Ok(Self {
+            connection: conn,
+            db_path,
+        })
     }
 
     /// Return the database file path.
@@ -245,33 +277,6 @@ impl State {
         };
 
         Ok(version_removed + fs_removed)
-    }
-
-    /// Initialize connection pragmas and create the schema.
-    fn initialize(conn: Connection, db_path: PathBuf) -> Result<Self> {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")
-            .context("Failed to set WAL journal mode")?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL;")
-            .context("Failed to set synchronous mode")?;
-        conn.execute_batch("PRAGMA cache_size = -2000;")
-            .context("Failed to set cache size")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .context("Failed to set busy timeout")?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tracks (
-                id INTEGER PRIMARY KEY,
-                path TEXT NOT NULL UNIQUE,
-                modified INTEGER NOT NULL,
-                version TEXT NOT NULL
-            );",
-        )
-        .context("Failed to initialize database schema")?;
-
-        Ok(Self {
-            connection: conn,
-            db_path,
-        })
     }
 
     /// Check whether a path already exists in the database.

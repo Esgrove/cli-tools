@@ -189,6 +189,23 @@ replace = [
 # Assume year is first in short dates (e.g., 24.12.31 instead of 31.12.24)
 # year_first = false
 
+[track_rename]
+# Track file names to skip, with or without the file extension but without a path
+# exclude = []
+
+# Convert files that cannot be read to AIFF with ffmpeg.
+# The typical issue is an old unsupported ID3 tag version, which the conversion fixes.
+# convert_failed = false
+
+# Collect and print genre statistics
+# genre_statistics = false
+
+# Log the files that could not be read to a file in the current directory
+# log_failures = false
+
+# Process all files instead of skipping the ones unchanged since the last run
+# no_state = false
+
 [video_convert]
 # Convert all known video file types (default is only .mp4 and .mkv)
 # convert_all_types = false

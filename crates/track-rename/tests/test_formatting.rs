@@ -2,15 +2,6 @@
 
 use track_rename::formatting;
 
-/// Input artist and title with the expected formatted results.
-#[derive(Debug, Ord, PartialOrd, Eq, PartialEq)]
-struct FormattingTestData {
-    artist: &'static str,
-    correct_artist: &'static str,
-    title: &'static str,
-    correct_title: &'static str,
-}
-
 static BALANCE_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
     FormattingTestData {
         artist: "Janet Jackson",
@@ -676,6 +667,15 @@ static FILE_FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         correct_title: "Real Rap B---- (Poppin It) (Clean Intro)",
     },
 ];
+
+/// Input artist and title with the expected formatted results.
+#[derive(Debug, Ord, PartialOrd, Eq, PartialEq)]
+struct FormattingTestData {
+    artist: &'static str,
+    correct_artist: &'static str,
+    title: &'static str,
+    correct_title: &'static str,
+}
 
 /// Format each test case and assert the result matches the expected artist and title.
 fn run_tag_formatting_tests(test_data: &[FormattingTestData]) {

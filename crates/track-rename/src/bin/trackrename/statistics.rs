@@ -1,3 +1,5 @@
+//! Counters of processed, changed, renamed, and failed tracks, printed at the end of a run.
+
 use std::fmt;
 
 use colored::Colorize;

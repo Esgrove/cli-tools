@@ -8,7 +8,28 @@ use clap_complete::Shell;
 use colored::Colorize;
 
 use track_rename::track::Track;
-use track_rename::{completion, serato, tags, utils};
+use track_rename::{serato, tags, utils};
+
+/// Command line arguments for trackprint.
+#[derive(Parser)]
+#[command(author, version = cli_tools_version::VERSION_INFO, about = "Print tag data", name = "trackprint")]
+struct Args {
+    /// Optional subcommand
+    #[command(subcommand)]
+    command: Option<TrackprintCommand>,
+
+    /// Optional input directories or audio files
+    #[arg(value_hint = clap::ValueHint::AnyPath)]
+    paths: Vec<PathBuf>,
+
+    /// Enable debug prints
+    #[arg(short, long)]
+    debug: bool,
+
+    /// Verbose output
+    #[arg(short, long)]
+    verbose: bool,
+}
 
 /// Subcommands for trackprint.
 #[derive(Subcommand)]
@@ -30,26 +51,7 @@ enum TrackprintCommand {
     },
 }
 
-/// Command line arguments for trackprint.
-#[derive(Parser)]
-#[command(author, version, about = "Print tag data", name = "trackprint")]
-struct Args {
-    #[command(subcommand)]
-    command: Option<TrackprintCommand>,
-
-    /// Optional input directories or audio files
-    #[arg(value_hint = clap::ValueHint::AnyPath)]
-    paths: Vec<PathBuf>,
-
-    /// Enable debug prints
-    #[arg(short, long)]
-    debug: bool,
-
-    /// Verbose output
-    #[arg(short, long)]
-    verbose: bool,
-}
-
+/// Parse the command line arguments and run the command.
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -59,7 +61,7 @@ fn main() -> Result<()> {
         verbose,
     }) = &args.command
     {
-        return completion::generate_shell_completion(
+        return cli_tools_common::generate_shell_completion(
             *shell,
             Args::command(),
             *install,

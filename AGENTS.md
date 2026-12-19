@@ -6,8 +6,8 @@ This is a Rust workspace containing multiple CLI utility tools.
 Each tool is its own crate under `crates/` with a package name prefixed by `cli-tools-`.
 The filefind file indexer is the exception,
 with its five `filefind-*` crates keeping their own names and binaries.
-Shared helpers live in the `cli-tools-common`, `cli-tools-db`, `cli-tools-media`, `cli-tools-version`,
-and `cli-tools-web` library crates.
+Shared helpers live in the `cli-tools-common`, `cli-tools-db`, `cli-tools-media`, `cli-tools-serato`,
+`cli-tools-version`, and `cli-tools-web` library crates.
 Tools with reusable logic expose it as a library from the same crate,
 so other projects can depend on just that crate and extend it.
 Such a crate puts the dependencies only its binary uses behind a default `cli` feature,
@@ -171,12 +171,15 @@ cargo bench --bench date
 cargo bench --bench dir_move
 cargo bench --bench dupe_find
 cargo bench --bench format
+cargo bench --bench formatting
 cargo bench --bench index_updates
+cargo bench --bench io
 cargo bench --bench lib
 cargo bench --bench locks
 cargo bench --bench resolution
 cargo bench --bench rsorder
 cargo bench --bench semantic_line_breaks
+cargo bench --bench serato
 cargo bench --bench simd
 cargo bench --bench statement_rows
 cargo bench --bench subtitle_matching
@@ -243,6 +246,10 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/rsorder/benches/rsorder.rs` - Checking every Rust source of this repository,
   and fixing a generated file with its items in reverse order
+- `crates/track-rename/benches/formatting.rs` - Artist, title, album, genre, and file name formatting
+- `crates/track-rename/benches/io.rs` - Tag reading and writing, audio file collection, the state database,
+  and reading and formatting a generated library
+- `crates/track-rename/benches/serato.rs` - Serato tag parsing and crate file encoding
 - `crates/slb/benches/semantic_line_breaks.rs` - Prose tokenizing, boundary detection, paragraph reflow,
   comment scanning, whole file checking and formatting, and checking every source of this repository
 - `crates/vconvert/benches/subtitle_matching.rs` - Movie subtitle scoring,
@@ -306,6 +313,12 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `video_info.rs` - Video metadata from ffprobe
     - `file_hash.rs` - File hashing
     - `scan_cache.rs` - `redb` cache for directory scan results, behind the `scan-cache` feature
+- `crates/serato/` → `cli-tools-serato` - Parsers for the Serato DJ tags stored as `GEOB` frames in audio files,
+  covering the analysis version, autotags, beatgrid, markers, and the waveform overview with its palette colours.
+  It prints nothing and works on raw frame bytes, so any tag library can feed it.
+  AudioBatch pins it by git revision, fuzzes it with the corpus shared with its C++ parser,
+  and keeps the C++ parser to the same bounds and frame selection rules,
+  so a change in behavior here needs the matching change in AudioBatch.
 - `crates/version/` → `cli-tools-version` - Build metadata of the binaries:
     - `build.rs` - Records the git commit and branch, the UTC build time, and the rustc version,
       rerunning only when the checked out commit changes. Values that cannot be read are empty strings.
@@ -342,6 +355,18 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `types.rs` - The destination directory information shared by scanning and matching
     - `utils.rs` - Name normalization and filtering
 - `crates/dots/` → `dots` - Rename files to use dot formatting. The library holds formatting and renaming.
+- `crates/track-rename/` → `cli-tools-track-rename` - Format the artist and title tags of MP3, AIFF, and FLAC files
+  and rename the files to match, with the `trackrename`, `trackprint`, and `crateprint` binaries.
+  The binaries hold the CLI arguments, the run config, the statistics,
+  and the `TrackRenamer` run in `src/bin/trackrename/`.
+  The library modules:
+    - `formatting.rs` - Artist, title, album, and file name normalization rules
+    - `genre.rs` - Genre normalization with lookup tables
+    - `tags.rs` - ID3 and FLAC tag reading, repair, and writing
+    - `track.rs` - The track of one audio file and its file operations
+    - `state.rs` - SQLite state of the processed files, so unchanged files are skipped on the next run
+    - `serato/` - Serato tag printing with the drawn waveform overview, and `.crate` file reading and writing
+    - `output.rs` and `utils.rs` - Rename diffs, divider lines, track collection, and file name parsing
 - `crates/dupefind/` → `dupefind` - Find duplicate files. The library holds grouping and content hashing,
   and re-exports the name normalization of `cli-tools-common`.
 - `crates/slb/` → `slb` - Check and format prose with semantic line breaks. The library modules:

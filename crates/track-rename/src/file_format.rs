@@ -1,3 +1,5 @@
+//! Supported audio file formats and their detection from file extensions.
+
 use std::fmt::Display;
 use std::str::FromStr;
 

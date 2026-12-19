@@ -35,6 +35,7 @@ fn sample_config_has_all_sections() {
     let expected_sections = [
         "dots",
         "flip_date",
+        "track_rename",
         "dirmove",
         "dupefind",
         "qtorrent",

@@ -1,3 +1,8 @@
+//! The trackrename run.
+//!
+//! `TrackRenamer` gathers the audio files, formats their tags and file names,
+//! asks before writing changes, renames the files, and collects duplicates into a Serato crate.
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::File;
@@ -6,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use cli_tools_common::{print_bold, print_error, print_green, print_yellow};
 use colored::{ColoredString, Colorize};
 use itertools::Itertools;
 use rayon::prelude::*;
@@ -25,34 +31,9 @@ use track_rename::tags;
 use track_rename::tags::FileTags;
 use track_rename::track::{DJ_MUSIC_PATH, Track};
 use track_rename::utils;
-use track_rename::{print_bold, print_error, print_green, print_yellow};
 
 /// Number of tracks whose tags are read in parallel before processing them in order.
 const PREFETCH_CHUNK_SIZE: usize = 128;
-
-/// File system status of a track.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum FileStatus {
-    /// Not checked yet.
-    #[default]
-    Unknown,
-    /// File no longer exists.
-    Missing,
-    /// File exists but is empty, for example a Dropbox online-only placeholder.
-    Empty,
-    /// File exists and has content.
-    Present,
-}
-
-/// Outcome of attempting to update a track's tags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TagWriteOutcome {
-    Unchanged,
-    Written,
-    Preview,
-    Declined,
-    Failed,
-}
 
 /// Audio track tag and filename formatting.
 #[derive(Debug, Default)]
@@ -86,31 +67,40 @@ struct Prefetch {
     file_tags: Option<FileTags>,
 }
 
-impl FileStatus {
-    /// Check whether the file exists and has content with a single metadata call.
-    fn check(path: &Path) -> Self {
-        match path.metadata() {
-            Err(_) => Self::Missing,
-            Ok(metadata) if metadata.len() == 0 => Self::Empty,
-            Ok(_) => Self::Present,
-        }
-    }
+/// File system status of a track.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum FileStatus {
+    /// Not checked yet.
+    #[default]
+    Unknown,
+    /// File no longer exists.
+    Missing,
+    /// File exists but is empty, for example a Dropbox online-only placeholder.
+    Empty,
+    /// File exists and has content.
+    Present,
 }
 
-impl TagWriteOutcome {
-    /// Whether filename processing may continue after handling tags.
-    const fn allows_rename(self) -> bool {
-        !matches!(self, Self::Declined | Self::Failed)
-    }
+/// Outcome of attempting to update a track's tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagWriteOutcome {
+    Unchanged,
+    Written,
+    Preview,
+    Declined,
+    Failed,
 }
 
 impl TrackRenamer {
     /// Create Renamer from command line arguments.
+    ///
+    /// # Errors
+    /// Returns an error if the input path cannot be resolved or the user config cannot be read.
     pub fn new(args: &RenamerArgs) -> Result<Self> {
         let root = utils::resolve_input_path(args.path.as_deref())?;
         Ok(Self {
             root,
-            config: Config::from_args(args),
+            config: Config::from_args(args)?,
             state: State::open()?,
             ..Default::default()
         })
@@ -127,13 +117,16 @@ impl TrackRenamer {
     }
 
     /// Gather and process supported audio files.
+    ///
+    /// # Errors
+    /// Returns an error if ffmpeg is missing for `--convert`, or gathering, processing, or updating the state fails.
     pub fn run(&mut self) -> Result<()> {
         if self.config.debug {
             println!("{}", self.config);
             println!("State: {}", self.state.len().unwrap_or(0));
         }
 
-        if self.config.convert_failed && !utils::ffmpeg_available() {
+        if self.config.convert_failed && !cli_tools_common::command_exists("ffmpeg") {
             anyhow::bail!("Convert failed specified but ffmpeg command was not found!")
         }
 
@@ -145,6 +138,9 @@ impl TrackRenamer {
     }
 
     /// Gather audio files recursively from the root path.
+    ///
+    /// # Errors
+    /// Returns an error if no supported audio files are found.
     pub fn gather_files(&mut self) -> Result<()> {
         let start_instant = Instant::now();
         let mut track_list: Vec<Track> = if self.root.is_file() {
@@ -187,6 +183,9 @@ impl TrackRenamer {
     }
 
     /// Format tags and rename files if needed.
+    ///
+    /// # Errors
+    /// Returns an error if processing a track fails, for example when renaming its file fails.
     pub fn process_tracks(&mut self) -> Result<()> {
         if self.config.verbose {
             if self.tracks_count == 0 {
@@ -849,6 +848,24 @@ impl TrackRenamer {
         }
 
         true
+    }
+}
+
+impl FileStatus {
+    /// Check whether the file exists and has content with a single metadata call.
+    fn check(path: &Path) -> Self {
+        match path.metadata() {
+            Err(_) => Self::Missing,
+            Ok(metadata) if metadata.len() == 0 => Self::Empty,
+            Ok(_) => Self::Present,
+        }
+    }
+}
+
+impl TagWriteOutcome {
+    /// Whether filename processing may continue after handling tags.
+    const fn allows_rename(self) -> bool {
+        !matches!(self, Self::Declined | Self::Failed)
     }
 }
 
