@@ -17,6 +17,7 @@ cli-tools-db = { path = "crates/db" }
 cli-tools-dots = { path = "crates/dots" }
 cli-tools-dupefind = { path = "crates/dupefind" }
 cli-tools-media = { path = "crates/media" }
+cli-tools-serato = { path = "crates/serato" }
 cli-tools-version = { path = "crates/version" }
 cli-tools-web = { path = "crates/web" }
 filefind-common = { path = "crates/filefind-common" }
@@ -25,7 +26,9 @@ filefind-web = { path = "crates/filefind-web" }
 anyhow = "1.0.105"
 askama = "0.16.1"
 axum = "0.8.9"
+base64 = "0.23.1"
 blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
+byteorder = "1.5.1"
 getrandom = "0.4.4"
 jiff = "1.1.1"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -74,6 +77,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.3"
 syn = { version = "3.0.10", default-features = false, features = ["clone-impls", "full", "parsing", "printing"] }
 tempfile = "3.27.0"
+thiserror = "2.0.21"
 titlecase = "3.6.0"
 tokio = "1.54.2"
 toml = "1.2.3"

@@ -1,3 +1,5 @@
 allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
+# Product names that are written in CamelCase in documentation.
+doc-valid-idents = ["..", "AudioBatch"]
