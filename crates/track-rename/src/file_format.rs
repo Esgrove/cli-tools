@@ -6,7 +6,7 @@ use std::str::FromStr;
 use anyhow::{Result, anyhow};
 
 /// Supported audio file formats.
-#[derive(Debug, Default, Clone, PartialEq, Ord, PartialOrd, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Ord, PartialOrd, Eq)]
 pub enum FileFormat {
     /// MPEG Layer III audio with ID3 metadata.
     #[default]
@@ -15,6 +15,8 @@ pub enum FileFormat {
     Aif,
     /// FLAC audio with Vorbis comments.
     Flac,
+    /// AAC or ALAC audio in an MP4 container with iTunes-style metadata.
+    M4a,
 }
 
 impl FromStr for FileFormat {
@@ -25,6 +27,7 @@ impl FromStr for FileFormat {
             "mp3" => Ok(Self::Mp3),
             "aif" | "aiff" => Ok(Self::Aif),
             "flac" => Ok(Self::Flac),
+            "m4a" => Ok(Self::M4a),
             _ => Err(anyhow!("Unsupported file format: {extension}")),
         }
     }
@@ -39,6 +42,7 @@ impl Display for FileFormat {
                 Self::Mp3 => "mp3",
                 Self::Aif => "aif",
                 Self::Flac => "flac",
+                Self::M4a => "m4a",
             }
         )
     }
@@ -63,6 +67,8 @@ mod test_file_format_parsing {
             ("flac", FileFormat::Flac),
             ("Flac", FileFormat::Flac),
             ("FLAC", FileFormat::Flac),
+            ("m4a", FileFormat::M4a),
+            ("M4A", FileFormat::M4a),
         ];
         for (extension, expected) in cases {
             let format = FileFormat::from_str(extension).expect("Extension should parse as a file format");
@@ -73,7 +79,7 @@ mod test_file_format_parsing {
     #[test]
     fn test_from_str_invalid_format() {
         assert!(FileFormat::from_str("wav").is_err());
-        assert!(FileFormat::from_str("m4a").is_err());
+        assert!(FileFormat::from_str("mp4").is_err());
         assert!(FileFormat::from_str("zip").is_err());
     }
 
@@ -82,5 +88,6 @@ mod test_file_format_parsing {
         assert_eq!(format!("{}", FileFormat::Mp3), "mp3");
         assert_eq!(format!("{}", FileFormat::Aif), "aif");
         assert_eq!(format!("{}", FileFormat::Flac), "flac");
+        assert_eq!(format!("{}", FileFormat::M4a), "m4a");
     }
 }

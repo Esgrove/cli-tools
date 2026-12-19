@@ -2,7 +2,9 @@
 
 Format the artist and title tags of audio files and rename the files to match.
 If tag data is missing, the artist and title come from the file name.
-MP3 and AIFF files use ID3 tags and FLAC files use Vorbis comments.
+MP3 and AIFF files use ID3 tags, FLAC files use Vorbis comments, and M4A files use iTunes-style MP4 tags.
+Tags are read and written with [lofty](https://github.com/Serial-ATA/lofty-rs),
+and [`docs/tags.md`](./docs/tags.md) describes how ID3 tags stay readable when lofty would reject or cut them short.
 
 The crate builds three binaries:
 
@@ -14,7 +16,7 @@ The crate builds three binaries:
 The Serato tag parsers come from the [`cli-tools-serato`](../serato) crate.
 The formatting rules are in [`src/formatting.rs`](./src/formatting.rs),
 and [`tests/test_formatting.rs`](./tests/test_formatting.rs) shows examples of them.
-[`docs/`](./docs) holds the notes on the Serato overview format and the planned move to lofty.
+[`docs/`](./docs) holds the notes on tag reading and writing and on the Serato overview format.
 
 ## User config
 

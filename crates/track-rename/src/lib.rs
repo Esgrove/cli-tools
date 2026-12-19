@@ -6,6 +6,10 @@ pub mod file_format;
 pub mod formatting;
 /// Genre normalization utilities and lookup tables.
 pub mod genre;
+/// Reading an `ID3v2` tag one frame at a time, so a malformed frame removes only itself.
+pub mod id3_frames;
+/// Placing an encoded `ID3v2` tag in an MP3 or AIFF file.
+pub mod id3_write;
 /// Rename diffs and divider lines printed to the terminal.
 pub mod output;
 /// Serato metadata parsing and crate file support.

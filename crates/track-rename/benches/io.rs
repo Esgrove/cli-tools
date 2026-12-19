@@ -62,7 +62,7 @@ fn benchmark_library() -> PathBuf {
 /// Benchmark reading tags from each supported file format.
 fn bench_read_tags(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("read_tags");
-    for extension in ["mp3", "aif", "flac"] {
+    for extension in ["mp3", "aif", "flac", "m4a"] {
         let path = fixtures_root().join(format!("extended_tags/Extended Tags - Song - 16-44.{extension}"));
         let track = Track::try_from_path(&path).expect("Failed to create track");
         group.bench_with_input(BenchmarkId::from_parameter(extension), &track, |bencher, track| {
@@ -79,7 +79,7 @@ fn bench_write_tags(criterion: &mut Criterion) {
 
     let mut group = criterion.benchmark_group("write_tags");
     group.sample_size(20);
-    for extension in ["mp3", "aif", "flac"] {
+    for extension in ["mp3", "aif", "flac", "m4a"] {
         let source = fixtures_root().join(format!("extended_tags/Extended Tags - Song - 16-44.{extension}"));
         let target = temp_directory.join(format!("Extended Tags - Song - 16-44.{extension}"));
         group.bench_function(extension, |bencher| {

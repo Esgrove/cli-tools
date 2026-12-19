@@ -1,275 +1,299 @@
-//! Regression tests for the id3 GEOB "delimiter not found" parsing bug.
+//! Tag write round trips with large binary frames, and the recovery of frames from tags lofty rejects.
 //!
-//! The id3 crate decodes frames sequentially and aborts on the first parse error,
-//! returning only the frames decoded so far as a partial tag. Serato GEOB frames
-//! can trigger a "delimiter not found" error in `string_delimited()`, which means
-//! any frames physically **after** them in the tag stream are silently lost.
-//!
-//! When `set_title` / `set_artist` etc. append new text frames, they end up after
-//! the existing GEOB/APIC frames and get dropped on the next read.
-//!
-//! The workaround is a two-phase write:
-//!   1. Write only text frames (strip GEOB/APIC first).
-//!   2. Re-read, append the saved binary frames, write again.
-//!
-//! This ensures text frames appear first in the stream so they are always decoded
-//! before any GEOB error.
+//! Serato keeps its data in `GEOB` frames, and many files carry large `APIC` cover art.
+//! Text frames written after these frames must survive the next read,
+//! and a malformed frame must only remove itself, not the frames around it.
 
-use id3::{Tag, TagLike, Version};
+use std::borrow::Cow;
+use std::path::Path;
 
-/// Path to an MP3 with Serato GEOB frames, with artist and album tags present,
-/// but no title tag. Generated from the `extended_tags` test file by removing TIT2.
-const TEST_FILE: &str = "tests/files/missing_title/Missing Title - Song - 16-44.mp3";
+use lofty::id3::v2::{BinaryFrame, Frame, FrameId, Id3v2Tag};
+use tempfile::TempPath;
+use track_rename::file_format::FileFormat;
+use track_rename::tags::{FileTags, write_tags};
+use track_rename::track::Track;
 
-/// Return true if the test fixture file is present.
-fn test_file_exists() -> bool {
-    std::path::Path::new(TEST_FILE).exists()
+/// MP3 with Serato `GEOB` frames and artist and album tags, but no title tag.
+const MISSING_TITLE_MP3: &str = "tests/files/missing_title/Missing Title - Song - 16-44.mp3";
+
+/// MP3 without any tags, whose audio the generated files reuse.
+const NO_TAGS_MP3: &str = "tests/files/no_tags/No Tags - Song - 16-44.mp3";
+
+/// `COMM` frame body with an unknown text encoding, which lofty rejects.
+const BROKEN_COMMENT: &[u8] = b"\x07engbroken\0comment";
+
+/// Copy a file to a unique temporary MP3 path.
+fn temp_copy(source: &Path) -> TempPath {
+    let path = tempfile::Builder::new()
+        .prefix("track-rename-roundtrip-")
+        .suffix(".mp3")
+        .tempfile()
+        .expect("Failed to create temp file")
+        .into_temp_path();
+    std::fs::copy(source, &path).expect("Failed to copy test file");
+    path
 }
 
-/// Copy the test fixture to a unique temporary file and return its path.
-fn make_temp_copy(suffix: &str) -> std::path::PathBuf {
-    let temp_path = std::env::temp_dir().join(format!("track_rename_test_{suffix}.mp3"));
-    std::fs::copy(TEST_FILE, &temp_path).expect("Failed to copy test file");
-    temp_path
+/// Write the given tag bytes in front of the untagged test audio, as a new temporary MP3.
+fn temp_mp3_with_tag(tag: &[u8]) -> TempPath {
+    let path = temp_copy(Path::new(NO_TAGS_MP3));
+    let mut bytes = tag.to_vec();
+    bytes.extend(std::fs::read(NO_TAGS_MP3).expect("Failed to read untagged audio"));
+    std::fs::write(&path, bytes).expect("Failed to write generated MP3");
+    path
 }
 
-/// Verify the test fixture: artist present, title missing.
-#[test]
-fn test_missing_title_tag_detected() {
-    assert!(test_file_exists(), "Test fixture not found: {TEST_FILE}");
-    let temp_path = make_temp_copy("missing_title");
-    let tag = Tag::read_from_path(&temp_path).expect("Failed to read tags");
-
-    assert_eq!(tag.artist(), Some("Missing Title"), "Artist tag should be present");
-    assert_eq!(tag.title(), None, "Title tag should be missing");
-    assert_eq!(tag.album(), Some("Missing Title"), "Album tag should match fixture");
-
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp file");
+/// Read the tags of the file at the given path through track-rename.
+fn read_tags(path: &Path) -> FileTags {
+    let track = Track::try_from_path(path).expect("Failed to create Track");
+    FileTags::read(&track, false).expect("Failed to read tags")
 }
 
-/// Verify that a naive read-modify-write round-trip preserves new text frames.
+/// Return the `ID3v2` frames with the given id, in tag order.
+fn frames_with_id(tags: &FileTags, id: &str) -> Vec<Frame<'static>> {
+    tags.get_id3()
+        .expect("Expected an ID3v2 tag")
+        .into_iter()
+        .filter(|frame| frame.id_str() == id)
+        .cloned()
+        .collect()
+}
+
+/// Return the bodies of the binary frames with the given id, in tag order.
 ///
-/// NOTE: The id3 "delimiter not found" bug only manifests with very large
-/// GEOB/APIC data (e.g. 24 KB Serato Offsets_ + 138 KB album art).  This
-/// small test fixture does NOT trigger it. The two-phase write workaround
-/// is still applied unconditionally as a safety net for files that do.
+/// Frame flags are left out, since the writer clears the ones whose contents lofty has already decoded.
+fn binary_bodies(tags: &FileTags, id: &str) -> Vec<Vec<u8>> {
+    frames_with_id(tags, id)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::Binary(binary) => Some(binary.data.into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Return the body of the undecoded binary frame with the given id, if the tag has one.
+fn undecoded_body(tags: &FileTags, id: &str) -> Option<Vec<u8>> {
+    frames_with_id(tags, id).into_iter().find_map(|frame| match frame {
+        Frame::Binary(binary) => Some(binary.data.into_owned()),
+        _ => None,
+    })
+}
+
+/// Write formatted artist and title tags to the file and return the track.
+fn write_artist_and_title(path: &Path, artist: &str, title: &str) -> Track {
+    let mut track = Track::try_from_path(path).expect("Failed to create Track");
+    let mut tags = FileTags::read(&track, false).expect("Failed to read tags");
+    track.tags.formatted_artist = artist.to_string();
+    track.tags.formatted_title = title.to_string();
+    track.tags.formatted_album = tags.album().map_or_default(Cow::into_owned);
+    track.tags.formatted_genre = tags.genre().map_or_default(Cow::into_owned);
+    write_tags(&track, &mut tags).expect("Failed to write tags");
+    track
+}
+
+/// Encode a value as a four-byte syncsafe integer.
+fn syncsafe(value: usize) -> [u8; 4] {
+    [21, 14, 7, 0].map(|shift| ((value >> shift) & 0x7f) as u8)
+}
+
+/// Encode one `ID3v2.3` frame with the given id and body.
+fn id3v23_frame(id: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut frame = id.to_vec();
+    frame.extend_from_slice(&u32::try_from(body.len()).expect("Frame fits in u32").to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Encode an `ID3v2.3` tag holding the given frames, followed by padding.
+fn id3v23_tag(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut body: Vec<u8> = frames.concat();
+    body.extend_from_slice(&[0; 64]);
+    let mut tag = b"ID3\x03\x00\x00".to_vec();
+    tag.extend_from_slice(&syncsafe(body.len()));
+    tag.extend(body);
+    tag
+}
+
+/// Encode an `ID3v2.3` Latin-1 text frame.
+fn text_frame(id: [u8; 4], text: &str) -> Vec<u8> {
+    let mut body = vec![0];
+    body.extend_from_slice(text.as_bytes());
+    id3v23_frame(id, &body)
+}
+
 #[test]
-fn test_write_roundtrip_with_geob() {
-    assert!(test_file_exists(), "Test fixture not found: {TEST_FILE}");
-    let temp_path = make_temp_copy("roundtrip_geob");
+fn reads_fixture_without_title() {
+    let path = temp_copy(Path::new(MISSING_TITLE_MP3));
+    let tags = read_tags(&path);
 
-    let mut tag = Tag::read_from_path(&temp_path).expect("Failed to read tags");
-    let has_geob = tag.frames().any(|frame| frame.id() == "GEOB");
-    assert!(has_geob, "Test file should contain GEOB (Serato) frames");
+    assert_eq!(tags.artist().as_deref(), Some("Missing Title"));
+    assert_eq!(tags.title(), None);
+    assert_eq!(tags.album().as_deref(), Some("Missing Title"));
+}
 
-    tag.set_title("Song (16-44)");
-    tag.set_album("Test Album");
-    tag.write_to_path(&temp_path, Version::Id3v24)
-        .expect("write_to_path should not return an error");
+#[test]
+fn title_written_after_serato_frames_survives_and_keeps_them() {
+    let path = temp_copy(Path::new(MISSING_TITLE_MP3));
+    let original = read_tags(&path);
+    let original_geob = binary_bodies(&original, "GEOB");
+    assert!(!original_geob.is_empty(), "Fixture should have Serato GEOB frames");
 
-    let reread_tag = Tag::read_from_path(&temp_path).expect("Failed to re-read tags");
-    assert_eq!(reread_tag.artist(), Some("Missing Title"));
-    assert_eq!(reread_tag.title(), Some("Song (16-44)"));
-    assert_eq!(reread_tag.album(), Some("Test Album"));
+    write_artist_and_title(&path, "Missing Title", "Song");
+
+    let written = read_tags(&path);
+    assert_eq!(written.artist().as_deref(), Some("Missing Title"));
+    assert_eq!(written.title().as_deref(), Some("Song"));
+    assert_eq!(written.album().as_deref(), Some("Missing Title"));
+    assert_eq!(binary_bodies(&written, "GEOB"), original_geob);
+    assert_eq!(written.version_label(), "ID3v2.4");
+}
+
+#[test]
+fn text_frames_survive_large_binary_frames() {
+    let path = temp_copy(Path::new(NO_TAGS_MP3));
+    let mut tag = Id3v2Tag::new();
+    let geob_data: Vec<u8> = (0..24 * 1024).map(|index| (index % 251) as u8).collect();
+    let mut geob = b"\0application/octet-stream\0\0Serato Offsets_\0".to_vec();
+    geob.extend(&geob_data);
+    tag.insert(Frame::Binary(BinaryFrame::new(
+        FrameId::Valid(Cow::Borrowed("GEOB")),
+        geob.clone(),
+    )));
+    let apic_data: Vec<u8> = (0..140 * 1024).map(|index| (index % 241) as u8).collect();
+    tag.insert(Frame::Binary(BinaryFrame::new(
+        FrameId::Valid(Cow::Borrowed("PRIV")),
+        [b"cover\0".as_slice(), &apic_data].concat(),
+    )));
+    FileTags::Id3(tag)
+        .save_to_path(&path, FileFormat::Mp3)
+        .expect("Failed to write large frames");
+
+    write_artist_and_title(&path, "Large Frames", "Song");
+
+    let written = read_tags(&path);
+    assert_eq!(written.artist().as_deref(), Some("Large Frames"));
+    assert_eq!(written.title().as_deref(), Some("Song"));
+    assert_eq!(frames_with_id(&written, "GEOB").len(), 1);
+    assert_eq!(frames_with_id(&written, "PRIV").len(), 1);
+}
+
+#[test]
+fn writing_twice_keeps_the_same_frames() {
+    let path = temp_copy(Path::new(MISSING_TITLE_MP3));
+    write_artist_and_title(&path, "Missing Title", "Song");
+    let first = std::fs::read(&path).expect("Failed to read written file");
+
+    write_artist_and_title(&path, "Missing Title", "Song");
+
+    assert_eq!(std::fs::read(&path).expect("Failed to read written file"), first);
+}
+
+#[test]
+fn reads_frames_around_a_rejected_frame() {
+    // A COMM frame with an unknown text encoding makes lofty reject the whole tag.
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        text_frame(*b"TPE1", "Recovered Artist"),
+        id3v23_frame(*b"COMM", BROKEN_COMMENT),
+        text_frame(*b"TIT2", "Recovered Title"),
+    ]));
+    let track = Track::try_from_path(&path).expect("Failed to create Track");
     assert!(
-        reread_tag.frames().any(|frame| frame.id() == "GEOB"),
-        "GEOB frames should be preserved"
+        FileTags::read_quiet(&track).is_none(),
+        "An unreadable frame should make the quiet read fall back to the reporting read"
     );
 
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp file");
+    let tags = FileTags::read(&track, false).expect("Frames should be recovered");
+
+    assert_eq!(tags.artist().as_deref(), Some("Recovered Artist"));
+    assert_eq!(tags.title().as_deref(), Some("Recovered Title"));
+    assert_eq!(undecoded_body(&tags, "COMM"), Some(BROKEN_COMMENT.to_vec()));
 }
 
-/// A fresh tag with only text frames (no GEOB) round-trips correctly.
 #[test]
-fn test_fresh_text_only_tag_write_roundtrips() {
-    assert!(test_file_exists(), "Test fixture not found: {TEST_FILE}");
-    let temp_path = make_temp_copy("fresh_text");
+fn reads_frames_after_a_url_frame_that_starts_with_a_null() {
+    // lofty stops reading the whole tag after a URL frame whose text ends before the frame does.
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        id3v23_frame(*b"WFED", b"\0www.example.com"),
+        text_frame(*b"TPE1", "Artist After"),
+        text_frame(*b"TIT2", "Title After"),
+    ]));
 
-    let mut tag = Tag::new();
-    tag.set_artist("Missing Title");
-    tag.set_title("Song (16-44)");
-    tag.set_album("Test Album");
-    tag.write_to_path(&temp_path, Version::Id3v24)
-        .expect("Failed to write tags");
+    let tags = read_tags(&path);
 
-    let reread_tag = Tag::read_from_path(&temp_path).expect("Failed to re-read tags");
-    assert_eq!(reread_tag.artist(), Some("Missing Title"));
-    assert_eq!(reread_tag.title(), Some("Song (16-44)"));
-    assert_eq!(reread_tag.album(), Some("Test Album"));
-
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp file");
+    assert_eq!(tags.artist().as_deref(), Some("Artist After"));
+    assert_eq!(tags.title().as_deref(), Some("Title After"));
 }
 
-/// The two-phase write workaround:
-///   Phase 1 — write text frames without GEOB/APIC.
-///   Phase 2 — re-read, append the binary frames, write again.
-///
-/// Text frames now appear first in the stream and survive even if a
-/// GEOB frame triggers a parse error on the next read.
 #[test]
-fn test_two_phase_write_preserves_text_and_binary_frames() {
-    assert!(test_file_exists(), "Test fixture not found: {TEST_FILE}");
-    let temp_path = make_temp_copy("two_phase");
+fn writing_keeps_unreadable_frames_unchanged() {
+    let release_date = b"\0www.example.com";
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        text_frame(*b"TPE1", "artist"),
+        id3v23_frame(*b"COMM", BROKEN_COMMENT),
+        id3v23_frame(*b"TDRL", release_date),
+    ]));
 
-    // Read original and separate binary frames.
-    let old_tag = Tag::read_from_path(&temp_path).expect("Failed to read tags");
-    let binary_frames: Vec<_> = old_tag
-        .frames()
-        .filter(|frame| frame.id() == "GEOB" || frame.id() == "APIC")
-        .cloned()
-        .collect();
-    let original_geob_count = binary_frames.iter().filter(|frame| frame.id() == "GEOB").count();
-    assert!(original_geob_count > 0, "Test file should have GEOB frames");
+    write_artist_and_title(&path, "Artist", "Title");
 
-    // Phase 1: write text frames only (no GEOB/APIC).
-    let mut text_tag = Tag::new();
-    for frame in old_tag.frames() {
-        if frame.id() != "GEOB" && frame.id() != "APIC" {
-            text_tag.add_frame(frame.clone());
-        }
-    }
-    text_tag.set_artist("Missing Title");
-    text_tag.set_title("Song (16-44)");
-    text_tag.set_album("Test Album");
-    text_tag
-        .write_to_path(&temp_path, Version::Id3v24)
-        .expect("Phase 1 write failed");
-
-    // Verify text frames survived phase 1.
-    let check = Tag::read_from_path(&temp_path).expect("Failed to re-read after phase 1");
-    assert_eq!(check.artist(), Some("Missing Title"));
-    assert_eq!(check.title(), Some("Song (16-44)"));
-    assert_eq!(check.album(), Some("Test Album"));
-
-    // Phase 2: re-read, add binary frames back, write again.
-    let mut full_tag = Tag::read_from_path(&temp_path).expect("Failed to re-read for phase 2");
-    for frame in &binary_frames {
-        full_tag.add_frame(frame.clone());
-    }
-    full_tag
-        .write_to_path(&temp_path, Version::Id3v24)
-        .expect("Phase 2 write failed");
-
-    // Verify text frames AND binary frames are present.
-    let final_tag = Tag::read_from_path(&temp_path).expect("Failed to read final tags");
-    assert_eq!(final_tag.artist(), Some("Missing Title"));
-    assert_eq!(final_tag.title(), Some("Song (16-44)"));
-    assert_eq!(final_tag.album(), Some("Test Album"));
-
-    let final_geob_count = final_tag.frames().filter(|frame| frame.id() == "GEOB").count();
-    assert_eq!(
-        original_geob_count, final_geob_count,
-        "Serato GEOB frames should be preserved after two-phase write"
-    );
-
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp file");
+    let tags = FileTags::read(&Track::try_from_path(&path).expect("Failed to create Track"), false)
+        .expect("The written tag should read");
+    assert_eq!(tags.artist().as_deref(), Some("Artist"));
+    assert_eq!(tags.title().as_deref(), Some("Title"));
+    assert_eq!(undecoded_body(&tags, "COMM"), Some(BROKEN_COMMENT.to_vec()));
+    assert_eq!(undecoded_body(&tags, "TDRL"), Some(release_date.to_vec()));
 }
 
-/// Running the two-phase write a second time should be a no-op: all tags
-/// are already present and in the right order, so nothing is lost.
 #[test]
-fn test_two_phase_write_is_idempotent() {
-    assert!(test_file_exists(), "Test fixture not found: {TEST_FILE}");
-    let temp_path = make_temp_copy("idempotent");
-
-    // --- first pass (simulates initial fix) ---
-    let old_tag = Tag::read_from_path(&temp_path).expect("Failed to read tags");
-    let binary_frames: Vec<_> = old_tag
-        .frames()
-        .filter(|frame| frame.id() == "GEOB" || frame.id() == "APIC")
-        .cloned()
-        .collect();
-
-    let mut text_tag = Tag::new();
-    for frame in old_tag.frames() {
-        if frame.id() != "GEOB" && frame.id() != "APIC" {
-            text_tag.add_frame(frame.clone());
-        }
+fn leaves_out_unreadable_compressed_frames() {
+    // A compressed frame without its data length indicator cannot be decoded or kept as is.
+    let mut compressed = id3v23_frame(*b"TIT1", b"\0group");
+    if let Some(format_flags) = compressed.get_mut(9) {
+        *format_flags = 0x80;
     }
-    text_tag.set_artist("Missing Title");
-    text_tag.set_title("Song (16-44)");
-    text_tag.set_album("Test Album");
-    text_tag
-        .write_to_path(&temp_path, Version::Id3v24)
-        .expect("First pass phase 1 write failed");
+    let path = temp_mp3_with_tag(&id3v23_tag(&[compressed, text_frame(*b"TPE1", "Artist")]));
 
-    let mut full_tag = Tag::read_from_path(&temp_path).expect("Failed to re-read after first pass phase 1");
-    for frame in &binary_frames {
-        full_tag.add_frame(frame.clone());
-    }
-    full_tag
-        .write_to_path(&temp_path, Version::Id3v24)
-        .expect("First pass phase 2 write failed");
+    let tags = read_tags(&path);
 
-    // --- second pass (simulates running the tool again) ---
-    let second_pass_tag = Tag::read_from_path(&temp_path).expect("Failed to read tags on second pass");
-
-    assert_eq!(
-        second_pass_tag.artist(),
-        Some("Missing Title"),
-        "Artist should be present on second pass"
-    );
-    assert_eq!(
-        second_pass_tag.title(),
-        Some("Song (16-44)"),
-        "Title should be present on second pass — must not be flagged as missing again"
-    );
-    assert_eq!(
-        second_pass_tag.album(),
-        Some("Test Album"),
-        "Album should be present on second pass"
-    );
-
-    let has_geob = second_pass_tag.frames().any(|frame| frame.id() == "GEOB");
-    assert!(has_geob, "Serato GEOB frames should still be present on second pass");
-
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp file");
+    assert_eq!(tags.artist().as_deref(), Some("Artist"));
+    assert_eq!(frames_with_id(&tags, "TIT1"), [] as [lofty::id3::v2::Frame<'_>; 0]);
 }
 
-/// Stripping binary frames from the in-memory tag, writing, re-reading
-/// and re-adding them also preserves everything.
 #[test]
-fn test_strip_and_restore_binary_frames() {
-    assert!(test_file_exists(), "Test fixture not found: {TEST_FILE}");
-    let temp_path = make_temp_copy("strip_restore");
+fn reads_ufid_and_priv_frames_without_owner_terminator() {
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        id3v23_frame(*b"UFID", b"beatport-track-id"),
+        id3v23_frame(*b"PRIV", b"private-data"),
+        text_frame(*b"TALB", "Album After"),
+        text_frame(*b"TPE1", "Artist"),
+    ]));
+    let track = Track::try_from_path(&path).expect("Failed to create Track");
 
-    let old_tag = Tag::read_from_path(&temp_path).expect("Failed to read tags");
-    let binary_frames: Vec<_> = old_tag
-        .frames()
-        .filter(|frame| frame.id() == "GEOB" || frame.id() == "APIC")
-        .cloned()
-        .collect();
+    let tags = FileTags::read_quiet(&track).expect("Unterminated owners should not fail the tag");
 
-    // Strip GEOB/APIC from the tag in memory, set new fields, write.
-    let mut tag = Tag::read_from_path(&temp_path).expect("Failed to read tags");
-    tag.remove("GEOB");
-    tag.remove("APIC");
-    tag.set_title("Song (16-44)");
-    tag.set_album("Test Album");
-    tag.write_to_path(&temp_path, Version::Id3v24)
-        .expect("Text-only write failed");
+    assert_eq!(tags.album().as_deref(), Some("Album After"));
+    assert_eq!(tags.artist().as_deref(), Some("Artist"));
+}
 
-    let check = Tag::read_from_path(&temp_path).expect("Failed to re-read");
-    assert_eq!(check.artist(), Some("Missing Title"));
-    assert_eq!(check.title(), Some("Song (16-44)"));
-    assert_eq!(check.album(), Some("Test Album"));
+#[test]
+fn reads_numeric_genre_and_id3v22_tags() {
+    let genre_path = temp_mp3_with_tag(&id3v23_tag(&[
+        text_frame(*b"TPE1", "Artist"),
+        text_frame(*b"TCON", "(31)"),
+    ]));
+    assert_eq!(read_tags(&genre_path).genre().as_deref(), Some("Trance"));
 
-    // Re-add binary frames.
-    let mut tag = Tag::read_from_path(&temp_path).expect("Failed to re-read for binary add");
-    for frame in &binary_frames {
-        tag.add_frame(frame.clone());
-    }
-    tag.write_to_path(&temp_path, Version::Id3v24)
-        .expect("Binary frame write failed");
-
-    let final_tag = Tag::read_from_path(&temp_path).expect("Failed to read final tags");
-    assert_eq!(final_tag.artist(), Some("Missing Title"));
-    assert_eq!(final_tag.title(), Some("Song (16-44)"));
-    assert_eq!(final_tag.album(), Some("Test Album"));
-    assert!(
-        final_tag.frames().any(|frame| frame.id() == "GEOB"),
-        "GEOB frames should be restored"
-    );
-
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp file");
+    let mut frame = b"TP1".to_vec();
+    frame.extend_from_slice(&[0, 0, 7, 0]);
+    frame.extend_from_slice(b"Artist");
+    let mut body = frame;
+    body.extend_from_slice(&[0; 16]);
+    let mut tag = b"ID3\x02\x00\x00".to_vec();
+    tag.extend_from_slice(&syncsafe(body.len()));
+    tag.extend(body);
+    let v22_path = temp_mp3_with_tag(&tag);
+    let tags = read_tags(&v22_path);
+    assert_eq!(tags.artist().as_deref(), Some("Artist"));
+    assert_eq!(tags.version_label(), "ID3v2.2");
 }

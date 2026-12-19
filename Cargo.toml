@@ -48,13 +48,11 @@ futures = "0.3.34"
 git2 = { version = "0.21.0", features = ["ssh", "https"] }
 gtk = "0.19.0"
 http-body-util = "0.1.5"
-# The fork reports structured frame errors, which track-rename uses to detect malformed UFID and PRIV frames.
-id3 = { git = "https://github.com/Esgrove/rust-id3/" }
 ignore = "0.4.35"
 indicatif = "0.18.6"
 itertools = "0.16.0"
 libc = "0.2"
-metaflac = "0.2.8"
+lofty = "0.26.0"
 notify = "9.0.0"
 num_cpus = "1.17.0"
 objc2 = "0.6.5"

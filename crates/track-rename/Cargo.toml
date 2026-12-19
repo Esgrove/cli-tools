@@ -51,9 +51,8 @@ colored = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
-id3 = { workspace = true }
 itertools = { workspace = true }
-metaflac = { workspace = true }
+lofty = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
 rusqlite = { workspace = true }

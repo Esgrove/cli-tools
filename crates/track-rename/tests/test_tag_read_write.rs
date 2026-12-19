@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use track_rename::tags::{FileTags, write_tags};
+use track_rename::tags::{FileTags, tag_lines, write_tags};
 use track_rename::track::Track;
 
 /// A test fixture file identified by directory, base name and extension.
@@ -38,8 +38,8 @@ fn make_temp_fixture_copy(case: &FixtureCase) -> PathBuf {
 /// Count GEOB and APIC frames for ID3-backed tags.
 fn count_binary_frames(file_tags: &FileTags) -> usize {
     file_tags.get_id3().map_or(0, |tag| {
-        tag.frames()
-            .filter(|frame| frame.id() == "GEOB" || frame.id() == "APIC")
+        tag.into_iter()
+            .filter(|frame| matches!(frame.id_str(), "GEOB" | "APIC"))
             .count()
     })
 }
@@ -59,10 +59,15 @@ fn assert_tags_match_fixture(
     let track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
     let tag = track.read_tags(false).expect("Failed to read fixture tags");
 
-    assert_eq!(tag.artist(), artist, "Artist mismatch for {}", source.display());
-    assert_eq!(tag.title(), title, "Title mismatch for {}", source.display());
-    assert_eq!(tag.album(), album, "Album mismatch for {}", source.display());
-    assert_eq!(tag.genre(), genre, "Genre mismatch for {}", source.display());
+    assert_eq!(
+        tag.artist().as_deref(),
+        artist,
+        "Artist mismatch for {}",
+        source.display()
+    );
+    assert_eq!(tag.title().as_deref(), title, "Title mismatch for {}", source.display());
+    assert_eq!(tag.album().as_deref(), album, "Album mismatch for {}", source.display());
+    assert_eq!(tag.genre().as_deref(), genre, "Genre mismatch for {}", source.display());
 
     drop(tag);
     drop(track);
@@ -96,25 +101,25 @@ fn assert_roundtrip_for_fixture(case: &FixtureCase) {
     let reread_tags = reread_track.read_tags(false).expect("Failed to re-read updated tags");
 
     assert_eq!(
-        reread_tags.artist(),
+        reread_tags.artist().as_deref(),
         Some(artist.as_str()),
         "Artist mismatch for {}",
         source.display()
     );
     assert_eq!(
-        reread_tags.title(),
+        reread_tags.title().as_deref(),
         Some(title.as_str()),
         "Title mismatch for {}",
         source.display()
     );
     assert_eq!(
-        reread_tags.album(),
+        reread_tags.album().as_deref(),
         Some(album.as_str()),
         "Album mismatch for {}",
         source.display()
     );
     assert_eq!(
-        reread_tags.genre(),
+        reread_tags.genre().as_deref(),
         Some(genre.as_str()),
         "Genre mismatch for {}",
         source.display()
@@ -151,6 +156,11 @@ fn test_missing_title_is_read_from_each_format() {
             base_name: "Missing Title - Song - 16-44",
             extension: "flac",
         },
+        FixtureCase {
+            fixture_directory: "missing_title",
+            base_name: "Missing Title - Song - 16-44",
+            extension: "m4a",
+        },
     ] {
         assert_tags_match_fixture(
             &case,
@@ -180,6 +190,11 @@ fn test_basic_tags_are_read_from_each_format() {
             base_name: "Basic Tags - Song - 16-44",
             extension: "flac",
         },
+        FixtureCase {
+            fixture_directory: "basic_tags",
+            base_name: "Basic Tags - Song - 16-44",
+            extension: "m4a",
+        },
     ] {
         assert_tags_match_fixture(&case, Some("Basic Tags"), Some("Song - 16-44"), None, None);
     }
@@ -202,6 +217,11 @@ fn test_extended_tags_are_read_from_each_format() {
             fixture_directory: "extended_tags",
             base_name: "Extended Tags - Song - 16-44",
             extension: "flac",
+        },
+        FixtureCase {
+            fixture_directory: "extended_tags",
+            base_name: "Extended Tags - Song - 16-44",
+            extension: "m4a",
         },
     ] {
         assert_tags_match_fixture(
@@ -231,6 +251,11 @@ fn test_no_tags_are_read_from_each_format() {
             fixture_directory: "no_tags",
             base_name: "No Tags - Song - 16-44",
             extension: "flac",
+        },
+        FixtureCase {
+            fixture_directory: "no_tags",
+            base_name: "No Tags - Song - 16-44",
+            extension: "m4a",
         },
     ] {
         assert_tags_match_fixture(&case, None, None, None, None);
@@ -304,4 +329,61 @@ fn test_flac_roundtrip_writes_all_tag_fields_for_all_fixture_sets() {
     ] {
         assert_roundtrip_for_fixture(&case);
     }
+}
+
+#[test]
+fn test_m4a_roundtrip_writes_all_tag_fields_for_all_fixture_sets() {
+    for case in [
+        FixtureCase {
+            fixture_directory: "no_tags",
+            base_name: "No Tags - Song - 16-44",
+            extension: "m4a",
+        },
+        FixtureCase {
+            fixture_directory: "basic_tags",
+            base_name: "Basic Tags - Song - 16-44",
+            extension: "m4a",
+        },
+        FixtureCase {
+            fixture_directory: "extended_tags",
+            base_name: "Extended Tags - Song - 16-44",
+            extension: "m4a",
+        },
+    ] {
+        assert_roundtrip_for_fixture(&case);
+    }
+}
+
+#[test]
+fn test_m4a_write_keeps_other_atoms() {
+    let case = FixtureCase {
+        fixture_directory: "extended_tags",
+        base_name: "Extended Tags - Song - 16-44",
+        extension: "m4a",
+    };
+    let temp_path = make_temp_fixture_copy(&case);
+    let mut track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
+    let mut file_tags = track.read_tags(false).expect("Failed to read fixture tags");
+    let other_lines = |tags: &FileTags| {
+        tag_lines(tags)
+            .into_iter()
+            .filter(|line| !["©ART", "©nam", "©alb", "©gen"].iter().any(|key| line.starts_with(key)))
+            .collect::<Vec<_>>()
+    };
+    let original = other_lines(&file_tags);
+    assert!(original.iter().any(|line| line == "©wrt: Esgrove"));
+
+    track.tags.formatted_artist = String::from("New Artist");
+    track.tags.formatted_title = String::from("New Title");
+    write_tags(&track, &mut file_tags).expect("Failed to write updated tags");
+
+    let reread = Track::try_from_path(&temp_path)
+        .expect("Failed to recreate Track")
+        .read_tags(false)
+        .expect("Failed to re-read updated tags");
+    assert_eq!(reread.artist().as_deref(), Some("New Artist"));
+    assert_eq!(reread.title().as_deref(), Some("New Title"));
+    assert_eq!(reread.version_label(), "MP4/iTunes");
+    assert_eq!(other_lines(&reread), original);
+    std::fs::remove_file(&temp_path).expect("Failed to remove temp fixture file");
 }

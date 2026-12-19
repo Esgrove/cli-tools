@@ -1,7 +1,8 @@
 //! Serato metadata of audio tracks: tag printing and crate files.
 //!
 //! The tag parsers live in `cli-tools-serato`, which this module re-exports.
-//! This module reads the Serato `GEOB` frames from an ID3 tag,
+//! This module reads the Serato data from the `GEOB` frames of an `ID3v2` tag
+//! and from the native `SERATO_*` Vorbis comments of a FLAC file,
 //! and renders the parsed data for the terminal with colors and a drawn waveform overview.
 //! `serato_crate` reads and writes Serato `.crate` files.
 
@@ -13,7 +14,9 @@ use std::fmt::Write as _;
 use cli_tools_common::print_error;
 use colored::{ColoredString, Colorize};
 use crossterm::terminal;
-use id3::Tag;
+use lofty::config::ParsingMode;
+use lofty::id3::v2::{Frame, GeneralEncapsulatedObject, Id3v2Tag};
+use lofty::ogg::tag::VorbisComments;
 
 pub use cli_tools_serato::colouring::{OverviewColour, column_colours};
 pub use cli_tools_serato::{
@@ -22,6 +25,7 @@ pub use cli_tools_serato::{
 };
 
 pub use crate::serato::serato_crate::SeratoCrate;
+use crate::tags::FileTags;
 
 /// Number of rows in the rendered terminal waveform, each showing two raster cells.
 const WAVEFORM_HEIGHT: usize = BAND_COUNT / 2;
@@ -35,22 +39,28 @@ const FIRST_FOREGROUND_INDEX: u8 = 2;
 /// Highest palette index drawn as foreground. The indices above the 6x6x6 color cube are unverified.
 const LAST_FOREGROUND_INDEX: u8 = 215;
 
-/// Parse the Serato tags among the `GEOB` frames of an ID3 tag.
+/// Parse the Serato data of a file's tags.
 ///
-/// Returns `None` when the tag has no Serato frames.
+/// MP3 and AIFF files keep it in `GEOB` frames, and FLAC files in native `SERATO_*` Vorbis comments.
+/// Returns `None` when the tags have no Serato data, which is always the case for M4A files.
 #[must_use]
-pub fn parse_serato_data(file_tags: &Tag) -> Option<SeratoData> {
-    SeratoData::parse(file_tags.encapsulated_objects().map(|object| {
-        let description: &str = &object.description;
-        let data: &[u8] = &object.data;
-        (description, data)
-    }))
+pub fn parse_serato_data(file_tags: &FileTags) -> Option<SeratoData> {
+    let objects = match file_tags {
+        FileTags::Id3(tag) => geob_objects(tag),
+        FileTags::Vorbis(comments) => native_objects(comments),
+        FileTags::Mp4(_) => return None,
+    };
+    SeratoData::parse(
+        objects
+            .iter()
+            .map(|(description, data)| (description.as_str(), data.as_slice())),
+    )
 }
 
 /// Parse and print Serato tag data if any is present.
 ///
 /// Tags that could not be parsed are printed as errors after the parsed data.
-pub fn print_serato_tags(file_tags: &Tag) {
+pub fn print_serato_tags(file_tags: &FileTags) {
     if let Some(serato_data) = parse_serato_data(file_tags) {
         let terminal_width = terminal::size().map_or(DEFAULT_TERMINAL_WIDTH, |(width, _)| width);
         print!("{}", format_serato_data(&serato_data, terminal_width));
@@ -148,6 +158,40 @@ pub fn draw_overview(overview: &Overview, maximum_width: usize) -> String {
     waveform
 }
 
+/// Decode the description and payload of every `GEOB` frame of an `ID3v2` tag, in tag order.
+///
+/// A frame whose object fields are malformed is skipped, so it cannot hide the other frames.
+fn geob_objects(tag: &Id3v2Tag) -> Vec<(String, Vec<u8>)> {
+    tag.into_iter()
+        .filter_map(|frame| {
+            let Frame::Binary(binary) = frame else {
+                return None;
+            };
+            if frame.id_str() != "GEOB" {
+                return None;
+            }
+            let object = GeneralEncapsulatedObject::parse(&binary.data, ParsingMode::Strict, frame.flags()).ok()?;
+            Some((object.descriptor.unwrap_or_default(), object.data))
+        })
+        .collect()
+}
+
+/// Decode the native `SERATO_*` Vorbis comments of a FLAC file into frame descriptions and payloads.
+///
+/// A value that is not a valid wrapper is passed on empty, so its tag reads as invalid rather than absent.
+fn native_objects(comments: &VorbisComments) -> Vec<(String, Vec<u8>)> {
+    comments
+        .items()
+        .filter_map(|(key, value)| {
+            let description = cli_tools_serato::native::native_field_description(key)?;
+            Some((
+                String::from(description),
+                cli_tools_serato::native::decode_native_value(value, description).unwrap_or_default(),
+            ))
+        })
+        .collect()
+}
+
 /// Format a cue point with its name in the cue color.
 fn format_cue(cue: &Cue) -> String {
     let name = if cue.name.is_empty() {
@@ -226,10 +270,16 @@ mod test_serato_data {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/extended_tags/Extended Tags - Song - 16-44.mp3")
     }
 
+    /// Read the tags of a test file.
+    fn read_file_tags(path: &Path) -> FileTags {
+        let track = crate::track::Track::try_from_path(path).expect("Failed to create Track from test file");
+        FileTags::read_quiet(&track).expect("Failed to read tags from test file")
+    }
+
     /// Read the Serato data of the extended tags MP3 test file.
     fn extended_tags_serato_data() -> SeratoData {
-        let tag = Tag::read_from_path(extended_tags_mp3_path()).expect("Failed to read ID3 tags from test file");
-        parse_serato_data(&tag).expect("SeratoData should be present in test file")
+        parse_serato_data(&read_file_tags(&extended_tags_mp3_path()))
+            .expect("SeratoData should be present in test file")
     }
 
     #[test]
@@ -248,8 +298,7 @@ mod test_serato_data {
     fn returns_none_for_file_without_serato_data() {
         let test_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/basic_tags/Basic Tags - Song - 16-44.mp3");
-        let tag = Tag::read_from_path(&test_path).expect("Failed to read ID3 tags from test file");
-        assert!(parse_serato_data(&tag).is_none());
+        assert!(parse_serato_data(&read_file_tags(&test_path)).is_none());
     }
 
     #[test]

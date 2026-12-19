@@ -26,7 +26,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub static DJ_MUSIC_PATH: LazyLock<PathBuf> = LazyLock::new(|| ["Dropbox", "DJ MUSIC"].iter().collect());
 
 // Other audio file extensions that should trigger a warning message,
-const OTHER_FILE_EXTENSIONS: [&str; 2] = ["wav", "m4a"];
+const OTHER_FILE_EXTENSIONS: [&str; 1] = ["wav"];
 
 /// Represents one audio file.
 #[derive(Debug, Default, Clone)]
@@ -253,7 +253,7 @@ impl Track {
             name,
             extension: self.format.to_string(),
             directory: self.directory.clone(),
-            format: self.format.clone(),
+            format: self.format,
             root: self.root.clone(),
             path,
             metadata,

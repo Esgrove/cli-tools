@@ -353,8 +353,8 @@ mod test_file_operations {
         let tracks = collect_tracks(&root);
         assert_eq!(
             tracks.len(),
-            12,
-            "Expected mp3, aif and flac files in four fixture directories"
+            16,
+            "Expected mp3, aif, flac and m4a files in four fixture directories"
         );
         assert!(
             tracks

@@ -87,9 +87,7 @@ fn main() -> Result<()> {
                 println!("{}", "Empty tags".yellow());
             } else {
                 tags::print_tag_data(&file_tags);
-                if let Some(id3_tag) = file_tags.get_id3() {
-                    serato::print_serato_tags(id3_tag);
-                }
+                serato::print_serato_tags(&file_tags);
             }
         }
     }

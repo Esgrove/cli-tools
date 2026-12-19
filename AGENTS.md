@@ -355,14 +355,16 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `types.rs` - The destination directory information shared by scanning and matching
     - `utils.rs` - Name normalization and filtering
 - `crates/dots/` → `dots` - Rename files to use dot formatting. The library holds formatting and renaming.
-- `crates/track-rename/` → `cli-tools-track-rename` - Format the artist and title tags of MP3, AIFF, and FLAC files
+- `crates/track-rename/` → `cli-tools-track-rename` - Format the artist and title tags of MP3, AIFF, FLAC, and M4A files
   and rename the files to match, with the `trackrename`, `trackprint`, and `crateprint` binaries.
   The binaries hold the CLI arguments, the run config, the statistics,
   and the `TrackRenamer` run in `src/bin/trackrename/`.
   The library modules:
     - `formatting.rs` - Artist, title, album, and file name normalization rules
     - `genre.rs` - Genre normalization with lookup tables
-    - `tags.rs` - ID3 and FLAC tag reading, repair, and writing
+    - `tags.rs` - ID3, Vorbis comment, and MP4 tag reading and writing through lofty
+    - `id3_frames.rs` - Reading an `ID3v2` tag one frame at a time, so a malformed frame affects only itself
+    - `id3_write.rs` - Placing an encoded `ID3v2` tag in an MP3 or AIFF file without lofty's file writers
     - `track.rs` - The track of one audio file and its file operations
     - `state.rs` - SQLite state of the processed files, so unchanged files are skipped on the next run
     - `serato/` - Serato tag printing with the drawn waveform overview, and `.crate` file reading and writing
