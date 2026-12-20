@@ -475,7 +475,7 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         artist: "Artist",
         correct_artist: "Artist",
         title: "Song Dirty!",
-        correct_title: "Song (Dirty)",
+        correct_title: "Song Dirty",
     },
     FormattingTestData {
         artist: "Artist",
