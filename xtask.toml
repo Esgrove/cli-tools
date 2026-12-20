@@ -129,13 +129,13 @@ commands = [
 ]
 
 # The shared Bun web workspace (cli-tools-web, visaparse, and filefind-web)
-# formats with bun fmt and lints with the oxlint locked in crates/web/bun.lock,
-# which the verify script installs first.
+# formats with bun fmt and lints with bun lint, which need Bun 1.5.0 or newer.
+# The verify script checks the Bun version and installs the dependencies locked in crates/web/bun.lock first.
 [tasks.web-checks]
 label = "Web formatting, lints, types, and tests"
 when = "!no-lint"
 priority = 1
-skip_if_missing = { name = "bun", hint = "Install it from https://bun.sh to check the workspace web assets" }
+skip_if_missing = { name = "bun", hint = "Install Bun 1.5.0 or newer from https://bun.sh to check the workspace web assets" }
 command = ["bun", "run", "--cwd", "crates/web", "verify"]
 
 # The fuzz crate is its own workspace with its own target directory, so it runs next to the cargo tasks.

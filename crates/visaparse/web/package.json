@@ -11,9 +11,9 @@
     "build": "bun run scripts/build.ts",
     "dev": "bun run scripts/build.ts --watch",
     "typecheck": "bun check",
-    "lint": "bun --bun oxlint --config ../../web/.oxlintrc.json src tests scripts",
-    "format": "bun fmt --cwd ../../web ../visaparse/web/src ../visaparse/web/tests ../visaparse/web/scripts",
-    "format:check": "bun fmt --cwd ../../web --check ../visaparse/web/src ../visaparse/web/tests ../visaparse/web/scripts",
+    "lint": "bun lint --no-script --cwd ../../web ../visaparse/web/src ../visaparse/web/tests ../visaparse/web/scripts",
+    "format": "bun fmt --no-script --cwd ../../web ../visaparse/web/src ../visaparse/web/tests ../visaparse/web/scripts",
+    "format:check": "bun fmt --no-script --cwd ../../web --check ../visaparse/web/src ../visaparse/web/tests ../visaparse/web/scripts",
     "test": "bun test tests/*.test.ts",
     "verify": "bun run format:check && bun run lint && bun run typecheck && bun test tests/*.test.ts"
   }

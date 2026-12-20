@@ -120,17 +120,17 @@ repos:
         language: system
         priority: 1
 
-      # After bun fmt, so oxlint inspects the formatted TypeScript sources.
-      - id: oxlint-check
-        name: oxlint lint
-        description: Lint TypeScript files across the shared Bun web workspace with oxlint.
+      # After bun fmt, so bun lint inspects the formatted TypeScript sources.
+      - id: bun-lint
+        name: bun lint
+        description: Lint TypeScript files across the shared Bun web workspace with bun lint.
         entry: bun run --cwd crates/web lint
         pass_filenames: false
         files: '^crates/(web|visaparse/web|filefind-web/web)/'
         language: system
         priority: 2
 
-      # After oxlint, verify TypeScript types and unit tests across all web packages with Bun.
+      # After bun lint, verify TypeScript types and unit tests across all web packages with Bun.
       - id: bun-web-verify
         name: bun web typecheck and tests
         description: Run bun verify across crates/web, crates/visaparse/web, and crates/filefind-web/web.

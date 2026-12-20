@@ -16,6 +16,8 @@ such as `visaparse` and `filefind-web`.
 
 ## Frontend Commands
 
+Bun 1.5.0 or newer is required for the built-in `bun fmt` formatter and `bun lint` linter,
+both configured in `bunfig.toml`.
 Run from the repository root:
 
 ```shell

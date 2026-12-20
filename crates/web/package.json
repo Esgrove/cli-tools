@@ -2,6 +2,9 @@
   "name": "cli-tools-web-workspace",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "bun": ">=1.5.0"
+  },
   "type": "module",
   "description": "Shared Bun workspace for cli-tools web themes and embedded browser bundles.",
   "workspaces": [
@@ -19,7 +22,6 @@
     "verify": "bun run format:check && bun run lint && bun run typecheck && bun run test"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
-    "oxlint": "^1.96.0"
+    "@types/bun": "^1.5.0"
   }
 }

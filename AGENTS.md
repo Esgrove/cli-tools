@@ -71,7 +71,8 @@ uv run --frozen ty check
 ```
 
 After changing web TypeScript or CSS sources under `crates/web/`, `crates/visaparse/web/`, or `crates/filefind-web/web/`,
-run the Bun formatter, linter, typechecker, tests, and bundle build from the shared workspace root:
+run the Bun formatter, linter, typechecker, tests, and bundle build from the shared workspace root.
+They need Bun 1.5.0 or newer for the built-in `bun fmt` and `bun lint`, configured in `crates/web/bunfig.toml`:
 
 ```shell
 bun run --cwd crates/web format
@@ -482,7 +483,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `html_report.rs` - Self-contained offline HTML report rendered in Rust with `askama`
       (`templates/report.html`) and inline SVG chart builders (`html_report/charts.rs`),
       paired with a lightweight TypeScript interaction island in `crates/visaparse/web/`
-      (checked with Bun, `bun fmt`, and `oxlint`)
+      (checked with `bun fmt` and `bun lint`)
 - filefind, a Windows first file indexer with fast search, in five crates.
   Each crate has its own `AGENTS.md` with its architecture notes.
 - `crates/filefind-common/` → `filefind-common` - Library shared by the filefind crates

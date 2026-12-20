@@ -1,22 +1,24 @@
 /**
  * Workspace task runner for cli-tools web packages.
  *
- * Installs the locked dependencies first, formats with bun fmt from crates/web where its bunfig.toml applies,
- * runs oxlint from the workspace crates/ directory so target paths never contain ".." segments,
+ * Checks for the minimum Bun version and installs the locked dependencies first,
+ * runs bun fmt and bun lint from crates/web where its bunfig.toml applies,
  * and fans out build, typecheck, and test across packages.
  */
 
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
+
+/** The oldest Bun release with the built-in bun fmt formatter and bun lint linter. */
+const MINIMUM_BUN_VERSION = "1.5.0";
 
 const webRoot = resolve(import.meta.dir, "..");
 const cratesRoot = resolve(webRoot, "..");
-const binDirectory = resolve(webRoot, "node_modules/.bin");
 
 interface WebPackageSpec {
   /** Package directory path relative to crates/. */
   relativeDirectory: string;
-  /** Subdirectories checked by bun fmt and oxlint relative to the package directory. */
+  /** Subdirectories checked by bun fmt and bun lint relative to the package directory. */
   sourceDirectories: string[];
   /** Whether the package has a build script. */
   hasBuild: boolean;
@@ -58,18 +60,26 @@ function runCommand(command: string[], cwd: string): void {
   }
 }
 
-/** Collects all source directories relative to crates/ for formatting and linting. */
+/** Collects all source directories relative to crates/web/ for formatting and linting. */
 function collectTargetPaths(): string[] {
-  const paths: string[] = ["web/scripts"];
+  const paths: string[] = ["scripts"];
   for (const pkg of activePackages()) {
     for (const sub of pkg.sourceDirectories) {
       const fullPath = resolve(cratesRoot, pkg.relativeDirectory, sub);
       if (existsSync(fullPath)) {
-        paths.push(`${pkg.relativeDirectory}/${sub}`);
+        paths.push(relative(webRoot, fullPath));
       }
     }
   }
   return paths;
+}
+
+/** Exits with an error when the running Bun is older than the minimum version. */
+function requireMinimumBunVersion(): void {
+  if (!Bun.semver.satisfies(Bun.version, `>=${MINIMUM_BUN_VERSION}`)) {
+    console.error(`Bun ${MINIMUM_BUN_VERSION} or newer is required, found ${Bun.version}. Update it with: bun upgrade`);
+    process.exit(1);
+  }
 }
 
 /** Installs the dependencies locked in crates/web/bun.lock, which takes a fraction of a second when they are current. */
@@ -77,29 +87,20 @@ function installDependencies(): void {
   runCommand([process.execPath, "install", "--frozen-lockfile", "--silent"], webRoot);
 }
 
-/** Resolves a local binary from crates/web/node_modules/.bin/. */
-function localBinary(name: string): string {
-  const executable = process.platform === "win32" ? `${name}.exe` : name;
-  const candidate = resolve(binDirectory, executable);
-  return existsSync(candidate) ? candidate : name;
-}
-
 const mode = process.argv[2] ?? "";
 
+requireMinimumBunVersion();
 installDependencies();
 
 if (mode === "format" || mode === "format:check") {
-  const targets = collectTargetPaths().map((path) => `../${path}`);
-  const args = [process.execPath, "fmt"];
+  const args = [process.execPath, "fmt", "--no-script"];
   if (mode === "format:check") {
     args.push("--check");
   }
-  args.push(...targets);
+  args.push(...collectTargetPaths());
   runCommand(args, webRoot);
 } else if (mode === "lint") {
-  const targets = collectTargetPaths();
-  const args = [localBinary("oxlint"), "--config", "web/.oxlintrc.json", ...targets];
-  runCommand(args, cratesRoot);
+  runCommand([process.execPath, "lint", "--no-script", ...collectTargetPaths()], webRoot);
 } else if (mode === "build") {
   for (const pkg of activePackages()) {
     if (pkg.hasBuild) {
