@@ -77,8 +77,9 @@ static REGEX_COMMON_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"\s_(.*?)_\s", " '$1' "),
         // Remove asterisks after a word boundary
         (r"\s\*+\b", ""),
-        // Collapses multiple spaces into a single space
-        (r"\s+", " "),
+        // Collapse whitespace runs and other whitespace characters into a single space.
+        // A single plain space already is one, so matching it would only rebuild the text unchanged.
+        (r"\s{2,}|[^\S ]", " "),
         // Fix casing for URL parts
         (r"(?i)\bwww\.", "www."),
         (r"(?i)\.com\b", ".com"),
