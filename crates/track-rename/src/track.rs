@@ -296,9 +296,12 @@ impl Track {
     pub fn convert_mp3_to_aif(&self) -> anyhow::Result<Self> {
         let output_path = self.path.with_extension("aif");
         let output_path_string = path_to_string_relative(&output_path);
-        output_path
+        if output_path
             .try_exists()
-            .context(format!("File already exists: {output_path_string}").red())?;
+            .with_context(|| format!("Failed to check output file: {output_path_string}"))?
+        {
+            anyhow::bail!("{}", format!("File already exists: {output_path_string}").red());
+        }
 
         // Never overwrite an existing file and keep all metadata
         let output = Command::new("ffmpeg")
@@ -325,9 +328,15 @@ impl Track {
             );
         }
 
-        output_path
+        if !output_path
             .try_exists()
-            .context(format!("Converted file does not exist: {output_path_string}").red())?;
+            .with_context(|| format!("Failed to check converted file: {output_path_string}"))?
+        {
+            anyhow::bail!(
+                "{}",
+                format!("Converted file does not exist: {output_path_string}").red()
+            );
+        }
 
         println!("Conversion successful: {}", output_path_string.cyan());
 
@@ -635,6 +644,30 @@ mod test_track_operations {
         let path = Path::new("/users/test/noextension");
         let result = Track::try_from_path(path);
         assert!(result.is_none(), "Expected None for path with no extension");
+    }
+
+    #[test]
+    fn conversion_refuses_to_replace_an_existing_aif_file() {
+        let directory = tempfile::tempdir().expect("Failed to create temp directory");
+        let mp3_path = directory.path().join("Artist - Title.mp3");
+        let aif_path = directory.path().join("Artist - Title.aif");
+        fs::copy(basic_tags_mp3_path(), &mp3_path).expect("Failed to copy MP3 fixture");
+        fs::write(&aif_path, "existing").expect("Failed to create existing AIF file");
+        let track = Track::try_from_path(&mp3_path).expect("Failed to create Track for MP3 copy");
+
+        let error = track
+            .convert_mp3_to_aif()
+            .expect_err("Conversion should fail when the AIF file exists");
+
+        assert!(
+            error.to_string().contains("File already exists"),
+            "Unexpected error: {error}"
+        );
+        assert!(mp3_path.exists(), "The MP3 file should be kept");
+        assert_eq!(
+            fs::read_to_string(&aif_path).expect("Failed to read AIF file"),
+            "existing"
+        );
     }
 
     #[test]
