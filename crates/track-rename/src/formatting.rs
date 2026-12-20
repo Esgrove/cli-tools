@@ -438,7 +438,9 @@ pub fn format_filename(artist: &str, title: &str) -> (String, String) {
         replace_regex(&mut formatted_title, regex, replacement);
     }
 
-    (formatted_artist.trim().to_string(), formatted_title.trim().to_string())
+    strip_dangling_dashes(&mut formatted_artist);
+    strip_dangling_dashes(&mut formatted_title);
+    (formatted_artist, formatted_title)
 }
 
 /// Apply album-specific normalization rules.
@@ -535,6 +537,9 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
         .trim_start_matches(|character: char| character == '.' || character.is_whitespace())
         .replace(" / ", ", ");
 
+    strip_dangling_dashes(&mut formatted_artist);
+    strip_dangling_dashes(&mut formatted_title);
+
     split_various_artists(&mut formatted_artist, &mut formatted_title);
     remove_duplicate_artist_from_title(&formatted_artist, &mut formatted_title);
     move_article_to_front(&mut formatted_artist);
@@ -564,6 +569,9 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
         replace_literal(&mut formatted_artist, pattern, replacement);
         replace_literal(&mut formatted_title, pattern, replacement);
     }
+
+    strip_dangling_dashes(&mut formatted_artist);
+    strip_dangling_dashes(&mut formatted_title);
 
     let is_abbreviation = RE_CHARS_AND_DOTS.is_match(&formatted_title);
     if is_uppercase(&formatted_title) && formatted_title.chars().count() > 10 && !is_abbreviation {
@@ -609,6 +617,29 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
 fn strip_suffix_ignore_ascii_case(text: &mut String, suffix: &str) {
     if ends_with_ignore_ascii_case(text, suffix) {
         text.truncate(text.len() - suffix.len());
+    }
+}
+
+/// Remove dashes separated by whitespace from the start and end of the text, and trim it.
+///
+/// A dash left at either end, such as from "Artist - " with an empty title part,
+/// would make the file name "Artist - - Title" that no longer splits back into the artist and title.
+/// A dash that touches a word, like in "-Isms" or "Jay-Z", is kept.
+fn strip_dangling_dashes(text: &mut String) {
+    let mut stripped = text.trim();
+    loop {
+        let shorter = stripped
+            .strip_suffix(" -")
+            .or_else(|| stripped.strip_prefix("- "))
+            .or_else(|| (stripped == "-").then_some(""))
+            .map(str::trim);
+        match shorter {
+            Some(shorter) => stripped = shorter,
+            None => break,
+        }
+    }
+    if stripped.len() != text.len() {
+        *text = stripped.to_string();
     }
 }
 
@@ -1625,5 +1656,71 @@ mod test_stable_formatting {
         });
         assert_eq!(formatted, MAX_FORMAT_PASSES);
         assert_eq!(calls.get(), MAX_FORMAT_PASSES);
+    }
+}
+
+#[cfg(test)]
+mod test_dangling_dashes {
+    use super::*;
+
+    #[test]
+    fn removes_a_dash_left_at_the_end_of_the_artist() {
+        assert_eq!(
+            format_tags_for_artist_and_title("Artist - ", "Song"),
+            ("Artist".to_string(), "Song".to_string())
+        );
+    }
+
+    #[test]
+    fn removes_a_dash_left_at_the_start_of_the_title() {
+        assert_eq!(
+            format_tags_for_artist_and_title("Artist", " - Song"),
+            ("Artist".to_string(), "Song".to_string())
+        );
+    }
+
+    #[test]
+    fn removes_repeated_dangling_dashes() {
+        assert_eq!(
+            format_tags_for_artist_and_title("Artist - -", "- - Song -"),
+            ("Artist".to_string(), "Song".to_string())
+        );
+    }
+
+    #[test]
+    fn keeps_dashes_inside_words_and_between_words() {
+        assert_eq!(
+            format_tags_for_artist_and_title("Jay-Z", "-Isms - Remix"),
+            ("Jay-Z".to_string(), "-Isms (Remix)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_lone_dash_becomes_empty() {
+        assert_eq!(
+            format_tags_for_artist_and_title("-", "Song"),
+            (String::new(), "Song".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_format_filename_dashes {
+    use super::*;
+
+    #[test]
+    fn forbidden_character_at_the_end_leaves_no_dangling_dash() {
+        assert_eq!(
+            format_filename("Artist\u{a0}/", "Song?"),
+            ("Artist".to_string(), "Song-".to_string())
+        );
+    }
+
+    #[test]
+    fn forbidden_character_at_the_start_leaves_no_dangling_dash() {
+        assert_eq!(
+            format_filename("Artist", ": Song"),
+            ("Artist".to_string(), "Song".to_string())
+        );
     }
 }
