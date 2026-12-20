@@ -258,6 +258,9 @@ static RE_DUPLICATE_PARENS: LazyLock<Regex> =
 static RE_TRAILING_THE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(.+),\s*The\s*$").expect("Failed to compile trailing article regex"));
 
+/// Separator between an artist and its featured artists.
+const FEAT_SEPARATOR: &str = " feat. ";
+
 /// Delimiters that join the names of an artist list.
 const ARTIST_DELIMITERS: [&str; 4] = [", ", " & ", " and ", " + "];
 
@@ -640,12 +643,39 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
         let feat = feat.replace(", & ", " & ");
 
         let feat = remove_featured_artists(artist, &feat);
-
-        let formatted_feat = format!(" feat. {feat}");
-        if !artist.contains(&formatted_feat) {
-            artist.push_str(&formatted_feat);
-        }
+        add_featured_artists(artist, &feat);
     }
+}
+
+/// Append the featured artist list to the artist as a "feat." section,
+/// or merge its names into the "feat." section the artist already has, without repeating a name.
+fn add_featured_artists(artist: &mut String, feat: &str) {
+    let Some(position) = artist.find(FEAT_SEPARATOR) else {
+        artist.push_str(FEAT_SEPARATOR);
+        artist.push_str(feat);
+        return;
+    };
+    let existing = artist.get(position + FEAT_SEPARATOR.len()..).unwrap_or_default();
+    let mut names: Vec<&str> = split_artist_list(existing)
+        .iter()
+        .map(|part| part.name.trim())
+        .collect();
+    let new_names: Vec<&str> = split_artist_list(feat)
+        .iter()
+        .map(|part| part.name.trim())
+        .filter(|name| !name.is_empty() && !names.iter().any(|existing| existing.eq_ignore_ascii_case(name)))
+        .collect();
+    if new_names.is_empty() {
+        return;
+    }
+    names.extend(new_names);
+    let merged = match names.split_last() {
+        Some((last, [])) => (*last).to_string(),
+        Some((last, rest)) => format!("{} & {last}", rest.join(", ")),
+        None => return,
+    };
+    artist.truncate(position + FEAT_SEPARATOR.len());
+    artist.push_str(&merged);
 }
 
 /// Remove the artists of a delimited artist list that are among the featured artists,
