@@ -28,6 +28,11 @@ With the fork, lofty skips a malformed frame instead of failing the tag,
 so `id3_frames` reads a frame again in strict mode when it decodes to nothing,
 to find the frames that need a repair or are kept undecoded.
 
+Not a lofty bug, but read the same way:
+some taggers write `ID3v2.4` frame sizes as plain big-endian integers instead of the syncsafe sizes the standard requires.
+lofty reads them as syncsafe, as the standard says, and loses the frames from the first size that does not fit.
+`id3_frames` walks such a tag again with plain sizes, as [`tags.md`](./tags.md) describes.
+
 ## 1. A URL frame whose text starts with a null ends the tag silently
 
 **Title:** ID3v2: frames after a URL frame whose text starts with a null are silently dropped

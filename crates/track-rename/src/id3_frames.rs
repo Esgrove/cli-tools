@@ -10,6 +10,9 @@
 //! A frame lofty rejects is repaired or removed when its content is clearly wrong, as `id3_repair` describes.
 //! Otherwise it is kept undecoded as a binary frame when its body is stored as is,
 //! so writing the tag back leaves it unchanged.
+//! An `ID3v2.4` tag whose frame sizes were written as plain big-endian integers
+//! instead of syncsafe ones is walked again with plain sizes when the syncsafe walk fails or misaligns,
+//! and its frames are decoded with their sizes rewritten as syncsafe.
 //! Walking the raw tag also reads only the tag, where lofty's whole-file read scans the audio as well.
 //! The approach follows the AudioBatch tag reader.
 
@@ -97,6 +100,8 @@ struct RawTag {
     body: Vec<u8>,
     /// Byte ranges of the complete frames in `body`, headers included.
     frames: Vec<Range<usize>>,
+    /// Whether the `ID3v2.4` frame sizes are plain big-endian integers instead of syncsafe ones.
+    plain_sizes: bool,
 }
 
 /// What was done with a frame that lofty could not decode.
@@ -149,6 +154,19 @@ impl RawTag {
             return None;
         }
         Some((std::str::from_utf8(id).ok()?, body))
+    }
+
+    /// Return a frame as lofty reads it, with a plain `ID3v2.4` frame size rewritten as syncsafe.
+    fn isolated_frame<'frame>(&self, frame: &'frame [u8]) -> Cow<'frame, [u8]> {
+        if !self.plain_sizes {
+            return Cow::Borrowed(frame);
+        }
+        let mut copy = frame.to_vec();
+        let body_length = frame.len().saturating_sub(FRAME_HEADER_BYTES);
+        if let Some(size) = copy.get_mut(FRAME_ID_BYTES..FRAME_ID_BYTES + SIZE_BYTES) {
+            size.copy_from_slice(&syncsafe_bytes(body_length));
+        }
+        Cow::Owned(copy)
     }
 
     /// Return the length of a frame id in this tag's version.
@@ -207,12 +225,15 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
         .unwrap_or_default();
     let mut unreadable = Vec::new();
     for frame in raw.frames() {
-        let decoded = decode_isolated_frame(raw.header, frame, options).and_then(|decoded| match decoded {
-            // lofty skips a frame it cannot parse and reads the rest of the tag,
-            // so a strict read of the frame tells whether it was rejected and why.
-            Some(tag) if tag.is_empty() => decode_isolated_frame(raw.header, frame, strict_options).map(|_| Some(tag)),
-            other => Ok(other),
-        });
+        let decoded =
+            decode_isolated_frame(raw.header, &raw.isolated_frame(frame), options).and_then(|decoded| match decoded {
+                // lofty skips a frame it cannot parse and reads the rest of the tag,
+                // so a strict read of the frame tells whether it was rejected and why.
+                Some(tag) if tag.is_empty() => {
+                    decode_isolated_frame(raw.header, &raw.isolated_frame(frame), strict_options).map(|_| Some(tag))
+                }
+                other => Ok(other),
+            });
         match decoded {
             Ok(Some(decoded)) => {
                 for decoded_frame in decoded {
@@ -334,6 +355,34 @@ fn walk_tag(file: &mut impl Read, available: u64) -> io::Result<Option<RawTag>> 
             return Err(invalid_data("Truncated extended ID3 header"));
         }
     }
+    let syncsafe_walk = walk_frames(&body, position, version, false);
+    let (frames, plain_sizes) = if version == VERSION_2_4
+        && !syncsafe_walk
+            .as_ref()
+            .is_ok_and(|frames| frames_are_valid(&body, frames))
+    {
+        // Some taggers write ID3v2.4 frame sizes as plain big-endian integers like ID3v2.3.
+        // Such a size is either rejected as syncsafe or misaligns the walk,
+        // so the plain reading replaces the syncsafe one only when it walks the whole tag cleanly.
+        match walk_frames(&body, position, version, true) {
+            Ok(frames) if frames_are_valid(&body, &frames) => (frames, true),
+            _ => (syncsafe_walk?, false),
+        }
+    } else {
+        (syncsafe_walk?, false)
+    };
+    Ok(Some(RawTag {
+        header,
+        body,
+        frames,
+        plain_sizes,
+    }))
+}
+
+/// Locate the frames of a tag body from the given position until the padding or the end of the body.
+///
+/// `plain_sizes` reads `ID3v2.4` frame sizes as plain big-endian integers instead of syncsafe ones.
+fn walk_frames(body: &[u8], mut position: usize, version: u8, plain_sizes: bool) -> io::Result<Vec<Range<usize>>> {
     let frame_header_length = if version == VERSION_2_2 {
         FRAME_HEADER_BYTES_2_2
     } else {
@@ -344,18 +393,34 @@ fn walk_tag(file: &mut impl Read, available: u64) -> io::Result<Option<RawTag>> 
         let frame_header = body
             .get(position..position + frame_header_length)
             .ok_or_else(|| invalid_data("Truncated ID3 frame header"))?;
-        let end = position + frame_header_length + frame_size(version, frame_header)?;
+        let end = position + frame_header_length + frame_size(version, frame_header, plain_sizes)?;
         if end > body.len() {
             return Err(invalid_data("Truncated ID3 frame"));
         }
         frames.push(position..end);
         position = end;
     }
-    Ok(Some(RawTag { header, body, frames }))
+    Ok(frames)
+}
+
+/// Return true when every frame id of a walk is four characters of "A" to "Z" and "0" to "9",
+/// and only zero padding follows the last frame.
+fn frames_are_valid(body: &[u8], frames: &[Range<usize>]) -> bool {
+    let ids_valid = frames.iter().all(|frame| {
+        body.get(frame.start..frame.start + FRAME_ID_BYTES)
+            .is_some_and(|id| id.iter().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+    });
+    let padding_start = frames.last().map_or(0, |frame| frame.end);
+    ids_valid
+        && body
+            .get(padding_start..)
+            .is_some_and(|padding| padding.iter().all(|byte| *byte == 0))
 }
 
 /// Return the body size of a frame from its header, whose layout the tag version sets.
-fn frame_size(version: u8, frame_header: &[u8]) -> io::Result<usize> {
+///
+/// `plain_sizes` reads an `ID3v2.4` size as a plain big-endian integer.
+fn frame_size(version: u8, frame_header: &[u8], plain_sizes: bool) -> io::Result<usize> {
     if version == VERSION_2_2 {
         let size = frame_header
             .get(FRAME_ID_BYTES_2_2..FRAME_HEADER_BYTES_2_2)
@@ -366,7 +431,7 @@ fn frame_size(version: u8, frame_header: &[u8]) -> io::Result<usize> {
         .get(FRAME_ID_BYTES..)
         .and_then(first_four)
         .ok_or_else(|| invalid_data("Truncated ID3 frame header"))?;
-    if version == VERSION_2_3 {
+    if version == VERSION_2_3 || plain_sizes {
         Ok(u32::from_be_bytes(size) as usize)
     } else {
         syncsafe_size(size)
@@ -385,9 +450,7 @@ fn decode_isolated_frame(
     }
     let length = u32::try_from(frame.len()).map_err(|_| invalid_data("Oversized ID3 frame"))?;
     if let Some(size) = header.get_mut(SIZE_OFFSET..) {
-        size.copy_from_slice(
-            &[3, 2, 1, 0].map(|group| ((length >> (group * SYNCSAFE_BITS)) & SYNCSAFE_VALUE_MASK) as u8),
-        );
+        size.copy_from_slice(&syncsafe_bytes(frame.len()));
     }
     let chunk_length = TAG_HEADER_BYTES as u32 + length;
     // The RIFF size covers the form type, the chunk header, and the chunk with its pad byte.
@@ -422,6 +485,11 @@ fn syncsafe_size(bytes: [u8; SIZE_BYTES]) -> io::Result<usize> {
     Ok(bytes
         .iter()
         .fold(0, |size, byte| (size << SYNCSAFE_BITS) | usize::from(*byte)))
+}
+
+/// Encode a size as four syncsafe bytes, keeping its low 28 bits.
+fn syncsafe_bytes(size: usize) -> [u8; SIZE_BYTES] {
+    [3, 2, 1, 0].map(|group| ((size >> (group * SYNCSAFE_BITS)) & SYNCSAFE_VALUE_MASK as usize) as u8)
 }
 
 /// Return the first four bytes of a slice as an array.
@@ -470,6 +538,30 @@ mod test_walk_tag {
         bytes.extend([0, 0]);
         bytes.extend_from_slice(body);
         bytes
+    }
+
+    /// Build an `ID3v2.4` frame with a plain big-endian size, as some taggers write it, and no flags.
+    fn frame_v4_plain(id: [u8; 4], body: &[u8]) -> Vec<u8> {
+        frame_v3(id, [0, 0], body)
+    }
+
+    /// Build an `ID3v2.4` tag of frames with plain sizes, whose first frame has a text body of the given length.
+    ///
+    /// The four frames after it hold the album, the genre, the key, and the BPM.
+    fn plain_size_tag(first_frame_length: usize) -> Vec<u8> {
+        let mut first = vec![0];
+        first.extend(std::iter::repeat_n(b'c', first_frame_length - 1));
+        let mut body = frame_v4_plain(*b"COMM", &[&[0][..], b"eng", &first].concat());
+        for (id, value) in [
+            (*b"TALB", "Album"),
+            (*b"TCON", "House"),
+            (*b"TKEY", "8A"),
+            (*b"TBPM", "124"),
+        ] {
+            body.extend(frame_v4_plain(id, &text(value)));
+        }
+        body.extend([0; 16]);
+        tag(4, 0, &body)
     }
 
     /// Build an `ID3v2.2` frame with a three-character id and a three-byte size.
@@ -691,5 +783,47 @@ mod test_walk_tag {
 
         assert_eq!(read.tag.title().as_deref(), Some("Disk"));
         assert!(read_id3v2(&tree.join("missing.mp3"), true).is_err());
+    }
+
+    #[test]
+    fn reads_version_4_frames_whose_plain_size_is_not_syncsafe() {
+        let read = read(&plain_size_tag(200 - 4));
+
+        assert_eq!(read.unreadable, Vec::new());
+        assert_eq!(read.tag.album().as_deref(), Some("Album"));
+        assert_eq!(read.tag.genre().as_deref(), Some("House"));
+        assert_eq!(read.tag.get_text(&FrameId::Valid(Cow::Borrowed("TKEY"))), Some("8A"));
+        assert_eq!(read.tag.get_text(&FrameId::Valid(Cow::Borrowed("TBPM"))), Some("124"));
+        let comment = read.tag.comment().unwrap();
+        assert_eq!(comment.len(), 199 - 4);
+    }
+
+    #[test]
+    fn reads_version_4_frames_whose_plain_size_misaligns_the_syncsafe_walk() {
+        let read = read(&plain_size_tag(256 - 4));
+
+        assert_eq!(read.unreadable, Vec::new());
+        assert_eq!(read.tag.album().as_deref(), Some("Album"));
+        assert_eq!(read.tag.get_text(&FrameId::Valid(Cow::Borrowed("TBPM"))), Some("124"));
+        assert_eq!(read.tag.comment().unwrap().len(), 255 - 4);
+    }
+
+    #[test]
+    fn version_4_frames_with_syncsafe_sizes_keep_the_syncsafe_reading() {
+        let mut body = frame_v4(*b"TIT2", &text("Song"));
+        body.extend(frame_v4(*b"TALB", &text("Album")));
+
+        let read = read(&tag(4, 0, &body));
+
+        assert_eq!(read.tag.title().as_deref(), Some("Song"));
+        assert_eq!(read.tag.album().as_deref(), Some("Album"));
+    }
+
+    #[test]
+    fn version_4_frame_that_no_reading_can_walk_is_an_error() {
+        let mut body = frame_v4_plain(*b"TIT2", &text("Song"));
+        body.extend(b"TALB\x00\x00\x10\x00\x00\x00\x00Album");
+
+        assert_eq!(error(&tag(4, 0, &body)), "Truncated ID3 frame");
     }
 }

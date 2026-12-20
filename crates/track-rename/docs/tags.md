@@ -29,6 +29,13 @@ lofty reads an `ID3v2` tag as a whole, which fails in two ways on real files:
 
 `id3_frames` avoids both by walking the raw tag one frame at a time using only the frame sizes.
 It handles `ID3v2.2` to `ID3v2.4`, extended headers, and the tag-wide unsynchronisation of `ID3v2.3`.
+Some taggers write `ID3v2.4` frame sizes as plain big-endian integers, like `ID3v2.3`, instead of syncsafe ones.
+Such a size is rejected as syncsafe when one of its bytes has the high bit set,
+or it misaligns the walk, so the next frame id is not four characters of "A" to "Z" and "0" to "9".
+The walk then reads the tag again with plain sizes,
+and uses that reading only when it reaches the padding or the end of the tag with valid frame ids.
+Each frame of such a tag is decoded with its size rewritten as syncsafe, the way lofty reads `ID3v2.4`,
+and the tag is written back with syncsafe sizes.
 Each frame is decoded on its own, wrapped in a minimal tag with the original header,
 so lofty's verdict on one frame cannot affect another.
 

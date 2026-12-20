@@ -37,6 +37,9 @@ const AIF_FIXTURE: &str = "tests/files/basic_tags/Basic Tags - Song - 16-44.aif"
 /// Start of an MP3 file whose `ID3v2` header names an unsupported version, so reading its tags fails.
 const UNREADABLE_MP3_HEADER: &[u8] = b"ID3\x09\x00\x00\x00\x00\x01\x00";
 
+/// Untagged MP3 fixture whose audio follows the written tags.
+const UNTAGGED_FIXTURE: &str = "tests/files/no_tags/No Tags - Song - 16-44.mp3";
+
 /// Build a binary invocation that reads no config and keeps its databases under `home`.
 fn trackrename_command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_trackrename"));
@@ -642,6 +645,71 @@ fn only_a_yes_or_an_empty_answer_confirms_a_change() {
             tree.exists(FORMATTED_NAME),
             renamed,
             "answer {answer:?}\n{}",
+            stdout(&output)
+        );
+    }
+}
+
+/// Build an `ID3v2.4` frame whose size is written as a plain big-endian integer, as some taggers do.
+fn plain_size_frame(id: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut frame = id.to_vec();
+    frame.extend(u32::try_from(body.len()).expect("the frame should fit").to_be_bytes());
+    frame.extend([0, 0]);
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Write an MP3 file with an `ID3v2.4` tag of the given frames before the untagged fixture audio.
+fn write_id3v2_4_mp3(tree: &TempTree, relative: &str, frames: &[u8]) -> PathBuf {
+    let mut body = frames.to_vec();
+    body.extend([0; 64]);
+    let size = u32::try_from(body.len()).expect("the tag should fit");
+    let mut contents = b"ID3\x04\x00\x00".to_vec();
+    contents.extend([3, 2, 1, 0].map(|group| ((size >> (group * 7)) & 0x7f) as u8));
+    contents.extend(body);
+    contents.extend(
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(UNTAGGED_FIXTURE)).expect("the fixture should be read"),
+    );
+    tree.file_with(relative, contents)
+}
+
+/// Latin-1 text frame body.
+fn text_body(value: &str) -> Vec<u8> {
+    [&[0][..], value.as_bytes()].concat()
+}
+
+/// Text frame value read back from the file.
+fn read_text_frame(path: &Path, id: &str) -> Option<String> {
+    let track = track_rename::track::Track::try_from_path(path).expect("the track should be created");
+    let tags = track.read_tags(false).expect("the tags should be read");
+    let tag = tags.get_id3().expect("the file should have an ID3 tag");
+    tag.get_text(&lofty::id3::v2::FrameId::Valid(std::borrow::Cow::Owned(id.to_string())))
+        .map(String::from)
+}
+
+#[test]
+fn all_tags_keeps_the_frames_of_a_version_4_tag_with_plain_frame_sizes() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let mut frames = plain_size_frame(*b"COMM", &[&[0][..], b"eng\0", &[b'c'; 195]].concat());
+    for (id, value) in [
+        (b"TALB", "Album"),
+        (b"TCON", "House"),
+        (b"TKEY", "8A"),
+        (b"TBPM", "124"),
+    ] {
+        frames.extend(plain_size_frame(*id, &text_body(value)));
+    }
+    let path = write_id3v2_4_mp3(&tree, "Music/Artist - Song.mp3", &frames);
+
+    let output = run_trackrename(home.path(), &["--force", "--all-tags"], &tree.join("Music"));
+
+    assert_success(&output);
+    for (id, value) in [("TALB", "Album"), ("TCON", "House"), ("TKEY", "8A"), ("TBPM", "124")] {
+        assert_eq!(
+            read_text_frame(&path, id).as_deref(),
+            Some(value),
+            "{id}\n{}",
             stdout(&output)
         );
     }
