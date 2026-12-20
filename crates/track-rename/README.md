@@ -16,6 +16,10 @@ The crate builds three binaries:
 The Serato tag parsers come from the [`cli-tools-serato`](../serato) crate.
 The formatting rules are in [`src/formatting.rs`](./src/formatting.rs),
 and [`tests/test_formatting.rs`](./tests/test_formatting.rs) shows examples of them.
+The literal and regex rule tables run through [`src/substitutions.rs`](./src/substitutions.rs),
+which finds the rules that match a name with one scan and applies only those, in their written order.
+One formatting pass gives the final result for real names,
+and a name is formatted again until it no longer changes as a guarantee for unusual input.
 [`docs/`](./docs) holds the notes on tag reading and writing, the lofty bugs worked around with drafted reports,
 and the Serato overview format.
 
@@ -25,8 +29,17 @@ trackrename stores the modified time and the formatter version of each processed
 in the `track_rename_tracks` table of the shared `cli-tools.redb` database (overridable with `CLI_TOOLS_DB`),
 and skips the files that have not changed since the last run with the same version.
 `--no-state` processes every file.
-Completed renames, and the MP3 files that `--convert` moves to the trash,
+Completed renames, and the MP3 files that `--convert` replaces with AIFF files,
 are queued for an existing filefind index after each run, like in the other renaming tools.
+
+## File handling
+
+Tracks are collected recursively, skipping hidden and system directories unless the given root is one.
+A formatted file name that is invalid on any platform, such as a name Windows reserves like "CON",
+is refused on every platform, since music libraries are often synced between computers.
+Renames go through the collision aware rename of `cli-tools-common`,
+and crate files and logs are written atomically.
+The confirmation prompt accepts "y", "yes", or an empty answer, and any other answer or closed input declines.
 
 The earlier SQLite state in `track-rename/state.db` under the platform data directory is no longer read
 and can be deleted.
@@ -46,6 +59,8 @@ cargo bench -p cli-tools-track-rename --bench formatting
 ```
 
 The property tests in [`tests/track_rename_property_tests.rs`](./tests/track_rename_property_tests.rs)
-check that formatting never panics and gives trimmed output, and that crate files round trip.
+check that formatting never panics and gives trimmed output,
+that formatted file names are valid on every platform and parse back to their artist and title,
+that written tags read back on every format, and that crate files round trip.
 The fuzz targets `track_rename_format` and `track_rename_crate` in [`fuzz/`](../../fuzz) check the same properties further,
 and `./mutants.sh --target track-rename` runs mutation testing on the formatting, genre, and crate file code.

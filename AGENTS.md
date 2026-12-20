@@ -369,6 +369,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `id3_frames.rs` - Reading an `ID3v2` tag one frame at a time, so a malformed frame affects only itself
     - `id3_repair.rs` - Repairing or removing `ID3v2` date and volume frames whose content is clearly wrong
     - `id3_write.rs` - Placing an encoded `ID3v2` tag in an MP3 or AIFF file without lofty's file writers
+    - `substitutions.rs` - Ordered literal and regex replacement rules found with one Aho-Corasick or `RegexSet` scan
     - `track.rs` - The track of one audio file and its file operations
     - `state.rs` - State of the processed files in the shared `cli-tools.redb`,
       so unchanged files are skipped on the next run
