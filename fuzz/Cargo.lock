@@ -1070,8 +1070,7 @@ dependencies = [
 [[package]]
 name = "lofty"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2250c05c4266e8c4cae84aa40a4cb278d6b87f9929e2eefea18277a66115fb95"
+source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#1dbf4261cf15c2c10404c639ef4e7b162f82b762"
 dependencies = [
  "byteorder",
  "data-encoding",
@@ -1085,8 +1084,7 @@ dependencies = [
 [[package]]
 name = "lofty_attr"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17297e92bad0040ec2bea62ee1ff7059ff9fdbaf29adbae5a3e402274bc163e6"
+source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#1dbf4261cf15c2c10404c639ef4e7b162f82b762"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1182,8 +1180,7 @@ dependencies = [
 [[package]]
 name = "ogg_pager"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "166611b491f939446e64c6be930843a31eb8e6798204ec3e9f57e084c18e7446"
+source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#1dbf4261cf15c2c10404c639ef4e7b162f82b762"
 dependencies = [
  "byteorder",
 ]

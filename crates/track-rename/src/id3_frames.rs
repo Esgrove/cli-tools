@@ -19,7 +19,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use lofty::config::ParseOptions;
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::error::FileParseError;
 use lofty::file::AudioFile;
 use lofty::id3::v2::util::synchsafe::UnsynchronizedStream;
@@ -197,6 +197,9 @@ fn read_id3v2_from(reader: &mut (impl Read + Seek), length: u64, mpeg: bool) -> 
 /// Decode every frame of a located tag on its own, keeping the frames lofty rejects undecoded where possible.
 fn decode_frames(raw: &RawTag) -> FrameTag {
     let options = ParseOptions::new().read_properties(false);
+    let strict_options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Strict);
     // An empty tag decoded from the file's header keeps its original version and flags.
     let mut tag = decode_isolated_frame(raw.header, &[], options)
         .ok()
@@ -204,7 +207,13 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
         .unwrap_or_default();
     let mut unreadable = Vec::new();
     for frame in raw.frames() {
-        match decode_isolated_frame(raw.header, frame, options) {
+        let decoded = decode_isolated_frame(raw.header, frame, options).and_then(|decoded| match decoded {
+            // lofty skips a frame it cannot parse and reads the rest of the tag,
+            // so a strict read of the frame tells whether it was rejected and why.
+            Some(tag) if tag.is_empty() => decode_isolated_frame(raw.header, frame, strict_options).map(|_| Some(tag)),
+            other => Ok(other),
+        });
+        match decoded {
             Ok(Some(decoded)) => {
                 for decoded_frame in decoded {
                     match raw.undecoded_frame(frame) {

@@ -22,6 +22,12 @@ so read as a URL frame its text starts with a null.
 [#664](https://github.com/Serial-ATA/lofty-rs/issues/664)
 fixed the same format detection problem for `TagType::remove_from_path` only.
 
+The fork [Esgrove/lofty-rs](https://github.com/Esgrove/lofty-rs) fixes each problem on its own `fix/` branch,
+with a test that fails without the fix, and the workspace uses the `esgrove` branch that combines them.
+With the fork, lofty skips a malformed frame instead of failing the tag,
+so `id3_frames` reads a frame again in strict mode when it decodes to nothing,
+to find the frames that need a repair or are kept undecoded.
+
 ## 1. A URL frame whose text starts with a null ends the tag silently
 
 **Title:** ID3v2: frames after a URL frame whose text starts with a null are silently dropped
