@@ -810,6 +810,13 @@ impl TrackRenamer {
         if duplicate_tracks.is_empty() || self.config.test_mode {
             return;
         }
+        if self.config.print_only {
+            if !self.config.silent {
+                let track_count: usize = duplicate_tracks.iter().map(|(_, tracks)| tracks.len()).sum();
+                println!("Serato Duplicates crate (dryrun): {track_count} tracks");
+            }
+            return;
+        }
 
         let subcrates_directory = match serato_crate::default_subcrates_directory() {
             Ok(Some(directory)) => directory,

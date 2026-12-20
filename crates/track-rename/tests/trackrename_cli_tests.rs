@@ -810,3 +810,18 @@ fn conversion_without_confirmation_does_not_run() {
     assert!(!marker.exists(), "ffmpeg should not run without a confirmation");
     assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()]);
 }
+
+#[test]
+fn print_mode_does_not_write_the_duplicates_crate() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let subcrates = home.dir("Music/_Serato_/Subcrates");
+    copy_fixture(&tree, "Music/First/Basic Tags - Song (16-44).mp3");
+    copy_fixture(&tree, "Music/Second/Basic Tags - Song (16-44).mp3");
+
+    let output = run_trackrename(home.path(), &["--print"], &tree.join("Music"));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("Duplicates (1):"), "{}", stdout(&output));
+    assert!(!subcrates.join("Duplicates.crate").exists(), "{}", stdout(&output));
+}

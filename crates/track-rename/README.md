@@ -32,6 +32,9 @@ and skips the files that have not changed since the last run with the same versi
 Duplicate tracks are collected into a `Duplicates` crate in the Serato Subcrates directory,
 `~/Music/_Serato_/Subcrates` when it exists, overridable with `CLI_TOOLS_SERATO_SUBCRATES`.
 An empty value turns the directory off, so no crate is written.
+`--print` shows the changes without making them:
+it renames, converts, and writes no file and no crate, and only writes the genre and failed files logs it was asked for.
+`--convert` asks before converting an MP3 unless `--force` is given, since the MP3 goes to the trash afterwards.
 Completed renames, and the MP3 files that `--convert` replaces with AIFF files,
 are queued for an existing filefind index after each run, like in the other renaming tools.
 
