@@ -80,12 +80,12 @@ if [ -z "$(command -v cargo)" ] || [ -z "$(command -v rustup)" ]; then
 fi
 
 # Update the installed Rust toolchains and rustup,
-# then install the nightly toolchain for fuzzing and the LLVM tools that cargo-llvm-cov needs.
+# then install the nightly toolchain with Miri for fuzzing and Miri runs, and the LLVM tools that cargo-llvm-cov needs.
 install_rust_components() {
     print_magenta "Updating Rust toolchains..."
     run_command rustup update
     run_command rustup component add llvm-tools-preview
-    run_command rustup toolchain install nightly --profile minimal
+    run_command rustup toolchain install nightly --profile minimal --component miri,rust-src
 }
 
 # Install or upgrade the cargo packages.

@@ -138,6 +138,9 @@ cargo run --bin xtask -- update -c
 # Run the property tests with more generated cases
 PROPTEST_CASES=20000 cargo test --workspace property
 
+# Run the Serato parser tests under Miri, installing nightly Miri first with -i
+./miri.sh
+
 # Fuzz one target with the nightly toolchain
 cd fuzz && cargo +nightly fuzz run slb_format -- -max_total_time=300
 
@@ -632,6 +635,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   with `./mutants.sh` and the opt-in `xtask` groups (`mutants`, `mutants-core`, `mutants-all`)
   running diff checks or the high-value pure-logic target presets (`common`, `media`, `dupefind`, `dots`, `rsorder`,
   `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `serato`, `track-rename`, `slb`).
+  Its `exclude_re` list skips equivalent mutants, each scoped to its file with a comment saying why no test can catch it.
+- `./miri.sh` and the opt-in `xtask miri` group run the unit tests of the Serato tag parsers under Miri.
+  Tests that would take hours under Miri, such as the property tests, carry `#[cfg_attr(miri, ignore = "...")]`.
 - Tests of tools that update the filefind index set `FILEFIND_DB` and `FILEFIND_CONFIG` for every binary run,
   since Windows ignores `HOME` for the config and data directories.
   Use `filefind_common::test_support::IndexFixture` to seed an index and check it afterwards,

@@ -21,3 +21,25 @@ exclude_globs = [
     "crates/filefind-tray/**",
     "crates/version/**",
 ]
+
+# Mutants that change nothing observable, so no test can catch them.
+# Each pattern starts with the file, so it only skips mutants of the code it describes.
+exclude_re = [
+    # The packed RGB components occupy separate bits, so combining them with XOR gives the same value as OR.
+    "^crates/serato/src/(colouring|markers)\\.rs:\\d+:\\d+: replace \\| with \\^ in (OverviewColour|Color)::to_rgb_u32$",
+    # The four seven-bit groups of a legacy number are shifted into separate bits, so XOR gives the same value as OR.
+    "^crates/serato/src/markers\\.rs:\\d+:\\d+: replace \\| with \\^ in legacy_number$",
+    # The cached pair only saves decoding the same two slices again, so recomputing it gives the same colours.
+    "^crates/serato/src/colouring\\.rs:\\d+:\\d+: replace match guard cached_index == left_index with false in contributions_at_cached$",
+    # A column exactly one slice wide blends the same two neighbours with the same weights in both colouring modes.
+    "^crates/serato/src/colouring\\.rs:\\d+:\\d+: replace > with >= in column_colours$",
+    # Cue and loop slots number themselves with separate counters, so exchanging the counters gives the same indices.
+    "^crates/serato/src/markers\\.rs:\\d+:\\d+: replace == with != in Markers::parse_legacy$",
+    # The Base64 decoder also rejects text after the padding and a single leftover symbol,
+    # so the explicit checks only make the strict contract visible.
+    "^crates/serato/src/native\\.rs:\\d+:\\d+: replace \\|\\| with && in decode_cleaned_base64$",
+    "^crates/serato/src/native\\.rs:\\d+:\\d+: replace % with \\+ in decode_cleaned_base64$",
+    # Multiplying the native length bounds asks the inclusive bound tests for gigabytes,
+    # which the bound value test catches but the run reports as a timeout.
+    "^crates/serato/src/native\\.rs:\\d+:\\d+: replace \\+ with \\*$",
+]

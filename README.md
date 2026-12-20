@@ -1209,6 +1209,15 @@ cargo run --bin xtask -- mutants
 ./mutants.sh --list --target all
 ```
 
+`./miri.sh` runs the unit tests of the Serato tag parsers under [Miri](https://github.com/rust-lang/miri),
+which detects undefined behavior, and `xtask` exposes it as the opt-in `miri` group.
+
+```shell
+# Install nightly Miri, then run the tests
+./miri.sh --install
+cargo run --bin xtask -- miri
+```
+
 Filesystem tests build nested temporary trees with `cli_tools_common::test_support::TempTree`,
 enabled by the `test-support` feature of `cli-tools-common` as a dev-dependency.
 

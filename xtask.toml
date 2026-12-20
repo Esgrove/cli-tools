@@ -60,6 +60,10 @@ tasks = ["cargo-mutants-core"]
 help = "Run cargo-mutants on all high-value pure-logic targets including slb"
 tasks = ["cargo-mutants-all"]
 
+[groups.miri]
+help = "Run the unit tests of the Serato tag parsers under Miri"
+tasks = ["miri-serato"]
+
 [tasks.cargo-fmt]
 label = "Rust formatting"
 priority = 1
@@ -241,3 +245,12 @@ require_commands = [
     { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" },
 ]
 command = ["bash", "mutants.sh", "--target", "all"]
+
+# Miri builds with its own flags into target/miri, so it needs no lock on the shared target directory.
+[tasks.miri-serato]
+label = "Serato parsers under Miri"
+require_commands = [
+    "rustup",
+    { name = "cargo-nextest", hint = "Install it with: cargo install --locked cargo-nextest" },
+]
+command = ["bash", "miri.sh"]
