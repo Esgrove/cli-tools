@@ -7,25 +7,33 @@ use std::time::UNIX_EPOCH;
 use anyhow::Context;
 use colored::Colorize;
 use rayon::prelude::*;
-use walkdir::WalkDir;
 
 pub use cli_tools_common::{
     get_relative_path_from_current_working_directory, into_nfc, path_to_string, path_to_string_relative,
     resolve_input_path,
 };
 
+use cli_tools_common::{WalkOptions, collect_entries};
+
 use crate::track::Track;
 
 /// Recursively collect all supported audio tracks from given root path.
+///
+/// Hidden files, and hidden and system directories below the root such as `.Trash` or `$RECYCLE.BIN`, are skipped.
+/// Symlinks are not followed, so a rename never acts on a link instead of the file.
+/// Directories that cannot be read are reported and skipped.
+#[must_use]
 pub fn collect_tracks(root: &Path) -> Vec<Track> {
-    WalkDir::new(root)
-        .into_iter()
-        .par_bridge()
-        .filter_map(std::result::Result::ok)
-        .map(walkdir::DirEntry::into_path)
-        .filter(|path| path.is_file() && is_not_hidden(path))
-        .filter_map(|path| Track::try_from_path(&path))
-        .collect()
+    let options = WalkOptions {
+        recurse: true,
+        max_depth: None,
+        include_directories: false,
+        skip_hidden_and_system: true,
+    };
+    let paths = collect_entries(root, &options, |error| {
+        eprintln!("{}", format!("Failed to read directory entry: {error}").yellow());
+    });
+    paths.par_iter().filter_map(|path| Track::try_from_path(path)).collect()
 }
 
 /// Ask user to confirm action.
@@ -160,14 +168,6 @@ pub fn write_log_for_failed_files(paths: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Check if this is a hidden file like `.DS_Store` on macOS.
-#[must_use]
-pub fn is_not_hidden(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_none_or(|name| !name.starts_with('.'))
-}
-
 #[cfg(test)]
 mod test_filename_and_tags {
     use super::*;
@@ -282,6 +282,37 @@ mod test_file_operations {
                 .iter()
                 .all(|track| track.path.extension().is_some_and(|extension| extension != "crate"))
         );
+    }
+
+    #[test]
+    fn collect_tracks_skips_hidden_and_system_directories() {
+        let tree = TempTree::new();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/basic_tags/Basic Tags - Song - 16-44.mp3");
+        for relative in [
+            "Music/Visible/song.mp3",
+            "Music/.hidden.mp3",
+            "Music/.Trash/song.mp3",
+            "Music/Visible/.cache/song.mp3",
+            "Music/$RECYCLE.BIN/song.mp3",
+        ] {
+            std::fs::copy(&fixture, tree.file(relative)).unwrap();
+        }
+
+        let tracks = collect_tracks(&tree.join("Music"));
+
+        let paths: Vec<_> = tracks.iter().map(|track| track.path.clone()).collect();
+        assert_eq!(paths, vec![tree.join("Music/Visible/song.mp3")]);
+    }
+
+    #[test]
+    fn collect_tracks_from_a_hidden_root_finds_its_tracks() {
+        let tree = TempTree::new();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/basic_tags/Basic Tags - Song - 16-44.mp3");
+        std::fs::copy(&fixture, tree.file(".Music/song.mp3")).unwrap();
+
+        assert_eq!(collect_tracks(&tree.join(".Music")).len(), 1);
     }
 
     #[test]

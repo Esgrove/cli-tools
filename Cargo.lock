@@ -976,7 +976,6 @@ dependencies = [
  "toml",
  "trash",
  "unicode-normalization",
- "walkdir 3.1.1",
 ]
 
 [[package]]
