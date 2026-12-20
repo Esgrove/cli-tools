@@ -727,6 +727,9 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
 }
 
 /// Insert closing parentheses for unclosed opening parentheses.
+///
+/// An opening parenthesis inside an open group closes that group first,
+/// so "(Edit (Remix" becomes "(Edit) (Remix)".
 fn add_missing_closing_parentheses(text: &mut String) {
     let mut open_count: usize = 0;
     let mut result = String::new();
@@ -735,8 +738,9 @@ fn add_missing_closing_parentheses(text: &mut String) {
         match char {
             '(' => {
                 if open_count > 0 {
+                    // The new group replaces the closed one, so the open count stays the same
+                    result.truncate(result.trim_end().len());
                     result.push_str(") ");
-                    open_count -= 1;
                 } else {
                     open_count += 1;
                 }
@@ -757,6 +761,9 @@ fn add_missing_closing_parentheses(text: &mut String) {
 }
 
 /// Insert opening parentheses for unopened closing parentheses.
+///
+/// Works backwards from the end, so a closing parenthesis after an unopened group opens that group,
+/// and "Edit) Remix)" becomes "(Edit) (Remix)".
 fn add_missing_opening_parentheses(text: &mut String) {
     let mut open_count: usize = 0;
     let mut result = String::new();
@@ -765,8 +772,9 @@ fn add_missing_opening_parentheses(text: &mut String) {
         match char {
             ')' => {
                 if open_count > 0 {
-                    result.push_str(" (");
-                    open_count -= 1;
+                    // The result is reversed, so this opens the group that follows in the text
+                    result.truncate(result.trim_end().len());
+                    result.push_str("( ");
                 } else {
                     open_count += 1;
                 }
@@ -816,40 +824,34 @@ fn use_parenthesis_for_mix(title: &mut String) {
 ///
 /// For example, "(Remix (Edit))" becomes "(Remix) (Edit)".
 fn fix_nested_parentheses(text: &mut String) {
-    // Initialize a stack to keep track of parentheses
-    let mut stack = Vec::new();
+    let mut depth: usize = 0;
     let mut result = String::new();
 
     for char in text.chars() {
         match char {
             '(' => {
-                // If the stack is not empty and the top element is also '(', add a closing ')' before the new '('
-                if let Some(&last_char) = stack.last()
-                    && last_char == '('
-                {
+                // Close the enclosing group before starting a nested one
+                if depth > 0 {
                     result.push_str(") ");
                 }
-                stack.push(char);
+                depth += 1;
                 result.push(char);
             }
             ')' => {
-                // If the stack is not empty, pop an element from the stack
-                if stack.pop().is_some() {
-                    // Add the closing parenthesis only if the stack is empty or the top element is not '('
-                    if stack.is_empty() || stack.last().is_none_or(|&top| top != '(') {
+                // The nested groups were already closed, so only the outermost closing parenthesis is kept
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
                         result.push(char);
                     }
                 }
             }
-            _ => {
-                // Add any other characters to the result
-                result.push(char);
-            }
+            _ => result.push(char),
         }
     }
 
-    // If there are any remaining opening parentheses, close them
-    while stack.pop().is_some() {
+    // Close a group that is still open at the end
+    if depth > 0 {
         result.push(')');
     }
 
@@ -1010,6 +1012,8 @@ mod test_formatting_helpers {
             ("((Hello) World)", "(Hello World)"),
             ("Hello (World)", "Hello (World)"),
             ("(Hello) (World)", "(Hello) (World)"),
+            ("(Remix (Edit))", "(Remix) (Edit)"),
+            ("Song (Remix (Edit", "Song (Remix) (Edit)"),
         ];
 
         for (input, expected) in test_cases {
@@ -1227,7 +1231,14 @@ mod test_parenthesis_balancing {
     fn add_closing_splits_consecutive_opens() {
         let mut text = "(Hello (World)".to_string();
         add_missing_closing_parentheses(&mut text);
-        assert_eq!(text, "(Hello ) (World)");
+        assert_eq!(text, "(Hello) (World)");
+    }
+
+    #[test]
+    fn add_closing_closes_every_group_after_a_split() {
+        let mut text = "Song (Edit (Remix".to_string();
+        add_missing_closing_parentheses(&mut text);
+        assert_eq!(text, "Song (Edit) (Remix)");
     }
 
     #[test]
@@ -1249,6 +1260,13 @@ mod test_parenthesis_balancing {
         let mut text = "Song Edit) (Remix)".to_string();
         add_missing_opening_parentheses(&mut text);
         assert_eq!(text, "(Song Edit) (Remix)");
+    }
+
+    #[test]
+    fn add_opening_opens_every_group_after_a_split() {
+        let mut text = "Edit) Remix)".to_string();
+        add_missing_opening_parentheses(&mut text);
+        assert_eq!(text, "(Edit) (Remix)");
     }
 
     #[test]
