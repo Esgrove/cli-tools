@@ -650,6 +650,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
 - CLI tests of the track-rename binaries set `CLI_TOOLS_SERATO_SUBCRATES` for every binary run,
   to a directory inside the temporary home or to an empty string, which turns the Serato directory off,
   since Windows ignores `HOME` and a run would otherwise write the user's `Duplicates.crate`.
+- Every added or fixed track-rename formatting behavior adds its reproducing cases
+  to the test data tables in `crates/track-rename/tests/test_formatting.rs`, with realistic names.
+  Check that each expected value is the correct result, not only the current output.
 - CLI tests fake `ffprobe`, `ffmpeg`, and other external tools with `cli_tools_common::test_support::fake_tool`.
   The fake tool directory goes on `PATH` for the binary run.
   On Windows the script runs in Git Bash, so a pattern matching a path separator accepts both "/" and "\".
