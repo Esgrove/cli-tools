@@ -606,11 +606,32 @@ fn format_genre_once(genre: &str) -> String {
         formatted_genre = trimmed.to_string();
     }
 
+    remove_duplicate_genres(&mut formatted_genre);
+
     // The rules can shorten a genre below the minimum length, which a second run would then clear
     if formatted_genre.chars().count() < 3 {
         formatted_genre.clear();
     }
     formatted_genre
+}
+
+/// Remove the repeated genres of a comma separated list, ignoring case and keeping the first one.
+///
+/// For example, "Pop, Pop" becomes "Pop".
+fn remove_duplicate_genres(genre: &mut String) {
+    if !genre.contains(", ") {
+        return;
+    }
+    let mut unique: Vec<&str> = Vec::new();
+    for item in genre.split(", ") {
+        if !unique.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
+            unique.push(item);
+        }
+    }
+    let deduplicated = unique.join(", ");
+    if deduplicated.len() != genre.len() {
+        *genre = deduplicated;
+    }
 }
 
 /// Reorder house genres to start with "House".
@@ -633,6 +654,12 @@ mod test_genre_formatting {
     fn collapses_a_repeated_closing_parenthesis_without_a_pair() {
         assert_eq!(format_genre("Funk ())"), "Funk");
         assert_eq!(format_genre("Funk (Soul))"), "Funk (Soul)");
+    }
+
+    #[test]
+    fn removes_a_repeated_genre() {
+        assert_eq!(format_genre("Pop / Pop"), "Pop");
+        assert_eq!(format_genre("Pop, Rock, pop"), "Pop, Rock");
     }
 
     #[test]
@@ -763,8 +790,8 @@ mod test_genre_stable_formatting {
 
     #[test]
     fn collapses_repeated_commas() {
-        assert_stable_genre("Artist,,Artist", "Artist, Artist");
-        assert_stable_genre("Artist  ,Artist", "Artist, Artist");
+        assert_stable_genre("Funk,,Soul", "Funk, Soul");
+        assert_stable_genre("Funk  ,Soul", "Funk, Soul");
     }
 }
 
