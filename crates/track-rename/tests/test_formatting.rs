@@ -146,7 +146,7 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
     },
     FormattingTestData {
         artist: "Daft Punk & Pharrell Williams",
-        correct_artist: "Daft Punk & Pharrell Williams feat. Pharrell",
+        correct_artist: "Daft Punk feat. Pharrell Williams",
         title: "Get Lucky feat. Pharrell",
         correct_title: "Get Lucky",
     },

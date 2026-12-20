@@ -599,6 +599,8 @@ fn move_article_to_front(name: &mut String) {
 ///
 /// Featuring artists already present in the artist string are removed
 /// before the combined "feat." section is appended.
+/// A featured name that is part of a longer artist name, like "Pharrell" in "Pharrell Williams",
+/// moves that artist to the "feat." section under the full name.
 fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
     if let Some(feat_match) = RE_FEAT.find(title.as_str()) {
         let feat = feat_match.as_str().trim_end_matches(['(', ')', '-']).to_string();
@@ -615,14 +617,7 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
         // A comma before the last "&" of a list adds nothing once "and" has become "&"
         let feat = feat.replace(", & ", " & ");
 
-        // Split featuring artists on common delimiters and handle them individually
-        let feat_artists: Vec<&str> = feat
-            .split(&['&', ',', '+'][..])
-            .map(str::trim)
-            .filter(|feat_artist| !feat_artist.is_empty())
-            .collect();
-
-        remove_featured_artists(artist, &feat_artists);
+        let feat = remove_featured_artists(artist, &feat);
 
         let formatted_feat = format!(" feat. {feat}");
         if !artist.contains(&formatted_feat) {
@@ -631,47 +626,97 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
     }
 }
 
-/// Remove the artists of a delimited artist list that equal one of the featured artists,
-/// together with the delimiter that joined them to the list.
+/// Remove the artists of a delimited artist list that are among the featured artists,
+/// together with the delimiter that joined them to the list, and return the featured artist list.
 ///
-/// Only whole names are removed, so "Pharrell" leaves "Daft Punk & Pharrell Williams" as it is.
-/// An artist that consists only of featured artists is kept.
-fn remove_featured_artists(artist: &mut String, featured: &[&str]) {
-    let mut parts: Vec<ArtistPart> = Vec::new();
-    let mut rest = artist.as_str();
+/// An artist is featured when it equals a featured name,
+/// or contains it as whole words, like "Pharrell Williams" for "Pharrell".
+/// The returned list then names it in full, as the artist list does.
+/// Other names are left alone, so "Fire" in "Earth, Wind & Fire" is kept for a featured "Fi".
+/// An artist that consists only of featured artists, or holds a "feat." section, is kept.
+fn remove_featured_artists(artist: &mut String, feat: &str) -> String {
+    let artist_parts = split_artist_list(artist);
+    let mut feat_parts = split_artist_list(feat);
+    let mut removed = vec![false; artist_parts.len()];
+    for feat_part in &mut feat_parts {
+        let feat_name = feat_part.name.trim();
+        if feat_name.is_empty() {
+            continue;
+        }
+        let matching = artist_parts
+            .iter()
+            .position(|part| part.name.trim() == feat_name)
+            .or_else(|| {
+                artist_parts
+                    .iter()
+                    .position(|part| !part.name.contains("feat.") && contains_whole_words(part.name, feat_name))
+            });
+        if let Some(index) = matching
+            && let Some(flag) = removed.get_mut(index)
+        {
+            *flag = true;
+            if let Some(part) = artist_parts.get(index) {
+                feat_part.name = part.name.trim();
+            }
+        }
+    }
+
+    let featured = join_artist_list(feat_parts.iter().filter(|part| !part.name.trim().is_empty()));
+    if removed.iter().any(|flag| *flag) && !removed.iter().all(|flag| *flag) {
+        let remaining = join_artist_list(
+            artist_parts
+                .iter()
+                .zip(&removed)
+                .filter(|(_, removed)| !**removed)
+                .map(|(part, _)| part),
+        );
+        *artist = remaining;
+    }
+    featured
+}
+
+/// Split a delimited artist list into its names with the delimiter before each of them.
+fn split_artist_list(text: &str) -> Vec<ArtistPart<'_>> {
+    let mut parts = Vec::new();
+    let mut rest = text;
     let mut delimiter = "";
     loop {
         let next = ARTIST_DELIMITERS
             .iter()
             .filter_map(|candidate| rest.find(candidate).map(|position| (position, *candidate)))
             .min_by_key(|(position, _)| *position);
-        let Some((position, next_delimiter)) = next else {
+        let Some((name, remaining, next_delimiter)) = next.and_then(|(position, next_delimiter)| {
+            rest.split_at_checked(position)
+                .map(|(name, remaining)| (name, remaining, next_delimiter))
+        }) else {
             parts.push(ArtistPart { delimiter, name: rest });
-            break;
-        };
-        let Some((name, remaining)) = rest.split_at_checked(position) else {
-            return;
+            return parts;
         };
         parts.push(ArtistPart { delimiter, name });
         delimiter = next_delimiter;
         rest = remaining.get(next_delimiter.len()..).unwrap_or_default();
     }
+}
 
-    let kept: Vec<&ArtistPart> = parts
-        .iter()
-        .filter(|part| !featured.contains(&part.name.trim()))
-        .collect();
-    if kept.len() == parts.len() || kept.is_empty() {
-        return;
-    }
-    let mut result = String::with_capacity(artist.len());
-    for (index, part) in kept.iter().enumerate() {
+/// Join artist names with the delimiters before them, leaving out the delimiter of the first name.
+fn join_artist_list<'part, 'artist: 'part>(parts: impl Iterator<Item = &'part ArtistPart<'artist>>) -> String {
+    let mut result = String::new();
+    for (index, part) in parts.enumerate() {
         if index > 0 {
             result.push_str(part.delimiter);
         }
-        result.push_str(part.name);
+        result.push_str(part.name.trim());
     }
-    *artist = result;
+    result
+}
+
+/// Return true when `words` occurs in `text` with no letter or digit directly before or after it.
+fn contains_whole_words(text: &str, words: &str) -> bool {
+    text.match_indices(words).any(|(position, _)| {
+        let before = text.get(..position).and_then(|head| head.chars().next_back());
+        let after = text.get(position + words.len()..).and_then(|tail| tail.chars().next());
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
 }
 
 /// Insert closing parentheses for unclosed opening parentheses.
