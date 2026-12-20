@@ -81,7 +81,8 @@ impl SeratoCrate {
         let mut columns = Vec::new();
         let mut tracks = Vec::new();
 
-        // Parse the version header — must be the first tag.
+        // Parse the version header.
+        // Must be the first tag.
         if offset < data.len() {
             let (tag, value) = read_tag(data, &mut offset)?;
             ensure!(tag == "vrsn", "Expected 'vrsn' header tag, found '{tag}'");
@@ -103,7 +104,8 @@ impl SeratoCrate {
                     }
                 }
                 _ => {
-                    // Unknown top-level tag (e.g. osrt) — skip gracefully.
+                    // Unknown top-level tag (e.g. osrt).
+                    // Skip gracefully.
                 }
             }
         }
@@ -162,8 +164,7 @@ impl SeratoCrate {
 
     /// Write this crate to the default Serato Subcrates directory.
     ///
-    /// The filename is derived from the crate name, with ` > ` hierarchy
-    /// separators encoded as `%%`.
+    /// The filename is derived from the crate name, with ` > ` hierarchy separators encoded as `%%`.
     /// Returns the path of the written file.
     ///
     /// # Errors

@@ -71,8 +71,8 @@ impl Track {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path has no valid extension, its format is
-    /// unsupported, or its file metadata cannot be read.
+    /// Returns an error if the path has no valid extension,
+    /// its format is unsupported, or its file metadata cannot be read.
     pub fn new(path: &Path) -> anyhow::Result<Self> {
         let extension = path
             .extension()
@@ -291,8 +291,8 @@ impl Track {
     ///
     /// # Errors
     ///
-    /// Returns an error if ffmpeg cannot run or convert the file, the output
-    /// cannot be checked or read, or the original cannot be moved to the trash.
+    /// Returns an error if ffmpeg cannot run or convert the file,
+    /// the output cannot be checked or read, or the original cannot be moved to the trash.
     pub fn convert_mp3_to_aif(&self) -> anyhow::Result<Self> {
         let output_path = self.path.with_extension("aif");
         let output_path_string = path_to_string_relative(&output_path);
@@ -372,8 +372,8 @@ impl Track {
             // Rust uses unicode NFD (Normalization Form Decomposed) by default,
             // which converts special chars like "å" to "a\u{30a}",
             // which then get printed as a regular "a".
-            // Use NFC (Normalization Form Composed) from unicode_normalization crate
-            // to retain the correct format and not cause issues later on.
+            // Use NFC (Normalization Form Composed) from unicode_normalization crate to retain the correct format
+            // and not cause issues later on.
             // https://github.com/unicode-rs/unicode-normalization
             .nfc()
             .collect::<String>())

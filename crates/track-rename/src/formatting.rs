@@ -584,8 +584,8 @@ fn remove_unmatched_closing_parenthesis(input: &mut String) {
 
 /// Split "Various Artists" from artist into artist and title from the title string.
 ///
-/// If the artist is "Various Artists", try to parse artist and title
-/// from the title string using " - " as the delimiter.
+/// If the artist is "Various Artists", try to parse artist
+/// and title from the title string using " - " as the delimiter.
 /// Otherwise, strip a leading "Various Artists - " prefix from the artist.
 fn split_various_artists(artist: &mut String, title: &mut String) {
     if artist.eq_ignore_ascii_case("Various Artists") {
