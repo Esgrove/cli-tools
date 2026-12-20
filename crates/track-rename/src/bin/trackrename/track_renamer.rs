@@ -149,10 +149,10 @@ impl TrackRenamer {
         self.gather_files()?;
         let processed = self.process_tracks();
         self.queue_index_changes();
+        // The tracks finished before a fatal error are stored, so the next run does not process them again.
+        let state_updated = self.update_state();
         processed?;
-        self.update_state()?;
-
-        Ok(())
+        state_updated
     }
 
     /// Gather audio files recursively from the root path.
@@ -203,7 +203,8 @@ impl TrackRenamer {
     /// Format tags and rename files if needed.
     ///
     /// # Errors
-    /// Returns an error if processing a track fails, for example when renaming its file fails.
+    /// Returns an error if processing a track fails, for example when a renamed test file cannot be removed,
+    /// or when writing a log fails.
     pub fn process_tracks(&mut self) -> Result<()> {
         if self.config.verbose {
             if self.tracks_count == 0 {
@@ -613,8 +614,13 @@ impl TrackRenamer {
         if is_overwrite {
             print_yellow!("Overwriting existing file: {formatted_path_string}");
         }
-        let outcome = cli_tools_common::safe_rename(&track.path, &formatted_path, policy)
-            .with_context(|| format!("Failed to rename file: {original_path_string}"))?;
+        let outcome = match cli_tools_common::safe_rename(&track.path, &formatted_path, policy) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.report_rename_failure(track, &original_path_string, &error, headers);
+                return Ok(());
+            }
+        };
         match outcome {
             RenameOutcome::Renamed | RenameOutcome::CaseRenamed => {}
             RenameOutcome::Unchanged => {
@@ -633,7 +639,16 @@ impl TrackRenamer {
             fs::remove_file(formatted_path).context("Failed to remove renamed file")?;
         } else {
             // Update track data with the renamed path
-            *track = track.renamed_track(formatted_path, formatted_name.to_string())?;
+            match track.renamed_track(formatted_path.clone(), formatted_name.to_string()) {
+                Ok(renamed) => *track = renamed,
+                Err(error) => {
+                    // The file was renamed, but its new metadata cannot be read for the state,
+                    // so the track keeps its new path and is processed again on the next run.
+                    track.path = formatted_path;
+                    self.report_rename_failure(track, &original_path_string, &error, headers);
+                    return Ok(());
+                }
+            }
         }
         self.stats.renamed += 1;
         if is_overwrite {
@@ -643,6 +658,20 @@ impl TrackRenamer {
         }
         track.print_divider(self.tracks_count, headers.max_index_width);
         Ok(())
+    }
+
+    /// Print why a file could not be renamed, count it, and leave the track out of the state.
+    fn report_rename_failure(
+        &mut self,
+        track: &mut Track,
+        original_path_string: &str,
+        error: &dyn std::fmt::Display,
+        headers: &OutputHeaders,
+    ) {
+        track.not_processed = true;
+        print_error!("Failed to rename file: {original_path_string}\n{error}");
+        track.print_divider(self.tracks_count, headers.max_index_width);
+        self.stats.rename_failed += 1;
     }
 
     /// Print that a different file already has the formatted name and count it as a duplicate.
@@ -1205,6 +1234,47 @@ mod test_track_renamer {
 
         assert!(track.not_processed);
         assert_eq!(renamer.stats.to_rename, 0);
+    }
+
+    /// A file that cannot be renamed is reported and counted, and the tracks after it are still renamed.
+    #[cfg(unix)]
+    #[test]
+    fn failed_rename_does_not_stop_the_following_tracks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
+        let tree = TempTree::new();
+        let locked = tree.join("A/locked.mp3");
+        let open = tree.join("B/open.mp3");
+        for path in [&locked, &open] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            copy(&source, path).unwrap();
+        }
+        // Format the tags first, so the run below only renames.
+        let mut tags_config = Config::new_for_tests();
+        tags_config.tags_only = true;
+        tags_config.no_state = true;
+        TrackRenamer::new_with_config(tree.path().to_path_buf(), tags_config)
+            .run()
+            .unwrap();
+        let locked_directory = tree.join("A");
+        fs::set_permissions(&locked_directory, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut config = Config::new_for_tests();
+        config.test_mode = false;
+        config.no_state = true;
+        config.silent = true;
+        let mut renamer = TrackRenamer::new_with_config(tree.path().to_path_buf(), config);
+        let result = renamer.run();
+        fs::set_permissions(&locked_directory, fs::Permissions::from_mode(0o755)).unwrap();
+
+        result.expect("A failed rename should not fail the run");
+        assert_eq!(renamer.stats.rename_failed, 1);
+        assert_eq!(renamer.stats.renamed, 1);
+        assert!(locked.exists());
+        assert!(tree.join("B/Basic Tags - Song (16-44).mp3").exists());
+        let locked_track = renamer.tracks.iter().find(|track| track.directory == "A").unwrap();
+        assert!(locked_track.not_processed);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub struct Statistics {
     pub tags_fixed: usize,
     pub to_rename: usize,
     pub renamed: usize,
+    pub rename_failed: usize,
     pub to_remove: usize,
     pub removed: usize,
     pub duplicates: usize,
@@ -29,6 +30,7 @@ impl Statistics {
             && self.duplicates == 0
             && self.overwritten == 0
             && self.failed == 0
+            && self.rename_failed == 0
             && self.unreadable_tags == 0
             && self.converted == 0
     }
@@ -42,6 +44,9 @@ impl fmt::Display for Statistics {
             writeln!(formatter, "{}", "Updated:".bold())?;
             writeln!(formatter, "Fix tags:    {} / {}", self.tags_fixed, self.tags)?;
             writeln!(formatter, "Renamed:     {} / {}", self.renamed, self.to_rename)?;
+            if self.rename_failed > 0 {
+                writeln!(formatter, "Not renamed: {}", self.rename_failed)?;
+            }
             if self.converted > 0 {
                 writeln!(formatter, "Converted:   {}", self.converted)?;
             }
@@ -115,6 +120,15 @@ mod test_statistics_no_changes {
     fn unreadable_tags_means_changes() {
         let stats = Statistics {
             unreadable_tags: 1,
+            ..Statistics::default()
+        };
+        assert!(!stats.no_changes());
+    }
+
+    #[test]
+    fn rename_failed_means_changes() {
+        let stats = Statistics {
+            rename_failed: 1,
             ..Statistics::default()
         };
         assert!(!stats.no_changes());
@@ -258,6 +272,7 @@ mod test_statistics_display {
             tags_fixed: 3,
             to_rename: 4,
             renamed: 2,
+            rename_failed: 1,
             to_remove: 3,
             removed: 1,
             duplicates: 2,
@@ -276,5 +291,6 @@ mod test_statistics_display {
         assert!(output.contains("Duplicate:"), "expected 'Duplicate:' in: {output}");
         assert!(output.contains("Failed:"), "expected 'Failed:' in: {output}");
         assert!(output.contains("Unreadable:"), "expected 'Unreadable:' in: {output}");
+        assert!(output.contains("Not renamed:"), "expected 'Not renamed:' in: {output}");
     }
 }

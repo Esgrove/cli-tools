@@ -825,3 +825,35 @@ fn print_mode_does_not_write_the_duplicates_crate() {
     assert!(stdout(&output).contains("Duplicates (1):"), "{}", stdout(&output));
     assert!(!subcrates.join("Duplicates.crate").exists(), "{}", stdout(&output));
 }
+
+#[test]
+fn a_name_too_long_to_rename_does_not_stop_the_following_tracks() {
+    let tree = music_tree();
+    let home = TempTree::new();
+    let long_title = "Long".repeat(75);
+    let mut frames = Vec::new();
+    for (id, value) in [(b"TPE1", "Artist"), (b"TIT2", long_title.as_str())] {
+        frames.extend(id);
+        frames.extend(
+            u32::try_from(value.len() + 1)
+                .expect("the frame should fit")
+                .to_be_bytes(),
+        );
+        frames.extend([0, 0]);
+        frames.extend(text_body(value));
+    }
+    let size = u32::try_from(frames.len()).expect("the tag should fit");
+    let mut contents = b"ID3\x03\x00\x00".to_vec();
+    contents.extend([3, 2, 1, 0].map(|group| ((size >> (group * 7)) & 0x7f) as u8));
+    contents.extend(frames);
+    contents.extend(
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(UNTAGGED_FIXTURE)).expect("the fixture should be read"),
+    );
+    tree.file_with("Music/a long one.mp3", contents);
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    assert!(tree.exists("Music/a long one.mp3"));
+    assert!(tree.exists(FORMATTED_NAME), "{}", stdout(&output));
+}
