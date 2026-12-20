@@ -14,6 +14,8 @@ mod id3_repair;
 pub mod id3_write;
 /// Rename diffs and divider lines printed to the terminal.
 pub mod output;
+/// Ordered regex replacement rules with a set prefilter.
+pub mod regex_rules;
 /// Serato metadata parsing and crate file support.
 pub mod serato;
 /// Persistent state storage for processed tracks.

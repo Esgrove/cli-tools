@@ -120,6 +120,28 @@ fn bench_tags(criterion: &mut Criterion) {
             }
         });
     });
+    group.bench_function("corpus_single_pass", |bencher| {
+        bencher.iter(|| {
+            for (artist, title) in TAG_CORPUS {
+                black_box(formatting::format_tags_single_pass(black_box(artist), black_box(title)));
+            }
+        });
+    });
+    // Most tracks of a library are already formatted, so formatting them again is the common case.
+    let formatted: Vec<(String, String)> = TAG_CORPUS
+        .iter()
+        .map(|(artist, title)| formatting::format_tags_for_artist_and_title(artist, title))
+        .collect();
+    group.bench_function("corpus_formatted", |bencher| {
+        bencher.iter(|| {
+            for (artist, title) in &formatted {
+                black_box(formatting::format_tags_for_artist_and_title(
+                    black_box(artist),
+                    black_box(title),
+                ));
+            }
+        });
+    });
     group.finish();
 }
 

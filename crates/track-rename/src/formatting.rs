@@ -11,6 +11,8 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
+use crate::regex_rules::RegexRules;
+
 static COMMON_SUBSTITUTES: [(&str, &str); 22] = [
     ("\0", "/"),
     ("`", "'"),
@@ -57,282 +59,109 @@ static TITLE_SUBSTITUTES: [(&str, &str); 20] = [
     ("(Clean-", "(Clean "),
     ("(Dirty-", "(Dirty "),
 ];
-static REGEX_COMMON_SUBSTITUTES: LazyLock<[(Regex, &'static str); 11]> = LazyLock::new(|| {
-    [
+static REGEX_COMMON_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
+    RegexRules::new(&[
         // Collapse multiple exclamation marks into one
-        (
-            Regex::new(r"!{2,}").expect("Failed to compile exclamation marks regex"),
-            "!",
-        ),
+        (r"!{2,}", "!"),
         // Remove empty parentheses
-        (
-            Regex::new(r"\(\s*?\)").expect("Failed to compile empty parentheses regex"),
-            "",
-        ),
+        (r"\(\s*?\)", ""),
         // Ensure a space before an opening parenthesis that does not follow another one
-        (
-            Regex::new(r"([^\s(])\(").expect("Failed to compile space before parenthesis regex"),
-            "$1 (",
-        ),
+        (r"([^\s(])\(", "$1 ("),
         // Ensure a space after a closing parenthesis
-        (
-            Regex::new(r"\)([A-Za-z0-9])").expect("Failed to compile space after parenthesis regex"),
-            ") $1",
-        ),
+        (r"\)([A-Za-z0-9])", ") $1"),
         // Collapse multiple consecutive opening parentheses into one
-        (
-            Regex::new(r"\(\s*\){2,}").expect("Failed to compile consecutive opening parentheses regex"),
-            "(",
-        ),
+        (r"\(\s*\){2,}", "("),
         // Collapse multiple consecutive closing parentheses into one
-        (
-            Regex::new(r"\)\s*\){2,}").expect("Failed to compile consecutive closing parentheses regex"),
-            ")",
-        ),
+        (r"\)\s*\){2,}", ")"),
         // Transforms underscore-wrapped text into single-quoted text
-        (
-            Regex::new(r"\s_(.*?)_\s").expect("Failed to compile underscore text regex"),
-            " '$1' ",
-        ),
+        (r"\s_(.*?)_\s", " '$1' "),
         // Remove asterisks after a word boundary
-        (Regex::new(r"\s\*+\b").expect("Failed to compile asterisks regex"), ""),
+        (r"\s\*+\b", ""),
         // Collapses multiple spaces into a single space
-        (
-            Regex::new(r"\s+").expect("Failed to compile multiple spaces regex"),
-            " ",
-        ),
+        (r"\s+", " "),
         // Fix casing for URL parts
-        (
-            Regex::new(r"(?i)\bwww\.").expect("Failed to compile www casing regex"),
-            "www.",
-        ),
-        (
-            Regex::new(r"(?i)\.com\b").expect("Failed to compile com casing regex"),
-            ".com",
-        ),
-    ]
+        (r"(?i)\bwww\.", "www."),
+        (r"(?i)\.com\b", ".com"),
+    ])
 });
-static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 3]> = LazyLock::new(|| {
-    [
+static REGEX_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
+    RegexRules::new(&[
         // Collapse multiple periods into a single period
-        (
-            Regex::new(r"\.{2,}").expect("Failed to compile periods collapse regex"),
-            ".",
-        ),
+        (r"\.{2,}", "."),
         // Replace various opening bracket types with "("
-        (
-            Regex::new(r"[\[{]+").expect("Failed to compile opening brackets regex"),
-            "(",
-        ),
+        (r"[\[{]+", "("),
         // Replace various closing bracket types with ")"
-        (
-            Regex::new(r"[]}]+").expect("Failed to compile closing brackets regex"),
-            ")",
-        ),
-    ]
+        (r"[]}]+", ")"),
+    ])
 });
-static REGEX_NAME_SUBSTITUTES: LazyLock<[(Regex, &'static str); 44]> = LazyLock::new(|| {
-    [
+static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
+    RegexRules::new(&[
         // Matches "12 Inch" or "12Inch" with optional space, case-insensitive
-        (
-            Regex::new(r"(?i)\b12\s?inch\b").expect("Failed to compile 12 inch regex"),
-            "12''",
-        ),
+        (r"(?i)\b12\s?inch\b", "12''"),
         // Matches "12in" or "12 in" with optional space, case-insensitive
-        (
-            Regex::new(r"(?i)\b12\s?in\b").expect("Failed to compile 12 in regex"),
-            "12''",
-        ),
+        (r"(?i)\b12\s?in\b", "12''"),
         // Matches "7 Inch" or "7Inch" with optional space, case-insensitive
-        (
-            Regex::new(r"(?i)\b7\s?inch\b").expect("Failed to compile 7 inch regex"),
-            "7''",
-        ),
+        (r"(?i)\b7\s?inch\b", "7''"),
         // Matches "7in" or "7 in" with optional space, case-insensitive
-        (
-            Regex::new(r"(?i)\b7\s?in\b").expect("Failed to compile 7 in regex"),
-            "7''",
-        ),
+        (r"(?i)\b7\s?in\b", "7''"),
         // Standardize various forms of "featuring" to "feat."
-        (
-            Regex::new(r"(?i)\b(?:feat|ft|featuring)\b\.?").expect("Failed to compile featuring regex"),
-            "feat.",
-        ),
-        (
-            Regex::new(r"(?i)\(\s*(?:feat|ft|featuring)\b\.?").expect("Failed to compile parentheses featuring regex"),
-            "(feat.",
-        ),
+        (r"(?i)\b(?:feat|ft|featuring)\b\.?", "feat."),
+        (r"(?i)\(\s*(?:feat|ft|featuring)\b\.?", "(feat."),
         // Standardize "w/" to "feat."
-        (
-            Regex::new(r"(?i)\sW/").expect("Failed to compile w/ standardize regex"),
-            " feat. ",
-        ),
+        (r"(?i)\sW/", " feat. "),
         // Standardize Remix
-        (
-            Regex::new(r"(?i)\(Rmx\)").expect("Failed to compile rmx parentheses regex"),
-            "(Remix)",
-        ),
-        (
-            Regex::new(r"(?i)\bRmx\b").expect("Failed to compile rmx regex"),
-            "Remix",
-        ),
+        (r"(?i)\(Rmx\)", "(Remix)"),
+        (r"(?i)\bRmx\b", "Remix"),
         // Remove trademark symbols
-        (
-            Regex::new(r"[®™]").expect("Failed to compile trademark remove regex"),
-            "",
-        ),
+        (r"[®™]", ""),
         // Correct name for "Missy Elliott"
-        (
-            Regex::new(r"(?i)\bMissy Elliot\b|\bMissy Elliot$").expect("Failed to compile Missy Elliott regex"),
-            "Missy Elliott",
-        ),
+        (r"(?i)\bMissy Elliot\b|\bMissy Elliot$", "Missy Elliott"),
         // Correct name for "Gang Starr"
-        (
-            Regex::new(r"(?i)\bGangstarr\b|\bGangstarr$").expect("Failed to compile Gang Starr regex"),
-            "Gang Starr",
-        ),
+        (r"(?i)\bGangstarr\b|\bGangstarr$", "Gang Starr"),
         // Fix capitalization for SZA
-        (
-            Regex::new(r"(?i)\bSza\b").expect("Failed to compile SZA capitalize regex"),
-            "SZA",
-        ),
+        (r"(?i)\bSza\b", "SZA"),
         // Fix spelling for "You're"
-        (
-            Regex::new(r"(?i)\bYoure\b").expect("Failed to compile You're regex"),
-            "You're",
-        ),
+        (r"(?i)\bYoure\b", "You're"),
         // Fix spelling for "I'm"
-        (
-            Regex::new(r"(?i)\bIm\b").expect("Failed to compile I'm spelling regex"),
-            "I'm",
-        ),
+        (r"(?i)\bIm\b", "I'm"),
         // Fix spelling for "You've"
-        (
-            Regex::new(r"(?i)\bYouve\b").expect("Failed to compile You've regex"),
-            "You've",
-        ),
+        (r"(?i)\bYouve\b", "You've"),
         // Fix spelling for "Can't"
-        (
-            Regex::new(r"(?i)\bCant\b").expect("Failed to compile Can't regex"),
-            "Can't",
-        ),
+        (r"(?i)\bCant\b", "Can't"),
         // Fix spelling for "Won't"
-        (
-            Regex::new(r"(?i)\bWont\b").expect("Failed to compile Won't regex"),
-            "Won't",
-        ),
+        (r"(?i)\bWont\b", "Won't"),
         // Fix spelling for "Don't"
-        (
-            Regex::new(r"(?i)\bDont\b").expect("Failed to compile Don't regex"),
-            "Don't",
-        ),
+        (r"(?i)\bDont\b", "Don't"),
         // Fix capitalization for "DJ"
-        (
-            Regex::new(r"(?i)\bDj\b").expect("Failed to compile DJ capitalize regex"),
-            "DJ",
-        ),
+        (r"(?i)\bDj\b", "DJ"),
         // Ensure one whitespace after "feat."
-        (
-            Regex::new(r"\bfeat\.([A-Za-z0-9])").expect("Failed to compile feat space regex"),
-            "feat. $1",
-        ),
-        (
-            Regex::new(r"(?i)\b(dirty!)\b").expect("Failed to compile dirty regex"),
-            "(Dirty)",
-        ),
+        (r"\bfeat\.([A-Za-z0-9])", "feat. $1"),
+        (r"(?i)\b(dirty!)\b", "(Dirty)"),
         // Removes "Original Mix" with case-insensitivity
-        (
-            Regex::new(r"(?i)\(Original Mix\)").expect("Failed to compile original mix regex"),
-            "",
-        ),
+        (r"(?i)\(Original Mix\)", ""),
         // Removes "DJCity" with case-insensitivity
-        (
-            Regex::new(r"(?i)\bdjcity\b").expect("Failed to compile djcity regex"),
-            "",
-        ),
-        (
-            Regex::new(r"(?i)\bintro - clean\b").expect("Failed to compile intro clean regex"),
-            "Clean Intro",
-        ),
-        (
-            Regex::new(r"(?i)\bintro - dirty\b").expect("Failed to compile intro dirty regex"),
-            "Dirty Intro",
-        ),
-        (
-            Regex::new(r"(?i)\(clean - intro\)").expect("Failed to compile clean intro parentheses regex"),
-            "(Clean Intro)",
-        ),
-        (
-            Regex::new(r"(?i)\(dirty - intro\)").expect("Failed to compile dirty intro parentheses regex"),
-            "(Dirty Intro)",
-        ),
-        (
-            Regex::new(r"(?i)\bIntro[:\s/+\-&]*outro\b").expect("Failed to compile intro outro regex"),
-            "Intro",
-        ),
-        (
-            Regex::new(r"(?i)\bIntro DJ Dynamite Edit\b").expect("Failed to compile DJ Dynamite Edit regex"),
-            "DJ Dynamite Edit",
-        ),
-        (
-            Regex::new(r"(?i)\bAca In\b").expect("Failed to compile aca in regex"),
-            "Acapella Intro",
-        ),
-        (
-            Regex::new(r"(?i)\bAca intro[:\s/+\-&]*aca outro\b").expect("Failed to compile aca intro outro regex"),
-            "Acapella In-Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella Intro[:\s/+\-&]*aca out\b")
-                .expect("Failed to compile acapella intro out regex"),
-            "Acapella In-Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAca Out\b").expect("Failed to compile aca out regex"),
-            "Acapella Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAcap-In\b").expect("Failed to compile acap in regex"),
-            "Acapella Intro",
-        ),
-        (
-            Regex::new(r"(?i)\bAcap - diy\b").expect("Failed to compile acap diy regex"),
-            "Acapella DIY",
-        ),
-        (
-            Regex::new(r"(?i)\bAcap in[:\s/+\-&]*out\b").expect("Failed to compile acap in out regex"),
-            "Acapella In-Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAcap\b").expect("Failed to compile acap regex"),
-            "Acapella",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella[\s/+\-]*In[:\s/+\-&]*Out\b").expect("Failed to compile acapella in out regex"),
-            "Acapella In-Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella[\s/+\-]*In\b").expect("Failed to compile acapella in regex"),
-            "Acapella Intro",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella Intro[:\s/+\-&]*Out\b").expect("Failed to compile acapella intro out regex"),
-            "Acapella In-Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella-Intro[:\s/+\-&]*Out\b")
-                .expect("Failed to compile acapella intro out dash regex"),
-            "Acapella In-Out",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella-Intro\b").expect("Failed to compile acapella intro dash regex"),
-            "Acapella Intro",
-        ),
-        (
-            Regex::new(r"(?i)\bAcapella-out\b").expect("Failed to compile acapella out dash regex"),
-            "Acapella Out",
-        ),
-    ]
+        (r"(?i)\bdjcity\b", ""),
+        (r"(?i)\bintro - clean\b", "Clean Intro"),
+        (r"(?i)\bintro - dirty\b", "Dirty Intro"),
+        (r"(?i)\(clean - intro\)", "(Clean Intro)"),
+        (r"(?i)\(dirty - intro\)", "(Dirty Intro)"),
+        (r"(?i)\bIntro[:\s/+\-&]*outro\b", "Intro"),
+        (r"(?i)\bIntro DJ Dynamite Edit\b", "DJ Dynamite Edit"),
+        (r"(?i)\bAca In\b", "Acapella Intro"),
+        (r"(?i)\bAca intro[:\s/+\-&]*aca outro\b", "Acapella In-Out"),
+        (r"(?i)\bAcapella Intro[:\s/+\-&]*aca out\b", "Acapella In-Out"),
+        (r"(?i)\bAca Out\b", "Acapella Out"),
+        (r"(?i)\bAcap-In\b", "Acapella Intro"),
+        (r"(?i)\bAcap - diy\b", "Acapella DIY"),
+        (r"(?i)\bAcap in[:\s/+\-&]*out\b", "Acapella In-Out"),
+        (r"(?i)\bAcap\b", "Acapella"),
+        (r"(?i)\bAcapella[\s/+\-]*In[:\s/+\-&]*Out\b", "Acapella In-Out"),
+        (r"(?i)\bAcapella[\s/+\-]*In\b", "Acapella Intro"),
+        (r"(?i)\bAcapella Intro[:\s/+\-&]*Out\b", "Acapella In-Out"),
+        (r"(?i)\bAcapella-Intro[:\s/+\-&]*Out\b", "Acapella In-Out"),
+        (r"(?i)\bAcapella-Intro\b", "Acapella Intro"),
+        (r"(?i)\bAcapella-out\b", "Acapella Out"),
+    ])
 });
 static REGEX_FILENAME_SUBSTITUTES: LazyLock<[(Regex, &str); 2]> = LazyLock::new(|| {
     [
@@ -512,19 +341,11 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     }
     // Convert brackets to parentheses before the spacing rules,
     // so that a bracket group gets the same spacing as a parenthesis group.
-    apply_regex_rules(REGEX_SUBSTITUTES.iter(), &mut formatted_artist, &mut formatted_title);
-    apply_regex_rules(
-        REGEX_COMMON_SUBSTITUTES.iter(),
-        &mut formatted_artist,
-        &mut formatted_title,
-    );
-    apply_regex_rules(
-        REGEX_NAME_SUBSTITUTES.iter(),
-        &mut formatted_artist,
-        &mut formatted_title,
-    );
+    apply_regex_rules(&REGEX_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
+    apply_regex_rules(&REGEX_COMMON_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
+    apply_regex_rules(&REGEX_NAME_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
 
-    apply_regex_rules(REGEX_SUBSTITUTES.iter(), &mut formatted_artist, &mut formatted_title);
+    apply_regex_rules(&REGEX_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
     clean_up_artist(&mut formatted_artist);
     strip_dangling_dashes(&mut formatted_artist);
     strip_dangling_dashes(&mut formatted_title);
@@ -569,8 +390,8 @@ fn clean_up_tags(artist: &mut String, title: &mut String) {
         let artist_before = artist.clone();
         let title_before = title.clone();
 
-        apply_regex_rules(REGEX_SUBSTITUTES.iter(), artist, title);
-        apply_regex_rules(REGEX_COMMON_SUBSTITUTES.iter(), artist, title);
+        apply_regex_rules(&REGEX_SUBSTITUTES, artist, title);
+        apply_regex_rules(&REGEX_COMMON_SUBSTITUTES, artist, title);
         apply_literal_rules(&COMMON_SUBSTITUTES, artist, title);
         clean_up_artist(artist);
         strip_file_extensions(title);
@@ -596,15 +417,9 @@ fn clean_up_artist(artist: &mut String) {
 }
 
 /// Apply each regex rule in order to both the artist and the title.
-fn apply_regex_rules<'rule>(
-    rules: impl Iterator<Item = &'rule (Regex, &'static str)>,
-    artist: &mut String,
-    title: &mut String,
-) {
-    for (regex, replacement) in rules {
-        replace_regex(artist, regex, replacement);
-        replace_regex(title, regex, replacement);
-    }
+fn apply_regex_rules(rules: &RegexRules, artist: &mut String, title: &mut String) {
+    rules.apply(artist);
+    rules.apply(title);
 }
 
 /// Apply each literal rule in order to both the artist and the title.
@@ -626,9 +441,7 @@ fn format_album_once(album: &str) -> String {
         replace_literal(&mut formatted_album, pattern, replacement);
     }
 
-    for (regex, replacement) in REGEX_COMMON_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_album, regex, replacement);
-    }
+    REGEX_COMMON_SUBSTITUTES.apply(&mut formatted_album);
 
     replace_regex(&mut formatted_album, &RE_WWW, "");
     fix_duplicate_parentheses(&mut formatted_album);
@@ -1809,5 +1622,86 @@ mod test_single_pass {
                 "Get Lucky (Drumless Edition)",
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod test_regex_rule_properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Words and symbols that the formatting rules match, so generated text hits many rules at once.
+    const RULE_FRAGMENTS: &[&str] = &[
+        " ",
+        "  ",
+        "\t",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        ".",
+        "..",
+        "!!",
+        "*",
+        "_",
+        "-",
+        " - ",
+        "/",
+        "W/",
+        "12",
+        "7",
+        "inch",
+        "in",
+        "feat",
+        "Ft.",
+        "featuring",
+        "Rmx",
+        "®",
+        "Missy Elliot",
+        "Gangstarr",
+        "sza",
+        "Youre",
+        "im",
+        "Cant",
+        "dj",
+        "dirty!",
+        "Original Mix",
+        "DJCity",
+        "intro - clean",
+        "Intro",
+        "outro",
+        "Aca",
+        "Acap",
+        "Acapella",
+        "Out",
+        "diy",
+        "www.",
+        ".COM",
+        "é",
+        "Ö",
+        "Song",
+    ];
+
+    /// Text built from the rule fragments.
+    fn rule_text() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(RULE_FRAGMENTS), 0..12).prop_map(|fragments| fragments.concat())
+    }
+
+    proptest! {
+        #[test]
+        #[cfg_attr(miri, ignore = "property tests take too long under Miri")]
+        fn prefiltered_rules_match_sequential_rules(text in rule_text()) {
+            for rules in [&*REGEX_SUBSTITUTES, &*REGEX_COMMON_SUBSTITUTES, &*REGEX_NAME_SUBSTITUTES] {
+                let mut prefiltered = text.clone();
+                let mut sequential = text.clone();
+                let prefiltered_changed = rules.apply(&mut prefiltered);
+                let sequential_changed = rules.apply_sequentially(&mut sequential);
+                prop_assert_eq!(&prefiltered, &sequential);
+                prop_assert_eq!(prefiltered_changed, sequential_changed);
+            }
+        }
     }
 }
