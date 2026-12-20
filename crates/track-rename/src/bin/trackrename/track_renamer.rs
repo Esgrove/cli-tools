@@ -458,7 +458,9 @@ impl TrackRenamer {
             match track.convert_mp3_to_aif() {
                 Ok(aif_track) => {
                     self.stats.converted += 1;
-                    self.path_changes.push(PathChange::removed_file(&track.path));
+                    // The index entry of the MP3 moves to the AIF file that replaces it.
+                    self.path_changes
+                        .push(PathChange::moved_file(&track.path, &aif_track.path));
                     *track = aif_track;
                     tag_result = FileTags::read_reporting(track, verbose);
                 }
