@@ -8,9 +8,9 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use anyhow::Context;
+use cli_tools_common::{into_nfc, path_to_file_stem_string, path_to_filename_string};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::file_format::FileFormat;
 use crate::genre::GENRE_MAPPINGS;
@@ -131,10 +131,8 @@ impl Track {
     fn new_with_extension(path: &Path, extension: String, format: FileFormat) -> anyhow::Result<Self> {
         let name = Self::get_nfc_filename_from_path(path)?;
         let root = path.parent().context("Failed to get file root")?.to_owned();
-        let directory = utils::get_filename_from_path(&root).context("Failed to get parent directory name")?;
-
-        // Rebuild the full path with desired Unicode handling
-        let path = dunce::simplified(root.join(format!("{name}.{extension}")).as_path()).to_path_buf();
+        let directory = into_nfc(path_to_filename_string(&root));
+        let path = Self::composed_path(path, &name, &extension);
         let metadata = Self::read_metadata(&path)?;
         Ok(Self {
             name,
@@ -371,21 +369,35 @@ impl Track {
             && other.get(self.name.len() + 1..) == Some(self.extension.as_str())
     }
 
-    /// Get filename from Path with special characters retained instead of decomposed.
+    /// Get the file stem in NFC form, without the bytes that are not valid UTF-8.
+    ///
+    /// macOS can return names decomposed, with "å" as "a\u{30a}", which prints as a plain "a",
+    /// so the name is composed to keep the characters as they look.
+    /// The invalid bytes are dropped, so the formatted name the track gets is clean UTF-8.
     fn get_nfc_filename_from_path(path: &Path) -> anyhow::Result<String> {
-        Ok(path
-            .file_stem()
-            .context("Failed to get file stem")?
-            .to_str()
-            .context("Filename contains invalid Unicode")?
-            // Rust uses unicode NFD (Normalization Form Decomposed) by default,
-            // which converts special chars like "å" to "a\u{30a}",
-            // which then get printed as a regular "a".
-            // Use NFC (Normalization Form Composed) from unicode_normalization crate to retain the correct format
-            // and not cause issues later on.
-            // https://github.com/unicode-rs/unicode-normalization
-            .nfc()
-            .collect::<String>())
+        let name = into_nfc(path_to_file_stem_string(path));
+        if name.is_empty() {
+            anyhow::bail!("Failed to get file stem");
+        }
+        Ok(name)
+    }
+
+    /// Return the path of the file with its name in the given composed form,
+    /// or the original path when the composed name is not the same file on disk.
+    ///
+    /// macOS finds a file under both its composed and decomposed name, so the composed path is used there,
+    /// which keeps the printed and compared paths in one form.
+    /// Other file systems store the bytes as given,
+    /// so a decomposed name or one with invalid bytes is only reachable through the original path,
+    /// and the composed path could even name another file.
+    fn composed_path(path: &Path, name: &str, extension: &str) -> PathBuf {
+        let original = dunce::simplified(path).to_path_buf();
+        let composed = original.with_file_name(format!("{name}.{extension}"));
+        if composed != original && cli_tools_common::paths_refer_to_same_file(&composed, &original) {
+            composed
+        } else {
+            original
+        }
     }
 
     /// Read file metadata for track.
@@ -668,6 +680,42 @@ mod test_track_operations {
             fs::read_to_string(&aif_path).expect("Failed to read AIF file"),
             "existing"
         );
+    }
+
+    #[test]
+    fn decomposed_name_is_composed_and_the_path_finds_the_file() {
+        let tree = TempTree::new();
+        let path = tree.join("Cafe\u{301} - Song.mp3");
+        fs::copy(basic_tags_mp3_path(), &path).expect("Failed to copy MP3 fixture");
+
+        let track = Track::try_from_path(&path).expect("Failed to create Track for decomposed name");
+
+        assert_eq!(track.name, "Café - Song");
+        assert!(
+            track.path.is_file(),
+            "Track path should exist: {}",
+            track.path.display()
+        );
+        assert!(cli_tools_common::paths_refer_to_same_file(&track.path, &path));
+    }
+
+    /// The name loses the invalid bytes, and the path still points to the file on disk.
+    ///
+    /// The test does nothing on file systems that reject such names, like APFS.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_name_is_sanitized_and_the_path_finds_the_file() {
+        let tree = TempTree::new();
+        let Some(path) = tree.non_utf8_file("Music", "invalid", "mp3") else {
+            return;
+        };
+        fs::copy(basic_tags_mp3_path(), &path).expect("Failed to copy MP3 fixture");
+
+        let track = Track::try_from_path(&path).expect("Failed to create Track for non-UTF-8 name");
+
+        assert_eq!(track.name, "invalid");
+        assert_eq!(track.directory, "Music");
+        assert_eq!(track.path, path);
     }
 
     #[test]

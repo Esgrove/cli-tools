@@ -31,7 +31,7 @@ use crate::id3_frames::{self, FrameOutcome, UnreadableFrame};
 use crate::id3_write;
 use crate::output::{print_diff, print_stacked_diff};
 use crate::track::Track;
-use crate::utils::normalize_str;
+use crate::utils::into_nfc;
 
 /// `ID3v2` frames removed when tags are written: lyrics, which DJ software does not use.
 const REMOVED_ID3_FRAMES: [&str; 2] = ["USLT", "SYLT"];
@@ -118,8 +118,8 @@ impl TrackTags {
 
         match (tag.artist(), tag.title()) {
             (Some(artist_tag), Some(title_tag)) => {
-                artist = normalize_str(&artist_tag);
-                title = normalize_str(&title_tag);
+                artist = into_nfc(artist_tag.into_owned());
+                title = into_nfc(title_tag.into_owned());
                 current_name = format!("{artist} - {title}");
             }
             (None, None) => {
@@ -132,7 +132,7 @@ impl TrackTags {
             }
             (None, Some(title_tag)) => {
                 print_yellow!("\nMissing artist tag: {}", track.path.display());
-                title = normalize_str(&title_tag);
+                title = into_nfc(title_tag.into_owned());
                 current_name = format!("{artist} - {title}");
                 if let Some((parsed_artist, _)) = crate::utils::get_tags_from_filename(&track.name) {
                     artist = parsed_artist;
@@ -140,15 +140,15 @@ impl TrackTags {
             }
             (Some(artist_tag), None) => {
                 print_yellow!("\nMissing title tag: {}", track.path.display());
-                artist = normalize_str(&artist_tag);
+                artist = into_nfc(artist_tag.into_owned());
                 current_name = format!("{artist} - {title}");
                 if let Some((_, parsed_title)) = crate::utils::get_tags_from_filename(&track.name) {
                     title = parsed_title;
                 }
             }
         }
-        let album = normalize_str(&tag.album().unwrap_or_default());
-        let genre = normalize_str(&tag.genre().unwrap_or_default());
+        let album = into_nfc(tag.album().unwrap_or_default().into_owned());
+        let genre = into_nfc(tag.genre().unwrap_or_default().into_owned());
         Self::new(current_name, artist, title, album, genre)
     }
 

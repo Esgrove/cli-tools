@@ -7,11 +7,11 @@ use std::time::UNIX_EPOCH;
 use anyhow::Context;
 use colored::Colorize;
 use rayon::prelude::*;
-use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 pub use cli_tools_common::{
-    get_relative_path_from_current_working_directory, path_to_string, path_to_string_relative, resolve_input_path,
+    get_relative_path_from_current_working_directory, into_nfc, path_to_string, path_to_string_relative,
+    resolve_input_path,
 };
 
 use crate::track::Track;
@@ -137,18 +137,12 @@ pub fn get_tags_from_filename(filename: &str) -> Option<(String, String)> {
     }
     let trimmed_filename = filename.trim_start_matches("Various Artists - ").trim();
     if let Some((artist_part, title_part)) = trimmed_filename.split_once(" - ") {
-        let artist = normalize_str(artist_part.trim());
-        let title = normalize_str(title_part.trim());
+        let artist = into_nfc(artist_part.trim().to_string());
+        let title = into_nfc(title_part.trim().to_string());
         Some((artist, title))
     } else {
         None
     }
-}
-
-/// Normalize unicode to NFC form.
-#[must_use]
-pub fn normalize_str(input: &str) -> String {
-    input.nfc().collect::<String>()
 }
 
 /// Write a txt log file for failed tracks to current working directory.
@@ -174,23 +168,9 @@ pub fn is_not_hidden(path: &Path) -> bool {
         .is_none_or(|name| !name.starts_with('.'))
 }
 
-/// Get filename string for given Path.
-///
-/// # Errors
-///
-/// Returns an error if the path has no filename component.
-pub fn get_filename_from_path(path: &Path) -> anyhow::Result<String> {
-    Ok(path
-        .file_name()
-        .context("Failed to get file name")?
-        .to_string_lossy()
-        .replace('\u{FFFD}', ""))
-}
-
 #[cfg(test)]
 mod test_filename_and_tags {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn parses_standard_format() {
@@ -236,24 +216,6 @@ mod test_filename_and_tags {
             Some(("DJ Snake".to_string(), "Turn Down for What".to_string()))
         );
     }
-
-    #[test]
-    fn normal_path_returns_filename() {
-        let result = get_filename_from_path(Path::new("/some/dir/file.mp3")).expect("should get filename");
-        assert_eq!(result, "file.mp3");
-    }
-
-    #[test]
-    fn path_with_unicode_returns_filename() {
-        let result = get_filename_from_path(Path::new("/dir/ångström.aif")).expect("should get unicode filename");
-        assert_eq!(result, "ångström.aif");
-    }
-
-    #[test]
-    fn root_path_with_no_filename_should_error() {
-        let result = get_filename_from_path(Path::new("/"));
-        assert!(result.is_err());
-    }
 }
 
 #[cfg(test)]
@@ -262,30 +224,11 @@ mod test_string_and_path_helpers {
     use std::path::Path;
 
     #[test]
-    fn ascii_string_passes_through_unchanged() {
-        assert_eq!(normalize_str("Hello"), "Hello");
-    }
-
-    #[test]
-    fn nfc_composed_stays_the_same() {
-        assert_eq!(normalize_str("café"), "café");
-    }
-
-    #[test]
-    fn nfd_decomposed_normalizes_to_nfc() {
-        let decomposed = "cafe\u{0301}";
-        assert_eq!(normalize_str(decomposed), "café");
-    }
-
-    #[test]
-    fn empty_string_returns_empty() {
-        assert_eq!(normalize_str(""), "");
-    }
-
-    #[test]
-    fn combining_diaeresis_normalizes_to_composed() {
-        let decomposed = "a\u{0308}";
-        assert_eq!(normalize_str(decomposed), "ä");
+    fn file_name_tags_are_composed() {
+        assert_eq!(
+            get_tags_from_filename("Cafe\u{301} Artist - a\u{308}"),
+            Some(("Café Artist".to_string(), "ä".to_string()))
+        );
     }
 
     #[test]

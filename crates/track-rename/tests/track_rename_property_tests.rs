@@ -21,7 +21,7 @@ use track_rename::genre::format_genre;
 use track_rename::serato::SeratoCrate;
 use track_rename::tags::{FileTags, write_tags};
 use track_rename::track::Track;
-use track_rename::utils::{get_tags_from_filename, normalize_str};
+use track_rename::utils::{get_tags_from_filename, into_nfc};
 
 /// Fixtures whose tags the round trip property rewrites, one of each format.
 const TAG_FIXTURES: [&str; 4] = [
@@ -196,7 +196,7 @@ proptest! {
 
         let parsed = get_tags_from_filename(&format!("{file_artist} - {file_title}"));
 
-        prop_assert_eq!(parsed, Some((normalize_str(&file_artist), normalize_str(&file_title))));
+        prop_assert_eq!(parsed, Some((into_nfc(file_artist), into_nfc(file_title))));
     }
 }
 

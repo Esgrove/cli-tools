@@ -169,10 +169,10 @@ fn bench_utils(criterion: &mut Criterion) {
             }
         });
     });
-    group.bench_function("normalize_str", |bencher| {
+    group.bench_function("into_nfc", |bencher| {
         bencher.iter(|| {
             for filename in FILENAMES {
-                black_box(utils::normalize_str(black_box(filename)));
+                black_box(utils::into_nfc(black_box(filename).to_string()));
             }
         });
     });

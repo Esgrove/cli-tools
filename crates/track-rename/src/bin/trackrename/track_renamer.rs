@@ -528,12 +528,14 @@ impl TrackRenamer {
         let formatted_file_name = format!("{formatted_name}.{}", track.format);
         let formatted_path = track.path_with_new_name(&formatted_file_name);
 
-        let formatted_path_string = utils::path_to_string_relative(&formatted_path);
-        let original_path_string = utils::path_to_string_relative(&track.path);
-
-        if formatted_path_string == original_path_string {
+        // Compare the paths, not their display strings,
+        // which drop the bytes of a name that are not valid UTF-8 and would hide the rename that removes them.
+        if formatted_path == track.path {
             return Ok(());
         }
+
+        let formatted_path_string = utils::path_to_string_relative(&formatted_path);
+        let original_path_string = utils::path_to_string_relative(&track.path);
 
         // The formatted path can name the track file itself under another spelling,
         // such as a capitalization only change on a case-insensitive file system,
@@ -930,7 +932,7 @@ impl TagWriteOutcome {
 #[cfg(test)]
 mod test_track_renamer {
     use super::*;
-    use track_rename::utils::is_not_hidden;
+    use cli_tools_common::is_hidden_path;
 
     use std::fs::File;
     use std::fs::copy;
@@ -1204,7 +1206,7 @@ mod test_track_renamer {
         for entry in fs::read_dir(test_dir).expect("Failed to read test directory") {
             let entry = entry.expect("Failed to read entry");
             let path = entry.path();
-            if path.is_file() && is_not_hidden(&path) {
+            if path.is_file() && !is_hidden_path(&path) {
                 let (tree, temp_file) = temp_test_file(&path);
                 copy(&path, &temp_file).expect("Failed to copy test file");
                 assert!(temp_file.exists());

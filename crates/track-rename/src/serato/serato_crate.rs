@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use cli_tools_common::{os_str_to_string, path_to_string};
 use colored::Colorize;
 
 /// The default version string used by Serato crate files.
@@ -270,7 +271,7 @@ pub fn default_subcrates_directory() -> Result<PathBuf> {
 #[must_use]
 pub fn crate_name_from_path(path: &Path) -> String {
     path.file_stem()
-        .map_or_default(|stem| stem.to_string_lossy().replace("%%", " > "))
+        .map_or_default(|stem| os_str_to_string(stem).replace("%%", " > "))
 }
 
 /// Derive a `.crate` filename from a display name.
@@ -305,12 +306,13 @@ fn encode_utf16be(string: &str) -> Vec<u8> {
 ///
 /// On macOS, Serato stores paths relative to the volume root (without the leading `/`).
 fn path_to_crate_string(path: &Path) -> String {
-    let path_str = path.to_string_lossy();
-    if cfg!(target_os = "macos") {
-        path_str.strip_prefix('/').unwrap_or(&path_str).to_string()
-    } else {
-        path_str.to_string()
+    let path_string = path_to_string(path);
+    if cfg!(target_os = "macos")
+        && let Some(relative) = path_string.strip_prefix('/')
+    {
+        return relative.to_string();
     }
+    path_string
 }
 
 /// Read a single TLV (tag-length-value) entry from `data` at the given `offset`.
