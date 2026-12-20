@@ -513,6 +513,30 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "DJ DJ DJ DJ DJ",
         correct_title: "DJ DJ DJ DJ DJ",
     },
+    FormattingTestData {
+        artist: "Mo¨tley Cru¨e",
+        correct_artist: "Mötley Crüe",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Beyonce¨",
+        correct_artist: "Beyoncë",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Ma¨dchen U¨ber Alles",
+        correct_title: "Mädchen Über Alles",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Nai¨ve O¨l",
+        correct_title: "Naïve Öl",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
