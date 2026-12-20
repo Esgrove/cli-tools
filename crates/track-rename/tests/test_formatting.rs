@@ -558,6 +558,60 @@ static REMOVE_BPM_AND_KEY_TEST_DATA: &[FormattingTestData] = &[
         title: "650 CC",
         correct_title: "650 CC",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Hot 97 FM",
+        correct_title: "Hot 97 FM",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Top 100 DJs",
+        correct_title: "Top 100 DJs",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Poison (95 EQ)",
+        correct_title: "Poison (95 EQ)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Section 80 EP",
+        correct_title: "Section 80 EP",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Route 66 VIP",
+        correct_title: "Route 66 VIP",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (99 VIP)",
+        correct_title: "Song (99 VIP)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (124 F#m)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song 124 8A",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (124 BPM)",
+        correct_title: "Song",
+    },
 ];
 
 static WHITESPACE_TEST_DATA: &[FormattingTestData] = &[

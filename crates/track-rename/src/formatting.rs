@@ -209,13 +209,22 @@ static RE_BPM_WITH_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9]|1[0-6][0-9]|17[0-9])bpm\b")
         .expect("Failed to compile BPM with text regex")
 });
+// Matches a BPM followed by a key or the text "bpm", within parentheses at the end of a string.
+// The key is a Camelot key such as "8A" or a note such as "F#m",
+// so a number followed by a word, like "(99 VIP)", is kept.
 static RE_BPM_WITH_TEXT_PARENTHESES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\s\((?:5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9]|1[0-6][0-9]|17[0-9])\s?[a-zA-Z]{2,3}\)$")
-        .expect("Failed to compile BPM with text parentheses regex")
+    Regex::new(
+        r"\s\((?:5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9]|1[0-6][0-9]|17[0-9])\s?(?:(?:1[0-2]|[1-9])[ABab]|[A-Ga-g][#b]?m?|(?i:bpm))\)$",
+    )
+    .expect("Failed to compile BPM with text parentheses regex")
 });
+// Matches a BPM followed by a key or the text "bpm" at the end of a string,
+// so "Hot 97 FM" and "Route 66 VIP" are kept.
 static RE_BPM_WITH_EXTRA_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9]|1[0-6][0-9]|17[0-9])\s?[a-zA-Z]{2,3}$")
-        .expect("Failed to compile BPM with extra text regex")
+    Regex::new(
+        r"\b(?:5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9]|1[0-6][0-9]|17[0-9])\s?(?:(?:1[0-2]|[1-9])[ABab]|[A-Ga-g][#b]?m?|(?i:bpm))$",
+    )
+    .expect("Failed to compile BPM with extra text regex")
 });
 
 // Matches any text within parentheses that contains a dash, separating it into two groups
