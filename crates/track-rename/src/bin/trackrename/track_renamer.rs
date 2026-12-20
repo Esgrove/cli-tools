@@ -464,20 +464,7 @@ impl TrackRenamer {
         // Zero-size files have already been skipped, so read directly without checking the size again.
         let mut tag_result = FileTags::read_reporting(track, verbose);
         if tag_result.is_none() && self.config.convert_failed && track.format == FileFormat::Mp3 {
-            println!("Converting MP3 to AIF...");
-            match track.convert_mp3_to_aif() {
-                Ok(aif_track) => {
-                    self.stats.converted += 1;
-                    // The index entry of the MP3 moves to the AIF file that replaces it.
-                    self.path_changes
-                        .push(PathChange::moved_file(&track.path, &aif_track.path));
-                    *track = aif_track;
-                    tag_result = FileTags::read_reporting(track, verbose);
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                }
-            }
+            tag_result = self.convert_to_aif(track, verbose);
         }
         if tag_result.is_none() {
             self.stats.failed += 1;
@@ -486,6 +473,36 @@ impl TrackRenamer {
             }
         }
         tag_result
+    }
+
+    /// Convert an MP3 whose tags cannot be read to AIF and read the tags of the result.
+    ///
+    /// Print mode only reports the conversion, and without `--force` the user confirms it first,
+    /// since the MP3 is moved to the trash afterwards.
+    fn convert_to_aif(&mut self, track: &mut Track, verbose: bool) -> Option<ReadTags> {
+        if self.config.print_only {
+            println!("{}", format!("Would convert MP3 to AIF: {track}").yellow());
+            return None;
+        }
+        println!("Convert MP3 to AIF: {track}");
+        if !self.config.force && !confirm() {
+            return None;
+        }
+        println!("Converting MP3 to AIF...");
+        match track.convert_mp3_to_aif() {
+            Ok(aif_track) => {
+                self.stats.converted += 1;
+                // The index entry of the MP3 moves to the AIF file that replaces it.
+                self.path_changes
+                    .push(PathChange::moved_file(&track.path, &aif_track.path));
+                *track = aif_track;
+                FileTags::read_reporting(track, verbose)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                None
+            }
+        }
     }
 
     /// Show tag changes and write them to the file if confirmed.

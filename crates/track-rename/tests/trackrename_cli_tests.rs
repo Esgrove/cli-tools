@@ -755,3 +755,58 @@ fn file_whose_id3_tag_cannot_be_walked_is_left_unchanged() {
     assert!(stdout(&output).contains("Unreadable:  1"), "{}", stdout(&output));
     assert!(tree.read("track-rename-failed.txt").contains("unformatted name.mp3"));
 }
+
+/// Install a fake `ffmpeg` in `tools` that creates `marker` when it runs and then fails.
+fn marker_ffmpeg(tools: &Path, marker: &Path) {
+    let script = format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display());
+    cli_tools_common::test_support::fake_tool(tools, "ffmpeg", &script);
+}
+
+#[test]
+fn print_mode_does_not_convert_an_unreadable_mp3() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("tools");
+    let marker = home.join("ffmpeg-ran");
+    marker_ffmpeg(&tools, &marker);
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--print", "--convert"],
+        &tree.join("Music"),
+        tree.path(),
+        &[("PATH", tools.as_os_str())],
+    );
+
+    assert_success(&output);
+    assert!(!marker.exists(), "ffmpeg should not run in print mode");
+    assert!(
+        stdout(&output).contains("Would convert MP3 to AIF"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()]);
+}
+
+#[test]
+fn conversion_without_confirmation_does_not_run() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("tools");
+    let marker = home.join("ffmpeg-ran");
+    marker_ffmpeg(&tools, &marker);
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--convert"],
+        &tree.join("Music"),
+        tree.path(),
+        &[("PATH", tools.as_os_str())],
+    );
+
+    assert_success(&output);
+    assert!(!marker.exists(), "ffmpeg should not run without a confirmation");
+    assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()]);
+}
