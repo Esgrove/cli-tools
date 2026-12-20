@@ -500,9 +500,16 @@ impl MftScanner {
         full_path
     }
 
-    /// Check if a volume is NTFS formatted.
+    /// Check if a volume is a local NTFS volume.
+    ///
+    /// A remote drive is rejected before its volume information is read,
+    /// since that call blocks for the network timeout on a disconnected mapping.
     #[cfg(windows)]
     fn is_ntfs_volume(drive_letter: char) -> Result<bool> {
+        if cli_tools_common::is_network_path(std::path::Path::new(&format!("{drive_letter}:\\"))) {
+            return Ok(false);
+        }
+
         let root_path: Vec<u16> = format!("{drive_letter}:\\")
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -530,8 +537,7 @@ impl MftScanner {
             .trim_end_matches('\0')
             .to_uppercase();
 
-        let is_remote = cli_tools_common::is_network_path(std::path::Path::new(&format!("{drive_letter}:/")));
-        Ok(is_local_ntfs(&fs_name, is_remote))
+        Ok(is_local_ntfs(&fs_name, false))
     }
 
     /// Enumerate every MFT entry with `read_buffer`,
@@ -789,12 +795,18 @@ impl<'a> DirectoryPathMemo<'a> {
 }
 
 /// Detect all available local NTFS volumes on the system.
+///
+/// Remote drives are skipped before their volume information is read,
+/// since that call blocks for the network timeout on a disconnected mapping.
 #[cfg(windows)]
 pub fn detect_ntfs_volumes() -> Vec<char> {
     let mut volumes = Vec::new();
 
     for letter in 'A'..='Z' {
         let drive_path = format!("{letter}:\\");
+        if cli_tools_common::is_network_path(std::path::Path::new(&drive_path)) {
+            continue;
+        }
 
         let root_path: Vec<u16> = drive_path.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -817,10 +829,7 @@ pub fn detect_ntfs_volumes() -> Vec<char> {
                 .trim_end_matches('\0')
                 .to_uppercase();
 
-            if is_local_ntfs(
-                &fs_name,
-                cli_tools_common::is_network_path(std::path::Path::new(&drive_path)),
-            ) {
+            if is_local_ntfs(&fs_name, false) {
                 debug!("Detected local NTFS volume: {letter}:");
                 volumes.push(letter);
             }
