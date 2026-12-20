@@ -103,12 +103,15 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
     RegexRules::new(&[
         // Matches "12 Inch" or "12Inch" with optional space, case-insensitive
         (r"(?i)\b12\s?inch\b", "12''"),
-        // Matches "12in" or "12 in" with optional space, case-insensitive
-        (r"(?i)\b12\s?in\b", "12''"),
         // Matches "7 Inch" or "7Inch" with optional space, case-insensitive
         (r"(?i)\b7\s?inch\b", "7''"),
-        // Matches "7in" or "7 in" with optional space, case-insensitive
-        (r"(?i)\b7\s?in\b", "7''"),
+        // Matches "7in", "7 in", "12in", or "12 in" only where it names a record size,
+        // at the end, before a closing parenthesis or a dash, or before a word like "Mix",
+        // so titles like "7 In The Morning" keep their words.
+        (
+            r"(?i)\b(7|12)\s?in\b(\s*(?:$|\)|-|(?:Mix|Edit|Version|Vinyl)\b))",
+            "$1''$2",
+        ),
         // Standardize various forms of "featuring" to "feat.".
         // A bare word without a dot at the end is a name like "Little Feat", so something must follow it.
         (r"(?i)\b(?:feat|ft|featuring)\b(?:\.|(\s*\S))", "feat.$1"),

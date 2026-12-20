@@ -405,6 +405,30 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Dixie Chicken",
         correct_title: "Dixie Chicken",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "7 In The Morning",
+        correct_title: "7 In The Morning",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "12 In A Row",
+        correct_title: "12 In A Row",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song 12 In",
+        correct_title: "Song 12''",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (7 In Mix)",
+        correct_title: "Song (7'' Mix)",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
