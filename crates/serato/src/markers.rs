@@ -836,6 +836,18 @@ mod test_cue_and_loop {
     }
 
     #[test]
+    fn labels_are_limited_in_length() {
+        let longest = [vec![b'A'; MAXIMUM_LABEL_BYTES], vec![0]].concat();
+        let cue = Cue::load(&cue_bytes(0, 0, [1, 2, 3], &longest)).expect("longest label");
+        assert_eq!(cue.name.len(), MAXIMUM_LABEL_BYTES);
+        let too_long = [vec![b'A'; MAXIMUM_LABEL_BYTES + 1], vec![0]].concat();
+        assert!(matches!(
+            Cue::load(&cue_bytes(0, 0, [1, 2, 3], &too_long)),
+            Err(MarkersError::SizeLimit)
+        ));
+    }
+
+    #[test]
     fn labels_preserve_whitespace_and_accept_only_zero_padding() {
         for label in [b"  Drop \t\0".as_slice(), b" \t\0", b"Drop\0\0\0"] {
             let cue = Cue::load(&cue_bytes(0, 0, [1, 2, 3], label)).expect("terminated label");
@@ -980,6 +992,91 @@ mod test_markers_parse {
         payload.extend_from_slice(&[0, 0, 0]);
         let markers = Markers::parse(&encode(&payload)).expect("parses");
         assert_eq!(markers, vec![Markers::BpmLock(BpmLock { enabled: false })]);
+    }
+
+    /// Returns one Markers2 record: the null-terminated name, the big-endian data length, and the data.
+    fn record(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(data.len()).expect("record length");
+        [name, b"\0", &length.to_be_bytes(), data].concat()
+    }
+
+    #[test]
+    fn parses_cue_and_loop_records() {
+        let cue = [
+            &[0x00, 0x02][..],
+            &2000_u32.to_be_bytes(),
+            &[0x00, 0x00, 0xFF, 0x00, 0x00, 0x00],
+            b"Drop\0",
+        ]
+        .concat();
+        let saved_loop = [
+            &[0x00, 0x01][..],
+            &500_u32.to_be_bytes(),
+            &2000_u32.to_be_bytes(),
+            &[0xFF; 4],
+            &[0x00, 0x27, 0xAA, 0xE1, 0x00, 0x01],
+            b"Intro\0",
+        ]
+        .concat();
+        let payload = [
+            &[0x01, 0x01][..],
+            &record(b"CUE", &cue),
+            &record(b"LOOP", &saved_loop),
+            &[0x00],
+        ]
+        .concat();
+        let markers = Markers::parse(&encode(&payload)).expect("parses");
+        assert_eq!(
+            markers,
+            vec![
+                Markers::Cue(Cue {
+                    index: 2,
+                    position: 2000,
+                    color: Color::new([0x00, 0xFF, 0x00]),
+                    name: String::from("Drop"),
+                }),
+                Markers::Loop(Loop {
+                    index: 1,
+                    start_position: 500,
+                    end_position: 2000,
+                    color: Color::new_argb([0x00, 0x27, 0xAA, 0xE1]),
+                    locked: true,
+                    name: String::from("Intro"),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn record_names_are_limited_to_64_bytes() {
+        let longest = [&[0x01, 0x01][..], &record(&[b'A'; 64], &[]), &[0x00]].concat();
+        assert_eq!(Markers::parse(&encode(&longest)).expect("64-byte name"), []);
+        let too_long = [&[0x01, 0x01][..], &record(&[b'A'; 65], &[]), &[0x00]].concat();
+        assert!(matches!(
+            Markers::parse(&encode(&too_long)),
+            Err(MarkersError::InvalidRecordType)
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "decodes thousands of records, which takes over a minute under Miri")]
+    fn record_count_is_limited() {
+        let payload = |count: usize| {
+            let mut payload = vec![0x01, 0x01];
+            for _ in 0..count {
+                payload.extend(record(b"FLIP", &[]));
+            }
+            payload.push(0);
+            payload
+        };
+        assert_eq!(
+            Markers::parse(&encode(&payload(MAXIMUM_RECORDS))).expect("maximum records"),
+            []
+        );
+        assert!(matches!(
+            Markers::parse(&encode(&payload(MAXIMUM_RECORDS + 1))),
+            Err(MarkersError::SizeLimit)
+        ));
     }
 
     #[test]
