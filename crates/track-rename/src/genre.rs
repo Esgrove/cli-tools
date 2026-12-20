@@ -338,7 +338,7 @@ static COMMON_SUBSTITUTES: [(&str, &str); 7] = [
     ("\u{FFFD}", " "),
 ];
 
-static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 7]> = LazyLock::new(|| {
+static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 5]> = LazyLock::new(|| {
     [
         // Replace various opening bracket types with "("
         (
@@ -348,16 +348,6 @@ static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 7]> = LazyLock::new(|
         // Replace various closing bracket types with ")"
         (
             Regex::new(r"[]}]+").expect("Failed to compile closing brackets regex"),
-            ")",
-        ),
-        // Collapse multiple consecutive opening parentheses into one
-        (
-            Regex::new(r"\(\s*\){2,}").expect("Failed to compile consecutive opening parentheses regex"),
-            "(",
-        ),
-        // Collapse multiple consecutive closing parentheses into one
-        (
-            Regex::new(r"\)\s*\){2,}").expect("Failed to compile consecutive closing parentheses regex"),
             ")",
         ),
         // Collapse repeated commas into one
@@ -564,6 +554,10 @@ static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 44]> = LazyLock::new(|| 
     ]
 });
 
+/// Matches a pair of parentheses with nothing but whitespace between them.
+static RE_EMPTY_PARENTHESES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(\s*\)").expect("Failed to compile empty parentheses regex"));
+
 static RE_HOUSE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^,]* House$").expect("Failed to compile house genre regex"));
 
@@ -590,6 +584,8 @@ fn format_genre_once(genre: &str) -> String {
     for (regex, replacement) in REGEX_SUBSTITUTES.iter() {
         formatting::replace_regex(&mut formatted_genre, regex, replacement);
     }
+    formatting::collapse_unbalanced_parentheses(&mut formatted_genre);
+    formatting::replace_regex(&mut formatted_genre, &RE_EMPTY_PARENTHESES, "");
 
     for (regex, replacement) in REGEX_MAPPINGS.iter() {
         formatting::replace_regex(&mut formatted_genre, regex, replacement);
@@ -632,6 +628,12 @@ fn reorder_house_genres(genre: &mut String) {
 #[cfg(test)]
 mod test_genre_formatting {
     use super::*;
+
+    #[test]
+    fn collapses_a_repeated_closing_parenthesis_without_a_pair() {
+        assert_eq!(format_genre("Funk ())"), "Funk");
+        assert_eq!(format_genre("Funk (Soul))"), "Funk (Soul)");
+    }
 
     #[test]
     fn test_rnb() {

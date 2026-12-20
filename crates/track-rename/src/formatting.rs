@@ -73,10 +73,6 @@ static REGEX_COMMON_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"([^\s(])\(", "$1 ("),
         // Ensure a space after a closing parenthesis
         (r"\)([A-Za-z0-9])", ") $1"),
-        // Collapse multiple consecutive opening parentheses into one
-        (r"\(\s*\){2,}", "("),
-        // Collapse multiple consecutive closing parentheses into one
-        (r"\)\s*\){2,}", ")"),
         // Transforms underscore-wrapped text into single-quoted text
         (r"\s_(.*?)_\s", " '$1' "),
         // Remove asterisks at the start of a word, keeping the space before them
@@ -346,6 +342,32 @@ pub(crate) fn format_until_stable<T: PartialEq>(input: T, format_once: impl Fn(&
     formatted
 }
 
+/// Collapse runs of the parenthesis that has more occurrences than its pair into one.
+///
+/// "Funk ())" becomes "Funk ()" and "Album (Deluxe))" becomes "Album (Deluxe)",
+/// while balanced nesting like "Song (Edit (Remix))" is left as it is.
+/// Whitespace between the repeated parentheses is removed with them.
+pub(crate) fn collapse_unbalanced_parentheses(text: &mut String) {
+    let open_count = text.matches('(').count();
+    let close_count = text.matches(')').count();
+    let repeated = match open_count.cmp(&close_count) {
+        Ordering::Greater => '(',
+        Ordering::Less => ')',
+        Ordering::Equal => return,
+    };
+    let mut result = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character == repeated && result.trim_end().ends_with(repeated) {
+            result.truncate(result.trim_end().len());
+            continue;
+        }
+        result.push(character);
+    }
+    if result.len() != text.len() {
+        *text = result;
+    }
+}
+
 /// Apply a regex replacement in place, allocating only when the pattern matches.
 pub(crate) fn replace_regex(text: &mut String, regex: &Regex, replacement: &str) {
     if let Cow::Owned(replaced) = regex.replace_all(text, replacement) {
@@ -374,6 +396,8 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     // so that a bracket group gets the same spacing as a parenthesis group.
     apply_regex_rules(&REGEX_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
     apply_regex_rules(&REGEX_COMMON_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
+    collapse_unbalanced_parentheses(&mut formatted_artist);
+    collapse_unbalanced_parentheses(&mut formatted_title);
     apply_regex_rules(&REGEX_NAME_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
 
     apply_regex_rules(&REGEX_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
@@ -440,6 +464,8 @@ fn clean_up_tags(artist: &mut String, title: &mut String) {
 
         apply_regex_rules(&REGEX_SUBSTITUTES, artist, title);
         apply_regex_rules(&REGEX_COMMON_SUBSTITUTES, artist, title);
+        collapse_unbalanced_parentheses(artist);
+        collapse_unbalanced_parentheses(title);
         apply_literal_rules(&COMMON_SUBSTITUTES, artist, title);
         clean_up_artist(artist);
         strip_file_extensions(title);
@@ -486,6 +512,7 @@ fn format_album_once(album: &str) -> String {
     COMMON_SUBSTITUTES.apply(&mut formatted_album);
 
     REGEX_COMMON_SUBSTITUTES.apply(&mut formatted_album);
+    collapse_unbalanced_parentheses(&mut formatted_album);
 
     replace_regex(&mut formatted_album, &RE_WWW, "");
     fix_duplicate_parentheses(&mut formatted_album);
@@ -1232,6 +1259,17 @@ mod test_format_album {
     }
 
     #[test]
+    fn collapses_a_repeated_closing_parenthesis_without_a_pair() {
+        assert_eq!(format_album("Album (Deluxe))"), "Album (Deluxe)");
+        assert_eq!(format_album("Album ((Deluxe)"), "Album (Deluxe)");
+    }
+
+    #[test]
+    fn keeps_balanced_nested_parentheses() {
+        assert_eq!(format_album("Album (Edit (Remix))"), "Album (Edit (Remix))");
+    }
+
+    #[test]
     fn removes_www_prefix() {
         assert_eq!(format_album("www.example.com"), "example.com");
     }
@@ -1640,7 +1678,7 @@ mod test_stable_formatting {
 
     #[test]
     fn album_consecutive_opening_parentheses_are_stable() {
-        assert_stable_album("Artist((", "Artist ((");
+        assert_stable_album("Artist((", "Artist (");
         assert_stable_album("[ - )", "[)");
     }
 
