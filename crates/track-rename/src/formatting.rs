@@ -116,8 +116,8 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         // A bare word without a dot at the end is a name like "Little Feat", so something must follow it.
         (r"(?i)\b(?:feat|ft|featuring)\b(?:\.|(\s*\S))", "feat.$1"),
         (r"(?i)\(\s*(?:feat|ft|featuring)\b\.?", "(feat."),
-        // Standardize "w/" to "feat."
-        (r"(?i)\sW/", " feat. "),
+        // Standardize "w/" to "feat.", except in "w/o", which means without
+        (r"(?i)\sW/(o\w|[^o])", " feat. $1"),
         // Standardize Remix
         (r"(?i)\(Rmx\)", "(Remix)"),
         (r"(?i)\bRmx\b", "Remix"),

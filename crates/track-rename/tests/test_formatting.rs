@@ -429,6 +429,12 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Song (7 In Mix)",
         correct_title: "Song (7'' Mix)",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song w/o Drums",
+        correct_title: "Song w/o Drums",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
