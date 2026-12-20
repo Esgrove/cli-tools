@@ -1,7 +1,8 @@
 //! End to end tests for the `trackrename` binary on temporary music directories.
 //!
-//! Each test copies a tagged fixture under a name that does not match its tags into a temporary tree,
-//! runs the compiled binary with the force and rename flags, and asserts the files and the filefind index afterwards.
+//! Each test copies tagged fixtures, or writes unreadable MP3 files, into a temporary tree,
+//! runs the compiled binary on it, and asserts the files, the tags, the logs, and the filefind index afterwards.
+//! Conversions run a fake `ffmpeg` from a temporary `PATH`.
 //! The binary runs with an empty `CLI_TOOLS_CONFIG`, so it reads no user config,
 //! and keeps its state database inside an empty home directory.
 //! The filefind index variables point into the home directory, so no run touches the user's index.
@@ -24,6 +25,16 @@ const FORMATTED_NAME: &str = "Music/Basic Tags - Song (16-44).mp3";
 
 /// Arguments for a run that answers every prompt and renames every file.
 const ARGUMENTS: [&str; 2] = ["--force", "--rename"];
+
+/// Fixture with extended tags, including a genre, relative to the crate directory.
+const EXTENDED_FIXTURE: &str = "tests/files/extended_tags/Extended Tags - Song - 16-44.mp3";
+
+/// AIF fixture that the fake `ffmpeg` writes as its conversion output.
+#[cfg(target_os = "linux")]
+const AIF_FIXTURE: &str = "tests/files/basic_tags/Basic Tags - Song - 16-44.aif";
+
+/// Start of an MP3 file whose `ID3v2` header names an unsupported version, so reading its tags fails.
+const UNREADABLE_MP3_HEADER: &[u8] = b"ID3\x09\x00\x00\x00\x00\x01\x00";
 
 /// Build a binary invocation that reads no config and keeps its databases under `home`.
 fn trackrename_command(home: &Path) -> Command {
@@ -191,4 +202,383 @@ fn unchanged_tracks_are_skipped_through_the_shared_state_database() {
     );
     assert!(!stdout(&second).contains("Rename file:"));
     assert!(tree.exists(FORMATTED_NAME));
+}
+
+/// Copy the fixture at `fixture`, relative to the crate directory, to `relative` inside `tree`.
+fn copy_named_fixture(tree: &TempTree, fixture: &str, relative: &str) -> PathBuf {
+    let destination = tree.file(relative);
+    fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &destination).expect("the fixture should be copied");
+    destination
+}
+
+/// Write an MP3 file whose tags cannot be read to `relative` inside `tree`.
+fn write_unreadable_mp3(tree: &TempTree, relative: &str) -> PathBuf {
+    let mut contents = UNREADABLE_MP3_HEADER.to_vec();
+    contents.extend(std::iter::repeat_n(0xAB_u8, 2048));
+    tree.file_with(relative, contents)
+}
+
+/// Run the binary in `working_directory` with extra environment variables.
+fn run_trackrename_with(
+    home: &Path,
+    arguments: &[&str],
+    root: &Path,
+    working_directory: &Path,
+    environment: &[(&str, &std::ffi::OsStr)],
+) -> Output {
+    let mut command = trackrename_command(home);
+    command.current_dir(working_directory).args(arguments).arg(root);
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command.output().expect("the trackrename binary should run")
+}
+
+/// Standard error as text.
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Artist and title tags read back from the file.
+fn read_artist_and_title(path: &Path) -> (Option<String>, Option<String>) {
+    let track = track_rename::track::Track::try_from_path(path).expect("the track should be created");
+    let tags = track.read_tags(false).expect("the tags should be read");
+    (tags.artist().map(String::from), tags.title().map(String::from))
+}
+
+#[test]
+fn tags_only_fixes_the_tags_and_keeps_the_file_name() {
+    let tree = music_tree();
+    let home = TempTree::new();
+
+    let output = run_trackrename(home.path(), &["--force", "--tags-only"], &tree.join("Music"));
+
+    assert_success(&output);
+    assert!(tree.exists(UNFORMATTED_NAME));
+    assert!(!tree.exists(FORMATTED_NAME));
+    assert_eq!(
+        read_artist_and_title(&tree.join(UNFORMATTED_NAME)),
+        (Some("Basic Tags".to_string()), Some("Song (16-44)".to_string()))
+    );
+}
+
+#[test]
+fn fixed_tags_wait_for_the_next_run_to_rename_without_the_rename_flag() {
+    let tree = music_tree();
+    let home = TempTree::new();
+
+    let first = run_trackrename(home.path(), &["--force"], &tree.join("Music"));
+    assert_success(&first);
+    assert!(stdout(&first).contains("Fix tags:"), "{}", stdout(&first));
+    assert!(tree.exists(UNFORMATTED_NAME), "the first run should only fix the tags");
+
+    let second = run_trackrename(home.path(), &["--force"], &tree.join("Music"));
+    assert_success(&second);
+    assert!(stdout(&second).contains("Rename file:"), "{}", stdout(&second));
+    assert!(tree.exists(FORMATTED_NAME));
+    assert!(!tree.exists(UNFORMATTED_NAME));
+}
+
+#[test]
+fn renames_nested_tracks_of_every_format() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    for extension in ["aif", "flac", "m4a", "mp3"] {
+        copy_named_fixture(
+            &tree,
+            &format!("tests/files/basic_tags/Basic Tags - Song - 16-44.{extension}"),
+            &format!("Music/{extension}/Deeper/unformatted.{extension}"),
+        );
+    }
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    for extension in ["aif", "flac", "m4a", "mp3"] {
+        let renamed = format!("Music/{extension}/Deeper/Basic Tags - Song (16-44).{extension}");
+        assert!(tree.exists(&renamed), "missing {renamed} in {:?}", tree.files());
+        assert_eq!(
+            read_artist_and_title(&tree.join(&renamed)),
+            (Some("Basic Tags".to_string()), Some("Song (16-44)".to_string()))
+        );
+    }
+}
+
+#[test]
+fn case_only_change_renames_the_file() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    copy_fixture(&tree, "Music/basic tags - song (16-44).mp3");
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    assert_eq!(tree.files(), vec![FORMATTED_NAME.to_string()]);
+}
+
+#[test]
+fn duplicates_in_different_directories_are_listed_and_written_to_a_serato_crate() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let subcrates = home.dir("Music/_Serato_/Subcrates");
+    copy_fixture(&tree, "Music/First/Basic Tags - Song (16-44).mp3");
+    copy_fixture(&tree, "Music/Second/basic_tags_song.mp3");
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    let text = stdout(&output);
+    assert!(text.contains("Duplicates (1):"), "{text}");
+    assert!(tree.exists("Music/Second/Basic Tags - Song (16-44).mp3"));
+    let duplicates = track_rename::serato::serato_crate::SeratoCrate::from_file(&subcrates.join("Duplicates.crate"))
+        .expect("the duplicates crate should be written");
+    assert_eq!(duplicates.track_count(), 2);
+}
+
+#[test]
+fn duplicate_in_the_same_directory_is_kept_under_its_own_name() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    copy_fixture(&tree, "Music/first copy.mp3");
+    copy_fixture(&tree, "Music/second copy.mp3");
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("Duplicate:"), "{}", stdout(&output));
+    assert!(tree.exists(FORMATTED_NAME));
+    assert_eq!(tree.files().len(), 2, "no file should be lost: {:?}", tree.files());
+}
+
+#[test]
+fn excluded_tracks_from_the_user_config_are_left_untouched() {
+    let tree = music_tree();
+    let home = TempTree::new();
+    let config = home.file_with("cli-tools.toml", "[track_rename]\nexclude = [\"basic_tags_song\"]\n");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &ARGUMENTS,
+        &tree.join("Music"),
+        tree.path(),
+        &[("CLI_TOOLS_CONFIG", config.as_os_str())],
+    );
+
+    assert_success(&output);
+    assert!(tree.exists(UNFORMATTED_NAME));
+    assert!(!tree.exists(FORMATTED_NAME));
+}
+
+#[test]
+fn hidden_unsupported_and_other_files_are_left_untouched() {
+    let tree = music_tree();
+    let home = TempTree::new();
+    copy_fixture(&tree, "Music/.hidden_song.mp3");
+    tree.file_with("Music/Recording.wav", "not audio");
+    tree.file_with("Music/notes.txt", "unrelated");
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    assert_eq!(
+        tree.files(),
+        vec![
+            "Music/.hidden_song.mp3".to_string(),
+            FORMATTED_NAME.to_string(),
+            "Music/Recording.wav".to_string(),
+            "Music/notes.txt".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn unreadable_files_are_logged_to_the_working_directory() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--force", "--log"],
+        &tree.join("Music"),
+        tree.path(),
+        &[],
+    );
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("Failed:      1"), "{}", stdout(&output));
+    let log = tree.read("track-rename-failed.txt");
+    assert!(log.contains("broken.mp3"), "{log}");
+    assert!(tree.exists("Music/broken.mp3"));
+}
+
+#[test]
+fn genre_statistics_are_printed_and_logged_to_the_working_directory() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    copy_named_fixture(&tree, EXTENDED_FIXTURE, "Music/extended.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--print", "--genre"],
+        &tree.join("Music"),
+        tree.path(),
+        &[],
+    );
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("Genres (1):"), "{}", stdout(&output));
+    assert_eq!(tree.read("genres.txt"), "Electronic\n");
+}
+
+#[test]
+fn convert_without_ffmpeg_fails_before_touching_files() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("empty-path");
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--force", "--convert"],
+        &tree.join("Music"),
+        tree.path(),
+        &[("PATH", tools.as_os_str())],
+    );
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("ffmpeg command was not found"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(tree.exists("Music/broken.mp3"));
+}
+
+#[test]
+fn failed_conversion_keeps_the_original_mp3() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("tools");
+    cli_tools_common::test_support::fake_tool(&tools, "ffmpeg", "#!/bin/sh\necho 'conversion failed' >&2\nexit 1\n");
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--force", "--convert"],
+        &tree.join("Music"),
+        tree.path(),
+        &[("PATH", tools.as_os_str())],
+    );
+
+    assert_success(&output);
+    assert!(
+        stderr(&output).contains("FFmpeg error: conversion failed"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("Failed:      1"), "{}", stdout(&output));
+    assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()]);
+}
+
+#[test]
+fn conversion_without_an_output_file_keeps_the_original_mp3() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("tools");
+    cli_tools_common::test_support::fake_tool(&tools, "ffmpeg", "#!/bin/sh\nexit 0\n");
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--force", "--convert"],
+        &tree.join("Music"),
+        tree.path(),
+        &[("PATH", tools.as_os_str())],
+    );
+
+    assert_success(&output);
+    assert!(
+        stderr(&output).contains("Converted file does not exist"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()]);
+}
+
+/// The successful conversion moves the MP3 to the trash,
+/// which only stays inside the temporary home directory on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn successful_conversion_replaces_the_mp3_with_the_aif_file() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("tools");
+    let aif = Path::new(env!("CARGO_MANIFEST_DIR")).join(AIF_FIXTURE);
+    let script = format!("#!/bin/sh\nfor last; do :; done\ncp '{}' \"$last\"\n", aif.display());
+    cli_tools_common::test_support::fake_tool(&tools, "ffmpeg", &script);
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+    let indexed = ["Music", "Music/broken.mp3"].map(|relative| tree.join(relative));
+    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--force", "--convert", "--rename"],
+        &tree.join("Music"),
+        tree.path(),
+        &[("PATH", tools.as_os_str())],
+    );
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("Conversion successful"), "{}", stdout(&output));
+    assert_eq!(tree.files(), vec!["Music/Basic Tags - Song (16-44).aif".to_string()]);
+    assert_eq!(
+        index.indexed_paths(),
+        vec!["Music", "Music/Basic Tags - Song (16-44).aif"]
+    );
+}
+
+#[test]
+fn modified_tracks_are_processed_again_after_a_stored_run() {
+    let tree = music_tree();
+    let home = TempTree::new();
+    let first = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+    assert_success(&first);
+
+    let renamed = tree.join(FORMATTED_NAME);
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&renamed)
+        .expect("the renamed file should open")
+        .set_modified(future)
+        .expect("the modified time should be set");
+
+    let second = run_trackrename(home.path(), &["--force", "--verbose"], &tree.join("Music"));
+
+    assert_success(&second);
+    assert!(
+        stdout(&second).contains("0 new tracks added, 1 existing tracks updated"),
+        "{}",
+        stdout(&second)
+    );
+}
+
+/// File names with bytes that are not valid UTF-8 get a formatted name without them.
+///
+/// The test does nothing on file systems that reject such names, like APFS.
+#[cfg(unix)]
+#[test]
+fn non_utf8_file_name_is_renamed_without_losing_the_file() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let Some(path) = tree.non_utf8_file("Music", "invalid", "mp3") else {
+        return;
+    };
+    fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE), &path).expect("the fixture should be copied");
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    assert_eq!(tree.files(), vec![FORMATTED_NAME.to_string()]);
 }
