@@ -61,8 +61,9 @@ pub use paths::{
 #[cfg(feature = "async")]
 pub use paths::{is_hidden_tokio, is_system_directory_tokio};
 pub use print::{
-    print_bold, print_cyan, print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_red_bold,
-    print_yellow, print_yellow_bold,
+    ColorEnv, ColorStyle, colors_enabled_for_stderr, colors_enabled_for_stdout, init_colors, print_bold, print_cyan,
+    print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_note, print_red_bold,
+    print_warning, print_yellow, print_yellow_bold,
 };
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, file_name_problem,
