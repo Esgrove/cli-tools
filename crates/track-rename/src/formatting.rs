@@ -245,10 +245,21 @@ static RE_DUPLICATE_PARENS: LazyLock<Regex> =
 static RE_TRAILING_THE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(.+),\s*The\s*$").expect("Failed to compile trailing article regex"));
 
+/// Delimiters that join the names of an artist list.
+const ARTIST_DELIMITERS: [&str; 4] = [", ", " & ", " and ", " + "];
+
 const FILE_EXTENSIONS: [&str; 5] = [".mp3", ".flac", ".aif", ".aiff", ".m4a"];
 
 /// Most formatting passes to apply before giving up on reaching a stable result.
 const MAX_FORMAT_PASSES: usize = 8;
+
+/// One name of an artist list with the delimiter that joins it to the name before it.
+struct ArtistPart<'artist> {
+    /// The delimiter before the name, empty for the first name.
+    delimiter: &'artist str,
+    /// The artist name.
+    name: &'artist str,
+}
 
 /// Return formatted artist and title string.
 ///
@@ -592,30 +603,66 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
             .trim()
             .to_string();
 
+        // A comma before the last "&" of a list adds nothing once "and" has become "&"
+        let feat = feat.replace(", & ", " & ");
+
         // Split featuring artists on common delimiters and handle them individually
-        let feat_artists: Vec<String> = feat
+        let feat_artists: Vec<&str> = feat
             .split(&['&', ',', '+'][..])
             .map(str::trim)
-            .map(ToString::to_string)
+            .filter(|feat_artist| !feat_artist.is_empty())
             .collect();
 
-        for feat_artist in &feat_artists {
-            if !artist.contains(feat_artist.as_str()) {
-                continue;
-            }
-            for delimiter in [", ", " & ", " and ", " + "] {
-                // Remove the individual featuring artist from the artist string if present
-                *artist = artist
-                    .replace(&format!("{delimiter}{feat_artist}"), "")
-                    .replace(&format!("{feat_artist}{delimiter}"), "");
-            }
-        }
+        remove_featured_artists(artist, &feat_artists);
 
         let formatted_feat = format!(" feat. {feat}");
         if !artist.contains(&formatted_feat) {
             artist.push_str(&formatted_feat);
         }
     }
+}
+
+/// Remove the artists of a delimited artist list that equal one of the featured artists,
+/// together with the delimiter that joined them to the list.
+///
+/// Only whole names are removed, so "Pharrell" leaves "Daft Punk & Pharrell Williams" as it is.
+/// An artist that consists only of featured artists is kept.
+fn remove_featured_artists(artist: &mut String, featured: &[&str]) {
+    let mut parts: Vec<ArtistPart> = Vec::new();
+    let mut rest = artist.as_str();
+    let mut delimiter = "";
+    loop {
+        let next = ARTIST_DELIMITERS
+            .iter()
+            .filter_map(|candidate| rest.find(candidate).map(|position| (position, *candidate)))
+            .min_by_key(|(position, _)| *position);
+        let Some((position, next_delimiter)) = next else {
+            parts.push(ArtistPart { delimiter, name: rest });
+            break;
+        };
+        let Some((name, remaining)) = rest.split_at_checked(position) else {
+            return;
+        };
+        parts.push(ArtistPart { delimiter, name });
+        delimiter = next_delimiter;
+        rest = remaining.get(next_delimiter.len()..).unwrap_or_default();
+    }
+
+    let kept: Vec<&ArtistPart> = parts
+        .iter()
+        .filter(|part| !featured.contains(&part.name.trim()))
+        .collect();
+    if kept.len() == parts.len() || kept.is_empty() {
+        return;
+    }
+    let mut result = String::with_capacity(artist.len());
+    for (index, part) in kept.iter().enumerate() {
+        if index > 0 {
+            result.push_str(part.delimiter);
+        }
+        result.push_str(part.name);
+    }
+    *artist = result;
 }
 
 /// Insert closing parentheses for unclosed opening parentheses.

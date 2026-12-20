@@ -144,6 +144,18 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
         title: "Beat Goes On (feat. Kanye West) (Featuring Kanye West Album Version)",
         correct_title: "Beat Goes On (Album Version)",
     },
+    FormattingTestData {
+        artist: "Daft Punk & Pharrell Williams",
+        correct_artist: "Daft Punk & Pharrell Williams feat. Pharrell",
+        title: "Get Lucky feat. Pharrell",
+        correct_title: "Get Lucky",
+    },
+    FormattingTestData {
+        artist: "Earth, Wind & Fire",
+        correct_artist: "Earth, Wind & Fire feat. A, B & C",
+        title: "Song feat. A, B, & C",
+        correct_title: "Song",
+    },
 ];
 
 static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
