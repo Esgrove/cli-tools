@@ -689,7 +689,9 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
         let feat = feat.replace(", & ", " & ");
 
         let feat = remove_featured_artists(artist, &feat);
-        add_featured_artists(artist, &feat);
+        if !feat.is_empty() {
+            add_featured_artists(artist, &feat);
+        }
     }
 }
 
@@ -736,7 +738,8 @@ fn remove_featured_artists(artist: &mut String, feat: &str) -> String {
     let artist_parts = split_artist_list(artist);
     let mut feat_parts = split_artist_list(feat);
     let mut removed = vec![false; artist_parts.len()];
-    for feat_part in &mut feat_parts {
+    let mut matched = vec![false; feat_parts.len()];
+    for (feat_part, feat_matched) in feat_parts.iter_mut().zip(&mut matched) {
         let feat_name = feat_part.name.trim();
         if feat_name.is_empty() {
             continue;
@@ -753,14 +756,24 @@ fn remove_featured_artists(artist: &mut String, feat: &str) -> String {
             && let Some(flag) = removed.get_mut(index)
         {
             *flag = true;
+            *feat_matched = true;
             if let Some(part) = artist_parts.get(index) {
                 feat_part.name = part.name.trim();
             }
         }
     }
 
-    let featured = join_artist_list(feat_parts.iter().filter(|part| !part.name.trim().is_empty()));
-    if removed.iter().any(|flag| *flag) && !removed.iter().all(|flag| *flag) {
+    // When the featured names cover the whole artist, the artist stays as it is
+    // and the names it already holds are not repeated as featured artists.
+    let artist_is_covered = removed.iter().all(|flag| *flag);
+    let featured = join_artist_list(
+        feat_parts
+            .iter()
+            .zip(&matched)
+            .filter(|(part, feat_matched)| !part.name.trim().is_empty() && (!artist_is_covered || !**feat_matched))
+            .map(|(part, _)| part),
+    );
+    if removed.iter().any(|flag| *flag) && !artist_is_covered {
         let remaining = join_artist_list(
             artist_parts
                 .iter()

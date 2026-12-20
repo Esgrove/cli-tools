@@ -174,6 +174,24 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
         title: "Song (feat. B & C)",
         correct_title: "Song",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song feat. Artist",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Kanye West",
+        correct_artist: "Kanye West",
+        title: "Song feat. Kanye",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song feat. Artist & Guest",
+        correct_title: "Song",
+    },
 ];
 
 static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
