@@ -151,28 +151,6 @@ pub fn normalize_str(input: &str) -> String {
     input.nfc().collect::<String>()
 }
 
-/// Rename track from given path to new path.
-///
-/// # Errors
-///
-/// Returns an error if the filesystem rename fails outside test mode.
-///
-/// # Panics
-///
-/// Panics if the rename fails with `test_mode` enabled.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test mode intentionally panics to fail its rename assertions"
-)]
-pub fn rename_track(path: &Path, new_path: &Path, test_mode: bool) -> anyhow::Result<()> {
-    if let Err(error) = std::fs::rename(path, new_path) {
-        let message = format!("Failed to rename file: {error}");
-        assert!(!test_mode, "{}", message);
-        anyhow::bail!("{message}");
-    }
-    Ok(())
-}
-
 /// Write a txt log file for failed tracks to current working directory.
 ///
 /// # Errors
@@ -377,52 +355,5 @@ mod test_file_operations {
         let modified = get_file_modified_time(&path).expect("should read modified time");
         assert!(modified > 0);
         assert!(get_file_modified_time(Path::new("does/not/exist.mp3")).is_err());
-    }
-
-    #[test]
-    fn successful_rename() {
-        let temp_directory = std::env::temp_dir();
-        let source_path = temp_directory.join("test_rename_track_source_ok.tmp");
-        let destination_path = temp_directory.join("test_rename_track_dest_ok.tmp");
-
-        // Clean up any leftover files from previous runs
-        let _ = fs::remove_file(&source_path);
-        let _ = fs::remove_file(&destination_path);
-
-        fs::write(&source_path, "test content").expect("should create source file");
-
-        rename_track(&source_path, &destination_path, false).expect("rename should succeed");
-
-        assert!(!source_path.exists(), "source file should no longer exist");
-        assert!(destination_path.exists(), "destination file should now exist");
-
-        // Clean up
-        let _ = fs::remove_file(&destination_path);
-    }
-
-    #[test]
-    fn nonexistent_source_returns_error() {
-        let temp_directory = std::env::temp_dir();
-        let source_path = temp_directory.join("test_rename_track_nonexistent_source.tmp");
-        let destination_path = temp_directory.join("test_rename_track_nonexistent_dest.tmp");
-
-        // Ensure source does not exist
-        let _ = fs::remove_file(&source_path);
-
-        let result = rename_track(&source_path, &destination_path, false);
-        assert!(result.is_err(), "renaming nonexistent source should fail");
-    }
-
-    #[test]
-    #[should_panic(expected = "Failed to rename file")]
-    fn test_mode_with_failure_should_panic() {
-        let temp_directory = std::env::temp_dir();
-        let source_path = temp_directory.join("test_rename_track_panic_source.tmp");
-        let destination_path = temp_directory.join("test_rename_track_panic_dest.tmp");
-
-        // Ensure source does not exist so rename fails
-        let _ = fs::remove_file(&source_path);
-
-        let _ = rename_track(&source_path, &destination_path, true);
     }
 }

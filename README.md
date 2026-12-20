@@ -270,7 +270,8 @@ and `filefind-tray` controls the daemon and opens the web UI from the system tra
 Configuration is read from `~/.config/filefind.toml`, see [`filefind.toml`](./filefind.toml) for an example.
 See [`docs/filefind.md`](./docs/filefind.md) for the full documentation and platform setup.
 
-The tools that rename, move, or delete files, dirmove, dots, dupefind, flipdate, qtorrent, rxrename, vconvert, and vres,
+The tools that rename, move, or delete files,
+dirmove, dots, dupefind, flipdate, qtorrent, rxrename, trackrename, vconvert, and vres,
 queue their changes for an existing filefind index after each run, and exit without waiting for it.
 The daemon applies the queued changes within about a second, and the `filefind` CLI applies them before it searches.
 Moves on network drives and other drives without the USN journal show up in searches right away,

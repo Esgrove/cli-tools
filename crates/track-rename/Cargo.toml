@@ -39,6 +39,7 @@ cli = [
     "dep:clap",
     "dep:clap_complete",
     "dep:cli-tools-version",
+    "dep:filefind-common",
     "dep:rand",
 ]
 
@@ -67,11 +68,18 @@ walkdir = { workspace = true }
 
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }
+filefind-common = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 
 [dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
+filefind-common = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
+
+[[test]]
+name = "trackrename_cli_tests"
+required-features = ["cli"]
 
 [[bench]]
 name = "formatting"

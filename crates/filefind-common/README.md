@@ -34,5 +34,6 @@ All optional adapters are off by default so index-only consumers avoid extra dep
 - [`filefind-cli`](../filefind-cli): Command-line search interface (`features = ["clap", "ipc"]`)
 - [`filefind-daemon`](../filefind-daemon): Background indexing service (`features = ["clap", "ipc", "logging"]`)
 - [`filefind-tray`](../filefind-tray): System tray and macOS menu bar application (`features = ["clap", "ipc", "logging"]`)
-- External cli-tools binaries (`dirmove`, `dots`, `dupefind`, `flipdate`, `qtorrent`, `rxrename`, `vconvert`, `vres`):
+- External cli-tools binaries
+  (`dirmove`, `dots`, `dupefind`, `flipdate`, `qtorrent`, `rxrename`, `trackrename`, `vconvert`, `vres`):
   Default minimal features

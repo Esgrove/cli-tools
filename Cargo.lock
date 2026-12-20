@@ -963,6 +963,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "dunce",
+ "filefind-common",
  "itertools 0.16.0",
  "lofty",
  "proptest",

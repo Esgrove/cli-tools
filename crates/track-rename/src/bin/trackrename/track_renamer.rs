@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use cli_tools_common::{print_bold, print_error, print_green, print_yellow};
+use cli_tools_common::{
+    OverwritePolicy, PathChange, RenameOutcome, print_bold, print_error, print_green, print_yellow,
+};
 use colored::{ColoredString, Colorize};
 use itertools::Itertools;
 use rayon::prelude::*;
@@ -38,18 +40,32 @@ const PREFETCH_CHUNK_SIZE: usize = 128;
 /// Audio track tag and filename formatting.
 #[derive(Debug, Default)]
 pub struct TrackRenamer {
+    /// Input directory or audio file.
     root: PathBuf,
+    /// Run options from the command line and the user config.
     config: Config,
+    /// Stored state of the tracks processed on earlier runs.
     state: State,
+    /// Counters for the summary.
     stats: Statistics,
+    /// The gathered tracks.
     tracks: Vec<Track>,
+    /// Number of gathered tracks.
     tracks_count: usize,
+    /// Paths of the tracks whose tags could not be read, for the failure log.
     failed_files: Vec<String>,
+    /// Indices of the processed tracks by lowercase formatted name, for duplicate detection.
     processed_files: HashMap<String, Vec<usize>>,
+    /// Number of tracks per genre.
     genres: HashMap<String, usize>,
+    /// Number of tracks per tag version.
     tag_versions: HashMap<String, usize>,
+    /// Directories whose genre mappings have already been checked.
     checked_genre_mappings: HashSet<String>,
+    /// Directory of the previously processed track, for printing directory changes.
     current_path: PathBuf,
+    /// Completed renames and removals, queued for the filefind index after the run.
+    path_changes: Vec<PathChange>,
 }
 
 /// Terminal output settings shared by all tracks during processing.
@@ -131,7 +147,9 @@ impl TrackRenamer {
         }
 
         self.gather_files()?;
-        self.process_tracks()?;
+        let processed = self.process_tracks();
+        self.queue_index_changes();
+        processed?;
         self.update_state()?;
 
         Ok(())
@@ -440,6 +458,7 @@ impl TrackRenamer {
             match track.convert_mp3_to_aif() {
                 Ok(aif_track) => {
                     self.stats.converted += 1;
+                    self.path_changes.push(PathChange::removed_file(&track.path));
                     *track = aif_track;
                     tag_result = FileTags::read_reporting(track, verbose);
                 }
@@ -509,9 +528,6 @@ impl TrackRenamer {
         let formatted_file_name = format!("{formatted_name}.{}", track.format);
         let formatted_path = track.path_with_new_name(&formatted_file_name);
 
-        // Convert paths to strings for additional comparisons.
-        // macOS and Windows paths are case-insensitive by default,
-        // so `is_file()` will ignore differences in capitalization.
         let formatted_path_string = utils::path_to_string_relative(&formatted_path);
         let original_path_string = utils::path_to_string_relative(&track.path);
 
@@ -519,19 +535,13 @@ impl TrackRenamer {
             return Ok(());
         }
 
-        // File path contains only capitalization changes:
-        // Need to use a temp file to workaround case-insensitive file systems.
-        let capitalization_change_only = formatted_path_string.to_lowercase() == original_path_string.to_lowercase();
-        if formatted_path.is_file() && !self.config.overwrite_existing && !capitalization_change_only {
-            if formatted_path != track.path {
-                // A file with the formatted name already exists
-                track.show(self.tracks_count, headers.max_index_width);
-                println!("{}", "Duplicate:".bright_red().bold());
-                println!("Rename:   {original_path_string}");
-                println!("Existing: {formatted_path_string}");
-                track.print_divider(self.tracks_count, headers.max_index_width);
-                self.stats.duplicates += 1;
-            }
+        // The formatted path can name the track file itself under another spelling,
+        // such as a capitalization only change on a case-insensitive file system,
+        // which renames the file instead of colliding with it.
+        let target_exists = formatted_path.is_file();
+        let same_file = target_exists && cli_tools_common::paths_refer_to_same_entry(&track.path, &formatted_path);
+        if target_exists && !same_file && !self.config.overwrite_existing {
+            self.report_duplicate(track, &original_path_string, &formatted_path_string, headers);
             return Ok(());
         }
 
@@ -545,36 +555,67 @@ impl TrackRenamer {
         println!("{}", headers.rename_file);
         print_stacked_diff(&track.filename(), &formatted_file_name);
         self.stats.to_rename += 1;
-        if !self.config.print_only && (self.config.force || utils::confirm()) {
-            let is_overwrite =
-                formatted_path.is_file() && self.config.overwrite_existing && !capitalization_change_only;
-            if is_overwrite {
-                print_yellow!("Overwriting existing file: {formatted_path_string}");
-            }
-            if capitalization_change_only {
-                let temp_file = formatted_path.with_extension(format!("{}.{}", track.format, "tmp"));
-                utils::rename_track(&track.path, &temp_file, self.config.test_mode)?;
-                utils::rename_track(&temp_file, &formatted_path, self.config.test_mode)?;
-            } else {
-                utils::rename_track(&track.path, &formatted_path, self.config.test_mode)?;
-            }
-            if self.config.test_mode && formatted_path.exists() {
-                fs::remove_file(formatted_path).context("Failed to remove renamed file")?;
-            } else {
-                // Update track data with the renamed path
-                *track = track.renamed_track(formatted_path, formatted_name.to_string())?;
-            }
-            self.stats.renamed += 1;
-            if is_overwrite {
-                self.stats.overwritten += 1;
-                // Remove the pre-existing entry so it is not counted as a duplicate
-                self.processed_files.remove(formatted_name_lower);
-            }
-        } else {
+        if self.config.print_only || !(self.config.force || utils::confirm()) {
             track.not_processed = true;
+            track.print_divider(self.tracks_count, headers.max_index_width);
+            return Ok(());
+        }
+
+        let is_overwrite = target_exists && !same_file;
+        let policy = if self.config.overwrite_existing {
+            OverwritePolicy::Overwrite
+        } else {
+            OverwritePolicy::Skip
+        };
+        if is_overwrite {
+            print_yellow!("Overwriting existing file: {formatted_path_string}");
+        }
+        let outcome = cli_tools_common::safe_rename(&track.path, &formatted_path, policy)
+            .with_context(|| format!("Failed to rename file: {original_path_string}"))?;
+        match outcome {
+            RenameOutcome::Renamed | RenameOutcome::CaseRenamed => {}
+            RenameOutcome::Unchanged => {
+                track.print_divider(self.tracks_count, headers.max_index_width);
+                return Ok(());
+            }
+            RenameOutcome::SkippedExisting => {
+                track.not_processed = true;
+                self.report_duplicate(track, &original_path_string, &formatted_path_string, headers);
+                return Ok(());
+            }
+        }
+        self.path_changes
+            .push(PathChange::moved_file(&track.path, &formatted_path));
+        if self.config.test_mode && formatted_path.exists() {
+            fs::remove_file(formatted_path).context("Failed to remove renamed file")?;
+        } else {
+            // Update track data with the renamed path
+            *track = track.renamed_track(formatted_path, formatted_name.to_string())?;
+        }
+        self.stats.renamed += 1;
+        if is_overwrite {
+            self.stats.overwritten += 1;
+            // Remove the pre-existing entry so it is not counted as a duplicate
+            self.processed_files.remove(formatted_name_lower);
         }
         track.print_divider(self.tracks_count, headers.max_index_width);
         Ok(())
+    }
+
+    /// Print that a different file already has the formatted name and count it as a duplicate.
+    fn report_duplicate(
+        &mut self,
+        track: &mut Track,
+        original_path_string: &str,
+        formatted_path_string: &str,
+        headers: &OutputHeaders,
+    ) {
+        track.show(self.tracks_count, headers.max_index_width);
+        println!("{}", "Duplicate:".bright_red().bold());
+        println!("Rename:   {original_path_string}");
+        println!("Existing: {formatted_path_string}");
+        track.print_divider(self.tracks_count, headers.max_index_width);
+        self.stats.duplicates += 1;
     }
 
     /// Remember the index of a processed track under its lowercase name for duplicate detection.
@@ -645,6 +686,19 @@ impl TrackRenamer {
             .into_iter()
             .sorted_unstable_by(|(_, first_count), (_, second_count)| second_count.cmp(first_count))
             .for_each(|(format, count)| println!("{format}: {count}"));
+    }
+
+    /// Queue the completed renames and removals for the filefind daemon to apply to the user's index.
+    ///
+    /// Unit tests run in process, where the user's index must not be touched, so they skip it.
+    fn queue_index_changes(&mut self) {
+        let changes = std::mem::take(&mut self.path_changes);
+        if cfg!(test) || changes.is_empty() {
+            return;
+        }
+        for warning in filefind_common::enqueue_default(&changes) {
+            print_yellow!("Could not update the filefind index: {warning}");
+        }
     }
 
     /// Insert processed tracks into the state database.

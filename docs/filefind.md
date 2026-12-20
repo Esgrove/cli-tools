@@ -21,8 +21,8 @@ On macOS and Linux, `filefindd` walks explicit configured directories and monito
   disk space checks, cross-tool locks, and graceful abort
 - **Clickable results**: Wraps result paths in OSC 8 terminal hyperlinks that open in the default application
 - **Cross-tool index updates**:
-  `dirmove`, `dots`, `dupefind`, `flipdate`, `qtorrent`, `rxrename`, `vconvert`, and `vres` update an existing index
-  after each run
+  `dirmove`, `dots`, `dupefind`, `flipdate`, `qtorrent`, `rxrename`, `trackrename`, `vconvert`, and `vres`
+  update an existing index after each run
 
 ## Components
 

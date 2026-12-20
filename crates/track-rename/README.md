@@ -25,7 +25,11 @@ trackrename stores the modified time and the formatter version of each processed
 in the `track_rename_tracks` table of the shared `cli-tools.redb` database (overridable with `CLI_TOOLS_DB`),
 and skips the files that have not changed since the last run with the same version.
 `--no-state` processes every file.
-The earlier SQLite state in `track-rename/state.db` under the platform data directory is no longer read and can be deleted.
+Completed renames, and the MP3 files that `--convert` moves to the trash,
+are queued for an existing filefind index after each run, like in the other renaming tools.
+
+The earlier SQLite state in `track-rename/state.db` under the platform data directory is no longer read
+and can be deleted.
 
 ## User config
 
