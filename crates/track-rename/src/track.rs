@@ -505,14 +505,7 @@ mod test_track_operations {
             track.filename(),
             "Räntä & Benjamin Mùll - Sippa På En Tequila (Ö Remix).mp3"
         );
-        assert_eq!(
-            track.path.to_str().expect("Failed to convert track path to string"),
-            if cfg!(target_os = "windows") {
-                "/Users/esgrove\\Räntä & Benjamin Mùll - Sippa På En Tequila (Ö Remix).mp3"
-            } else {
-                "/Users/esgrove/Räntä & Benjamin Mùll - Sippa På En Tequila (Ö Remix).mp3"
-            }
-        );
+        assert_eq!(track.path, dunce::simplified(path));
     }
 
     #[test]
