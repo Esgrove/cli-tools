@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2892cd2dbb0ec342251c49474ca816599c9a5e680f6483e7888dd4fb326a4de3 # shrinks to album = "Artist\u{a0})"
+cc b3595394b21a6127b46731dc5cc79aed27845ecd8c69b64ee9403191c8e2c2c9 # shrinks to artist = "])", title = ""
+cc 36f20214fb8ce62017c16983c0a026625102e07ec37d8f19223227edbf373248 # shrinks to album = "Artist  )"
+cc a6836dfc5e7dafff123120b63d76ce2ea6bc468a91f4b2f670dcc2f2544c122a # shrinks to genre = "//Artist"
+cc db813332a3ec1f03767b1efff8130fa18f0c7bf899e6f74c751dbdefa93786fa # shrinks to artist = "", title = "featuring.mp3Artist"

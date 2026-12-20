@@ -2,6 +2,8 @@
 //!
 //! `format_tags_for_artist_and_title` applies literal and regex substitutions
 //! and the parenthesis, featured artist, and article rules in a fixed order.
+//! The tag, album, and genre formatters repeat their rules until the result no longer changes,
+//! so formatting an already formatted value gives the same value.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -67,9 +69,9 @@ static REGEX_COMMON_SUBSTITUTES: LazyLock<[(Regex, &'static str); 11]> = LazyLoc
             Regex::new(r"\(\s*?\)").expect("Failed to compile empty parentheses regex"),
             "",
         ),
-        // Ensure a space before an opening parenthesis
+        // Ensure a space before an opening parenthesis that does not follow another one
         (
-            Regex::new(r"(\S)\(").expect("Failed to compile space before parenthesis regex"),
+            Regex::new(r"([^\s(])\(").expect("Failed to compile space before parenthesis regex"),
             "$1 (",
         ),
         // Ensure a space after a closing parenthesis
@@ -153,12 +155,11 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<[(Regex, &'static str); 44]> = LazyLock:
         ),
         // Standardize various forms of "featuring" to "feat."
         (
-            Regex::new(r"(?i)\b(?:feat\.?|ft\.?|featuring)\b").expect("Failed to compile featuring regex"),
+            Regex::new(r"(?i)\b(?:feat|ft|featuring)\b\.?").expect("Failed to compile featuring regex"),
             "feat.",
         ),
         (
-            Regex::new(r"(?i)\(\s*(?:feat\.?|ft\.?|featuring)\b")
-                .expect("Failed to compile parentheses featuring regex"),
+            Regex::new(r"(?i)\(\s*(?:feat|ft|featuring)\b\.?").expect("Failed to compile parentheses featuring regex"),
             "(feat.",
         ),
         // Standardize "w/" to "feat."
@@ -395,6 +396,10 @@ static RE_FEAT_AND: LazyLock<Regex> =
 static RE_MULTIPLE_SPACES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s{2,}").expect("Failed to compile multiple spaces regex"));
 
+// Matches a run of whitespace that is not a single plain space
+static RE_IRREGULAR_WHITESPACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s{2,}|[^\S ]").expect("Failed to compile irregular whitespace regex"));
+
 static RE_WWW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^www\.").expect("Failed to compile www regex"));
 
 static RE_CHARS_AND_DOTS: LazyLock<Regex> =
@@ -408,8 +413,83 @@ static RE_TRAILING_THE: LazyLock<Regex> =
 
 const FILE_EXTENSIONS: [&str; 5] = [".mp3", ".flac", ".aif", ".aiff", ".m4a"];
 
+/// Most formatting passes to apply before giving up on reaching a stable result.
+const MAX_FORMAT_PASSES: usize = 8;
+
 /// Return formatted artist and title string.
+///
+/// One pass of the rules can create a match for a rule that ran earlier in the same pass,
+/// so the passes repeat until the result no longer changes.
+/// Formatting the result again therefore gives the same result.
+#[must_use]
 pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, String) {
+    let input = (artist.to_string(), title.to_string());
+    format_until_stable(input, |(artist, title)| format_tags_once(artist, title))
+}
+
+/// Apply filename formatting.
+pub fn format_filename(artist: &str, title: &str) -> (String, String) {
+    // Replace double quotes with two single quotes
+    let mut formatted_artist = artist.replace('"', "''");
+    let mut formatted_title = title.replace('"', "''");
+
+    for (regex, replacement) in REGEX_FILENAME_SUBSTITUTES.iter() {
+        replace_regex(&mut formatted_artist, regex, replacement);
+        replace_regex(&mut formatted_title, regex, replacement);
+    }
+
+    (formatted_artist.trim().to_string(), formatted_title.trim().to_string())
+}
+
+/// Apply album-specific normalization rules.
+///
+/// The passes repeat until the result no longer changes, like in `format_tags_for_artist_and_title`.
+#[must_use]
+pub fn format_album(album: &str) -> String {
+    format_until_stable(album.to_string(), |album| format_album_once(album))
+}
+
+/// Collapse repeated whitespace and trim the string in place.
+pub fn fix_whitespace(text: &mut String) {
+    replace_regex(text, &RE_MULTIPLE_SPACES, " ");
+    let trimmed = text.trim();
+    if trimmed.len() != text.len() {
+        *text = trimmed.to_string();
+    }
+}
+
+/// Apply a formatting pass until the value no longer changes.
+///
+/// Stops after `MAX_FORMAT_PASSES` passes,
+/// so rules that undo each other cannot loop forever.
+pub(crate) fn format_until_stable<T: PartialEq>(input: T, format_once: impl Fn(&T) -> T) -> T {
+    let mut formatted = input;
+    for _ in 0..MAX_FORMAT_PASSES {
+        let next = format_once(&formatted);
+        if next == formatted {
+            break;
+        }
+        formatted = next;
+    }
+    formatted
+}
+
+/// Apply a regex replacement in place, allocating only when the pattern matches.
+pub(crate) fn replace_regex(text: &mut String, regex: &Regex, replacement: &str) {
+    if let Cow::Owned(replaced) = regex.replace_all(text, replacement) {
+        *text = replaced;
+    }
+}
+
+/// Replace a literal pattern in place, allocating only when the pattern is present.
+pub(crate) fn replace_literal(text: &mut String, pattern: &str, replacement: &str) {
+    if text.contains(pattern) {
+        *text = text.replace(pattern, replacement);
+    }
+}
+
+/// Apply one pass of the artist and title formatting rules.
+fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     let mut formatted_artist = artist.to_string();
     let mut formatted_title = title.to_string();
 
@@ -428,6 +508,13 @@ pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, S
         replace_literal(&mut formatted_title, pattern, replacement);
     }
 
+    // Convert brackets to parentheses before the spacing rules,
+    // so that a bracket group gets the same spacing as a parenthesis group.
+    for (regex, replacement) in REGEX_SUBSTITUTES.iter() {
+        replace_regex(&mut formatted_artist, regex, replacement);
+        replace_regex(&mut formatted_title, regex, replacement);
+    }
+
     for (regex, replacement) in REGEX_COMMON_SUBSTITUTES.iter() {
         replace_regex(&mut formatted_artist, regex, replacement);
         replace_regex(&mut formatted_title, regex, replacement);
@@ -444,7 +531,9 @@ pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, S
     }
 
     // Artist name should not start with a dot since this will make it a hidden file
-    formatted_artist = formatted_artist.trim_start_matches('.').replace(" / ", ", ");
+    formatted_artist = formatted_artist
+        .trim_start_matches(|character: char| character == '.' || character.is_whitespace())
+        .replace(" / ", ", ");
 
     split_various_artists(&mut formatted_artist, &mut formatted_title);
     remove_duplicate_artist_from_title(&formatted_artist, &mut formatted_title);
@@ -489,23 +578,12 @@ pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, S
     (formatted_artist.trim().to_string(), formatted_title.trim().to_string())
 }
 
-/// Apply filename formatting.
-pub fn format_filename(artist: &str, title: &str) -> (String, String) {
-    // Replace double quotes with two single quotes
-    let mut formatted_artist = artist.replace('"', "''");
-    let mut formatted_title = title.replace('"', "''");
-
-    for (regex, replacement) in REGEX_FILENAME_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
-
-    (formatted_artist.trim().to_string(), formatted_title.trim().to_string())
-}
-
-/// Apply album-specific normalization rules.
-pub fn format_album(album: &str) -> String {
+/// Apply one pass of the album formatting rules.
+fn format_album_once(album: &str) -> String {
+    // Turn every whitespace run into a single plain space first,
+    // so that the literal substitutions see the same spacing as the regex rules.
     let mut formatted_album = album.trim().to_string();
+    replace_regex(&mut formatted_album, &RE_IRREGULAR_WHITESPACE, " ");
 
     for (pattern, replacement) in &COMMON_SUBSTITUTES {
         replace_literal(&mut formatted_album, pattern, replacement);
@@ -519,29 +597,6 @@ pub fn format_album(album: &str) -> String {
     fix_duplicate_parentheses(&mut formatted_album);
     fix_whitespace(&mut formatted_album);
     formatted_album
-}
-
-/// Collapse repeated whitespace and trim the string in place.
-pub fn fix_whitespace(text: &mut String) {
-    replace_regex(text, &RE_MULTIPLE_SPACES, " ");
-    let trimmed = text.trim();
-    if trimmed.len() != text.len() {
-        *text = trimmed.to_string();
-    }
-}
-
-/// Apply a regex replacement in place, allocating only when the pattern matches.
-pub(crate) fn replace_regex(text: &mut String, regex: &Regex, replacement: &str) {
-    if let Cow::Owned(replaced) = regex.replace_all(text, replacement) {
-        *text = replaced;
-    }
-}
-
-/// Replace a literal pattern in place, allocating only when the pattern is present.
-pub(crate) fn replace_literal(text: &mut String, pattern: &str, replacement: &str) {
-    if text.contains(pattern) {
-        *text = text.replace(pattern, replacement);
-    }
 }
 
 /// Return true if the text ends with the given ASCII suffix, ignoring ASCII case.
@@ -574,11 +629,14 @@ fn balance_parenthesis(title: &mut String) {
     }
 }
 
-/// Trim the text and remove a trailing closing parenthesis that has no opening pair.
+/// Trim the text and remove the trailing closing parentheses that have no opening pair.
 fn remove_unmatched_closing_parenthesis(input: &mut String) {
     *input = input.trim().to_string();
-    if input.ends_with(')') && !input.contains('(') {
-        input.pop();
+    if !input.contains('(') {
+        let trimmed = input.trim_end_matches(|character: char| character == ')' || character.is_whitespace());
+        if trimmed.len() != input.len() {
+            input.truncate(trimmed.len());
+        }
     }
 }
 
@@ -865,10 +923,15 @@ fn wrap_text_after_parentheses(text: &mut String) {
         .to_string();
 
     // Wrap the text after the last closing parenthesis, skipping the separator character that follows it.
+    // A word that starts right after the parenthesis has no separator, so it gets a space before its group.
     if let Some(index) = result.rfind(')')
         && let Some(separator) = result.get(index + 1..).and_then(|rest| rest.chars().next())
     {
-        result.insert(index + 1 + separator.len_utf8(), '(');
+        if separator.is_alphanumeric() {
+            result.insert_str(index + 1, " (");
+        } else {
+            result.insert(index + 1 + separator.len_utf8(), '(');
+        }
         result.push(')');
     }
 
@@ -1365,5 +1428,104 @@ mod test_feat_and_dash {
         let mut text = "Song (A - B) (C - D)".to_string();
         replace_dash_in_parentheses(&mut text);
         assert_eq!(text, "Song (A) (B) (C) (D)");
+    }
+}
+
+#[cfg(test)]
+mod test_stable_formatting {
+    use super::*;
+
+    /// Assert that the tags format to the expected values and that formatting those again changes nothing.
+    fn assert_stable_tags(artist: &str, title: &str, expected: (&str, &str)) {
+        let formatted = format_tags_for_artist_and_title(artist, title);
+        assert_eq!((formatted.0.as_str(), formatted.1.as_str()), expected);
+        assert_eq!(format_tags_for_artist_and_title(&formatted.0, &formatted.1), formatted);
+    }
+
+    /// Assert that the album formats to the expected value and that formatting it again changes nothing.
+    fn assert_stable_album(album: &str, expected: &str) {
+        let formatted = format_album(album);
+        assert_eq!(formatted, expected);
+        assert_eq!(format_album(&formatted), formatted);
+    }
+
+    #[test]
+    fn wraps_bracket_group_and_following_word_in_one_pass() {
+        assert_stable_tags("", "Artist{Artist}Artist", ("", "Artist (Artist) (Artist)"));
+    }
+
+    #[test]
+    fn removes_every_unmatched_closing_parenthesis_from_artist() {
+        assert_stable_tags("])", "", ("", ""));
+        assert_stable_tags("Artist))", "Song", ("Artist", "Song"));
+    }
+
+    #[test]
+    fn does_not_double_the_period_after_featuring() {
+        assert_stable_tags("", "featuring.mp3Artist", ("feat. mp3Artist", ""));
+    }
+
+    #[test]
+    fn removes_dot_after_leading_whitespace_from_artist() {
+        assert_stable_tags(" .mp3Artist", "", ("mp3Artist", ""));
+    }
+
+    #[test]
+    fn removes_stray_closing_parenthesis_after_dash() {
+        assert_stable_tags("", "Artist - )Artist", ("", "Artist (Artist)"));
+    }
+
+    #[test]
+    fn removes_extension_exposed_by_other_rules() {
+        assert_stable_tags("", "Title.mp3[", ("", "Title"));
+        assert_stable_tags("", "Title.aif.mp3", ("", "Title"));
+    }
+
+    #[test]
+    fn wraps_word_right_after_closing_parenthesis() {
+        let mut text = String::from("Artist(Artist)Artist");
+        wrap_text_after_parentheses(&mut text);
+        assert_eq!(text, "Artist(Artist) (Artist)");
+        assert_stable_tags("Artist", "Song (Remix)Edit", ("Artist", "Song (Remix) (Edit)"));
+    }
+
+    #[test]
+    fn album_spacing_before_closing_parenthesis_is_stable() {
+        assert_stable_album("Artist\u{a0})", "Artist)");
+        assert_stable_album("Artist  )", "Artist)");
+    }
+
+    #[test]
+    fn album_consecutive_opening_parentheses_are_stable() {
+        assert_stable_album("Artist((", "Artist ((");
+        assert_stable_album("[ - )", "[)");
+    }
+
+    #[test]
+    fn format_until_stable_returns_unchanged_input() {
+        let calls = std::cell::Cell::new(0);
+        let formatted = format_until_stable(String::from("Done"), |text| {
+            calls.set(calls.get() + 1);
+            text.clone()
+        });
+        assert_eq!(formatted, "Done");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn format_until_stable_repeats_until_unchanged() {
+        let formatted = format_until_stable(String::from("aaaa"), |text| text.replacen('a', "", 1));
+        assert_eq!(formatted, "");
+    }
+
+    #[test]
+    fn format_until_stable_stops_after_maximum_passes() {
+        let calls = std::cell::Cell::new(0);
+        let formatted = format_until_stable(0_usize, |value| {
+            calls.set(calls.get() + 1);
+            value + 1
+        });
+        assert_eq!(formatted, MAX_FORMAT_PASSES);
+        assert_eq!(calls.get(), MAX_FORMAT_PASSES);
     }
 }

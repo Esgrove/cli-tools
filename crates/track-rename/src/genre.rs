@@ -338,7 +338,7 @@ static COMMON_SUBSTITUTES: [(&str, &str); 7] = [
     ("\u{FFFD}", " "),
 ];
 
-static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 6]> = LazyLock::new(|| {
+static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 7]> = LazyLock::new(|| {
     [
         // Replace various opening bracket types with "("
         (
@@ -360,6 +360,11 @@ static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 6]> = LazyLock::new(|
             Regex::new(r"\)\s*\){2,}").expect("Failed to compile consecutive closing parentheses regex"),
             ")",
         ),
+        // Collapse repeated commas into one
+        (
+            Regex::new(r",(?:\s*,)+").expect("Failed to compile repeated commas regex"),
+            ",",
+        ),
         // Add a space after a comma not already followed by a space
         (
             Regex::new(r",(\S)").expect("Failed to compile comma space regex"),
@@ -372,6 +377,10 @@ static REGEX_SUBSTITUTES: LazyLock<[(Regex, &'static str); 6]> = LazyLock::new(|
         ),
     ]
 });
+
+/// Matches a comma followed by more commas, with optional whitespace between them
+static RE_REPEATED_COMMAS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r",(?:\s*,)+").expect("Failed to compile repeated commas regex"));
 
 /// Map various genres to the correct version
 static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 44]> = LazyLock::new(|| {
@@ -559,7 +568,16 @@ static RE_HOUSE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^,]* House$").expect("Failed to compile house genre regex"));
 
 /// Format genre tag.
+///
+/// The passes repeat until the result no longer changes,
+/// so formatting the result again gives the same result.
+#[must_use]
 pub fn format_genre(genre: &str) -> String {
+    formatting::format_until_stable(genre.to_string(), |genre| format_genre_once(genre))
+}
+
+/// Apply one pass of the genre formatting rules.
+fn format_genre_once(genre: &str) -> String {
     let mut formatted_genre = genre.trim().to_string();
     if formatted_genre.chars().count() < 3 {
         return String::new();
@@ -584,6 +602,18 @@ pub fn format_genre(genre: &str) -> String {
     formatting::fix_whitespace(&mut formatted_genre);
 
     formatting::replace_literal(&mut formatted_genre, " / ", ", ");
+
+    // Separators without a genre between them leave empty list items behind
+    formatting::replace_regex(&mut formatted_genre, &RE_REPEATED_COMMAS, ",");
+    let trimmed = formatted_genre.trim_matches(|character: char| character == ',' || character.is_whitespace());
+    if trimmed.len() != formatted_genre.len() {
+        formatted_genre = trimmed.to_string();
+    }
+
+    // The rules can shorten a genre below the minimum length, which a second run would then clear
+    if formatted_genre.chars().count() < 3 {
+        formatted_genre.clear();
+    }
     formatted_genre
 }
 
@@ -704,6 +734,35 @@ mod test_genre_formatting {
     fn leading_and_trailing_whitespace_trimmed() {
         assert_eq!(format_genre("  House  "), "House");
         assert_eq!(format_genre("  Funk  "), "Funk");
+    }
+}
+
+#[cfg(test)]
+mod test_genre_stable_formatting {
+    use super::*;
+
+    /// Assert that the genre formats to the expected value and that formatting it again changes nothing.
+    fn assert_stable_genre(genre: &str, expected: &str) {
+        let formatted = format_genre(genre);
+        assert_eq!(formatted, expected);
+        assert_eq!(format_genre(&formatted), formatted);
+    }
+
+    #[test]
+    fn clears_genre_that_formats_below_minimum_length() {
+        assert_stable_genre("( / ", "");
+    }
+
+    #[test]
+    fn removes_empty_list_items() {
+        assert_stable_genre("//Artist", "Artist");
+        assert_stable_genre("Funk / / Soul", "Funk, Soul");
+    }
+
+    #[test]
+    fn collapses_repeated_commas() {
+        assert_stable_genre("Artist,,Artist", "Artist, Artist");
+        assert_stable_genre("Artist  ,Artist", "Artist, Artist");
     }
 }
 

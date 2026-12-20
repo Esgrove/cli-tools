@@ -2,10 +2,9 @@
 //!
 //! Generated artist, title, album, and genre strings mix words, featured artists, mix names,
 //! brackets, separators, file extensions, and characters that are not allowed in file names.
-//! The properties check that formatting never panics and gives trimmed output,
+//! The properties check that formatting never panics, gives trimmed output,
+//! and gives the same result when formatting its own output again,
 //! that file names hold no forbidden characters, and that crate files survive a write and read.
-//! The idempotence properties are ignored until the formatter rules converge,
-//! run them with `cargo test --test track_rename_property_tests -- --ignored`.
 //! Set `PROPTEST_CASES` to run more cases than the default.
 
 use std::path::PathBuf;
@@ -92,7 +91,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "formatting is not idempotent yet, for example the title \"Artist{Artist}Artist\""]
     fn tag_formatting_is_idempotent(artist in fragment_text(), title in fragment_text()) {
         let formatted = format_tags_for_artist_and_title(&artist, &title);
         prop_assert_eq!(format_tags_for_artist_and_title(&formatted.0, &formatted.1), formatted);
@@ -121,14 +119,12 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "album formatting is not idempotent yet, for example \"Artist\u{a0})\""]
     fn album_formatting_is_idempotent(album in fragment_text()) {
         let formatted = format_album(&album);
         prop_assert_eq!(format_album(&formatted), formatted);
     }
 
     #[test]
-    #[ignore = "genre formatting is not idempotent yet, for example \"( / \""]
     fn genre_formatting_is_idempotent(genre in fragment_text()) {
         let formatted = format_genre(&genre);
         prop_assert_eq!(format_genre(&formatted), formatted);
