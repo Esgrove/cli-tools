@@ -48,7 +48,6 @@ static TITLE_SUBSTITUTES: LazyLock<LiteralRules> = LazyLock::new(|| {
         (" (12 Version) ", " (12'' Version) "),
         ("(Inst)", "(Instrumental)"),
         (" W/Drums", " With Drums"),
-        ("), Pt. 1", ") (Pt. 1)"),
         ("/Cyberkid ", " - Cyberkid "),
         ("-Dirty/Beat Junkie Sound ", " - Dirty Beat Junkie Sound "),
         ("-DirtyBeat Junkie Sound ", " - Dirty Beat Junkie Sound "),
@@ -97,6 +96,8 @@ static REGEX_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
 });
 static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
     RegexRules::new(&[
+        // Wraps a part number after a closing parenthesis, so "Song (Live), Pt. 2" becomes "Song (Live) (Pt. 2)"
+        (r"(?i)\),\s*\(?(Pt\.\s*\d+)\)?", ") ($1)"),
         // Matches "12 Inch" or "12Inch" with optional space, case-insensitive
         (r"(?i)\b12\s?inch\b", "12''"),
         // Matches "7 Inch" or "7Inch" with optional space, case-insensitive
