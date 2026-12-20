@@ -36,22 +36,6 @@ pub fn collect_tracks(root: &Path) -> Vec<Track> {
     paths.par_iter().filter_map(|path| Track::try_from_path(path)).collect()
 }
 
-/// Ask user to confirm action.
-///
-/// Note: everything except `n` or `N` is a yes.
-///
-/// # Panics
-///
-/// Panics if standard output cannot be flushed or standard input cannot be read.
-#[must_use]
-pub fn confirm() -> bool {
-    print!("Proceed (y/n)? ");
-    std::io::stdout().flush().expect("Failed to flush stdout");
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer).expect("Failed to read line");
-    answer.trim().to_lowercase() != "n"
-}
-
 /// Check if the given path contains the subpath.
 ///
 /// Checks if `subpath` is a part of `path`,

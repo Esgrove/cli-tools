@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cli_tools_common::{
-    OverwritePolicy, PathChange, RenameOutcome, print_bold, print_error, print_green, print_yellow,
+    OverwritePolicy, PathChange, RenameOutcome, get_user_confirmation, print_bold, print_error, print_green,
+    print_yellow,
 };
 use colored::{ColoredString, Colorize};
 use itertools::Itertools;
@@ -491,7 +492,7 @@ impl TrackRenamer {
         let outcome = if self.config.print_only {
             track.not_processed = true;
             TagWriteOutcome::Preview
-        } else if !self.config.force && !utils::confirm() {
+        } else if !self.config.force && !confirm() {
             track.not_processed = true;
             TagWriteOutcome::Declined
         } else if Self::write_tags(track, file_tags) {
@@ -557,7 +558,7 @@ impl TrackRenamer {
         println!("{}", headers.rename_file);
         print_stacked_diff(&track.filename(), &formatted_file_name);
         self.stats.to_rename += 1;
-        if self.config.print_only || !(self.config.force || utils::confirm()) {
+        if self.config.print_only || !(self.config.force || confirm()) {
             track.not_processed = true;
             track.print_divider(self.tracks_count, headers.max_index_width);
             return Ok(());
@@ -927,6 +928,17 @@ impl TagWriteOutcome {
     const fn allows_rename(self) -> bool {
         !matches!(self, Self::Declined | Self::Failed)
     }
+}
+
+/// Ask the user to confirm a change, where an empty answer, "y", and "yes" confirm it.
+///
+/// Any other answer, closed input, and a read error decline it,
+/// so a run without a terminal never changes files unless forced.
+fn confirm() -> bool {
+    get_user_confirmation("Proceed?", true).unwrap_or_else(|error| {
+        print_error!("Failed to read the answer: {error}");
+        false
+    })
 }
 
 #[cfg(test)]

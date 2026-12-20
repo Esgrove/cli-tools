@@ -582,3 +582,49 @@ fn non_utf8_file_name_is_renamed_without_losing_the_file() {
     assert_success(&output);
     assert_eq!(tree.files(), vec![FORMATTED_NAME.to_string()]);
 }
+
+#[test]
+fn closed_input_declines_the_confirmation_prompt() {
+    let tree = music_tree();
+    let home = TempTree::new();
+
+    let output = run_trackrename(home.path(), &["--rename"], &tree.join("Music"));
+
+    assert_success(&output);
+    assert!(tree.exists(UNFORMATTED_NAME), "{}", stdout(&output));
+    assert!(!tree.exists(FORMATTED_NAME));
+}
+
+#[test]
+fn only_a_yes_or_an_empty_answer_confirms_a_change() {
+    for (answer, renamed) in [
+        ("y\ny\n", true),
+        ("\n\n", true),
+        ("yes\nyes\n", true),
+        ("maybe\nmaybe\n", false),
+    ] {
+        let tree = music_tree();
+        let home = TempTree::new();
+        let mut child = trackrename_command(home.path())
+            .arg("--rename")
+            .arg(tree.join("Music"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the trackrename binary should start");
+        std::io::Write::write_all(
+            &mut child.stdin.take().expect("stdin should be piped"),
+            answer.as_bytes(),
+        )
+        .expect("the answer should be written");
+        let output = child.wait_with_output().expect("the trackrename binary should finish");
+
+        assert_success(&output);
+        assert_eq!(
+            tree.exists(FORMATTED_NAME),
+            renamed,
+            "answer {answer:?}\n{}",
+            stdout(&output)
+        );
+    }
+}
