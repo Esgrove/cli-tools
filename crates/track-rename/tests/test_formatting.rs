@@ -435,6 +435,18 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Song w/o Drums",
         correct_title: "Song w/o Drums",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (DJCity.com)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song [djcity.com]",
+        correct_title: "Song",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[

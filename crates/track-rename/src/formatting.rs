@@ -148,8 +148,8 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"(?i)\b(dirty!)\b", "(Dirty)"),
         // Removes "Original Mix" with case-insensitivity
         (r"(?i)\(Original Mix\)", ""),
-        // Removes "DJCity" with case-insensitivity
-        (r"(?i)\bdjcity\b", ""),
+        // Removes "DJCity" and its web address with case-insensitivity, with the parentheses around them
+        (r"(?i)\s*\(\s*djcity(?:\.com)?\s*\)|\bdjcity(?:\.com)?\b", ""),
         (r"(?i)\bintro - clean\b", "Clean Intro"),
         (r"(?i)\bintro - dirty\b", "Dirty Intro"),
         (r"(?i)\(clean - intro\)", "(Clean Intro)"),
