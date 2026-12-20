@@ -459,6 +459,12 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Song [djcity.com]",
         correct_title: "Song",
     },
+    FormattingTestData {
+        artist: "Kraftwerk",
+        correct_artist: "Kraftwerk",
+        title: "Tief Im Westen",
+        correct_title: "Tief I'm Westen",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
