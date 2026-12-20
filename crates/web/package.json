@@ -20,7 +20,6 @@
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
-    "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0"
   }
 }

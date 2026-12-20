@@ -482,7 +482,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `html_report.rs` - Self-contained offline HTML report rendered in Rust with `askama`
       (`templates/report.html`) and inline SVG chart builders (`html_report/charts.rs`),
       paired with a lightweight TypeScript interaction island in `crates/visaparse/web/`
-      (checked with Bun, `oxfmt`, and `oxlint`)
+      (checked with Bun, `bun fmt`, and `oxlint`)
 - filefind, a Windows first file indexer with fast search, in five crates.
   Each crate has its own `AGENTS.md` with its architecture notes.
 - `crates/filefind-common/` → `filefind-common` - Library shared by the filefind crates

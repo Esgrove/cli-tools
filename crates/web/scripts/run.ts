@@ -1,7 +1,8 @@
 /**
  * Workspace task runner for cli-tools web packages.
  *
- * Executes oxfmt and oxlint from the workspace crates/ directory so target paths never contain ".." segments,
+ * Installs the locked dependencies first, formats with bun fmt from crates/web where its bunfig.toml applies,
+ * runs oxlint from the workspace crates/ directory so target paths never contain ".." segments,
  * and fans out build, typecheck, and test across packages.
  */
 
@@ -15,7 +16,7 @@ const binDirectory = resolve(webRoot, "node_modules/.bin");
 interface WebPackageSpec {
   /** Package directory path relative to crates/. */
   relativeDirectory: string;
-  /** Subdirectories checked by oxfmt and oxlint relative to the package directory. */
+  /** Subdirectories checked by bun fmt and oxlint relative to the package directory. */
   sourceDirectories: string[];
   /** Whether the package has a build script. */
   hasBuild: boolean;
@@ -71,6 +72,11 @@ function collectTargetPaths(): string[] {
   return paths;
 }
 
+/** Installs the dependencies locked in crates/web/bun.lock, which takes a fraction of a second when they are current. */
+function installDependencies(): void {
+  runCommand([process.execPath, "install", "--frozen-lockfile", "--silent"], webRoot);
+}
+
 /** Resolves a local binary from crates/web/node_modules/.bin/. */
 function localBinary(name: string): string {
   const executable = process.platform === "win32" ? `${name}.exe` : name;
@@ -80,14 +86,16 @@ function localBinary(name: string): string {
 
 const mode = process.argv[2] ?? "";
 
+installDependencies();
+
 if (mode === "format" || mode === "format:check") {
-  const targets = collectTargetPaths();
-  const args = [localBinary("oxfmt"), "--config", "web/.oxfmtrc.json"];
+  const targets = collectTargetPaths().map((path) => `../${path}`);
+  const args = [process.execPath, "fmt"];
   if (mode === "format:check") {
     args.push("--check");
   }
   args.push(...targets);
-  runCommand(args, cratesRoot);
+  runCommand(args, webRoot);
 } else if (mode === "lint") {
   const targets = collectTargetPaths();
   const args = [localBinary("oxlint"), "--config", "web/.oxlintrc.json", ...targets];

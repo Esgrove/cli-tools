@@ -1,0 +1,5 @@
+# bun fmt settings of the shared web workspace, applied when bun fmt runs from this directory.
+# The tab width overrides the four space indent that the repository .editorconfig sets for every file.
+[fmt]
+printWidth = 120
+tabWidth = 2

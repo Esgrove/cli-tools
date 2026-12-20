@@ -111,16 +111,16 @@ repos:
         language: system
         priority: 3
 
-      - id: oxfmt-format
-        name: oxfmt format
-        description: Format TypeScript and CSS files in the shared Bun web workspace with oxfmt.
+      - id: bun-format
+        name: bun fmt
+        description: Format TypeScript and CSS files in the shared Bun web workspace with bun fmt.
         entry: bun run --cwd crates/web format
         pass_filenames: false
         files: '^crates/(web|visaparse/web|filefind-web/web)/(src|tests|scripts|theme)/'
         language: system
         priority: 1
 
-      # After oxfmt, so oxlint inspects the formatted TypeScript sources.
+      # After bun fmt, so oxlint inspects the formatted TypeScript sources.
       - id: oxlint-check
         name: oxlint lint
         description: Lint TypeScript files across the shared Bun web workspace with oxlint.
