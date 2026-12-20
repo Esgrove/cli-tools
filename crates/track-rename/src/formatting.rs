@@ -600,6 +600,9 @@ fn move_feat_from_title_to_artist(artist: &mut String, title: &mut String) {
             .collect();
 
         for feat_artist in &feat_artists {
+            if !artist.contains(feat_artist.as_str()) {
+                continue;
+            }
             for delimiter in [", ", " & ", " and ", " + "] {
                 // Remove the individual featuring artist from the artist string if present
                 *artist = artist
