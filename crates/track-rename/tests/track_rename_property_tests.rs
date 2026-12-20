@@ -172,6 +172,13 @@ proptest! {
 }
 
 proptest! {
+    // About one in sixteen generated names has an artist with " - ", which the parse back test skips,
+    // so large case counts need more rejects than the default allows.
+    #![proptest_config(ProptestConfig {
+        max_global_rejects: 100_000,
+        ..ProptestConfig::default()
+    })]
+
     #[test]
     fn formatted_file_names_are_valid_on_every_platform(artist in fragment_text(), title in fragment_text()) {
         let (formatted_artist, formatted_title) = format_tags_for_artist_and_title(&artist, &title);
@@ -224,7 +231,8 @@ proptest! {
         write_tags(&track, &mut tags).unwrap();
 
         let reread = FileTags::read(&Track::try_from_path(&path).unwrap(), false).unwrap();
-        prop_assert_eq!(reread.artist().map(Cow::into_owned), Some(formatted_artist));
-        prop_assert_eq!(reread.title().map(Cow::into_owned), Some(formatted_title));
+        // An empty value removes its field, so it reads back as missing.
+        prop_assert_eq!(reread.artist().map(Cow::into_owned), (!formatted_artist.is_empty()).then_some(formatted_artist));
+        prop_assert_eq!(reread.title().map(Cow::into_owned), (!formatted_title.is_empty()).then_some(formatted_title));
     }
 }

@@ -156,6 +156,12 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
         title: "Song feat. A, B, & C",
         correct_title: "Song",
     },
+    FormattingTestData {
+        artist: "Aa ",
+        correct_artist: "Aa feat. Artist",
+        title: "Ft Artist",
+        correct_title: "",
+    },
 ];
 
 static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
