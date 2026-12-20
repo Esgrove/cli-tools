@@ -141,7 +141,8 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"(?i)\bDj\b", "DJ"),
         // Ensure one whitespace after "feat."
         (r"\bfeat\.([A-Za-z0-9])", "feat. $1"),
-        (r"(?i)\b(dirty!)\b", "(Dirty)"),
+        // Turns "Dirty!" into "(Dirty)", also when it already has parentheses
+        (r"(?i)\(\s*dirty!\s*\)|\bdirty!", "(Dirty)"),
         // Removes "Original Mix" with case-insensitivity
         (r"(?i)\(Original Mix\)", ""),
         // Removes "DJCity" and its web address with case-insensitivity, with the parentheses around them

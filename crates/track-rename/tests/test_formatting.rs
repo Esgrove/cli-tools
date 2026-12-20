@@ -465,6 +465,18 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Tief Im Westen",
         correct_title: "Tief I'm Westen",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Dirty!)",
+        correct_title: "Song (Dirty)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song Dirty!",
+        correct_title: "Song (Dirty)",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
