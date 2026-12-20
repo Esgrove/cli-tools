@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use cli_tools_common::{
     OverwritePolicy, PathChange, RenameOutcome, get_user_confirmation, print_bold, print_error, print_green,
-    print_yellow,
+    print_yellow, write_atomically,
 };
 use colored::{ColoredString, Colorize};
 use itertools::Itertools;
@@ -889,11 +888,9 @@ impl TrackRenamer {
     /// Write the sorted genre list to `genres.txt` in the current working directory.
     fn write_genre_log(genres: &[(&String, &usize)]) -> Result<()> {
         let filepath = Path::new("genres.txt");
-        let mut file = File::create(filepath).context("Failed to create output file")?;
-        for (genre, _) in genres {
-            writeln!(file, "{genre}")?;
-        }
-
+        let mut contents = genres.iter().map(|(genre, _)| genre.as_str()).join("\n");
+        contents.push('\n');
+        write_atomically(filepath, contents).context("Failed to write the genre log")?;
         println!("Logged genres to: {}", dunce::canonicalize(filepath)?.display());
         Ok(())
     }

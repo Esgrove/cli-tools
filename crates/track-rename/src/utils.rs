@@ -1,6 +1,5 @@
 //! Track collection, file name parsing, renaming, and other file system helpers.
 
-use std::io::Write;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -13,7 +12,7 @@ pub use cli_tools_common::{
     resolve_input_path,
 };
 
-use cli_tools_common::{WalkOptions, collect_entries};
+use cli_tools_common::{WalkOptions, collect_entries, write_atomically};
 
 use crate::track::Track;
 
@@ -141,13 +140,12 @@ pub fn get_tags_from_filename(filename: &str) -> Option<(String, String)> {
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be created, written, or canonicalized.
+/// Returns an error if the log cannot be written or canonicalized.
 pub fn write_log_for_failed_files(paths: &[String]) -> anyhow::Result<()> {
     let filepath = Path::new("track-rename-failed.txt");
-    let mut file = std::fs::File::create(filepath).context("Failed to create output file")?;
-    for path in paths {
-        writeln!(file, "{path}")?;
-    }
+    let mut contents = paths.join("\n");
+    contents.push('\n');
+    write_atomically(filepath, contents).context("Failed to write the failed files log")?;
     println!("Logged failed files to: {}", dunce::canonicalize(filepath)?.display());
     Ok(())
 }

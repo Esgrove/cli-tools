@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use cli_tools_common::{os_str_to_string, path_to_string};
+use cli_tools_common::{os_str_to_string, path_to_string, write_atomically};
 use colored::Colorize;
 
 /// The default version string used by Serato crate files.
@@ -198,12 +198,15 @@ impl SeratoCrate {
 
     /// Write this crate to the given file path.
     ///
+    /// The file is replaced atomically, so Serato never reads a partly written crate
+    /// and an interrupted write keeps the previous crate.
+    ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be created or written.
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
         let data = self.to_bytes();
-        fs::write(path, &data).with_context(|| format!("Failed to write crate file: {}", path.display()))?;
+        write_atomically(path, &data).with_context(|| format!("Failed to write crate file: {}", path.display()))?;
         Ok(())
     }
 
@@ -865,6 +868,37 @@ mod test_write_crate {
 
         assert_eq!(result_path, directory.join("DirWriteTest.crate"));
         assert!(result_path.exists());
+    }
+
+    #[test]
+    fn rewriting_a_crate_replaces_it_and_leaves_no_other_files() {
+        let tree = TempTree::new();
+        let crate_path = tree.join("Rewrite.crate");
+        let mut serato_crate = SeratoCrate::new("Rewrite");
+        serato_crate.add_track(PathBuf::from("/Music/first.mp3"));
+        serato_crate.write_to_file(&crate_path).expect("Failed to write crate");
+        serato_crate.add_track(PathBuf::from("/Music/second.mp3"));
+
+        serato_crate
+            .write_to_file(&crate_path)
+            .expect("Failed to rewrite crate");
+
+        let parsed = SeratoCrate::from_file(&crate_path).expect("Failed to parse rewritten crate");
+        assert_eq!(parsed.track_count(), 2);
+        assert_eq!(tree.files(), vec!["Rewrite.crate".to_string()]);
+    }
+
+    #[test]
+    fn writing_into_a_missing_directory_fails_without_creating_files() {
+        let tree = TempTree::new();
+        let crate_path = tree.join("Missing/New.crate");
+
+        let error = SeratoCrate::new("New")
+            .write_to_file(&crate_path)
+            .expect_err("Writing into a missing directory should fail");
+
+        assert!(error.to_string().contains("Failed to write crate file"), "{error}");
+        assert_eq!(tree.files(), Vec::<String>::new());
     }
 
     #[test]
