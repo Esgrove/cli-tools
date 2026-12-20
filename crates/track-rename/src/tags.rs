@@ -200,6 +200,31 @@ impl From<FileTags> for ReadTags {
 }
 
 impl ReadTags {
+    /// Return the warning lines about a read that was not complete and clean, or nothing when it was.
+    ///
+    /// A failed frame walk is reported with its error, and otherwise each frame that lofty rejected
+    /// with what was done with it.
+    #[must_use]
+    pub fn warnings(&self, track: &Track) -> Vec<String> {
+        if let Some(walk_error) = &self.walk_error {
+            return vec![
+                format!("Failed to walk the ID3 frames of: {track}"),
+                walk_error.clone(),
+                String::from("The tag is read as far as possible and not written."),
+            ];
+        }
+        if self.unreadable.is_empty() {
+            return Vec::new();
+        }
+        std::iter::once(format!("Unreadable ID3 frames in: {track}"))
+            .chain(self.unreadable.iter().map(|frame| match &frame.outcome {
+                FrameOutcome::Repaired(description) => format!("  Repaired {} frame: {description}", frame.id),
+                FrameOutcome::KeptUndecoded => format!("  Kept undecoded {} frame: {}", frame.id, frame.reason),
+                FrameOutcome::LeftOut => format!("  Left out {} frame: {}", frame.id, frame.reason),
+            }))
+            .collect()
+    }
+
     /// Return the repairs of the `ID3v2` frames with clearly wrong content, one line per frame.
     #[must_use]
     pub fn repairs(&self) -> Vec<String> {
@@ -375,31 +400,16 @@ impl FileTags {
     #[must_use]
     pub fn read_reporting(track: &Track, verbose: bool) -> Option<ReadTags> {
         match read_tags(track) {
-            Ok(read) if read.unreadable.is_empty() && read.walk_error.is_none() => Some(read),
-            Ok(read) if read.walk_error.is_some() => {
-                let walk_error = read.walk_error.as_deref().unwrap_or_default();
-                eprintln!(
-                    "\n{}",
-                    format!("Failed to walk the ID3 frames of: {track}\n{walk_error}\nThe tag is read as far as possible and not written.")
-                        .yellow()
-                );
-                if verbose {
-                    print_tag_data(&read.tags);
-                }
-                Some(read)
-            }
             Ok(read) => {
-                eprintln!("\n{}", format!("Unreadable ID3 frames in: {track}").yellow());
-                for frame in &read.unreadable {
-                    let message = match &frame.outcome {
-                        FrameOutcome::Repaired(description) => format!("  Repaired {} frame: {description}", frame.id),
-                        FrameOutcome::KeptUndecoded => format!("  Kept undecoded {} frame: {}", frame.id, frame.reason),
-                        FrameOutcome::LeftOut => format!("  Left out {} frame: {}", frame.id, frame.reason),
-                    };
-                    eprintln!("{}", message.yellow());
-                }
-                if verbose {
-                    print_tag_data(&read.tags);
+                let warnings = read.warnings(track);
+                if !warnings.is_empty() {
+                    eprintln!();
+                    for warning in &warnings {
+                        eprintln!("{}", warning.yellow());
+                    }
+                    if verbose {
+                        print_tag_data(&read.tags);
+                    }
                 }
                 Some(read)
             }
@@ -1253,5 +1263,71 @@ mod test_frame_content {
         let picture = Picture::unchecked(vec![1, 2]).pic_type(PictureType::Other).build();
 
         assert_eq!(picture_content(&picture), "Other  (2 bytes)");
+    }
+}
+
+#[cfg(test)]
+mod test_read_warnings {
+    use super::*;
+
+    fn track() -> Track {
+        Track::new(Path::new("/music/Artist - Song.mp3")).unwrap()
+    }
+
+    #[test]
+    fn clean_read_has_no_warnings() {
+        let read = ReadTags::from(FileTags::Id3(Id3v2Tag::new()));
+        assert_eq!(read.warnings(&track()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn failed_walk_names_the_file_and_the_error() {
+        let read = ReadTags {
+            walk_error: Some(String::from("Truncated ID3 frame")),
+            ..ReadTags::from(FileTags::Id3(Id3v2Tag::new()))
+        };
+        let warnings = read.warnings(&track());
+        assert!(
+            warnings
+                .first()
+                .unwrap()
+                .starts_with("Failed to walk the ID3 frames of: ")
+        );
+        assert!(warnings.first().unwrap().contains("Artist - Song.mp3"));
+        assert_eq!(warnings.get(1).map(String::as_str), Some("Truncated ID3 frame"));
+    }
+
+    #[test]
+    fn unreadable_frames_are_listed_with_their_outcome() {
+        let read = ReadTags {
+            unreadable: vec![
+                UnreadableFrame {
+                    id: String::from("COMM"),
+                    reason: String::from("bad encoding"),
+                    outcome: FrameOutcome::KeptUndecoded,
+                },
+                UnreadableFrame {
+                    id: String::from("TDRL"),
+                    reason: String::from("not a date"),
+                    outcome: FrameOutcome::Repaired(String::from("removed")),
+                },
+                UnreadableFrame {
+                    id: String::from("APIC"),
+                    reason: String::from("compressed"),
+                    outcome: FrameOutcome::LeftOut,
+                },
+            ],
+            ..ReadTags::from(FileTags::Id3(Id3v2Tag::new()))
+        };
+        let warnings = read.warnings(&track());
+        assert!(warnings.first().unwrap().starts_with("Unreadable ID3 frames in: "));
+        assert_eq!(
+            warnings.get(1..).unwrap(),
+            [
+                "  Kept undecoded COMM frame: bad encoding",
+                "  Repaired TDRL frame: removed",
+                "  Left out APIC frame: compressed",
+            ]
+        );
     }
 }

@@ -826,4 +826,37 @@ mod test_walk_tag {
 
         assert_eq!(error(&tag(4, 0, &body)), "Truncated ID3 frame");
     }
+
+    #[test]
+    fn version_4_walk_that_stops_early_on_a_zero_byte_uses_the_plain_sizes() {
+        // The syncsafe reading of the 256 byte size is 128, which lands on the zeros inside the comment text,
+        // so the syncsafe walk stops there as if the padding started, with frames still following.
+        let mut comment = vec![0, b'e', b'n', b'g', 0];
+        comment.extend([b'c'; 123]);
+        comment.extend([0; 128]);
+        let mut body = frame_v4_plain(*b"COMM", &comment);
+        body.extend(frame_v4_plain(*b"TALB", &text("Album")));
+
+        let read = read(&tag(4, 0, &body));
+
+        assert_eq!(read.tag.album().as_deref(), Some("Album"));
+    }
+
+    #[test]
+    fn plain_frame_size_is_rewritten_as_syncsafe_for_lofty() {
+        assert_eq!(syncsafe_bytes(200), [0, 0, 1, 0x48]);
+        assert_eq!(syncsafe_bytes(0x0fff_ffff), [0x7f; 4]);
+        let raw = RawTag {
+            header: [0; TAG_HEADER_BYTES],
+            body: Vec::new(),
+            frames: Vec::new(),
+            plain_sizes: true,
+        };
+        let frame = frame_v4_plain(*b"TIT2", &[b'a'; 200]);
+
+        let isolated = raw.isolated_frame(&frame);
+
+        assert_eq!(isolated.get(4..8).unwrap(), [0, 0, 1, 0x48]);
+        assert_eq!(isolated.get(8..).unwrap(), frame.get(8..).unwrap());
+    }
 }
