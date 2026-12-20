@@ -3,6 +3,7 @@
 //! A crate file is a sequence of tag, length, and value entries with UTF-16BE strings,
 //! holding the version header, the column definitions, and the track paths.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,12 @@ use colored::Colorize;
 
 /// The default version string used by Serato crate files.
 const DEFAULT_VERSION: &str = "1.0/Serato ScratchLive Crate";
+
+/// Environment variable that overrides the Serato Subcrates directory, or turns it off when empty.
+pub const SUBCRATES_DIRECTORY_ENV: &str = "CLI_TOOLS_SERATO_SUBCRATES";
+
+/// The Subcrates directory relative to the home directory.
+const SUBCRATES_DIRECTORY_IN_HOME: &str = "Music/_Serato_/Subcrates";
 
 /// The default column definitions that Serato uses for new crates.
 const DEFAULT_COLUMNS: &[(&str, &str)] = &[
@@ -173,7 +180,9 @@ impl SeratoCrate {
     /// Returns an error if the default directory cannot be found, is absent,
     /// or the crate file cannot be written there.
     pub fn write_to_default_directory(&self) -> Result<PathBuf> {
-        let subcrates_directory = default_subcrates_directory()?;
+        let subcrates_directory = default_subcrates_directory()?.with_context(|| {
+            format!("Serato Subcrates directory is turned off by an empty {SUBCRATES_DIRECTORY_ENV}")
+        })?;
         ensure!(
             subcrates_directory.is_dir(),
             "Serato Subcrates directory does not exist: {}",
@@ -260,12 +269,16 @@ pub fn list_crates(directory: &Path) -> Result<Vec<PathBuf>> {
 
 /// Return the default Serato Subcrates directory path.
 ///
+/// The `CLI_TOOLS_SERATO_SUBCRATES` environment variable overrides the path,
+/// since Windows resolves the home directory without `HOME`.
+/// An empty value turns the directory off and gives `None`, so nothing is read from or written to it.
+/// Without the variable the directory is `~/Music/_Serato_/Subcrates`.
+///
 /// # Errors
 ///
-/// Returns an error if the user's home directory cannot be determined.
-pub fn default_subcrates_directory() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Failed to determine home directory")?;
-    Ok(home.join("Music/_Serato_/Subcrates"))
+/// Returns an error if the user's home directory is needed and cannot be determined.
+pub fn default_subcrates_directory() -> Result<Option<PathBuf>> {
+    subcrates_directory_from(std::env::var_os(SUBCRATES_DIRECTORY_ENV), dirs::home_dir())
 }
 
 /// Derive a display name from a `.crate` file path.
@@ -413,6 +426,18 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<PathBuf>> {
     }
 
     bail!("otrk block does not contain a ptrk sub-tag");
+}
+
+/// Resolve the Subcrates directory from the override variable value and the home directory.
+fn subcrates_directory_from(override_value: Option<OsString>, home: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    match override_value {
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) => Ok(Some(PathBuf::from(value))),
+        None => {
+            let home = home.context("Failed to determine home directory")?;
+            Ok(Some(home.join(SUBCRATES_DIRECTORY_IN_HOME)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -696,10 +721,30 @@ mod test_crate_data {
     }
 
     #[test]
-    fn default_subcrates_directory_is_in_serato_music_folder() {
-        let directory = default_subcrates_directory().expect("Should find home directory");
-        assert!(directory.is_absolute());
-        assert!(directory.ends_with("Music/_Serato_/Subcrates"));
+    fn subcrates_directory_defaults_to_the_serato_music_folder() {
+        let directory = subcrates_directory_from(None, Some(PathBuf::from("/home/user")))
+            .expect("Should resolve the directory")
+            .expect("Directory should be on");
+        assert_eq!(directory, Path::new("/home/user/Music/_Serato_/Subcrates"));
+    }
+
+    #[test]
+    fn subcrates_directory_without_a_home_is_an_error() {
+        assert!(subcrates_directory_from(None, None).is_err());
+    }
+
+    #[test]
+    fn subcrates_directory_override_replaces_the_default() {
+        let directory = subcrates_directory_from(Some(OsString::from("/tmp/Subcrates")), None)
+            .expect("Should resolve the directory");
+        assert_eq!(directory, Some(PathBuf::from("/tmp/Subcrates")));
+    }
+
+    #[test]
+    fn empty_subcrates_directory_override_turns_the_directory_off() {
+        let directory = subcrates_directory_from(Some(OsString::new()), Some(PathBuf::from("/home/user")))
+            .expect("Should resolve the directory");
+        assert_eq!(directory, None);
     }
 
     #[test]

@@ -785,7 +785,8 @@ impl TrackRenamer {
         }
 
         let subcrates_directory = match serato_crate::default_subcrates_directory() {
-            Ok(directory) => directory,
+            Ok(Some(directory)) => directory,
+            Ok(None) => return,
             Err(error) => {
                 if self.config.verbose {
                     eprintln!(

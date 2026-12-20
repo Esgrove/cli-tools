@@ -74,7 +74,12 @@ fn main() -> Result<()> {
         dunce::canonicalize(path)
             .with_context(|| format!("Input path does not exist or is not accessible: '{}'", path.display()))?
     } else {
-        let default_directory = serato_crate::default_subcrates_directory()?;
+        let Some(default_directory) = serato_crate::default_subcrates_directory()? else {
+            anyhow::bail!(
+                "Serato Subcrates directory is turned off by an empty {}\nProvide a path as an argument.",
+                serato_crate::SUBCRATES_DIRECTORY_ENV
+            );
+        };
         if !default_directory.exists() {
             anyhow::bail!(
                 "Default Serato Subcrates directory not found: '{}'\nProvide a path as an argument.",

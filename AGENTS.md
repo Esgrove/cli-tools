@@ -647,6 +647,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   and `pending_change_count` shows that a run queued its changes.
 - CLI tests set `CLI_TOOLS_CONFIG` for every binary run, to an empty string or a temporary config file,
   since Windows ignores `HOME` and the binary would otherwise read the user's `cli-tools.toml`.
+- CLI tests of the track-rename binaries set `CLI_TOOLS_SERATO_SUBCRATES` for every binary run,
+  to a directory inside the temporary home or to an empty string, which turns the Serato directory off,
+  since Windows ignores `HOME` and a run would otherwise write the user's `Duplicates.crate`.
 - CLI tests fake `ffprobe`, `ffmpeg`, and other external tools with `cli_tools_common::test_support::fake_tool`.
   The fake tool directory goes on `PATH` for the binary run.
   On Windows the script runs in Git Bash, so a pattern matching a path separator accepts both "/" and "\".

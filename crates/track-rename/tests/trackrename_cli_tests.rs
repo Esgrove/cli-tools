@@ -5,7 +5,8 @@
 //! Conversions run a fake `ffmpeg` from a temporary `PATH`.
 //! The binary runs with an empty `CLI_TOOLS_CONFIG`, so it reads no user config,
 //! and keeps its state database inside an empty home directory.
-//! The filefind index variables point into the home directory, so no run touches the user's index.
+//! The filefind index variables and the Serato Subcrates directory point into the home directory,
+//! so no run touches the user's index or crates.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,8 @@ fn trackrename_command(home: &Path) -> Command {
         .env("CLI_TOOLS_DB", state_database_path(home))
         .env("FILEFIND_DB", home.join("filefind.db"))
         .env("FILEFIND_CONFIG", home.join("filefind.toml"))
+        // Windows resolves the Serato directory without HOME, so tests would write the user's Duplicates crate.
+        .env("CLI_TOOLS_SERATO_SUBCRATES", subcrates_directory(home))
         .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     command
@@ -62,6 +65,11 @@ fn run_trackrename(home: &Path, arguments: &[&str], root: &Path) -> Output {
         .arg(root)
         .output()
         .expect("the trackrename binary should run")
+}
+
+/// Serato Subcrates directory the binary uses under `home`, which only tests that create it have.
+fn subcrates_directory(home: &Path) -> PathBuf {
+    home.join("Music/_Serato_/Subcrates")
 }
 
 /// Path of the shared `cli-tools.redb` the binary uses under `home`.

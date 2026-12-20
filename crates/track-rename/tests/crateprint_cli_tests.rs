@@ -19,6 +19,8 @@ fn run_crateprint(arguments: &[&str], path: &Path) -> Output {
         .args(arguments)
         .arg(path)
         .env("CLI_TOOLS_CONFIG", "")
+        // An empty value turns the user's Serato directory off, so a run without a path reads none of it.
+        .env("CLI_TOOLS_SERATO_SUBCRATES", "")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()
@@ -150,4 +152,35 @@ fn missing_path_fails() {
 
     assert!(!output.status.success());
     assert!(stderr(&output).contains("does not exist"), "{}", stderr(&output));
+}
+
+#[test]
+fn without_a_path_the_subcrates_directory_from_the_environment_is_listed() {
+    let tree = TempTree::new();
+    fs::copy(crate_fixture(), tree.join("TEST.crate")).expect("the fixture should be copied");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crateprint"))
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CLI_TOOLS_SERATO_SUBCRATES", tree.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the crateprint binary should run");
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("TEST: 5 tracks"), "{}", stdout(&output));
+}
+
+#[test]
+fn without_a_path_an_empty_subcrates_override_fails() {
+    let output = Command::new(env!("CARGO_BIN_EXE_crateprint"))
+        .env("CLI_TOOLS_CONFIG", "")
+        .env("CLI_TOOLS_SERATO_SUBCRATES", "")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the crateprint binary should run");
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("turned off"), "{}", stderr(&output));
 }
