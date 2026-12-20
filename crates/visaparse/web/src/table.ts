@@ -51,7 +51,7 @@ export function compareTransactionRows(
   field: SortField,
   direction: SortDirection,
 ): number {
-  let comparison = 0;
+  let comparison: number;
   if (field === "cents") {
     comparison = left.cents - right.cents;
   } else if (field === "name") {
