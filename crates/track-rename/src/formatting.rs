@@ -21,7 +21,7 @@ static COMMON_SUBSTITUTES: LazyLock<LiteralRules> = LazyLock::new(|| {
         (")(", ") ("),
         (")-", ") "),
         ("()", " "),
-        (") - (", ""),
+        (") - (", ") ("),
         (" - (", " ("),
         ("(- ", "("),
         ("( - ", "("),

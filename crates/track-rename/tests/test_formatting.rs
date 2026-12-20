@@ -456,6 +456,12 @@ static PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
         title: "The Bomb (These Sounds Fall Into My Mind) - KARYO, LPACA & James August Remix",
         correct_title: "The Bomb (These Sounds Fall Into My Mind) (KARYO, LPACA & James August Remix)",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Radio Edit) - (Clean)",
+        correct_title: "Song (Radio Edit) (Clean)",
+    },
 ];
 
 static REMIX_FORMATTING_TEST_DATA: &[FormattingTestData] = &[
