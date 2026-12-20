@@ -951,6 +951,7 @@ dependencies = [
 name = "cli-tools-track-rename"
 version = "17.0.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "clap",
  "clap_complete",

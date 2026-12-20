@@ -11,54 +11,58 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-use crate::regex_rules::RegexRules;
+use crate::substitutions::{LiteralRules, RegexRules};
 
-static COMMON_SUBSTITUTES: [(&str, &str); 22] = [
-    ("\0", "/"),
-    ("`", "'"),
-    ("´", "'"),
-    (")(", ") ("),
-    (")-", ") "),
-    ("()", " "),
-    (") - (", ""),
-    (" - (", " ("),
-    ("(- ", "("),
-    ("( - ", "("),
-    (" -)", " )"),
-    (" - ) ", ")"),
-    (" )", ")"),
-    ("( ", "("),
-    (" feat. - ", " feat. "),
-    (" feat.-", " feat. "),
-    ("o¨", "ö"),
-    ("e¨", "ë"),
-    (" ,", ","),
-    ("\u{FFFD}", " "),
-    ("–", "-"),
-    ("—", "-"),
-];
-static TITLE_SUBSTITUTES: [(&str, &str); 20] = [
-    ("...", " "),
-    ("..", " "),
-    ("(Original Mix/", "("),
-    ("12\"", "12''"),
-    (" (12 Version) ", " (12'' Version) "),
-    ("(Inst)", "(Instrumental)"),
-    (" W/Drums", " With Drums"),
-    ("), Pt. 1", ") (Pt. 1)"),
-    ("/Cyberkid ", " - Cyberkid "),
-    ("-Dirty/Beat Junkie Sound ", " - Dirty Beat Junkie Sound "),
-    ("-DirtyBeat Junkie Sound ", " - Dirty Beat Junkie Sound "),
-    ("/Clean-Beat Junkie Sound ", " - Clean Beat Junkie Sound "),
-    ("-Clean/Beat Junkie Sound ", " - Clean Beat Junkie Sound "),
-    ("-CleanBeat Junkie Sound ", " - Clean Beat Junkie Sound "),
-    ("(Clean-Beat Junkie Sound ", "(Clean Beat Junkie Sound "),
-    ("(Dirty-Beat Junkie Sound ", "(Dirty Beat Junkie Sound "),
-    (" Version/cyberkid ", " Version - Cyberkid "),
-    ("/Beat Junkie ", " - Beat Junkie "),
-    ("(Clean-", "(Clean "),
-    ("(Dirty-", "(Dirty "),
-];
+static COMMON_SUBSTITUTES: LazyLock<LiteralRules> = LazyLock::new(|| {
+    LiteralRules::new(&[
+        ("\0", "/"),
+        ("`", "'"),
+        ("´", "'"),
+        (")(", ") ("),
+        (")-", ") "),
+        ("()", " "),
+        (") - (", ""),
+        (" - (", " ("),
+        ("(- ", "("),
+        ("( - ", "("),
+        (" -)", " )"),
+        (" - ) ", ")"),
+        (" )", ")"),
+        ("( ", "("),
+        (" feat. - ", " feat. "),
+        (" feat.-", " feat. "),
+        ("o¨", "ö"),
+        ("e¨", "ë"),
+        (" ,", ","),
+        ("\u{FFFD}", " "),
+        ("–", "-"),
+        ("—", "-"),
+    ])
+});
+static TITLE_SUBSTITUTES: LazyLock<LiteralRules> = LazyLock::new(|| {
+    LiteralRules::new(&[
+        ("...", " "),
+        ("..", " "),
+        ("(Original Mix/", "("),
+        ("12\"", "12''"),
+        (" (12 Version) ", " (12'' Version) "),
+        ("(Inst)", "(Instrumental)"),
+        (" W/Drums", " With Drums"),
+        ("), Pt. 1", ") (Pt. 1)"),
+        ("/Cyberkid ", " - Cyberkid "),
+        ("-Dirty/Beat Junkie Sound ", " - Dirty Beat Junkie Sound "),
+        ("-DirtyBeat Junkie Sound ", " - Dirty Beat Junkie Sound "),
+        ("/Clean-Beat Junkie Sound ", " - Clean Beat Junkie Sound "),
+        ("-Clean/Beat Junkie Sound ", " - Clean Beat Junkie Sound "),
+        ("-CleanBeat Junkie Sound ", " - Clean Beat Junkie Sound "),
+        ("(Clean-Beat Junkie Sound ", "(Clean Beat Junkie Sound "),
+        ("(Dirty-Beat Junkie Sound ", "(Dirty Beat Junkie Sound "),
+        (" Version/cyberkid ", " Version - Cyberkid "),
+        ("/Beat Junkie ", " - Beat Junkie "),
+        ("(Clean-", "(Clean "),
+        ("(Dirty-", "(Dirty "),
+    ])
+});
 static REGEX_COMMON_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
     RegexRules::new(&[
         // Collapse multiple exclamation marks into one
@@ -337,9 +341,7 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     strip_file_extensions(&mut formatted_title);
 
     apply_literal_rules(&COMMON_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
-    for (pattern, replacement) in &TITLE_SUBSTITUTES {
-        replace_literal(&mut formatted_title, pattern, replacement);
-    }
+    TITLE_SUBSTITUTES.apply(&mut formatted_title);
     // Convert brackets to parentheses before the spacing rules,
     // so that a bracket group gets the same spacing as a parenthesis group.
     apply_regex_rules(&REGEX_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
@@ -424,11 +426,9 @@ fn apply_regex_rules(rules: &RegexRules, artist: &mut String, title: &mut String
 }
 
 /// Apply each literal rule in order to both the artist and the title.
-fn apply_literal_rules(rules: &[(&str, &str)], artist: &mut String, title: &mut String) {
-    for (pattern, replacement) in rules {
-        replace_literal(artist, pattern, replacement);
-        replace_literal(title, pattern, replacement);
-    }
+fn apply_literal_rules(rules: &LiteralRules, artist: &mut String, title: &mut String) {
+    rules.apply(artist);
+    rules.apply(title);
 }
 
 /// Apply one pass of the album formatting rules.
@@ -438,9 +438,7 @@ fn format_album_once(album: &str) -> String {
     let mut formatted_album = album.trim().to_string();
     replace_regex(&mut formatted_album, &RE_IRREGULAR_WHITESPACE, " ");
 
-    for (pattern, replacement) in &COMMON_SUBSTITUTES {
-        replace_literal(&mut formatted_album, pattern, replacement);
-    }
+    COMMON_SUBSTITUTES.apply(&mut formatted_album);
 
     REGEX_COMMON_SUBSTITUTES.apply(&mut formatted_album);
 
@@ -1684,6 +1682,23 @@ mod test_regex_rule_properties {
         "é",
         "Ö",
         "Song",
+        ")(",
+        ")-",
+        "()",
+        ",",
+        "`",
+        "\u{b4}",
+        "o\u{a8}",
+        "\u{2013}",
+        "\0",
+        "\u{fffd}",
+        "feat.",
+        "(Original Mix/",
+        "12\"",
+        "(Inst)",
+        "Clean-",
+        "/Cyberkid ",
+        "), Pt. 1",
     ];
 
     /// Text built from the rule fragments.
@@ -1695,6 +1710,14 @@ mod test_regex_rule_properties {
         #[test]
         #[cfg_attr(miri, ignore = "property tests take too long under Miri")]
         fn prefiltered_rules_match_sequential_rules(text in rule_text()) {
+            for rules in [&*COMMON_SUBSTITUTES, &*TITLE_SUBSTITUTES] {
+                let mut prefiltered = text.clone();
+                let mut sequential = text.clone();
+                let prefiltered_changed = rules.apply(&mut prefiltered);
+                let sequential_changed = rules.apply_sequentially(&mut sequential);
+                prop_assert_eq!(&prefiltered, &sequential);
+                prop_assert_eq!(prefiltered_changed, sequential_changed);
+            }
             for rules in [&*REGEX_SUBSTITUTES, &*REGEX_COMMON_SUBSTITUTES, &*REGEX_NAME_SUBSTITUTES] {
                 let mut prefiltered = text.clone();
                 let mut sequential = text.clone();

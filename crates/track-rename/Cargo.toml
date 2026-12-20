@@ -43,6 +43,7 @@ cli = [
 ]
 
 [dependencies]
+aho-corasick = { workspace = true }
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true, features = ["config", "diff"] }
 cli-tools-db = { workspace = true }
