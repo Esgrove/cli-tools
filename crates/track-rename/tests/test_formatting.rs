@@ -399,6 +399,12 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "...",
         correct_title: "...",
     },
+    FormattingTestData {
+        artist: "Little Feat",
+        correct_artist: "Little Feat",
+        title: "Dixie Chicken",
+        correct_title: "Dixie Chicken",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[

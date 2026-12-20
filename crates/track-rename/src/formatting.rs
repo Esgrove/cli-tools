@@ -109,8 +109,9 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"(?i)\b7\s?inch\b", "7''"),
         // Matches "7in" or "7 in" with optional space, case-insensitive
         (r"(?i)\b7\s?in\b", "7''"),
-        // Standardize various forms of "featuring" to "feat."
-        (r"(?i)\b(?:feat|ft|featuring)\b\.?", "feat."),
+        // Standardize various forms of "featuring" to "feat.".
+        // A bare word without a dot at the end is a name like "Little Feat", so something must follow it.
+        (r"(?i)\b(?:feat|ft|featuring)\b(?:\.|(\s*\S))", "feat.$1"),
         (r"(?i)\(\s*(?:feat|ft|featuring)\b\.?", "(feat."),
         // Standardize "w/" to "feat."
         (r"(?i)\sW/", " feat. "),
