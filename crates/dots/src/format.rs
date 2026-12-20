@@ -30,6 +30,10 @@ static RE_EXCLAMATION: LazyLock<Regex> =
 static RE_DOTCOM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(\.com|\.net)\b").expect("Failed to compile .com regex"));
 
+/// A "www." website prefix at the start of a word, so a word such as "Awww" keeps its letters.
+static RE_WWW_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bwww\.").expect("Failed to compile www prefix regex"));
+
 static RE_IDENTIFIER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9]{9,20}").expect("Failed to compile id regex"));
 
@@ -39,7 +43,7 @@ static RE_RESOLUTION: LazyLock<Regex> =
 static RE_LEADING_DIGITS: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"^\d{5,}\b").expect("Invalid leading digits regex"));
 
-static REPLACE: [(&str, &str); 24] = [
+static REPLACE: [(&str, &str); 23] = [
     (" - ", "."),
     (", ", "."),
     (" ", "."),
@@ -59,7 +63,6 @@ static REPLACE: [(&str, &str); 24] = [
     (",.", "."),
     (",", "."),
     (".rq", ""),
-    ("www.", ""),
     ("^", ""),
     ("｜", ""),
     ("`", "'"),
@@ -478,6 +481,7 @@ impl DotFormat<'_> {
             replace_literal(name, pattern, replacement);
         }
 
+        replace_regex(name, &RE_WWW_PREFIX, "");
         replace_regex(name, &RE_BRACKETS, ".");
         replace_regex(name, &RE_DOTCOM, ".");
         replace_regex(name, &RE_EXCLAMATION, ".");
@@ -911,6 +915,13 @@ mod test_dot_format {
             "Contact.Us.at.Email.Domain"
         );
         assert_eq!(FORMATTER.format_name("Contact.company.test"), "Contact.Company.Test");
+    }
+
+    #[test]
+    fn test_format_name_removes_www_only_at_word_start() {
+        assert_eq!(FORMATTER.format_name("www.website.com.video"), "Website.Video");
+        assert_eq!(FORMATTER.format_name("Clip www.www.site"), "Clip.Site");
+        assert_eq!(FORMATTER.format_name("Awww.Cute.Cat"), "Awww.Cute.Cat");
     }
 
     #[test]
@@ -1889,6 +1900,7 @@ mod test_format_mutation_gaps {
             for (pattern, replacement) in REPLACE {
                 replace_literal(&mut name, pattern, replacement);
             }
+            replace_regex(&mut name, &RE_WWW_PREFIX, "");
             replace_regex(&mut name, &RE_BRACKETS, ".");
             replace_regex(&mut name, &RE_DOTCOM, ".");
             replace_regex(&mut name, &RE_EXCLAMATION, ".");
@@ -1974,6 +1986,11 @@ mod test_directory_label_prefix {
             format_with_prefix("SomethingSecond", "Something.Second.1"),
             "SomethingSecond.1"
         );
+    }
+
+    #[test]
+    fn label_word_ending_in_www_keeps_its_letters() {
+        assert_eq!(format_with_prefix("Awww.Aaa", "Awww.Aaa.Awww.1"), "Awww.Aaa.1");
     }
 
     #[test]
