@@ -13,7 +13,6 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::{Deserialize, Serialize};
 
 use crate::track::TrackMetadata;
-use crate::track::VERSION;
 use crate::utils;
 
 /// Schema migration component name of the track state.
@@ -117,7 +116,21 @@ impl State {
     ///
     /// Returns an error if the write transaction cannot be started, written, or committed.
     pub fn batch_insert(&self, entries: &[(&Path, &TrackMetadata)]) -> Result<(usize, usize)> {
-        if entries.is_empty() {
+        self.update(entries, &[])
+    }
+
+    /// Remove the entries of the given paths and insert or update track entries, in one write transaction.
+    ///
+    /// The removed paths are the old paths of renamed or converted tracks,
+    /// whose entries would otherwise stay in the state for files that no longer exist.
+    /// They are removed before the entries are inserted, so a path that is both removed and inserted keeps its entry.
+    /// Returns `(added_count, updated_count)` of the inserted entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write transaction cannot be started, written, or committed.
+    pub fn update(&self, entries: &[(&Path, &TrackMetadata)], removed: &[&Path]) -> Result<(usize, usize)> {
+        if entries.is_empty() && removed.is_empty() {
             return Ok((0, 0));
         }
         let write_txn = self
@@ -130,6 +143,11 @@ impl State {
             let mut table = write_txn
                 .open_table(TRACKS_TABLE)
                 .context("Failed to open track state table")?;
+            for path in removed {
+                table
+                    .remove(utils::path_to_string(path).as_str())
+                    .context("Failed to remove track state")?;
+            }
             for (path, metadata) in entries {
                 let key = utils::path_to_string(path);
                 let stored = StoredTrackState {
@@ -195,65 +213,6 @@ impl State {
     /// Returns an error if the read transaction fails.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
-    }
-
-    /// Remove outdated entries from the database.
-    ///
-    /// Removes entries where the version does not match the current version
-    /// and entries whose path no longer exists on disk.
-    /// The file system checks run on a read snapshot,
-    /// so the write lock is only held while removing the outdated entries.
-    /// Returns the total number of entries removed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reading the entries or the removal transaction fails.
-    pub fn clean(&self) -> Result<usize> {
-        let outdated_keys = self.outdated_keys()?;
-        if outdated_keys.is_empty() {
-            return Ok(0);
-        }
-        let write_txn = self
-            .database
-            .begin_write()
-            .context("Failed to begin track state clean transaction")?;
-        let mut removed: usize = 0;
-        {
-            let mut table = write_txn
-                .open_table(TRACKS_TABLE)
-                .context("Failed to open track state table")?;
-            for key in &outdated_keys {
-                if table
-                    .remove(key.as_str())
-                    .context("Failed to remove outdated track state")?
-                    .is_some()
-                {
-                    removed += 1;
-                }
-            }
-        }
-        write_txn.commit().context("Failed to commit track state clean")?;
-        Ok(removed)
-    }
-
-    /// Collect the keys of entries with an outdated version or a path that no longer exists.
-    fn outdated_keys(&self) -> Result<Vec<String>> {
-        let read_txn = self
-            .database
-            .begin_read()
-            .context("Failed to begin track state read transaction")?;
-        let table = read_txn
-            .open_table(TRACKS_TABLE)
-            .context("Failed to open track state table")?;
-        let mut keys = Vec::new();
-        for entry in table.iter().context("Failed to iterate track states")? {
-            let (key, value) = entry.context("Failed to read track state")?;
-            let path = key.value();
-            if value.value().version != VERSION || !Path::new(path).exists() {
-                keys.push(path.to_owned());
-            }
-        }
-        Ok(keys)
     }
 }
 
@@ -667,195 +626,55 @@ mod test_state_batch_insert {
 }
 
 #[cfg(test)]
-mod test_state_clean {
+mod test_state_update {
     use std::path::Path;
 
     use super::*;
 
-    #[test]
-    fn clean_on_empty_database_returns_zero() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-        let removed = state.clean().expect("Failed to clean");
-        assert_eq!(removed, 0);
-        assert!(state.is_empty().expect("Failed to check empty"));
-    }
-
-    #[test]
-    fn removes_wrong_version() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-        let path = Path::new("/music/test.aif");
-        let old_meta = TrackMetadata {
-            modified: 100,
-            version: "old_version".to_string(),
-        };
-
-        state.insert(path, &old_meta).expect("Failed to insert");
-        assert_eq!(state.len().expect("Failed to get length"), 1);
-
-        let removed = state.clean().expect("Failed to clean");
-        assert_eq!(removed, 1);
-        assert!(state.is_empty().expect("Failed to check empty"));
-    }
-
-    #[test]
-    fn removes_entries_with_nonexistent_filesystem_paths() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-
-        let nonexistent_path_one = Path::new("/nonexistent/track_clean_test_one.aif");
-        let nonexistent_path_two = Path::new("/nonexistent/track_clean_test_two.aif");
-
-        let metadata_one = TrackMetadata {
-            modified: 500,
-            version: VERSION.to_string(),
-        };
-        let metadata_two = TrackMetadata {
-            modified: 600,
-            version: VERSION.to_string(),
-        };
-
-        state
-            .insert(nonexistent_path_one, &metadata_one)
-            .expect("Failed to insert first track");
-        state
-            .insert(nonexistent_path_two, &metadata_two)
-            .expect("Failed to insert second track");
-
-        assert_eq!(state.len().expect("Failed to get length"), 2);
-
-        let removed_count = state.clean().expect("Failed to clean state");
-        assert_eq!(removed_count, 2);
-        assert!(state.is_empty().expect("Failed to check if state is empty"));
-    }
-
-    #[test]
-    fn retains_entries_with_current_version_and_existing_path() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let meta = TrackMetadata {
-            modified: 100,
-            version: VERSION.to_string(),
-        };
-
-        state.insert(&path, &meta).expect("Failed to insert");
-        assert_eq!(state.len().expect("Failed to get length"), 1);
-
-        let removed = state.clean().expect("Failed to clean");
-        assert_eq!(
-            removed, 0,
-            "Entry with current version and existing path should be retained"
-        );
-        assert_eq!(state.len().expect("Failed to get length"), 1);
-    }
-
-    #[test]
-    fn removes_wrong_version_and_nonexistent_paths_together() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-
-        // Entry 1: wrong version (will be removed by version check)
-        let wrong_version_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let wrong_version_meta = TrackMetadata {
-            modified: 100,
-            version: "ancient_version".to_string(),
-        };
-        state
-            .insert(&wrong_version_path, &wrong_version_meta)
-            .expect("Failed to insert");
-
-        // Entry 2: correct version but nonexistent path (will be removed by fs check)
-        let nonexistent_path = Path::new("/does/not/exist/track.aif");
-        let current_version_meta = TrackMetadata {
-            modified: 200,
-            version: VERSION.to_string(),
-        };
-        state
-            .insert(nonexistent_path, &current_version_meta)
-            .expect("Failed to insert");
-
-        // Entry 3: correct version and existing path (should be retained)
-        let valid_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let valid_meta = TrackMetadata {
-            modified: 300,
-            version: VERSION.to_string(),
-        };
-        state.insert(&valid_path, &valid_meta).expect("Failed to insert");
-
-        // Entry 1 and entry 3 have the same path so only 2 entries exist.
-        // Entry 1 was overwritten by entry 3 (same path, upsert).
-        // Entry 2 is the nonexistent path.
-        assert_eq!(state.len().expect("Failed to get length"), 2);
-
-        let removed = state.clean().expect("Failed to clean");
-        // Only the nonexistent path should be removed (entry 3 replaced entry 1)
-        assert_eq!(removed, 1, "Should remove only the nonexistent-path entry");
-        assert_eq!(state.len().expect("Failed to get length"), 1);
-
-        // The surviving entry should be the valid one
-        let surviving = state.get(&valid_path).expect("Failed to get").expect("Should exist");
-        assert_eq!(surviving.modified, 300);
-        assert_eq!(surviving.version, VERSION);
-    }
-
-    #[test]
-    fn removes_both_wrong_version_and_nonexistent_in_separate_passes() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-
-        // Entry with wrong version (will be removed in first pass)
-        let path_wrong_ver = Path::new("/music/wrong_version.aif");
-        let meta_wrong_ver = TrackMetadata {
-            modified: 100,
-            version: "0.0.1".to_string(),
-        };
-        state.insert(path_wrong_ver, &meta_wrong_ver).expect("Failed to insert");
-
-        // Entry with correct version but nonexistent path (removed in second pass)
-        let path_nonexistent = Path::new("/nonexistent/correct_version.aif");
-        let meta_correct_ver = TrackMetadata {
-            modified: 200,
-            version: VERSION.to_string(),
-        };
-        state
-            .insert(path_nonexistent, &meta_correct_ver)
-            .expect("Failed to insert");
-
-        assert_eq!(state.len().expect("Failed to get length"), 2);
-
-        let removed = state.clean().expect("Failed to clean");
-        assert_eq!(removed, 2, "Both entries should be removed");
-        assert!(state.is_empty().expect("Failed to check empty"));
-    }
-
-    #[test]
-    fn return_value_matches_actual_removals() {
-        let state = State::open_in_memory().expect("Failed to open in-memory state");
-
-        // Insert 3 entries with wrong version
-        for index in 0..3 {
-            let path_string = format!("/music/wrong_v_{index}.aif");
-            let path = Path::new(&path_string);
-            let meta = TrackMetadata {
-                modified: 100,
-                version: "wrong".to_string(),
-            };
-            state.insert(path, &meta).expect("Failed to insert");
+    fn metadata(modified: u64) -> TrackMetadata {
+        TrackMetadata {
+            modified,
+            version: String::from("1.0.0"),
         }
+    }
 
-        // Insert 2 entries with correct version but nonexistent paths
-        for index in 0..2 {
-            let path_string = format!("/nonexistent/correct_v_{index}.aif");
-            let path = Path::new(&path_string);
-            let meta = TrackMetadata {
-                modified: 200,
-                version: VERSION.to_string(),
-            };
-            state.insert(path, &meta).expect("Failed to insert");
-        }
+    #[test]
+    fn removes_old_paths_and_inserts_new_ones() {
+        let state = State::open_in_memory().unwrap();
+        let old_path = Path::new("/music/old name.mp3");
+        let other_path = Path::new("/music/other.mp3");
+        state.insert(old_path, &metadata(100)).unwrap();
+        state.insert(other_path, &metadata(100)).unwrap();
+        let new_path = Path::new("/music/New Name.mp3");
 
-        assert_eq!(state.len().expect("Failed to get length"), 5);
+        let counts = state.update(&[(new_path, &metadata(200))], &[old_path]).unwrap();
 
-        let removed = state.clean().expect("Failed to clean");
-        assert_eq!(removed, 5, "All 5 entries should be removed");
-        assert_eq!(state.len().expect("Failed to get length"), 0);
+        assert_eq!(counts, (1, 0));
+        assert!(state.get(old_path).unwrap().is_none());
+        assert_eq!(state.get(new_path).unwrap().unwrap().modified, 200);
+        assert!(state.get(other_path).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_path_that_is_removed_and_inserted_keeps_its_new_entry() {
+        let state = State::open_in_memory().unwrap();
+        let path = Path::new("/music/swapped.mp3");
+        state.insert(path, &metadata(100)).unwrap();
+
+        state.update(&[(path, &metadata(300))], &[path]).unwrap();
+
+        assert_eq!(state.get(path).unwrap().unwrap().modified, 300);
+    }
+
+    #[test]
+    fn removing_a_missing_path_changes_nothing() {
+        let state = State::open_in_memory().unwrap();
+        state.insert(Path::new("/music/kept.mp3"), &metadata(100)).unwrap();
+
+        let counts = state.update(&[], &[Path::new("/music/missing.mp3")]).unwrap();
+
+        assert_eq!(counts, (0, 0));
+        assert_eq!(state.len().unwrap(), 1);
     }
 }
 
@@ -928,7 +747,7 @@ mod test_state_queries {
     }
 
     #[test]
-    fn len_tracks_inserts_upserts_and_cleans() {
+    fn len_tracks_inserts_upserts_and_removals() {
         let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         assert_eq!(state.len().expect("Failed to get length"), 0);
@@ -950,9 +769,10 @@ mod test_state_queries {
         state.insert(path_zero, &meta).expect("Failed to insert");
         assert_eq!(state.len().expect("Failed to get length"), 5);
 
-        // Clean removes all (wrong version + nonexistent paths)
-        let removed = state.clean().expect("Failed to clean");
-        assert_eq!(removed, 5);
+        // Removing every path empties the state
+        let paths: Vec<String> = (0..5).map(|index| format!("/music/track_{index}.aif")).collect();
+        let removed: Vec<&Path> = paths.iter().map(Path::new).collect();
+        state.update(&[], &removed).expect("Failed to remove");
         assert_eq!(state.len().expect("Failed to get length"), 0);
     }
 
@@ -969,7 +789,7 @@ mod test_state_queries {
         state.insert(path, &meta).expect("Failed to insert");
         assert!(!state.is_empty().expect("Failed to check empty"));
 
-        state.clean().expect("Failed to clean");
+        state.update(&[], &[path]).expect("Failed to remove");
         assert!(state.is_empty().expect("Failed to check empty"));
     }
 

@@ -66,6 +66,8 @@ pub struct TrackRenamer {
     current_path: PathBuf,
     /// Completed renames and removals, queued for the filefind index after the run.
     path_changes: Vec<PathChange>,
+    /// Old paths of the renamed and converted tracks, whose state entries are removed after the run.
+    replaced_paths: Vec<PathBuf>,
 }
 
 /// Terminal output settings shared by all tracks during processing.
@@ -496,6 +498,7 @@ impl TrackRenamer {
                 // The index entry of the MP3 moves to the AIF file that replaces it.
                 self.path_changes
                     .push(PathChange::moved_file(&track.path, &aif_track.path));
+                self.replaced_paths.push(track.path.clone());
                 *track = aif_track;
                 FileTags::read_reporting(track, verbose)
             }
@@ -637,6 +640,7 @@ impl TrackRenamer {
         }
         self.path_changes
             .push(PathChange::moved_file(&track.path, &formatted_path));
+        self.replaced_paths.push(track.path.clone());
         if self.config.test_mode && formatted_path.exists() {
             fs::remove_file(formatted_path).context("Failed to remove renamed file")?;
         } else {
@@ -775,7 +779,8 @@ impl TrackRenamer {
         }
     }
 
-    /// Insert processed tracks into the state database.
+    /// Insert processed tracks into the state database,
+    /// and remove the entries of the old paths of renamed and converted tracks.
     fn update_state(&self) -> Result<()> {
         let entries: Vec<_> = self
             .tracks
@@ -783,8 +788,9 @@ impl TrackRenamer {
             .filter(|track| !track.not_processed)
             .map(|track| (track.path.as_path(), &track.metadata))
             .collect();
+        let removed: Vec<&Path> = self.replaced_paths.iter().map(PathBuf::as_path).collect();
 
-        let (added_count, updated_count) = self.state.batch_insert(&entries)?;
+        let (added_count, updated_count) = self.state.update(&entries, &removed)?;
 
         if self.config.debug || self.config.verbose {
             println!(
@@ -1123,6 +1129,47 @@ mod test_track_renamer {
             .expect("Failed to insert state");
 
         assert!(renamer.check_state(&track).expect("Failed to check state"));
+    }
+
+    #[test]
+    fn rename_removes_the_state_of_the_old_path() {
+        let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
+        let tree = TempTree::new();
+        let old_path = tree.join("old name.mp3");
+        copy(&source, &old_path).unwrap();
+        let mut config = Config::new_for_tests();
+        config.test_mode = false;
+        config.silent = true;
+        let mut renamer = TrackRenamer::new_with_config(tree.path().to_path_buf(), config);
+        let old_track = Track::try_from_path(&old_path).unwrap();
+        renamer.state.insert(&old_track.path, &old_track.metadata).unwrap();
+
+        renamer.run().unwrap();
+
+        assert!(tree.join("Basic Tags - Song (16-44).mp3").exists());
+        assert!(renamer.state.get(&old_track.path).unwrap().is_none());
+        let renamed_track = renamer.tracks.first().unwrap();
+        assert!(renamer.state.get(&renamed_track.path).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_old_paths_of_converted_and_renamed_tracks_leave_the_state() {
+        let mut renamer = TrackRenamer::new_with_config(PathBuf::from("/music"), Config::new_for_tests());
+        renamer.replaced_paths = vec![
+            PathBuf::from("/music/converted.mp3"),
+            PathBuf::from("/music/renamed.mp3"),
+        ];
+        let metadata = track_rename::track::TrackMetadata {
+            modified: 1,
+            version: String::from("1"),
+        };
+        for path in &renamer.replaced_paths {
+            renamer.state.insert(path, &metadata).unwrap();
+        }
+
+        renamer.update_state().unwrap();
+
+        assert!(renamer.state.is_empty().unwrap());
     }
 
     #[test]

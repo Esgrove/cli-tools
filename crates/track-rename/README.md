@@ -29,6 +29,8 @@ trackrename stores the modified time and the formatter version of each processed
 in the `track_rename_tracks` table of the shared `cli-tools.redb` database (overridable with `CLI_TOOLS_DB`),
 and skips the files that have not changed since the last run with the same version.
 `--no-state` processes every file.
+A file whose modified time differs from the stored one in either direction is processed again,
+and renaming or converting a file removes the stored state of its old path.
 Duplicate tracks are collected into a `Duplicates` crate in the Serato Subcrates directory,
 `~/Music/_Serato_/Subcrates` when it exists, overridable with `CLI_TOOLS_SERATO_SUBCRATES`.
 An empty value turns the directory off, so no crate is written.
