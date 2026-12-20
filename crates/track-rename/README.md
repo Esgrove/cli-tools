@@ -19,6 +19,14 @@ and [`tests/test_formatting.rs`](./tests/test_formatting.rs) shows examples of t
 [`docs/`](./docs) holds the notes on tag reading and writing, the lofty bugs worked around with drafted reports,
 and the Serato overview format.
 
+## Run state
+
+trackrename stores the modified time and the formatter version of each processed file
+in the `track_rename_tracks` table of the shared `cli-tools.redb` database (overridable with `CLI_TOOLS_DB`),
+and skips the files that have not changed since the last run with the same version.
+`--no-state` processes every file.
+The earlier SQLite state in `track-rename/state.db` under the platform data directory is no longer read and can be deleted.
+
 ## User config
 
 trackrename reads the optional `[track_rename]` section of `~/.config/cli-tools.toml`.

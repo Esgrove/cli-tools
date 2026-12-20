@@ -45,6 +45,7 @@ cli = [
 [dependencies]
 anyhow = { workspace = true }
 cli-tools-common = { workspace = true, features = ["config", "diff"] }
+cli-tools-db = { workspace = true }
 cli-tools-serato = { workspace = true }
 cli-tools-version = { workspace = true, optional = true }
 colored = { workspace = true }
@@ -54,8 +55,8 @@ dunce = { workspace = true }
 itertools = { workspace = true }
 lofty = { workspace = true }
 rayon = { workspace = true }
+redb = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
 titlecase = { workspace = true }

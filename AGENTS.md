@@ -367,7 +367,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `id3_repair.rs` - Repairing or removing `ID3v2` date and volume frames whose content is clearly wrong
     - `id3_write.rs` - Placing an encoded `ID3v2` tag in an MP3 or AIFF file without lofty's file writers
     - `track.rs` - The track of one audio file and its file operations
-    - `state.rs` - SQLite state of the processed files, so unchanged files are skipped on the next run
+    - `state.rs` - State of the processed files in the shared `cli-tools.redb`,
+      so unchanged files are skipped on the next run
     - `serato/` - Serato tag printing with the drawn waveform overview, and `.crate` file reading and writing
     - `output.rs` and `utils.rs` - Rename diffs, divider lines, track collection, and file name parsing
 - `crates/dupefind/` → `dupefind` - Find duplicate files. The library holds grouping and content hashing,

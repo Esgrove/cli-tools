@@ -159,7 +159,7 @@ fn bench_state(criterion: &mut Criterion) {
     group.bench_function("batch_insert", |bencher| {
         bencher.iter_batched(
             || State::open_in_memory().expect("Failed to open state"),
-            |mut state| {
+            |state| {
                 state.batch_insert(&entries).expect("Failed to insert");
                 state
             },
@@ -167,7 +167,7 @@ fn bench_state(criterion: &mut Criterion) {
         );
     });
 
-    let mut state = State::open_in_memory().expect("Failed to open state");
+    let state = State::open_in_memory().expect("Failed to open state");
     state.batch_insert(&entries).expect("Failed to insert");
     group.bench_function("get", |bencher| {
         bencher.iter(|| {

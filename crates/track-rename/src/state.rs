@@ -1,95 +1,94 @@
-//! SQLite state of processed tracks.
+//! State of processed tracks in the shared `cli-tools.redb` database.
 //!
-//! Stores the modified time and the formatter version of each processed file,
+//! Stores the modified time and the formatter version of each processed file in the `track_rename_tracks` table,
 //! so the next run skips the files that have not changed since.
 
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use cli_tools_db::store;
+use cli_tools_db::{PostcardValue, StoredValue};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use serde::{Deserialize, Serialize};
 
 use crate::track::TrackMetadata;
 use crate::track::VERSION;
 use crate::utils;
 
-const STATE_DIRECTORY: &str = "track-rename";
-#[cfg(not(test))]
-const STATE_DB_NAME: &str = "state.db";
-#[cfg(test)]
-const STATE_DB_NAME: &str = "test_state.db";
+/// Schema migration component name of the track state.
+const COMPONENT_NAME: &str = "track_rename_state";
 
-static DB_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-    dirs::data_dir()
-        .expect("Failed to get data directory path")
-        .join(STATE_DIRECTORY)
-        .join(STATE_DB_NAME)
-});
+/// Current schema version of the `track_rename_tracks` table.
+const SCHEMA_VERSION: u64 = 1;
+
+/// Processed tracks table mapping the file path to its stored state.
+const TRACKS_TABLE: TableDefinition<&str, PostcardValue<StoredTrackState>> =
+    TableDefinition::new("track_rename_tracks");
+
+/// Path reported for a state that lives only in memory.
+const IN_MEMORY_PATH: &str = ":memory:";
 
 /// Maintain a database of processed tracks between program runs.
 ///
 /// Enables skipping tracks that have already been processed with the same program version,
 /// in case they have not been modified since then.
 pub struct State {
-    connection: Connection,
+    database: Database,
     db_path: PathBuf,
 }
 
+/// The stored state of one track.
+///
+/// Kept separate from [`TrackMetadata`] so the on-disk encoding does not change with that type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredTrackState {
+    /// Last modified timestamp provided by the OS.
+    modified: u64,
+    /// The track-rename library version the file was last processed with.
+    version: String,
+}
+
 impl State {
-    /// Open (or create) the default on-disk database and initialize the schema.
+    /// Open (or create) the shared `cli-tools.redb` database and initialize the track state table.
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory, database, or schema cannot be created or opened.
+    /// Returns an error if the database path cannot be resolved, or the database or table cannot be opened.
     pub fn open() -> Result<Self> {
-        let db_path = DB_PATH.clone();
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create database directory: {}", parent.display()))?;
-        }
-        let connection =
-            Connection::open(&db_path).with_context(|| format!("Failed to open database: {}", db_path.display()))?;
-        Self::initialize(connection, db_path)
+        Self::open_at(&store::database_path()?)
     }
 
-    /// Open an in-memory database and initialize the schema.
+    /// Open (or create) the database at `path` and initialize the track state table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database or table cannot be created or opened.
+    pub fn open_at(path: &Path) -> Result<Self> {
+        let database = store::open_at(path)?;
+        Self::initialize(database, path.to_path_buf())
+    }
+
+    /// Open an in-memory database and initialize the track state table.
     /// Useful for tests and as the `Default` implementation.
     ///
     /// # Errors
     ///
-    /// Returns an error if SQLite cannot open the database or initialize its schema.
+    /// Returns an error if the in-memory database or table cannot be created.
     pub fn open_in_memory() -> Result<Self> {
-        let connection = Connection::open_in_memory().context("Failed to open in-memory database")?;
-        Self::initialize(connection, PathBuf::from(":memory:"))
+        let database = store::open_in_memory()?;
+        Self::initialize(database, PathBuf::from(IN_MEMORY_PATH))
     }
 
-    /// Initialize connection pragmas and create the schema.
-    fn initialize(conn: Connection, db_path: PathBuf) -> Result<Self> {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")
-            .context("Failed to set WAL journal mode")?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL;")
-            .context("Failed to set synchronous mode")?;
-        conn.execute_batch("PRAGMA cache_size = -2000;")
-            .context("Failed to set cache size")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .context("Failed to set busy timeout")?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tracks (
-                id INTEGER PRIMARY KEY,
-                path TEXT NOT NULL UNIQUE,
-                modified INTEGER NOT NULL,
-                version TEXT NOT NULL
-            );",
-        )
-        .context("Failed to initialize database schema")?;
-
-        Ok(Self {
-            connection: conn,
-            db_path,
-        })
+    /// Create the track state table when the recorded schema version is older than the current one.
+    fn initialize(database: Database, db_path: PathBuf) -> Result<Self> {
+        store::migrate_component(&database, COMPONENT_NAME, SCHEMA_VERSION, |write_txn, _from_version| {
+            write_txn
+                .open_table(TRACKS_TABLE)
+                .context("Failed to create track state table")?;
+            Ok(())
+        })?;
+        Ok(Self { database, db_path })
     }
 
     /// Return the database file path.
@@ -104,67 +103,50 @@ impl State {
     ///
     /// # Errors
     ///
-    /// Returns an error if the lookup or insert fails in SQLite.
-    pub fn insert(&mut self, path: &Path, metadata: &TrackMetadata) -> Result<bool> {
-        let path_str = utils::path_to_string(path);
-        let modified = u64_to_i64(metadata.modified);
-
-        let existed = self.path_exists(&path_str)?;
-
-        self.connection
-            .prepare_cached(
-                "INSERT INTO tracks (path, modified, version) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(path) DO UPDATE SET modified = excluded.modified, version = excluded.version",
-            )
-            .context("Failed to prepare insert statement")?
-            .execute(params![path_str, modified, &metadata.version])
-            .context("Failed to insert track")?;
-
-        Ok(existed)
+    /// Returns an error if the write transaction fails.
+    pub fn insert(&self, path: &Path, metadata: &TrackMetadata) -> Result<bool> {
+        let (_, updated) = self.batch_insert(&[(path, metadata)])?;
+        Ok(updated == 1)
     }
 
-    /// Batch insert or update track entries within a transaction.
+    /// Insert or update track entries in one write transaction.
     ///
     /// Returns `(added_count, updated_count)`.
     ///
     /// # Errors
     ///
-    /// Returns an error if starting, executing, or committing the SQLite transaction fails.
-    pub fn batch_insert(&mut self, entries: &[(&Path, &TrackMetadata)]) -> Result<(usize, usize)> {
-        let tx = self
-            .connection
-            .transaction()
-            .context("Failed to begin batch insert transaction")?;
-
+    /// Returns an error if the write transaction cannot be started, written, or committed.
+    pub fn batch_insert(&self, entries: &[(&Path, &TrackMetadata)]) -> Result<(usize, usize)> {
+        if entries.is_empty() {
+            return Ok((0, 0));
+        }
+        let write_txn = self
+            .database
+            .begin_write()
+            .context("Failed to begin track state write transaction")?;
         let mut added: usize = 0;
         let mut updated: usize = 0;
-
-        for (path, metadata) in entries {
-            let path_str = utils::path_to_string(path);
-            let modified = u64_to_i64(metadata.modified);
-
-            let existed: bool = tx
-                .prepare_cached("SELECT 1 FROM tracks WHERE path = ?1")
-                .context("Failed to prepare path exists statement")?
-                .query_row(params![path_str], |_| Ok(()))
-                .is_ok();
-
-            tx.prepare_cached(
-                "INSERT INTO tracks (path, modified, version) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(path) DO UPDATE SET modified = excluded.modified, version = excluded.version",
-            )
-            .context("Failed to prepare batch insert statement")?
-            .execute(params![path_str, modified, &metadata.version])
-            .context("Failed to execute batch insert")?;
-
-            if existed {
-                updated += 1;
-            } else {
-                added += 1;
+        {
+            let mut table = write_txn
+                .open_table(TRACKS_TABLE)
+                .context("Failed to open track state table")?;
+            for (path, metadata) in entries {
+                let key = utils::path_to_string(path);
+                let stored = StoredTrackState {
+                    modified: metadata.modified,
+                    version: metadata.version.clone(),
+                };
+                let previous = table
+                    .insert(key.as_str(), &stored)
+                    .context("Failed to insert track state")?;
+                if previous.is_some() {
+                    updated += 1;
+                } else {
+                    added += 1;
+                }
             }
         }
-
-        tx.commit().context("Failed to commit batch insert transaction")?;
+        write_txn.commit().context("Failed to commit track state")?;
         Ok((added, updated))
     }
 
@@ -172,125 +154,106 @@ impl State {
     ///
     /// # Errors
     ///
-    /// Returns an error if the SQLite query fails or its columns cannot be decoded.
+    /// Returns an error if the read transaction or lookup fails.
     pub fn get(&self, path: &Path) -> Result<Option<TrackMetadata>> {
-        let path_str = utils::path_to_string(path);
-
-        let mut stmt = self
-            .connection
-            .prepare_cached("SELECT modified, version FROM tracks WHERE path = ?1")
-            .context("Failed to prepare get statement")?;
-
-        let result = stmt.query_row(params![path_str], |row| {
-            let modified: i64 = row.get(0)?;
-            let version: String = row.get(1)?;
-            Ok(TrackMetadata {
-                modified: i64_to_u64(modified),
-                version,
-            })
-        });
-
-        match result {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error).context("Failed to get track"),
-        }
+        let key = utils::path_to_string(path);
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin track state read transaction")?;
+        let table = read_txn
+            .open_table(TRACKS_TABLE)
+            .context("Failed to open track state table")?;
+        let stored = table.get(key.as_str()).context("Failed to get track state")?;
+        Ok(stored.map(|guard| {
+            let StoredTrackState { modified, version } = guard.value();
+            TrackMetadata { modified, version }
+        }))
     }
 
     /// Return the number of tracked entries.
     ///
     /// # Errors
     ///
-    /// Returns an error if SQLite cannot count the entries.
+    /// Returns an error if the read transaction fails.
     pub fn len(&self) -> Result<usize> {
-        let count: i64 = self
-            .connection
-            .prepare_cached("SELECT COUNT(*) FROM tracks")
-            .context("Failed to prepare count statement")?
-            .query_row([], |row| row.get(0))
-            .context("Failed to count tracks")?;
-
-        Ok(i64_to_usize(count))
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin track state read transaction")?;
+        let table = read_txn
+            .open_table(TRACKS_TABLE)
+            .context("Failed to open track state table")?;
+        let count = table.len().context("Failed to count track states")?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     /// Return `true` if the database has no tracked entries.
     ///
     /// # Errors
     ///
-    /// Returns an error if SQLite cannot count the entries.
+    /// Returns an error if the read transaction fails.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
 
     /// Remove outdated entries from the database.
     ///
-    /// Removes entries where the version does not match the current version (pure SQL)
-    /// and entries whose path no longer exists on disk (filesystem check in a transaction).
+    /// Removes entries where the version does not match the current version
+    /// and entries whose path no longer exists on disk.
+    /// The file system checks run on a read snapshot,
+    /// so the write lock is only held while removing the outdated entries.
     /// Returns the total number of entries removed.
     ///
     /// # Errors
     ///
-    /// Returns an error if a SQLite query, deletion, or transaction commit fails.
-    pub fn clean(&mut self) -> Result<usize> {
-        // First: remove entries with an outdated version (pure SQL).
-        let version_removed: usize = self
-            .connection
-            .prepare_cached("DELETE FROM tracks WHERE version != ?1")
-            .context("Failed to prepare version clean statement")?
-            .execute(params![VERSION])
-            .context("Failed to clean outdated version entries")?;
-
-        // Second: collect remaining paths and check the filesystem.
-        let paths_to_remove: Vec<String> = {
-            let mut stmt = self
-                .connection
-                .prepare_cached("SELECT path FROM tracks")
-                .context("Failed to prepare path query for clean")?;
-
-            stmt.query_map([], |row| row.get::<_, String>(0))
-                .context("Failed to query paths for clean")?
-                .filter_map(Result::ok)
-                .filter(|path_str| !Path::new(path_str).exists())
-                .collect()
-        };
-
-        // Remove non-existent paths in a transaction.
-        let fs_removed = if paths_to_remove.is_empty() {
-            0
-        } else {
-            let tx = self
-                .connection
-                .transaction()
-                .context("Failed to begin clean transaction")?;
-
-            let mut removed: usize = 0;
-            for path_str in &paths_to_remove {
-                removed += tx
-                    .prepare_cached("DELETE FROM tracks WHERE path = ?1")
-                    .context("Failed to prepare delete statement")?
-                    .execute(params![path_str])
-                    .context("Failed to delete non-existent path")?;
+    /// Returns an error if reading the entries or the removal transaction fails.
+    pub fn clean(&self) -> Result<usize> {
+        let outdated_keys = self.outdated_keys()?;
+        if outdated_keys.is_empty() {
+            return Ok(0);
+        }
+        let write_txn = self
+            .database
+            .begin_write()
+            .context("Failed to begin track state clean transaction")?;
+        let mut removed: usize = 0;
+        {
+            let mut table = write_txn
+                .open_table(TRACKS_TABLE)
+                .context("Failed to open track state table")?;
+            for key in &outdated_keys {
+                if table
+                    .remove(key.as_str())
+                    .context("Failed to remove outdated track state")?
+                    .is_some()
+                {
+                    removed += 1;
+                }
             }
-
-            tx.commit().context("Failed to commit clean transaction")?;
-            removed
-        };
-
-        Ok(version_removed + fs_removed)
+        }
+        write_txn.commit().context("Failed to commit track state clean")?;
+        Ok(removed)
     }
 
-    /// Check whether a path already exists in the database.
-    fn path_exists(&self, path_str: &str) -> Result<bool> {
-        let mut stmt = self
-            .connection
-            .prepare_cached("SELECT 1 FROM tracks WHERE path = ?1")
-            .context("Failed to prepare path exists statement")?;
-
-        match stmt.query_row(params![path_str], |_| Ok(())) {
-            Ok(()) => Ok(true),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-            Err(error) => Err(error).context("Failed to check if path exists"),
+    /// Collect the keys of entries with an outdated version or a path that no longer exists.
+    fn outdated_keys(&self) -> Result<Vec<String>> {
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin track state read transaction")?;
+        let table = read_txn
+            .open_table(TRACKS_TABLE)
+            .context("Failed to open track state table")?;
+        let mut keys = Vec::new();
+        for entry in table.iter().context("Failed to iterate track states")? {
+            let (key, value) = entry.context("Failed to read track state")?;
+            let path = key.value();
+            if value.value().version != VERSION || !Path::new(path).exists() {
+                keys.push(path.to_owned());
+            }
         }
+        Ok(keys)
     }
 }
 
@@ -309,22 +272,8 @@ impl fmt::Debug for State {
     }
 }
 
-/// Safely convert a `u64` to `i64` for `SQLite` storage.
-/// Values that overflow `i64::MAX` are clamped.
-fn u64_to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// Safely convert an `i64` from `SQLite` back to `u64`.
-/// Negative values are mapped to `0`.
-fn i64_to_u64(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
-}
-
-/// Safely convert an `i64` count to `usize`.
-/// Negative values are mapped to `0`.
-fn i64_to_usize(value: i64) -> usize {
-    usize::try_from(value).unwrap_or(0)
+impl StoredValue for StoredTrackState {
+    const TYPE_NAME: &'static str = "track_rename::state::StoredTrackState";
 }
 
 #[cfg(test)]
@@ -335,7 +284,7 @@ mod test_state_insert {
 
     #[test]
     fn insert_and_get_roundtrip() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/test.aif");
         let metadata = TrackMetadata {
             modified: 123_456_789,
@@ -354,7 +303,7 @@ mod test_state_insert {
 
     #[test]
     fn returns_false_for_new_true_for_existing() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/test.aif");
         let meta = TrackMetadata {
             modified: 100,
@@ -370,7 +319,7 @@ mod test_state_insert {
 
     #[test]
     fn second_insert_updates_modified_and_version() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let track_path = Path::new("/music/update_test_track.aif");
 
         let original_metadata = TrackMetadata {
@@ -400,7 +349,7 @@ mod test_state_insert {
 
     #[test]
     fn inserts_multiple_distinct_paths() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let paths = [
             Path::new("/music/track_a.aif"),
@@ -429,7 +378,7 @@ mod test_state_insert {
 
     #[test]
     fn each_path_has_independent_metadata() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path_a = Path::new("/music/track_a.aif");
         let path_b = Path::new("/music/track_b.aif");
@@ -457,7 +406,7 @@ mod test_state_insert {
 
     #[test]
     fn zero_modified_timestamp() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/zero_ts.aif");
         let meta = TrackMetadata {
             modified: 0,
@@ -470,8 +419,8 @@ mod test_state_insert {
     }
 
     #[test]
-    fn max_u64_modified_timestamp_roundtrips_via_clamping() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+    fn max_u64_modified_timestamp_roundtrips_exactly() {
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/max_ts.aif");
         let meta = TrackMetadata {
             modified: u64::MAX,
@@ -480,13 +429,12 @@ mod test_state_insert {
 
         state.insert(path, &meta).expect("Failed to insert");
         let retrieved = state.get(path).expect("Failed to get").expect("Should exist");
-        // u64::MAX is clamped to i64::MAX on write and converted back to u64
-        assert_eq!(retrieved.modified, i64::MAX as u64);
+        assert_eq!(retrieved.modified, u64::MAX);
     }
 
     #[test]
     fn empty_version_string() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/empty_ver.aif");
         let meta = TrackMetadata {
             modified: 50,
@@ -500,7 +448,7 @@ mod test_state_insert {
 
     #[test]
     fn path_with_unicode_characters() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/音楽/トラック.aif");
         let meta = TrackMetadata {
             modified: 300,
@@ -514,7 +462,7 @@ mod test_state_insert {
 
     #[test]
     fn path_with_spaces_and_special_characters() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/Artist Name - Song Title (Remix) [2024].aif");
         let meta = TrackMetadata {
             modified: 400,
@@ -536,7 +484,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn empty_batch_returns_zero_counts() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let entries: Vec<(&Path, &TrackMetadata)> = vec![];
 
         let (added, updated) = state.batch_insert(&entries).expect("Failed to batch insert");
@@ -547,7 +495,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn all_new_entries_counted_as_added() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path1 = Path::new("/music/new1.aif");
         let path2 = Path::new("/music/new2.aif");
@@ -567,7 +515,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn all_existing_entries_counted_as_updated() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path1 = Path::new("/music/existing1.aif");
         let path2 = Path::new("/music/existing2.aif");
@@ -593,7 +541,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn mixed_new_and_existing_counts() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path1 = Path::new("/music/track1.aif");
         let path2 = Path::new("/music/track2.aif");
@@ -614,7 +562,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn batch_inserted_values_are_retrievable() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path1 = Path::new("/music/batch_verify1.aif");
         let path2 = Path::new("/music/batch_verify2.mp3");
@@ -641,7 +589,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn batch_update_overwrites_previous_values() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path = Path::new("/music/batch_overwrite.aif");
         let old_meta = TrackMetadata {
@@ -664,7 +612,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn duplicate_paths_within_single_batch_uses_last_value() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path = Path::new("/music/dup.aif");
         let meta_first = TrackMetadata {
@@ -691,7 +639,7 @@ mod test_state_batch_insert {
 
     #[test]
     fn batch_insert_many_entries() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let meta = TrackMetadata {
             modified: 500,
@@ -726,7 +674,7 @@ mod test_state_clean {
 
     #[test]
     fn clean_on_empty_database_returns_zero() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let removed = state.clean().expect("Failed to clean");
         assert_eq!(removed, 0);
         assert!(state.is_empty().expect("Failed to check empty"));
@@ -734,7 +682,7 @@ mod test_state_clean {
 
     #[test]
     fn removes_wrong_version() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/test.aif");
         let old_meta = TrackMetadata {
             modified: 100,
@@ -751,7 +699,7 @@ mod test_state_clean {
 
     #[test]
     fn removes_entries_with_nonexistent_filesystem_paths() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let nonexistent_path_one = Path::new("/nonexistent/track_clean_test_one.aif");
         let nonexistent_path_two = Path::new("/nonexistent/track_clean_test_two.aif");
@@ -781,7 +729,7 @@ mod test_state_clean {
 
     #[test]
     fn retains_entries_with_current_version_and_existing_path() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let meta = TrackMetadata {
@@ -802,7 +750,7 @@ mod test_state_clean {
 
     #[test]
     fn removes_wrong_version_and_nonexistent_paths_together() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         // Entry 1: wrong version (will be removed by version check)
         let wrong_version_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -850,7 +798,7 @@ mod test_state_clean {
 
     #[test]
     fn removes_both_wrong_version_and_nonexistent_in_separate_passes() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         // Entry with wrong version (will be removed in first pass)
         let path_wrong_ver = Path::new("/music/wrong_version.aif");
@@ -879,7 +827,7 @@ mod test_state_clean {
 
     #[test]
     fn return_value_matches_actual_removals() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         // Insert 3 entries with wrong version
         for index in 0..3 {
@@ -926,7 +874,7 @@ mod test_state_queries {
 
     #[test]
     fn repeated_gets_return_same_result() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let path = Path::new("/music/stable.aif");
         let meta = TrackMetadata {
             modified: 42,
@@ -945,7 +893,7 @@ mod test_state_queries {
 
     #[test]
     fn get_missing_path_does_not_affect_existing_entries() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         let existing_path = Path::new("/music/exists.aif");
         let missing_path = Path::new("/music/missing.aif");
         let meta = TrackMetadata {
@@ -964,7 +912,7 @@ mod test_state_queries {
 
     #[test]
     fn len_and_is_empty() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         assert!(state.is_empty().expect("Failed to check empty"));
         assert_eq!(state.len().expect("Failed to get length"), 0);
 
@@ -981,7 +929,7 @@ mod test_state_queries {
 
     #[test]
     fn len_tracks_inserts_upserts_and_cleans() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
 
         assert_eq!(state.len().expect("Failed to get length"), 0);
 
@@ -1010,7 +958,7 @@ mod test_state_queries {
 
     #[test]
     fn is_empty_reflects_state_through_lifecycle() {
-        let mut state = State::open_in_memory().expect("Failed to open in-memory state");
+        let state = State::open_in_memory().expect("Failed to open in-memory state");
         assert!(state.is_empty().expect("Failed to check empty"));
 
         let path = Path::new("/nonexistent/track.aif");
@@ -1046,106 +994,56 @@ mod test_state_queries {
     }
 
     #[test]
-    fn schema_creation_is_idempotent() {
-        let conn = Connection::open_in_memory().expect("Failed to open connection");
-        let state = State::initialize(conn, PathBuf::from(":memory:")).expect("First init should succeed");
+    fn reopening_a_file_database_keeps_entries_and_schema_version() {
+        let directory = tempfile::tempdir().expect("Failed to create temp directory");
+        let db_path = directory.path().join("cli-tools.redb");
+        let path = Path::new("/music/persisted.aif");
+        let meta = TrackMetadata {
+            modified: 100,
+            version: "1.0".to_string(),
+        };
 
-        // Simulate a second schema creation
-        state
-            .connection
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS tracks (
-                    id INTEGER PRIMARY KEY,
-                    path TEXT NOT NULL UNIQUE,
-                    modified INTEGER NOT NULL,
-                    version TEXT NOT NULL
-                );",
-            )
-            .expect("Re-creating schema should not fail");
+        {
+            let state = State::open_at(&db_path).expect("First open should succeed");
+            assert_eq!(state.path(), db_path);
+            state.insert(path, &meta).expect("Failed to insert");
+        }
 
-        // Verify the database still works after the redundant schema creation
-        state
-            .connection
-            .execute(
-                "INSERT INTO tracks (path, modified, version) VALUES (?1, ?2, ?3)",
-                params!["/music/test.aif", 100i64, "1.0"],
-            )
-            .expect("Insert should work after double init");
-
-        let count: i64 = state
-            .connection
-            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
-            .expect("Count query should work");
-        assert_eq!(count, 1);
-    }
-}
-
-#[cfg(test)]
-mod test_conversion_functions {
-    use super::*;
-
-    #[test]
-    fn u64_to_i64_zero_returns_zero() {
-        assert_eq!(u64_to_i64(0), 0);
+        let state = State::open_at(&db_path).expect("Second open should succeed");
+        assert_eq!(state.len().expect("Failed to get length"), 1);
+        assert_eq!(state.get(path).expect("Failed to get"), Some(meta));
+        assert_eq!(
+            store::current_component_version(&state.database, COMPONENT_NAME).expect("Failed to read schema version"),
+            SCHEMA_VERSION
+        );
     }
 
     #[test]
-    fn u64_to_i64_small_value_returns_same() {
-        assert_eq!(u64_to_i64(100), 100);
-    }
+    fn shares_a_database_with_other_tables() {
+        let directory = tempfile::tempdir().expect("Failed to create temp directory");
+        let db_path = directory.path().join("cli-tools.redb");
+        let other_table: TableDefinition<&str, u64> = TableDefinition::new("other_tool_items");
+        {
+            let database = store::open_at(&db_path).expect("Failed to open database");
+            let write_txn = database.begin_write().expect("Failed to begin write");
+            write_txn
+                .open_table(other_table)
+                .expect("Failed to open other table")
+                .insert("item", 7)
+                .expect("Failed to insert other item");
+            write_txn.commit().expect("Failed to commit other item");
+        }
 
-    #[test]
-    fn u64_to_i64_max_i64_returns_max_i64() {
-        assert_eq!(u64_to_i64(i64::MAX as u64), i64::MAX);
-    }
-
-    #[test]
-    fn u64_to_i64_u64_max_clamps_to_i64_max() {
-        assert_eq!(u64_to_i64(u64::MAX), i64::MAX);
-    }
-
-    #[test]
-    fn u64_to_i64_overflow_clamps_to_i64_max() {
-        assert_eq!(u64_to_i64(i64::MAX as u64 + 1), i64::MAX);
-    }
-
-    #[test]
-    fn i64_to_u64_zero_returns_zero() {
-        assert_eq!(i64_to_u64(0), 0);
-    }
-
-    #[test]
-    fn i64_to_u64_small_value_returns_same() {
-        assert_eq!(i64_to_u64(100), 100);
-    }
-
-    #[test]
-    fn i64_to_u64_negative_returns_zero() {
-        assert_eq!(i64_to_u64(-1), 0);
-    }
-
-    #[test]
-    fn i64_to_u64_min_returns_zero() {
-        assert_eq!(i64_to_u64(i64::MIN), 0);
-    }
-
-    #[test]
-    fn i64_to_usize_zero_returns_zero() {
-        assert_eq!(i64_to_usize(0), 0);
-    }
-
-    #[test]
-    fn i64_to_usize_small_value_returns_same() {
-        assert_eq!(i64_to_usize(100), 100);
-    }
-
-    #[test]
-    fn i64_to_usize_negative_returns_zero() {
-        assert_eq!(i64_to_usize(-1), 0);
-    }
-
-    #[test]
-    fn i64_to_usize_min_returns_zero() {
-        assert_eq!(i64_to_usize(i64::MIN), 0);
+        let state = State::open_at(&db_path).expect("Failed to open state");
+        assert!(state.is_empty().expect("Failed to check empty"));
+        let read_txn = state.database.begin_read().expect("Failed to begin read");
+        let table = read_txn.open_table(other_table).expect("Failed to open other table");
+        assert_eq!(
+            table
+                .get("item")
+                .expect("Failed to get other item")
+                .map(|guard| guard.value()),
+            Some(7)
+        );
     }
 }
