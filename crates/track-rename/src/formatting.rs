@@ -901,7 +901,7 @@ fn remove_bpm_in_parentheses_from_end(text: &mut String) {
         }
     }
     let trimmed = text.trim();
-    if !trimmed.is_empty() && trimmed.len() != text.len() {
+    if trimmed.len() != text.len() {
         *text = trimmed.to_string();
     }
 }
@@ -964,6 +964,10 @@ mod test_formatting_helpers {
         let correct_title = "About Damn Time (Purple Disco Machine) (Dirty Intro)".to_string();
         use_parenthesis_for_mix(&mut title);
         assert_eq!(title, correct_title);
+
+        let mut title = "Title - A (Edit)".to_string();
+        use_parenthesis_for_mix(&mut title);
+        assert_eq!(title, "Title (A) (Edit)");
     }
 
     #[test]
@@ -996,6 +1000,7 @@ mod test_formatting_helpers {
                 "Lift Me Up (Trayze Drop Leaf Edit) (89 Mix)",
                 "Lift Me Up (Trayze Drop Leaf Edit) (89 Mix)",
             ),
+            ("Song (Remix) ", "Song (Remix)"),
         ];
 
         for (input, expected) in test_cases {
@@ -1094,6 +1099,81 @@ mod test_formatting_helpers {
         for case in invalid_cases {
             assert!(!RE_BPM_WITH_KEY.is_match(case), "Should not match: {case}");
         }
+    }
+}
+
+#[cfg(test)]
+mod test_format_tags_rules {
+    use super::*;
+
+    #[test]
+    fn titlecases_long_uppercase_title_and_artist() {
+        assert_eq!(
+            format_tags_for_artist_and_title("ARTIST NAME", "THIS IS A LOUD TITLE"),
+            (String::from("Artist Name"), String::from("This Is a Loud Title"))
+        );
+    }
+
+    #[test]
+    fn titlecases_uppercase_title_only_when_longer_than_ten_characters() {
+        assert_eq!(format_tags_for_artist_and_title("Artist", "LOUD TITLE").1, "LOUD TITLE");
+        assert_eq!(
+            format_tags_for_artist_and_title("Artist", "LOUDER TITLE").1,
+            "Louder Title"
+        );
+    }
+
+    #[test]
+    fn titlecases_artist_only_when_uppercase_and_longer_than_eight_characters() {
+        let title = "THIS IS A LOUD TITLE";
+        assert_eq!(format_tags_for_artist_and_title("ABCD EFG", title).0, "ABCD EFG");
+        assert_eq!(format_tags_for_artist_and_title("ABCD EFGH", title).0, "Abcd Efgh");
+        assert_eq!(
+            format_tags_for_artist_and_title("deadmau5 the artist", title).0,
+            "deadmau5 the artist"
+        );
+    }
+
+    #[test]
+    fn uppercases_abbreviation_title() {
+        assert_eq!(
+            format_tags_for_artist_and_title("Artist", "a.b.c.d.e.f").1,
+            "A.B.C.D.E.F"
+        );
+        assert!(is_uppercase("A.B.C. 123"));
+        assert!(!is_uppercase("A.b.C."));
+    }
+
+    #[test]
+    fn removes_file_extension_from_artist_and_title() {
+        let expected = (String::from("Artist"), String::from("Song"));
+        assert_eq!(format_tags_for_artist_and_title("Artist", "Song.mp3"), expected);
+        assert_eq!(format_tags_for_artist_and_title("Artist", "Song.MP3"), expected);
+        assert_eq!(format_tags_for_artist_and_title("Artist.aiff", "Song.flac"), expected);
+    }
+
+    #[test]
+    fn strip_suffix_removes_only_matching_suffix() {
+        let mut text = String::from("Song.Mp3");
+        strip_suffix_ignore_ascii_case(&mut text, ".mp3");
+        assert_eq!(text, "Song");
+        strip_suffix_ignore_ascii_case(&mut text, ".mp3");
+        assert_eq!(text, "Song");
+        let mut short = String::from("p3");
+        strip_suffix_ignore_ascii_case(&mut short, ".mp3");
+        assert_eq!(short, "p3");
+    }
+
+    #[test]
+    fn splits_various_artists_title() {
+        assert_eq!(
+            format_tags_for_artist_and_title("Various Artists", "Artist - Song"),
+            (String::from("Artist"), String::from("Song"))
+        );
+        assert_eq!(
+            format_tags_for_artist_and_title("Various Artists", "Song"),
+            (String::new(), String::from("Song"))
+        );
     }
 }
 

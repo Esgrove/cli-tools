@@ -676,6 +676,56 @@ mod test_crate_data {
         let result = list_crates(Path::new("/nonexistent/dir/abc123"));
         assert!(result.is_err());
     }
+
+    #[test]
+    fn list_crates_returns_only_sorted_crate_files() {
+        let directory = std::env::temp_dir().join(format!("track-rename-list-crates-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("Should create temp directory");
+        for filename in ["B.crate", "A.crate", "notes.txt", "crate"] {
+            fs::write(directory.join(filename), b"").expect("Should write temp file");
+        }
+
+        let crates = list_crates(&directory).expect("Should list crates");
+        let _ = fs::remove_dir_all(&directory);
+
+        assert_eq!(crates, vec![directory.join("A.crate"), directory.join("B.crate")]);
+    }
+
+    #[test]
+    fn default_subcrates_directory_is_in_serato_music_folder() {
+        let directory = default_subcrates_directory().expect("Should find home directory");
+        assert!(directory.is_absolute());
+        assert!(directory.ends_with("Music/_Serato_/Subcrates"));
+    }
+
+    #[test]
+    fn from_bytes_of_empty_data_gives_empty_crate() {
+        let parsed = SeratoCrate::from_bytes(String::from("Empty"), &[]).expect("Should parse empty data");
+        let expected = SeratoCrate {
+            name: String::from("Empty"),
+            version: String::new(),
+            columns: Vec::new(),
+            tracks: Vec::new(),
+        };
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn parse_track_entry_keeps_absolute_path() {
+        let ptrk_block = make_tag(*b"ptrk", &encode_utf16be("/Users/esgrove/Music/test.mp3"));
+        let track_path = parse_track_entry(&ptrk_block)
+            .expect("Should parse track entry")
+            .expect("Track entry should contain a path");
+        assert_eq!(track_path.as_os_str(), "/Users/esgrove/Music/test.mp3");
+    }
+
+    #[test]
+    fn parse_track_entry_requires_ptrk() {
+        for block in [vec![0, 1, 2], make_tag(*b"ttyp", &encode_utf16be("mp3"))] {
+            let error = parse_track_entry(&block).expect_err("Should reject a block without a path");
+            assert!(error.to_string().contains("ptrk"), "{error}");
+        }
+    }
 }
 
 #[cfg(test)]
