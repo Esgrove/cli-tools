@@ -341,6 +341,20 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
         title: "Turn Down for What",
         correct_title: "Turn Down for What",
     },
+    // A featured name that only starts a word of the artist is a different name
+    FormattingTestData {
+        artist: "Annie & Bob",
+        correct_artist: "Annie & Bob feat. Ann",
+        title: "Song feat. Ann",
+        correct_title: "Song",
+    },
+    // A featured name that only ends a word of the artist is a different name
+    FormattingTestData {
+        artist: "Joanne & Bob",
+        correct_artist: "Joanne & Bob feat. Anne",
+        title: "Song feat. Anne",
+        correct_title: "Song",
+    },
 ];
 
 static FORMATTING_TEST_DATA: &[FormattingTestData] = &[

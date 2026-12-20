@@ -42,6 +42,9 @@ exclude_re = [
     # Multiplying the native length bounds asks the inclusive bound tests for gigabytes,
     # which the bound value test catches but the run reports as a timeout.
     "^crates/serato/src/native\\.rs:\\d+:\\d+: replace \\+ with \\*$",
+    # lofty's best attempt parsing gives an empty tag for every frame that strict parsing rejects,
+    # so also checking the frames that gave a non-empty tag strictly changes no result.
+    "^crates/track-rename/src/id3_frames\\.rs:\\d+:\\d+: replace match guard tag\\.is_empty\\(\\) with true in decode_frames$",
     # The size estimate only sets the starting capacity of the buffer, so a different estimate writes the same bytes.
     "^crates/track-rename/src/serato/serato_crate\\.rs:\\d+:\\d+: replace [+*] with [+*/] in SeratoCrate::to_bytes$",
     # Writing to the Serato directory under the home directory is checked by the trackrename CLI tests,

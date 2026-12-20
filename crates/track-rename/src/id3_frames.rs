@@ -828,6 +828,16 @@ mod test_walk_tag {
     }
 
     #[test]
+    fn version_4_plain_walk_with_an_invalid_frame_id_is_not_used() {
+        // The size byte 200 is not syncsafe, so only the plain reading walks the tag,
+        // but the second frame it finds has a lower case id, so that walk is rejected too.
+        let mut body = frame_v4_plain(*b"TIT2", &[b'a'; 200]);
+        body.extend(frame_v4_plain(*b"tit2", b"data"));
+
+        assert!(read_id3v2_from_bytes(&tag(4, 0, &body), true).is_err());
+    }
+
+    #[test]
     fn version_4_walk_that_stops_early_on_a_zero_byte_uses_the_plain_sizes() {
         // The syncsafe reading of the 256 byte size is 128, which lands on the zeros inside the comment text,
         // so the syncsafe walk stops there as if the padding started, with frames still following.
