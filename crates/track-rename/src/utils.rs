@@ -115,6 +115,7 @@ pub fn get_file_modified_time(path: &Path) -> anyhow::Result<u64> {
 /// Expects filename to be in format 'artist - title'.
 #[must_use]
 pub fn get_tags_from_filename(filename: &str) -> Option<(String, String)> {
+    let filename = filename.strip_prefix("Various Artists - ").unwrap_or(filename);
     if !filename.contains(" - ") {
         eprintln!(
             "{}",
@@ -126,8 +127,7 @@ pub fn get_tags_from_filename(filename: &str) -> Option<(String, String)> {
             Some((String::new(), filename.to_string()))
         };
     }
-    let trimmed_filename = filename.trim_start_matches("Various Artists - ").trim();
-    if let Some((artist_part, title_part)) = trimmed_filename.split_once(" - ") {
+    if let Some((artist_part, title_part)) = filename.trim().split_once(" - ") {
         let artist = into_nfc(artist_part.trim().to_string());
         let title = into_nfc(title_part.trim().to_string());
         Some((artist, title))
@@ -188,6 +188,14 @@ mod test_filename_and_tags {
     fn returns_none_for_empty_filename() {
         let filename = "";
         assert_eq!(get_tags_from_filename(filename), None);
+    }
+
+    #[test]
+    fn various_artists_prefix_with_only_a_title_gives_an_empty_artist() {
+        assert_eq!(
+            get_tags_from_filename("Various Artists - Song"),
+            Some((String::new(), "Song".to_string()))
+        );
     }
 
     #[test]
