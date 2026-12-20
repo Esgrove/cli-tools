@@ -427,6 +427,14 @@ pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, S
     format_until_stable(input, |(artist, title)| format_tags_once(artist, title))
 }
 
+/// Apply the artist and title formatting rules once, without repeating them until the result is stable.
+///
+/// Benchmarks and tests use this to measure one pass and to check that one pass already gives a stable result.
+#[must_use]
+pub fn format_tags_single_pass(artist: &str, title: &str) -> (String, String) {
+    format_tags_once(artist, title)
+}
+
 /// Apply filename formatting.
 pub fn format_filename(artist: &str, title: &str) -> (String, String) {
     // Replace double quotes with two single quotes
@@ -495,48 +503,29 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     let mut formatted_artist = artist.to_string();
     let mut formatted_title = title.to_string();
 
-    // Remove an extra file extension from the end
-    for extension in &FILE_EXTENSIONS {
-        strip_suffix_ignore_ascii_case(&mut formatted_artist, extension);
-        strip_suffix_ignore_ascii_case(&mut formatted_title, extension);
-    }
+    strip_file_extensions(&mut formatted_artist);
+    strip_file_extensions(&mut formatted_title);
 
-    for (pattern, replacement) in &COMMON_SUBSTITUTES {
-        replace_literal(&mut formatted_artist, pattern, replacement);
-        replace_literal(&mut formatted_title, pattern, replacement);
-    }
-
+    apply_literal_rules(&COMMON_SUBSTITUTES, &mut formatted_artist, &mut formatted_title);
     for (pattern, replacement) in &TITLE_SUBSTITUTES {
         replace_literal(&mut formatted_title, pattern, replacement);
     }
-
     // Convert brackets to parentheses before the spacing rules,
     // so that a bracket group gets the same spacing as a parenthesis group.
-    for (regex, replacement) in REGEX_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
+    apply_regex_rules(REGEX_SUBSTITUTES.iter(), &mut formatted_artist, &mut formatted_title);
+    apply_regex_rules(
+        REGEX_COMMON_SUBSTITUTES.iter(),
+        &mut formatted_artist,
+        &mut formatted_title,
+    );
+    apply_regex_rules(
+        REGEX_NAME_SUBSTITUTES.iter(),
+        &mut formatted_artist,
+        &mut formatted_title,
+    );
 
-    for (regex, replacement) in REGEX_COMMON_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
-
-    for (regex, replacement) in REGEX_NAME_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
-
-    for (regex, replacement) in REGEX_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
-
-    // Artist name should not start with a dot since this will make it a hidden file
-    formatted_artist = formatted_artist
-        .trim_start_matches(|character: char| character == '.' || character.is_whitespace())
-        .replace(" / ", ", ");
-
+    apply_regex_rules(REGEX_SUBSTITUTES.iter(), &mut formatted_artist, &mut formatted_title);
+    clean_up_artist(&mut formatted_artist);
     strip_dangling_dashes(&mut formatted_artist);
     strip_dangling_dashes(&mut formatted_title);
 
@@ -555,23 +544,7 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     extract_feat_from_parentheses(&mut formatted_artist);
     balance_parenthesis(&mut formatted_title);
 
-    for (regex, replacement) in REGEX_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
-
-    for (regex, replacement) in REGEX_COMMON_SUBSTITUTES.iter() {
-        replace_regex(&mut formatted_artist, regex, replacement);
-        replace_regex(&mut formatted_title, regex, replacement);
-    }
-
-    for (pattern, replacement) in &COMMON_SUBSTITUTES {
-        replace_literal(&mut formatted_artist, pattern, replacement);
-        replace_literal(&mut formatted_title, pattern, replacement);
-    }
-
-    strip_dangling_dashes(&mut formatted_artist);
-    strip_dangling_dashes(&mut formatted_title);
+    clean_up_tags(&mut formatted_artist, &mut formatted_title);
 
     let is_abbreviation = RE_CHARS_AND_DOTS.is_match(&formatted_title);
     if is_uppercase(&formatted_title) && formatted_title.chars().count() > 10 && !is_abbreviation {
@@ -583,7 +556,63 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
         formatted_title = formatted_title.to_uppercase();
     }
 
-    (formatted_artist.trim().to_string(), formatted_title.trim().to_string())
+    (formatted_artist, formatted_title)
+}
+
+/// Apply the character and spacing cleanup rules until they no longer change the artist and title.
+///
+/// The structural rules that run before can leave brackets, spacing, dashes, or an extension for these rules,
+/// and these rules can in turn expose more of the same, like a closing parenthesis that a removed dash hid.
+/// Repeating only these cheap rules gives a stable result without running every name rule again.
+fn clean_up_tags(artist: &mut String, title: &mut String) {
+    for _ in 0..MAX_FORMAT_PASSES {
+        let artist_before = artist.clone();
+        let title_before = title.clone();
+
+        apply_regex_rules(REGEX_SUBSTITUTES.iter(), artist, title);
+        apply_regex_rules(REGEX_COMMON_SUBSTITUTES.iter(), artist, title);
+        apply_literal_rules(&COMMON_SUBSTITUTES, artist, title);
+        clean_up_artist(artist);
+        strip_file_extensions(title);
+
+        if *artist == artist_before && *title == title_before {
+            break;
+        }
+    }
+}
+
+/// Apply the cleanup rules that only the artist gets.
+///
+/// An artist must not start with a dot, which would make the file hidden,
+/// slashes between artists become commas, and closing parentheses without a pair are removed from the end.
+fn clean_up_artist(artist: &mut String) {
+    let trimmed = artist.trim_start_matches(|character: char| character == '.' || character.is_whitespace());
+    if trimmed.len() != artist.len() {
+        *artist = trimmed.to_string();
+    }
+    replace_literal(artist, " / ", ", ");
+    remove_unmatched_closing_parenthesis(artist);
+    strip_file_extensions(artist);
+}
+
+/// Apply each regex rule in order to both the artist and the title.
+fn apply_regex_rules<'rule>(
+    rules: impl Iterator<Item = &'rule (Regex, &'static str)>,
+    artist: &mut String,
+    title: &mut String,
+) {
+    for (regex, replacement) in rules {
+        replace_regex(artist, regex, replacement);
+        replace_regex(title, regex, replacement);
+    }
+}
+
+/// Apply each literal rule in order to both the artist and the title.
+fn apply_literal_rules(rules: &[(&str, &str)], artist: &mut String, title: &mut String) {
+    for (pattern, replacement) in rules {
+        replace_literal(artist, pattern, replacement);
+        replace_literal(title, pattern, replacement);
+    }
 }
 
 /// Apply one pass of the album formatting rules.
@@ -617,6 +646,23 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
 fn strip_suffix_ignore_ascii_case(text: &mut String, suffix: &str) {
     if ends_with_ignore_ascii_case(text, suffix) {
         text.truncate(text.len() - suffix.len());
+    }
+}
+
+/// Remove audio file extensions and the whitespace and dashes around them from the end of the text.
+///
+/// Runs before the other rules, so that suffix rules like the BPM removal see the name without the extension,
+/// and again at the end, since removing a trailing bracket or space can leave an extension at the end.
+fn strip_file_extensions(text: &mut String) {
+    loop {
+        let length = text.len();
+        for extension in &FILE_EXTENSIONS {
+            strip_suffix_ignore_ascii_case(text, extension);
+        }
+        strip_dangling_dashes(text);
+        if text.len() == length {
+            break;
+        }
     }
 }
 
@@ -1721,6 +1767,47 @@ mod test_format_filename_dashes {
         assert_eq!(
             format_filename("Artist", ": Song"),
             ("Artist".to_string(), "Song".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_single_pass {
+    use super::*;
+
+    /// Assert that one pass gives the expected result and that another pass changes nothing.
+    fn assert_one_pass(artist: &str, title: &str, expected: (&str, &str)) {
+        let formatted = format_tags_once(artist, title);
+        assert_eq!((formatted.0.as_str(), formatted.1.as_str()), expected);
+        assert_eq!(format_tags_once(&formatted.0, &formatted.1), formatted);
+    }
+
+    #[test]
+    fn removes_an_extension_that_a_trailing_bracket_hid() {
+        assert_one_pass("Artist", "Title.mp3)", ("Artist", "Title"));
+        assert_one_pass("Artist", "Title.aif [", ("Artist", "Title"));
+    }
+
+    #[test]
+    fn removes_a_bracket_left_after_a_dash_at_the_end_of_the_artist() {
+        assert_one_pass("Artist]-", "Song", ("Artist", "Song"));
+        assert_one_pass("Artist}-", "Song", ("Artist", "Song"));
+    }
+
+    #[test]
+    fn replaces_artist_slashes_added_with_a_featured_artist() {
+        assert_one_pass("Artist /", "Song feat. Guest", ("Artist, feat. Guest", "Song"));
+    }
+
+    #[test]
+    fn keeps_a_formatted_name_unchanged() {
+        assert_one_pass(
+            "Daft Punk feat. Pharrell Williams & Nile Rodgers",
+            "Get Lucky (Drumless Edition)",
+            (
+                "Daft Punk feat. Pharrell Williams & Nile Rodgers",
+                "Get Lucky (Drumless Edition)",
+            ),
         );
     }
 }

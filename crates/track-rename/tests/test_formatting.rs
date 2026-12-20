@@ -668,6 +668,21 @@ static FILE_FORMATTING_TEST_DATA: &[FormattingTestData] = &[
     },
 ];
 
+/// Every tag formatting case, for the checks that apply to all of them.
+const ALL_TAG_TEST_DATA: [&[FormattingTestData]; 11] = [
+    BALANCE_PARENTHESES_TEST_DATA,
+    FEAT_TEST_DATA,
+    FORMATTING_TEST_DATA,
+    NESTED_PARENTHESES_TEST_DATA,
+    PARENTHESES_TEST_DATA,
+    REMIX_FORMATTING_TEST_DATA,
+    REMOVE_BPM_AND_KEY_TEST_DATA,
+    WHITESPACE_TEST_DATA,
+    URL_CASING_TEST_DATA,
+    DUPLICATE_PARENTHESES_TEST_DATA,
+    TRAILING_ARTICLE_TEST_DATA,
+];
+
 /// Input artist and title with the expected formatted results.
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq)]
 struct FormattingTestData {
@@ -748,4 +763,27 @@ fn test_filename_formatting() {
         assert_eq!(formatted_artist, data.correct_artist);
         assert_eq!(formatted_title, data.correct_title);
     }
+}
+
+#[test]
+fn one_formatting_pass_gives_the_final_result() {
+    let unstable: Vec<String> = ALL_TAG_TEST_DATA
+        .iter()
+        .flat_map(|test_data| test_data.iter())
+        .filter_map(|data| {
+            let single = formatting::format_tags_single_pass(data.artist, data.title);
+            (single.0 != data.correct_artist || single.1 != data.correct_title).then(|| {
+                format!(
+                    "{:?} - {:?}\n  one pass: {:?} - {:?}\n  expected: {:?} - {:?}",
+                    data.artist, data.title, single.0, single.1, data.correct_artist, data.correct_title
+                )
+            })
+        })
+        .collect();
+    assert!(
+        unstable.is_empty(),
+        "{} cases need more than one pass:\n{}",
+        unstable.len(),
+        unstable.join("\n")
+    );
 }
