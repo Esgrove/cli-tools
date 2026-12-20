@@ -1,6 +1,11 @@
-//! Integration tests for artist, title, and album formatting.
+//! Integration tests for artist, title, album, and genre formatting, and for reading tags from a file name.
+//!
+//! Each table documents the formatting rules with realistic names,
+//! and every fixed formatting problem adds the case that reproduced it.
 
 use track_rename::formatting;
+use track_rename::genre;
+use track_rename::utils;
 
 static BALANCE_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
     FormattingTestData {
@@ -32,6 +37,30 @@ static BALANCE_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
         correct_artist: "Dynasty",
         title: "Still In Love) (Dave Lee Original Vibe Mix)",
         correct_title: "Still In Love (Dave Lee Original Vibe Mix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix (Edit",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix (Edit))",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Extended Mix",
+        correct_title: "Song (Extended Mix)",
+    },
+    FormattingTestData {
+        artist: "Artist))",
+        correct_artist: "Artist",
+        title: "Song",
+        correct_title: "Song",
     },
 ];
 
@@ -191,6 +220,126 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
         correct_artist: "Artist feat. Guest",
         title: "Song feat. Artist & Guest",
         correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song ft. Guest",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song featuring Guest",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song (Featuring Guest)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song (ft Guest)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song w/ Guest",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest & Other",
+        title: "Song feat. Guest and Other",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest, Other & Third",
+        title: "Song feat. Guest, Other and Third",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song (feat. Guest) (Remix)",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Guest",
+        title: "Song feat. Guest - Remix",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist feat. Other",
+        title: "Song (Guest Remix) feat. Other",
+        correct_title: "Song (Guest Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist feat.Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist ft Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist Ft. Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist (feat. Guest)",
+        correct_artist: "Artist feat. Guest",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist feat. - Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist feat.-Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist & Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song feat. Guest",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist, Guest",
+        correct_artist: "Artist feat. Guest",
+        title: "Song (feat. Guest)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Ann & Annie",
+        correct_artist: "Annie feat. Ann",
+        title: "Song feat. Ann",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "DJ Snake feat. Lil Jon",
+        correct_artist: "DJ Snake feat. Lil Jon",
+        title: "Turn Down for What",
+        correct_title: "Turn Down for What",
     },
 ];
 
@@ -537,6 +686,480 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Nai¨ve O¨l",
         correct_title: "Naïve Öl",
     },
+    FormattingTestData {
+        artist: "Artist - ",
+        correct_artist: "Artist",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: " - Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist - -",
+        correct_artist: "Artist",
+        title: "- - Song -",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song -",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "-",
+        correct_artist: "",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Jay-Z",
+        correct_artist: "Jay-Z",
+        title: "-Isms - Remix",
+        correct_title: "-Isms (Remix)",
+    },
+    FormattingTestData {
+        artist: "Jay-Z",
+        correct_artist: "Jay-Z",
+        title: "99 Problems",
+        correct_title: "99 Problems",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song.mp3",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song.aif.mp3",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song.flac",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist.aiff",
+        correct_artist: "Artist",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song´s",
+        correct_title: "Song's",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song`s",
+        correct_title: "Song's",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song – Remix",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song — Remix",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song...",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Wait... What",
+        correct_title: "Wait What",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song.. Remix",
+        correct_title: "Song Remix",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Original Mix/Edit)",
+        correct_title: "Song (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (12\" Mix)",
+        correct_title: "Song (12'' Mix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (12 Version) Edit",
+        correct_title: "Song (12'' Version) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Inst)",
+        correct_title: "Song (Instrumental)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song W/Drums",
+        correct_title: "Song With Drums",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Clean-Edit)",
+        correct_title: "Song (Clean Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Dirty-Edit)",
+        correct_title: "Song (Dirty Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Intro - Clean)",
+        correct_title: "Song (Clean Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Intro - Dirty)",
+        correct_title: "Song (Dirty Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Clean - Intro)",
+        correct_title: "Song (Clean Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Dirty - Intro)",
+        correct_title: "Song (Dirty Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Dirty)",
+        correct_title: "Song (Dirty)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Clean)",
+        correct_title: "Song (Clean)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Dirty Dancing",
+        correct_title: "Dirty Dancing",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song!!!",
+        correct_title: "Song!",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song _Remix_ Edit",
+        correct_title: "Song 'Remix' Edit",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (12 Inch Mix)",
+        correct_title: "Song (12'' Mix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (12Inch)",
+        correct_title: "Song (12'')",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (7 Inch Edit)",
+        correct_title: "Song (7'' Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (7inch)",
+        correct_title: "Song (7'')",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (12in Version)",
+        correct_title: "Song (12'' Version)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (7in Vinyl)",
+        correct_title: "Song (7'' Vinyl)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song 12in - Remix",
+        correct_title: "Song 12'' (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist™",
+        correct_artist: "Artist",
+        title: "Song®",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Missy Elliot",
+        correct_artist: "Missy Elliott",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Missy Elliot & Timbaland",
+        correct_artist: "Missy Elliott & Timbaland",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Gangstarr",
+        correct_artist: "Gang Starr",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Sza",
+        correct_artist: "SZA",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Youre The One",
+        correct_title: "You're The One",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Im Coming",
+        correct_title: "I'm Coming",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Youve Got It",
+        correct_title: "You've Got It",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Cant Stop",
+        correct_title: "Can't Stop",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Wont Stop",
+        correct_title: "Won't Stop",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Dont Stop",
+        correct_title: "Don't Stop",
+    },
+    FormattingTestData {
+        artist: "Dj Snake",
+        correct_artist: "DJ Snake",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Dj Edit)",
+        correct_title: "Song (DJ Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (original mix)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song DJCity",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Intro/Outro)",
+        correct_title: "Song (Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Intro & Outro)",
+        correct_title: "Song (Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Intro DJ Dynamite Edit)",
+        correct_title: "Song (DJ Dynamite Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Aca In)",
+        correct_title: "Song (Acapella Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Aca Intro/Aca Outro)",
+        correct_title: "Song (Acapella In-Out)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Aca Out)",
+        correct_title: "Song (Acapella Out)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acap-In)",
+        correct_title: "Song (Acapella Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acap - DIY)",
+        correct_title: "Song (Acapella DIY)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acap In/Out)",
+        correct_title: "Song (Acapella In-Out)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acap)",
+        correct_title: "Song (Acapella)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acapella In/Out)",
+        correct_title: "Song (Acapella In-Out)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acapella In)",
+        correct_title: "Song (Acapella Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acapella Intro/Out)",
+        correct_title: "Song (Acapella In-Out)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acapella-Intro)",
+        correct_title: "Song (Acapella Intro)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Acapella-Out)",
+        correct_title: "Song (Acapella Out)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Artist - Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Various Artists",
+        correct_artist: "Artist",
+        title: "Artist - Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Various Artists",
+        correct_artist: "",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Various Artists - Artist",
+        correct_artist: "Artist",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "ARTIST NAME",
+        correct_artist: "Artist Name",
+        title: "THIS IS A LOUD TITLE",
+        correct_title: "This Is a Loud Title",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "LOUD TITLE",
+        correct_title: "LOUD TITLE",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "a.b.c.d",
+        correct_title: "A.B.C.D",
+    },
+    FormattingTestData {
+        artist: "artist",
+        correct_artist: "artist",
+        title: "song",
+        correct_title: "song",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
@@ -623,6 +1246,145 @@ static PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
         correct_artist: "Artist",
         title: "Song (Radio Edit) - (Clean)",
         correct_title: "Song (Radio Edit) (Clean)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song [Remix]",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song {Extended Mix}",
+        correct_title: "Song (Extended Mix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song [[Remix]]",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song{Remix}Edit",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song(Remix)",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix)Edit",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix)(Edit)",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix)-Edit",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix) - (Edit)",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song - (Remix)",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (- Remix)",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song ( - Remix)",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix -)",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song ( Remix )",
+        correct_title: "Song (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song ()",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song( )",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song - Extended Mix",
+        correct_title: "Song (Extended Mix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song - Remix - Edit",
+        correct_title: "Song (Remix) (Edit)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Remix) Edit (Clean)",
+        correct_title: "Song (Remix) (Edit) (Clean)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Guest - Remix)",
+        correct_title: "Song (Guest) (Remix)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (Live), Pt. 1",
+        correct_title: "Song (Live) (Pt. 1)",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song, Pt. 2",
+        correct_title: "Song, Pt. 2",
+    },
+    // A multibyte character right after a closing parenthesis
+    FormattingTestData {
+        artist: "Björk",
+        correct_artist: "Björk",
+        title: "Jóga (Remix)Édition",
+        correct_title: "Jóga (Remix) (Édition)",
     },
 ];
 
@@ -774,6 +1536,24 @@ static REMOVE_BPM_AND_KEY_TEST_DATA: &[FormattingTestData] = &[
         title: "Song (124 BPM)",
         correct_title: "Song",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (128)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song (128 8A)",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song 128bpm",
+        correct_title: "Song",
+    },
 ];
 
 static WHITESPACE_TEST_DATA: &[FormattingTestData] = &[
@@ -794,6 +1574,30 @@ static WHITESPACE_TEST_DATA: &[FormattingTestData] = &[
         correct_artist: "A.D.",
         title: " Through the Shuffle ",
         correct_title: "Through the Shuffle",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song  Remix",
+        correct_title: "Song Remix",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song\tRemix",
+        correct_title: "Song Remix",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song , Part",
+        correct_title: "Song, Part",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song�Remix",
+        correct_title: "Song Remix",
     },
 ];
 
@@ -849,6 +1653,12 @@ static URL_CASING_TEST_DATA: &[FormattingTestData] = &[
         title: "Already Lowercase",
         correct_title: "Already Lowercase",
     },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Visit Www.Site.Com",
+        correct_title: "Visit www.Site.com",
+    },
 ];
 
 static FILE_FORMATTING_TEST_DATA: &[FormattingTestData] = &[
@@ -900,9 +1710,156 @@ static FILE_FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Real Rap B**** (Poppin It) (Clean Intro)",
         correct_title: "Real Rap B---- (Poppin It) (Clean Intro)",
     },
+    FormattingTestData {
+        artist: "AC/DC",
+        correct_artist: "AC-DC",
+        title: "Back In Black",
+        correct_title: "Back In Black",
+    },
+    FormattingTestData {
+        artist: "Artist\\Other",
+        correct_artist: "Artist-Other",
+        title: "Song",
+        correct_title: "Song",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "Song | Edit",
+        correct_title: "Song - Edit",
+    },
 ];
 
 /// Every tag formatting case, for the checks that apply to all of them.
+/// Albums with the expected formatted album.
+static ALBUM_TEST_DATA: &[TextTestData] = &[
+    TextTestData {
+        input: "  Album  ",
+        correct: "Album",
+    },
+    TextTestData {
+        input: "Album (Deluxe Edition)",
+        correct: "Album (Deluxe Edition)",
+    },
+    TextTestData {
+        input: "Album (Deluxe))",
+        correct: "Album (Deluxe)",
+    },
+    TextTestData {
+        input: "Album ((Deluxe)",
+        correct: "Album (Deluxe)",
+    },
+    TextTestData {
+        input: "Album (Edit (Remix))",
+        correct: "Album (Edit (Remix))",
+    },
+    TextTestData {
+        input: "Album ()",
+        correct: "Album",
+    },
+    TextTestData {
+        input: "Album – Remastered",
+        correct: "Album - Remastered",
+    },
+    // Albums keep square and curly brackets, unlike artists and titles
+    TextTestData {
+        input: "Album [Deluxe Edition]",
+        correct: "Album [Deluxe Edition]",
+    },
+    TextTestData {
+        input: "www.site.com",
+        correct: "site.com",
+    },
+];
+
+/// Genres with the expected formatted genre.
+static GENRE_TEST_DATA: &[TextTestData] = &[
+    TextTestData {
+        input: "Rock",
+        correct: "Rock",
+    },
+    TextTestData {
+        input: "A",
+        correct: "",
+    },
+    TextTestData {
+        input: "Hip Hop",
+        correct: "Hip-Hop",
+    },
+    TextTestData {
+        input: "R'n'B",
+        correct: "R&B",
+    },
+    TextTestData {
+        input: "90's",
+        correct: "90s",
+    },
+    TextTestData {
+        input: "Tech House",
+        correct: "House Tech",
+    },
+    TextTestData {
+        input: "Electronic / Dance",
+        correct: "Electronic, Dance",
+    },
+    TextTestData {
+        input: "Original Samples / Funk",
+        correct: "Funk",
+    },
+    TextTestData {
+        input: "Pop,,Rock",
+        correct: "Pop, Rock",
+    },
+    TextTestData {
+        input: "Pop / Pop",
+        correct: "Pop",
+    },
+    TextTestData {
+        input: "Pop, Rock, pop",
+        correct: "Pop, Rock",
+    },
+    TextTestData {
+        input: "Funk ())",
+        correct: "Funk",
+    },
+    TextTestData {
+        input: "Funk (Soul))",
+        correct: "Funk (Soul)",
+    },
+];
+
+/// File names without the extension with the artist and title read from them.
+static FILENAME_TAGS_TEST_DATA: &[FilenameTagsTestData] = &[
+    FilenameTagsTestData {
+        filename: "Artist - Song",
+        tags: Some(("Artist", "Song")),
+    },
+    FilenameTagsTestData {
+        filename: "Artist  - Song ",
+        tags: Some(("Artist", "Song")),
+    },
+    FilenameTagsTestData {
+        filename: "Artist - Song - Remix",
+        tags: Some(("Artist", "Song - Remix")),
+    },
+    FilenameTagsTestData {
+        filename: "Song",
+        tags: Some(("", "Song")),
+    },
+    FilenameTagsTestData {
+        filename: "",
+        tags: None,
+    },
+    FilenameTagsTestData {
+        filename: "Various Artists - Artist - Song",
+        tags: Some(("Artist", "Song")),
+    },
+    FilenameTagsTestData {
+        filename: "Various Artists - Song",
+        tags: Some(("", "Song")),
+    },
+];
+
 const ALL_TAG_TEST_DATA: [&[FormattingTestData]; 11] = [
     BALANCE_PARENTHESES_TEST_DATA,
     FEAT_TEST_DATA,
@@ -926,13 +1883,58 @@ struct FormattingTestData {
     correct_title: &'static str,
 }
 
-/// Format each test case and assert the result matches the expected artist and title.
+/// Input text with the expected formatted text.
+struct TextTestData {
+    input: &'static str,
+    correct: &'static str,
+}
+
+/// File name with the artist and title expected from it.
+struct FilenameTagsTestData {
+    filename: &'static str,
+    tags: Option<(&'static str, &'static str)>,
+}
+
+/// Format each test case and assert that every result matches the expected artist and title,
+/// listing all the cases that do not.
 fn run_tag_formatting_tests(test_data: &[FormattingTestData]) {
-    for data in test_data {
-        let (formatted_artist, formatted_title) = formatting::format_tags_for_artist_and_title(data.artist, data.title);
-        assert_eq!(formatted_artist, data.correct_artist);
-        assert_eq!(formatted_title, data.correct_title);
-    }
+    let failures: Vec<String> = test_data
+        .iter()
+        .filter_map(|data| {
+            let (formatted_artist, formatted_title) =
+                formatting::format_tags_for_artist_and_title(data.artist, data.title);
+            (formatted_artist != data.correct_artist || formatted_title != data.correct_title).then(|| {
+                format!(
+                    "{:?} - {:?}\n  formatted: {:?} - {:?}\n  expected:  {:?} - {:?}",
+                    data.artist, data.title, formatted_artist, formatted_title, data.correct_artist, data.correct_title
+                )
+            })
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Format each text and assert that every result matches the expected text, listing all the cases that do not.
+fn run_text_formatting_tests(test_data: &[TextTestData], format: impl Fn(&str) -> String) {
+    let failures: Vec<String> = test_data
+        .iter()
+        .filter_map(|data| {
+            let formatted = format(data.input);
+            (formatted != data.correct)
+                .then(|| format!("{:?} gave {formatted:?}, expected {:?}", data.input, data.correct))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -1020,4 +2022,39 @@ fn one_formatting_pass_gives_the_final_result() {
         unstable.len(),
         unstable.join("\n")
     );
+}
+
+#[test]
+fn test_album_formatting() {
+    run_text_formatting_tests(ALBUM_TEST_DATA, formatting::format_album);
+}
+
+#[test]
+fn album_formatting_is_stable() {
+    run_text_formatting_tests(ALBUM_TEST_DATA, |album| {
+        formatting::format_album(&formatting::format_album(album))
+    });
+}
+
+#[test]
+fn test_genre_formatting() {
+    run_text_formatting_tests(GENRE_TEST_DATA, genre::format_genre);
+}
+
+#[test]
+fn genre_formatting_is_stable() {
+    run_text_formatting_tests(GENRE_TEST_DATA, |text| genre::format_genre(&genre::format_genre(text)));
+}
+
+#[test]
+fn test_tags_from_filename() {
+    for data in FILENAME_TAGS_TEST_DATA {
+        let expected = data.tags.map(|(artist, title)| (artist.to_string(), title.to_string()));
+        assert_eq!(
+            utils::get_tags_from_filename(data.filename),
+            expected,
+            "{:?}",
+            data.filename
+        );
+    }
 }
