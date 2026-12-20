@@ -4,16 +4,35 @@
 //! brackets, separators, file extensions, and characters that are not allowed in file names.
 //! The properties check that formatting never panics, gives trimmed output,
 //! and gives the same result when formatting its own output again,
-//! that file names hold no forbidden characters, and that crate files survive a write and read.
+//! that file names hold no forbidden characters and are valid on every platform,
+//! that a formatted file name parses back to its artist and title,
+//! that tags survive a write and read on every format, and that crate files survive a write and read.
 //! Set `PROPTEST_CASES` to run more cases than the default.
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
+use cli_tools_common::test_support::TempTree;
+use cli_tools_common::{file_name_problem, windows_file_name_problem};
 use proptest::prelude::*;
 
 use track_rename::formatting::{format_album, format_filename, format_tags_for_artist_and_title};
 use track_rename::genre::format_genre;
 use track_rename::serato::SeratoCrate;
+use track_rename::tags::{FileTags, write_tags};
+use track_rename::track::Track;
+use track_rename::utils::{get_tags_from_filename, normalize_str};
+
+/// Fixtures whose tags the round trip property rewrites, one of each format.
+const TAG_FIXTURES: [&str; 4] = [
+    "tests/files/basic_tags/Basic Tags - Song - 16-44.aif",
+    "tests/files/basic_tags/Basic Tags - Song - 16-44.flac",
+    "tests/files/basic_tags/Basic Tags - Song - 16-44.m4a",
+    "tests/files/basic_tags/Basic Tags - Song - 16-44.mp3",
+];
+
+/// Cases of the tag round trip property, which writes a file for each case.
+const TAG_ROUND_TRIP_CASES: u32 = 32;
 
 /// Fragments that exercise the individual formatting rules.
 const FRAGMENTS: &[&str] = &[
@@ -75,6 +94,11 @@ const FRAGMENTS: &[&str] = &[
 /// Strategy for a text built from formatting fragments.
 fn fragment_text() -> impl Strategy<Value = String> {
     prop::collection::vec(prop::sample::select(FRAGMENTS), 0..10).prop_map(|parts| parts.concat())
+}
+
+/// Strategy for a text that starts with a word, so formatting never leaves it empty.
+fn worded_text() -> impl Strategy<Value = String> {
+    ("[A-Z][a-z]{1,8}", fragment_text()).prop_map(|(word, rest)| format!("{word} {rest}"))
 }
 
 /// Strategy for an absolute crate file track path, the only kind that a crate file stores.
@@ -144,5 +168,63 @@ proptest! {
     #[test]
     fn crate_parsing_never_panics(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = SeratoCrate::from_bytes(String::from("Crate"), &data);
+    }
+}
+
+proptest! {
+    #[test]
+    fn formatted_file_names_are_valid_on_every_platform(artist in fragment_text(), title in fragment_text()) {
+        let (formatted_artist, formatted_title) = format_tags_for_artist_and_title(&artist, &title);
+        let (file_artist, file_title) = format_filename(&formatted_artist, &formatted_title);
+        let stem = match (file_artist.is_empty(), file_title.is_empty()) {
+            (true, true) => return Ok(()),
+            (true, false) => file_title,
+            (false, true) => file_artist,
+            (false, false) => format!("{file_artist} - {file_title}"),
+        };
+        let name = format!("{stem}.mp3");
+        prop_assert_eq!(file_name_problem(&name), None, "{:?}", name);
+        prop_assert_eq!(windows_file_name_problem(&name), None, "{:?}", name);
+    }
+
+    #[test]
+    fn formatted_file_name_parses_back_to_its_artist_and_title(artist in worded_text(), title in worded_text()) {
+        let (formatted_artist, formatted_title) = format_tags_for_artist_and_title(&artist, &title);
+        let (file_artist, file_title) = format_filename(&formatted_artist, &formatted_title);
+        prop_assume!(!file_artist.is_empty() && !file_title.is_empty());
+        prop_assume!(!file_artist.contains(" - ") && !file_artist.starts_with("Various Artists"));
+
+        let parsed = get_tags_from_filename(&format!("{file_artist} - {file_title}"));
+
+        prop_assert_eq!(parsed, Some((normalize_str(&file_artist), normalize_str(&file_title))));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(TAG_ROUND_TRIP_CASES))]
+
+    #[test]
+    fn written_tags_read_back_on_every_format(
+        fixture in prop::sample::select(&TAG_FIXTURES[..]),
+        artist in worded_text(),
+        title in worded_text(),
+    ) {
+        let (formatted_artist, formatted_title) = format_tags_for_artist_and_title(&artist, &title);
+        let tree = TempTree::new();
+        let extension = Path::new(fixture).extension().unwrap().to_string_lossy();
+        let path = tree.join(&format!("track.{extension}"));
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &path).unwrap();
+
+        let mut track = Track::try_from_path(&path).unwrap();
+        let mut tags = FileTags::read(&track, false).unwrap();
+        track.tags.formatted_artist.clone_from(&formatted_artist);
+        track.tags.formatted_title.clone_from(&formatted_title);
+        track.tags.formatted_album = tags.album().map_or_default(Cow::into_owned);
+        track.tags.formatted_genre = tags.genre().map_or_default(Cow::into_owned);
+        write_tags(&track, &mut tags).unwrap();
+
+        let reread = FileTags::read(&Track::try_from_path(&path).unwrap(), false).unwrap();
+        prop_assert_eq!(reread.artist().map(Cow::into_owned), Some(formatted_artist));
+        prop_assert_eq!(reread.title().map(Cow::into_owned), Some(formatted_title));
     }
 }
