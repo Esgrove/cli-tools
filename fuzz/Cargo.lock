@@ -384,6 +384,7 @@ dependencies = [
 name = "cli-tools-track-rename"
 version = "17.0.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "cli-tools-common",
  "cli-tools-db",
@@ -403,7 +404,6 @@ dependencies = [
  "toml",
  "trash",
  "unicode-normalization",
- "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -1035,7 +1035,7 @@ dependencies = [
 [[package]]
 name = "lofty"
 version = "0.26.0"
-source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#1dbf4261cf15c2c10404c639ef4e7b162f82b762"
+source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#597e6557a367a6b1f76910db3932b5310b11e347"
 dependencies = [
  "byteorder",
  "data-encoding",
@@ -1049,7 +1049,7 @@ dependencies = [
 [[package]]
 name = "lofty_attr"
 version = "0.14.0"
-source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#1dbf4261cf15c2c10404c639ef4e7b162f82b762"
+source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#597e6557a367a6b1f76910db3932b5310b11e347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1145,7 +1145,7 @@ dependencies = [
 [[package]]
 name = "ogg_pager"
 version = "0.8.0"
-source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#1dbf4261cf15c2c10404c639ef4e7b162f82b762"
+source = "git+https://github.com/Esgrove/lofty-rs?branch=esgrove#597e6557a367a6b1f76910db3932b5310b11e347"
 dependencies = [
  "byteorder",
 ]
