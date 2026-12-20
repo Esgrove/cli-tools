@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cli_tools_common::{
-    OverwritePolicy, PathChange, RenameOutcome, get_user_confirmation, print_bold, print_error, print_green,
-    print_yellow, write_atomically,
+    OverwritePolicy, PathChange, RenameOutcome, file_name_problem, get_user_confirmation, print_bold, print_error,
+    print_green, print_yellow, windows_file_name_problem, write_atomically,
 };
 use colored::{ColoredString, Colorize};
 use itertools::Itertools;
@@ -531,6 +531,18 @@ impl TrackRenamer {
         // Compare the paths, not their display strings,
         // which drop the bytes of a name that are not valid UTF-8 and would hide the rename that removes them.
         if formatted_path == track.path {
+            return Ok(());
+        }
+
+        // Music libraries are often synced between computers,
+        // so a name that Windows cannot hold is refused on every platform.
+        if let Some(problem) =
+            file_name_problem(&formatted_file_name).or_else(|| windows_file_name_problem(&formatted_file_name))
+        {
+            track.not_processed = true;
+            track.show(self.tracks_count, headers.max_index_width);
+            print_error!("Not renaming to \"{formatted_file_name}\", since the name {problem}");
+            track.print_divider(self.tracks_count, headers.max_index_width);
             return Ok(());
         }
 
@@ -1097,6 +1109,32 @@ mod test_track_renamer {
         let read = FileTags::read_reporting(&track, false).expect("Failed to read repaired tags");
         assert_eq!(read.unreadable, Vec::new());
         assert_eq!(read.tags.title().as_deref(), Some("Song"));
+    }
+
+    #[test]
+    fn name_that_windows_reserves_is_not_used_for_a_rename() {
+        let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
+        let (_tree, temp_file) = temp_test_file(&source);
+        copy(&source, &temp_file).expect("Failed to copy fixture");
+        let mut track = Track::try_from_path(&temp_file).expect("Failed to create track");
+        let mut config = Config::new_for_tests();
+        config.rename_files = true;
+        let mut renamer = TrackRenamer::new_with_config(temp_file.clone(), config);
+        renamer.tracks_count = 1;
+        let headers = OutputHeaders {
+            fix_tags: "Fix tags:".blue().bold(),
+            rename_file: "Rename file:".cyan().bold(),
+            max_index_width: 1,
+        };
+
+        renamer
+            .rename_file(&mut track, "CON", "con", &headers)
+            .expect("A refused name should not fail the run");
+
+        assert!(temp_file.is_file(), "The track should keep its name");
+        assert!(!temp_file.with_file_name("CON.mp3").exists());
+        assert!(track.not_processed);
+        assert_eq!(renamer.stats.renamed, 0);
     }
 
     #[test]
