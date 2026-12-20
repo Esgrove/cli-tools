@@ -110,7 +110,7 @@ impl TrackTags {
 
     /// Try to read tags such as artist and title from tags.
     ///
-    /// Fallback to parsing them from filename if tags are empty.
+    /// Fallback to parsing them from filename if tags are missing or hold only whitespace.
     #[must_use]
     pub fn parse_tag_data(track: &Track, tag: &FileTags) -> Self {
         let mut artist = String::new();
@@ -120,7 +120,8 @@ impl TrackTags {
         // Store formatted name before parsing missing fields from filename.
         let current_name: String;
 
-        match (tag.artist(), tag.title()) {
+        // A tag that holds only whitespace names nothing, so it is treated as missing.
+        match (non_blank(tag.artist()), non_blank(tag.title())) {
             (Some(artist_tag), Some(title_tag)) => {
                 artist = into_nfc(artist_tag.into_owned());
                 title = into_nfc(title_tag.into_owned());
@@ -535,6 +536,11 @@ fn read_id3_tags(track: &Track) -> anyhow::Result<ReadTags> {
     }
 }
 
+/// Return the tag value, or `None` when it holds only whitespace.
+fn non_blank(value: Option<Cow<'_, str>>) -> Option<Cow<'_, str>> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
 /// Keep the original audio untouched until the staged write succeeds.
 fn write_staged(track: &Track, write: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let parent = track.path.parent().context("Track has no parent directory")?;
@@ -876,6 +882,32 @@ mod test_parse_tag_data {
         let tags = TrackTags::parse_tag_data(&track, &FileTags::Id3(Id3v2Tag::new()));
         assert_eq!(tags.current_artist, "No Tags");
         assert_eq!(tags.current_title, "Song - 16-44");
+    }
+
+    #[test]
+    fn blank_artist_tag_is_parsed_from_the_filename() {
+        let track = Track::new(Path::new("/music/Real Artist - Song Title.mp3")).unwrap();
+        let mut tag = Id3v2Tag::new();
+        tag.set_artist(String::from(" "));
+        tag.set_title(String::from("Song Title"));
+
+        let tags = TrackTags::parse_tag_data(&track, &FileTags::Id3(tag));
+
+        assert_eq!(tags.current_artist, "Real Artist");
+        assert_eq!(tags.current_title, "Song Title");
+    }
+
+    #[test]
+    fn blank_title_tag_is_parsed_from_the_filename() {
+        let track = Track::new(Path::new("/music/Real Artist - Song Title.mp3")).unwrap();
+        let mut tag = Id3v2Tag::new();
+        tag.set_artist(String::from("Real Artist"));
+        tag.set_title(String::from("\t"));
+
+        let tags = TrackTags::parse_tag_data(&track, &FileTags::Id3(tag));
+
+        assert_eq!(tags.current_artist, "Real Artist");
+        assert_eq!(tags.current_title, "Song Title");
     }
 }
 

@@ -857,3 +857,42 @@ fn a_name_too_long_to_rename_does_not_stop_the_following_tracks() {
     assert!(tree.exists("Music/a long one.mp3"));
     assert!(tree.exists(FORMATTED_NAME), "{}", stdout(&output));
 }
+
+#[test]
+fn blank_artist_tag_keeps_the_file_name() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let mut frames = Vec::new();
+    for (id, value) in [(b"TPE1", " "), (b"TIT2", "Song Title")] {
+        frames.extend(id);
+        frames.extend(
+            u32::try_from(value.len() + 1)
+                .expect("the frame should fit")
+                .to_be_bytes(),
+        );
+        frames.extend([0, 0]);
+        frames.extend(text_body(value));
+    }
+    let size = u32::try_from(frames.len()).expect("the tag should fit");
+    let mut contents = b"ID3\x03\x00\x00".to_vec();
+    contents.extend([3, 2, 1, 0].map(|group| ((size >> (group * 7)) & 0x7f) as u8));
+    contents.extend(frames);
+    contents.extend(
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(UNTAGGED_FIXTURE)).expect("the fixture should be read"),
+    );
+    let path = tree.file_with("Music/Real Artist - Song Title.mp3", contents);
+
+    let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
+
+    assert_success(&output);
+    assert_eq!(
+        tree.files(),
+        vec!["Music/Real Artist - Song Title.mp3".to_string()],
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        read_artist_and_title(&path),
+        (Some("Real Artist".to_string()), Some("Song Title".to_string()))
+    );
+}
