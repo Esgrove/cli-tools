@@ -456,7 +456,7 @@ impl TrackRenamer {
         Ok(self
             .state
             .get(&track.path)?
-            .is_none_or(|state| state.modified < track.metadata.modified || state.version != track.metadata.version))
+            .is_none_or(|state| state.modified != track.metadata.modified || state.version != track.metadata.version))
     }
 
     /// Read tags, converting unreadable MP3 files to AIF if enabled.
@@ -1105,6 +1105,22 @@ mod test_track_renamer {
         renamer.config.rename_files = false;
         renamer.config.write_all_tags = true;
         assert!(renamer.check_state(&track).expect("Failed to check all-tags state"));
+    }
+
+    #[test]
+    fn a_file_older_than_its_stored_state_is_processed_again() {
+        let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
+        let track = Track::try_from_path(&source).expect("Failed to create track");
+        let renamer = TrackRenamer::new_with_config(source, Config::default());
+        let mut stored = track.metadata.clone();
+        // A file copied over the processed one, for example from a backup, can be older than the stored state.
+        stored.modified = track.metadata.modified + 3600;
+        renamer
+            .state
+            .insert(&track.path, &stored)
+            .expect("Failed to insert state");
+
+        assert!(renamer.check_state(&track).expect("Failed to check state"));
     }
 
     #[test]
