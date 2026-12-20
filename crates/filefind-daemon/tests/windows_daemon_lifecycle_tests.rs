@@ -136,14 +136,38 @@ impl DaemonSandbox {
     }
 
     /// Spawn `filefindd start -f` as a foreground child guarded by [`ChildGuard`].
+    ///
+    /// The daemon output goes to [`Self::daemon_log_path`], so a failing test can show it.
     fn spawn_foreground(&self) -> ChildGuard {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.daemon_log_path())
+            .expect("open daemon log");
         let child = self
             .command(&["start", "-f"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(log.try_clone().expect("clone daemon log handle"))
+            .stderr(log)
             .spawn()
             .expect("spawn foreground filefindd");
         ChildGuard::new(child)
+    }
+
+    /// Return the file that collects the output of every daemon this sandbox spawns.
+    fn daemon_log_path(&self) -> PathBuf {
+        self.runtime_dir.path().join("daemon.log")
+    }
+
+    /// Wait until the daemon reports that it is running,
+    /// failing with the last status and the daemon output otherwise.
+    fn assert_running(&self, client: &IpcClient, label: &str) {
+        let running = wait_until_running(client);
+        assert!(
+            running,
+            "{label} did not reach Running\nlast status: {:?}\ndaemon output:\n{}",
+            client.get_status(),
+            fs::read_to_string(self.daemon_log_path()).unwrap_or_default()
+        );
     }
 
     /// Build an [`IpcClient`] connected to the private pipe of this sandbox.
@@ -258,10 +282,7 @@ fn verify_offline_edits_reconcile_on_restart(sandbox: &DaemonSandbox, first_root
 
     let client = sandbox.ipc_client();
     let mut restarted = sandbox.spawn_foreground();
-    assert!(
-        wait_until_running(&client),
-        "the restarted daemon did not reach Running"
-    );
+    sandbox.assert_running(&client, "the restarted daemon");
 
     assert!(
         wait_until(DAEMON_TIMEOUT, || {
@@ -310,7 +331,7 @@ fn daemon_lifecycle_follows_two_roots_and_reconciles_across_a_restart() {
 
     let mut daemon = sandbox.spawn_foreground();
     let client = sandbox.ipc_client();
-    assert!(wait_until_running(&client), "the daemon did not reach Running");
+    sandbox.assert_running(&client, "the daemon");
 
     // The pipe has one owner, so a second daemon fails to start and the first keeps answering.
     let duplicate = sandbox.run(&["start", "-f"]);
