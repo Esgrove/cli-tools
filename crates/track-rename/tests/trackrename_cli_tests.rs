@@ -896,3 +896,22 @@ fn blank_artist_tag_keeps_the_file_name() {
         (Some("Real Artist".to_string()), Some("Song Title".to_string()))
     );
 }
+
+#[test]
+fn an_unresolved_duplicate_is_reported_on_every_run() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    copy_fixture(&tree, "Music/first copy.mp3");
+    copy_fixture(&tree, "Music/second copy.mp3");
+
+    let mut last = None;
+    for _ in 0..3 {
+        let output = run_trackrename(home.path(), &["--force"], &tree.join("Music"));
+        assert_success(&output);
+        last = Some(output);
+    }
+
+    let last = last.expect("the runs should produce output");
+    assert!(stdout(&last).contains("Duplicate:"), "{}", stdout(&last));
+    assert_eq!(tree.files().len(), 2, "no file should be lost: {:?}", tree.files());
+}

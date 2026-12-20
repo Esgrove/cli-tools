@@ -585,6 +585,8 @@ impl TrackRenamer {
         let target_exists = formatted_path.is_file();
         let same_file = target_exists && cli_tools_common::paths_refer_to_same_entry(&track.path, &formatted_path);
         if target_exists && !same_file && !self.config.overwrite_existing {
+            // The duplicate stays out of the state, so it is reported again until it is resolved.
+            track.not_processed = true;
             self.report_duplicate(track, &original_path_string, &formatted_path_string, headers);
             return Ok(());
         }
