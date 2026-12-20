@@ -1181,8 +1181,13 @@ mod test_track_renamer {
         config.convert_failed = true;
         config.log_failures = true;
 
+        // `run()` checks for ffmpeg when converting is enabled, so the steps after that check run directly.
         let mut renamer = TrackRenamer::new_with_config(temp_file, config);
-        renamer.run().expect("Zero-size file should be skipped without failing");
+        renamer.gather_files().expect("Failed to gather files");
+        renamer
+            .process_tracks()
+            .expect("Zero-size file should be skipped without failing");
+        renamer.update_state().expect("Failed to update state");
 
         assert_eq!(renamer.stats.failed, 0, "Zero-size file should not count as failed");
         assert_eq!(renamer.stats.converted, 0, "Zero-size MP3 should not be converted");
