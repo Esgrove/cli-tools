@@ -1615,6 +1615,16 @@ mod test_single_pass {
     }
 
     #[test]
+    fn repeats_the_cleanup_for_the_title_until_it_settles() {
+        assert_one_pass("Artist", "Song(Intro]-Edit", ("Artist", "Song (Intro) (Edit)"));
+    }
+
+    #[test]
+    fn repeats_the_cleanup_for_the_artist_until_it_settles() {
+        assert_one_pass("Artist - ]Edit", "Song", ("Artist) Edit", "Song"));
+    }
+
+    #[test]
     fn keeps_a_formatted_name_unchanged() {
         assert_one_pass(
             "Daft Punk feat. Pharrell Williams & Nile Rodgers",
