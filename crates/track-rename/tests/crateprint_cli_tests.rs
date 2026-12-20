@@ -1,7 +1,7 @@
 //! End to end tests for the `crateprint` binary on temporary Serato crate files.
 //!
-//! Crates are copied from `tests/files/TEST.crate` or written with the library's `SeratoCrate`
-//! into a temporary tree, and the binary runs on them with colors turned off.
+//! Crates are copied from `tests/files/TEST.crate` or written with the library's `SeratoCrate` into a temporary tree,
+//! and the binary runs on them with colors turned off.
 
 use std::fs;
 use std::path::{Path, PathBuf};

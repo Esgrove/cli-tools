@@ -203,8 +203,8 @@ impl From<FileTags> for ReadTags {
 impl ReadTags {
     /// Return the warning lines about a read that was not complete and clean, or nothing when it was.
     ///
-    /// A failed frame walk is reported with its error, and otherwise each frame that lofty rejected
-    /// with what was done with it.
+    /// A failed frame walk is reported with its error,
+    /// and otherwise each frame that lofty rejected with what was done with it.
     #[must_use]
     pub fn warnings(&self, track: &Track) -> Vec<String> {
         if let Some(walk_error) = &self.walk_error {
