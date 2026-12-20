@@ -278,7 +278,8 @@ struct ArtistPart<'artist> {
 #[must_use]
 pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, String) {
     let input = (artist.to_string(), title.to_string());
-    format_until_stable(input, |(artist, title)| format_tags_once(artist, title))
+    let formatted = format_until_stable(input, |(artist, title)| format_tags_once(artist, title));
+    keep_emptied_title(artist, title, formatted)
 }
 
 /// Apply the artist and title formatting rules once, without repeating them until the result is stable.
@@ -286,7 +287,7 @@ pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, S
 /// Benchmarks and tests use this to measure one pass and to check that one pass already gives a stable result.
 #[must_use]
 pub fn format_tags_single_pass(artist: &str, title: &str) -> (String, String) {
-    format_tags_once(artist, title)
+    keep_emptied_title(artist, title, format_tags_once(artist, title))
 }
 
 /// Apply filename formatting.
@@ -401,6 +402,23 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     }
 
     (formatted_artist, formatted_title)
+}
+
+/// Keep the trimmed original title when the rules remove all of it, like "(Original Mix)" or "...",
+/// since an empty title would lose the name of the track.
+///
+/// A title whose text moved to the artist as a "feat." section is left empty.
+fn keep_emptied_title(artist: &str, title: &str, formatted: (String, String)) -> (String, String) {
+    let (formatted_artist, formatted_title) = formatted;
+    let original_title = title.trim();
+    if !formatted_title.is_empty() || original_title.is_empty() {
+        return (formatted_artist, formatted_title);
+    }
+    let feat_count = |text: &str| text.to_lowercase().matches("feat").count();
+    if feat_count(&formatted_artist) > feat_count(artist) {
+        return (formatted_artist, formatted_title);
+    }
+    (formatted_artist, original_title.to_string())
 }
 
 /// Apply the character and spacing cleanup rules until they no longer change the artist and title.
