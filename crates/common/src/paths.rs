@@ -516,6 +516,10 @@ pub fn trash_or_delete_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// The text in Unicode NFC, returned as is when it already is, which every ASCII name is.
+///
+/// macOS file systems can return names in the decomposed NFD form,
+/// so names read from disk compare and print consistently only after this.
+#[must_use]
 pub fn into_nfc(text: String) -> String {
     if text.is_ascii() || unicode_normalization::is_nfc_quick(text.chars()) == unicode_normalization::IsNormalized::Yes
     {
@@ -900,5 +904,26 @@ mod test_network_path_resolution {
             let resolved = resolve_input_path(Some(Path::new(&typed))).unwrap();
             assert_eq!(path_to_string(&resolved), expected, "typed as {typed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod test_into_nfc {
+    use super::*;
+
+    #[test]
+    fn keeps_ascii_and_composed_text() {
+        assert_eq!(into_nfc(String::from("Plain Name.mp3")), "Plain Name.mp3");
+        assert_eq!(into_nfc(String::from("Café")), "Café");
+    }
+
+    #[test]
+    fn composes_decomposed_text() {
+        assert_eq!(into_nfc(String::from("Cafe\u{301} A\u{30a}")), "Café Å");
+    }
+
+    #[test]
+    fn keeps_empty_text() {
+        assert_eq!(into_nfc(String::new()), "");
     }
 }
