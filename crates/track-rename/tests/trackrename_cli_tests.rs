@@ -915,3 +915,32 @@ fn an_unresolved_duplicate_is_reported_on_every_run() {
     assert!(stdout(&last).contains("Duplicate:"), "{}", stdout(&last));
     assert_eq!(tree.files().len(), 2, "no file should be lost: {:?}", tree.files());
 }
+
+#[test]
+fn all_tags_names_the_file_before_asking_to_rewrite_unchanged_tags() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    copy_fixture(&tree, FORMATTED_NAME);
+    let first = run_trackrename(home.path(), &["--force", "--tags-only"], &tree.join("Music"));
+    assert_success(&first);
+
+    let mut child = trackrename_command(home.path())
+        .arg("--all-tags")
+        .arg(tree.join("Music"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the trackrename binary should start");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin should be piped"), b"n\n")
+        .expect("the answer should be written");
+    let output = child.wait_with_output().expect("the trackrename binary should finish");
+
+    assert_success(&output);
+    let text = stdout(&output);
+    let name = text
+        .find("Basic Tags - Song (16-44).mp3")
+        .expect("the file should be named");
+    let prompt = text.find("Proceed?").expect("the run should ask");
+    assert!(name < prompt, "{text}");
+    assert!(text.contains("Write tags:"), "{text}");
+}

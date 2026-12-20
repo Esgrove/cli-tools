@@ -73,6 +73,7 @@ pub struct TrackRenamer {
 /// Terminal output settings shared by all tracks during processing.
 struct OutputHeaders {
     fix_tags: ColoredString,
+    write_tags: ColoredString,
     rename_file: ColoredString,
     max_index_width: usize,
 }
@@ -227,6 +228,7 @@ impl TrackRenamer {
         };
         let headers = OutputHeaders {
             fix_tags: format!("Fix tags{dryrun_header}:").blue().bold(),
+            write_tags: format!("Write tags{dryrun_header}:").blue().bold(),
             rename_file: format!("Rename file{dryrun_header}:").cyan().bold(),
             max_index_width: self.tracks_count.checked_ilog10().unwrap_or(0) as usize + 1,
         };
@@ -515,11 +517,17 @@ impl TrackRenamer {
         if !tags_changed && !self.config.write_all_tags {
             return TagWriteOutcome::Unchanged;
         }
-        if tags_changed {
+        // `--all-tags` rewrites an unchanged tag, and a prompt for it must name the file it is about.
+        let shown = tags_changed || !(self.config.force || self.config.print_only);
+        if shown {
             track.show(self.tracks_count, headers.max_index_width);
+        }
+        if tags_changed {
             self.stats.tags += 1;
             println!("{}", headers.fix_tags);
             track.tags.show_diff();
+        } else if shown {
+            println!("{}", headers.write_tags);
         }
         let outcome = if self.config.print_only {
             track.not_processed = true;
@@ -544,7 +552,7 @@ impl TrackRenamer {
             track.not_processed = true;
             TagWriteOutcome::Failed
         };
-        if tags_changed {
+        if shown {
             track.print_divider(self.tracks_count, headers.max_index_width);
         }
         outcome
@@ -1254,6 +1262,7 @@ mod test_track_renamer {
         renamer.tracks_count = 1;
         let headers = OutputHeaders {
             fix_tags: "Fix tags:".blue().bold(),
+            write_tags: "Write tags:".blue().bold(),
             rename_file: "Rename file:".cyan().bold(),
             max_index_width: 1,
         };
@@ -1281,6 +1290,7 @@ mod test_track_renamer {
         renamer.tracks_count = 1;
         let headers = OutputHeaders {
             fix_tags: "Fix tags:".blue().bold(),
+            write_tags: "Write tags:".blue().bold(),
             rename_file: "Rename file:".cyan().bold(),
             max_index_width: 1,
         };
