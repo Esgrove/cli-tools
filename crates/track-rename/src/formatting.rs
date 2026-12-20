@@ -79,8 +79,8 @@ static REGEX_COMMON_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"\)\s*\){2,}", ")"),
         // Transforms underscore-wrapped text into single-quoted text
         (r"\s_(.*?)_\s", " '$1' "),
-        // Remove asterisks after a word boundary
-        (r"\s\*+\b", ""),
+        // Remove asterisks at the start of a word, keeping the space before them
+        (r"\s\*+\b", " "),
         // Collapse whitespace runs and other whitespace characters into a single space.
         // A single plain space already is one, so matching it would only rebuild the text unchanged.
         (r"\s{2,}|[^\S ]", " "),

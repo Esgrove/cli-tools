@@ -375,6 +375,12 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Black Mercedes (Clean)-Mm Intro",
         correct_title: "Black Mercedes (Clean) (Mm Intro)",
     },
+    FormattingTestData {
+        artist: "Justin Timberlake & *NSYNC",
+        correct_artist: "Justin Timberlake & NSYNC",
+        title: "Song",
+        correct_title: "Song",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
