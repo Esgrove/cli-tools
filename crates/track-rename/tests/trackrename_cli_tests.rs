@@ -520,17 +520,27 @@ fn successful_conversion_replaces_the_mp3_with_the_aif_file() {
     write_unreadable_mp3(&tree, "Music/broken.mp3");
     let indexed = ["Music", "Music/broken.mp3"].map(|relative| tree.join(relative));
     let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    // The script runs `cp`, so the inherited path follows the tool directory that holds the fake ffmpeg.
+    let path = std::env::join_paths(
+        std::iter::once(tools.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .expect("the search path should join");
 
     let output = run_trackrename_with(
         home.path(),
         &["--force", "--convert", "--rename"],
         &tree.join("Music"),
         tree.path(),
-        &[("PATH", tools.as_os_str())],
+        &[("PATH", path.as_os_str())],
     );
 
     assert_success(&output);
-    assert!(stdout(&output).contains("Conversion successful"), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("Conversion successful"),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
     assert_eq!(tree.files(), vec!["Music/Basic Tags - Song (16-44).aif".to_string()]);
     assert_eq!(
         index.indexed_paths(),
