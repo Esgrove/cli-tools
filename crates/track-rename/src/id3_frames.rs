@@ -433,3 +433,263 @@ fn first_four(bytes: &[u8]) -> Option<[u8; SIZE_BYTES]> {
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+#[cfg(test)]
+mod test_walk_tag {
+    use super::*;
+
+    use lofty::prelude::Accessor;
+
+    /// Encode a tag size as four syncsafe bytes.
+    fn syncsafe(size: usize) -> [u8; 4] {
+        let size = u32::try_from(size).unwrap();
+        [3, 2, 1, 0].map(|group| ((size >> (group * 7)) & 0x7f) as u8)
+    }
+
+    /// Build a tag of the given version and header flags around the body.
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![b'I', b'D', b'3', version, 0, flags];
+        bytes.extend(syncsafe(body.len()));
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Build an `ID3v2.3` frame with a big-endian size and the given flag bytes.
+    fn frame_v3(id: [u8; 4], flags: [u8; 2], body: &[u8]) -> Vec<u8> {
+        let mut bytes = id.to_vec();
+        bytes.extend(u32::try_from(body.len()).unwrap().to_be_bytes());
+        bytes.extend(flags);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Build an `ID3v2.4` frame with a syncsafe size and no flags.
+    fn frame_v4(id: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = id.to_vec();
+        bytes.extend(syncsafe(body.len()));
+        bytes.extend([0, 0]);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Build an `ID3v2.2` frame with a three-character id and a three-byte size.
+    fn frame_v2(id: [u8; 3], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let mut bytes = id.to_vec();
+        bytes.extend(size.get(1..).unwrap());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Body of a Latin-1 text frame.
+    fn text(value: &str) -> Vec<u8> {
+        let mut body = vec![0];
+        body.extend_from_slice(value.as_bytes());
+        body
+    }
+
+    /// Read a tag from MP3 bytes, expecting the walk to succeed and find a tag.
+    fn read(bytes: &[u8]) -> FrameTag {
+        read_id3v2_from_bytes(bytes, true).unwrap().unwrap()
+    }
+
+    /// Return the message of the walk error for MP3 bytes.
+    fn error(bytes: &[u8]) -> String {
+        read_id3v2_from_bytes(bytes, true).err().unwrap().to_string()
+    }
+
+    /// Wrap a tag in an AIFF file with a leading common chunk of the given length.
+    fn aiff(tag_bytes: &[u8], leading_chunk_length: usize) -> Vec<u8> {
+        let mut chunks = b"COMM".to_vec();
+        chunks.extend(u32::try_from(leading_chunk_length).unwrap().to_be_bytes());
+        chunks.extend(vec![0; leading_chunk_length + leading_chunk_length % 2]);
+        chunks.extend(b"ID3 ");
+        chunks.extend(u32::try_from(tag_bytes.len()).unwrap().to_be_bytes());
+        chunks.extend_from_slice(tag_bytes);
+        let mut bytes = b"FORM".to_vec();
+        bytes.extend(u32::try_from(chunks.len() + 4).unwrap().to_be_bytes());
+        bytes.extend(b"AIFF");
+        bytes.extend(chunks);
+        bytes
+    }
+
+    #[test]
+    fn reads_text_frames_of_every_version() {
+        let version_3 = tag(3, 0, &frame_v3(*b"TIT2", [0, 0], &text("Three")));
+        let version_4 = tag(4, 0, &frame_v4(*b"TIT2", &text("Four")));
+        let version_2 = tag(2, 0, &frame_v2(*b"TT2", &text("Two")));
+
+        assert_eq!(read(&version_3).tag.title().as_deref(), Some("Three"));
+        assert_eq!(read(&version_4).tag.title().as_deref(), Some("Four"));
+        assert_eq!(read(&version_2).tag.title().as_deref(), Some("Two"));
+    }
+
+    #[test]
+    fn stops_at_padding_after_the_frames() {
+        let mut body = frame_v3(*b"TPE1", [0, 0], &text("Artist"));
+        body.extend([0; 32]);
+
+        let read = read(&tag(3, 0, &body));
+
+        assert_eq!(read.tag.artist().as_deref(), Some("Artist"));
+        assert_eq!(read.unreadable, Vec::new());
+    }
+
+    #[test]
+    fn bytes_without_a_tag_header_have_no_tag() {
+        assert!(
+            read_id3v2_from_bytes(b"\xff\xfb\x90\x00 audio frames", true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_id3v2_from_bytes(b"ID3", true).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_unsupported_versions_and_invalid_sizes() {
+        assert_eq!(error(&tag(5, 0, &[])), "Unsupported ID3 version");
+        assert_eq!(error(b"ID3\x03\x00\x00\x00\x00\x00\x80"), "Invalid syncsafe size");
+        assert_eq!(
+            error(b"ID3\x03\x00\x00\x00\x00\x01\x00rest"),
+            "Oversized or truncated ID3 tag"
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_frames_and_frame_headers() {
+        let mut too_long = frame_v3(*b"TIT2", [0, 0], &text("Song"));
+        too_long.truncate(too_long.len() - 2);
+        let short_header = b"TIT2\x00\x00".to_vec();
+        let invalid_v4_size = b"TIT2\x00\x00\x00\x80\x00\x00".to_vec();
+        let short_v2_header = b"TT2\x00".to_vec();
+
+        assert_eq!(error(&tag(3, 0, &too_long)), "Truncated ID3 frame");
+        assert_eq!(error(&tag(3, 0, &short_header)), "Truncated ID3 frame header");
+        assert_eq!(error(&tag(4, 0, &invalid_v4_size)), "Invalid syncsafe size");
+        assert_eq!(error(&tag(2, 0, &short_v2_header)), "Truncated ID3 frame header");
+    }
+
+    #[test]
+    fn skips_the_extended_header_of_versions_3_and_4() {
+        let mut version_3 = vec![0, 0, 0, 6, 0, 0, 0, 0, 0, 0];
+        version_3.extend(frame_v3(*b"TIT2", [0, 0], &text("Three")));
+        let mut version_4 = vec![0, 0, 0, 6, 1, 0];
+        version_4.extend(frame_v4(*b"TIT2", &text("Four")));
+
+        assert_eq!(
+            read(&tag(3, EXTENDED_HEADER_FLAG, &version_3)).tag.title().as_deref(),
+            Some("Three")
+        );
+        assert_eq!(
+            read(&tag(4, EXTENDED_HEADER_FLAG, &version_4)).tag.title().as_deref(),
+            Some("Four")
+        );
+    }
+
+    #[test]
+    fn rejects_a_truncated_extended_header() {
+        assert_eq!(
+            error(&tag(3, EXTENDED_HEADER_FLAG, &[0, 0])),
+            "Truncated extended ID3 header"
+        );
+        assert_eq!(
+            error(&tag(3, EXTENDED_HEADER_FLAG, &[0, 0, 0, 40, 1])),
+            "Truncated extended ID3 header"
+        );
+    }
+
+    #[test]
+    fn undoes_tag_wide_unsynchronisation_before_version_4() {
+        let frame = frame_v3(*b"TIT2", [0, 0], &[0, b'A', 0xff, b'B']);
+        let mut unsynchronised = Vec::new();
+        for byte in frame {
+            unsynchronised.push(byte);
+            if byte == 0xff {
+                unsynchronised.push(0);
+            }
+        }
+
+        let read = read(&tag(3, UNSYNCHRONISATION_FLAG, &unsynchronised));
+
+        assert_eq!(read.tag.title().as_deref(), Some("A\u{ff}B"));
+    }
+
+    #[test]
+    fn keeps_a_frame_with_an_invalid_encoding_undecoded() {
+        let mut body = frame_v3(*b"COMM", [0, 0], b"\x09eng\x00bad");
+        body.extend(frame_v3(*b"TIT2", [0, 0], &text("Song")));
+
+        let read = read(&tag(3, 0, &body));
+
+        assert_eq!(read.tag.title().as_deref(), Some("Song"));
+        let unreadable = read.unreadable.first().unwrap();
+        assert_eq!(unreadable.id, "COMM");
+        assert_eq!(unreadable.outcome, FrameOutcome::KeptUndecoded);
+        assert_eq!(unreadable.repair(), None);
+        assert!(
+            read.tag
+                .into_iter()
+                .any(|frame| frame.id_str() == "COMM" && matches!(frame, Frame::Binary(_)))
+        );
+    }
+
+    #[test]
+    fn leaves_out_a_rejected_frame_with_a_transformed_body() {
+        let body = frame_v3(*b"COMM", [0, 0x80], b"\x09eng\x00bad");
+
+        let read = read(&tag(3, 0, &body));
+
+        let unreadable = read.unreadable.first().unwrap();
+        assert_eq!(unreadable.outcome, FrameOutcome::LeftOut);
+        assert!(read.tag.is_empty());
+    }
+
+    #[test]
+    fn leaves_out_a_rejected_version_2_frame() {
+        let body = frame_v2(*b"COM", b"\x09eng\x00bad");
+
+        let read = read(&tag(2, 0, &body));
+
+        let unreadable = read.unreadable.first().unwrap();
+        assert_eq!(unreadable.id, "COM");
+        assert_eq!(unreadable.outcome, FrameOutcome::LeftOut);
+    }
+
+    #[test]
+    fn finds_the_tag_chunk_of_an_aiff_file_after_an_odd_sized_chunk() {
+        let tag_bytes = tag(3, 0, &frame_v3(*b"TIT2", [0, 0], &text("Aiff")));
+
+        let read = read_id3v2_from_bytes(&aiff(&tag_bytes, 17), false).unwrap().unwrap();
+
+        assert_eq!(read.tag.title().as_deref(), Some("Aiff"));
+    }
+
+    #[test]
+    fn aiff_file_without_a_tag_chunk_has_no_tag() {
+        let mut bytes = b"FORM\x00\x00\x00\x10AIFFCOMM\x00\x00\x00\x02\x00\x00".to_vec();
+        assert!(read_id3v2_from_bytes(&bytes, false).unwrap().is_none());
+
+        bytes.extend(b"SSND\x00\x00\x10\x00truncated");
+        assert!(read_id3v2_from_bytes(&bytes, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_files_that_are_not_aiff_or_wav() {
+        let error = read_id3v2_from_bytes(b"RIFF\x00\x00\x00\x00AVI LIST", false)
+            .err()
+            .unwrap();
+
+        assert_eq!(error.to_string(), "Not an AIFF or WAV file");
+    }
+
+    #[test]
+    fn reads_a_tag_from_a_file_on_disk() {
+        let tree = cli_tools_common::test_support::TempTree::new();
+        let path = tree.file_with("tagged.mp3", tag(3, 0, &frame_v3(*b"TIT2", [0, 0], &text("Disk"))));
+
+        let read = read_id3v2(&path, true).unwrap().unwrap();
+
+        assert_eq!(read.tag.title().as_deref(), Some("Disk"));
+        assert!(read_id3v2(&tree.join("missing.mp3"), true).is_err());
+    }
+}

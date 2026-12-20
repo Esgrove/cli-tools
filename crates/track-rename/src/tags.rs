@@ -1090,3 +1090,150 @@ mod test_set_formatted_fields {
         assert_eq!(tags.genre().as_deref(), Some("Techno"));
     }
 }
+
+#[cfg(test)]
+mod test_frame_content {
+    use super::*;
+
+    use lofty::TextEncoding;
+    use lofty::id3::v2::{
+        AttachedPictureFrame, BinaryFrame, CommentFrame, ExtendedTextFrame, ExtendedUrlFrame, KeyValueFrame,
+        PopularimeterFrame, PrivateFrame, TextInformationFrame, TimestampFrame, UniqueFileIdentifierFrame,
+        UnsynchronizedTextFrame, UrlLinkFrame,
+    };
+    use lofty::picture::{MimeType, PictureType};
+    use lofty::tag::items::{Lang, Timestamp};
+
+    /// English language code of the comment and lyrics frames.
+    const ENGLISH: Lang = *b"eng";
+
+    /// A small JPEG cover picture.
+    fn cover() -> Picture {
+        Picture::unchecked(vec![0xff, 0xd8, 0xff, 0xe0])
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Jpeg)
+            .build()
+    }
+
+    #[test]
+    fn formats_text_frames_with_their_descriptions() {
+        let text = Frame::Text(TextInformationFrame::new(
+            FrameId::new("TIT2").unwrap(),
+            TextEncoding::UTF8,
+            "Song",
+        ));
+        let user_text = Frame::UserText(ExtendedTextFrame::new(TextEncoding::UTF8, "SERATO_PLAYCOUNT", "3"));
+        let comment = Frame::Comment(CommentFrame::new(TextEncoding::UTF8, ENGLISH, "Note", "Great"));
+        let lyrics = Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+            TextEncoding::UTF8,
+            ENGLISH,
+            "Verse",
+            "La la",
+        ));
+
+        assert_eq!(frame_content(&text), "Song");
+        assert_eq!(frame_content(&user_text), "SERATO_PLAYCOUNT: 3");
+        assert_eq!(frame_content(&comment), "Note: Great");
+        assert_eq!(frame_content(&lyrics), "Verse: La la");
+    }
+
+    #[test]
+    fn formats_url_frames() {
+        let url = Frame::Url(UrlLinkFrame::new(FrameId::new("WOAR").unwrap(), "https://example.com"));
+        let user_url = Frame::UserUrl(ExtendedUrlFrame::new(
+            TextEncoding::UTF8,
+            "Shop",
+            "https://shop.example",
+        ));
+
+        assert_eq!(frame_content(&url), "https://example.com");
+        assert_eq!(frame_content(&user_url), "Shop: https://shop.example");
+    }
+
+    #[test]
+    fn formats_picture_and_rating_frames() {
+        let picture = Frame::Picture(AttachedPictureFrame::new(TextEncoding::UTF8, cover()));
+        let rating = Frame::Popularimeter(PopularimeterFrame::new("dj@example.com", 196, 12));
+
+        assert_eq!(frame_content(&picture), "CoverFront image/jpeg (4 bytes)");
+        assert_eq!(frame_content(&rating), "dj@example.com rating 196 count 12");
+    }
+
+    #[test]
+    fn formats_identifier_and_private_frames_by_owner_and_size() {
+        let identifier = Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new("owner", vec![1, 2, 3]));
+        let private = Frame::Private(PrivateFrame::new("Serato", vec![0; 5]));
+
+        assert_eq!(frame_content(&identifier), "owner (3 bytes)");
+        assert_eq!(frame_content(&private), "Serato (5 bytes)");
+    }
+
+    #[test]
+    fn formats_timestamp_and_key_value_frames() {
+        let timestamp = Frame::Timestamp(TimestampFrame::new(
+            FrameId::new("TDRC").unwrap(),
+            TextEncoding::UTF8,
+            "2024-05-01".parse::<Timestamp>().unwrap(),
+        ));
+        let pairs = vec![
+            (Cow::Borrowed("Producer"), Cow::Borrowed("Someone")),
+            (Cow::Borrowed("Mixer"), Cow::Borrowed("Another")),
+        ];
+        let key_value = Frame::KeyValue(KeyValueFrame::new(
+            FrameId::new("TIPL").unwrap(),
+            TextEncoding::UTF8,
+            pairs,
+        ));
+
+        assert_eq!(frame_content(&timestamp), "2024-05-01");
+        assert_eq!(frame_content(&key_value), "Producer=Someone, Mixer=Another");
+    }
+
+    #[test]
+    fn formats_binary_frames_by_size() {
+        let binary = Frame::Binary(BinaryFrame::new(FrameId::new("MCDI").unwrap(), vec![0; 7]));
+        let malformed_object = Frame::Binary(BinaryFrame::new(FrameId::new(GEOB_FRAME_ID).unwrap(), Vec::new()));
+
+        assert_eq!(frame_content(&binary), "7 bytes");
+        assert_eq!(frame_content(&malformed_object), "0 bytes");
+    }
+
+    #[test]
+    fn labels_fourcc_and_freeform_atoms() {
+        let fourcc = AtomIdent::Fourcc(*b"\xa9nam");
+        let freeform = AtomIdent::Freeform {
+            mean: Cow::Borrowed("com.apple.iTunes"),
+            name: Cow::Borrowed("SERATO"),
+        };
+
+        assert_eq!(atom_ident_label(&fourcc), "©nam");
+        assert_eq!(atom_ident_label(&freeform), "----:com.apple.iTunes:SERATO");
+    }
+
+    #[test]
+    fn formats_every_atom_data_kind() {
+        assert_eq!(atom_data_content(&AtomData::UTF8(String::from("Song"))), "Song");
+        assert_eq!(atom_data_content(&AtomData::UTF16(String::from("Wide"))), "Wide");
+        assert_eq!(
+            atom_data_content(&AtomData::Picture(cover())),
+            "CoverFront image/jpeg (4 bytes)"
+        );
+        assert_eq!(atom_data_content(&AtomData::SignedInteger(-3)), "-3");
+        assert_eq!(atom_data_content(&AtomData::UnsignedInteger(7)), "7");
+        assert_eq!(atom_data_content(&AtomData::Bool(true)), "true");
+        assert_eq!(
+            atom_data_content(&AtomData::Unknown {
+                code: lofty::mp4::DataType::Other(99),
+                data: vec![0; 9]
+            }),
+            "9 bytes"
+        );
+    }
+
+    #[test]
+    fn picture_without_mime_type_has_an_empty_mime_field() {
+        let picture = Picture::unchecked(vec![1, 2]).pic_type(PictureType::Other).build();
+
+        assert_eq!(picture_content(&picture), "Other  (2 bytes)");
+    }
+}
