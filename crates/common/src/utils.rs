@@ -17,6 +17,9 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use walkdir::WalkDir;
 
+/// Longest file name in UTF-8 bytes that APFS and ext4 accept, which also fits the 255 UTF-16 units of NTFS.
+const MAXIMUM_FILE_NAME_BYTES: usize = 255;
+
 /// Characters Windows does not allow in the name of a file or directory, besides the path separators.
 const WINDOWS_FORBIDDEN_NAME_CHARACTERS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
@@ -271,7 +274,8 @@ where
 
 /// Return why `name` cannot be the name of one new file or directory, or `None` when it can.
 ///
-/// Every platform refuses an empty name, "." and "..", a path separator, and a NUL character.
+/// Every platform refuses an empty name, "." and "..", a path separator, a NUL character,
+/// and a name longer than [`MAXIMUM_FILE_NAME_BYTES`] bytes of UTF-8.
 /// On Windows the rules of [`windows_file_name_problem`] apply as well.
 /// The result completes a sentence that starts with the name, such as "contains a path separator".
 #[must_use]
@@ -284,6 +288,9 @@ pub fn file_name_problem(name: &str) -> Option<&'static str> {
     }
     if name.contains(['/', '\\', '\0']) {
         return Some("contains a path separator");
+    }
+    if name.len() > MAXIMUM_FILE_NAME_BYTES {
+        return Some("is longer than 255 bytes");
     }
     if cfg!(windows) {
         return windows_file_name_problem(name);
@@ -1548,6 +1555,28 @@ mod test_file_name_problems {
             assert_eq!(file_name_problem(name), None, "{name}");
             assert_eq!(windows_file_name_problem(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn accepts_a_name_of_255_bytes() {
+        let name = "a".repeat(MAXIMUM_FILE_NAME_BYTES);
+        assert_eq!(file_name_problem(&name), None);
+    }
+
+    #[test]
+    fn refuses_a_name_longer_than_255_bytes() {
+        let name = "a".repeat(MAXIMUM_FILE_NAME_BYTES + 1);
+        assert_eq!(file_name_problem(&name), Some("is longer than 255 bytes"));
+    }
+
+    #[test]
+    fn counts_the_utf8_bytes_of_a_multibyte_name() {
+        // 128 characters of two bytes each are 256 bytes.
+        let too_long = "ä".repeat(128);
+        let fits = "ä".repeat(127);
+        assert_eq!(too_long.chars().count(), 128);
+        assert_eq!(file_name_problem(&too_long), Some("is longer than 255 bytes"));
+        assert_eq!(file_name_problem(&fits), None);
     }
 
     #[test]
