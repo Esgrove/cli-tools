@@ -1,8 +1,8 @@
 //! Fixture-based tag reading and writing integration tests.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use cli_tools_common::test_support::TempTree;
 use track_rename::tags::{FileTags, tag_lines, write_tags};
 use track_rename::track::Track;
 
@@ -20,19 +20,18 @@ fn fixture_path(case: &FixtureCase) -> PathBuf {
         .join(format!("{}.{}", case.base_name, case.extension))
 }
 
-/// Copy the fixture file to a unique temporary file and return its path.
-fn make_temp_fixture_copy(case: &FixtureCase) -> PathBuf {
+/// Copy the fixture file into a new temporary tree and return the tree with the path of the copy.
+///
+/// The copy is removed when the tree is dropped, also when an assertion fails.
+fn make_temp_fixture_copy(case: &FixtureCase) -> (TempTree, PathBuf) {
     let source = fixture_path(case);
-    let unique_suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("System clock should be after UNIX_EPOCH")
-        .as_nanos();
-    let temp_path = std::env::temp_dir().join(format!(
-        "track_rename_test_{}_{}_{}.{}",
-        case.fixture_directory, case.extension, unique_suffix, case.extension
+    let tree = TempTree::new();
+    let temp_path = tree.join(&format!(
+        "{}_{}.{}",
+        case.fixture_directory, case.base_name, case.extension
     ));
     std::fs::copy(&source, &temp_path).expect("Failed to copy fixture");
-    temp_path
+    (tree, temp_path)
 }
 
 /// Count GEOB and APIC frames for ID3-backed tags.
@@ -55,7 +54,7 @@ fn assert_tags_match_fixture(
     let source = fixture_path(case);
     assert!(source.exists(), "Test fixture not found: {}", source.display());
 
-    let temp_path = make_temp_fixture_copy(case);
+    let (_tree, temp_path) = make_temp_fixture_copy(case);
     let track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
     let tag = track.read_tags(false).expect("Failed to read fixture tags");
 
@@ -71,7 +70,6 @@ fn assert_tags_match_fixture(
 
     drop(tag);
     drop(track);
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp fixture file");
 }
 
 /// Write new tags to a temporary copy of the fixture and verify they are read back unchanged,
@@ -80,7 +78,7 @@ fn assert_roundtrip_for_fixture(case: &FixtureCase) {
     let source = fixture_path(case);
     assert!(source.exists(), "Test fixture not found: {}", source.display());
 
-    let temp_path = make_temp_fixture_copy(case);
+    let (_tree, temp_path) = make_temp_fixture_copy(case);
     let mut track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
     let mut file_tags = track.read_tags(false).expect("Failed to read fixture tags");
     let binary_frame_count = count_binary_frames(&file_tags);
@@ -135,7 +133,6 @@ fn assert_roundtrip_for_fixture(case: &FixtureCase) {
     drop(reread_track);
     drop(file_tags);
     drop(track);
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp fixture file");
 }
 
 #[test]
@@ -361,7 +358,7 @@ fn test_m4a_write_keeps_other_atoms() {
         base_name: "Extended Tags - Song - 16-44",
         extension: "m4a",
     };
-    let temp_path = make_temp_fixture_copy(&case);
+    let (_tree, temp_path) = make_temp_fixture_copy(&case);
     let mut track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
     let mut file_tags = track.read_tags(false).expect("Failed to read fixture tags");
     let other_lines = |tags: &FileTags| {
@@ -385,5 +382,4 @@ fn test_m4a_write_keeps_other_atoms() {
     assert_eq!(reread.title().as_deref(), Some("New Title"));
     assert_eq!(reread.version_label(), "MP4/iTunes");
     assert_eq!(other_lines(&reread), original);
-    std::fs::remove_file(&temp_path).expect("Failed to remove temp fixture file");
 }

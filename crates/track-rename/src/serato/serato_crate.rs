@@ -468,6 +468,7 @@ mod test_encoding {
 )]
 mod test_crate_data {
     use super::*;
+    use cli_tools_common::test_support::TempTree;
 
     #[test]
     fn read_tag_basic() {
@@ -631,7 +632,8 @@ mod test_crate_data {
         data.extend(make_tag(*b"otrk", &ptrk));
 
         // Write to a temp file and parse.
-        let crate_path = std::env::temp_dir().join("TEST%%SUB.crate");
+        let tree = TempTree::new();
+        let crate_path = tree.join("TEST%%SUB.crate");
         fs::write(&crate_path, &data).expect("Should write temp crate");
 
         let parsed = SeratoCrate::from_file(&crate_path).expect("Should parse temp crate");
@@ -640,8 +642,6 @@ mod test_crate_data {
         assert_eq!(parsed.columns.len(), 1);
         assert_eq!(parsed.columns[0], ("song".to_string(), "250".to_string()));
         assert_eq!(parsed.track_count(), 1);
-
-        let _ = fs::remove_file(&crate_path);
     }
 
     #[test]
@@ -679,14 +679,13 @@ mod test_crate_data {
 
     #[test]
     fn list_crates_returns_only_sorted_crate_files() {
-        let directory = std::env::temp_dir().join(format!("track-rename-list-crates-{}", std::process::id()));
-        fs::create_dir_all(&directory).expect("Should create temp directory");
+        let tree = TempTree::new();
+        let directory = tree.path().to_path_buf();
         for filename in ["B.crate", "A.crate", "notes.txt", "crate"] {
             fs::write(directory.join(filename), b"").expect("Should write temp file");
         }
 
         let crates = list_crates(&directory).expect("Should list crates");
-        let _ = fs::remove_dir_all(&directory);
 
         assert_eq!(crates, vec![directory.join("A.crate"), directory.join("B.crate")]);
     }
@@ -807,6 +806,7 @@ mod test_create_crate {
 )]
 mod test_write_crate {
     use super::*;
+    use cli_tools_common::test_support::TempTree;
 
     #[test]
     fn to_bytes_roundtrip() {
@@ -820,7 +820,8 @@ mod test_write_crate {
         let bytes = original.to_bytes();
 
         // Write to a temp file and read back.
-        let crate_path = std::env::temp_dir().join("Roundtrip.crate");
+        let tree = TempTree::new();
+        let crate_path = tree.join("Roundtrip.crate");
         fs::write(&crate_path, &bytes).expect("Failed to write temp crate file");
 
         let parsed = SeratoCrate::from_file(&crate_path).expect("Failed to parse roundtrip crate");
@@ -832,8 +833,6 @@ mod test_write_crate {
         for (original_path, parsed_path) in original.tracks.iter().zip(parsed.tracks.iter()) {
             assert_eq!(*parsed_path, *original_path);
         }
-
-        let _ = fs::remove_file(&crate_path);
     }
 
     #[test]
@@ -841,15 +840,14 @@ mod test_write_crate {
         let mut serato_crate = SeratoCrate::new("WriteTest");
         serato_crate.add_track(PathBuf::from("/Users/test/Music/song.mp3"));
 
-        let crate_path = std::env::temp_dir().join("WriteTest.crate");
+        let tree = TempTree::new();
+        let crate_path = tree.join("WriteTest.crate");
         serato_crate.write_to_file(&crate_path).expect("Failed to write crate");
 
         assert!(crate_path.exists());
         let parsed = SeratoCrate::from_file(&crate_path).expect("Failed to parse written crate");
         assert_eq!(parsed.version, DEFAULT_VERSION);
         assert_eq!(parsed.track_count(), 1);
-
-        let _ = fs::remove_file(&crate_path);
     }
 
     #[test]
@@ -857,22 +855,22 @@ mod test_write_crate {
         let mut serato_crate = SeratoCrate::new("DirWriteTest");
         serato_crate.add_track(PathBuf::from("/Users/test/Music/song.mp3"));
 
-        let directory = std::env::temp_dir();
+        let tree = TempTree::new();
+        let directory = tree.path().to_path_buf();
         let result_path = serato_crate
             .write_to_directory(&directory)
             .expect("Failed to write crate to directory");
 
         assert_eq!(result_path, directory.join("DirWriteTest.crate"));
         assert!(result_path.exists());
-
-        let _ = fs::remove_file(&result_path);
     }
 
     #[test]
     fn write_empty_crate() {
         let serato_crate = SeratoCrate::new("Empty");
 
-        let crate_path = std::env::temp_dir().join("Empty.crate");
+        let tree = TempTree::new();
+        let crate_path = tree.join("Empty.crate");
         serato_crate
             .write_to_file(&crate_path)
             .expect("Failed to write empty crate");
@@ -881,8 +879,6 @@ mod test_write_crate {
         assert_eq!(parsed.version, DEFAULT_VERSION);
         assert_eq!(parsed.columns.len(), DEFAULT_COLUMNS.len());
         assert_eq!(parsed.track_count(), 0);
-
-        let _ = fs::remove_file(&crate_path);
     }
 
     #[test]

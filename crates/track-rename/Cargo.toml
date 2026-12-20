@@ -40,7 +40,6 @@ cli = [
     "dep:clap_complete",
     "dep:cli-tools-version",
     "dep:filefind-common",
-    "dep:rand",
 ]
 
 [dependencies]
@@ -69,7 +68,6 @@ walkdir = { workspace = true }
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }
 filefind-common = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }

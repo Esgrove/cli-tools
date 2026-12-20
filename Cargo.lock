@@ -967,7 +967,6 @@ dependencies = [
  "itertools 0.16.0",
  "lofty",
  "proptest",
- "rand 0.10.5",
  "rayon",
  "redb",
  "regex",

@@ -932,15 +932,13 @@ mod test_track_renamer {
     use super::*;
     use track_rename::utils::is_not_hidden;
 
-    use std::env;
     use std::fs::File;
     use std::fs::copy;
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::LazyLock;
 
-    use rand::RngExt;
-    use rand::distr::Alphanumeric;
+    use cli_tools_common::test_support::TempTree;
 
     static NO_TAGS_DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| ["tests", "files", "no_tags"].iter().collect());
     static BASIC_TAGS_DIRECTORY: LazyLock<PathBuf> =
@@ -955,7 +953,6 @@ mod test_track_renamer {
             let file_tags = track.read_tags(true).expect("Tags should be present");
             assert!(file_tags.artist().is_none());
             assert!(file_tags.title().is_none());
-            fs::remove_file(temp_file).expect("Failed to remove temp file");
         });
     }
 
@@ -966,7 +963,6 @@ mod test_track_renamer {
             let file_tags = track.read_tags(true).expect("Tags should be present");
             assert_ne!(file_tags.artist().expect("Artist should be present"), "");
             assert_ne!(file_tags.title().expect("Title should be present"), "");
-            fs::remove_file(temp_file).expect("Failed to remove temp file");
         });
     }
 
@@ -977,7 +973,6 @@ mod test_track_renamer {
             let file_tags = track.read_tags(true).expect("Tags should be present");
             assert_ne!(file_tags.artist().expect("Artist should be present"), "");
             assert_ne!(file_tags.title().expect("Title should be present"), "");
-            fs::remove_file(temp_file).expect("Failed to remove temp file");
         });
     }
 
@@ -1026,7 +1021,7 @@ mod test_track_renamer {
     #[test]
     fn tags_only_does_not_cache_pending_rename() {
         let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
-        let temp_file = temp_test_file(&source).expect("Failed to create temp file path");
+        let (_tree, temp_file) = temp_test_file(&source);
         copy(&source, &temp_file).expect("Failed to copy fixture");
         let mut config = Config::new_for_tests();
         config.tags_only = true;
@@ -1035,15 +1030,12 @@ mod test_track_renamer {
 
         assert!(renamer.tracks.first().is_some_and(|track| track.not_processed));
         assert!(renamer.state.get(&temp_file).expect("Failed to read state").is_none());
-        fs::remove_file(&temp_file).expect("Failed to remove temp fixture");
-        fs::remove_dir(temp_file.parent().expect("Temp fixture should have a parent"))
-            .expect("Failed to remove temp directory");
     }
 
     #[test]
     fn tag_write_refreshes_cached_modified_time() {
         let source = Path::new("tests/files/missing_title/Missing Title - Song - 16-44.mp3");
-        let temp_file = temp_test_file(source).expect("Failed to create temp file path");
+        let (_tree, temp_file) = temp_test_file(source);
         copy(source, &temp_file).expect("Failed to copy fixture");
         let previous_modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         File::options()
@@ -1065,15 +1057,12 @@ mod test_track_renamer {
             utils::get_file_modified_time(&temp_file).expect("Failed to read file time")
         );
         assert!(track.metadata.modified > 1_600_000_000);
-        fs::remove_file(&temp_file).expect("Failed to remove temp fixture");
-        fs::remove_dir(temp_file.parent().expect("Temp fixture should have a parent"))
-            .expect("Failed to remove temp directory");
     }
 
     #[test]
     fn repaired_frames_are_written_when_other_tags_are_unchanged() {
         let source = NO_TAGS_DIRECTORY.join("No Tags - Song - 16-44.mp3");
-        let temp_file = temp_test_file(&source).expect("Failed to create temp file path");
+        let (_tree, temp_file) = temp_test_file(&source);
         let mut body = Vec::new();
         for (id, text) in [(b"TPE1", "No Tags"), (b"TIT2", "Song"), (b"TDRL", "www.example.com")] {
             body.extend_from_slice(id);
@@ -1097,21 +1086,18 @@ mod test_track_renamer {
         let read = FileTags::read_reporting(&track, false).expect("Failed to read repaired tags");
         assert_eq!(read.unreadable, Vec::new());
         assert_eq!(read.tags.title().as_deref(), Some("Song"));
-        fs::remove_file(&temp_file).expect("Failed to remove temp fixture");
-        fs::remove_dir(temp_file.parent().expect("Temp fixture should have a parent"))
-            .expect("Failed to remove temp directory");
     }
 
     #[test]
     fn failed_tag_write_does_not_attempt_rename() {
         let source = Path::new("tests/files/missing_title/Missing Title - Song - 16-44.mp3");
-        let temp_file = temp_test_file(source).expect("Failed to create temp file path");
+        let (_tree, temp_file) = temp_test_file(source);
         copy(source, &temp_file).expect("Failed to copy fixture");
         let mut track = Track::try_from_path(&temp_file).expect("Failed to create track");
         let file_tags = track.read_tags(false).expect("Failed to read tags");
         track.path = temp_file.with_file_name("missing-source.mp3");
 
-        let mut renamer = TrackRenamer::new_with_config(temp_file.clone(), Config::new_for_tests());
+        let mut renamer = TrackRenamer::new_with_config(temp_file, Config::new_for_tests());
         renamer.tracks_count = 1;
         let headers = OutputHeaders {
             fix_tags: "Fix tags:".blue().bold(),
@@ -1133,22 +1119,18 @@ mod test_track_renamer {
 
         assert!(track.not_processed);
         assert_eq!(renamer.stats.to_rename, 0);
-        fs::remove_file(&temp_file).expect("Failed to remove temp fixture");
-        fs::remove_dir(temp_file.parent().expect("Temp fixture should have a parent"))
-            .expect("Failed to remove temp directory");
     }
 
     #[test]
     fn test_zero_size_file_skips_processing() {
-        let temp_file = temp_test_file(Path::new("Dropbox Online - Placeholder.mp3"))
-            .expect("Failed to create zero-size temp file path");
+        let (_tree, temp_file) = temp_test_file(Path::new("Dropbox Online - Placeholder.mp3"));
         File::create(&temp_file).expect("Failed to create zero-size temp file");
 
         let mut config = Config::new_for_tests();
         config.convert_failed = true;
         config.log_failures = true;
 
-        let mut renamer = TrackRenamer::new_with_config(temp_file.clone(), config);
+        let mut renamer = TrackRenamer::new_with_config(temp_file, config);
         renamer.run().expect("Zero-size file should be skipped without failing");
 
         assert_eq!(renamer.stats.failed, 0, "Zero-size file should not count as failed");
@@ -1162,11 +1144,6 @@ mod test_track_renamer {
             "Zero-size file should not be marked processed"
         );
         assert!(renamer.state.is_empty().expect("Failed to check state"));
-
-        fs::remove_file(&temp_file).expect("Failed to remove zero-size temp file");
-        if let Some(parent) = temp_file.parent() {
-            fs::remove_dir(parent).expect("Failed to remove zero-size temp directory");
-        }
     }
 
     #[test]
@@ -1177,7 +1154,7 @@ mod test_track_renamer {
         probe.format_tags(&file_tags);
         let formatted_name = probe.formatted_filename();
 
-        let temp_file = temp_test_file(&source).expect("Failed to create temp file path");
+        let (_tree, temp_file) = temp_test_file(&source);
         let root = temp_file
             .parent()
             .expect("Temp file should have a parent")
@@ -1196,7 +1173,7 @@ mod test_track_renamer {
         let mut config = Config::new_for_tests();
         config.print_only = true;
         config.silent = true;
-        let mut renamer = TrackRenamer::new_with_config(root.clone(), config);
+        let mut renamer = TrackRenamer::new_with_config(root, config);
         renamer.gather_files().expect("Failed to gather files");
 
         let unprocessed = renamer
@@ -1219,8 +1196,6 @@ mod test_track_renamer {
             Some(2),
             "Processed and unprocessed tracks with the same name should be detected as duplicates"
         );
-
-        fs::remove_dir_all(&root).expect("Failed to remove temp directory");
     }
 
     /// Generic test function that takes a function or closure with one `PathBuf` as input argument.
@@ -1230,36 +1205,30 @@ mod test_track_renamer {
             let entry = entry.expect("Failed to read entry");
             let path = entry.path();
             if path.is_file() && is_not_hidden(&path) {
-                let temp_file = temp_test_file(&path).expect("Failed to create temp file path");
+                let (tree, temp_file) = temp_test_file(&path);
                 copy(&path, &temp_file).expect("Failed to copy test file");
                 assert!(temp_file.exists());
                 test_func(temp_file);
+                drop(tree);
             }
         }
     }
 
-    /// Create a new temporary file with an added random string in the name
-    fn temp_test_file(path: &Path) -> Option<PathBuf> {
-        let file_stem = path.file_stem()?.to_owned();
-        let extension = path.extension()?.to_owned();
-        let random_string: String = rand::rng()
-            .sample_iter(&Alphanumeric)
-            .take(10)
-            .map(char::from)
-            .collect();
-
-        let temp_directory_name = format!("track-rename-{random_string}");
-        let temp_directory_path = env::temp_dir().join(temp_directory_name);
-        fs::create_dir_all(&temp_directory_path).expect("Failed to create temp subdirectory");
-
-        let test_file_name = format!(
-            "{} ({}).{}",
-            file_stem.to_string_lossy(),
-            random_string,
-            extension.to_string_lossy()
-        );
-
-        let temp_file_path = temp_directory_path.join(test_file_name);
-        Some(temp_file_path)
+    /// Return a path for a copy of the given file inside a new temporary tree.
+    ///
+    /// The name gets a "(test)" suffix, so it differs from the formatted name and the renamer has work to do.
+    /// The tree and everything in it are removed when the returned tree is dropped.
+    fn temp_test_file(path: &Path) -> (TempTree, PathBuf) {
+        let file_stem = path
+            .file_stem()
+            .expect("Test file should have a stem")
+            .to_string_lossy();
+        let extension = path
+            .extension()
+            .expect("Test file should have an extension")
+            .to_string_lossy();
+        let tree = TempTree::new();
+        let temp_file = tree.join(&format!("{file_stem} (test).{extension}"));
+        (tree, temp_file)
     }
 }

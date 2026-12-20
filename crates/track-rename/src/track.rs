@@ -466,7 +466,7 @@ impl PartialEq<Track> for &str {
 mod test_track_operations {
     use super::*;
 
-    use std::env;
+    use cli_tools_common::test_support::TempTree;
     use std::fs::{self, File};
     use std::path::PathBuf;
 
@@ -528,7 +528,7 @@ mod test_track_operations {
 
     #[test]
     fn test_track_display() {
-        let directory = env::current_dir().expect("Failed to get current directory");
+        let directory = std::env::current_dir().expect("Failed to get current directory");
         let track = Track::new(directory.join("artist - title.mp3").as_path()).expect("Failed to create track");
         let displayed = format!("{track}");
         assert!(displayed.contains("artist - title.mp3"));
@@ -539,7 +539,7 @@ mod test_track_operations {
 
     #[test]
     fn test_track_display_with_special_characters() {
-        let directory = env::current_dir().expect("Failed to get current directory");
+        let directory = std::env::current_dir().expect("Failed to get current directory");
         let track = Track::new(directory.join("Ääkköset - Test.aif").as_path()).expect("Failed to create track");
         assert_eq!(track.extension, "aif");
         assert_eq!(track.format, FileFormat::Aif);
@@ -672,8 +672,8 @@ mod test_track_operations {
 
     #[test]
     fn zero_size_file_is_detected_and_not_read() {
-        let path = env::temp_dir().join(format!("track-rename-zero-size-{}.mp3", std::process::id()));
-        let _ = fs::remove_file(&path);
+        let tree = TempTree::new();
+        let path = tree.join("zero-size.mp3");
         File::create(&path).expect("Failed to create zero-size temp file");
 
         let track = Track::try_from_path(&path).expect("Failed to create Track for zero-size temp file");
@@ -683,8 +683,6 @@ mod test_track_operations {
             track.read_tags(false).is_none(),
             "Expected zero-size temp file to be skipped"
         );
-
-        fs::remove_file(&path).expect("Failed to remove zero-size temp file");
     }
 
     #[test]

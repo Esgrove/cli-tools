@@ -323,7 +323,7 @@ mod test_string_and_path_helpers {
 mod test_file_operations {
     use super::*;
     use crate::track::Track;
-    use std::fs;
+    use cli_tools_common::test_support::TempTree;
 
     #[test]
     fn collect_tracks_finds_all_supported_fixtures() {
@@ -343,10 +343,8 @@ mod test_file_operations {
 
     #[test]
     fn collect_tracks_on_empty_directory_returns_nothing() {
-        let directory = std::env::temp_dir().join(format!("track-rename-empty-{}", std::process::id()));
-        fs::create_dir_all(&directory).expect("should create temp directory");
-        assert_eq!(collect_tracks(&directory), [] as [Track; 0]);
-        fs::remove_dir(&directory).expect("should remove temp directory");
+        let tree = TempTree::new();
+        assert_eq!(collect_tracks(tree.path()), [] as [Track; 0]);
     }
 
     #[test]
