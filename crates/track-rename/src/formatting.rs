@@ -247,6 +247,10 @@ static RE_IRREGULAR_WHITESPACE: LazyLock<Regex> =
 
 static RE_WWW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^www\.").expect("Failed to compile www regex"));
 
+/// Matches the word "DJ" in any letter case.
+static RE_DJ_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bdj\b").expect("Failed to compile DJ word regex"));
+
 static RE_CHARS_AND_DOTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^([a-z]\.)+([a-z])?$").expect("Failed to compile chars and dots regex"));
 
@@ -426,9 +430,11 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
 
     let is_abbreviation = RE_CHARS_AND_DOTS.is_match(&formatted_title);
     if is_uppercase(&formatted_title) && formatted_title.chars().count() > 10 && !is_abbreviation {
-        formatted_title = titlecase::titlecase(&formatted_title);
-        if is_uppercase(&formatted_artist) && formatted_artist.chars().count() > 8 {
-            formatted_artist = titlecase::titlecase(&formatted_artist);
+        formatted_title = titlecase_name(&formatted_title);
+        // The rules write "feat." in lower case, which does not make an all-caps artist mixed case
+        let artist_without_feat = formatted_artist.replace(FEAT_SEPARATOR, " ");
+        if is_uppercase(&artist_without_feat) && formatted_artist.chars().count() > 8 {
+            formatted_artist = titlecase_name(&formatted_artist);
         }
     } else if is_abbreviation {
         formatted_title = formatted_title.to_uppercase();
@@ -573,6 +579,17 @@ fn strip_dangling_dashes(text: &mut String) {
     if stripped.len() != text.len() {
         *text = stripped.to_string();
     }
+}
+
+/// Title case an all-caps name, keeping "DJ" and the lower case "feat." that the rules write.
+///
+/// The name is lower-cased first, since `titlecase` keeps upper case words as they are in mixed case text,
+/// and the lower case "feat." makes an all-caps artist mixed case.
+fn titlecase_name(text: &str) -> String {
+    let mut titled = titlecase::titlecase(&text.to_lowercase());
+    replace_regex(&mut titled, &RE_DJ_WORD, "DJ");
+    replace_literal(&mut titled, " Feat. ", FEAT_SEPARATOR);
+    titled
 }
 
 /// Return true if uppercasing the text would not change it.

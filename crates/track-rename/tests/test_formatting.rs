@@ -483,6 +483,18 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         title: "Song (Live), Pt. 2",
         correct_title: "Song (Live) (Pt. 2)",
     },
+    FormattingTestData {
+        artist: "DAFT PUNK FEAT. PHARRELL",
+        correct_artist: "Daft Punk feat. Pharrell",
+        title: "GET LUCKY RADIO EDIT",
+        correct_title: "Get Lucky Radio Edit",
+    },
+    FormattingTestData {
+        artist: "Artist",
+        correct_artist: "Artist",
+        title: "DJ DJ DJ DJ DJ",
+        correct_title: "DJ DJ DJ DJ DJ",
+    },
 ];
 
 static NESTED_PARENTHESES_TEST_DATA: &[FormattingTestData] = &[
