@@ -61,6 +61,10 @@ and are left out.
 An MP3 tag must start the file, and an AIFF tag is read from its `ID3 ` chunk.
 When the raw tag cannot be walked, for example because a frame size runs past the end of the tag,
 lofty's whole-file read gets its chance and may still recover the frames before the damage.
+That read can lose the frames after the damage, so it is reported with the file name,
+and trackrename neither writes the tag nor renames the file.
+It counts the file as unreadable in its summary and lists it in the failed files log of `--log`.
+trackprint still prints the frames that were recovered.
 
 Reading only the tag is also much faster than lofty's whole-file read, which scans the audio as well.
 

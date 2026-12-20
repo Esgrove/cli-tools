@@ -714,3 +714,44 @@ fn all_tags_keeps_the_frames_of_a_version_4_tag_with_plain_frame_sizes() {
         );
     }
 }
+
+#[test]
+fn file_whose_id3_tag_cannot_be_walked_is_left_unchanged() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let mut body = Vec::new();
+    for (id, value) in [(b"TPE1", "Artist"), (b"TIT2", "Song")] {
+        body.extend(id);
+        body.extend(
+            u32::try_from(value.len() + 1)
+                .expect("the frame should fit")
+                .to_be_bytes(),
+        );
+        body.extend([0, 0]);
+        body.extend(text_body(value));
+    }
+    // The album frame claims more bytes than the tag holds.
+    body.extend(b"TALB\x00\x00\x10\x00\x00\x00\x00Album");
+    let size = u32::try_from(body.len()).expect("the tag should fit");
+    let mut contents = b"ID3\x03\x00\x00".to_vec();
+    contents.extend([3, 2, 1, 0].map(|group| ((size >> (group * 7)) & 0x7f) as u8));
+    contents.extend(body);
+    contents.extend(
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(UNTAGGED_FIXTURE)).expect("the fixture should be read"),
+    );
+    let path = tree.file_with("Music/unformatted name.mp3", &contents);
+
+    let output = run_trackrename_with(
+        home.path(),
+        &["--force", "--all-tags", "--rename", "--log"],
+        &tree.join("Music"),
+        tree.path(),
+        &[],
+    );
+
+    assert_success(&output);
+    assert_eq!(fs::read(&path).expect("the file should keep its name"), contents);
+    assert!(stderr(&output).contains("unformatted name.mp3"), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Unreadable:  1"), "{}", stdout(&output));
+    assert!(tree.read("track-rename-failed.txt").contains("unformatted name.mp3"));
+}

@@ -16,6 +16,7 @@ pub struct Statistics {
     pub duplicates: usize,
     pub overwritten: usize,
     pub failed: usize,
+    pub unreadable_tags: usize,
     pub converted: usize,
 }
 
@@ -28,6 +29,7 @@ impl Statistics {
             && self.duplicates == 0
             && self.overwritten == 0
             && self.failed == 0
+            && self.unreadable_tags == 0
             && self.converted == 0
     }
 }
@@ -54,6 +56,9 @@ impl fmt::Display for Statistics {
             }
             if self.failed > 0 {
                 writeln!(formatter, "Failed:      {}", self.failed)?;
+            }
+            if self.unreadable_tags > 0 {
+                writeln!(formatter, "Unreadable:  {}", self.unreadable_tags)?;
             }
         }
         Ok(())
@@ -101,6 +106,15 @@ mod test_statistics_no_changes {
     fn failed_means_changes() {
         let stats = Statistics {
             failed: 1,
+            ..Statistics::default()
+        };
+        assert!(!stats.no_changes());
+    }
+
+    #[test]
+    fn unreadable_tags_means_changes() {
+        let stats = Statistics {
+            unreadable_tags: 1,
             ..Statistics::default()
         };
         assert!(!stats.no_changes());
@@ -249,6 +263,7 @@ mod test_statistics_display {
             duplicates: 2,
             overwritten: 1,
             failed: 1,
+            unreadable_tags: 1,
             converted: 1,
         };
         let output = format!("{stats}");
@@ -260,5 +275,6 @@ mod test_statistics_display {
         assert!(output.contains("Overwritten:"), "expected 'Overwritten:' in: {output}");
         assert!(output.contains("Duplicate:"), "expected 'Duplicate:' in: {output}");
         assert!(output.contains("Failed:"), "expected 'Failed:' in: {output}");
+        assert!(output.contains("Unreadable:"), "expected 'Unreadable:' in: {output}");
     }
 }

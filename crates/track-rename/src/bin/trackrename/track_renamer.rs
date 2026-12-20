@@ -52,7 +52,7 @@ pub struct TrackRenamer {
     tracks: Vec<Track>,
     /// Number of gathered tracks.
     tracks_count: usize,
-    /// Paths of the tracks whose tags could not be read, for the failure log.
+    /// Paths of the tracks whose tags could not be read or walked, for the failure log.
     failed_files: Vec<String>,
     /// Indices of the processed tracks by lowercase formatted name, for duplicate detection.
     processed_files: HashMap<String, Vec<usize>>,
@@ -323,6 +323,16 @@ impl TrackRenamer {
         let Some(read) = read else {
             return Ok(());
         };
+        if read.walk_error.is_some() {
+            // lofty's whole-file read may have lost the frames after the damage,
+            // so writing the tag back or renaming from it could lose data.
+            track.not_processed = true;
+            self.stats.unreadable_tags += 1;
+            if self.config.log_failures {
+                self.failed_files.push(utils::path_to_string(&track.path));
+            }
+            return Ok(());
+        }
         let repaired_frames = read.repairs();
         let mut file_tags = read.tags;
 

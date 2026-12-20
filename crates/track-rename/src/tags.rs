@@ -77,6 +77,10 @@ pub struct ReadTags {
     pub tags: FileTags,
     /// The `ID3v2` frames that lofty rejected even on their own.
     pub unreadable: Vec<UnreadableFrame>,
+    /// Why the `ID3v2` frames could not be walked, when the tags come from lofty's whole-file read instead.
+    ///
+    /// That read can lose the frames after the damage, so a tag read this way must not be written back.
+    pub walk_error: Option<String>,
 }
 
 /// The tag of an audio file in the native format of its container.
@@ -190,6 +194,7 @@ impl From<FileTags> for ReadTags {
         Self {
             tags,
             unreadable: Vec::new(),
+            walk_error: None,
         }
     }
 }
@@ -219,13 +224,14 @@ impl FileTags {
 
     /// Read tags without printing anything.
     ///
-    /// Returns `None` when the tags cannot be read or an `ID3v2` frame could not be decoded,
-    /// so the caller can fall back to [`FileTags::read`] for reporting.
+    /// Returns `None` when the tags cannot be read, an `ID3v2` frame could not be decoded,
+    /// or the `ID3v2` frames could not be walked,
+    /// so the caller can fall back to [`FileTags::read_reporting`] for reporting.
     #[must_use]
     pub fn read_quiet(track: &Track) -> Option<Self> {
         read_tags(track)
             .ok()
-            .filter(|read| read.unreadable.is_empty())
+            .filter(|read| read.unreadable.is_empty() && read.walk_error.is_none())
             .map(|read| read.tags)
     }
 
@@ -369,7 +375,19 @@ impl FileTags {
     #[must_use]
     pub fn read_reporting(track: &Track, verbose: bool) -> Option<ReadTags> {
         match read_tags(track) {
-            Ok(read) if read.unreadable.is_empty() => Some(read),
+            Ok(read) if read.unreadable.is_empty() && read.walk_error.is_none() => Some(read),
+            Ok(read) if read.walk_error.is_some() => {
+                let walk_error = read.walk_error.as_deref().unwrap_or_default();
+                eprintln!(
+                    "\n{}",
+                    format!("Failed to walk the ID3 frames of: {track}\n{walk_error}\nThe tag is read as far as possible and not written.")
+                        .yellow()
+                );
+                if verbose {
+                    print_tag_data(&read.tags);
+                }
+                Some(read)
+            }
             Ok(read) => {
                 eprintln!("\n{}", format!("Unreadable ID3 frames in: {track}").yellow());
                 for frame in &read.unreadable {
@@ -480,17 +498,16 @@ fn read_tags(track: &Track) -> anyhow::Result<ReadTags> {
 ///
 /// When the raw frames cannot be walked, for example because a frame size runs past the end of the tag,
 /// lofty's whole-file read gets its chance, which may still recover the frames before the damage.
+/// The walk error is kept with such a read, so the partial tag is never written back.
 fn read_id3_tags(track: &Track) -> anyhow::Result<ReadTags> {
     let mpeg = track.format == FileFormat::Mp3;
     match id3_frames::read_id3v2(&track.path, mpeg) {
         Ok(Some(frames)) => Ok(ReadTags {
             tags: FileTags::Id3(frames.tag),
             unreadable: frames.unreadable,
+            walk_error: None,
         }),
-        Ok(None) => Ok(ReadTags {
-            tags: FileTags::Id3(Id3v2Tag::new()),
-            unreadable: Vec::new(),
-        }),
+        Ok(None) => Ok(ReadTags::from(FileTags::Id3(Id3v2Tag::new()))),
         Err(walk_error) => {
             let mut file = File::open(&track.path)?;
             let tag = if mpeg {
@@ -502,6 +519,7 @@ fn read_id3_tags(track: &Track) -> anyhow::Result<ReadTags> {
             Ok(ReadTags {
                 tags: FileTags::Id3(tag.unwrap_or_default()),
                 unreadable: Vec::new(),
+                walk_error: Some(walk_error.to_string()),
             })
         }
     }
