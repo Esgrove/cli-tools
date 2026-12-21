@@ -523,10 +523,16 @@ so a project's tests can check which tasks its flags enable.
 Setting `runner` in `[settings]` to the command that starts
 that binary lets the generic `xtask` binary hand the run over to it,
 so plain `xtask` works in the project as well.
+`xtask list`, help, `--version`, `clean`, and `completion` stay in the generic binary and never start the runner,
+so listing the tasks does not wait for the runner to compile.
+The listing then shows the tasks as the installed `xtask` reads the task file.
+A `cargo run` runner is built with `cargo build` first,
+and a spinner names the crates being compiled when the build takes longer than a moment.
 
 ## Library layout
 
 - `lib.rs` - The `Runner` builder and the public API
+- `delegation.rs` - Handing a run over to the project runner, and building a `cargo run` runner with progress
 - `clean/` - Build artifact and cache cleaning
   (`config.rs`, `defaults.rs`, `detectors.rs`, `scanner.rs`, `report.rs`, and `executor.rs`)
 - `preset/mod.rs` - Finding the Rust project and merging the built-in Rust and clean tasks into the task file

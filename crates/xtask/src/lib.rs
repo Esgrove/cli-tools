@@ -32,6 +32,7 @@ mod builtin;
 mod cli;
 mod condition;
 mod config;
+mod delegation;
 mod flag_usage;
 mod help;
 mod listing;
@@ -150,13 +151,16 @@ impl Runner {
             .map(|location| TaskFile::load(&location.path))
             .transpose()?;
 
-        if let (Some(location), Some(task_file)) = (&location, &task_file)
-            && self.delegate
-            && !task_file.settings.runner.is_empty()
-            && std::env::var_os(DELEGATED_ENV).is_none()
-            && !skips_delegation(argv)
+        let has_runner = self.delegate
+            && task_file
+                .as_ref()
+                .is_some_and(|task_file| !task_file.settings.runner.is_empty())
+            && std::env::var_os(DELEGATED_ENV).is_none();
+        if has_runner
+            && !delegation::runs_locally(argv)
+            && let (Some(location), Some(task_file)) = (&location, &task_file)
         {
-            return delegate(&task_file.settings.runner, argv, location);
+            return delegation::delegate(&task_file.settings.runner, argv, location);
         }
 
         let project = preset::apply_presets(location, task_file, &current_dir);
@@ -213,7 +217,15 @@ impl Runner {
             );
         };
 
-        let builtins = self.builtins_with_presets(&project);
+        let mut builtins = self.builtins_with_presets(&project);
+        if has_runner {
+            // Only local operations such as `list` get here, and they never run the runner's builtins.
+            for name in project.task_file.tasks.iter().filter_map(|task| task.builtin.as_ref()) {
+                builtins
+                    .entry(name.clone())
+                    .or_insert_with(|| Arc::new(delegation::RunnerBuiltin));
+            }
+        }
         project.task_file.validate(&builtins.keys().cloned().collect())?;
         let user_config = UserConfig::load()?;
         let options = parsed.into_options(&project.task_file, &user_config, runner::current_os())?;
@@ -364,80 +376,6 @@ fn print_named_help(task_file: &TaskFile, names: &[String]) -> Result<()> {
         command.print_help().context("Failed to print the help")?;
     }
     Ok(())
-}
-
-/// Return whether `argv` asks for a local meta-operation (`--help`, `-h`, `--version`, `-V`, or `completion`)
-/// that must never execute an untrusted `[settings].runner` command from `xtask.toml`.
-fn skips_delegation(argv: &[OsString]) -> bool {
-    let mut skip_next = false;
-    for arg in argv.iter().skip(1) {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if text == "--" {
-            return false;
-        }
-        if matches!(
-            text,
-            "-C" | "--config"
-                | "-S"
-                | "--scope"
-                | "-j"
-                | "--jobs"
-                | "-O"
-                | "--output"
-                | "-K"
-                | "--color"
-                | "-T"
-                | "--tail-lines"
-        ) {
-            skip_next = true;
-            continue;
-        }
-        if matches!(text, "-h" | "--help" | "-V" | "--version" | "clean" | "completion") {
-            return true;
-        }
-        if let Some(short_group) = text.strip_prefix('-').filter(|rest| !rest.starts_with('-')) {
-            for character in short_group.chars() {
-                if matches!(character, 'C' | 'S' | 'j' | 'O' | 'K' | 'T') {
-                    // The rest of this short flag group is the option's value.
-                    break;
-                }
-                if matches!(character, 'h' | 'V') {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Run the project runner from `[settings]` with the same arguments and return its exit code.
-fn delegate(runner: &[String], argv: &[OsString], location: &TaskFileLocation) -> Result<ExitCode> {
-    let Some((program, runner_args)) = runner.split_first() else {
-        anyhow::bail!("The runner setting is empty");
-    };
-    let program_path = Path::new(program);
-    let resolved_program = if program_path.is_relative() && program_path.components().count() > 1 {
-        location.root.join(program_path)
-    } else {
-        process::resolve_program(program)
-    };
-    let status = std::process::Command::new(&resolved_program)
-        .args(runner_args)
-        .args(argv.iter().skip(1))
-        .current_dir(std::env::current_dir().unwrap_or_else(|_| location.root.clone()))
-        .env(DELEGATED_ENV, "1")
-        .status()
-        .with_context(|| format!("Failed to start the project runner '{}'", runner.join(" ")))?;
-    Ok(status
-        .code()
-        .and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from))
 }
 
 #[cfg(all(test, unix))]

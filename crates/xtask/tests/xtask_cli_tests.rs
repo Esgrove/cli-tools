@@ -325,6 +325,34 @@ fn hands_the_run_over_to_the_project_runner() {
 }
 
 #[test]
+fn list_does_not_hand_the_run_over_to_the_project_runner() {
+    let repository = repository();
+    std::fs::write(
+        repository.path().join("xtask.toml"),
+        "[settings]\nrunner = [\"definitely_nonexistent_xtask_runner_binary_xyz\"]\n\n\
+         [[tasks]]\nid = \"setup\"\nlabel = \"Setup device\"\nbuiltin = \"prepare-device\"\n\n\
+         [[tasks]]\nid = \"check\"\nlabel = \"Check\"\ndeps = [\"setup\"]\ncommand = [\"echo\", \"check\"]\n",
+    )
+    .expect("should write task file");
+
+    for args in [&["list"][..], &["list", "check", "--verbose"]] {
+        let output = run_xtask(repository.path(), args);
+        let text = stdout(&output);
+        assert!(
+            output.status.success(),
+            "{args:?}\n{text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("setup"), "{text}");
+        assert!(text.contains("Check"), "{text}");
+    }
+
+    let run = run_xtask(repository.path(), &["check"]);
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("Failed to start the project runner"));
+}
+
+#[test]
 fn version_and_completion_do_not_hand_the_run_over_to_the_project_runner() {
     let repository =
         repository_with_tasks("[settings]\nrunner = [\"definitely_nonexistent_xtask_runner_binary_xyz\"]\n");
