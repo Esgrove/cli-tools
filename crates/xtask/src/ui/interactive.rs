@@ -11,7 +11,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle, TermLi
 
 use super::{
     DEFAULT_EXPANDED_TAIL_LINES, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MAX_EXPANDED_CONCURRENCY,
-    MIN_EXPANDED_TERMINAL_ROWS, StylePalette,
+    MIN_EXPANDED_TERMINAL_ROWS, SINGLE_TASK_TAIL_LINES, StylePalette, TWO_TASKS_TAIL_LINES,
 };
 use crate::scheduler::TaskOutcome;
 
@@ -204,6 +204,9 @@ impl TermLike for CleanLineTerm {
 
 /// Compute the effective console preview line count per active task, clamped to terminal height.
 ///
+/// Without an explicit count, a single running task shows 8 lines, two show 5 lines each,
+/// three show 3 lines each, and more than three or a terminal under 24 rows use the compact 1-line slot.
+///
 /// - `0`: spinner, task ID, elapsed timer, and lock badge only (1 row per task).
 /// - `1`: compact Gradle-style 1-line slot with latest output line inline (1 row per task).
 /// - `>= 2`: expanded mini-console with 1 header row plus `N` output rows (`N + 1` rows per task).
@@ -213,7 +216,11 @@ pub fn compute_effective_tail(active_count: usize, rows: usize, explicit_tail: O
         if active_count > MAX_EXPANDED_CONCURRENCY || rows < MIN_EXPANDED_TERMINAL_ROWS {
             1
         } else {
-            DEFAULT_EXPANDED_TAIL_LINES
+            match active_count {
+                1 => SINGLE_TASK_TAIL_LINES,
+                2 => TWO_TASKS_TAIL_LINES,
+                _ => DEFAULT_EXPANDED_TAIL_LINES,
+            }
         },
     );
 
@@ -280,8 +287,10 @@ mod test_adaptive_tail {
 
     #[test]
     fn adaptive_tail_switches_between_compact_and_expanded_and_clamps_to_height() {
-        // <= 3 active tasks on a >= 24-row terminal expands to 3 tail lines.
-        assert_eq!(compute_effective_tail(2, 30, None), 3);
+        // 1 to 3 active tasks on a >= 24-row terminal expand to 8, 5, and 3 tail lines.
+        assert_eq!(compute_effective_tail(1, 30, None), 8);
+        assert_eq!(compute_effective_tail(2, 30, None), 5);
+        assert_eq!(compute_effective_tail(2, 24, None), 5);
         assert_eq!(compute_effective_tail(3, 24, None), 3);
 
         // > 3 active tasks or < 24 rows switches to compact 1-line mode.
@@ -292,6 +301,8 @@ mod test_adaptive_tail {
         assert_eq!(compute_effective_tail(2, 40, Some(0)), 0);
         assert_eq!(compute_effective_tail(2, 40, Some(1)), 1);
         assert_eq!(compute_effective_tail(2, 40, Some(5)), 5);
+        assert_eq!(compute_effective_tail(1, 40, Some(3)), 3);
+        assert_eq!(compute_effective_tail(2, 40, Some(2)), 2);
 
         // 14 rows -> 12 available rows across 3 tasks -> 4 rows/task -> 3 tail lines.
         assert_eq!(compute_effective_tail(3, 14, Some(5)), 3);

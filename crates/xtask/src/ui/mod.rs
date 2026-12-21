@@ -29,6 +29,8 @@ use crate::process::{read_log_tail, sanitize_log_line};
 use crate::scheduler::{TaskOutcome, TaskReport};
 
 const DEFAULT_EXPANDED_TAIL_LINES: usize = 3;
+const SINGLE_TASK_TAIL_LINES: usize = 8;
+const TWO_TASKS_TAIL_LINES: usize = 5;
 const MAX_EXPANDED_CONCURRENCY: usize = 3;
 const MIN_EXPANDED_TERMINAL_ROWS: usize = 24;
 const DEFAULT_TERMINAL_ROWS: usize = 24;

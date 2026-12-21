@@ -94,6 +94,10 @@ The output adapts to the terminal.
 and plain timestamped lines otherwise.
 `--color auto` honors `NO_COLOR`, `CLICOLOR_FORCE`, `GITHUB_ACTIONS`, and `TERM=dumb`.
 In CI mode on GitHub Actions, failures are also emitted as `::error` annotations and grouped log sections.
+The interactive view shows the latest output lines of each running task.
+By default a single running task shows 8 lines, two tasks show 5 lines each, and three show 3 lines each.
+More tasks, or a terminal shorter than 24 rows, show one line per task.
+`--tail-lines` sets a fixed count instead, still limited by the terminal height.
 
 Defaults for `output`, `color`, `jobs`, `tail_lines`, and `fail_fast`
 can be set in the `[xtask]` section of `~/.config/cli-tools.toml`.

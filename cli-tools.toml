@@ -568,7 +568,8 @@ replace = [
 # Maximum number of tasks to run concurrently (default: min(CPUs, 6))
 # jobs = 6
 
-# Live output lines shown per running task in rich mode, 0 for a spinner only
+# Live output lines shown per running task in rich mode, 0 for a spinner only.
+# Without a value, one running task shows 8 lines, two show 5, three show 3, and more show 1.
 # tail_lines = 3
 
 # Stop starting new tasks after the first failure
