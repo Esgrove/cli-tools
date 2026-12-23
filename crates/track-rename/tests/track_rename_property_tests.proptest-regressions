@@ -13,3 +13,5 @@ cc cd29c8ff04b64fd3a14b398503d62163cbc94d0db66b1f5073b8c9b108ec8410 # shrinks to
 cc ced909713a454b1d790d0265135ffb4a59cff8abf72885f9eb0a4f0c5dea93ea # shrinks to artist = "Artist\u{a0}/", title = "Artist"
 cc dc2fbaf1fc66160490aeb4a7150f12714b382e52ad385eff52cc9b5251d8de6c # shrinks to artist = "", title = "feat.Beatles, The"
 cc d758a75f52dae8173cce2378dd69dcd468e8de179675ea7481d78fb4b9f34355 # shrinks to fixture = "tests/files/basic_tags/Basic Tags - Song - 16-44.aif", artist = "Aa ", title = "Ft Artist"
+cc 1b64a6008c737e33f8dd4c6bade34c1a08a0228296ac7566794f6c3e69dd85f0 # shrinks to artist = ")feat.{", title = "feat.Remix"
+cc 95f3f84d4773b7f8f30602b662ce971288483f1f0309ee85c62c05c83ce53eeb # shrinks to artist = "Artist}feat.ArtistArtist", title = "feat..,"

@@ -198,6 +198,10 @@ static REGEX_FILENAME_SUBSTITUTES: LazyLock<[(Regex, &str); 2]> = LazyLock::new(
 static RE_FEAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bfeat\. .*?( -|\(|\)|$)").expect("Failed to compile feat regex"));
 
+// Matches the spellings of "featuring" that the name rules standardize to "feat."
+static RE_FEAT_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:feat|ft|featuring)\b|\bw/").expect("Failed to compile feat word regex"));
+
 // Matches text after a closing parenthesis until the next opening parenthesis
 static RE_TEXT_AFTER_PARENTHESES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\)\s(.*?)\s\(").expect("Failed to compile text after parentheses regex"));
@@ -296,9 +300,10 @@ struct ArtistPart<'artist> {
 /// Formatting the result again therefore gives the same result.
 #[must_use]
 pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, String) {
-    let input = (artist.to_string(), title.to_string());
-    let formatted = format_until_stable(input, |(artist, title)| format_tags_once(artist, title));
-    keep_emptied_title(artist, title, formatted)
+    keep_emptied_title(artist, title, |artist, title| {
+        let input = (artist.to_string(), title.to_string());
+        format_until_stable(input, |(artist, title)| format_tags_once(artist, title))
+    })
 }
 
 /// Apply the artist and title formatting rules once, without repeating them until the result is stable.
@@ -306,7 +311,7 @@ pub fn format_tags_for_artist_and_title(artist: &str, title: &str) -> (String, S
 /// Benchmarks and tests use this to measure one pass and to check that one pass already gives a stable result.
 #[must_use]
 pub fn format_tags_single_pass(artist: &str, title: &str) -> (String, String) {
-    keep_emptied_title(artist, title, format_tags_once(artist, title))
+    keep_emptied_title(artist, title, format_tags_once)
 }
 
 /// Apply filename formatting.
@@ -453,18 +458,26 @@ fn format_tags_once(artist: &str, title: &str) -> (String, String) {
     (formatted_artist, formatted_title)
 }
 
-/// Keep the trimmed original title when the rules remove all of it, like "(Original Mix)" or "...",
+/// Format the tags with the given function,
+/// and keep the trimmed original title when the rules remove all of it, like "(Original Mix)" or "...",
 /// since an empty title would lose the name of the track.
 ///
-/// A title whose text moved to the artist as a "feat." section is left empty.
-fn keep_emptied_title(artist: &str, title: &str, formatted: (String, String)) -> (String, String) {
-    let (formatted_artist, formatted_title) = formatted;
+/// A title whose featured artists moved to the artist is left empty,
+/// also when they were merged into a "feat." section that the artist already had.
+/// Restoring it would add the same names again the next time the tags are formatted.
+fn keep_emptied_title(
+    artist: &str,
+    title: &str,
+    format_tags: impl Fn(&str, &str) -> (String, String),
+) -> (String, String) {
+    let (formatted_artist, formatted_title) = format_tags(artist, title);
     let original_title = title.trim();
     if !formatted_title.is_empty() || original_title.is_empty() {
         return (formatted_artist, formatted_title);
     }
-    let feat_count = |text: &str| text.to_lowercase().matches("feat").count();
-    if feat_count(&formatted_artist) > feat_count(artist) {
+    // The title added to the artist when the artist formats differently without it
+    let has_feat = RE_FEAT_WORD.is_match(title);
+    if has_feat && format_tags(artist, "").0 != formatted_artist {
         return (formatted_artist, formatted_title);
     }
     (formatted_artist, original_title.to_string())
@@ -1686,6 +1699,26 @@ mod test_stable_formatting {
     #[test]
     fn does_not_double_the_period_after_featuring() {
         assert_stable_tags("", "featuring.mp3Artist", ("feat. mp3Artist", ""));
+    }
+
+    #[test]
+    fn leaves_the_title_empty_when_its_featured_artists_merge_into_the_artist() {
+        assert_stable_tags(")feat.{", "feat.Remix", (") feat. (& Remix", ""));
+        assert_stable_tags(
+            "Artist}feat.Guest",
+            "feat.. / Remix",
+            ("Artist) feat. Guest &, Remix", ""),
+        );
+        assert_stable_tags("Artist feat. Guest", "feat. Other", ("Artist feat. Guest & Other", ""));
+    }
+
+    #[test]
+    fn keeps_a_title_whose_featured_artists_the_artist_already_has() {
+        assert_stable_tags(
+            "Artist feat. Guest",
+            "feat. Guest",
+            ("Artist feat. Guest", "feat. Guest"),
+        );
     }
 
     #[test]

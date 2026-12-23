@@ -355,6 +355,13 @@ static FEAT_TEST_DATA: &[FormattingTestData] = &[
         title: "Song feat. Anne",
         correct_title: "Song",
     },
+    // A title that holds only featured artists is left empty when they join the ones the artist already has
+    FormattingTestData {
+        artist: "DJ Khaled feat. Drake",
+        correct_artist: "DJ Khaled feat. Drake & Rick Ross",
+        title: "(feat. Rick Ross)",
+        correct_title: "",
+    },
 ];
 
 static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
