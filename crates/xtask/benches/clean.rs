@@ -7,6 +7,7 @@ use std::hint::black_box;
 use std::time::SystemTime;
 
 use cli_tools_common::test_support::TempTree;
+use cli_tools_xtask::Platform;
 use cli_tools_xtask::clean::{
     CleanGranularity, CleanOptions, CleanTarget, CleanTargetCategory, CleanTargetScope, CliCleanOverrides, PlatformEnv,
     UserCleanConfig, discover_targets_with_env, scan_targets,
@@ -89,7 +90,7 @@ fn bench_clean_discover(c: &mut Criterion) {
         None,
         &UserCleanConfig::default(),
         Some(tree.path()),
-        "macos",
+        Platform::MacOs,
         false,
     )
     .expect("resolve benchmark clean options");
@@ -100,7 +101,8 @@ fn bench_clean_discover(c: &mut Criterion) {
     group.bench_function("multi_repo_tree", |bench| {
         bench.iter(|| {
             black_box(
-                discover_targets_with_env(&options, tree.path(), "macos", &env).expect("discover benchmark targets"),
+                discover_targets_with_env(&options, tree.path(), Platform::MacOs, &env)
+                    .expect("discover benchmark targets"),
             )
         });
     });
@@ -114,7 +116,7 @@ fn bench_clean_scan(c: &mut Criterion) {
         None,
         &UserCleanConfig::default(),
         None,
-        "macos",
+        Platform::MacOs,
         false,
     )
     .expect("resolve benchmark scan options");

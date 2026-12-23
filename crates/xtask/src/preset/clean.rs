@@ -19,6 +19,7 @@ use crate::clean::{
 };
 use crate::cli::UserConfig;
 use crate::config::{GroupConfig, TaskConfig, TaskFile, default_priority};
+use crate::platform::Platform;
 use crate::scheduler::{TaskActionResult, TaskContext};
 use crate::ui::StylePalette;
 
@@ -122,7 +123,7 @@ fn run_cache_check(context: &TaskContext, log_path: &Path, repo_config: &RepoCle
         Some(repo_config),
         &user_config.clean,
         Some(&context.repo_root),
-        crate::runner::current_os(),
+        Platform::current(),
         true,
     )?;
 
@@ -166,7 +167,7 @@ fn run_cache_clean(context: &TaskContext, log_path: &Path, repo_config: &RepoCle
         Some(repo_config),
         &user_config.clean,
         Some(&context.repo_root),
-        crate::runner::current_os(),
+        Platform::current(),
         true,
     )?;
 

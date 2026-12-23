@@ -323,7 +323,7 @@ fn run_clean_subcommand(
         repo_config,
         &user_config.clean,
         project_root,
-        runner::current_os(),
+        Platform::current(),
         false,
     )?;
 

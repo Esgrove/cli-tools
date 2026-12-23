@@ -815,6 +815,7 @@ mod test_executor {
     use super::*;
     use crate::clean::config::{CleanTarget, CleanTargetScope, CliCleanOverrides, UserCleanConfig};
     use crate::clean::scanner::scan_targets;
+    use crate::platform::Platform;
 
     fn resolved_options(dry_run: bool, force: bool, keep_executables: KeepExecutables) -> CleanOptions {
         let mut options = CleanOptions::resolve(
@@ -826,7 +827,7 @@ mod test_executor {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -1244,6 +1245,7 @@ mod test_executor_windows {
     use super::*;
     use crate::clean::config::{CleanTarget, CleanTargetScope, CliCleanOverrides, UserCleanConfig};
     use crate::clean::scanner::scan_targets;
+    use crate::platform::Platform;
 
     /// Share mode that lets other handles read an open file, but not delete or rename it.
     const FILE_SHARE_READ: u32 = 1;
@@ -1257,7 +1259,7 @@ mod test_executor_windows {
             None,
             &UserCleanConfig::default(),
             None,
-            "windows",
+            Platform::Windows,
             false,
         )
         .unwrap();

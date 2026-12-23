@@ -675,6 +675,7 @@ mod test_scanner {
 
     use super::*;
     use crate::clean::config::{CleanTargetCategory, CleanTargetScope, CliCleanOverrides, UserCleanConfig};
+    use crate::platform::Platform;
 
     fn make_target(path: PathBuf, granularity: CleanGranularity, days: u64) -> CleanTarget {
         CleanTarget {
@@ -705,7 +706,7 @@ mod test_scanner {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();

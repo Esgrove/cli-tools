@@ -12,16 +12,13 @@ use anyhow::{Context, Result, bail};
 use cli_tools_common::{parse_size, without_verbatim_prefix};
 use serde::Deserialize;
 
-use crate::config::platform_matches;
+use crate::platform::{Platform, PlatformSelector, covers_platform};
 
 /// Default maximum directory depth when recursively discovering Rust and `CMake` projects.
 pub const DEFAULT_MAX_DEPTH: usize = 6;
 
 /// Default age threshold in days when no user, repository, or CLI value is set.
 pub const DEFAULT_DAYS: u64 = 3;
-
-/// Supported platform names for custom path filtering.
-const SUPPORTED_PLATFORMS: &[&str] = &["macos", "linux", "windows", "unix"];
 
 /// Repository `[clean]` table in `xtask.toml`.
 #[derive(Clone, Debug, Deserialize)]
@@ -106,7 +103,7 @@ pub struct CustomCleanPath {
     pub granularity: Option<CleanGranularity>,
     /// Operating systems this path applies to (`macos`, `linux`, `windows`, `unix`), empty for all.
     #[serde(default)]
-    pub platforms: Vec<String>,
+    pub platforms: Vec<PlatformSelector>,
     /// Keep the empty directory after deleting its contents.
     pub keep_empty_dir: Option<bool>,
 }
@@ -307,12 +304,11 @@ impl Default for RepoCleanConfig {
 }
 
 impl RepoCleanConfig {
-    /// Validate configured size strings, platform names, and custom paths in `[clean]`.
+    /// Validate configured size strings and custom paths in `[clean]`.
     ///
     /// # Errors
     ///
-    /// Returns an error if a size string cannot be parsed, a platform name is unknown,
-    /// or a custom path is empty.
+    /// Returns an error if a size string cannot be parsed or a custom path is empty.
     pub fn validate(&self) -> Result<()> {
         validate_optional_size(self.min_size.as_deref(), "[clean].min_size")?;
         validate_optional_size(self.warn_size.as_deref(), "[clean].warn_size")?;
@@ -325,11 +321,11 @@ impl RepoCleanConfig {
 }
 
 impl UserCleanConfig {
-    /// Validate configured size strings, depth, platform names, and custom paths in `[xtask.clean]`.
+    /// Validate configured size strings, depth, and custom paths in `[xtask.clean]`.
     ///
     /// # Errors
     ///
-    /// Returns an error if a size string is invalid, `max_depth` is zero, a platform name is unknown,
+    /// Returns an error if a size string is invalid, `max_depth` is zero,
     /// or a custom global path is relative instead of absolute or anchored with `~` / an environment variable.
     pub fn validate(&self) -> Result<()> {
         validate_optional_size(self.min_size.as_deref(), "[xtask.clean].min_size")?;
@@ -346,14 +342,10 @@ impl UserCleanConfig {
 }
 
 impl CustomCleanPath {
-    /// Return whether this custom path applies on `current_os`.
+    /// Return whether this custom path applies on `platform`.
     #[must_use]
-    pub fn applies_to_os(&self, current_os: &str) -> bool {
-        self.platforms.is_empty()
-            || self
-                .platforms
-                .iter()
-                .any(|platform| platform_matches(platform, current_os))
+    pub fn applies_to(&self, platform: Platform) -> bool {
+        covers_platform(&self.platforms, platform)
     }
 
     /// Derive the display name and stable ID for this custom target from `resolved_path`.
@@ -386,16 +378,8 @@ impl CustomCleanPath {
         {
             bail!("{owner}.name cannot be empty");
         }
-        for platform in &self.platforms {
-            if !SUPPORTED_PLATFORMS.contains(&platform.as_str()) {
-                bail!(
-                    "{owner} lists unknown platform '{platform}'. Supported: {}",
-                    SUPPORTED_PLATFORMS.join(", ")
-                );
-            }
-        }
         // A path written for another platform is never resolved here, and its form may not be absolute on this one.
-        let applies_here = self.applies_to_os(crate::runner::current_os());
+        let applies_here = self.applies_to(Platform::current());
         if require_anchored && applies_here && !is_anchored_path_spec(trimmed) {
             bail!(
                 "{owner}.path '{trimmed}' must be an absolute path or start with '~', '${{ENV}}', or '%ENV%' \
@@ -437,7 +421,7 @@ impl CleanOptions {
         repo: Option<&RepoCleanConfig>,
         user: &UserCleanConfig,
         project_root: Option<&Path>,
-        current_os: &str,
+        platform: Platform,
         builtin_mode: bool,
     ) -> Result<Self> {
         if cli.project_only && cli.global_only {
@@ -506,9 +490,9 @@ impl CleanOptions {
                 .collect()
         };
         let custom_repo_targets =
-            resolve_custom_repo_targets(repo, project_root, current_os, cli.days, days, keep_empty_dir)?;
+            resolve_custom_repo_targets(repo, project_root, platform, cli.days, days, keep_empty_dir)?;
         let custom_user_targets =
-            resolve_custom_user_targets(user, project_root, current_os, cli.days, days, keep_empty_dir)?;
+            resolve_custom_user_targets(user, project_root, platform, cli.days, days, keep_empty_dir)?;
 
         Ok(Self {
             dry_run: cli.dry_run,
@@ -940,7 +924,7 @@ fn resolve_skip_paths(
 fn resolve_custom_repo_targets(
     repo: Option<&RepoCleanConfig>,
     project_root: Option<&Path>,
-    current_os: &str,
+    platform: Platform,
     cli_days: Option<u64>,
     default_days: u64,
     default_keep_empty_dir: bool,
@@ -948,7 +932,7 @@ fn resolve_custom_repo_targets(
     let mut targets = Vec::new();
     if let (Some(repo), Some(root)) = (repo, project_root) {
         for entry in &repo.paths {
-            if !entry.applies_to_os(current_os) {
+            if !entry.applies_to(platform) {
                 continue;
             }
             let Some(expanded) = expand_path(&entry.path) else {
@@ -987,14 +971,14 @@ fn resolve_custom_repo_targets(
 fn resolve_custom_user_targets(
     user: &UserCleanConfig,
     project_root: Option<&Path>,
-    current_os: &str,
+    platform: Platform,
     cli_days: Option<u64>,
     default_days: u64,
     default_keep_empty_dir: bool,
 ) -> Result<Vec<CleanTarget>> {
     let mut targets = Vec::new();
     for entry in &user.paths {
-        if !entry.applies_to_os(current_os) {
+        if !entry.applies_to(platform) {
             continue;
         }
         let Some(expanded) = expand_path(&entry.path) else {
@@ -1135,9 +1119,13 @@ mod test_clean_config {
         let relative_user: UserCleanConfig = toml::from_str("[[paths]]\npath = 'relative/cache'\n").unwrap();
         assert!(relative_user.validate().is_err());
 
-        let bad_platform: RepoCleanConfig =
-            toml::from_str("[[paths]]\npath = 'build'\nplatforms = ['beos']\n").unwrap();
-        assert!(bad_platform.validate().is_err());
+        let bad_platform = "[[paths]]\npath = 'build'\nplatforms = ['beos']\n";
+        for error in [
+            toml::from_str::<RepoCleanConfig>(bad_platform).unwrap_err(),
+            toml::from_str::<UserCleanConfig>(bad_platform).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("unknown variant `beos`"), "{error}");
+        }
     }
 
     #[test]
@@ -1160,7 +1148,7 @@ mod test_clean_config {
                 None,
                 &foreign,
                 None,
-                crate::runner::current_os(),
+                Platform::current(),
                 false,
             )
             .unwrap();
@@ -1214,7 +1202,8 @@ mod test_clean_config {
             ..CliCleanOverrides::default()
         };
 
-        let resolved = CleanOptions::resolve(&cli, Some(&repo), &user, Some(&project_root), "macos", false).unwrap();
+        let resolved =
+            CleanOptions::resolve(&cli, Some(&repo), &user, Some(&project_root), Platform::MacOs, false).unwrap();
         assert_eq!(resolved.days, 3);
         assert_eq!(resolved.min_size, 200_000_000);
         assert_eq!(resolved.warn_size, Some(1_000_000_000));
@@ -1233,7 +1222,7 @@ mod test_clean_config {
             global_only: true,
             ..CliCleanOverrides::default()
         };
-        assert!(CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), None, "macos", false).is_err());
+        assert!(CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), None, Platform::MacOs, false).is_err());
     }
 
     #[test]
@@ -1243,7 +1232,7 @@ mod test_clean_config {
             paths: vec![PathBuf::from("subdir")],
             ..CliCleanOverrides::default()
         };
-        assert!(CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), None, "macos", false).is_err());
+        assert!(CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), None, Platform::MacOs, false).is_err());
     }
 
     #[test]
@@ -1288,7 +1277,7 @@ mod test_clean_config {
             Some(&repo),
             &user,
             Some(&project_root),
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -1305,7 +1294,7 @@ mod test_clean_config {
             Some(&repo),
             &user,
             Some(&project_root),
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -1473,7 +1462,7 @@ mod test_path_expansion_and_safety {
                 Some(&repo),
                 &UserCleanConfig::default(),
                 Some(&project_root),
-                "windows",
+                Platform::Windows,
                 false,
             )
             .unwrap_err();
@@ -1490,7 +1479,7 @@ mod test_path_expansion_and_safety {
             Some(&foreign),
             &UserCleanConfig::default(),
             Some(&project_root),
-            "windows",
+            Platform::Windows,
             false,
         )
         .unwrap();
@@ -1502,7 +1491,7 @@ mod test_path_expansion_and_safety {
             Some(&relative),
             &UserCleanConfig::default(),
             Some(&project_root),
-            "windows",
+            Platform::Windows,
             false,
         )
         .unwrap();

@@ -220,18 +220,6 @@ pub fn plan(
     plan_selection(task_file, root, &condition_context, builtins, &selection)
 }
 
-/// Name of the operating system as used by the `platforms` of clean paths.
-#[must_use]
-pub const fn current_os() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(windows) {
-        "windows"
-    } else {
-        "linux"
-    }
-}
-
 /// Environment variable name for a project flag, for example `XTASK_FLAG_SIGN_IN` for `sign-in`.
 #[must_use]
 pub fn flag_env_name(flag: &str) -> String {

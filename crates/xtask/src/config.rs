@@ -788,13 +788,6 @@ pub const fn default_priority() -> u32 {
     5
 }
 
-/// Whether the `platforms` entry `platform` covers the operating system `os`,
-/// a name from [`crate::runner::current_os`], where `unix` covers macOS and Linux.
-#[must_use]
-pub fn platform_matches(platform: &str, os: &str) -> bool {
-    platform == os || (platform == "unix" && os != "windows")
-}
-
 /// Read `tasks` from either `[tasks.<id>]` tables keyed by task ID or a `[[tasks]]` array of tables.
 ///
 /// The keyed form keeps the task file order, since the TOML parser preserves table order.
@@ -1027,15 +1020,6 @@ mod test_task_platforms {
     fn combined_condition_parses() {
         let combined = condition("platforms = ['macos', 'unix']\nwhen = '!ci || dryrun'").unwrap();
         Condition::parse(&combined).unwrap();
-    }
-
-    #[test]
-    fn unix_matches_macos_and_linux_only() {
-        assert!(platform_matches("unix", "macos"));
-        assert!(platform_matches("unix", "linux"));
-        assert!(!platform_matches("unix", "windows"));
-        assert!(platform_matches("windows", "windows"));
-        assert!(!platform_matches("macos", "linux"));
     }
 
     #[test]

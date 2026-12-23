@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::config::{CleanGranularity, CleanTarget, CleanTargetCategory, CleanTargetScope};
+use crate::platform::Platform;
 
 /// Snapshot of user directories and environment variables used to resolve platform defaults.
 #[derive(Clone, Debug, Default)]
@@ -67,20 +68,20 @@ impl PlatformEnv {
         self.vars.get(key).map(String::as_str).filter(|value| !value.is_empty())
     }
 
-    /// Return the OS-appropriate user cache root for `os`.
-    fn os_cache_root(&self, os: &str) -> Option<PathBuf> {
-        match os {
-            "macos" => self
+    /// Return the user cache root of `platform`, which follows the XDG directories on an unsupported platform.
+    fn cache_root(&self, platform: Platform) -> Option<PathBuf> {
+        match platform {
+            Platform::MacOs => self
                 .home_dir
                 .as_deref()
                 .map(|home| home.join("Library").join("Caches"))
                 .or_else(|| self.cache_dir.clone()),
-            "windows" => self
+            Platform::Windows => self
                 .var("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .or_else(|| self.local_data_dir.clone())
                 .or_else(|| self.cache_dir.clone()),
-            _ => self
+            Platform::Linux | Platform::Unsupported => self
                 .var("XDG_CACHE_HOME")
                 .map(PathBuf::from)
                 .or_else(|| self.cache_dir.clone())
@@ -93,23 +94,24 @@ impl PlatformEnv {
 #[must_use]
 pub fn default_global_targets(disable_defaults: &BTreeSet<String>, default_days: u64) -> Vec<CleanTarget> {
     default_global_targets_for(
-        crate::runner::current_os(),
+        Platform::current(),
         &PlatformEnv::from_process(),
         disable_defaults,
         default_days,
     )
 }
 
-/// Resolve the default global cache targets for `os` using `env`, filtering out entries listed in `disable_defaults`.
+/// Resolve the default global cache targets for `platform` using `env`,
+/// filtering out entries listed in `disable_defaults`.
 #[must_use]
 pub fn default_global_targets_for(
-    os: &str,
+    platform: Platform,
     env: &PlatformEnv,
     disable_defaults: &BTreeSet<String>,
     default_days: u64,
 ) -> Vec<CleanTarget> {
     let mut targets = Vec::new();
-    let cache_root = env.os_cache_root(os);
+    let cache_root = env.cache_root(platform);
 
     // Go build cache (cross-platform).
     let go_cache = match env.var("GOCACHE") {
@@ -193,11 +195,11 @@ pub fn default_global_targets_for(
         }
     }
 
-    match os {
-        "macos" => add_macos_defaults(&mut targets, env, cache_root.as_deref(), disable_defaults, default_days),
-        "windows" => add_windows_defaults(&mut targets, env, disable_defaults, default_days),
-        "linux" => add_linux_defaults(&mut targets, env, cache_root.as_deref(), disable_defaults, default_days),
-        _ => {}
+    match platform {
+        Platform::MacOs => add_macos_defaults(&mut targets, env, cache_root.as_deref(), disable_defaults, default_days),
+        Platform::Windows => add_windows_defaults(&mut targets, env, disable_defaults, default_days),
+        Platform::Linux => add_linux_defaults(&mut targets, env, cache_root.as_deref(), disable_defaults, default_days),
+        Platform::Unsupported => {}
     }
 
     targets
@@ -477,7 +479,7 @@ mod test_platform_defaults {
             .insert("HOMEBREW_CACHE".to_owned(), "/opt/brew-cache".to_owned());
         env.vars.insert("CARGO_HOME".to_owned(), "/opt/cargo".to_owned());
 
-        let targets = default_global_targets_for("macos", &env, &BTreeSet::new(), 7);
+        let targets = default_global_targets_for(Platform::MacOs, &env, &BTreeSet::new(), 7);
         let by_id: BTreeMap<&str, &CleanTarget> = targets.iter().map(|target| (target.id.as_str(), target)).collect();
 
         assert_eq!(by_id["homebrew"].path, PathBuf::from("/opt/brew-cache"));
@@ -497,7 +499,7 @@ mod test_platform_defaults {
 
     #[test]
     fn resolves_windows_defaults_and_disables_by_alias_or_category() {
-        let targets = default_global_targets_for("windows", &windows_env(), &BTreeSet::new(), 14);
+        let targets = default_global_targets_for(Platform::Windows, &windows_env(), &BTreeSet::new(), 14);
         let ids: Vec<&str> = targets.iter().map(|target| target.id.as_str()).collect();
         assert!(ids.contains(&"scoop"));
         assert!(ids.contains(&"winget-temp"));
@@ -506,7 +508,7 @@ mod test_platform_defaults {
         assert!(!ids.contains(&"xcode-derived-data"));
 
         let disabled = BTreeSet::from(["winget".to_owned(), "cargo-registry".to_owned()]);
-        let filtered = default_global_targets_for("windows", &windows_env(), &disabled, 14);
+        let filtered = default_global_targets_for(Platform::Windows, &windows_env(), &disabled, 14);
         let filtered_ids: Vec<&str> = filtered.iter().map(|target| target.id.as_str()).collect();
         assert!(!filtered_ids.contains(&"winget-temp"));
         assert!(!filtered_ids.contains(&"winget-tmp"));
@@ -551,7 +553,7 @@ mod test_platform_defaults {
             ..PlatformEnv::default()
         };
 
-        let targets = default_global_targets_for(crate::runner::current_os(), &env, &BTreeSet::new(), 7);
+        let targets = default_global_targets_for(Platform::current(), &env, &BTreeSet::new(), 7);
         let sources: Vec<CleanTarget> = targets
             .into_iter()
             .filter(|target| target.id == "cargo-registry-src")
@@ -569,7 +571,7 @@ mod test_platform_defaults {
             None,
             &UserCleanConfig::default(),
             None,
-            crate::runner::current_os(),
+            Platform::current(),
             false,
         )
         .unwrap();
@@ -601,7 +603,7 @@ mod test_platform_defaults {
             ..PlatformEnv::default()
         };
 
-        let targets = default_global_targets_for(crate::runner::current_os(), &env, &BTreeSet::new(), 7);
+        let targets = default_global_targets_for(Platform::current(), &env, &BTreeSet::new(), 7);
 
         assert!(targets.iter().all(|target| target.id != "cargo-registry-src"));
         assert!(targets.iter().any(|target| target.id == "cargo-registry-cache"));
@@ -613,10 +615,19 @@ mod test_platform_defaults {
         env.vars.insert("GOCACHE".to_owned(), "off".to_owned());
         env.vars.insert("XDG_CACHE_HOME".to_owned(), "/var/tmp/xdg".to_owned());
 
-        let targets = default_global_targets_for("linux", &env, &BTreeSet::new(), 0);
+        let targets = default_global_targets_for(Platform::Linux, &env, &BTreeSet::new(), 0);
         let by_id: BTreeMap<&str, &CleanTarget> = targets.iter().map(|target| (target.id.as_str(), target)).collect();
         assert!(!by_id.contains_key("go-build"));
         assert_eq!(by_id["homebrew"].path, PathBuf::from("/var/tmp/xdg/Homebrew"));
         assert_eq!(by_id["ccache"].path, PathBuf::from("/var/tmp/xdg/ccache"));
+    }
+
+    #[test]
+    fn unsupported_platform_gets_only_the_cross_platform_defaults_in_xdg_directories() {
+        let targets = default_global_targets_for(Platform::Unsupported, &linux_env(), &BTreeSet::new(), 7);
+        let by_id: BTreeMap<&str, &CleanTarget> = targets.iter().map(|target| (target.id.as_str(), target)).collect();
+        assert_eq!(by_id["go-build"].path, PathBuf::from("/home/dev/.cache/go-build"));
+        assert_eq!(by_id["ccache"].path, PathBuf::from("/home/dev/.cache/ccache"));
+        assert!(!by_id.contains_key("homebrew"));
     }
 }

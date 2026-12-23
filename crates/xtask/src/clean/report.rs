@@ -377,6 +377,7 @@ mod test_report {
     use crate::clean::detectors::SkippedTarget;
     use crate::clean::executor::CleanError;
     use crate::clean::scanner::CacheWarning;
+    use crate::platform::Platform;
 
     fn sample_report() -> ScanReport {
         ScanReport {
@@ -454,7 +455,7 @@ mod test_report {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -484,7 +485,7 @@ mod test_report {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -515,7 +516,7 @@ mod test_report {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -540,7 +541,7 @@ mod test_report {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -619,7 +620,7 @@ mod test_report {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
@@ -652,7 +653,7 @@ mod test_report {
             None,
             &UserCleanConfig::default(),
             None,
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();

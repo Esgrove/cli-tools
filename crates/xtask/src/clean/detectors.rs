@@ -22,6 +22,7 @@ use super::config::{
 };
 use super::defaults::{PlatformEnv, default_global_targets_for};
 use super::dir_scan::run_in_scan_pool;
+use crate::platform::Platform;
 
 /// Directory names skipped during recursive project discovery.
 const PRUNED_DIRECTORY_NAMES: &[&str] = &[
@@ -128,15 +129,10 @@ impl WalkOutput {
 ///
 /// Returns an error if an explicit path does not exist.
 pub fn discover_targets(options: &CleanOptions, current_dir: &Path) -> Result<DiscoveryResult> {
-    discover_targets_with_env(
-        options,
-        current_dir,
-        crate::runner::current_os(),
-        &PlatformEnv::from_process(),
-    )
+    discover_targets_with_env(options, current_dir, Platform::current(), &PlatformEnv::from_process())
 }
 
-/// Discover all applicable targets using an explicit operating system name and [`PlatformEnv`].
+/// Discover all applicable targets using an explicit platform and [`PlatformEnv`].
 ///
 /// # Errors
 ///
@@ -144,7 +140,7 @@ pub fn discover_targets(options: &CleanOptions, current_dir: &Path) -> Result<Di
 pub fn discover_targets_with_env(
     options: &CleanOptions,
     current_dir: &Path,
-    current_os: &str,
+    platform: Platform,
     platform_env: &PlatformEnv,
 ) -> Result<DiscoveryResult> {
     let mut raw_targets = Vec::new();
@@ -182,7 +178,7 @@ pub fn discover_targets_with_env(
 
     if options.includes_global() {
         raw_targets.extend(default_global_targets_for(
-            current_os,
+            platform,
             platform_env,
             &options.disable_defaults,
             options.days,
@@ -690,7 +686,15 @@ mod test_detectors {
     fn project_only_options(project_root: Option<&Path>, cli: CliCleanOverrides) -> CleanOptions {
         let mut cli = cli;
         cli.project_only = true;
-        CleanOptions::resolve(&cli, None, &UserCleanConfig::default(), project_root, "macos", false).unwrap()
+        CleanOptions::resolve(
+            &cli,
+            None,
+            &UserCleanConfig::default(),
+            project_root,
+            Platform::MacOs,
+            false,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -707,7 +711,8 @@ mod test_detectors {
         tree.file_with("fuzz/target/debug/fuzzer", "bin");
 
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
-        let discovery = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
+        let discovery =
+            discover_targets_with_env(&options, tree.path(), Platform::MacOs, &PlatformEnv::default()).unwrap();
         let canonical_paths: BTreeSet<PathBuf> = discovery
             .targets
             .iter()
@@ -739,7 +744,7 @@ mod test_detectors {
             ..PlatformEnv::default()
         };
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
-        let discovery = discover_targets_with_env(&options, tree.path(), "macos", &env).unwrap();
+        let discovery = discover_targets_with_env(&options, tree.path(), Platform::MacOs, &env).unwrap();
         let paths: BTreeSet<PathBuf> = discovery
             .targets
             .iter()
@@ -760,7 +765,8 @@ mod test_detectors {
         tree.file_with("in-source/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Debug\n");
 
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
-        let discovery = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
+        let discovery =
+            discover_targets_with_env(&options, tree.path(), Platform::MacOs, &PlatformEnv::default()).unwrap();
 
         assert_eq!(discovery.targets.len(), 1);
         assert_eq!(discovery.targets[0].category, CleanTargetCategory::Cmake);
@@ -800,8 +806,10 @@ mod test_detectors {
             skip: vec![tree.join("ignored")],
             ..CliCleanOverrides::default()
         };
-        let options = CleanOptions::resolve(&cli, Some(&repo), &user, Some(tree.path()), "macos", false).unwrap();
-        let discovery = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
+        let options =
+            CleanOptions::resolve(&cli, Some(&repo), &user, Some(tree.path()), Platform::MacOs, false).unwrap();
+        let discovery =
+            discover_targets_with_env(&options, tree.path(), Platform::MacOs, &PlatformEnv::default()).unwrap();
 
         assert_eq!(discovery.targets.len(), 1);
         assert_eq!(
@@ -822,7 +830,8 @@ mod test_detectors {
         ));
 
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
-        let discovery = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
+        let discovery =
+            discover_targets_with_env(&options, tree.path(), Platform::MacOs, &PlatformEnv::default()).unwrap();
         assert_eq!(discovery.targets, [] as [CleanTarget; 0]);
     }
 
@@ -835,7 +844,8 @@ mod test_detectors {
         cli_tools_common::test_support::create_junction(&tree.join("real"), &tree.join("proj/target"));
 
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
-        let discovery = discover_targets_with_env(&options, tree.path(), "windows", &PlatformEnv::default()).unwrap();
+        let discovery =
+            discover_targets_with_env(&options, tree.path(), Platform::Windows, &PlatformEnv::default()).unwrap();
 
         assert_eq!(discovery.targets, [] as [CleanTarget; 0]);
     }
@@ -875,11 +885,11 @@ mod test_detectors {
             Some(&repo),
             &UserCleanConfig::default(),
             Some(&tree.join("repo-a")),
-            "macos",
+            Platform::MacOs,
             false,
         )
         .unwrap();
-        let discovery = discover_targets_with_env(&options, &tree.join("repo-a"), "macos", &env).unwrap();
+        let discovery = discover_targets_with_env(&options, &tree.join("repo-a"), Platform::MacOs, &env).unwrap();
         let canonical_paths: Vec<PathBuf> = discovery
             .targets
             .iter()
@@ -906,7 +916,8 @@ mod test_detectors {
         };
         let options = project_only_options(Some(tree.path()), cli);
 
-        let without_env = discover_targets_with_env(&options, tree.path(), "macos", &PlatformEnv::default()).unwrap();
+        let without_env =
+            discover_targets_with_env(&options, tree.path(), Platform::MacOs, &PlatformEnv::default()).unwrap();
         assert_eq!(without_env.targets, [] as [CleanTarget; 0]);
 
         let with_env = PlatformEnv {
@@ -916,7 +927,7 @@ mod test_detectors {
             )]),
             ..PlatformEnv::default()
         };
-        let with_env_discovery = discover_targets_with_env(&options, tree.path(), "macos", &with_env).unwrap();
+        let with_env_discovery = discover_targets_with_env(&options, tree.path(), Platform::MacOs, &with_env).unwrap();
         assert_eq!(with_env_discovery.targets, [] as [CleanTarget; 0]);
     }
 
@@ -940,7 +951,7 @@ mod test_detectors {
             ..PlatformEnv::default()
         };
         let missing_discovery =
-            discover_targets_with_env(&options, &member_dir, "macos", &missing_relative_env).unwrap();
+            discover_targets_with_env(&options, &member_dir, Platform::MacOs, &missing_relative_env).unwrap();
         let missing_paths: BTreeSet<PathBuf> = missing_discovery
             .targets
             .iter()
@@ -954,7 +965,7 @@ mod test_detectors {
         // Once the invocation-relative target exists under the member dir, it is selected instead of root `crates/`.
         tree.file_with("crates/app/crates/debug/app", "bin");
         let existing_discovery =
-            discover_targets_with_env(&options, &member_dir, "macos", &missing_relative_env).unwrap();
+            discover_targets_with_env(&options, &member_dir, Platform::MacOs, &missing_relative_env).unwrap();
         let existing_paths: BTreeSet<PathBuf> = existing_discovery
             .targets
             .iter()
@@ -971,7 +982,7 @@ mod test_detectors {
             )]),
             ..PlatformEnv::default()
         };
-        let abs_discovery = discover_targets_with_env(&options, &member_dir, "macos", &abs_env).unwrap();
+        let abs_discovery = discover_targets_with_env(&options, &member_dir, Platform::MacOs, &abs_env).unwrap();
         let abs_paths: BTreeSet<PathBuf> = abs_discovery
             .targets
             .iter()
@@ -980,7 +991,8 @@ mod test_detectors {
         assert!(abs_paths.contains(&dunce::canonicalize(tree.join("abs-target")).unwrap()));
 
         // Config-only build.target-dir stays anchored to project_root even when invoked from a member directory.
-        let config_only = discover_targets_with_env(&options, &member_dir, "macos", &PlatformEnv::default()).unwrap();
+        let config_only =
+            discover_targets_with_env(&options, &member_dir, Platform::MacOs, &PlatformEnv::default()).unwrap();
         let config_paths: BTreeSet<PathBuf> = config_only
             .targets
             .iter()
