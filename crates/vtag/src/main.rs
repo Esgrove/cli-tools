@@ -1341,7 +1341,6 @@ mod version_tag_test_helpers {
             .expect("tags should be readable")
             .iter()
             .flatten()
-            .flatten()
             .map(str::to_string)
             .collect();
         names.sort();
