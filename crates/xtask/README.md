@@ -346,7 +346,10 @@ Tasks can also be written as a `[[tasks]]` array of tables, each with its own `i
 `platforms` limits a task to the listed operating systems: `macos`, `linux`, `windows`,
 or `unix` for both macOS and Linux.
 On other platforms the task is left out, like a task whose `when` condition is off.
+Naming the task there is an error,
+and so is depending on it through `deps` from a task that does run there.
 Flags take the same `platforms` list, and using a flag on another platform is an error.
+No entry covers any other operating system, where only the tasks without `platforms` run.
 
 ```toml
 [tasks.shellcheck]
@@ -370,6 +373,7 @@ Several platforms are alternatives, and a task with both `platforms` and `when` 
 The platform names are also built-in conditions,
 so `platforms = ["macos", "linux"]` with `when = "all"` is the same as `when = "(macos || linux) && all"`,
 which is how `xtask list` and the task help show the combined condition.
+A builtin that behaves differently per platform can match on `cli_tools_xtask::Platform::current()`.
 
 ### Optional tasks
 

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::clean::RepoCleanConfig;
 use crate::condition::{BUILTIN_CONDITIONS, Condition};
-use crate::platform::{PlatformSelector, join_selectors};
+use crate::platform::{Platform, PlatformSelector, covers_platform, join_selectors};
 
 /// Default task file name searched for in the current directory and its parents.
 pub const TASK_FILE_NAME: &str = "xtask.toml";
@@ -708,6 +708,18 @@ impl TaskConfig {
             (Some(platforms), Some(when)) if when.contains(['&', '|']) => Some(format!("{platforms} && ({when})")),
             (Some(platforms), Some(when)) => Some(format!("{platforms} && {when}")),
         }
+    }
+
+    /// Why the task cannot run on `platform`, for example "only runs on macos, not on windows",
+    /// or `None` when its `platforms` cover it.
+    #[must_use]
+    pub fn platform_mismatch(&self, platform: Platform) -> Option<String> {
+        (!covers_platform(&self.platforms, platform)).then(|| {
+            format!(
+                "only runs on {}, not on {platform}",
+                join_selectors(&self.platforms, ", ")
+            )
+        })
     }
 
     /// The commands whose absence skips the task with a warning:

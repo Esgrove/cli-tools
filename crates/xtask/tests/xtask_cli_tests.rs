@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::TempTree;
+use cli_tools_xtask::Platform;
 
 const TASK_FILE: &str = r#"
 [settings]
@@ -492,6 +493,48 @@ command = ["true"]
 }
 
 /// An unknown ordering ID is an error rather than an ordering silently ignored.
+#[test]
+fn naming_a_task_of_another_platform_explains_the_platform() {
+    let current = Platform::current();
+    let other = if current == Platform::Windows {
+        Platform::MacOs
+    } else {
+        Platform::Windows
+    };
+    let repository = repository_with_tasks(&format!(
+        r#"
+[tasks.elsewhere]
+label = "Elsewhere"
+platforms = ["{other}"]
+command = ["true"]
+
+[tasks.dependent]
+label = "Dependent"
+deps = ["elsewhere"]
+command = ["true"]
+"#
+    ));
+    for args in [&["elsewhere"][..], &["list", "elsewhere"]] {
+        let rejected = run_xtask(repository.path(), args);
+        assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+        let error = stderr(&rejected);
+        assert!(
+            error.contains(&format!("Task 'elsewhere' only runs on {other}, not on {current}")),
+            "{error}"
+        );
+    }
+
+    let rejected = run_xtask(repository.path(), &["dependent"]);
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    let error = stderr(&rejected);
+    assert!(
+        error.contains(&format!(
+            "depends on 'elsewhere', which only runs on {other}, not on {current}"
+        )),
+        "{error}"
+    );
+}
+
 #[test]
 fn list_and_run_reject_unknown_after_ids() {
     let repository = repository_with_tasks(

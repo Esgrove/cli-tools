@@ -379,6 +379,11 @@ fn note_unused_flags(task_file: &TaskFile, options: &RunOptions, palette: &Style
 }
 
 /// The enabled tasks that `selection` takes, with their prerequisites, in task file order.
+///
+/// # Errors
+///
+/// Returns an error if a task named by ID is unknown, runs on other platforms only, or is turned off by its `when`,
+/// if conditions cannot be evaluated, or if the selected dependency graph is invalid.
 fn plan_selection(
     task_file: &TaskFile,
     root: &Path,
@@ -386,9 +391,19 @@ fn plan_selection(
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
     selection: &Selection,
 ) -> Result<Vec<TaskSpec>> {
+    let platform = condition_context.platform;
+    for task in task_file
+        .tasks
+        .iter()
+        .filter(|task| selection.task_ids.contains(&task.id))
+    {
+        if let Some(mismatch) = task.platform_mismatch(platform) {
+            bail!("Task '{}' {mismatch}", task.id);
+        }
+    }
     let enabled_tasks = build_tasks(task_file, condition_context, root, builtins)?;
     let mut selected = filter_tasks(enabled_tasks, selection)?;
-    resolve_selected_dependencies(task_file, &mut selected)?;
+    resolve_selected_dependencies(task_file, platform, &mut selected)?;
     validate_graph(&selected)?;
     Ok(selected)
 }
@@ -441,12 +456,23 @@ fn build_tasks(
 }
 
 /// Reject invalid dependencies in the selected closure and drop ordering outside it.
-fn resolve_selected_dependencies(task_file: &TaskFile, selected: &mut [TaskSpec]) -> Result<()> {
-    let declared_ids: BTreeSet<&str> = task_file.tasks.iter().map(|task| task.id.as_str()).collect();
+fn resolve_selected_dependencies(task_file: &TaskFile, platform: Platform, selected: &mut [TaskSpec]) -> Result<()> {
+    let declared: BTreeMap<&str, &TaskConfig> = task_file.tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let selected_ids: BTreeSet<String> = selected.iter().map(|task| task.id.clone()).collect();
     for task in selected {
         for dependency in &task.deps {
-            if !selected_ids.contains(dependency) && declared_ids.contains(dependency.as_str()) {
+            if selected_ids.contains(dependency) {
+                continue;
+            }
+            if let Some(prerequisite) = declared.get(dependency.as_str()) {
+                if let Some(mismatch) = prerequisite.platform_mismatch(platform) {
+                    bail!(
+                        "Task '{id}' depends on '{dependency}', which {mismatch}. \
+                         Limit '{id}' to the same 'platforms', \
+                         or use 'after' for an ordering that only applies when both tasks run.",
+                        id = task.id
+                    );
+                }
                 bail!(
                     "Task '{}' depends on '{dependency}', which is not enabled for the current flags. \
                      Use 'after' for an ordering that only applies when both tasks run.",
@@ -455,7 +481,7 @@ fn resolve_selected_dependencies(task_file: &TaskFile, selected: &mut [TaskSpec]
             }
         }
         for predecessor in &task.after {
-            if !declared_ids.contains(predecessor.as_str()) {
+            if !declared.contains_key(predecessor.as_str()) {
                 bail!("Task '{}' orders after unknown task '{predecessor}'.", task.id);
             }
         }
@@ -1070,6 +1096,101 @@ mod test_platform_tasks {
 }
 
 #[cfg(test)]
+mod test_platform_errors {
+    use super::*;
+
+    const TASK_FILE: &str = "[flags.all]\n\
+                             [groups.apple]\ntasks = ['mac']\n\
+                             [tasks.mac]\nlabel = 'Mac'\nplatforms = ['macos']\ncommand = ['true']\n\
+                             [tasks.unix-all]\nlabel = 'Unix all'\nplatforms = ['macos', 'linux']\nwhen = 'all'\ncommand = ['true']\n\
+                             [tasks.needs-mac]\nlabel = 'Needs mac'\ndeps = ['mac']\ncommand = ['true']\n\
+                             [tasks.needs-all]\nlabel = 'Needs all'\ndeps = ['unix-all']\ncommand = ['true']\n\
+                             [tasks.after-mac]\nlabel = 'After mac'\nafter = ['mac']\ncommand = ['true']\n";
+
+    /// IDs of the tasks that naming `task_id` plans on `platform` without any flags, or the error message.
+    fn plan_task(task_id: &str, platform: Platform) -> std::result::Result<Vec<String>, String> {
+        let task_file = TaskFile::from_toml_str(TASK_FILE).unwrap();
+        let options = RunOptions {
+            flags: BTreeMap::from([("all".to_owned(), false)]),
+            task_ids: vec![task_id.to_owned()],
+            ..RunOptions::default()
+        };
+        plan(&task_file, Path::new("."), &options, &BTreeMap::new(), platform, false)
+            .map(|tasks| tasks.into_iter().map(|task| task.id).collect())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn named_task_of_another_platform_names_both_platforms() {
+        assert_eq!(plan_task("mac", Platform::MacOs).unwrap(), ["mac"]);
+        assert_eq!(
+            plan_task("mac", Platform::Windows).unwrap_err(),
+            "Task 'mac' only runs on macos, not on windows"
+        );
+        assert_eq!(
+            plan_task("mac", Platform::Unsupported).unwrap_err(),
+            "Task 'mac' only runs on macos, not on an unsupported platform"
+        );
+    }
+
+    #[test]
+    fn platform_is_reported_before_the_when_condition() {
+        assert_eq!(
+            plan_task("unix-all", Platform::Windows).unwrap_err(),
+            "Task 'unix-all' only runs on macos, linux, not on windows"
+        );
+        assert_eq!(
+            plan_task("unix-all", Platform::Linux).unwrap_err(),
+            "Task 'unix-all' does not run with the current flags, it runs when: (macos || linux) && all"
+        );
+    }
+
+    #[test]
+    fn dependency_on_a_task_of_another_platform_names_both_platforms() {
+        assert_eq!(plan_task("needs-mac", Platform::MacOs).unwrap(), ["mac", "needs-mac"]);
+        assert_eq!(
+            plan_task("needs-mac", Platform::Linux).unwrap_err(),
+            "Task 'needs-mac' depends on 'mac', which only runs on macos, not on linux. \
+             Limit 'needs-mac' to the same 'platforms', \
+             or use 'after' for an ordering that only applies when both tasks run."
+        );
+    }
+
+    #[test]
+    fn dependency_turned_off_by_its_when_condition_names_the_flags() {
+        let error = plan_task("needs-all", Platform::Linux).unwrap_err();
+        assert!(
+            error.contains("'unix-all', which is not enabled for the current flags"),
+            "{error}"
+        );
+        let error = plan_task("needs-all", Platform::Windows).unwrap_err();
+        assert!(error.contains("only runs on macos, linux, not on windows"), "{error}");
+    }
+
+    #[test]
+    fn ordering_after_a_task_of_another_platform_is_dropped() {
+        assert_eq!(plan_task("after-mac", Platform::Windows).unwrap(), ["after-mac"]);
+    }
+
+    #[test]
+    fn group_leaves_out_the_tasks_of_another_platform() {
+        let task_file = TaskFile::from_toml_str(TASK_FILE).unwrap();
+        let options = RunOptions {
+            flags: BTreeMap::from([("all".to_owned(), false)]),
+            groups: vec!["apple".to_owned()],
+            ..RunOptions::default()
+        };
+        let planned = |platform: Platform| {
+            plan(&task_file, Path::new("."), &options, &BTreeMap::new(), platform, false)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(planned(Platform::MacOs), 1);
+        assert_eq!(planned(Platform::Windows), 0);
+    }
+}
+
+#[cfg(test)]
 mod test_optional_tasks {
     use cli_tools_common::test_support::TempTree;
 
@@ -1294,7 +1415,7 @@ mod test_conditions_and_scopes {
         };
         let mut tasks =
             build_tasks(&task_file, &context, Path::new("/project"), &BTreeMap::new()).expect("should build");
-        resolve_selected_dependencies(&task_file, &mut tasks).expect("should resolve");
+        resolve_selected_dependencies(&task_file, Platform::current(), &mut tasks).expect("should resolve");
         let ios = tasks
             .iter()
             .find(|task| task.id == "ios-sign-in")
@@ -1322,7 +1443,7 @@ mod test_conditions_and_scopes {
         };
         let mut tasks =
             build_tasks(&task_file, &context, Path::new("/project"), &BTreeMap::new()).expect("should build");
-        let error = resolve_selected_dependencies(&task_file, &mut tasks)
+        let error = resolve_selected_dependencies(&task_file, Platform::current(), &mut tasks)
             .expect_err("a hard dependency on a disabled task should fail");
         assert!(error.to_string().contains("'web-tests', which is not enabled"));
     }
