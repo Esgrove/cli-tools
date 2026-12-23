@@ -19,6 +19,7 @@ use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, RequiredCommandConfig, TaskConfig, TaskFile};
 use crate::flag_usage::flags_used_by;
 use crate::listing::{ListedTask, TaskListOrder, TaskListSection, print_task_lists};
+use crate::platform::{Platform, PlatformSelector};
 use crate::process::CommandSpec;
 use crate::scheduler::{
     SharedState, TaskAction, TaskActionResult, TaskContext, TaskOutcome, TaskSpec, run_schedule, validate_graph,
@@ -33,6 +34,7 @@ const DEFAULT_LOG_DIR: &str = "target/xtask-logs";
 struct ConditionContext<'a> {
     flags: &'a BTreeMap<String, bool>,
     conditions: BTreeMap<String, Condition>,
+    platform: Platform,
     dry_run: bool,
     is_ci: bool,
 }
@@ -69,11 +71,10 @@ impl ConditionContext<'_> {
         if let Some(condition) = self.conditions.get(name) {
             return self.evaluate(condition, depth.saturating_add(1));
         }
+        if let Some(selector) = PlatformSelector::from_name(name) {
+            return Ok(selector.matches(self.platform));
+        }
         match name {
-            "macos" => Ok(cfg!(target_os = "macos")),
-            "linux" => Ok(cfg!(target_os = "linux")),
-            "windows" => Ok(cfg!(windows)),
-            "unix" => Ok(cfg!(unix)),
             "ci" => Ok(self.is_ci),
             "dryrun" => Ok(self.dry_run),
             other => bail!("Unknown condition '{other}'"),
@@ -154,14 +155,14 @@ pub fn run(
     note_unused_flags(task_file, options, &palette)?;
     if options.list_tasks {
         print_task_lists(
-            list_sections(task_file, root, options, builtins, env.is_ci())?,
+            list_sections(task_file, root, options, builtins, Platform::current(), env.is_ci())?,
             &palette,
             options.verbose,
         );
         return Ok(true);
     }
 
-    let tasks = plan(task_file, root, options, builtins, env.is_ci())?;
+    let tasks = plan(task_file, root, options, builtins, Platform::current(), env.is_ci())?;
     let selection_label = Selection::new(task_file, &options.groups, &options.task_ids, options.scope.as_deref())?
         .label(options.scope.as_deref());
 
@@ -205,11 +206,13 @@ pub fn plan(
     root: &Path,
     options: &RunOptions,
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
+    platform: Platform,
     is_ci: bool,
 ) -> Result<Vec<TaskSpec>> {
     let condition_context = ConditionContext {
         flags: &options.flags,
         conditions: task_file.parsed_conditions()?,
+        platform,
         dry_run: options.dry_run,
         is_ci,
     };
@@ -217,7 +220,7 @@ pub fn plan(
     plan_selection(task_file, root, &condition_context, builtins, &selection)
 }
 
-/// Name of the operating system as used by flag `platforms` and the built-in conditions.
+/// Name of the operating system as used by the `platforms` of clean paths.
 #[must_use]
 pub const fn current_os() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -250,6 +253,7 @@ fn list_sections(
     root: &Path,
     options: &RunOptions,
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
+    platform: Platform,
     is_ci: bool,
 ) -> Result<Vec<TaskListSection>> {
     let scope = options.scope.as_deref();
@@ -269,7 +273,7 @@ fn list_sections(
             && options.groups.len() == 1
             && task_file.settings.default_group.as_ref() == options.groups.first();
         let selection = Selection::new(task_file, &options.groups, &options.task_ids, scope)?;
-        let tasks = plan(task_file, root, options, builtins, is_ci)?;
+        let tasks = plan(task_file, root, options, builtins, platform, is_ci)?;
         return Ok(vec![list_section(
             task_file,
             &selection,
@@ -283,6 +287,7 @@ fn list_sections(
     let condition_context = ConditionContext {
         flags: &options.flags,
         conditions: task_file.parsed_conditions()?,
+        platform,
         dry_run: options.dry_run,
         is_ci,
     };
@@ -947,6 +952,7 @@ mod test_builtin_command_checks {
             tree.path(),
             &options,
             &BTreeMap::from([("record-call".to_owned(), builtin)]),
+            Platform::current(),
             false,
         )
         .unwrap();
@@ -1010,39 +1016,68 @@ mod test_platform_tasks {
                              [tasks.desktop]\nlabel = 'Desktop'\nplatforms = ['macos', 'windows']\ncommand = ['true']\n\
                              [tasks.unix-all]\nlabel = 'Unix all'\nplatforms = ['unix']\nwhen = 'all'\ncommand = ['true']\n";
 
-    /// IDs of the tasks a run would plan on this machine, with the `all` flag set to `all`.
-    fn planned_ids(all: bool) -> Vec<String> {
+    /// IDs of the tasks a run would plan on `platform`, with the `all` flag set to `all`.
+    fn planned_ids(platform: Platform, all: bool) -> Vec<String> {
         let task_file = TaskFile::from_toml_str(TASK_FILE).unwrap();
         let options = RunOptions {
             flags: BTreeMap::from([("all".to_owned(), all)]),
             ..RunOptions::default()
         };
-        plan(&task_file, Path::new("."), &options, &BTreeMap::new(), false)
+        plan(&task_file, Path::new("."), &options, &BTreeMap::new(), platform, false)
             .unwrap()
             .into_iter()
             .map(|task| task.id)
             .collect()
     }
 
-    /// The tasks of `TASK_FILE` that run on the operating system `os`.
-    fn expected_ids(os: &str, all: bool) -> Vec<&'static str> {
-        match os {
-            "macos" if all => vec!["everywhere", "mac", "unix", "desktop", "unix-all"],
-            "macos" => vec!["everywhere", "mac", "unix", "desktop"],
-            "linux" if all => vec!["everywhere", "linux", "unix", "unix-all"],
-            "linux" => vec!["everywhere", "linux", "unix"],
-            _ => vec!["everywhere", "windows", "desktop"],
-        }
-    }
-
     #[test]
-    fn plans_only_the_tasks_of_the_current_platform() {
-        assert_eq!(planned_ids(false), expected_ids(current_os(), false));
+    fn plans_only_the_tasks_of_the_platform() {
+        assert_eq!(
+            planned_ids(Platform::MacOs, false),
+            ["everywhere", "mac", "unix", "desktop"]
+        );
+        assert_eq!(planned_ids(Platform::Linux, false), ["everywhere", "linux", "unix"]);
+        assert_eq!(
+            planned_ids(Platform::Windows, false),
+            ["everywhere", "windows", "desktop"]
+        );
+        assert_eq!(planned_ids(Platform::Unsupported, false), ["everywhere"]);
     }
 
     #[test]
     fn platforms_and_when_must_both_hold() {
-        assert_eq!(planned_ids(true), expected_ids(current_os(), true));
+        assert_eq!(
+            planned_ids(Platform::MacOs, true),
+            ["everywhere", "mac", "unix", "desktop", "unix-all"]
+        );
+        assert_eq!(
+            planned_ids(Platform::Linux, true),
+            ["everywhere", "linux", "unix", "unix-all"]
+        );
+        assert_eq!(
+            planned_ids(Platform::Windows, true),
+            ["everywhere", "windows", "desktop"]
+        );
+        assert_eq!(planned_ids(Platform::Unsupported, true), ["everywhere"]);
+    }
+
+    #[test]
+    fn built_in_platform_conditions_match_like_platforms() {
+        let conditions = |platform: Platform| {
+            let flags = BTreeMap::new();
+            let context = ConditionContext {
+                flags: &flags,
+                conditions: BTreeMap::new(),
+                platform,
+                dry_run: false,
+                is_ci: false,
+            };
+            ["macos", "linux", "windows", "unix"].map(|name| context.is_enabled(Some(name)).unwrap())
+        };
+        assert_eq!(conditions(Platform::MacOs), [true, false, false, true]);
+        assert_eq!(conditions(Platform::Linux), [false, true, false, true]);
+        assert_eq!(conditions(Platform::Windows), [false, false, true, false]);
+        assert_eq!(conditions(Platform::Unsupported), [false; 4]);
     }
 }
 
@@ -1060,7 +1095,15 @@ mod test_optional_tasks {
     fn run_task_file(raw: &str) -> RunSummary {
         let tree = TempTree::new();
         let task_file = TaskFile::load(&tree.file_with("xtask.toml", raw)).unwrap();
-        let tasks = plan(&task_file, tree.path(), &RunOptions::default(), &BTreeMap::new(), false).unwrap();
+        let tasks = plan(
+            &task_file,
+            tree.path(),
+            &RunOptions::default(),
+            &BTreeMap::new(),
+            Platform::current(),
+            false,
+        )
+        .unwrap();
         let mut context = context_with_variables(&[]);
         context.repo_root = tree.path().to_path_buf();
         context.log_dir = tree.join("target/logs");
@@ -1158,7 +1201,7 @@ mod test_skipped_tasks {
             groups: vec!["update".to_owned()],
             ..RunOptions::default()
         };
-        let tasks = plan(&task_file, tree.path(), &options, &builtins, false).unwrap();
+        let tasks = plan(&task_file, tree.path(), &options, &builtins, Platform::current(), false).unwrap();
         let mut context = context_with_variables(&[]);
         context.repo_root = tree.path().to_path_buf();
         context.log_dir = tree.join("target/logs");
@@ -1222,10 +1265,11 @@ mod test_conditions_and_scopes {
         let task_file = TaskFile::from_toml_str(TASK_FILE).expect("should parse");
         task_file.validate(&BTreeSet::new()).expect("should validate");
         let given = flags.iter().map(|flag| ((*flag).to_owned(), true)).collect();
-        let resolved = crate::cli::resolve_flags(&task_file, &given, current_os()).expect("should resolve");
+        let resolved = crate::cli::resolve_flags(&task_file, &given, Platform::current()).expect("should resolve");
         let context = ConditionContext {
             flags: &resolved,
             conditions: task_file.parsed_conditions().expect("should parse conditions"),
+            platform: Platform::current(),
             dry_run,
             is_ci: false,
         };
@@ -1252,10 +1296,11 @@ mod test_conditions_and_scopes {
     fn soft_dependencies_only_apply_to_active_tasks() {
         let task_file = TaskFile::from_toml_str(TASK_FILE).expect("should parse");
         let given = BTreeMap::from([("ios".to_owned(), true)]);
-        let flags = crate::cli::resolve_flags(&task_file, &given, current_os()).expect("should resolve");
+        let flags = crate::cli::resolve_flags(&task_file, &given, Platform::current()).expect("should resolve");
         let context = ConditionContext {
             flags: &flags,
             conditions: task_file.parsed_conditions().expect("should parse conditions"),
+            platform: Platform::current(),
             dry_run: false,
             is_ci: false,
         };
@@ -1278,10 +1323,12 @@ mod test_conditions_and_scopes {
             "{TASK_FILE}\n[[tasks]]\nid = \"needs-web\"\nlabel = \"Needs web\"\ndeps = [\"web-tests\"]\ncommand = [\"true\"]\n"
         );
         let task_file = TaskFile::from_toml_str(&raw).expect("should parse");
-        let flags = crate::cli::resolve_flags(&task_file, &BTreeMap::new(), current_os()).expect("should resolve");
+        let flags =
+            crate::cli::resolve_flags(&task_file, &BTreeMap::new(), Platform::current()).expect("should resolve");
         let context = ConditionContext {
             flags: &flags,
             conditions: task_file.parsed_conditions().expect("should parse conditions"),
+            platform: Platform::current(),
             dry_run: false,
             is_ci: false,
         };

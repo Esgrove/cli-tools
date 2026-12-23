@@ -551,6 +551,7 @@ and a spinner names the crates being compiled when the build takes longer than a
 - `help.rs` - The help of the task groups and tasks named before `-h` or `--help`
 - `config.rs` - Task file discovery, schema, and validation, including the task groups
 - `condition.rs` - The boolean expression parser for `when` and `[conditions]`
+- `platform.rs` - The `Platform` a run is on, and the `platforms` entries that select platforms
 - `flag_usage.rs` - The project flags a set of tasks uses, shown in the group and task help
 - `runner.rs` - Turning the task file into scheduled tasks, variable expansion, and exports
 - `selection.rs` - Splitting positional names into groups and task IDs, and choosing the tasks of a run

@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::clean::RepoCleanConfig;
 use crate::condition::{BUILTIN_CONDITIONS, Condition};
+use crate::platform::{PlatformSelector, join_selectors};
 
 /// Default task file name searched for in the current directory and its parents.
 pub const TASK_FILE_NAME: &str = "xtask.toml";
@@ -33,11 +34,6 @@ pub const RESERVED_LONG_FLAGS: &[&str] = &[
     "verbose",
     "version",
 ];
-
-/// Platforms a flag or task can be limited to with `platforms`, where `unix` covers both macOS and Linux.
-///
-/// Each name is also a built-in condition with the same meaning.
-const PLATFORMS: &[&str] = &["macos", "linux", "windows", "unix"];
 
 /// Names of the subcommands, which cannot be used as task IDs or group names.
 const SUBCOMMANDS: &[&str] = &["clean", "completion", "list"];
@@ -125,7 +121,7 @@ pub struct FlagConfig {
     /// Platforms the flag is supported on (`macos`, `linux`, `windows`, or `unix` for both macOS and Linux),
     /// empty for all.
     #[serde(default)]
-    pub platforms: Vec<String>,
+    pub platforms: Vec<PlatformSelector>,
 }
 
 /// One `[scopes.<name>]` entry.
@@ -203,7 +199,7 @@ pub struct TaskConfig {
     ///
     /// On other platforms the task is left out like a task whose `when` condition is off.
     #[serde(default)]
-    pub platforms: Vec<String>,
+    pub platforms: Vec<PlatformSelector>,
     /// Project flags the task reads while it runs, besides the ones its `when` names,
     /// for example a builtin calling `context.flag` or a command reading `XTASK_FLAG_<NAME>`.
     ///
@@ -408,7 +404,7 @@ impl TaskFile {
         }
     }
 
-    /// Validate project flag names, short options, cross-references, and platforms.
+    /// Validate project flag names, short options, and cross-references.
     fn validate_flags(&self) -> Result<()> {
         let mut shorts = BTreeMap::new();
         for (name, flag) in &self.flags {
@@ -442,7 +438,6 @@ impl TaskFile {
                     bail!("Flag '{name}' refers to unknown flag '{referenced}'");
                 }
             }
-            check_platforms(&flag.platforms, &format!("Flag '{name}'"))?;
         }
         Ok(())
     }
@@ -470,7 +465,6 @@ impl TaskFile {
                 Condition::parse(expression).with_context(|| format!("Invalid 'when' for task '{}'", task.id))?;
             self.check_identifiers(&condition, &format!("task '{}'", task.id))?;
         }
-        check_platforms(&task.platforms, &format!("Task '{}'", task.id))?;
         if let Some(flag) = task.flags.iter().find(|flag| !self.flags.contains_key(*flag)) {
             bail!("Task '{}' lists unknown flag '{flag}' in flags", task.id);
         }
@@ -704,8 +698,8 @@ impl TaskConfig {
     pub fn condition(&self) -> Option<String> {
         let platforms = match self.platforms.as_slice() {
             [] => None,
-            [platform] => Some(platform.clone()),
-            platforms => Some(format!("({})", platforms.join(" || "))),
+            [platform] => Some(platform.to_string()),
+            platforms => Some(format!("({})", join_selectors(platforms, " || "))),
         };
         match (platforms, &self.when) {
             (None, None) => None,
@@ -799,20 +793,6 @@ pub const fn default_priority() -> u32 {
 #[must_use]
 pub fn platform_matches(platform: &str, os: &str) -> bool {
     platform == os || (platform == "unix" && os != "windows")
-}
-
-/// Check that every entry of a `platforms` list names a known platform, with `owner` naming the flag or task.
-fn check_platforms(platforms: &[String], owner: &str) -> Result<()> {
-    if let Some(platform) = platforms
-        .iter()
-        .find(|platform| !PLATFORMS.contains(&platform.as_str()))
-    {
-        bail!(
-            "{owner} lists unknown platform '{platform}'. Supported: {}",
-            PLATFORMS.join(", ")
-        );
-    }
-    Ok(())
 }
 
 /// Read `tasks` from either `[tasks.<id>]` tables keyed by task ID or a `[[tasks]]` array of tables.
@@ -1059,17 +1039,38 @@ mod test_task_platforms {
     }
 
     #[test]
-    fn validates_task_platforms() {
-        let validate = |platforms: &str| {
+    fn parses_task_platforms() {
+        let parse = |platforms: &str| {
             TaskFile::from_toml_str(&format!(
                 "[tasks.build]\nlabel = 'Build'\ncommand = ['make']\nplatforms = {platforms}"
             ))
-            .unwrap()
-            .validate(&BTreeSet::new())
         };
-        validate("['macos', 'linux', 'windows', 'unix']").unwrap();
-        let error = validate("['beos']").unwrap_err().to_string();
-        assert!(error.contains("Task 'build' lists unknown platform 'beos'"), "{error}");
+        let task_file = parse("['macos', 'linux', 'windows', 'unix']").unwrap();
+        task_file.validate(&BTreeSet::new()).unwrap();
+        assert_eq!(
+            task_file.tasks[0].platforms,
+            [
+                PlatformSelector::MacOs,
+                PlatformSelector::Linux,
+                PlatformSelector::Windows,
+                PlatformSelector::Unix
+            ]
+        );
+    }
+
+    /// The TOML error quotes the line of the unknown name, so it shows which entry to fix.
+    #[test]
+    fn unknown_platform_error_shows_the_line_and_the_supported_names() {
+        for table in ["tasks.build", "flags.tmux"] {
+            let raw = format!("[{table}]\nplatforms = ['beos']\n");
+            let error = TaskFile::from_toml_str(&raw).unwrap_err().to_string();
+            assert!(error.contains("line 2"), "{error}");
+            assert!(error.contains("platforms = ['beos']"), "{error}");
+            assert!(
+                error.contains("unknown variant `beos`, expected one of `macos`, `linux`, `windows`, `unix`"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

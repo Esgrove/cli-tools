@@ -36,6 +36,7 @@ mod delegation;
 mod flag_usage;
 mod help;
 mod listing;
+mod platform;
 mod preset;
 mod process;
 mod runner;
@@ -64,6 +65,7 @@ pub use cli_tools_common::{
 pub use crate::builtin::Builtin;
 pub use crate::cli::RunOptions;
 pub use crate::config::{TASK_FILE_NAME, TaskFile, TaskFileLocation, find_task_file};
+pub use crate::platform::Platform;
 pub use crate::process::{CommandOutput, CommandSpec, command_exists, find_command, require_command, run_capture};
 pub use crate::scheduler::{TaskActionResult, TaskContext};
 
@@ -228,7 +230,7 @@ impl Runner {
         }
         project.task_file.validate(&builtins.keys().cloned().collect())?;
         let user_config = UserConfig::load()?;
-        let options = parsed.into_options(&project.task_file, &user_config, runner::current_os())?;
+        let options = parsed.into_options(&project.task_file, &user_config, Platform::current())?;
 
         let mut variables = BTreeMap::new();
         for (name, provider) in &self.variables {
@@ -272,8 +274,15 @@ impl Runner {
             Some(&project.task_file),
             project.location.as_ref(),
         )?;
-        let options = parsed.into_options(&project.task_file, &UserConfig::default(), runner::current_os())?;
-        let tasks = runner::plan(&project.task_file, &project.root, &options, &builtins, false)?;
+        let options = parsed.into_options(&project.task_file, &UserConfig::default(), Platform::current())?;
+        let tasks = runner::plan(
+            &project.task_file,
+            &project.root,
+            &options,
+            &builtins,
+            Platform::current(),
+            false,
+        )?;
         Ok(tasks.into_iter().map(|task| task.id).collect())
     }
 

@@ -17,6 +17,7 @@ use clap::builder::styling::Style;
 use crate::cli::{Args, parse_args, project_flag_args};
 use crate::config::{CommandStepConfig, TaskConfig, TaskFile, TaskFileLocation};
 use crate::flag_usage::flags_used_by;
+use crate::platform::join_selectors;
 use crate::process::shell_quote;
 use crate::selection::with_prerequisites;
 
@@ -222,7 +223,7 @@ fn task_command(task_file: &TaskFile, task: &TaskConfig, header: Style) -> clap:
         settings.push(("Runs when", when.clone()));
     }
     if !task.platforms.is_empty() {
-        settings.push(("Platforms", task.platforms.join(", ")));
+        settings.push(("Platforms", join_selectors(&task.platforms, ", ")));
     }
     let groups = if task.groups.is_empty() {
         "none, runs when no task or group is named".to_owned()

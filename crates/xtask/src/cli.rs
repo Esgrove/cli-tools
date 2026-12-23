@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::clean::{CliCleanOverrides, UserCleanConfig};
 use crate::config::{GroupConfig, TaskFile, TaskFileLocation};
 use crate::help::heading;
+use crate::platform::{Platform, covers_platform, join_selectors};
 use crate::process::shell_quote;
 use crate::selection::SelectedNames;
 
@@ -317,8 +318,13 @@ impl ParsedCli {
     /// Without names the default group is selected.
     /// The selected groups' `jobs` and `fail_fast` take precedence over the task file settings and user config,
     /// and the smallest `jobs` applies when several groups set it.
-    pub fn into_options(self, task_file: &TaskFile, user_config: &UserConfig, current_os: &str) -> Result<RunOptions> {
-        let flags = resolve_flags(task_file, &self.flags, current_os)?;
+    pub fn into_options(
+        self,
+        task_file: &TaskFile,
+        user_config: &UserConfig,
+        platform: Platform,
+    ) -> Result<RunOptions> {
+        let flags = resolve_flags(task_file, &self.flags, platform)?;
         let given_flags = self
             .flags
             .iter()
@@ -691,11 +697,11 @@ pub fn project_flag_args(task_file: &TaskFile) -> Vec<Arg> {
 ///
 /// # Errors
 ///
-/// Returns an error if an enabled flag requires a flag that is off or is not supported on `current_os`.
+/// Returns an error if an enabled flag requires a flag that is off or is not supported on `platform`.
 pub fn resolve_flags(
     task_file: &TaskFile,
     given: &BTreeMap<String, bool>,
-    current_os: &str,
+    platform: Platform,
 ) -> Result<BTreeMap<String, bool>> {
     let mut resolved: BTreeMap<String, bool> = task_file
         .flags
@@ -730,13 +736,11 @@ pub fn resolve_flags(
                 bail!("--{name} requires --{required}");
             }
         }
-        if !flag.platforms.is_empty()
-            && !flag
-                .platforms
-                .iter()
-                .any(|platform| crate::config::platform_matches(platform, current_os))
-        {
-            bail!("--{name} is only supported on {}", flag.platforms.join(", "));
+        if !covers_platform(&flag.platforms, platform) {
+            bail!(
+                "--{name} is only supported on {}",
+                join_selectors(&flag.platforms, ", ")
+            );
         }
     }
     Ok(resolved)
@@ -839,10 +843,10 @@ mod test_helpers {
         TaskFile::from_toml_str(MOBILE_PROJECT_FLAGS).expect("flags should parse")
     }
 
-    pub fn options(argv: &[&str], current_os: &str) -> Result<RunOptions> {
+    pub fn options(argv: &[&str], platform: Platform) -> Result<RunOptions> {
         let task_file = task_file();
         let parsed = parse_args(argv, Some(&task_file), None)?;
-        parsed.into_options(&task_file, &UserConfig::default(), current_os)
+        parsed.into_options(&task_file, &UserConfig::default(), platform)
     }
 }
 
@@ -862,7 +866,7 @@ mod test_argument_parsing {
 
     #[test]
     fn parses_combined_short_project_flags_and_task_ids() {
-        let options = options(&["xtask", "-awu", "-j", "3", "fmt", "clippy"], "macos").expect("should parse");
+        let options = options(&["xtask", "-awu", "-j", "3", "fmt", "clippy"], Platform::MacOs).expect("should parse");
         assert!(options.flag("all"));
         assert!(options.flag("web"));
         assert!(options.flag("show-ui"));
@@ -907,13 +911,14 @@ mod test_argument_parsing {
 
     #[test]
     fn parses_list_subcommand_with_project_flags_and_scope() {
-        let trailing = options(&["xtask", "list", "-a", "--scope", "mobile", "fmt"], "macos").expect("should parse");
+        let trailing =
+            options(&["xtask", "list", "-a", "--scope", "mobile", "fmt"], Platform::MacOs).expect("should parse");
         assert!(trailing.list_tasks);
         assert!(trailing.flag("all"));
         assert_eq!(trailing.scope.as_deref(), Some("mobile"));
         assert_eq!(trailing.task_ids, ["fmt"]);
 
-        let leading = options(&["xtask", "-a", "list"], "macos").expect("should parse");
+        let leading = options(&["xtask", "-a", "list"], Platform::MacOs).expect("should parse");
         assert!(leading.list_tasks);
         assert!(leading.flag("all"));
         assert_eq!(leading.task_ids, [] as [std::string::String; 0]);
@@ -921,7 +926,7 @@ mod test_argument_parsing {
 
     #[test]
     fn run_without_subcommand_does_not_list() {
-        let options = options(&["xtask", "fmt"], "macos").expect("should parse");
+        let options = options(&["xtask", "fmt"], Platform::MacOs).expect("should parse");
         assert!(!options.list_tasks);
     }
 
@@ -1045,49 +1050,50 @@ mod test_flag_resolution {
 
     #[test]
     fn applies_implied_flags() {
-        let options = options(&["xtask", "--all"], "linux").expect("should parse");
+        let options = options(&["xtask", "--all"], Platform::Linux).expect("should parse");
         assert!(options.flag("all") && options.flag("web"));
     }
 
     #[test]
     fn enforces_requires() {
-        let error = options(&["xtask", "-n"], "linux").expect_err("android needs sign-in");
+        let error = options(&["xtask", "-n"], Platform::Linux).expect_err("android needs sign-in");
         assert_eq!(error.to_string(), "--android requires --sign-in");
-        assert!(options(&["xtask", "-sn"], "linux").is_ok());
-        assert!(options(&["xtask", "-u"], "macos").is_err());
+        assert!(options(&["xtask", "-sn"], Platform::Linux).is_ok());
+        assert!(options(&["xtask", "-u"], Platform::MacOs).is_err());
     }
 
     #[test]
     fn enforces_platforms() {
-        let error = options(&["xtask", "-au"], "linux").expect_err("show-ui is macOS only");
+        let error = options(&["xtask", "-au"], Platform::Linux).expect_err("show-ui is macOS only");
         assert_eq!(error.to_string(), "--show-ui is only supported on macos");
     }
 
     #[test]
     fn unix_platform_covers_macos_and_linux() {
         let task_file = TaskFile::from_toml_str("[flags.tmux]\nshort = \"t\"\nplatforms = [\"unix\"]").unwrap();
-        let run = |current_os: &str| {
+        let run = |platform: Platform| {
             parse_args(["xtask", "-t"], Some(&task_file), None)
                 .unwrap()
-                .into_options(&task_file, &UserConfig::default(), current_os)
+                .into_options(&task_file, &UserConfig::default(), platform)
         };
-        assert!(run("macos").is_ok());
-        assert!(run("linux").is_ok());
+        assert!(run(Platform::MacOs).is_ok());
+        assert!(run(Platform::Linux).is_ok());
         assert_eq!(
-            run("windows").unwrap_err().to_string(),
+            run(Platform::Windows).unwrap_err().to_string(),
             "--tmux is only supported on unix"
         );
+        assert!(run(Platform::Unsupported).is_err());
     }
 
     #[test]
     fn builds_rerun_prefix_from_given_flags_only() {
-        let options = options(&["xtask", "-a", "-s"], "linux").expect("should parse");
+        let options = options(&["xtask", "-a", "-s"], Platform::Linux).expect("should parse");
         assert_eq!(options.rerun_prefix, "./test.sh --all --sign-in");
 
         let task_file = task_file();
         let parsed = parse_args(["xtask", "-C", "my tasks.toml"], Some(&task_file), None).expect("should parse");
         let options = parsed
-            .into_options(&task_file, &UserConfig::default(), "linux")
+            .into_options(&task_file, &UserConfig::default(), Platform::Linux)
             .expect("should resolve");
         assert_eq!(options.rerun_prefix, "./test.sh --config 'my tasks.toml'");
     }
@@ -1099,7 +1105,7 @@ mod test_flag_resolution {
             UserConfig::from_toml_str("[xtask]\njobs = 9\noutput = \"ci\"\nfail_fast = true").expect("should parse");
         let options = parse_args(["xtask"], Some(&task_file), None)
             .expect("should parse")
-            .into_options(&task_file, &user, "linux")
+            .into_options(&task_file, &user, Platform::Linux)
             .expect("should resolve");
         assert_eq!(options.jobs, 2);
         assert_eq!(options.output, OutputMode::Ci);
@@ -1107,7 +1113,7 @@ mod test_flag_resolution {
 
         let options = parse_args(["xtask", "-j", "4", "-O", "plain"], Some(&task_file), None)
             .expect("should parse")
-            .into_options(&task_file, &user, "linux")
+            .into_options(&task_file, &user, Platform::Linux)
             .expect("should resolve");
         assert_eq!(options.jobs, 4);
         assert_eq!(options.output, OutputMode::Plain);
@@ -1238,7 +1244,7 @@ mod test_group_options {
         task_file.validate(&std::collections::BTreeSet::new()).unwrap();
         parse_args(argv, Some(&task_file), None)
             .unwrap()
-            .into_options(&task_file, &UserConfig::default(), "macos")
+            .into_options(&task_file, &UserConfig::default(), Platform::MacOs)
             .unwrap()
     }
 
