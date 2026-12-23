@@ -11,7 +11,7 @@ updates:
     schedule:
       interval: "weekly"
     commit-message:
-      prefix: ""
+      prefix: "dependabot"
 
   # Rust
   - package-ecosystem: "cargo"
@@ -19,7 +19,7 @@ updates:
     schedule:
       interval: "weekly"
     commit-message:
-      prefix: ""
+      prefix: "dependabot"
     groups:
       rust:
         patterns:
