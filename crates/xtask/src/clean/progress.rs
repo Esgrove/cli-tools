@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use cli_tools_common::{format_number, format_size};
 use console::Term;
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+use crate::ui::write_elapsed;
 
 /// Maximum terminal redraw rate for `xtask clean` progress bars.
 const CLEAN_DRAW_HZ: u8 = 15;
@@ -323,36 +325,31 @@ fn format_active_targets(active: &[String]) -> String {
     }
 }
 
-/// Format elapsed progress time to tenths of a second (`1.2s`).
-fn format_elapsed_tenths(state: &ProgressState, writer: &mut dyn std::fmt::Write) {
-    let _ = write!(writer, "{:.1}s", state.elapsed().as_secs_f64());
-}
-
 /// Build the indeterminate spinner style used during target discovery.
 fn build_spinner_style(colors_enabled: bool) -> ProgressStyle {
     let template = if colors_enabled {
-        "{spinner:.cyan} {msg} ({elapsed_tenths})"
+        "{spinner:.cyan} {msg} ({elapsed_text})"
     } else {
-        "{spinner} {msg} ({elapsed_tenths})"
+        "{spinner} {msg} ({elapsed_text})"
     };
     ProgressStyle::with_template(template)
         .unwrap_or_else(|_| ProgressStyle::default_spinner())
         .tick_strings(SPINNER_TICKS)
-        .with_key("elapsed_tenths", format_elapsed_tenths)
+        .with_key("elapsed_text", write_elapsed)
 }
 
 /// Build the determinate bar style used during scanning and deletion.
 fn build_bar_style(colors_enabled: bool, unit: &str) -> ProgressStyle {
     let template = if colors_enabled {
-        format!("{{spinner:.cyan}} [{{bar:20.cyan/dim}}] {{pos}}/{{len}} {unit} │ {{elapsed_tenths}} │ {{wide_msg}}")
+        format!("{{spinner:.cyan}} [{{bar:20.cyan/dim}}] {{pos}}/{{len}} {unit} │ {{elapsed_text}} │ {{wide_msg}}")
     } else {
-        format!("{{spinner}} [{{bar:20}}] {{pos}}/{{len}} {unit} │ {{elapsed_tenths}} │ {{wide_msg}}")
+        format!("{{spinner}} [{{bar:20}}] {{pos}}/{{len}} {unit} │ {{elapsed_text}} │ {{wide_msg}}")
     };
     ProgressStyle::with_template(&template)
         .unwrap_or_else(|_| ProgressStyle::default_bar())
         .progress_chars("█▓░")
         .tick_strings(SPINNER_TICKS)
-        .with_key("elapsed_tenths", format_elapsed_tenths)
+        .with_key("elapsed_text", write_elapsed)
 }
 
 #[cfg(test)]

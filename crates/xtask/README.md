@@ -84,7 +84,7 @@ FAIL cargo-clippy — Rust lints (14.2s)
   Re-run: xtask --all cargo-clippy
   ...
 
-Result: 27 passed, 1 failed, 1 blocked, 0 skipped (wall: 412.0s, cumulative: 1032.5s, speedup: 2.51x)
+Result: 27 passed, 1 failed, 1 blocked, 0 skipped (wall: 6m 52s, cumulative: 17m 12s, speedup: 2.51x)
 Logs:   target/xtask-logs/20261124T120000Z
 Note:   Rust coverage: target/llvm-cov/html/index.html
 ```

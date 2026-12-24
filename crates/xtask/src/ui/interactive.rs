@@ -7,11 +7,11 @@ use std::io;
 use std::sync::Mutex;
 
 use console::Term;
-use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle, TermLike};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle, TermLike};
 
 use super::{
     DEFAULT_EXPANDED_TAIL_LINES, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MAX_EXPANDED_CONCURRENCY,
-    MIN_EXPANDED_TERMINAL_ROWS, SINGLE_TASK_TAIL_LINES, StylePalette, TWO_TASKS_TAIL_LINES,
+    MIN_EXPANDED_TERMINAL_ROWS, SINGLE_TASK_TAIL_LINES, StylePalette, TWO_TASKS_TAIL_LINES, write_elapsed,
 };
 use crate::scheduler::TaskOutcome;
 
@@ -266,19 +266,14 @@ pub(super) fn build_overall_progress_style(colors_enabled: bool) -> ProgressStyl
 /// Build the `indicatif` spinner style for an individual running task.
 pub(super) fn build_task_spinner_style(colors_enabled: bool) -> ProgressStyle {
     let template = if colors_enabled {
-        "  {spinner:.cyan} {prefix} ({elapsed_tenths}){msg}"
+        "  {spinner:.cyan} {prefix} ({elapsed_text}){msg}"
     } else {
-        "  {spinner} {prefix} ({elapsed_tenths}){msg}"
+        "  {spinner} {prefix} ({elapsed_text}){msg}"
     };
     ProgressStyle::with_template(template)
         .unwrap_or_else(|_| ProgressStyle::default_spinner())
         .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "])
-        .with_key(
-            "elapsed_tenths",
-            |state: &ProgressState, writer: &mut dyn std::fmt::Write| {
-                let _ = write!(writer, "{:.1}s", state.elapsed().as_secs_f64());
-            },
-        )
+        .with_key("elapsed_text", write_elapsed)
 }
 
 #[cfg(test)]

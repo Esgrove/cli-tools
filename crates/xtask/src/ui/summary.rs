@@ -4,6 +4,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use cli_tools_common::format_duration_seconds;
+
 use super::{Reporter, ReporterBackend, collect_failure_tail, display_relative_path, task_count};
 use crate::scheduler::{RunSummary, TaskOutcome, TaskReport};
 
@@ -81,7 +83,9 @@ impl Reporter {
             };
             lines.push(format!(
                 "Result: {passed_str}, {failed_str}, {blocked} blocked, {skipped} skipped \
-                 (wall: {wall:.1}s, cumulative: {total:.1}s, speedup: {speedup:.2}x)"
+                 (wall: {}, cumulative: {}, speedup: {speedup:.2}x)",
+                format_duration_seconds(wall),
+                format_duration_seconds(total),
             ));
             lines.push(format!(
                 "Logs:   {}",
@@ -126,10 +130,10 @@ impl Reporter {
                 lines.push(format!("::group::FAIL {} ({})", report.id, report.label));
             }
             let header = self.palette.fail.apply_to(format!(
-                "FAIL {} — {} ({:.1}s)",
+                "FAIL {} — {} ({})",
                 report.id,
                 report.label,
-                report.duration.as_secs_f64()
+                format_duration_seconds(report.duration.as_secs_f64())
             ));
             lines.push(header.to_string());
             lines.push(format!("  Error:  {err}"));
@@ -303,5 +307,44 @@ mod test_summary {
         );
         assert!(tail[1].starts_with("Note:   "), "{tail:?}");
         assert!(tail[2].starts_with("Logs:   "), "{tail:?}");
+    }
+
+    #[test]
+    fn long_runs_report_minutes_and_seconds() {
+        let config = UiConfig {
+            mode: ResolvedOutputMode::Plain,
+            colors_enabled: false,
+            github_actions: false,
+            tail_lines: None,
+            dry_run: false,
+            rerun_prefix: "xtask".to_owned(),
+        };
+        let (reporter, buffer) = Reporter::line_to_buffer(config);
+        let repo_root = std::env::temp_dir();
+        let summary = RunSummary {
+            reports: vec![TaskReport {
+                id: "build-rust-release".to_owned(),
+                label: "Rust release build".to_owned(),
+                outcome: TaskOutcome::Failed("Command exited with status 101".to_owned()),
+                duration: Duration::from_millis(323_400),
+                log_path: None,
+                rerun_hint: None,
+            }],
+            wall_duration: Duration::from_millis(323_400),
+            log_dir: repo_root.join("target/xtask-logs"),
+            notes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        reporter.finish_and_print_summary(&summary, &repo_root, false);
+
+        let rendered = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(
+            rendered.contains("FAIL build-rust-release — Rust release build (5m 23s)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("(wall: 5m 23s, cumulative: 5m 23s, speedup: 1.00x)"),
+            "{rendered}"
+        );
     }
 }

@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cli_tools_common::path_to_slash_string;
+use cli_tools_common::{format_duration_seconds, path_to_slash_string};
 use console::{Style, Term, truncate_str};
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState};
 
 use self::interactive::{
     CleanLineTerm, InteractiveState, build_overall_progress_style, build_task_spinner_style, compute_effective_tail,
@@ -193,11 +193,11 @@ impl StylePalette {
         }
     }
 
-    /// Style a `(1.2s)` parenthesized duration according to fast/medium/slow thresholds.
+    /// Style a `(1.2s)` or `(5m 23s)` parenthesized duration according to fast/medium/slow thresholds.
     #[must_use]
     pub fn style_paren_duration(&self, duration: Duration) -> String {
         let secs = duration.as_secs_f64();
-        let text = format!("({secs:.1}s)");
+        let text = format!("({})", format_duration_seconds(secs));
         self.duration_style(secs).apply_to(text).to_string()
     }
 
@@ -597,7 +597,10 @@ impl Reporter {
         let running_list: Vec<String> = guard
             .active
             .iter()
-            .map(|(id, task)| format!("{id} ({:.1}s)", task.started_at.elapsed().as_secs_f64()))
+            .map(|(id, task)| {
+                let elapsed = format_duration_seconds(task.started_at.elapsed().as_secs_f64());
+                format!("{id} ({elapsed})")
+            })
             .collect();
         let prefix = self.line_prefix(&self.palette.info, "WAIT ");
         let line = format!(
@@ -660,8 +663,9 @@ impl Reporter {
 
     /// Format the lock badge and live output tail message for one active task slot.
     fn format_task_slot_message(&self, id: &str, task: &ActiveTask, effective_tail: usize, cols: usize) -> String {
-        // Header prefix is `"  ⠋ <id> (99.9s)"` (~14 columns plus id width).
-        let header_used = id.len().saturating_add(16);
+        // The header is `"  ⠋ <id> (1h 02m 03s)"` at its widest, 17 columns plus the id width,
+        // and the message adds up to two leading spaces.
+        let header_used = id.len().saturating_add(19);
         let header_budget = cols.saturating_sub(header_used).saturating_sub(1);
 
         if effective_tail == 0 {
@@ -812,6 +816,11 @@ pub fn format_wall_timestamp(elapsed: Duration) -> String {
     format!("[{mins:02}:{secs:02}.{tenths}]")
 }
 
+/// Write the elapsed time of a progress bar, such as `1.2s` or `5m 23s`, for use as a template key.
+pub fn write_elapsed(state: &ProgressState, writer: &mut dyn std::fmt::Write) {
+    let _ = writer.write_str(&format_duration_seconds(state.elapsed().as_secs_f64()));
+}
+
 /// Escape message data for GitHub Actions workflow commands (`::error ...::<data>`).
 #[must_use]
 pub fn escape_gha_data(value: &str) -> String {
@@ -929,6 +938,9 @@ mod test_style_palette {
                 .contains("\x1b[")
         );
         assert_eq!(colored.style_paren_duration(Duration::from_secs(15)), "(15.0s)");
+        assert_eq!(plain.style_paren_duration(Duration::from_millis(59_900)), "(59.9s)");
+        assert_eq!(plain.style_paren_duration(Duration::from_millis(323_400)), "(5m 23s)");
+        assert_eq!(plain.style_paren_duration(Duration::from_secs(3723)), "(1h 02m 03s)");
     }
 }
 
