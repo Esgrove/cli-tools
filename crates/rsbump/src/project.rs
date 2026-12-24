@@ -961,11 +961,8 @@ fn read_git_state_for_scope(root: &Path, scope: &ProjectScope) -> Result<(GitSta
         return Ok((GitState::default(), layout));
     }
 
-    let mut is_dirty = if layout.toplevel.is_some() {
-        has_changes_for_pathspecs(root, &layout.pathspecs, "--untracked-files=normal")?
-    } else {
-        false
-    };
+    let mut is_dirty =
+        layout.toplevel.is_some() && has_changes_for_pathspecs(root, &layout.pathspecs, "--untracked-files=normal")?;
 
     if !is_dirty && layout.cross_repository {
         for target in &scope.external_targets {

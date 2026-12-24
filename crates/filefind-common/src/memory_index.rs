@@ -237,13 +237,13 @@ impl MemoryIndex {
 
     /// Return the total number of live files and directories currently held in memory.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.by_path.len()
     }
 
     /// Return whether the index contains no live entries.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.by_path.is_empty()
     }
 
