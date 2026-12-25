@@ -60,6 +60,10 @@ harness = false
 required-features = ["diff"]
 
 [[bench]]
+name = "copy"
+harness = false
+
+[[bench]]
 name = "date"
 harness = false
 
