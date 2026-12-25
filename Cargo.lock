@@ -780,8 +780,10 @@ name = "cli-tools-filemove"
 version = "17.3.0"
 dependencies = [
  "anyhow",
+ "cli-tools-common",
  "proptest",
  "serde",
+ "walkdir 3.1.1",
 ]
 
 [[package]]

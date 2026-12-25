@@ -14,9 +14,12 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+cli-tools-common = { workspace = true }
 serde = { workspace = true }
+walkdir = { workspace = true }
 
 [dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 
 [lints]
