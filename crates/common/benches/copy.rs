@@ -7,12 +7,19 @@
 use std::fs;
 use std::hint::black_box;
 use std::io::{self, Write};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 
-use cli_tools_common::file_handling::{copy_dir_recursive, copy_file_with_times};
+use cli_tools_common::OverwritePolicy;
+use cli_tools_common::file_handling::{
+    CopyOptions, PipelineOptions, copy_dir_recursive, copy_file_with_times, stage_file_copy_pipelined,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_NO_BUFFERING, COPYFILE2_EXTENDED_PARAMETERS, CopyFile2};
 
 /// Size of the generated large file.
 const LARGE_FILE_SIZE: usize = 1024 * 1024 * 1024;
@@ -97,7 +104,57 @@ fn bench_large_file(criterion: &mut Criterion) {
             })
         });
     });
+    group.bench_function("pipelined", |bencher| {
+        bencher.iter_custom(|iterations| {
+            time_copies(iterations, &target, |target| {
+                copy_pipelined(&source, target);
+            })
+        });
+    });
+    #[cfg(windows)]
+    for (name, flags) in [("copyfile2", 0), ("copyfile2_unbuffered", COPY_FILE_NO_BUFFERING)] {
+        group.bench_function(name, |bencher| {
+            bencher.iter_custom(|iterations| {
+                time_copies(iterations, &target, |target| {
+                    copy_with_system_call(&source, target, flags)
+                })
+            });
+        });
+    }
     group.finish();
+}
+
+/// Copy one file through the reader and writer pipeline.
+fn copy_pipelined(source: &Path, target: &Path) {
+    stage_file_copy_pipelined(
+        source,
+        target,
+        CopyOptions::new(OverwritePolicy::Error),
+        PipelineOptions::default(),
+        &mut |chunk| {
+            black_box(chunk);
+        },
+        &|_| true,
+    )
+    .expect("copy")
+    .publish(OverwritePolicy::Error)
+    .expect("publish");
+}
+
+/// Copy one file with `CopyFile2`, the copy function of Windows.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "the comparison calls the Win32 copy function")]
+fn copy_with_system_call(source: &Path, target: &Path, flags: u32) {
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let parameters = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: u32::try_from(size_of::<COPYFILE2_EXTENDED_PARAMETERS>()).expect("structure size"),
+        dwCopyFlags: flags,
+        ..Default::default()
+    };
+    let (source, target) = (wide(source), wide(target));
+    // SAFETY: Both paths are null terminated and outlive the call, and the parameters carry their own size.
+    let result = unsafe { CopyFile2(source.as_ptr(), target.as_ptr(), &raw const parameters) };
+    assert!(result >= 0, "CopyFile2 failed with {result:#x}");
 }
 
 /// Measure copying a tree of small files.

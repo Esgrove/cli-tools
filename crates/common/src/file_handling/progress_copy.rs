@@ -41,14 +41,16 @@ pub(super) fn copy_with_progress<R: Read, W: Write>(
         writer.write_all(chunk)?;
         copied += count as u64;
         if !progress(count as u64) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Copy stopped by the progress callback",
-            ));
+            return Err(stopped_error());
         }
     }
     writer.flush()?;
     Ok(copied)
+}
+
+/// The error of a copy that its progress callback stopped.
+pub(super) fn stopped_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Copy stopped by the progress callback")
 }
 
 #[cfg(test)]

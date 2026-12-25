@@ -223,7 +223,9 @@ so that benchmarks can import them directly without duplicating code.
 
 ### Benchmark structure
 
-- `crates/common/benches/copy.rs` - Copying one 1 GiB file and a tree of 5000 small files
+- `crates/common/benches/copy.rs` - Copying one 1 GiB file with buffered copies,
+  the reader and writer pipeline, and `CopyFile2`,
+  and a tree of 5000 small files
 - `crates/common/benches/date.rs` - Date parsing and reordering
 - `crates/common/benches/lib.rs` - Shared utility functions
 - `crates/common/benches/simd.rs` - SIMD byte scanning kernels against the scalar code they replace,

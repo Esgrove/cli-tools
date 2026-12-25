@@ -63,6 +63,7 @@ required-features = ["diff"]
 [[bench]]
 name = "copy"
 harness = false
+required-features = ["transfer"]
 
 [[bench]]
 name = "date"

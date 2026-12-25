@@ -25,6 +25,8 @@ use crate::paths::trash_or_delete_file;
 mod copy;
 mod identity;
 mod path_change;
+#[cfg(feature = "transfer")]
+mod pipelined_copy;
 mod progress_copy;
 mod staged_copy;
 
@@ -48,6 +50,8 @@ pub use identity::{
     paths_refer_to_same_file,
 };
 pub use path_change::PathChange;
+#[cfg(feature = "transfer")]
+pub use pipelined_copy::{ChunkObserver, PipelineOptions, read_file_unbuffered, stage_file_copy_pipelined};
 pub use progress_copy::CopyProgress;
 pub use staged_copy::{
     CopyOptions, CopyOutcome, STAGED_COPY_EXTENSION, StagedCopy, copy_file_with_progress, remove_copied_source,
