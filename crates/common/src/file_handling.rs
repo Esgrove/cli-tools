@@ -29,6 +29,8 @@ mod path_change;
 mod pipelined_copy;
 mod progress_copy;
 mod staged_copy;
+#[cfg(windows)]
+mod windows_metadata;
 
 #[cfg(all(test, unix))]
 use copy::resolve_symlink_target;

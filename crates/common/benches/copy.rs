@@ -116,7 +116,7 @@ fn bench_large_file(criterion: &mut Criterion) {
         group.bench_function(name, |bencher| {
             bencher.iter_custom(|iterations| {
                 time_copies(iterations, &target, |target| {
-                    copy_with_system_call(&source, target, flags)
+                    copy_with_system_call(&source, target, flags);
                 })
             });
         });

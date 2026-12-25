@@ -8,9 +8,13 @@
 
 use std::fs;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 
 use super::copy::create_unique_sibling_file;
+#[cfg(windows)]
+use super::windows_metadata::{copy_attributes, copy_streams};
 use super::{
     CopyProgress, OverwritePolicy, RegularFileIdentity, RenameOutcome, dispose_verified_regular_file_with,
     paths_refer_to_same_file, progress_copy, remove_file_or_symlink, remove_staging_path, safe_rename,
@@ -27,6 +31,8 @@ pub struct CopyOptions {
     /// Flush the copy to the device before it can be published,
     /// which a caller needs before reading it back to verify what the device stored.
     pub flush: bool,
+    /// Copy the alternate data streams on Windows, where the target file system has them.
+    pub streams: bool,
 }
 
 /// A finished copy in a temporary sibling of its target, waiting to be published.
@@ -87,16 +93,27 @@ pub enum CopyOutcome {
 }
 
 impl CopyOptions {
-    /// Create options with the given policy that leave flushing to the operating system.
+    /// Create options with the given policy that keep all metadata and leave flushing to the operating system.
     #[must_use]
     pub const fn new(policy: OverwritePolicy) -> Self {
-        Self { policy, flush: false }
+        Self {
+            policy,
+            flush: false,
+            streams: true,
+        }
     }
 
     /// Set whether the copy is flushed to the device before it can be published.
     #[must_use]
     pub const fn with_flush(mut self, flush: bool) -> Self {
         self.flush = flush;
+        self
+    }
+
+    /// Set whether the alternate data streams are copied on Windows.
+    #[must_use]
+    pub const fn with_streams(mut self, streams: bool) -> Self {
+        self.streams = streams;
         self
     }
 }
@@ -151,6 +168,8 @@ impl Drop for StagedCopy {
 
 /// Copy one file, keeping its modification time and permissions, and report the copied bytes to `progress`.
 ///
+/// On Windows the copy also keeps the creation time, the hidden, system, and archive attributes,
+/// and the alternate data streams.
 /// The copy goes to a temporary sibling and is renamed into place once it is complete.
 /// When `progress` returns false the copy stops, nothing is left behind,
 /// and the call fails with [`io::ErrorKind::Interrupted`].
@@ -263,7 +282,12 @@ pub(super) fn stage_copy_with(
                 format!("Source file changed while copying: {}", source.display()),
             ));
         }
-        written_file.set_modified(metadata.modified()?)?;
+        // Writing a stream changes the modification time, so the times follow the streams.
+        #[cfg(windows)]
+        if options.streams {
+            copy_streams(source, &temporary_path)?;
+        }
+        written_file.set_times(copied_times(&metadata)?)?;
         if options.flush {
             written_file.sync_all()?;
         }
@@ -272,8 +296,19 @@ pub(super) fn stage_copy_with(
     // Windows cannot remove a file that is open, so the handle closes before the staged copy may be dropped.
     drop(written_file);
     staged.bytes = result?;
+    #[cfg(windows)]
+    copy_attributes(&metadata, &temporary_path)?;
+    #[cfg(not(windows))]
     fs::set_permissions(&temporary_path, metadata.permissions())?;
     Ok(staged)
+}
+
+/// The times of the source that the copy keeps: the modification time, and on Windows also the creation time.
+fn copied_times(metadata: &fs::Metadata) -> io::Result<fs::FileTimes> {
+    let times = fs::FileTimes::new().set_modified(metadata.modified()?);
+    #[cfg(windows)]
+    let times = times.set_created(metadata.created()?);
+    Ok(times)
 }
 
 /// Decide what the policy says about an existing target before any bytes are copied.
@@ -337,6 +372,8 @@ fn remove_file_or_read_only_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod test_copy_file_with_progress {
     use std::cell::Cell;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
     use std::time::{Duration, SystemTime};
 
     use super::*;
@@ -487,6 +524,37 @@ mod test_copy_file_with_progress {
         staged.publish(OverwritePolicy::Error).unwrap();
         remove_copied_source(&source, identity).unwrap();
         assert_eq!(tree.files(), ["moved.txt", "target.txt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_creation_time_the_streams_and_the_attributes() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "content");
+        fs::write(format!("{}:Zone.Identifier", source.display()), "[ZoneTransfer]").unwrap();
+        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created).set_modified(modified))
+            .unwrap();
+
+        for (name, streams) in [("with.txt", true), ("without.txt", false)] {
+            let target = tree.join(name);
+            copy_file_with_progress(&source, &target, OVERWRITE.with_streams(streams), None).unwrap();
+
+            let metadata = fs::metadata(&target).unwrap();
+            assert_eq!(metadata.created().unwrap(), created);
+            assert_eq!(metadata.modified().unwrap(), modified);
+            assert_eq!(
+                metadata.file_attributes(),
+                fs::metadata(&source).unwrap().file_attributes()
+            );
+            let stream = fs::read_to_string(format!("{}:Zone.Identifier", target.display()));
+            assert_eq!(stream.ok().as_deref(), streams.then_some("[ZoneTransfer]"));
+        }
     }
 
     #[test]
