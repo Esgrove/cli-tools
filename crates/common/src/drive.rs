@@ -319,6 +319,28 @@ pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
     )
 }
 
+/// Walk up from `path` to find the nearest existing directory on disk.
+#[must_use]
+pub fn nearest_existing_directory(path: &Path) -> PathBuf {
+    let mut current = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
+
+    while !current.is_dir() {
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != current => {
+                current = parent.to_path_buf();
+            }
+            _ => return PathBuf::from("."),
+        }
+    }
+    current
+}
+
 /// Classify a Windows path string as a UNC share, a drive letter, or another local path.
 ///
 /// Verbatim local paths (`\\?\C:\...`) and device paths (`\\.\...`)
@@ -364,27 +386,6 @@ fn extract_drive_letter(text: &str) -> Option<u8> {
     let first = *bytes.first()?;
     let second = *bytes.get(1)?;
     (first.is_ascii_alphabetic() && second == b':').then_some(first.to_ascii_uppercase())
-}
-
-/// Walk up from `path` to find the nearest existing directory on disk.
-fn nearest_existing_directory(path: &Path) -> PathBuf {
-    let mut current = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-    };
-
-    while !current.is_dir() {
-        match current.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() && parent != current => {
-                current = parent.to_path_buf();
-            }
-            _ => return PathBuf::from("."),
-        }
-    }
-    current
 }
 
 #[cfg(test)]

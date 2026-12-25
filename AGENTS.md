@@ -294,11 +294,13 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `lib.rs` - Path resolution, formatting, hidden and system directory checks, user config path, and the re-exports
     - `print.rs` - Coloured print functions and their macros like `print_error!`
     - `drive.rs` - Network drive detection and free disk space queries
+    - `physical_drive.rs` - The physical disks or the share behind a path, and their bus and seek penalty
     - `desktop.rs` - Opening a path with its default application and revealing it in the file manager
     - `utils.rs` - Shared path and text helpers (path to display string, relative paths, glob to regex)
     - `file_handling.rs` - Same file detection, collision aware and case only renames,
       batch target reservations, atomic file writes, recursive directory copy,
       and cross device moves that report copy progress in `file_handling/progress_copy.rs`,
+      staged copies in `file_handling/staged_copy.rs` that a caller verifies before publishing them,
       `PathChange` records of completed moves and removals, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)
     - `date.rs` - Date parsing and formatting utilities
@@ -309,6 +311,8 @@ A binary only crate keeps its binary in `src/main.rs`.
       so library crates that take no command line arguments avoid clap
     - The `async` feature adds the tokio based directory entry helpers and the I/O semaphore
     - The `diff` feature adds `diff.rs`, so crates that do not render diffs avoid the `difference` dependency
+    - The `transfer` feature adds `file_handling/pipelined_copy.rs`,
+      which copies large files with overlapping reads and writes past the file cache
     - The `test-support` feature adds `test_support.rs` with `TempTree`,
       which builds nested temporary trees and snapshots them for tests
 - `crates/db/` → `cli-tools-db` - Shared `redb` database and concurrency primitives:

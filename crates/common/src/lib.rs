@@ -20,6 +20,7 @@ pub mod file_handling;
 mod formatting;
 mod name_normalization;
 mod paths;
+mod physical_drive;
 mod print;
 pub mod simd;
 #[cfg(any(test, feature = "test-support"))]
@@ -61,6 +62,7 @@ pub use paths::{
 };
 #[cfg(feature = "async")]
 pub use paths::{is_hidden_tokio, is_system_directory_tokio};
+pub use physical_drive::{DriveId, PhysicalDrive, normalize_drive_name, physical_drive};
 pub use print::{
     ColorEnv, ColorStyle, colors_enabled_for_stderr, colors_enabled_for_stdout, init_colors, print_bold, print_cyan,
     print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_note, print_red_bold,
