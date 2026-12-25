@@ -4,6 +4,8 @@
 //! a collision aware rename that never replaces a different file unless asked to,
 //! destination reservations for detecting collisions within one batch,
 //! atomic file writes, and a recursive directory copy that refuses to copy a directory into itself.
+//! [`copy_file_with_progress`] copies one file through a staged sibling,
+//! and [`stage_file_copy`] leaves the publishing to the caller, so it can verify the copy first.
 //! Cross device moves can report their copy progress through [`CopyProgress`].
 //! Completed moves and removals can be recorded as [`PathChange`] values for updating file indexes,
 //! and [`file_reference`] reads the NTFS file reference those indexes store.
@@ -24,6 +26,7 @@ mod copy;
 mod identity;
 mod path_change;
 mod progress_copy;
+mod staged_copy;
 
 #[cfg(all(test, unix))]
 use copy::resolve_symlink_target;
@@ -46,6 +49,10 @@ pub use identity::{
 };
 pub use path_change::PathChange;
 pub use progress_copy::CopyProgress;
+pub use staged_copy::{
+    CopyOptions, CopyOutcome, STAGED_COPY_EXTENSION, StagedCopy, copy_file_with_progress, remove_copied_source,
+    stage_file_copy,
+};
 
 /// Planned destination paths for one batch of renames or moves.
 ///

@@ -45,6 +45,7 @@ completion = ["dep:clap", "dep:clap_complete"]
 config = ["dep:serde", "dep:toml"]
 diff = ["dep:difference"]
 test-support = ["dep:tempfile"]
+transfer = []
 
 [dev-dependencies]
 fearless_simd = { workspace = true, features = ["force_support_fallback"] }
