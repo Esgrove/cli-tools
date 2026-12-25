@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use cli_tools_common::{TargetReservations, paths_refer_to_same_entry, physical_drive};
@@ -52,7 +53,7 @@ pub struct Planner<'a> {
     /// The directory being walked.
     walk: Option<DirectoryWalk>,
     /// Targets of the files planned so far.
-    reservations: TargetReservations,
+    reservations: Arc<Mutex<TargetReservations>>,
     /// Volume of the target directory, when it can be found.
     target_volume: Option<String>,
 }
@@ -90,9 +91,15 @@ impl<'a> Planner<'a> {
             job,
             sources: job.sources.iter().cloned().collect(),
             walk: None,
-            reservations: TargetReservations::new(),
+            reservations: Arc::default(),
             target_volume: volume_of(&job.target),
         }
+    }
+
+    /// The targets of the files planned so far, for choosing other names that stay free.
+    #[must_use]
+    pub fn reservations(&self) -> Arc<Mutex<TargetReservations>> {
+        Arc::clone(&self.reservations)
     }
 
     /// Plan the contents of a directory whose rename failed, before anything else.
@@ -121,7 +128,7 @@ impl<'a> Planner<'a> {
                 return Some(unplanned(source.path, target, outcome));
             }
             // A copy into its own directory gets a new name, as in Explorer.
-            let is_free = |path: &Path| !self.reservations.contains(path) && fs::symlink_metadata(path).is_err();
+            let is_free = |path: &Path| !self.is_reserved(path) && fs::symlink_metadata(path).is_err();
             target = free_numbered_path(&target, is_free).unwrap_or(target);
         }
         let can_rename = self.job.operation == Operation::Move
@@ -202,14 +209,18 @@ impl<'a> Planner<'a> {
 
     /// Plan one file and reserve its target.
     fn plan_file(
-        &mut self,
+        &self,
         source: PathBuf,
         target: PathBuf,
         size: u64,
         modified: Option<SystemTime>,
         can_rename: bool,
     ) -> PlanItem {
-        let duplicate = !self.reservations.reserve(&target);
+        let duplicate = !self
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reserve(&target);
         PlanItem::File(PlannedFile {
             source,
             target,
@@ -218,6 +229,12 @@ impl<'a> Planner<'a> {
             can_rename,
             duplicate,
         })
+    }
+
+    /// Whether another file of the job goes to `path`.
+    fn is_reserved(&self, path: &Path) -> bool {
+        let reservations = self.reservations.lock().unwrap_or_else(PoisonError::into_inner);
+        reservations.contains(path)
     }
 
     /// Whether a directory on the volume of the target can move with one rename.

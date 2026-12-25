@@ -14,7 +14,9 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-cli-tools-common = { workspace = true }
+blake3 = { workspace = true }
+cli-tools-common = { workspace = true, features = ["transfer"] }
+cli-tools-db = { workspace = true }
 serde = { workspace = true }
 walkdir = { workspace = true }
 
