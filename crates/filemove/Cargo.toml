@@ -1,0 +1,20 @@
+[package]
+name = "cli-tools-filemove"
+description = "Copy and move files in parallel with verification, a job queue, and error recovery"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true

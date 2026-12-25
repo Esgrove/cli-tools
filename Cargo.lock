@@ -776,6 +776,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cli-tools-filemove"
+version = "17.3.0"
+dependencies = [
+ "anyhow",
+ "serde",
+]
+
+[[package]]
 name = "cli-tools-flipdate"
 version = "17.3.0"
 dependencies = [
