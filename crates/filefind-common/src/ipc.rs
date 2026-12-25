@@ -553,7 +553,7 @@ impl IpcClient {
 
     /// Get the effective pipe/socket path for this client.
     fn pipe_path(&self) -> &Path {
-        self.pipe_path.as_deref().unwrap_or(get_ipc_path())
+        self.pipe_path.as_deref().unwrap_or_else(|| get_ipc_path())
     }
 
     /// Send a framed IPC command over a Windows named pipe with timeout and cancellation support.
