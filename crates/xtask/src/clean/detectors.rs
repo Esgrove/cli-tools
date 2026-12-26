@@ -24,6 +24,9 @@ use super::defaults::{PlatformEnv, default_global_targets_for};
 use super::dir_scan::run_in_scan_pool;
 use crate::platform::Platform;
 
+/// Files that Cargo writes to the top of every target directory.
+const CARGO_OUTPUT_MARKERS: [&str; 2] = ["CACHEDIR.TAG", ".rustc_info.json"];
+
 /// Directory names skipped during recursive project discovery.
 const PRUNED_DIRECTORY_NAMES: &[&str] = &[
     ".git",
@@ -491,6 +494,7 @@ fn filter_child_subdirs(
 /// Relative `CARGO_TARGET_DIR` values resolve against the invocation directory (`current_dir`),
 /// matching Cargo, whereas relative `build.target-dir` values in `.cargo/config.toml`
 /// resolve against `project_root`.
+/// A directory without Cargo output is not returned, since a shared or mistyped path must never be deleted.
 fn detect_redirected_cargo_target(
     project_root: &Path,
     current_dir: &Path,
@@ -514,7 +518,8 @@ fn detect_redirected_cargo_target(
     } else {
         detect_cargo_config_target_dir(project_root)?
     };
-    is_real_directory(&resolved).then(|| rust_target(project_root, &resolved, options))
+    (is_real_directory(&resolved) && has_cargo_output_marker(&resolved))
+        .then(|| rust_target(project_root, &resolved, options))
 }
 
 /// Read `build.target-dir` from `.cargo/config.toml` or `.cargo/config` inside `project_root`, if configured.
@@ -663,6 +668,13 @@ fn cmake_cache_path<'cache>(cache: &'cache str, key: &str) -> Option<&'cache Pat
         .map(Path::new)
 }
 
+/// Whether `directory` holds one of the files that Cargo writes to the top of every target directory.
+fn has_cargo_output_marker(directory: &Path) -> bool {
+    CARGO_OUTPUT_MARKERS
+        .iter()
+        .any(|marker| directory.join(marker).is_file())
+}
+
 /// Whether `path` exists on disk as a real directory rather than a symlink or file.
 fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
@@ -771,7 +783,9 @@ mod test_detectors {
         tree.file_with("Cargo.toml", "[package]\nname = 'demo'\n");
         tree.file_with(".cargo/config.toml", "[build]\ntarget-dir = 'custom-target'\n");
         tree.file_with("custom-target/debug/demo", "bin");
+        tree.file("custom-target/CACHEDIR.TAG");
         tree.file_with("env-target/debug/demo", "bin");
+        tree.file("env-target/CACHEDIR.TAG");
 
         let env = PlatformEnv {
             vars: BTreeMap::from([(
@@ -816,6 +830,30 @@ mod test_detectors {
             .iter()
             .map(|target| target.path.strip_prefix(tree.path()).unwrap().to_path_buf())
             .collect()
+    }
+
+    #[test]
+    fn a_configured_target_directory_without_cargo_output_is_not_a_target() {
+        let tree = TempTree::new();
+        tree.file_with("repo/Cargo.toml", "[package]\nname = 'demo'\n");
+        tree.file_with("repo/.cargo/config.toml", "[build]\ntarget-dir = '../shared'\n");
+        tree.file_with("shared/thesis.txt", "text");
+        let repo = tree.join("repo");
+        let options = project_only_options(Some(&repo), CliCleanOverrides::default());
+        let env = PlatformEnv {
+            vars: BTreeMap::from([("CARGO_TARGET_DIR".to_owned(), "../shared".to_owned())]),
+            ..PlatformEnv::default()
+        };
+        let target_count = |env: &PlatformEnv| {
+            let discovery = discover_targets_with_env(&options, &repo, Platform::MacOs, env).unwrap();
+            discovery.targets.len()
+        };
+        assert_eq!(target_count(&PlatformEnv::default()), 0);
+        assert_eq!(target_count(&env), 0);
+
+        tree.file("shared/.rustc_info.json");
+        assert_eq!(target_count(&PlatformEnv::default()), 1);
+        assert_eq!(target_count(&env), 1);
     }
 
     #[test]
@@ -956,7 +994,9 @@ mod test_detectors {
         tree.file_with("repo-a/Cargo.toml", "[package]\nname = 'a'\n");
         tree.file_with("repo-a/.cargo/config.toml", "[build]\ntarget-dir = 'custom-target'\n");
         tree.file_with("repo-a/custom-target/debug/bin", "bin");
+        tree.file("repo-a/custom-target/CACHEDIR.TAG");
         tree.file_with("repo-a/env-target/debug/bin", "bin");
+        tree.file("repo-a/env-target/CACHEDIR.TAG");
         tree.file_with("repo-a/repo-a-cache/data.bin", "cache");
         tree.file_with("repo-b/Cargo.toml", "[package]\nname = 'b'\n");
         tree.file_with("repo-b/target/debug/bin", "bin");
@@ -1008,7 +1048,9 @@ mod test_detectors {
         tree.file_with("Cargo.toml", "[package]\nname = 'demo'\n");
         tree.file_with(".cargo/config.toml", "[build]\ntarget-dir = 'custom-target'\n");
         tree.file_with("custom-target/debug/demo", "bin");
+        tree.file("custom-target/CACHEDIR.TAG");
         tree.file_with("env-target/debug/demo", "bin");
+        tree.file("env-target/CACHEDIR.TAG");
 
         let cli = CliCleanOverrides {
             skip: vec![tree.join("custom-target"), tree.join("env-target")],
@@ -1039,7 +1081,9 @@ mod test_detectors {
         tree.file_with("crates/app/src/main.rs", "fn main() {}\n");
         tree.file_with(".cargo/config.toml", "[build]\ntarget-dir = 'config-target'\n");
         tree.file_with("config-target/debug/app", "bin");
+        tree.file("config-target/CACHEDIR.TAG");
         tree.file_with("abs-target/debug/app", "bin");
+        tree.file("abs-target/CACHEDIR.TAG");
 
         let member_dir = tree.join("crates/app");
         let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
@@ -1064,6 +1108,7 @@ mod test_detectors {
 
         // Once the invocation-relative target exists under the member dir, it is selected instead of root `crates/`.
         tree.file_with("crates/app/crates/debug/app", "bin");
+        tree.file("crates/app/crates/CACHEDIR.TAG");
         let existing_discovery =
             discover_targets_with_env(&options, &member_dir, Platform::MacOs, &missing_relative_env).unwrap();
         let existing_paths: BTreeSet<PathBuf> = existing_discovery

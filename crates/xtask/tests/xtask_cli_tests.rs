@@ -1396,6 +1396,7 @@ fn clean_explicit_path_leaves_cwd_repo_custom_paths_and_redirected_target_intact
     tree.file_with("repo-a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\n");
     tree.file_with("repo-a/.cargo/config.toml", "[build]\ntarget-dir = 'repo-a-target'\n");
     tree.file_with("repo-a/repo-a-target/debug/bin", vec![b'a'; 1024]);
+    tree.file("repo-a/repo-a-target/CACHEDIR.TAG");
     tree.file_with("repo-a/repo-a-cache/data.bin", vec![b'a'; 1024]);
     tree.file_with(
         "repo-a/xtask.toml",
@@ -1467,6 +1468,7 @@ fn clean_relative_cargo_target_dir_matches_cargo_metadata_and_preserves_workspac
 
     // When the member-relative target exists, preview lists it and force-cleaning deletes only it.
     tree.file_with("crates/app/crates/debug/app", vec![b'x'; 1024]);
+    tree.file("crates/app/crates/CACHEDIR.TAG");
     let preview_existing = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["--color", "never", "clean", "-d", "-p", "-a", "0"])
         .current_dir(&member_dir)
