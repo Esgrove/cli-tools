@@ -17,8 +17,10 @@ mod job_controls;
 mod job_list;
 mod job_order;
 mod job_row;
+mod overall;
 mod session;
 mod speed_graph;
+mod taskbar;
 #[cfg(test)]
 mod test_helpers;
 mod theme;

@@ -20,7 +20,9 @@ use cli_tools_filemove::{
     TransferJob,
 };
 use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, WindowOptions};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window, WindowOptions,
+};
 
 use crate::app::AppView;
 use crate::session::Session;
@@ -129,6 +131,13 @@ impl Fixture {
             .unwrap();
         cx.run_until_parked();
         result
+    }
+
+    /// The title of the window.
+    pub fn title(&self, cx: &TestAppContext) -> String {
+        VisualTestContext::from_window(self.window, cx)
+            .window_title()
+            .unwrap_or_default()
     }
 
     /// Wait until the window shows something.

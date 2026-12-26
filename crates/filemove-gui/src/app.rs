@@ -11,7 +11,9 @@ use gpui_kit::{
 
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
+use crate::overall::OverallProgress;
 use crate::session::{QueueUpdate, Session, watch};
+use crate::taskbar::TaskbarButton;
 use crate::theme::{color, follow_system, palette};
 
 /// Name of the app in its window title.
@@ -27,6 +29,8 @@ pub struct AppView {
     pub(crate) file_table: Option<FileTable>,
     /// Whether the answer to a question counts for all files of its job.
     pub(crate) apply_to_all: bool,
+    /// The taskbar button of the window.
+    taskbar: TaskbarButton,
     /// Why the latest command was refused.
     error: Option<SharedString>,
     /// When the rows were last read. Updates from before that are out of date.
@@ -48,13 +52,14 @@ pub struct StartError {
 impl AppView {
     /// Create the content of the main window, which follows the queue from now on.
     pub fn new(session: Session, window: &mut Window, cx: &Context<Self>) -> Self {
-        Self::follow_queue(session.queue.clone(), cx);
+        Self::follow_queue(session.queue.clone(), window, cx);
         Self::follow_show_requests(&session, window, cx);
         Self {
             session,
             rows: Vec::new(),
             file_table: None,
             apply_to_all: false,
+            taskbar: TaskbarButton::new(window),
             error: None,
             updated: Instant::now(),
             _subscriptions: vec![follow_system(window, cx)],
@@ -96,6 +101,16 @@ impl AppView {
         cx.notify();
     }
 
+    /// Show the progress of all jobs in the title bar and on the taskbar button.
+    ///
+    /// This does not belong to drawing, since a minimized window is not drawn.
+    fn show_overall_progress(&mut self, window: &mut Window) {
+        let progress = OverallProgress::of(&self.rows);
+        if self.taskbar.show(progress) {
+            window.set_window_title(&progress.title());
+        }
+    }
+
     /// Bring the open file list up to date, and close it when its job is gone.
     fn follow_files(&mut self, cx: &mut Context<Self>) {
         let Some(table) = &self.file_table else {
@@ -122,11 +137,15 @@ impl AppView {
     }
 
     /// Show the updates of the queue.
-    fn follow_queue(queue: JobQueue, cx: &Context<Self>) {
+    fn follow_queue(queue: JobQueue, window: &Window, cx: &Context<Self>) {
         let updates = watch(queue);
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
-                if view.update(cx, |view, cx| view.update(update, cx)).is_err() {
+                let shown = view.update_in(cx, |view, window, cx| {
+                    view.update(update, cx);
+                    view.show_overall_progress(window);
+                });
+                if shown.is_err() {
                     break;
                 }
             }

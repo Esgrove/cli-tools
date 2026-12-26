@@ -1564,9 +1564,11 @@ dependencies = [
  "dirs 7.0.0",
  "filefind-common",
  "gpui-kit",
+ "raw-window-handle",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows 0.101.0",
  "winresource",
 ]
 

@@ -246,3 +246,20 @@ async fn the_file_list_can_show_only_the_problems(cx: &mut TestAppContext) {
     });
     fixture.drive(cx, |window, _| assert_eq!(cell(window, 0, 0), None));
 }
+
+#[gpui_kit::test]
+async fn the_title_shows_the_progress_of_the_running_jobs(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_gate(cx);
+    let id = fixture.copy(&["one.txt"]);
+    let view = fixture.view.clone();
+    fixture
+        .wait_for(cx, move |_, cx| {
+            view.read(cx).rows.iter().any(|row| row.fraction().is_some())
+        })
+        .await;
+    let title = fixture.title(cx);
+    assert!(title.starts_with("0%"), "{title}");
+    gate.open();
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    assert_eq!(fixture.title(cx), "Filemove");
+}

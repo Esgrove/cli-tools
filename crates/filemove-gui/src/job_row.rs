@@ -247,6 +247,21 @@ pub fn update_rows(rows: &mut Vec<JobRow>, jobs: Vec<JobStatus>, time: Instant) 
     }
 }
 
+/// A percentage, which reaches 100 only when everything is done.
+pub fn format_percent(fraction: f32) -> String {
+    format!("{}%", (fraction * 100.0).floor() as u32)
+}
+
+/// A speed.
+pub fn format_speed(bytes_per_second: u64) -> String {
+    format!("{}/s", format_size(bytes_per_second))
+}
+
+/// Join the texts that there are.
+pub fn join_present(texts: &[Option<String>]) -> String {
+    texts.iter().flatten().cloned().collect::<Vec<_>>().join("  ")
+}
+
 /// The part of a job that is done from 0 to 1, or `None` before the whole job is known.
 fn fraction(progress: &JobSnapshot) -> Option<f32> {
     if !progress.is_planned {
@@ -276,16 +291,6 @@ fn count_files(count: u64) -> String {
     }
 }
 
-/// A percentage, which reaches 100 only when everything is done.
-fn format_percent(fraction: f32) -> String {
-    format!("{}%", (fraction * 100.0).floor() as u32)
-}
-
-/// A speed.
-fn format_speed(bytes_per_second: u64) -> String {
-    format!("{}/s", format_size(bytes_per_second))
-}
-
 /// A time as "m:ss" or "h:mm:ss".
 fn format_time_left(time: Duration) -> String {
     let seconds = time.as_secs();
@@ -295,11 +300,6 @@ fn format_time_left(time: Duration) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
-}
-
-/// Join the texts that there are.
-fn join_present(texts: &[Option<String>]) -> String {
-    texts.iter().flatten().cloned().collect::<Vec<_>>().join("  ")
 }
 
 #[cfg(test)]

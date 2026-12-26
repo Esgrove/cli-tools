@@ -69,6 +69,7 @@ proc-macro2 = { version = "1.0.107", default-features = false, features = ["span
 proptest = "1.12.0"
 quote = { version = "1.0.47", default-features = false }
 ratatui = "0.30.2"
+raw-window-handle = "0.6.2"
 rayon = "1.12.0"
 redb = "5.0.1"
 regex = "1.13.2"
