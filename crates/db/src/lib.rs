@@ -7,6 +7,8 @@
 
 pub mod codec;
 pub mod locks;
+#[cfg(windows)]
+mod polling_backend;
 pub mod store;
 
 pub use codec::{PostcardValue, StoredValue};

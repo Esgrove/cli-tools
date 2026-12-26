@@ -1116,6 +1116,7 @@ mod test_job_queue {
 
     use cli_tools_common::PathChange;
     use cli_tools_common::test_support::TempTree;
+    use cli_tools_db::locks::ActiveLockStore;
 
     use super::*;
     use crate::test_helpers::HookedBackend;
@@ -1179,7 +1180,10 @@ mod test_job_queue {
                     hook.pass();
                     Ok(())
                 })),
-                locks: JobLocks::new(None),
+                // Locks and the journal are in one database, as in the real queue.
+                locks: JobLocks::new(Some(
+                    ActiveLockStore::open_at(tree.join("journal.redb"), "test").unwrap(),
+                )),
                 journal: Some(Journal::open_at(&tree.join("journal.redb")).unwrap()),
                 index: IndexSync::new(Duration::ZERO, move |batch| {
                     let _ = sender.send(batch.to_vec());
@@ -1306,6 +1310,21 @@ mod test_job_queue {
     }
 
     #[test]
+    fn a_job_with_many_files_leaves_the_database_to_others() {
+        let setup = Setup::new();
+        setup.gate.open();
+        for number in 0..500 {
+            setup.tree.file(&format!("many/{number}.txt"));
+        }
+        let mut job = setup.job("many");
+        job.options.threads = NonZeroUsize::new(4);
+        let first = setup.queue.submit(job).unwrap();
+        let second = setup.submit("a");
+        setup.wait_for_state(first, JobState::Finished);
+        setup.wait_for_state(second, JobState::Finished);
+    }
+
+    #[test]
     fn a_job_that_is_not_valid_is_refused() {
         let setup = Setup::new();
         let mut job = setup.job("a");
@@ -1391,8 +1410,9 @@ mod test_job_queue {
     #[test]
     fn a_drained_queue_continues_in_the_next_process() {
         let setup = Setup::new();
-        let (first, second) = (setup.submit("a"), setup.submit("b"));
+        let first = setup.submit("a");
         setup.wait_for_copy(first);
+        let second = setup.submit("b");
         setup.queue.stop(StopMode::Drain);
         setup.queue.submit(setup.job("c")).unwrap_err();
         setup.gate.open();

@@ -22,6 +22,9 @@ use redb::{
     TableDefinition, TableError, TableHandle, Value, WriteTransaction, backends::InMemoryBackend,
 };
 
+#[cfg(windows)]
+use crate::polling_backend::PollingBackend;
+
 /// Unified `redb` database filename stored inside the platform local data directory.
 pub const DATABASE_FILENAME: &str = "cli-tools.redb";
 
@@ -180,7 +183,7 @@ pub fn open_at_with_cache(path: &Path, cache_size_bytes: usize) -> Result<Databa
         builder
             .set_cache_size(cache_size_bytes)
             .set_concurrency_mode(ConcurrencyMode::MultiWriter);
-        match builder.create(path) {
+        match create_database(&builder, path) {
             Ok(database) => return Ok(database),
             Err(DatabaseError::DatabaseAlreadyOpen) if attempt < OPEN_RETRY_ATTEMPTS => {
                 attempt += 1;
@@ -238,8 +241,7 @@ pub fn open_read_only_at_with_cache(path: &Path, cache_size_bytes: usize) -> Res
     builder
         .set_cache_size(cache_size_bytes)
         .set_concurrency_mode(ConcurrencyMode::MultiWriter);
-    let database = builder
-        .open_read_only(path)
+    let database = open_database_read_only(&builder, path)
         .with_context(|| format!("Failed to open redb database read-only: {}", path.display()))?;
     Ok(Some(database))
 }
@@ -499,6 +501,36 @@ fn exe_is_cargo_test_binary(exe_path: &Path) -> bool {
         .any(|component| matches!(component.as_os_str().to_str(), Some("deps" | "build")))
 }
 
+/// Open or create the database file, waiting for its locks without blocking the file.
+#[cfg(windows)]
+fn create_database(builder: &Builder, path: &Path) -> Result<Database, DatabaseError> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    builder.create_with_backend(PollingBackend::new(file))
+}
+
+/// Open or create the database file.
+#[cfg(not(windows))]
+fn create_database(builder: &Builder, path: &Path) -> Result<Database, DatabaseError> {
+    builder.create(path)
+}
+
+/// Open the database file for reading, waiting for its locks without blocking the file.
+#[cfg(windows)]
+fn open_database_read_only(builder: &Builder, path: &Path) -> Result<ReadOnlyDatabase, DatabaseError> {
+    builder.open_read_only_with_backend(PollingBackend::new(File::open(path)?))
+}
+
+/// Open the database file for reading.
+#[cfg(not(windows))]
+fn open_database_read_only(builder: &Builder, path: &Path) -> Result<ReadOnlyDatabase, DatabaseError> {
+    builder.open_read_only(path)
+}
+
 #[cfg(test)]
 mod test_store_core {
     use redb::ReadableTable;
@@ -735,5 +767,57 @@ mod test_store_file_format {
             assert!(open_read_only_at(path).is_err());
             assert_eq!(&fs::read(path).unwrap(), bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod test_concurrent_handles {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+
+    use super::*;
+
+    const TABLE: TableDefinition<u32, u32> = TableDefinition::new("numbers");
+
+    /// Read and write in turns on several threads of each handle.
+    ///
+    /// On Windows a thread that waited for a lock inside the system would block the readers of its handle,
+    /// which hold the lock that the writer on the other handle needs to commit.
+    #[test]
+    fn readers_and_writers_of_two_handles_never_wait_for_each_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shared.redb");
+        let handles = [open_at(&path).unwrap(), open_at(&path).unwrap()].map(Arc::new);
+        let (sender, done) = mpsc::channel();
+        for thread_number in 0..8 {
+            let database = Arc::clone(&handles[thread_number as usize % 2]);
+            let sender = sender.clone();
+            thread::spawn(move || {
+                for step in 0..15 {
+                    let transaction = database.begin_write().unwrap();
+                    let key = thread_number * 100 + step;
+                    transaction.open_table(TABLE).unwrap().insert(key, step).unwrap();
+                    transaction.commit().unwrap();
+                    let transaction = database.begin_read().unwrap();
+                    assert!(transaction.open_table(TABLE).unwrap().get(key).unwrap().is_some());
+                }
+                sender.send(()).unwrap();
+            });
+        }
+        for _ in 0..8 {
+            done.recv_timeout(Duration::from_secs(30))
+                .expect("a thread waits for a lock forever or failed");
+        }
+        assert_eq!(
+            handles[0]
+                .begin_read()
+                .unwrap()
+                .open_table(TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            120
+        );
     }
 }
