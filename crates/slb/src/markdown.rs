@@ -43,6 +43,9 @@ static RE_FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s{0,3}(`{3,}|
 /// Most indentation an opening or closing code fence may have.
 const MAX_FENCE_INDENT: usize = 3;
 
+/// Names of the alerts that GitHub renders from a blockquote.
+const ALERT_NAMES: [&str; 5] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"];
+
 /// Matches an ATX heading.
 static RE_HEADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s{0,3}#{1,6}(?:\s|$)").expect("Invalid heading regex"));
@@ -429,8 +432,29 @@ fn collect_blockquote(
         is_document: false,
         hard_breaks: context.hard_breaks,
     };
-    regions.extend(split_paragraphs_with(&inner, inner_context, code_indent, notices));
+    // An alert is only recognized when its marker is alone on the first line, so that line is never reflowed.
+    if let Some((first, rest)) = inner.split_first()
+        && is_alert_marker(first)
+    {
+        regions.push(verbatim(inner_context.start_line, 0, 1));
+        let rest_context = SplitContext {
+            start_line: inner_context.start_line + 1,
+            ..inner_context
+        };
+        regions.extend(split_paragraphs_with(rest, rest_context, code_indent, notices));
+    } else {
+        regions.extend(split_paragraphs_with(&inner, inner_context, code_indent, notices));
+    }
     end
+}
+
+/// Whether the content of a blockquote line is a GitHub alert marker such as `[!NOTE]` and nothing else.
+fn is_alert_marker(content: &str) -> bool {
+    content
+        .trim()
+        .strip_prefix("[!")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|name| ALERT_NAMES.iter().any(|alert| alert.eq_ignore_ascii_case(name)))
 }
 
 /// Build the paragraph region for a list item spanning `index..end`.
@@ -1235,6 +1259,36 @@ mod test_markdown_lists {
             let formatted = crate::format(&source, crate::FileKind::Markdown, &crate::FormatOptions::default());
             assert_eq!(formatted.fixed_text.as_deref().unwrap_or(&source), expected);
         }
+    }
+
+    #[test]
+    fn a_github_alert_marker_stays_on_its_own_line() {
+        let options = crate::FormatOptions {
+            join_sentences: true,
+            ..crate::FormatOptions::default()
+        };
+        for alert in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION", "note"] {
+            for source in [
+                format!("> [!{alert}]\n> Useful information.\n"),
+                format!("- item\n\n  > [!{alert}] \n  > Useful information.\n"),
+            ] {
+                let formatted = crate::format(&source, crate::FileKind::Markdown, &options);
+                assert_eq!(formatted, crate::FormatResult::default(), "{source}");
+            }
+        }
+
+        let wrapped = "> [!NOTE]\n> Useful information that the\n> reader needs. Another sentence.\n";
+        let formatted = crate::format(wrapped, crate::FileKind::Markdown, &options);
+        let expected = "> [!NOTE]\n> Useful information that the reader needs. Another sentence.\n";
+        assert_eq!(formatted.fixed_text.as_deref(), Some(expected));
+
+        // Only the first line of a quote can be an alert marker.
+        let inside = "> See the marker\n> [!NOTE]\n> in the text.\n";
+        let formatted = crate::format(inside, crate::FileKind::Markdown, &options);
+        assert_eq!(
+            formatted.fixed_text.as_deref(),
+            Some("> See the marker [!NOTE] in the text.\n")
+        );
     }
 
     #[test]
