@@ -2,7 +2,9 @@
 //!
 //! Each unit becomes a piece of text: the line break and blank lines before it,
 //! its comments, attributes, and item text with the nested regions already rewritten,
-//! and the rest of its last line.
+//! the rest of its last line,
+//! and a comment that starts on the next line and has a blank line after it, since it closes the item.
+//! Every other comment between two items belongs to the item below it.
 //! The pieces are stably sorted by their sort keys within each run between barriers,
 //! and a `macro_rules!` definition is merged into the piece before it so the two move together.
 //! A piece keeps its own separator while it follows the same piece as before,
@@ -21,7 +23,7 @@ struct Piece<'source> {
     separator: &'source str,
     /// Comments, attributes, and item text, with the nested regions rewritten.
     body: String,
-    /// Rest of the last line after the item, such as a trailing comment.
+    /// Rest of the last line after the item, such as a trailing comment, and the comment lines that close the item.
     trailing: &'source str,
     /// Byte offset where the trailing text ends.
     trail_end: usize,
@@ -156,7 +158,8 @@ pub fn verify(original: &str, fixed: &str) -> Result<()> {
 
 /// Build the piece of one unit, whose leading text starts at `leading_start`.
 ///
-/// The trailing text of the unit ends at its line break or at `trail_limit`, where the next unit starts.
+/// The trailing text of the unit ends at its line break, after the comment that closes it,
+/// or at `trail_limit`, where the next unit starts.
 fn unit_piece<'source>(
     source: &'source str,
     unit: &Unit,
@@ -193,7 +196,7 @@ fn unit_piece<'source>(
         cursor = nested.end;
     }
     body.push_str(slice(source, cursor..unit.span.end)?);
-    let trail_end = line_rest_end(source, unit.span.end, trail_limit);
+    let trail_end = closing_comment_end(source, line_rest_end(source, unit.span.end, trail_limit), trail_limit);
     Ok(Piece {
         separator: slice(source, leading_start..body_start)?,
         body,
@@ -249,6 +252,29 @@ fn line_rest_end(source: &str, from: usize, limit: usize) -> usize {
             end
         }
     })
+}
+
+/// Return the end of the comment lines that directly follow the line ending at `from`, before their last line break.
+///
+/// Only comments followed by a blank line within `limit` count. Returns `from` when there are none.
+fn closing_comment_end(source: &str, from: usize, limit: usize) -> usize {
+    let mut lines = source.get(from..limit).unwrap_or_default().split_inclusive('\n');
+    let mut offset = from + lines.next().map_or(0, str::len);
+    let mut comment_end = from;
+    let mut in_block_comment = false;
+    for line in lines {
+        let text = line.trim();
+        if in_block_comment || text.starts_with("/*") {
+            in_block_comment = !text.contains("*/");
+        } else if text.is_empty() && line.ends_with('\n') {
+            return comment_end;
+        } else if !text.starts_with("//") {
+            return from;
+        }
+        comment_end = offset + line.trim_end_matches(['\r', '\n']).len();
+        offset += line.len();
+    }
+    from
 }
 
 /// Return whether `offset` is at the start of a line.
@@ -374,6 +400,35 @@ mod test_fix_source {
         assert_eq!(
             fixed(code),
             "const A: u8 = 1;\n\n// ---\n// Helpers\n// ---\n\nfn helper() {}\n"
+        );
+    }
+
+    #[test]
+    fn a_comment_that_closes_an_item_moves_with_that_item() {
+        let code =
+            "fn a() {}\n// end of a\n\npub fn b() {}\n// end of b\n// for real\n\n/// Constant.\nconst C: u8 = 1;\n";
+        let expected =
+            "/// Constant.\nconst C: u8 = 1;\n\npub fn b() {}\n// end of b\n// for real\n\nfn a() {}\n// end of a\n";
+        assert_eq!(fixed(code), expected);
+        assert_eq!(
+            fixed(&code.replace('\n', "\r\n")),
+            expected.replace('\n', "\r\n"),
+            "with CRLF line breaks"
+        );
+
+        let block = "fn a() {}\n/* end\n\n   of a */\n\npub fn b() {}\n";
+        assert_eq!(fixed(block), "pub fn b() {}\n\nfn a() {}\n/* end\n\n   of a */\n");
+    }
+
+    #[test]
+    fn a_comment_that_touches_the_next_item_moves_with_that_item() {
+        let code = "fn a() {}\n// about b\npub fn b() {}\n";
+        assert_eq!(fixed(code), "// about b\npub fn b() {}\n\nfn a() {}\n");
+
+        let nested = "mod inner {\n    fn a() {}\n    // about b\n    pub fn b() {}\n}\n";
+        assert_eq!(
+            fixed(nested),
+            "mod inner {\n    // about b\n    pub fn b() {}\n\n    fn a() {}\n}\n"
         );
     }
 

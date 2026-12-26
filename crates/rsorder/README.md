@@ -17,6 +17,7 @@ missing module-level `//!` docs and item docstrings, missing `# Errors` sections
 partially documented struct fields or enum variants, and nested `mod` declarations inside `#[cfg(test)]` modules.
 `fix_source` and `fix_file` move the items into place,
 keeping the comments and attributes above each item with it.
+A comment on the line right below an item, with a blank line after it, stays with the item above.
 A fix is only applied when the result parses, holds the same items and lines, and passes the check.
 The binary's own dependencies are behind the default `cli` feature,
 so depend on the crate with `default-features = false` to build only the library.

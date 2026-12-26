@@ -925,7 +925,8 @@ missing `//!` module docs and item docstrings, missing `# Errors` doc sections o
 partially documented struct fields or enum variants, and nested `mod` declarations inside `#[cfg(test)]` modules.
 Warnings are hidden under `--quiet` and `--fix`, and `--deny-warnings` exits with 1 when any are found.
 `--fix` moves the items into place, keeping the comments and attributes above each item with it,
-and only writes a file when the result parses, holds the same items and lines, and passes the check.
+and a comment right below an item when a blank line follows it.
+It only writes a file when the result parses, holds the same items and lines, and passes the check.
 Everything from the first `#[cfg(test)]` module onward is left as written.
 The pre-commit hook runs it in fix mode on the staged Rust files, and the xtask test group and CI run the check.
 
