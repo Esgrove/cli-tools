@@ -1101,6 +1101,40 @@ mod test_visa_database {
         assert_eq!(probe_source_presence(&under_file), SourcePresence::ConfirmedMissing);
     }
 
+    /// A statement path on a drive that is not connected.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn path_on_a_disconnected_drive() -> PathBuf {
+        #[cfg(windows)]
+        let root = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| PathBuf::from(format!(r"{}:\", char::from(letter))))
+            .find(|root| !root.exists())
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        let root = PathBuf::from("/Volumes/visaparse-disconnected-drive");
+        root.join("statements").join("2024-02.xml")
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn the_statements_of_a_disconnected_drive_survive_pruning() {
+        let disconnected = path_on_a_disconnected_drive();
+        assert_eq!(probe_source_presence(&disconnected), SourcePresence::Inaccessible);
+
+        let tree = TempTree::new();
+        let statement = tree.file_with("a.xml", sample_xml("20240229", "05.02. Osto ALEPA  11,00", "11,00"));
+        let mut db = VisaDatabase::open_in_memory().unwrap();
+        db.sync_files(std::slice::from_ref(&statement), &ProcessingRules::default(), false)
+            .unwrap();
+
+        // The stored path is probed as if the statement was imported from the disconnected drive.
+        let pruned = db
+            .prune_missing_statements_with(|_| probe_source_presence(&disconnected))
+            .unwrap();
+        assert_eq!(pruned, 0);
+        assert_eq!(db.status().unwrap().statement_count, 1);
+    }
+
     #[test]
     fn sync_skips_multiple_unchanged_files_and_keeps_primary_when_secondary_overwritten() {
         let directory = tempfile::tempdir().unwrap();

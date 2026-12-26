@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cli_tools_common::mount_root_is_available;
 use cli_tools_db::codec::PostcardValue;
 use redb::ReadableTable;
 
@@ -141,12 +142,17 @@ pub(super) fn sync_single_file(
     Ok(())
 }
 
-/// Check whether a tracked source file is present, confirmed missing, or inaccessible due to an I/O error.
+/// Check whether a tracked source file is present, confirmed missing, or inaccessible.
+///
+/// A path that is not found counts as missing only while its drive or share is available,
+/// since a disconnected one reports every path as not found. Any other I/O error is inaccessible.
 pub(super) fn probe_source_presence(path: &Path) -> SourcePresence {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => SourcePresence::Present,
         Ok(_) => SourcePresence::ConfirmedMissing,
-        Err(error) if error.kind() == ErrorKind::NotFound => SourcePresence::ConfirmedMissing,
+        Err(error) if error.kind() == ErrorKind::NotFound && mount_root_is_available(path) => {
+            SourcePresence::ConfirmedMissing
+        }
         Err(_) => SourcePresence::Inaccessible,
     }
 }
