@@ -77,6 +77,14 @@ pub const QUIT_NOW: &str = "quit-now";
 /// What the close button does.
 pub const CLOSE_BUTTON: &str = "settings-close-button";
 
+/// How much of Explorer goes through filemove.
+#[cfg(windows)]
+pub const EXPLORER: &str = "settings-explorer";
+
+/// The key that leaves an operation to Explorer.
+#[cfg(windows)]
+pub const BYPASS_KEY: &str = "settings-bypass-key";
+
 /// Opens the settings.
 pub const SETTINGS: &str = "settings";
 

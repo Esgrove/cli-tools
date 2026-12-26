@@ -1,4 +1,4 @@
-//! The settings window: how new transfers behave, and what the drives allow.
+//! The settings window: how new transfers behave, what Explorer leaves to filemove, and what the drives allow.
 //!
 //! Every change counts at once and is saved to the user config file, so there is nothing to confirm.
 
@@ -91,7 +91,7 @@ const LIMITS: [Limit; 3] = [
 /// The content of the settings window.
 pub struct SettingsView {
     /// The settings.
-    store: SettingsStore,
+    pub(crate) store: SettingsStore,
     /// The connected drives, once they are found.
     drives: Option<Vec<PhysicalDrive>>,
     /// Why the settings could not be saved.
@@ -147,9 +147,16 @@ impl SettingsView {
     }
 
     /// Change the settings and show them.
-    fn change(&mut self, change: impl FnOnce(&mut FilemoveConfig), cx: &mut Context<Self>) {
+    pub(crate) fn change(&mut self, change: impl FnOnce(&mut FilemoveConfig), cx: &mut Context<Self>) {
         self.error = None;
         self.store.change(change);
+        cx.notify();
+    }
+
+    /// Show what a change did, or why it failed.
+    #[cfg(windows)]
+    pub(crate) fn show_result(&mut self, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+        self.error = result.err().map(|error| format!("{error:#}").into());
         cx.notify();
     }
 
@@ -296,6 +303,10 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.store.config();
         let palette = palette(cx);
+        #[cfg(windows)]
+        let explorer = self.render_explorer(config.bypass_key, cx);
+        #[cfg(not(windows))]
+        let explorer = None::<Div>;
         div()
             .id("settings")
             .size_full()
@@ -314,6 +325,7 @@ impl Render for SettingsView {
             )
             .child(Self::render_transfers(&config, cx))
             .child(Self::render_window(&config, cx))
+            .children(explorer)
             .child(self.render_drives(&config, cx))
             .child(Self::render_limits(&config, cx))
     }
@@ -337,7 +349,7 @@ pub fn open(store: SettingsStore, cx: &mut App) -> Task<gpui_kit::Result<AnyWind
 }
 
 /// A group of settings under a heading.
-fn section(title: &'static str, cx: &App) -> Div {
+pub fn section(title: &'static str, cx: &App) -> Div {
     div().flex().flex_none().flex_col().gap_2().child(
         div()
             .pb_1()
@@ -349,7 +361,7 @@ fn section(title: &'static str, cx: &App) -> Div {
 }
 
 /// One setting with its caption.
-fn row(caption: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
+pub fn row(caption: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
     div()
         .flex()
         .items_center()
@@ -362,6 +374,42 @@ fn row(caption: impl Into<SharedString>, control: impl IntoElement, cx: &App) ->
                 .child(caption.into()),
         )
         .child(control)
+}
+
+/// A button that shows the current value and opens a menu with all of them.
+pub fn dropdown<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
+    control: impl Into<ElementId>,
+    choices: &[(T, L)],
+    current: T,
+    cx: &Context<SettingsView>,
+    choose: impl Fn(&mut SettingsView, T, &mut Context<SettingsView>) + Clone + 'static,
+) -> impl IntoElement {
+    let choices: Vec<(T, SharedString)> = choices
+        .iter()
+        .map(|(value, label)| (*value, label.clone().into()))
+        .collect();
+    let label = choices
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map_or_default(|(_, label)| label.clone());
+    let view = cx.weak_entity();
+    Button::new(control)
+        .label(label)
+        .small()
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            choices.iter().fold(menu, |menu, (value, label)| {
+                let (value, choose, view) = (*value, choose.clone(), view.clone());
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(value == current)
+                        .on_click(move |_, _, cx| {
+                            // The view is gone only when the window closes.
+                            let _ = view.update(cx, |view, cx| choose(view, value, cx));
+                        }),
+                )
+            })
+        })
 }
 
 /// A setting that is on or off.
@@ -382,7 +430,7 @@ fn option(
         }))
 }
 
-/// A button that shows the current value and opens a menu with all of them.
+/// A button that shows the current value of a setting and opens a menu with all of them.
 fn choice<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     control: impl Into<ElementId>,
     choices: &[(T, L)],
@@ -390,32 +438,9 @@ fn choice<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     cx: &Context<SettingsView>,
     set: impl Fn(&mut FilemoveConfig, T) + Clone + 'static,
 ) -> impl IntoElement {
-    let choices: Vec<(T, SharedString)> = choices
-        .iter()
-        .map(|(value, label)| (*value, label.clone().into()))
-        .collect();
-    let label = choices
-        .iter()
-        .find(|(value, _)| *value == current)
-        .map_or_default(|(_, label)| label.clone());
-    let view = cx.weak_entity();
-    Button::new(control)
-        .label(label)
-        .small()
-        .dropdown_caret(true)
-        .dropdown_menu(move |menu, _, _| {
-            choices.iter().fold(menu, |menu, (value, label)| {
-                let (value, set, view) = (*value, set.clone(), view.clone());
-                menu.item(
-                    PopupMenuItem::new(label.clone())
-                        .checked(value == current)
-                        .on_click(move |_, _, cx| {
-                            // The view is gone only when the window closes.
-                            let _ = view.update(cx, |view, cx| view.change(|config| set(config, value), cx));
-                        }),
-                )
-            })
-        })
+    dropdown(control, choices, current, cx, move |view, value, cx| {
+        view.change(|config| set(config, value), cx);
+    })
 }
 
 /// A number with a button on each side that changes it by one.

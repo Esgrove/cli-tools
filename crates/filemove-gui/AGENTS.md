@@ -21,6 +21,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `speed_graph.rs` - The speed history and the progress line that are painted behind a row
 - `closing.rs` - The close button, quitting with its question, and finishing the last files
 - `settings_window.rs` - The window with the settings
+- `explorer_settings.rs` - The settings about Explorer, which go to the registry
 - `settings_store.rs` - Applying changed settings to the queue and saving them to the user config file
 - `window_state.rs` - The size and position of the main window between two starts
 - `snapshot.rs` - Saving an image of the window for layout checks, behind the `snapshot` feature

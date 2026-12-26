@@ -17,6 +17,8 @@ use cli_tools_common::PhysicalDrive;
 use cli_tools_common::config_path;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::drives::connected_drives;
+#[cfg(windows)]
+use cli_tools_filemove::explorer::ExplorerIntegration;
 use cli_tools_filemove::index_sync::DEFAULT_INTERVAL;
 #[cfg(test)]
 use cli_tools_filemove::{DriveConfig, DriveInfo};
@@ -82,8 +84,14 @@ impl Session {
             // The channel closes only when the app ends.
             let _ = sender.try_send(request);
         });
+        #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows has Explorer"))]
+        let mut settings = SettingsStore::new(queue.clone(), config_path(), connected_drives);
+        #[cfg(windows)]
+        {
+            settings.explorer = ExplorerIntegration::new().ok();
+        }
         Ok(Self {
-            settings: SettingsStore::new(queue.clone(), config_path(), connected_drives),
+            settings,
             queue,
             window_requests,
             _server: Some(server),

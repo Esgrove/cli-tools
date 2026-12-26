@@ -8,6 +8,8 @@ use std::thread;
 use async_channel::Receiver;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::config_file::save_changes_at;
+#[cfg(windows)]
+use cli_tools_filemove::explorer::ExplorerIntegration;
 use cli_tools_filemove::{DriveConfig, DriveInfo, JobQueue};
 
 /// The settings of the queue and of the config file.
@@ -19,6 +21,9 @@ pub struct SettingsStore {
     changes: Sender<SettingsChange>,
     /// Finds the connected drives, which blocks for seconds when a share is offline.
     pub find_drives: fn(&DriveConfig) -> Vec<DriveInfo>,
+    /// Registers filemove in Explorer, unless the installation is unknown.
+    #[cfg(windows)]
+    pub explorer: Option<ExplorerIntegration>,
     /// Receives why the settings could not be saved.
     pub errors: Receiver<String>,
 }
@@ -49,6 +54,8 @@ impl SettingsStore {
             queue,
             changes,
             find_drives,
+            #[cfg(windows)]
+            explorer: None,
             errors,
         }
     }

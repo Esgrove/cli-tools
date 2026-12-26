@@ -11,6 +11,8 @@ use std::rc::Rc;
 use cli_tools_common::load_user_config_section_at;
 use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
 use cli_tools_filemove::{DriveType, JobId, JobState, VerifyMode, WaitReason, WindowRequest};
+#[cfg(windows)]
+use cli_tools_filemove::{config::BypassKey, explorer::ExplorerScope, test_support::TemporaryExplorer};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext, Window, px, size};
@@ -21,6 +23,8 @@ use crate::control_ids::{
     MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP,
     UNATTENDED, VERIFICATION, VERIFY, file_cell, limit_control, of_job,
 };
+#[cfg(windows)]
+use crate::control_ids::{BYPASS_KEY, EXPLORER};
 use crate::test_helpers::{CONFIG_FILE, Fixture};
 
 /// The button of a question that says yes, whose id gpui-kit chooses.
@@ -453,4 +457,41 @@ async fn chosen_files_wait_for_their_target(cx: &mut TestAppContext) {
         assert_eq!(fixture.view.read(cx).selection.len(), 0);
         assert!(window.try_find(COPY_SELECTION).is_none());
     });
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+async fn explorer_settings_go_to_the_registry(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let temporary = TemporaryExplorer::new("window");
+    let explorer = temporary.integration.clone();
+    fixture.view.update(cx, |view, _| {
+        view.session.settings.explorer = Some(explorer.clone());
+    });
+    let settings = fixture.open_settings(cx).await;
+    let choose = |cx: &mut TestAppContext, control: &'static str, place: usize| {
+        cx.update_window(settings, |_, window, cx| {
+            window.resize(size(px(600.0), px(1200.0)));
+            window.render_frame(cx);
+            window.click(control, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(settings, |_, window, cx| {
+            for _ in 0..place {
+                window.press("down", cx);
+            }
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    choose(cx, EXPLORER, 3);
+    assert_eq!(explorer.scope(), ExplorerScope::Full);
+    assert_eq!(temporary.bypass_key(), Some(BypassKey::ScrollLock.virtual_key()));
+    choose(cx, BYPASS_KEY, 2);
+    assert_eq!(fixture.queue.config().bypass_key, BypassKey::CapsLock);
+    assert_eq!(temporary.bypass_key(), Some(BypassKey::CapsLock.virtual_key()));
+    choose(cx, EXPLORER, 1);
+    assert_eq!(explorer.scope(), ExplorerScope::Off);
 }
