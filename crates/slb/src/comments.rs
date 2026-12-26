@@ -145,7 +145,9 @@ pub fn scan_lines(lines: &[&str], kind: FileKind) -> LineScan {
                 ),
         );
         // A shebang is a comment line of its own, so it holds neither code nor the start of a string.
-        if index == 0 && line.starts_with("#!") {
+        // In Rust a first line with "#![" is an inner attribute, which is code.
+        let is_inner_attribute = kind == FileKind::Rust && line.starts_with("#![");
+        if index == 0 && line.starts_with("#!") && !is_inner_attribute {
             scan.comment_start.push(None);
             continue;
         }

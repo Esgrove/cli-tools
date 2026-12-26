@@ -1590,6 +1590,23 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn an_inner_attribute_on_the_first_rust_line_is_code() {
+        let text = format!("#![doc = r#\"\n// {LONG_LINE}\n// {LONG_LINE}\n\"#]\n");
+        assert_unchanged(&text, FileKind::Rust);
+    }
+
+    #[test]
+    fn a_shebang_on_the_first_line_is_not_scanned() {
+        for (shebang, kind, marker) in [
+            ("#!/usr/bin/env run'it", FileKind::Rust, "//"),
+            ("#!/usr/bin/env run'it", FileKind::Shell, "#"),
+        ] {
+            let text = format!("{shebang}\n{marker} {LONG_LINE}\n");
+            assert!(format(&text, kind, &narrow()).fixed_text.is_some(), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_bash_ansi_c_quoted_string_may_span_lines() {
         let text = format!("z=$'first line \\'\n# {LONG_LINE}\n'\n");
         assert_unchanged(&text, FileKind::Shell);
