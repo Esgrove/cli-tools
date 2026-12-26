@@ -1028,11 +1028,12 @@ mod test_job_queue {
     use std::sync::mpsc;
     use std::time::Instant;
 
-    use cli_tools_common::PathChange;
     use cli_tools_common::test_support::TempTree;
+    use cli_tools_common::{PathChange, physical_drive};
     use cli_tools_db::locks::ActiveLockStore;
 
     use super::*;
+    use crate::drives::DriveType;
     use crate::options::ConflictPolicy;
     use crate::test_support::{Gate, HookedBackend};
 
@@ -1062,8 +1063,11 @@ mod test_job_queue {
         fn on(tree: TempTree) -> Self {
             let gate = Arc::new(Gate::default());
             let (sender, changes) = mpsc::channel();
+            // The drive of the tests allows several jobs, so only the limit of the queue holds one back.
+            let drives = physical_drive(tree.path()).unwrap().names;
             let queue = JobQueue::new(QueueSetup {
                 config: FilemoveConfig {
+                    drives: drives.into_iter().map(|name| (name, DriveType::Nvme)).collect(),
                     max_jobs: NonZeroUsize::new(1),
                     threads: NonZeroUsize::new(1),
                     ..FilemoveConfig::default()
