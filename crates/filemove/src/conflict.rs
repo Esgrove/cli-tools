@@ -53,7 +53,10 @@ pub struct ConflictGate<'a> {
 /// Answers the conflicts of a job whose policy is to ask.
 pub trait ConflictResolver: Send + Sync {
     /// Decide what happens to the file. The transfer of the file waits for the answer.
-    fn resolve(&self, conflict: &Conflict) -> ConflictAnswer;
+    ///
+    /// Returns `None` when the job stops before there is an answer.
+    /// The file counts as not transferred then, so it is asked about again when the job continues.
+    fn resolve(&self, conflict: &Conflict) -> Option<ConflictAnswer>;
 }
 
 /// A [`ConflictResolver`] that skips every file, for jobs that nobody watches.
@@ -69,6 +72,8 @@ pub enum ConflictDecision {
     Overwrite,
     /// Transfer the file under a new name.
     Rename,
+    /// Leave the file for the next run of the job, since this one stops.
+    Stop,
 }
 
 impl<'a> ConflictGate<'a> {
@@ -92,7 +97,9 @@ impl<'a> ConflictGate<'a> {
         if let Some(policy) = *remembered {
             return apply_policy(policy, conflict);
         }
-        let answer = self.resolver.resolve(conflict);
+        let Some(answer) = self.resolver.resolve(conflict) else {
+            return ConflictDecision::Stop;
+        };
         if answer.apply_to_all {
             *remembered = Some(answer.policy);
         }
@@ -102,11 +109,11 @@ impl<'a> ConflictGate<'a> {
 }
 
 impl ConflictResolver for SkipConflicts {
-    fn resolve(&self, _: &Conflict) -> ConflictAnswer {
-        ConflictAnswer {
+    fn resolve(&self, _: &Conflict) -> Option<ConflictAnswer> {
+        Some(ConflictAnswer {
             policy: ConflictPolicy::Skip,
             apply_to_all: true,
-        }
+        })
     }
 }
 
@@ -200,14 +207,16 @@ mod test_conflict_policy {
 
 #[cfg(test)]
 mod test_conflict_gate {
+    use std::collections::VecDeque;
+
     use super::*;
 
     /// Gives its answers in order and counts the questions.
-    struct Answers(Mutex<Vec<ConflictAnswer>>);
+    struct Answers(Mutex<VecDeque<ConflictAnswer>>);
 
     impl ConflictResolver for Answers {
-        fn resolve(&self, _: &Conflict) -> ConflictAnswer {
-            self.0.lock().unwrap().remove(0)
+        fn resolve(&self, _: &Conflict) -> Option<ConflictAnswer> {
+            self.0.lock().unwrap().pop_front()
         }
     }
 
@@ -229,11 +238,11 @@ mod test_conflict_gate {
 
     #[test]
     fn asks_for_each_file_until_an_answer_applies_to_all() {
-        let answers = Answers(Mutex::new(vec![
+        let answers = Answers(Mutex::new(VecDeque::from([
             answer(ConflictPolicy::Overwrite, false),
             answer(ConflictPolicy::Skip, false),
             answer(ConflictPolicy::Rename, true),
-        ]));
+        ])));
         let gate = ConflictGate::new(&answers);
 
         let decisions: Vec<_> = (0..5).map(|_| gate.decide(ConflictPolicy::Ask, &conflict())).collect();
@@ -251,8 +260,21 @@ mod test_conflict_gate {
     }
 
     #[test]
+    fn a_question_without_an_answer_stops_the_file_and_is_asked_again() {
+        let answers = Answers(Mutex::default());
+        let gate = ConflictGate::new(&answers);
+        assert_eq!(gate.decide(ConflictPolicy::Ask, &conflict()), ConflictDecision::Stop);
+        answers
+            .0
+            .lock()
+            .unwrap()
+            .push_back(answer(ConflictPolicy::Rename, false));
+        assert_eq!(gate.decide(ConflictPolicy::Ask, &conflict()), ConflictDecision::Rename);
+    }
+
+    #[test]
     fn never_asks_when_the_policy_decides() {
-        let answers = Answers(Mutex::new(Vec::new()));
+        let answers = Answers(Mutex::default());
         let gate = ConflictGate::new(&answers);
         assert_eq!(
             gate.decide(ConflictPolicy::Overwrite, &conflict()),
@@ -262,7 +284,7 @@ mod test_conflict_gate {
 
     #[test]
     fn answering_with_ask_for_all_skips_instead_of_asking_forever() {
-        let answers = Answers(Mutex::new(vec![answer(ConflictPolicy::Ask, true)]));
+        let answers = Answers(Mutex::new(VecDeque::from([answer(ConflictPolicy::Ask, true)])));
         let gate = ConflictGate::new(&answers);
         assert_eq!(gate.decide(ConflictPolicy::Ask, &conflict()), ConflictDecision::Skip);
         assert_eq!(gate.decide(ConflictPolicy::Ask, &conflict()), ConflictDecision::Skip);

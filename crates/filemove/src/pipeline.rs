@@ -689,22 +689,13 @@ mod test_run_job {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use cli_tools_common::file_handling::{ChunkObserver, CopyOptions, CopyProgress, StagedCopy};
     use cli_tools_common::test_support::TempTree;
-    use cli_tools_common::{RegularFileIdentity, RenameOutcome};
 
     use super::*;
     use crate::conflict::SkipConflicts;
     use crate::options::{ConflictPolicy, TransferOptions};
+    use crate::test_helpers::HookedBackend;
     use crate::transfer::SystemBackend;
-
-    /// Called with the path of every file that is about to be copied.
-    type CopyHook = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
-
-    /// The real file operations on two volumes, with a hook before every copy.
-    struct HookedBackend {
-        before_copy: CopyHook,
-    }
 
     /// Keeps the events as text.
     #[derive(Default)]
@@ -724,32 +715,6 @@ mod test_run_job {
         backend: HookedBackend,
         settings: RunSettings,
         earlier: Option<HashSet<PathBuf>>,
-    }
-
-    impl TransferBackend for HookedBackend {
-        fn rename(&self, _: &Path, _: &Path, _: OverwritePolicy) -> io::Result<RenameOutcome> {
-            Err(io::ErrorKind::CrossesDevices.into())
-        }
-
-        fn stage(
-            &self,
-            source: &Path,
-            target: &Path,
-            options: CopyOptions,
-            observe: Option<ChunkObserver<'_>>,
-            progress: CopyProgress<'_>,
-        ) -> io::Result<StagedCopy> {
-            (self.before_copy)(source)?;
-            SystemBackend::default().stage(source, target, options, observe, progress)
-        }
-
-        fn read_back(&self, path: &Path, observe: &mut dyn FnMut(&[u8]) -> bool) -> io::Result<u64> {
-            SystemBackend::default().read_back(path, observe)
-        }
-
-        fn remove_source(&self, source: &Path, identity: Option<RegularFileIdentity>) -> io::Result<()> {
-            SystemBackend::default().remove_source(source, identity)
-        }
     }
 
     impl TransferObserver for Recorder {
@@ -781,9 +746,7 @@ mod test_run_job {
                 control: JobControl::new(TransferOptions::default()),
                 progress: JobProgress::default(),
                 recorder: Recorder::default(),
-                backend: HookedBackend {
-                    before_copy: Box::new(before_copy),
-                },
+                backend: HookedBackend::new(before_copy),
                 settings: RunSettings {
                     retry: RetryPolicy::never(),
                     ..RunSettings::default()

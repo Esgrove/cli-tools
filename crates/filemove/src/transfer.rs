@@ -355,7 +355,8 @@ pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &
     }
     let (target, policy) = match choose_target(file, context, options) {
         Ok(chosen) => chosen,
-        Err(outcome) => return done(outcome),
+        Err(Some(outcome)) => return done(outcome),
+        Err(None) => return StartedFile::Stopped,
     };
     if !context.control.checkpoint() {
         return StartedFile::Stopped;
@@ -524,21 +525,22 @@ fn finish_interrupted_file(file: &PlannedFile, context: &TransferContext<'_>) ->
 
 /// Decide where a file goes and whether it may replace something there.
 ///
-/// Returns the outcome of the file when it is not transferred.
+/// Returns the outcome of the file when it is not transferred, or no outcome when the job stops first.
 fn choose_target(
     file: &PlannedFile,
     context: &TransferContext<'_>,
     options: TransferOptions,
-) -> Result<(PathBuf, OverwritePolicy), FileOutcome> {
+) -> Result<(PathBuf, OverwritePolicy), Option<FileOutcome>> {
+    let untransferred = |outcome| Err(Some(outcome));
     let policy = options.effective_conflict();
     if file.duplicate {
         // Replacing a file this job just transferred would lose it, so only skipping is an alternative to a new name.
         return if policy == ConflictPolicy::Skip {
-            Err(FileOutcome::Skipped(
+            untransferred(FileOutcome::Skipped(
                 "Another file of the job has the same target".to_string(),
             ))
         } else {
-            keep_both(file, context)
+            keep_both(file, context).or_else(untransferred)
         };
     }
     let Ok(metadata) = fs::symlink_metadata(&file.target) else {
@@ -546,10 +548,10 @@ fn choose_target(
         return Ok((file.target.clone(), OverwritePolicy::Error));
     };
     if paths_refer_to_same_entry(&file.source, &file.target) {
-        return Err(FileOutcome::Skipped("Already in the target directory".to_string()));
+        return untransferred(FileOutcome::Skipped("Already in the target directory".to_string()));
     }
     if metadata.is_dir() {
-        return Err(FileOutcome::Failed("A directory has the same name".to_string()));
+        return untransferred(FileOutcome::Failed("A directory has the same name".to_string()));
     }
     let conflict = Conflict {
         source: ConflictFile {
@@ -564,9 +566,10 @@ fn choose_target(
         },
     };
     match context.conflicts.decide(policy, &conflict) {
-        ConflictDecision::Skip => Err(FileOutcome::Skipped("The target already exists".to_string())),
+        ConflictDecision::Skip => untransferred(FileOutcome::Skipped("The target already exists".to_string())),
         ConflictDecision::Overwrite => Ok((file.target.clone(), OverwritePolicy::Overwrite)),
-        ConflictDecision::Rename => keep_both(file, context),
+        ConflictDecision::Rename => keep_both(file, context).or_else(untransferred),
+        ConflictDecision::Stop => Err(None),
     }
 }
 

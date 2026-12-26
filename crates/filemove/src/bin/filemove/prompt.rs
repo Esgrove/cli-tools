@@ -24,18 +24,20 @@ impl<'a> PromptResolver<'a> {
 }
 
 impl ConflictResolver for PromptResolver<'_> {
-    fn resolve(&self, conflict: &Conflict) -> ConflictAnswer {
+    fn resolve(&self, conflict: &Conflict) -> Option<ConflictAnswer> {
         const SKIP_ALL: ConflictAnswer = ConflictAnswer {
             policy: ConflictPolicy::Skip,
             apply_to_all: true,
         };
         if self.control.stop_mode().is_some() {
-            return SKIP_ALL;
+            return None;
         }
-        self.bars.suspend(|| {
+        let answer = self.bars.suspend(|| {
             // Without a terminal behind it the input ends at once, and nothing is replaced unasked.
             ask(conflict, &mut io::stdin().lock(), &mut io::stdout().lock()).unwrap_or(SKIP_ALL)
-        })
+        });
+        // An answer that comes after Ctrl+C is not trusted, since the keys may have been meant for the prompt.
+        self.control.stop_mode().is_none().then_some(answer)
     }
 }
 

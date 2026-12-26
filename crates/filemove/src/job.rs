@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +140,32 @@ impl TransferJob {
         })
     }
 
+    /// Check a job that came from another process.
+    ///
+    /// # Errors
+    /// Returns an error if it has no sources, a path is not absolute, or a source would end up outside the target.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.sources.is_empty(), "There is nothing to transfer");
+        let is_below_target = |path: &Path| {
+            let mut components = path.components().peekable();
+            components.peek().is_some() && components.all(|component| matches!(component, Component::Normal(_)))
+        };
+        anyhow::ensure!(
+            self.target.is_absolute(),
+            "The target is not absolute: {}",
+            self.target.display()
+        );
+        for source in &self.sources {
+            anyhow::ensure!(
+                source.path.is_absolute() && is_below_target(&source.relative_target),
+                "Cannot transfer {} to {}",
+                source.path.display(),
+                source.relative_target.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Create a job that transfers the failed files of this job again, or `None` when nothing failed.
     ///
     /// The files go to the same targets, also when they are deep inside a source directory.
@@ -195,6 +221,30 @@ mod test_transfer_job {
             Path::new("target"),
             TransferOptions::default(),
         )
+    }
+
+    #[test]
+    fn a_job_from_elsewhere_stays_below_its_target() {
+        let valid = job(&["directory/file.txt"]).unwrap();
+        valid.validate().unwrap();
+        for relative_target in ["", "..", "a/../../b", "/b"] {
+            let mut job = valid.clone();
+            job.sources[0].relative_target = PathBuf::from(relative_target);
+            assert!(job.validate().is_err(), "{relative_target}");
+        }
+        let mut deep = valid.clone();
+        deep.sources[0].relative_target = PathBuf::from("a/b/c.txt");
+        deep.validate().unwrap();
+        let relative = TransferJob {
+            target: PathBuf::from("target"),
+            ..valid.clone()
+        };
+        relative.validate().unwrap_err();
+        let empty = TransferJob {
+            sources: Vec::new(),
+            ..valid
+        };
+        empty.validate().unwrap_err();
     }
 
     #[test]

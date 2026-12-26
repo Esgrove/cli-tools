@@ -146,6 +146,20 @@ pub enum TransferEvent<'a> {
 }
 
 impl JobProgress {
+    /// The progress of a job of which these files were handled.
+    #[must_use]
+    pub fn from_results(results: &[FileResult], is_planned: bool) -> Self {
+        let progress = Self {
+            is_planned: AtomicBool::new(is_planned),
+            ..Self::default()
+        };
+        for result in results {
+            progress.plan_file(result.size);
+            progress.finish_file(result, 0);
+        }
+        progress
+    }
+
     /// Read all counters.
     #[must_use]
     pub fn snapshot(&self) -> JobSnapshot {
@@ -219,6 +233,20 @@ impl TransferObserver for () {}
 #[cfg(test)]
 mod test_job_progress {
     use super::*;
+
+    #[test]
+    fn results_of_an_earlier_run_are_counted() {
+        let results = [
+            result(10, FileOutcome::Copied { verified: true }),
+            result(20, FileOutcome::Failed("lost".to_string())),
+        ];
+        let snapshot = JobProgress::from_results(&results, true).snapshot();
+        assert_eq!((snapshot.files_total, snapshot.files_done), (2, 2));
+        assert_eq!((snapshot.files_verified, snapshot.files_failed), (1, 1));
+        assert_eq!((snapshot.bytes_total, snapshot.bytes_done), (30, 30));
+        assert_eq!(snapshot.bytes_copied, 0);
+        assert!(snapshot.is_planned);
+    }
 
     fn result(size: u64, outcome: FileOutcome) -> FileResult {
         FileResult {

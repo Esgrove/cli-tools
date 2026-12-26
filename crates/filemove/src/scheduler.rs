@@ -26,8 +26,10 @@ pub struct Scheduler {
 struct ScheduledJob {
     /// Its number.
     id: JobId,
-    /// The drives it uses.
-    drives: JobDrives,
+    /// The drives it uses, or `None` while they are being found.
+    drives: Option<JobDrives>,
+    /// Whether the user keeps it from starting.
+    is_held: bool,
     /// Whether it runs.
     is_running: bool,
     /// Whether it starts without a free slot.
@@ -77,6 +79,10 @@ pub enum WaitReason {
     Job(JobId),
     /// As many jobs run as are allowed at once.
     JobLimit,
+    /// Its drives are being found.
+    Drives,
+    /// The user holds it.
+    Held,
 }
 
 /// How a job uses a drive.
@@ -101,13 +107,32 @@ impl Scheduler {
     }
 
     /// Add a job at the end of the queue.
-    pub fn add(&mut self, id: JobId, drives: JobDrives) {
+    ///
+    /// Without its drives it keeps its place and starts after [`Self::set_drives`].
+    /// The jobs below it do not wait for that, since an offline share can take long to answer.
+    pub fn add(&mut self, id: JobId, drives: Option<JobDrives>) {
         self.jobs.push(ScheduledJob {
             id,
             drives,
+            is_held: false,
             is_running: false,
             is_forced: false,
         });
+    }
+
+    /// Tell which drives a job uses.
+    pub fn set_drives(&mut self, id: JobId, drives: JobDrives) {
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+            job.drives = Some(drives);
+        }
+    }
+
+    /// Keep a waiting job from starting, or let it start again, and return whether there is such a job.
+    ///
+    /// The jobs below a held job do not wait for it.
+    pub fn set_held(&mut self, id: JobId, is_held: bool) -> bool {
+        let job = self.jobs.iter_mut().find(|job| job.id == id && !job.is_running);
+        job.map(|job| job.is_held = is_held).is_some()
     }
 
     /// Remove a job that ended or was cancelled.
@@ -133,10 +158,14 @@ impl Scheduler {
         started
     }
 
-    /// Let a waiting job start without a free slot, and return whether there is such a job.
+    /// Let a waiting job start without a free slot, also when it is held, and return whether there is such a job.
     pub fn force(&mut self, id: JobId) -> bool {
         let job = self.jobs.iter_mut().find(|job| job.id == id && !job.is_running);
-        job.map(|job| job.is_forced = true).is_some()
+        job.map(|job| {
+            job.is_forced = true;
+            job.is_held = false;
+        })
+        .is_some()
     }
 
     /// Move a waiting job among the other waiting jobs, and return whether the order changed.
@@ -202,17 +231,28 @@ impl Scheduler {
         let mut table = SlotTable::new(&self.jobs);
         let mut decisions = Vec::new();
         for job in self.jobs.iter().filter(|job| !job.is_running) {
-            let reason = if job.is_forced || job.drives == JobDrives::default() {
+            let early_reason = if job.is_held {
+                Some(WaitReason::Held)
+            } else if job.drives.is_none() {
+                Some(WaitReason::Drives)
+            } else {
                 None
-            } else if let Some(blocker) = table.blocker_of(&job.drives) {
+            };
+            let Some(drives) = job.drives.as_ref().filter(|_| early_reason.is_none()) else {
+                decisions.push((job.id, early_reason));
+                continue;
+            };
+            let reason = if job.is_forced || *drives == JobDrives::default() {
+                None
+            } else if let Some(blocker) = table.blocker_of(drives) {
                 Some(WaitReason::Job(blocker))
             } else {
                 (table.running_jobs >= self.max_jobs.get()).then_some(WaitReason::JobLimit)
             };
             if reason.is_none() {
-                table.occupy(job);
+                table.occupy(job.id, drives);
             } else {
-                table.claim(job);
+                table.claim(job.id, drives);
             }
             decisions.push((job.id, reason));
         }
@@ -226,7 +266,8 @@ impl<'a> SlotTable<'a> {
         let mut limits: HashMap<&DriveId, DriveLimits> = HashMap::new();
         for DriveSlot { id, limits: own } in jobs
             .iter()
-            .flat_map(|job| job.drives.reads.iter().chain(&job.drives.writes))
+            .filter_map(|job| job.drives.as_ref())
+            .flat_map(|drives| drives.reads.iter().chain(&drives.writes))
         {
             limits
                 .entry(id)
@@ -240,7 +281,9 @@ impl<'a> SlotTable<'a> {
             running_jobs: 0,
         };
         for job in jobs.iter().filter(|job| job.is_running) {
-            table.occupy(job);
+            if let Some(drives) = &job.drives {
+                table.occupy(job.id, drives);
+            }
         }
         table
     }
@@ -294,20 +337,20 @@ impl<'a> SlotTable<'a> {
     }
 
     /// Give a job its slots.
-    fn occupy(&mut self, job: &'a ScheduledJob) {
-        if job.drives == JobDrives::default() {
+    fn occupy(&mut self, id: JobId, drives: &'a JobDrives) {
+        if *drives == JobDrives::default() {
             return;
         }
         self.running_jobs += 1;
-        for slot in self.slots_of(&job.drives) {
-            self.holders.entry(slot).or_default().push(job.id);
+        for slot in self.slots_of(drives) {
+            self.holders.entry(slot).or_default().push(id);
         }
     }
 
     /// Keep one of each slot free for a waiting job, so the jobs below it cannot make it wait longer.
-    fn claim(&mut self, job: &'a ScheduledJob) {
-        for slot in self.slots_of(&job.drives) {
-            self.claims.entry(slot).or_default().push(job.id);
+    fn claim(&mut self, id: JobId, drives: &'a JobDrives) {
+        for slot in self.slots_of(drives) {
+            self.claims.entry(slot).or_default().push(id);
         }
     }
 }
@@ -342,7 +385,7 @@ mod test_helpers {
     pub fn queue(max_jobs: usize, jobs: &[JobDrives]) -> Scheduler {
         let mut scheduler = Scheduler::new(NonZeroUsize::new(max_jobs).unwrap());
         for (index, drives) in jobs.iter().enumerate() {
-            scheduler.add(JobId(index as u64 + 1), drives.clone());
+            scheduler.add(JobId(index as u64 + 1), Some(drives.clone()));
         }
         scheduler
     }
@@ -643,5 +686,53 @@ mod test_scheduler_properties {
             prop_assert_eq!(finished, jobs.len());
             prop_assert!(scheduler.order().is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod test_jobs_that_cannot_start {
+    use super::test_helpers::*;
+    use super::*;
+    use crate::drives::DriveType::Hdd;
+
+    #[test]
+    fn a_held_job_keeps_its_place_and_holds_nobody_up() {
+        let job = drives(&slot(1, Hdd), &slot(2, Hdd));
+        let mut scheduler = queue(4, &[job.clone(), job]);
+        assert!(scheduler.set_held(JobId(1), true));
+        assert_eq!(scheduler.start_ready(), ids(&[2]));
+        assert_eq!(scheduler.wait_reasons()[&JobId(1)], WaitReason::Held);
+        assert!(!scheduler.set_held(JobId(2), true));
+
+        assert!(scheduler.set_held(JobId(1), false));
+        assert_eq!(scheduler.wait_reasons()[&JobId(1)], WaitReason::Job(JobId(2)));
+        scheduler.set_held(JobId(1), true);
+        assert!(scheduler.force(JobId(1)));
+        assert_eq!(scheduler.start_ready(), ids(&[1]));
+    }
+
+    #[test]
+    fn a_job_keeps_its_place_while_its_drives_are_found() {
+        let job = drives(&slot(1, Hdd), &slot(2, Hdd));
+        let mut scheduler = queue(4, std::slice::from_ref(&job));
+        scheduler.add(JobId(2), None);
+        scheduler.add(JobId(3), Some(job.clone()));
+        assert_eq!(scheduler.start_ready(), ids(&[1]));
+        assert_eq!(scheduler.wait_reasons()[&JobId(2)], WaitReason::Drives);
+        assert_eq!(scheduler.wait_reasons()[&JobId(3)], WaitReason::Job(JobId(1)));
+
+        scheduler.set_drives(JobId(2), job);
+        scheduler.remove(JobId(1));
+        assert_eq!(scheduler.start_ready(), ids(&[2]));
+    }
+
+    #[test]
+    fn a_forced_job_waits_for_its_drives() {
+        let mut scheduler = queue(1, &[]);
+        scheduler.add(JobId(1), None);
+        assert!(scheduler.force(JobId(1)));
+        assert_eq!(scheduler.start_ready(), ids(&[]));
+        scheduler.set_drives(JobId(1), drives(&slot(1, Hdd), &slot(2, Hdd)));
+        assert_eq!(scheduler.start_ready(), ids(&[1]));
     }
 }

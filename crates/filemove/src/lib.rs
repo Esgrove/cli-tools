@@ -6,6 +6,7 @@
 //! [`run_job`] does all of it on worker threads and reports to a [`TransferObserver`].
 //! [`DriveMap`] finds the drives of a job, and the [`Scheduler`] decides from them which job may start.
 //! The [`Journal`] stores the queue, so jobs continue after a crash.
+//! A [`JobQueue`] owns all of these for a program that runs many jobs.
 //! Nothing here reads command line arguments or prints.
 
 pub mod config;
@@ -19,8 +20,11 @@ pub mod observer;
 pub mod options;
 pub mod pipeline;
 pub mod planner;
+pub mod queue;
 pub mod retry;
 pub mod scheduler;
+#[cfg(test)]
+mod test_helpers;
 pub mod transfer;
 
 pub use conflict::{Conflict, ConflictAnswer, ConflictFile, ConflictResolver, SkipConflicts};
@@ -33,6 +37,7 @@ pub use observer::{JobProgress, JobSnapshot, TransferEvent, TransferObserver};
 pub use options::{ConflictPolicy, TransferOptions, VerifyMode};
 pub use pipeline::{FileRecorder, JobEnvironment, JobSummary, RunSettings, run_job};
 pub use planner::{PlanItem, PlannedDirectory, PlannedFile, Planner, is_rename_only};
+pub use queue::{JobCommand, JobFile, JobFileState, JobQueue, JobStatus, QueueSetup};
 pub use retry::RetryPolicy;
 pub use scheduler::{QueueMove, Scheduler, WaitReason};
 pub use transfer::{JobLocks, SystemBackend, TransferBackend};

@@ -115,31 +115,27 @@ impl Journal {
         })
     }
 
-    /// Store a new job at the end of the queue, and return its number.
+    /// Store a new job at the end of the queue.
     ///
     /// # Errors
     /// Returns an error if a path is not valid Unicode or the database cannot be written.
-    pub fn add(&self, job: &TransferJob) -> Result<JobId> {
+    pub fn add(&self, id: JobId, job: &TransferJob) -> Result<()> {
         let transaction = self.database.begin_write()?;
-        let id = {
+        {
             let mut table = transaction.open_table(JOBS_TABLE)?;
-            let mut last_id = 0;
             let mut last_position = 0;
             for entry in table.iter()? {
-                let (id, stored) = entry?;
-                last_id = id.value();
-                last_position = last_position.max(decode::<StoredJob>(stored.value())?.position);
+                last_position = last_position.max(decode::<StoredJob>(entry?.1.value())?.position);
             }
             let stored = StoredJob {
                 job: job.clone(),
                 state: JobState::Waiting,
                 position: last_position + 1,
             };
-            table.insert(last_id + 1, encode(&stored)?.as_slice())?;
-            last_id + 1
-        };
+            table.insert(id.0, encode(&stored)?.as_slice())?;
+        }
         transaction.commit()?;
-        Ok(JobId(id))
+        Ok(())
     }
 
     /// Store the current state of a job.
@@ -419,7 +415,7 @@ mod test_journal {
         {
             let journal = journal(&tree);
             for (index, job) in jobs.iter().enumerate() {
-                assert_eq!(journal.add(job).unwrap(), JobId(index as u64 + 1));
+                journal.add(JobId(index as u64 + 1), job).unwrap();
             }
             journal.set_order(&[JobId(3), JobId(1), JobId(2)]).unwrap();
             journal.set_state(JobId(3), JobState::Running).unwrap();
@@ -430,7 +426,7 @@ mod test_journal {
         assert_eq!(loaded[0].job, jobs[2]);
         assert_eq!(loaded[0].state, JobState::Running);
         assert_eq!(loaded[1].state, JobState::Waiting);
-        journal.add(&jobs[0]).unwrap();
+        journal.add(JobId(4), &jobs[0]).unwrap();
         assert_eq!(ids(&journal), [3, 1, 2, 4]);
     }
 
@@ -439,7 +435,8 @@ mod test_journal {
         let tree = TempTree::new();
         let journal = journal(&tree);
         let mut job = job(&tree, "a");
-        let id = journal.add(&job).unwrap();
+        let id = JobId(1);
+        journal.add(id, &job).unwrap();
         job.excluded.insert(tree.join("a/skip.txt"));
         job.options.unattended = true;
         journal.set_job(id, &job).unwrap();
@@ -451,8 +448,8 @@ mod test_journal {
     fn a_removed_job_leaves_with_its_files_only() {
         let tree = TempTree::new();
         let journal = journal(&tree);
-        for name in ["a", "b"] {
-            let id = journal.add(&job(&tree, name)).unwrap();
+        for (id, name) in [(JobId(1), "a"), (JobId(2), "b")] {
+            journal.add(id, &job(&tree, name)).unwrap();
             journal
                 .recorder(id)
                 .starting(&[&planned(tree.join(name), tree.join("to").join(name))]);
@@ -461,8 +458,7 @@ mod test_journal {
         let left = journal.load().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].interrupted, [tree.join("to/b")]);
-        // The number is free again only when no later job has it.
-        assert_eq!(journal.add(&job(&tree, "c")).unwrap(), JobId(3));
+        journal.add(JobId(1), &job(&tree, "c")).unwrap();
         assert_eq!(journal.load().unwrap()[1].interrupted, Vec::<PathBuf>::new());
     }
 
@@ -470,7 +466,8 @@ mod test_journal {
     fn a_finished_file_replaces_its_started_record() {
         let tree = TempTree::new();
         let journal = journal(&tree);
-        let id = journal.add(&job(&tree, "from")).unwrap();
+        let id = JobId(1);
+        journal.add(id, &job(&tree, "from")).unwrap();
         let recorder = journal.recorder(id);
         let files = ["one", "two", "three"].map(|name| planned(tree.join(name), tree.join("to").join(name)));
         recorder.starting(&files.each_ref());
@@ -512,7 +509,8 @@ mod test_journal {
         };
         {
             let journal = Journal::open_at(&database).unwrap();
-            let id = journal.add(&job).unwrap();
+            let id = JobId(1);
+            journal.add(id, &job).unwrap();
             journal.set_state(id, JobState::Running).unwrap();
             let recorder = journal.recorder(id);
             recorder.starting(&[&file(0), &file(1), &file(2)]);
