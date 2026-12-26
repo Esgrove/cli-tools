@@ -26,6 +26,7 @@ use self::literals::{
     try_open_special_string, yaml_quote_opens_scalar,
 };
 pub use super::literal_syntax::Heredoc;
+use super::literal_syntax::inside_shell_arithmetic;
 use super::string_syntax::StringSyntax;
 
 /// Bytes that can change the state inside a double quoted string.
@@ -510,6 +511,10 @@ fn scan_normal(
     if syntax.heredoc && character == '<' && char_at(chars, index + 1) == Some('<') {
         if char_at(chars, index + 2) == Some('<') {
             cursor.index += 3;
+            return NormalStep::Continue(ScanState::Normal);
+        }
+        if !syntax.ruby_literals && inside_shell_arithmetic(line.get(..byte).unwrap_or_default()) {
+            cursor.index += 2;
             return NormalStep::Continue(ScanState::Normal);
         }
         if let Some(delimiter) = line

@@ -66,6 +66,23 @@ impl Heredoc {
     }
 }
 
+/// Whether shell code ends inside an arithmetic `((`, where `<<` is a shift and not a heredoc.
+///
+/// Only the line itself is considered, so arithmetic that started on an earlier line is not recognized.
+pub fn inside_shell_arithmetic(code: &str) -> bool {
+    let mut open_parentheses: usize = 0;
+    let mut characters = code.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '(' if open_parentheses > 0 => open_parentheses += 1,
+            '(' if characters.next_if_eq(&'(').is_some() => open_parentheses = 2,
+            ')' => open_parentheses = open_parentheses.saturating_sub(1),
+            _ => {}
+        }
+    }
+    open_parentheses > 0
+}
+
 /// Whether a Make line is part of a definition and must stay verbatim.
 ///
 /// GNU Make counts nested directives, but a tab-prefixed line is part of the value, not a directive.

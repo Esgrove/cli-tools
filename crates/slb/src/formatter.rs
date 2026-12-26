@@ -1571,6 +1571,25 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn a_shift_in_shell_arithmetic_is_not_a_heredoc() {
+        for code in [
+            "size=$((1 << 4))",
+            "((size = 1 << BITS))",
+            "size=$(((1 + 2) << (3 + BITS)))",
+            "echo $((1 + 1)) $((1 << 4))",
+        ] {
+            let result = format(&format!("{code}\n# {LONG_LINE}\n"), FileKind::Shell, &narrow());
+            assert!(
+                result.fixed_text.is_some(),
+                "{code}: the real comment should be reflowed"
+            );
+        }
+        for code in ["echo $((1 + 1)) && cat <<4", "(cat <<4)", "x=$(cat <<4)"] {
+            assert_unchanged(&format!("{code}\n# {LONG_LINE}\n4\n"), FileKind::Shell);
+        }
+    }
+
+    #[test]
     fn a_bash_ansi_c_quoted_string_may_span_lines() {
         let text = format!("z=$'first line \\'\n# {LONG_LINE}\n'\n");
         assert_unchanged(&text, FileKind::Shell);
