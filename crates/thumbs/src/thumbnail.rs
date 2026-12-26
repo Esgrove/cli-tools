@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{print_error, print_yellow};
+use cli_tools_common::{OverwritePolicy, StagedFile, print_error, print_yellow};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
 use cli_tools_media::scan_cache::{CachedVideoInfo, ScanCache};
@@ -413,17 +413,13 @@ impl ThumbnailCreator {
 
         std::fs::create_dir_all(screens_dir)?;
 
-        let staged = tempfile::Builder::new()
-            .prefix(".thumbs-")
-            .suffix(".jpg")
-            .tempfile_in(screens_dir)
-            .context("Failed to stage temporary thumbnail output")?
-            .into_temp_path();
+        let staged = StagedFile::create_in(screens_dir, ".thumbs-", ".jpg")
+            .context("Failed to stage temporary thumbnail output")?;
 
         // The header holds the file name, which can contain any character,
         // so it is read from a file instead of being quoted into the filter graph.
         let text_file = Self::write_text_file(&params.metadata_text)?;
-        let mut command = self.build_ffmpeg_command(video_path, &staged, &params, text_file.path());
+        let mut command = self.build_ffmpeg_command(video_path, staged.path(), &params, text_file.path());
 
         let output = command.output().context("Failed to execute ffmpeg")?;
 
@@ -432,17 +428,16 @@ impl ThumbnailCreator {
             anyhow::bail!("ffmpeg failed: {}", stderr.trim());
         }
 
-        Self::ensure_nonempty_staged_thumbnail(&staged, &output.stderr)?;
+        Self::ensure_nonempty_staged_thumbnail(staged.path(), &output.stderr)?;
 
-        if self.config.overwrite {
-            staged
-                .persist(output_path)
-                .context("Failed to install thumbnail output")?;
+        let policy = if self.config.overwrite {
+            OverwritePolicy::Overwrite
         } else {
-            staged
-                .persist_noclobber(output_path)
-                .context("Failed to install thumbnail output")?;
-        }
+            OverwritePolicy::Error
+        };
+        staged
+            .publish(output_path, policy)
+            .context("Failed to install thumbnail output")?;
 
         if self.config.verbose {
             println!("  output: {}", output_path.display());

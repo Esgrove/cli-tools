@@ -1,5 +1,9 @@
 //! Exit status of thumbnail runs with isolated media tools.
 
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::{TempTree, fake_tool};
@@ -68,6 +72,20 @@ fn skips_dry_runs_and_partial_success_are_successful() {
     let output = run(&tree, &[]);
     assert!(output.status.success(), "{output:?}");
     assert!(tree.exists("videos/Screens/good.jpg"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sheet_has_the_mode_of_a_new_file_and_keeps_the_mode_of_the_sheet_it_replaces() {
+    let tree = TempTree::with_entries(&["videos/good.mp4"]);
+    let mode = |path: &str| fs::metadata(tree.join(path)).unwrap().permissions().mode() & 0o777;
+
+    assert!(run(&tree, &[]).status.success());
+    assert_eq!(mode("videos/Screens/good.jpg"), mode("videos/good.mp4"));
+
+    fs::set_permissions(tree.join("videos/Screens/good.jpg"), fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(run(&tree, &["--force"]).status.success());
+    assert_eq!(mode("videos/Screens/good.jpg"), 0o640);
 }
 
 #[test]
