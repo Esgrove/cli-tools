@@ -10,16 +10,16 @@ use std::rc::Rc;
 
 use cli_tools_common::load_user_config_section_at;
 use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
-use cli_tools_filemove::{DriveType, JobId, JobState, VerifyMode, WaitReason};
+use cli_tools_filemove::{DriveType, JobId, JobState, VerifyMode, WaitReason, WindowRequest};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext, Window, px, size};
 
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, DRIVE_TYPE, FILES, HANDLE, JOB_ROW, MAX_JOBS, NEVER_ASK,
-    ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION,
-    VERIFY, file_cell, limit_control, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_SELECTION, DRIVE_TYPE, FILES, HANDLE, JOB_ROW, MAX_JOBS,
+    MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP,
+    UNATTENDED, VERIFICATION, VERIFY, file_cell, limit_control, of_job,
 };
 use crate::test_helpers::{CONFIG_FILE, Fixture};
 
@@ -419,4 +419,38 @@ async fn quitting_now_leaves_no_partial_file(cx: &mut TestAppContext) {
     let files = fixture.tree.files();
     assert!(files.iter().all(|file| !file.starts_with("to/")), "{files:?}");
     assert!(fixture.tree.exists("from/one.txt"));
+}
+
+#[gpui_kit::test]
+async fn chosen_files_wait_for_their_target(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let files = ["one.txt", "two.txt"].map(|name| fixture.tree.file_with(&format!("from/{name}"), name));
+    for file in [&files[0], &files[1], &files[0]] {
+        let request = WindowRequest::Select(vec![file.clone()]);
+        fixture.requests.try_send(request).unwrap();
+    }
+    cx.run_until_parked();
+    fixture.drive(cx, |_, cx| assert_eq!(fixture.view.read(cx).selection, files));
+
+    // Closing the dialog keeps the files.
+    fixture.drive(cx, |window, cx| window.click(MOVE_SELECTION, cx));
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert_eq!(fixture.queue.jobs().len(), 0);
+
+    fixture.drive(cx, |window, cx| window.click(MOVE_SELECTION, cx));
+    let target = fixture.tree.dir("to");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![target])
+    });
+    cx.run_until_parked();
+    let id = fixture.queue.jobs().first().unwrap().id;
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    assert!(fixture.tree.exists("to/one.txt") && fixture.tree.exists("to/two.txt"));
+    assert!(!fixture.tree.exists("from/one.txt"));
+    fixture.drive(cx, |window, cx| {
+        assert_eq!(fixture.view.read(cx).selection.len(), 0);
+        assert!(window.try_find(COPY_SELECTION).is_none());
+    });
 }

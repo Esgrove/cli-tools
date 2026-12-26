@@ -17,15 +17,15 @@ use cli_tools_common::PhysicalDrive;
 use cli_tools_common::config_path;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::drives::connected_drives;
-use cli_tools_filemove::host::queue_path;
 use cli_tools_filemove::index_sync::DEFAULT_INTERVAL;
 #[cfg(test)]
 use cli_tools_filemove::{DriveConfig, DriveInfo};
 use cli_tools_filemove::{
-    IndexSync, JobLocks, JobQueue, JobState, JobStatus, Journal, QueueClient, QueueHost, QueueServer, QueueSetup,
-    StopMode,
+    IndexSync, JobLocks, JobQueue, JobState, JobStatus, Journal, QueueHost, QueueServer, QueueSetup, StopMode,
+    WindowRequest,
 };
 
+use crate::launch::LaunchRequest;
 use crate::settings_store::SettingsStore;
 
 /// Shortest time between two updates, which limits how often the window is drawn for the progress of the jobs.
@@ -43,8 +43,8 @@ pub struct Session {
     pub queue: JobQueue,
     /// The settings of the queue.
     pub settings: SettingsStore,
-    /// Receives a message when another process asks for the window.
-    pub show_requests: Receiver<()>,
+    /// Receives what this launch and other processes ask of the window.
+    pub window_requests: Receiver<WindowRequest>,
     /// Takes the requests of other processes.
     _server: Option<QueueServer>,
 }
@@ -60,7 +60,7 @@ pub struct QueueUpdate {
 
 impl Session {
     /// Start the queue, and answer the other processes that already wait for it at the bound pipe.
-    pub fn start(host: QueueHost) -> Result<Self> {
+    pub fn start(host: QueueHost, launch: LaunchRequest) -> Result<Self> {
         let config = FilemoveConfig::load().context("Failed to read the settings")?;
         let queue = JobQueue::new(QueueSetup {
             backend: Arc::new(config.backend()),
@@ -74,38 +74,32 @@ impl Session {
             }),
         })
         .context("Failed to read the stored queue")?;
-        let (sender, show_requests) = async_channel::bounded(1);
-        let server = host.serve(queue.clone(), move || {
-            // A full channel already holds a request.
-            let _ = sender.try_send(());
+        let (sender, window_requests) = async_channel::unbounded();
+        if let Some(request) = launch.run(&queue)? {
+            sender.try_send(request)?;
+        }
+        let server = host.serve(queue.clone(), move |request| {
+            // The channel closes only when the app ends.
+            let _ = sender.try_send(request);
         });
         Ok(Self {
             settings: SettingsStore::new(queue.clone(), config_path(), connected_drives),
             queue,
-            show_requests,
+            window_requests,
             _server: Some(server),
         })
     }
 
     /// A session for a test, which no other process can reach.
     #[cfg(test)]
-    pub fn for_test(queue: JobQueue, config_path: PathBuf) -> Self {
-        let (_, show_requests) = async_channel::bounded(1);
+    pub fn for_test(queue: JobQueue, config_path: PathBuf, window_requests: Receiver<WindowRequest>) -> Self {
         Self {
             settings: SettingsStore::new(queue.clone(), Some(config_path), one_drive),
             queue,
-            show_requests,
+            window_requests,
             _server: None,
         }
     }
-}
-
-/// Become the owner of the queue, or show the window of the process that owns it and return `None`.
-pub fn claim_queue() -> Result<Option<QueueHost>> {
-    QueueHost::bind(&queue_path()).map(Some).or_else(|error| {
-        // The pipe also exists when its owner does not answer, which the error of the client describes.
-        QueueClient::default().show_window()?.map(|()| None).context(error)
-    })
 }
 
 /// Follow the queue on a thread of its own, until the receiver is dropped.

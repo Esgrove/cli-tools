@@ -9,7 +9,7 @@ use cli_tools_common::ipc::{IpcStream, connect, exchange, read_message, write_me
 
 use crate::host::queue_path;
 use crate::job::{JobId, TransferJob};
-use crate::protocol::{QueueRequest, QueueResponse};
+use crate::protocol::{QueueRequest, QueueResponse, WindowRequest};
 use crate::queue::{JobCommand, JobStatus};
 
 /// Longest wait for the pipe while other clients use it.
@@ -64,12 +64,12 @@ impl QueueClient {
         }
     }
 
-    /// Bring the window of the queue to the front.
+    /// Ask something of the window of the queue.
     ///
     /// # Errors
     /// Returns an error if the queue does not answer.
-    pub fn show_window(&self) -> Result<Option<()>> {
-        self.confirm(&QueueRequest::ShowWindow)
+    pub fn ask_window(&self, request: WindowRequest) -> Result<Option<()>> {
+        self.confirm(&QueueRequest::Window(request))
     }
 
     /// Change a job.

@@ -1,9 +1,10 @@
 //! The main window: the state behind the job list.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
-use cli_tools_filemove::{JobCommand, JobId, JobQueue};
+use cli_tools_filemove::{JobCommand, JobId, JobQueue, WindowRequest};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{IconName, Sizable as _};
@@ -31,6 +32,8 @@ pub struct AppView {
     pub(crate) session: Session,
     /// Minimizes and quits.
     pub(crate) actions: WindowActions,
+    /// Files that were chosen in Explorer and have no target yet.
+    pub(crate) selection: Vec<PathBuf>,
     /// Whether the app quits after the files in flight.
     pub(crate) is_finishing: bool,
     /// One row per job, in the order of the queue.
@@ -65,10 +68,11 @@ impl AppView {
     /// Create the content of the main window, which follows the queue from now on.
     pub fn new(session: Session, actions: WindowActions, window: &mut Window, cx: &Context<Self>) -> Self {
         Self::follow_queue(session.queue.clone(), window, cx);
-        Self::follow_show_requests(&session, window, cx);
+        Self::follow_window_requests(&session, window, cx);
         Self {
             session,
             actions,
+            selection: Vec::new(),
             is_finishing: false,
             rows: Vec::new(),
             file_table: None,
@@ -126,6 +130,19 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Show what a command did, or why it was refused.
+    pub(crate) fn show_result(&mut self, result: Result<()>, cx: &mut Context<Self>) {
+        self.error = result.err().map(|error| format!("{error:#}").into());
+        let time = Instant::now();
+        self.update(
+            QueueUpdate {
+                jobs: self.session.queue.jobs(),
+                time,
+            },
+            cx,
+        );
     }
 
     /// Take over the state of the queue.
@@ -203,19 +220,6 @@ impl AppView {
         }
     }
 
-    /// Show what a command did, or why it was refused.
-    fn show_result(&mut self, result: Result<()>, cx: &mut Context<Self>) {
-        self.error = result.err().map(|error| format!("{error:#}").into());
-        let time = Instant::now();
-        self.update(
-            QueueUpdate {
-                jobs: self.session.queue.jobs(),
-                time,
-            },
-            cx,
-        );
-    }
-
     /// Show the updates of the queue.
     fn follow_queue(queue: JobQueue, window: &Window, cx: &Context<Self>) {
         let updates = watch(queue);
@@ -233,12 +237,18 @@ impl AppView {
         .detach();
     }
 
-    /// Come to the front when another process asks for the window.
-    fn follow_show_requests(session: &Session, window: &Window, cx: &Context<Self>) {
-        let requests = session.show_requests.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            while requests.recv().await.is_ok() {
-                if cx.update(|window, _| window.activate_window()).is_err() {
+    /// Come to the front and take the chosen files when another process asks for it.
+    fn follow_window_requests(session: &Session, window: &Window, cx: &Context<Self>) {
+        let requests = session.window_requests.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(request) = requests.recv().await {
+                let shown = view.update_in(cx, |view, window, cx| {
+                    window.activate_window();
+                    if let WindowRequest::Select(paths) = request {
+                        view.select(paths, cx);
+                    }
+                });
+                if shown.is_err() {
                     break;
                 }
             }
@@ -270,7 +280,13 @@ impl Render for AppView {
                 .overflow_y_scroll()
                 .children(self.rows.iter().map(|row| self.render_row(row, cx)))
         };
-        content.flex().flex_col().child(list).child(self.render_bar(cx))
+        let selection = (!self.selection.is_empty()).then(|| self.render_selection(cx));
+        content
+            .flex()
+            .flex_col()
+            .children(selection)
+            .child(list)
+            .child(self.render_bar(cx))
     }
 }
 

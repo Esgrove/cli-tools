@@ -9,6 +9,10 @@ Window with the job queue of filemove
 Usage: filemove-gui [COMMAND]
 
 Commands:
+  paste       Copy or move the files on the clipboard into a directory, as they were copied or cut
+  select      Show files in the window, which asks where they go
+  copy-list   Copy the files in a list, one per line, and delete the list
+  move-list   Move the files in a list, one per line, and delete the list
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 

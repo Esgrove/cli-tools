@@ -14,7 +14,7 @@ use cli_tools_common::ipc::{
     IpcAccess, IpcListener, IpcListenerOptions, IpcStream, ipc_path, read_message, wake_listener, write_message,
 };
 
-use crate::protocol::{QueueRequest, QueueResponse};
+use crate::protocol::{QueueRequest, QueueResponse, WindowRequest};
 use crate::queue::JobQueue;
 
 /// Environment variable that names another pipe or socket, for tests.
@@ -66,9 +66,13 @@ impl QueueHost {
 
     /// Answer the requests for `queue` in the background. Clients that connected meanwhile are waiting.
     ///
-    /// `show_window` is called on a thread of the server when a client asks for the window.
+    /// `on_window_request` is called on a thread of the server when a client asks something of the window.
     #[must_use]
-    pub fn serve(self, queue: JobQueue, show_window: impl Fn() + Send + Sync + 'static) -> QueueServer {
+    pub fn serve(
+        self,
+        queue: JobQueue,
+        on_window_request: impl Fn(WindowRequest) + Send + Sync + 'static,
+    ) -> QueueServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_shutdown = Arc::clone(&shutdown);
         let listener = self.listener;
@@ -77,7 +81,7 @@ impl QueueHost {
             // The listener tries again by itself, and nobody could do more about its errors.
             listener.serve(&server_shutdown, drop, move |stream| {
                 // An error means that the client is gone.
-                let _ = answer(stream, &queue, &show_window, &client_shutdown);
+                let _ = answer(stream, &queue, &on_window_request, &client_shutdown);
             });
         });
         QueueServer {
@@ -112,12 +116,17 @@ fn pipe_name(user: &str) -> String {
 }
 
 /// Answer the one request of a client.
-fn answer(mut stream: &IpcStream, queue: &JobQueue, show_window: &impl Fn(), shutdown: &AtomicBool) -> Result<()> {
+fn answer(
+    mut stream: &IpcStream,
+    queue: &JobQueue,
+    on_window_request: &impl Fn(WindowRequest),
+    shutdown: &AtomicBool,
+) -> Result<()> {
     let message = read_message(&mut stream)?;
     let response = match QueueRequest::decode(&message) {
         Ok(QueueRequest::Subscribe) => return send_updates(stream, queue, shutdown),
-        Ok(QueueRequest::ShowWindow) => {
-            show_window();
+        Ok(QueueRequest::Window(request)) => {
+            on_window_request(request);
             Ok(QueueResponse::Done)
         }
         Ok(QueueRequest::List) => Ok(QueueResponse::Jobs(queue.jobs())),
@@ -190,7 +199,7 @@ mod test_queue_host {
             let shown = Arc::new(AtomicU32::new(0));
             let counter = Arc::clone(&shown);
             Self {
-                server: host.serve(queue, move || {
+                server: host.serve(queue, move |_| {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }),
                 shown,
@@ -272,12 +281,12 @@ mod test_queue_host {
             client,
             shown,
         } = setup;
-        client.show_window().unwrap().unwrap();
+        client.ask_window(WindowRequest::Show).unwrap().unwrap();
         assert_eq!(shown.load(Ordering::Relaxed), 1);
         drop(server);
         assert!(!client.is_running());
         assert_eq!(client.jobs().unwrap(), None);
-        assert_eq!(client.show_window().unwrap(), None);
+        assert_eq!(client.ask_window(WindowRequest::Show).unwrap(), None);
         assert_eq!(client.command(JobId(1), JobCommand::Pause).unwrap(), None);
         assert!(!client.subscribe(|_| true).unwrap());
         drop(QueueHost::bind(&path).unwrap());

@@ -74,7 +74,7 @@ impl Sandbox {
             index: IndexSync::new(Duration::ZERO, |_| {}),
         })
         .expect("a queue without a journal should start");
-        let server = host.serve(queue.clone(), || {});
+        let server = host.serve(queue.clone(), |_| {});
         (queue, server)
     }
 

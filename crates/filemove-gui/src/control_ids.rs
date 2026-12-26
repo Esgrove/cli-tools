@@ -59,6 +59,15 @@ pub const ONLY_PROBLEMS: &str = "files-only-problems";
 /// Leaves a file out of a job, followed by its row.
 pub const REMOVE_FILE: &str = "file-remove";
 
+/// Asks where the chosen files are copied.
+pub const COPY_SELECTION: &str = "selection-copy";
+
+/// Asks where the chosen files are moved.
+pub const MOVE_SELECTION: &str = "selection-move";
+
+/// Forgets the chosen files.
+pub const CLEAR_SELECTION: &str = "selection-clear";
+
 /// Opens the menu of the window.
 pub const MAIN_MENU: &str = "main-menu";
 

@@ -12,12 +12,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_channel::Sender;
 use cli_tools_common::test_support::TempTree;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::test_support::{Gate, HookedBackend};
 use cli_tools_filemove::{
     IndexSync, JobId, JobLocks, JobQueue, JobState, JobStatus, Operation, QueueSetup, SystemBackend, TransferBackend,
-    TransferJob,
+    TransferJob, WindowRequest,
 };
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -48,6 +49,8 @@ pub struct Fixture {
     pub view: Entity<AppView>,
     /// What closing the window did.
     pub closing: Rc<ClosingLog>,
+    /// Asks something of the window as another process does.
+    pub requests: Sender<WindowRequest>,
 }
 
 /// What a test sees instead of a minimized window and an app that ends.
@@ -106,7 +109,8 @@ impl Fixture {
             minimize: Box::new(move |_| minimized.was_minimized.set(true)),
             quit: Box::new(move |_| quit.has_quit.set(true)),
         };
-        let session = Session::for_test(queue.clone(), tree.join(CONFIG_FILE));
+        let (requests, window_requests) = async_channel::unbounded();
+        let session = Session::for_test(queue.clone(), tree.join(CONFIG_FILE), window_requests);
         let opened = Rc::new(RefCell::new(None));
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -128,6 +132,7 @@ impl Fixture {
             window,
             view,
             closing,
+            requests,
         }
     }
 

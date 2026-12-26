@@ -1,7 +1,6 @@
 //! Window with the job queue of `filemove`.
 //!
-//! The process owns the queue of the user. A second launch shows the window of the first one and ends.
-//! The arguments only cover the version and the shell completions.
+//! The process owns the queue of the user. A second launch hands its request to the first one and ends, see [`launch`].
 //! Messages go to `~/logs/filemove/filemove-gui.<date>.log`, since a window program has no terminal.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -18,7 +17,9 @@ mod job_controls;
 mod job_list;
 mod job_order;
 mod job_row;
+mod launch;
 mod overall;
+mod selection;
 mod session;
 mod settings_store;
 mod settings_window;
@@ -40,6 +41,7 @@ use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_complete::Shell;
 use cli_tools_common::generate_shell_completion;
+use cli_tools_filemove::host::queue_path;
 use gpui_kit::{
     App, AppContext as _, Bounds, Entity, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
@@ -47,7 +49,8 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app::{APP_TITLE, AppView, StartError};
 use crate::closing::{WindowActions, handle_closing};
-use crate::session::{Session, claim_queue};
+use crate::launch::{LaunchCommand, LaunchRequest, show_error};
+use crate::session::Session;
 use crate::window_state::WindowState;
 
 /// Size of the window when nothing was saved.
@@ -67,9 +70,12 @@ struct Args {
     command: Option<GuiCommand>,
 }
 
-/// What to do instead of opening the window.
+/// What to do besides opening the window.
 #[derive(Subcommand)]
 enum GuiCommand {
+    #[command(flatten)]
+    Launch(LaunchCommand),
+
     /// Generate shell completion script
     #[command(name = "completion")]
     Completion {
@@ -89,21 +95,23 @@ enum GuiCommand {
 
 /// Open the window, unless the arguments ask for something else.
 fn main() -> Result<()> {
-    if let Some(GuiCommand::Completion {
-        shell,
-        install,
-        verbose,
-    }) = Args::parse().command
-    {
-        return generate_shell_completion(shell, Args::command(), install, verbose, env!("CARGO_BIN_NAME"));
-    }
+    let command = match Args::parse().command {
+        Some(GuiCommand::Completion {
+            shell,
+            install,
+            verbose,
+        }) => return generate_shell_completion(shell, Args::command(), install, verbose, env!("CARGO_BIN_NAME")),
+        Some(GuiCommand::Launch(command)) => Some(command),
+        None => None,
+    };
     init_logging()?;
-    let session = match claim_queue().and_then(|host| host.map(Session::start).transpose()) {
-        Ok(Some(session)) => Ok(session),
-        Ok(None) => return Ok(()),
+    let claimed = LaunchRequest::new(command).and_then(|request| Ok((request.claim_queue(&queue_path())?, request)));
+    let session = match claimed {
+        Ok((Some(host), request)) => Session::start(host, request).inspect_err(|error| tracing::error!("{error:#}")),
+        Ok((None, _)) => return Ok(()),
         Err(error) => {
-            tracing::error!("{error:#}");
-            Err(error)
+            show_error(&error);
+            return Err(error);
         }
     };
     tracing::info!("{}", cli_tools_version::VERSION_INFO);

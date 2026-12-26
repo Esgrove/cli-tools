@@ -26,8 +26,17 @@ pub enum QueueRequest {
     Command(JobId, JobCommand),
     /// Send every job now and after each change, until the connection closes.
     Subscribe,
-    /// Bring the window of the queue to the front. Answered with [`QueueResponse::Done`].
-    ShowWindow,
+    /// Do something in the window of the queue. Answered with [`QueueResponse::Done`].
+    Window(WindowRequest),
+}
+
+/// What another process asks of the window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowRequest {
+    /// Come to the front.
+    Show,
+    /// Come to the front and ask where these files go.
+    Select(Vec<PathBuf>),
 }
 
 /// What the queue answers.
@@ -176,7 +185,8 @@ mod test_protocol {
             QueueRequest::Submit(job()),
             QueueRequest::List,
             QueueRequest::Subscribe,
-            QueueRequest::ShowWindow,
+            QueueRequest::Window(WindowRequest::Show),
+            QueueRequest::Window(WindowRequest::Select(vec![PathBuf::from("one"), PathBuf::from("two")])),
             QueueRequest::Command(JobId(1), JobCommand::Pause),
             QueueRequest::Command(JobId(1), JobCommand::Exclude(PathBuf::from("a"))),
             QueueRequest::Command(JobId(1), JobCommand::Reorder(QueueMove::After(JobId(2)))),
