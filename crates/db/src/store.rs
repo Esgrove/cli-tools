@@ -43,12 +43,26 @@ const REDB_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0
 /// Maximum retries when racing on initial database file creation across processes or threads.
 const OPEN_RETRY_ATTEMPTS: usize = 20;
 
+/// Maximum checks of a database file whose creation is not finished.
+const CREATION_RETRY_ATTEMPTS: usize = 100;
+
 /// Delay between transient open retries.
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Win32 `ERROR_LOCK_VIOLATION`, returned when reading a file region another process has locked.
 #[cfg(windows)]
 const ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// What a look at a database file found.
+#[derive(Debug, Clone, Copy)]
+struct InspectedFile {
+    /// Format of the file.
+    format: DatabaseFileFormat,
+    /// Whether the file has zeros where the magic bytes belong.
+    ///
+    /// `redb` writes the magic bytes last, so another process may still be creating the file.
+    is_unfinished: bool,
+}
 
 /// Detected on-disk storage format of a database path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,47 +86,21 @@ pub enum OptionalDatabasePath {
     Disabled,
 }
 
+impl From<DatabaseFileFormat> for InspectedFile {
+    fn from(format: DatabaseFileFormat) -> Self {
+        Self {
+            format,
+            is_unfinished: false,
+        }
+    }
+}
+
 /// Inspect the on-disk format of `path` without modifying it.
 ///
 /// # Errors
 /// Returns an error if `path` is a directory or cannot be read.
 pub fn inspect_database_file(path: &Path) -> Result<DatabaseFileFormat> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(DatabaseFileFormat::Missing);
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to inspect database path: {}", path.display()));
-        }
-    };
-
-    if metadata.is_dir() {
-        anyhow::bail!("Database path is a directory: {}", path.display());
-    }
-    if metadata.len() == 0 {
-        return Ok(DatabaseFileFormat::Empty);
-    }
-
-    let mut header = [0_u8; REDB_MAGIC.len()];
-    let bytes_read = match File::open(path).and_then(|mut file| read_header_bytes(&mut file, &mut header)) {
-        Ok(bytes_read) => bytes_read,
-        Err(error) if is_redb_lock_violation(&error) => return Ok(DatabaseFileFormat::Redb),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read database header from: {}", path.display()));
-        }
-    };
-
-    if bytes_read == REDB_MAGIC.len() && header == REDB_MAGIC {
-        Ok(DatabaseFileFormat::Redb)
-    } else {
-        Ok(DatabaseFileFormat::Unknown)
-    }
+    inspect_file(path).map(|inspected| inspected.format)
 }
 
 /// Resolve the path to the unified `cli-tools.redb` file.
@@ -167,7 +155,7 @@ pub fn open_at(path: &Path) -> Result<Database> {
 /// Returns an error if the parent directory cannot be created, `path` contains a non-`redb` file,
 /// or the database cannot be opened.
 pub fn open_at_with_cache(path: &Path, cache_size_bytes: usize) -> Result<Database> {
-    match inspect_database_file(path)? {
+    match inspect_finished_file(path)? {
         DatabaseFileFormat::Missing | DatabaseFileFormat::Empty | DatabaseFileFormat::Redb => {}
         DatabaseFileFormat::Unknown => {
             anyhow::bail!(
@@ -221,7 +209,7 @@ pub fn open_read_only_at(path: &Path) -> Result<Option<ReadOnlyDatabase>> {
 /// # Errors
 /// Returns an error if an existing database cannot be opened or is not a valid `redb` file.
 pub fn open_read_only_at_with_cache(path: &Path, cache_size_bytes: usize) -> Result<Option<ReadOnlyDatabase>> {
-    match inspect_database_file(path)? {
+    match inspect_finished_file(path)? {
         DatabaseFileFormat::Missing => return Ok(None),
         DatabaseFileFormat::Redb => {}
         DatabaseFileFormat::Empty => {
@@ -364,6 +352,62 @@ where
         .commit()
         .with_context(|| format!("Failed to commit schema migration for {component}"))?;
     Ok(())
+}
+
+/// Inspect a database file, waiting a short time for another process that is still creating it.
+fn inspect_finished_file(path: &Path) -> Result<DatabaseFileFormat> {
+    let mut inspected = inspect_file(path)?;
+    for _ in 0..CREATION_RETRY_ATTEMPTS {
+        if !inspected.is_unfinished {
+            break;
+        }
+        thread::sleep(OPEN_RETRY_DELAY);
+        inspected = inspect_file(path)?;
+    }
+    Ok(inspected.format)
+}
+
+/// Read the format of a database file, and whether its creation may still be going on.
+fn inspect_file(path: &Path) -> Result<InspectedFile> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(DatabaseFileFormat::Missing.into());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to inspect database path: {}", path.display()));
+        }
+    };
+
+    if metadata.is_dir() {
+        anyhow::bail!("Database path is a directory: {}", path.display());
+    }
+    if metadata.len() == 0 {
+        return Ok(DatabaseFileFormat::Empty.into());
+    }
+
+    let mut header = [0_u8; REDB_MAGIC.len()];
+    let bytes_read = match File::open(path).and_then(|mut file| read_header_bytes(&mut file, &mut header)) {
+        Ok(bytes_read) => bytes_read,
+        Err(error) if is_redb_lock_violation(&error) => return Ok(DatabaseFileFormat::Redb.into()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read database header from: {}", path.display()));
+        }
+    };
+
+    if bytes_read == REDB_MAGIC.len() && header == REDB_MAGIC {
+        Ok(DatabaseFileFormat::Redb.into())
+    } else {
+        Ok(InspectedFile {
+            format: DatabaseFileFormat::Unknown,
+            is_unfinished: header.iter().all(|byte| *byte == 0),
+        })
+    }
 }
 
 /// Whether reading a database header failed because another process holds a `redb` byte-range lock on it.
@@ -700,6 +744,8 @@ mod test_store_path_isolation {
 
 #[cfg(test)]
 mod test_store_file_format {
+    use std::io::Write;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -746,6 +792,54 @@ mod test_store_file_format {
 
         assert!(open_at(&redb_named_db).is_ok());
         assert!(open_read_only_at(&redb_named_db).unwrap().is_some());
+    }
+
+    /// Write a database file as `redb` leaves it while it creates it, with zeros for the magic bytes,
+    /// and return the magic bytes.
+    fn write_unfinished_database(path: &Path) -> Vec<u8> {
+        let complete = path.with_extension("complete");
+        drop(open_at(&complete).unwrap());
+        let mut bytes = fs::read(&complete).unwrap();
+        let magic = bytes[..REDB_MAGIC.len()].to_vec();
+        bytes[..REDB_MAGIC.len()].fill(0);
+        fs::write(path, &bytes).unwrap();
+        magic
+    }
+
+    #[test]
+    fn waits_for_a_database_that_another_process_is_creating() {
+        for is_read_only in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let path = directory.path().join("cli-tools.redb");
+            let magic = write_unfinished_database(&path);
+            let creator = thread::spawn({
+                let path = path.clone();
+                move || {
+                    thread::sleep(Duration::from_millis(50));
+                    let mut file = File::options().write(true).open(path).unwrap();
+                    file.write_all(&magic).unwrap();
+                }
+            });
+            if is_read_only {
+                assert!(open_read_only_at(&path).unwrap().is_some());
+            } else {
+                open_at(&path).unwrap();
+            }
+            creator.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn refuses_a_database_that_is_never_finished() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("cli-tools.redb");
+        write_unfinished_database(&path);
+        let bytes = fs::read(&path).unwrap();
+
+        let error = open_at(&path).expect_err("a file without the magic bytes is refused");
+
+        assert!(error.to_string().contains("not a valid redb database"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
