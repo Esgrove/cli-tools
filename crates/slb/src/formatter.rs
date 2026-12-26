@@ -1571,6 +1571,23 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn no_break_spaces_survive_a_reflow() {
+        for space in ['\u{a0}', '\u{2007}', '\u{202f}'] {
+            let text =
+                format!("The distance between the two of them is\nabout 10{space}km when measured along the road.\n");
+            let fixed = format(&text, FileKind::Markdown, &FormatOptions::with_width(120)).fixed_text;
+            let expected =
+                format!("The distance between the two of them is about 10{space}km when measured along the road.\n");
+            assert_eq!(fixed, Some(expected));
+
+            // A width that ends right after the number moves the unit with it.
+            let narrow_text = format!("The distance between the two of them is about 10{space}km along the road\n");
+            let fixed = format(&narrow_text, FileKind::Markdown, &FormatOptions::with_width(49)).fixed_text;
+            assert!(fixed.is_some_and(|fixed| fixed.contains(&format!("10{space}km"))));
+        }
+    }
+
+    #[test]
     fn a_multi_line_dart_string_stays_verbatim() {
         let dart = FileKind::from_extension("dart").unwrap();
         for quotes in ["'''", "\"\"\""] {

@@ -102,7 +102,7 @@ pub fn tokenize_line(content: &str, origin_line: usize, normalize_dashes: bool) 
         let Some(character) = rest.chars().next() else {
             break;
         };
-        if character.is_whitespace() {
+        if is_separator(character) {
             position += character.len_utf8();
             continue;
         }
@@ -207,7 +207,14 @@ fn demote_command_separators(tokens: &mut [Token<'_>]) {
     }
 }
 
-/// Byte index one past the last non-whitespace character of the chunk starting at `start`.
+/// Whether the character separates two tokens, which is any whitespace but the no-break spaces.
+///
+/// A no-break space keeps the words around it on one line, so it is part of a token.
+const fn is_separator(character: char) -> bool {
+    character.is_whitespace() && !matches!(character, '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+
+/// Byte index one past the last character of the chunk starting at `start`.
 ///
 /// An em dash ends the chunk when the dash rewrite is on,
 /// so a dash written against a word becomes a token of its own.
@@ -223,7 +230,7 @@ fn chunk_end(text: &str, candidates: &ByteBitmap, start: usize, split_dashes: bo
             _ => text
                 .get(position..)
                 .and_then(|tail| tail.chars().next())
-                .is_some_and(|character| character.is_whitespace() || split_dashes && character == EM_DASH),
+                .is_some_and(|character| is_separator(character) || split_dashes && character == EM_DASH),
         };
         if ends_chunk {
             return position;
@@ -674,7 +681,7 @@ mod test_chunk_end {
     fn chunk_end_by_characters(text: &str, start: usize, split_dashes: bool) -> usize {
         let rest = text.get(start..).unwrap_or_default();
         rest.char_indices()
-            .find(|(_, character)| character.is_whitespace() || split_dashes && *character == EM_DASH)
+            .find(|(_, character)| is_separator(*character) || split_dashes && *character == EM_DASH)
             .map_or(text.len(), |(offset, _)| start + offset)
     }
 

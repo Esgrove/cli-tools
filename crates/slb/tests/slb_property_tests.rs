@@ -72,6 +72,8 @@ const WORDS: &[&str] = &[
     "naïve",
     "e\u{301}",
     "\u{a0}",
+    "10\u{a0}km",
+    "1\u{202f}000\u{2007}000.",
     "日本語",
     "‑",
     LONG_PATH,
@@ -250,9 +252,9 @@ fn formatted(text: &str, kind: FileKind, options: &FormatOptions) -> String {
 /// Tokens holding a letter or digit, in order.
 ///
 /// Comment markers, list bullets, and quote markers are repeated or dropped when lines split and join,
-/// so only the words themselves are compared.
+/// so only the words themselves are compared, with the no-break spaces inside them.
 fn words(text: &str) -> Vec<&str> {
-    text.split_whitespace()
+    text.split(|character: char| character.is_whitespace() && !matches!(character, '\u{a0}' | '\u{2007}' | '\u{202f}'))
         .filter(|token| token.chars().any(char::is_alphanumeric))
         .collect()
 }
