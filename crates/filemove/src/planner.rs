@@ -5,7 +5,7 @@
 //! and is expanded into its files only when [`Planner::expand`] is called because the rename failed.
 //! The planner reads the file system and never changes it.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,8 @@ pub struct Planner<'a> {
     reservations: Arc<Mutex<TargetReservations>>,
     /// Volume of the target directory, when it can be found.
     target_volume: Option<String>,
+    /// Lowercase paths of the sources inside the target directory, whose files the job must not replace.
+    sources_below_target: HashSet<String>,
 }
 
 /// The walk of one source directory.
@@ -93,6 +95,12 @@ impl<'a> Planner<'a> {
             walk: None,
             reservations: Arc::default(),
             target_volume: volume_of(&job.target),
+            sources_below_target: job
+                .sources
+                .iter()
+                .map(|source| lowercase(&source.path))
+                .filter(|path| Path::new(path).starts_with(lowercase(&job.target)))
+                .collect(),
         }
     }
 
@@ -216,6 +224,13 @@ impl<'a> Planner<'a> {
         modified: Option<SystemTime>,
         can_rename: bool,
     ) -> PlanItem {
+        if self.is_source(&target)
+            && fs::symlink_metadata(&target).is_ok()
+            && !paths_refer_to_same_entry(&source, &target)
+        {
+            let reason = "The target is a source of the same transfer".to_string();
+            return unplanned(source, target, FileOutcome::Failed(reason));
+        }
         let duplicate = !self
             .reservations
             .lock()
@@ -231,6 +246,18 @@ impl<'a> Planner<'a> {
         })
     }
 
+    /// Whether `path` is a source of the job or inside one, and not left out.
+    ///
+    /// Replacing such a file would lose it before its own transfer.
+    fn is_source(&self, path: &Path) -> bool {
+        !self.sources_below_target.is_empty()
+            && !self.job.excluded.contains(path)
+            && Path::new(&lowercase(path))
+                .ancestors()
+                .filter_map(Path::to_str)
+                .any(|ancestor| self.sources_below_target.contains(ancestor))
+    }
+
     /// Whether another file of the job goes to `path`.
     fn is_reserved(&self, path: &Path) -> bool {
         let reservations = self.reservations.lock().unwrap_or_else(PoisonError::into_inner);
@@ -242,7 +269,6 @@ impl<'a> Planner<'a> {
     /// It cannot when it merges with an existing directory or with another source of the job,
     /// or when some of its files stay behind.
     fn is_moved_whole(&self, source: &JobSource, target: &Path) -> bool {
-        let lowercase = |path: &Path| path.to_string_lossy().to_lowercase();
         let name = lowercase(&source.relative_target);
         let same_target = self
             .job
@@ -302,6 +328,11 @@ fn directory_contains(directory: &Path, path: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The spelling of a path that is compared without regard to case.
+fn lowercase(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// The plan item of a source that cannot be read.

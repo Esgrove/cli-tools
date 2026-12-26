@@ -30,7 +30,7 @@ use crate::control::{JobControl, StopMode};
 use crate::drives::{DriveMap, JobDrives};
 use crate::index_sync::IndexSync;
 use crate::job::{FileOutcome, FileResult, JobId, JobState, Operation, TransferJob};
-use crate::journal::{Journal, JournaledJob, remove_stale_copies};
+use crate::journal::{InterruptedFile, Journal, JournaledJob, clean_up_after_crash};
 use crate::observer::{FileNumber, JobProgress, JobSnapshot, TransferEvent, TransferObserver};
 use crate::options::{ConflictPolicy, TransferOptions};
 use crate::pipeline::{FileRecorder, JobEnvironment, JobSummary, run_job};
@@ -179,8 +179,8 @@ struct QueuedJob {
     files: Arc<JobFiles>,
     /// What earlier runs did, or `None` before the first one.
     earlier: Option<Arc<HashSet<PathBuf>>>,
-    /// Targets that a crash may have left partial copies next to.
-    interrupted: Vec<PathBuf>,
+    /// The files that were in flight when a crash ended an earlier run.
+    interrupted: Vec<InterruptedFile>,
     /// The question that it waits for.
     conflict: Option<Conflict>,
     /// The answer that its thread did not take yet.
@@ -205,8 +205,8 @@ struct JobRun {
     files: Arc<JobFiles>,
     /// What earlier runs did.
     earlier: Option<Arc<HashSet<PathBuf>>>,
-    /// Targets that a crash may have left partial copies next to.
-    interrupted: Vec<PathBuf>,
+    /// The files that were in flight when a crash ended an earlier run.
+    interrupted: Vec<InterruptedFile>,
 }
 
 /// The files of a job, in the order they were started.
@@ -710,7 +710,8 @@ impl Shared {
                     job.drives = Some(drives.clone());
                     state.scheduler.set_drives(id, drives);
                 }
-                (Ok(job), Err(error)) if !job.state.is_final() => {
+                // A job that runs already has the drives that it needs.
+                (Ok(job), Err(error)) if !job.is_active && !job.state.is_final() => {
                     job.state = JobState::Failed;
                     job.message = Some(format!("The drives of the transfer cannot be reached: {error}"));
                     state.scheduler.remove(id);
@@ -824,8 +825,8 @@ impl Shared {
 
     /// Run a job until it ends or stops, and start the jobs that waited for it.
     fn run(this: &Arc<Self>, run: &JobRun) {
-        // A partial copy can only be left by a crash, so this is empty for a new job.
-        drop(remove_stale_copies(&run.interrupted));
+        let job = Self::settle_names(this, run);
+        let kept = clean_up_after_crash(&run.interrupted).kept;
         let settings = this
             .settings()
             .config
@@ -834,7 +835,7 @@ impl Shared {
         let observer = RunObserver { shared: this, run };
         let summary = catch_unwind(AssertUnwindSafe(|| {
             run_job(
-                &run.job,
+                &job,
                 JobEnvironment {
                     control: &run.control,
                     progress: &run.progress,
@@ -854,8 +855,15 @@ impl Shared {
             files_left: 0,
             error: Some("The transfer ended because of a bug".to_string()),
         });
-        let message = summary
-            .error
+        let kept = (!kept.is_empty()).then(|| {
+            let paths: Vec<String> = kept.iter().map(|path| path.display().to_string()).collect();
+            format!(
+                "The source of an interrupted file is gone, so its copy was kept: {}",
+                paths.join(", ")
+            )
+        });
+        let message = kept
+            .or(summary.error)
             .or_else(|| recorder.and_then(|recorder| recorder.take_error()));
 
         let mut state = this.lock();
@@ -868,6 +876,27 @@ impl Shared {
             this.write_journal(move |journal| journal.set_state(id, end));
         }
         Self::start_ready(this, &mut state);
+    }
+
+    /// Choose the names of sources that are copied into their own directory, and store them.
+    ///
+    /// A run that continues the job finds the same names then, instead of choosing others.
+    fn settle_names(this: &Arc<Self>, run: &JobRun) -> Arc<TransferJob> {
+        let Some(job) = run.job.with_free_names() else {
+            return Arc::clone(&run.job);
+        };
+        let job = Arc::new(job);
+        if let Ok(queued) = this.lock().job(run.id) {
+            queued.job = Arc::clone(&job);
+        }
+        if let Some(writer) = &this.journal {
+            // The names have to be stored before the first file gets one.
+            writer.flush();
+            if let Err(error) = writer.journal.set_job(run.id, &job) {
+                RunObserver { shared: this, run }.show(format!("The transfer could not be stored: {error:#}"));
+            }
+        }
+        job
     }
 }
 
@@ -1063,6 +1092,11 @@ impl JobFiles {
         });
     }
 
+    /// Add a result that belongs to no planned file, such as a directory that moved whole.
+    fn add_result(&self, result: &FileResult) {
+        self.change(|list| list.files.push(JobFile::from(result.clone())));
+    }
+
     /// The results of the files that are done.
     fn results(&self) -> Vec<FileResult> {
         let list = self.lock();
@@ -1177,7 +1211,13 @@ impl TransferObserver for RunObserver<'_> {
                 files.set_state(file, JobFileState::Retrying(error.to_string()));
             }
             TransferEvent::Warning(message) => self.show(message.to_string()),
-            TransferEvent::Planned { .. } | TransferEvent::DirectoryMoved { .. } => {}
+            TransferEvent::DirectoryMoved { source, target } => files.add_result(&FileResult {
+                source: source.to_path_buf(),
+                target: target.to_path_buf(),
+                size: 0,
+                outcome: FileOutcome::Renamed,
+            }),
+            TransferEvent::Planned { .. } => {}
         }
     }
 }
@@ -1606,6 +1646,58 @@ mod test_job_queue {
         assert_eq!(setup.submit("c"), JobId(3));
         setup.queue.stop(StopMode::Cancel);
         setup.gate.open();
+    }
+
+    #[test]
+    fn a_folder_copied_beside_itself_keeps_its_new_name_after_a_restart() {
+        let setup = Setup::new();
+        let mut job = setup.job("a");
+        job.target = setup.tree.path().to_path_buf();
+        let id = setup.queue.submit(job).unwrap();
+        setup.wait_for_copy(id);
+        setup.queue.stop(StopMode::Drain);
+        setup.gate.open();
+
+        let setup = setup.restart();
+        setup.gate.open();
+        setup.wait_for_state(id, JobState::Finished);
+
+        let copies: Vec<String> = setup
+            .tree
+            .files()
+            .into_iter()
+            .filter(|file| file.starts_with("a ("))
+            .collect();
+        assert_eq!(copies, ["a (2)/1.txt", "a (2)/2.txt", "a (2)/3.txt"]);
+    }
+
+    #[test]
+    fn a_kept_copy_is_named_in_the_message() {
+        let setup = Setup::new();
+        let id = setup.submit("a");
+        setup.wait_for_copy(id);
+        // The process ends without another word, and its source is gone when the next one starts.
+        let journal = Journal::open_at(&setup.tree.join("journal.redb")).unwrap();
+        let source = setup.tree.join("lost/x.txt");
+        let target = setup.tree.join("to/x.txt");
+        setup.tree.file("to/x.txt.copy-tmp");
+        journal.recorder(id).starting(&[&PlannedFile {
+            source,
+            target,
+            size: 1,
+            modified: None,
+            can_rename: false,
+            duplicate: false,
+        }]);
+        drop(journal);
+        setup.queue.stop(StopMode::Drain);
+        setup.gate.open();
+
+        let setup = setup.restart();
+        setup.gate.open();
+        setup.wait_for_state(id, JobState::Finished);
+        assert!(setup.tree.exists("to/x.txt.copy-tmp"));
+        assert!(setup.status(id).message.unwrap().contains("x.txt.copy-tmp"));
     }
 
     #[test]

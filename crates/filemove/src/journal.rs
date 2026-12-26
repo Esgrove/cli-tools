@@ -3,7 +3,7 @@
 //! A job is stored when it is added, and leaves the journal when it is cleared from the list.
 //! Every file is recorded before and after it is transferred,
 //! so a job that ended in a crash continues where it stopped.
-//! [`remove_stale_copies`] cleans up the partial copies that a crash left behind.
+//! [`clean_up_after_crash`] deals with the partial copies and hidden sources that a crash left behind.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use cli_tools_common::file_handling::STAGED_COPY_EXTENSION;
+use cli_tools_common::file_handling::{DISPOSAL_DIRECTORY_EXTENSION, STAGED_COPY_EXTENSION};
+use cli_tools_common::{OverwritePolicy, safe_rename};
 use cli_tools_db::store::{self, OptionalDatabasePath};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -50,8 +51,26 @@ pub struct JournaledJob {
     pub state: JobState,
     /// The files that need nothing more.
     pub finished: Vec<FileResult>,
-    /// Targets of the files that were in flight.
-    pub interrupted: Vec<PathBuf>,
+    /// The files that were in flight.
+    pub interrupted: Vec<InterruptedFile>,
+}
+
+/// A file whose transfer ended in a crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedFile {
+    /// Path of the source.
+    pub source: PathBuf,
+    /// Path that the file was on its way to.
+    pub target: PathBuf,
+}
+
+/// What [`clean_up_after_crash`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CrashCleanup {
+    /// Partial copies that were deleted.
+    pub removed: Vec<PathBuf>,
+    /// Copies that were kept, because their source is gone.
+    pub kept: Vec<PathBuf>,
 }
 
 /// Records the files of one job in the journal.
@@ -63,6 +82,14 @@ pub struct JournalRecorder {
     id: JobId,
     /// The first error, since a broken database would repeat it for every file.
     error: Mutex<Option<String>>,
+}
+
+/// An interrupted file with the name of one of its paths.
+struct NamedFile<'a> {
+    /// The name.
+    name: &'a str,
+    /// The file.
+    file: &'a InterruptedFile,
 }
 
 /// The stored form of a job.
@@ -191,8 +218,12 @@ impl Journal {
             let mut finished = Vec::new();
             let mut interrupted = Vec::new();
             for file in files.range((id, "")..(id + 1, ""))? {
-                match decode(file?.1.value())? {
-                    StoredFile::Started(target) => interrupted.push(target),
+                let (key, file) = file?;
+                match decode(file.value())? {
+                    StoredFile::Started(target) => interrupted.push(InterruptedFile {
+                        source: PathBuf::from(key.value().1),
+                        target,
+                    }),
                     StoredFile::Finished(result) => finished.push(result),
                 }
             }
@@ -304,32 +335,96 @@ impl FileRecorder for JournalRecorder {
     }
 }
 
-/// Remove the partial copies that a crash left next to these targets, and return them.
+/// Clean up after files whose transfer ended in a crash.
+///
+/// A source that was about to be removed goes back to its place, so the next run can compare it with its copy.
+/// Copies that were not published are deleted, but only while their source still exists.
+/// A power loss can take back the last changes of one drive and not those of the other,
+/// so the copy of a source that is gone may be the only one left.
 #[must_use]
-pub fn remove_stale_copies(targets: &[PathBuf]) -> Vec<PathBuf> {
-    let mut names_by_directory: BTreeMap<&Path, Vec<&str>> = BTreeMap::new();
-    for target in targets {
-        if let (Some(directory), Some(name)) = (target.parent(), target.file_name().and_then(|name| name.to_str())) {
-            names_by_directory.entry(directory).or_default().push(name);
-        }
-    }
-    let mut removed = Vec::new();
-    for (directory, targets) in names_by_directory {
-        let Ok(entries) = fs::read_dir(directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+pub fn clean_up_after_crash(files: &[InterruptedFile]) -> CrashCleanup {
+    restore_sources(files);
+    let mut cleanup = CrashCleanup::default();
+    for (directory, files) in by_directory(files, |file| &file.target) {
+        for entry in entries_of(directory) {
             let name = entry.file_name();
-            let is_stale = name
-                .to_str()
-                .is_some_and(|name| targets.iter().any(|target| is_staged_copy_of(name, target)));
-            if is_stale && fs::remove_file(entry.path()).is_ok() {
-                removed.push(entry.path());
+            let mut copied = files
+                .iter()
+                .filter(|named| name.to_str().is_some_and(|name| is_staged_copy_of(name, named.name)))
+                .peekable();
+            if copied.peek().is_none() {
+                continue;
+            }
+            if copied.all(|named| fs::symlink_metadata(&named.file.source).is_ok()) {
+                if fs::remove_file(entry.path()).is_ok() {
+                    cleanup.removed.push(entry.path());
+                }
+            } else {
+                cleanup.kept.push(entry.path());
             }
         }
     }
-    removed.sort();
-    removed
+    cleanup.removed.sort();
+    cleanup.kept.sort();
+    cleanup
+}
+
+/// Put the sources back that a crash left in the directory where they wait for their removal.
+fn restore_sources(files: &[InterruptedFile]) {
+    for (directory, files) in by_directory(files, |file| &file.source) {
+        for entry in entries_of(directory) {
+            let name = entry.file_name();
+            let Some(named) = files.iter().find(|named| {
+                name.to_str()
+                    .is_some_and(|name| is_disposal_directory_of(name, named.name))
+            }) else {
+                continue;
+            };
+            // Neither call can destroy anything: the rename never replaces a file,
+            // and only an empty directory is removed.
+            let _ = safe_rename(
+                &entry.path().join(named.name),
+                &named.file.source,
+                OverwritePolicy::Error,
+            );
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
+}
+
+/// Group files by the directory of one of their paths, so every directory is only read once.
+fn by_directory(
+    files: &[InterruptedFile],
+    path: fn(&InterruptedFile) -> &PathBuf,
+) -> BTreeMap<&Path, Vec<NamedFile<'_>>> {
+    let mut directories: BTreeMap<&Path, Vec<NamedFile<'_>>> = BTreeMap::new();
+    for file in files {
+        let path = path(file);
+        if let (Some(directory), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str())) {
+            directories.entry(directory).or_default().push(NamedFile { name, file });
+        }
+    }
+    directories
+}
+
+/// The entries of a directory, or none when it cannot be read.
+fn entries_of(directory: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(directory).into_iter().flatten().flatten()
+}
+
+/// Whether a directory name is one that holds a file with this name while it is removed.
+fn is_disposal_directory_of(directory: &str, name: &str) -> bool {
+    directory
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_suffix(DISPOSAL_DIRECTORY_EXTENSION))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|counter| {
+            counter.is_empty()
+                || counter
+                    .strip_suffix('.')
+                    .is_some_and(|counter| !counter.is_empty() && counter.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 /// Whether a file name is one that a staged copy of `target` gets, also when both files were kept.
@@ -397,6 +492,13 @@ mod test_journal {
         journal.load().unwrap().iter().map(|job| job.id.0).collect()
     }
 
+    fn interrupted(tree: &TempTree, source: &str, target: &str) -> InterruptedFile {
+        InterruptedFile {
+            source: tree.join(source),
+            target: tree.join(target),
+        }
+    }
+
     fn planned(source: PathBuf, target: PathBuf) -> PlannedFile {
         PlannedFile {
             source,
@@ -457,9 +559,9 @@ mod test_journal {
         journal.remove(JobId(1)).unwrap();
         let left = journal.load().unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].interrupted, [tree.join("to/b")]);
+        assert_eq!(left[0].interrupted, [interrupted(&tree, "b", "to/b")]);
         journal.add(JobId(1), &job(&tree, "c")).unwrap();
-        assert_eq!(journal.load().unwrap()[1].interrupted, Vec::<PathBuf>::new());
+        assert_eq!(journal.load().unwrap()[1].interrupted, []);
     }
 
     #[test]
@@ -489,7 +591,7 @@ mod test_journal {
 
         let loaded = journal.load().unwrap().remove(0);
 
-        assert_eq!(loaded.interrupted, [tree.join("to/three")]);
+        assert_eq!(loaded.interrupted, [interrupted(&tree, "three", "to/three")]);
         assert_eq!(loaded.finished.len(), 2);
         assert_eq!(loaded.completed_sources(), HashSet::from([tree.join("one")]));
         assert_eq!(recorder.take_error(), None);
@@ -526,10 +628,9 @@ mod test_journal {
         let journal = Journal::open_at(&database).unwrap();
         let loaded = journal.load().unwrap().remove(0);
         assert_eq!(loaded.state, JobState::Running);
-        assert_eq!(
-            remove_stale_copies(&loaded.interrupted),
-            [tree.join("to/from/2.bin.copy-tmp")]
-        );
+        let cleanup = clean_up_after_crash(&loaded.interrupted);
+        assert_eq!(cleanup.removed, [tree.join("to/from/2.bin.copy-tmp")]);
+        assert_eq!(cleanup.kept, Vec::<PathBuf>::new());
         let recorder = journal.recorder(loaded.id);
         let summary = run_job(
             &loaded.job,
@@ -560,6 +661,53 @@ mod test_journal {
             assert_eq!(tree.read(&format!("to/from/{index}.bin")), index.to_string());
         }
         assert!(tree.exists("to/from/other.copy-tmp"));
+    }
+
+    #[test]
+    fn a_copy_whose_source_is_gone_is_kept() {
+        let tree = TempTree::with_entries(&["from/one.txt", "to/one.txt.copy-tmp", "to/two.txt.copy-tmp"]);
+        let files = [
+            interrupted(&tree, "from/one.txt", "to/one.txt"),
+            interrupted(&tree, "from/two.txt", "to/two.txt"),
+        ];
+        let expected = CrashCleanup {
+            removed: vec![tree.join("to/one.txt.copy-tmp")],
+            kept: vec![tree.join("to/two.txt.copy-tmp")],
+        };
+        assert_eq!(clean_up_after_crash(&files), expected);
+        assert_eq!(tree.files(), ["from/one.txt", "to/two.txt.copy-tmp"]);
+    }
+
+    #[test]
+    fn a_source_that_was_being_removed_returns_to_its_place() {
+        let tree = TempTree::with_entries(&[
+            "from/.one.txt.dispose-tmp/one.txt",
+            "from/.two.txt.3.dispose-tmp/two.txt",
+            "from/.three.txt.dispose-tmp/three.txt",
+            "from/three.txt",
+            "from/.four.txt.dispose-tmp/",
+            "from/.other.txt.dispose-tmp/other.txt",
+            "from/.five.txt.x.dispose-tmp/five.txt",
+        ]);
+        tree.file_with("from/three.txt", "new");
+        let files = ["one", "two", "three", "four", "five"].map(|name| {
+            let (source, target) = (format!("from/{name}.txt"), format!("to/{name}.txt"));
+            interrupted(&tree, &source, &target)
+        });
+        assert_eq!(clean_up_after_crash(&files), CrashCleanup::default());
+        assert_eq!(
+            tree.files(),
+            [
+                "from/.five.txt.x.dispose-tmp/five.txt",
+                "from/.other.txt.dispose-tmp/other.txt",
+                "from/.three.txt.dispose-tmp/three.txt",
+                "from/one.txt",
+                "from/three.txt",
+                "from/two.txt",
+            ]
+        );
+        assert_eq!(tree.read("from/three.txt"), "new");
+        assert!(!tree.exists("from/.four.txt.dispose-tmp"));
     }
 
     #[test]

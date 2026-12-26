@@ -65,6 +65,9 @@ pub use staged_copy::{
     stage_file_copy,
 };
 
+/// Extension of the hidden sibling directory that holds a file while it is disposed of.
+pub const DISPOSAL_DIRECTORY_EXTENSION: &str = "dispose-tmp";
+
 /// Length from which Windows needs the verbatim form of a path, with room for a short name in a directory.
 #[cfg(windows)]
 const LONGEST_PLAIN_PATH: usize = 247;
@@ -674,7 +677,7 @@ fn dispose_verified_regular_file_with_hooks(
             format!("Path has no file name: {}", path.display()),
         )
     })?;
-    let staging_dir = create_unique_sibling_directory(path, "dispose-tmp")?;
+    let staging_dir = create_unique_sibling_directory(path, DISPOSAL_DIRECTORY_EXTENSION)?;
     let staged_path = staging_dir.join(file_name);
 
     before_stage_rename();

@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Condvar, Mutex, PoisonError, RwLock};
@@ -126,6 +126,9 @@ struct NumberedFile {
     file: PlannedFile,
 }
 
+/// Closes the queues of a run when it is dropped.
+struct ClosesQueues<'a>(&'a Run<'a>);
+
 /// Files that wait for a worker.
 #[derive(Default)]
 struct WorkQueue {
@@ -183,6 +186,8 @@ impl Run<'_> {
     fn plan(&self, planner: &mut Planner<'_>) -> Vec<PathBuf> {
         let mut emptied = Vec::new();
         let mut next_number = 0;
+        // The workers wait until both queues are closed, also when this thread panics.
+        let _queues = ClosesQueues(self);
         while self.may_start() {
             let Some(item) = planner.next() else {
                 self.finish_plan();
@@ -219,14 +224,16 @@ impl Run<'_> {
                     });
                     next_number += 1;
                 }
-                PlanItem::Unplanned(result) => {
+                PlanItem::Unplanned(mut result) => {
+                    // A source that an earlier run moved is not there any more.
+                    if self.is_done_earlier(&result.source) {
+                        result.outcome = FileOutcome::Renamed;
+                    }
                     self.record_unplanned(next_number, result.source, result.target, result.outcome);
                     next_number += 1;
                 }
             }
         }
-        self.small_files.close();
-        self.large_files.close();
         emptied
     }
 
@@ -266,7 +273,7 @@ impl Run<'_> {
     fn transfer_small_file(&self, numbered: &NumberedFile, refused: Option<&String>) -> Option<FileResult> {
         let running = RunningFile::start(self.environment, numbered);
         if let Some(reason) = refused {
-            let outcome = FileOutcome::Skipped(reason.clone());
+            let outcome = FileOutcome::Failed(reason.clone());
             return Some(self.finish(&running, TransferredFile::untouched(&numbered.file, outcome)));
         }
         let done = match start_file(&numbered.file, &self.context, &running) {
@@ -302,7 +309,7 @@ impl Run<'_> {
                 .then(|| self.turns.write().unwrap_or_else(PoisonError::into_inner));
             let running = RunningFile::start(self.environment, &numbered);
             let started = if let Some(Some(reason)) = locks.refused.first() {
-                let outcome = FileOutcome::Skipped(reason.clone());
+                let outcome = FileOutcome::Failed(reason.clone());
                 StartedFile::Done(TransferredFile::untouched(&numbered.file, outcome))
             } else {
                 start_file(&numbered.file, &self.context, &running)
@@ -410,11 +417,7 @@ impl Run<'_> {
     fn hand_out(&self, numbered: NumberedFile) {
         let file = &numbered.file;
         self.environment.progress.plan_file(file.size);
-        if self
-            .environment
-            .earlier
-            .is_some_and(|finished| finished.contains(&file.source))
-        {
+        if self.is_done_earlier(&file.source) {
             let result = TransferredFile::untouched(file, FileOutcome::Copied { verified: false }).result;
             self.report(numbered.number, &result, 0);
         } else if file.size >= self.environment.settings.large_file_size && !file.can_rename {
@@ -422,6 +425,13 @@ impl Run<'_> {
         } else {
             self.small_files.push(numbered);
         }
+    }
+
+    /// Whether an earlier run of the job needs nothing more for this source.
+    fn is_done_earlier(&self, source: &Path) -> bool {
+        self.environment
+            .earlier
+            .is_some_and(|finished| finished.contains(source))
     }
 
     /// Move a whole directory with one rename, and return whether that worked.
@@ -446,6 +456,9 @@ impl Run<'_> {
                 outcome: FileOutcome::Renamed,
             };
             self.environment.progress.finish_file(&result, 0);
+            if let Some(recorder) = self.environment.recorder {
+                recorder.finished(&[result]);
+            }
             self.environment
                 .observer
                 .on_event(TransferEvent::DirectoryMoved { source, target });
@@ -523,6 +536,13 @@ impl Run<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert(reason);
+    }
+}
+
+impl Drop for ClosesQueues<'_> {
+    fn drop(&mut self) {
+        self.0.small_files.close();
+        self.0.large_files.close();
     }
 }
 
@@ -685,7 +705,6 @@ pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary
 
 #[cfg(test)]
 mod test_run_job {
-    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -919,6 +938,64 @@ mod test_run_job {
         let retry = job.retry_failed(&summary.problems).unwrap();
         let second = Setup::new(|_| Ok(()));
         assert_eq!(second.run(&retry).state, JobState::Finished);
+        assert_eq!(tree.files(), targets);
+    }
+
+    #[test]
+    fn a_directory_moved_into_its_grandparent_never_replaces_its_own_files() {
+        let tree = TempTree::new();
+        tree.file_with("foo/foo/zz", "middle");
+        tree.file_with("foo/foo/foo/zz", "deep");
+        let options = TransferOptions {
+            conflict: ConflictPolicy::Overwrite,
+            ..TransferOptions::default()
+        };
+        let job = TransferJob::new(Operation::Move, [tree.join("foo/foo")], tree.path(), options).unwrap();
+        let mut setup = Setup::new(|_| Ok(()));
+        setup.settings.threads = NonZeroUsize::MIN;
+
+        let summary = setup.run(&job);
+
+        assert_eq!(summary.problems.len(), 1);
+        assert_eq!(tree.files(), ["foo/foo/foo/zz", "foo/zz"]);
+        assert_eq!(
+            (tree.read("foo/zz"), tree.read("foo/foo/foo/zz")),
+            ("middle".to_string(), "deep".to_string())
+        );
+
+        // The place is free once the other file has left it.
+        let retry = job.retry_failed(&summary.problems).unwrap();
+        assert_eq!(Setup::new(|_| Ok(())).run(&retry).problems, []);
+        assert_eq!(tree.read("foo/foo/zz"), "deep");
+    }
+
+    #[test]
+    fn a_retried_directory_still_leaves_out_what_was_removed_from_the_job() {
+        let tree = TempTree::with_entries(&["from/one.txt", "from/two.txt"]);
+        let blocker = tree.file("to/from");
+        let mut job = job(&tree, Operation::Copy);
+        job.excluded.insert(tree.join("from/two.txt"));
+        let summary = Setup::new(|_| Ok(())).run(&job);
+        fs::remove_file(blocker).unwrap();
+
+        let retry = job.retry_failed(&summary.problems).unwrap();
+        let _ = Setup::new(|_| Ok(())).run(&retry);
+
+        assert!(tree.exists("to/from/one.txt") && !tree.exists("to/from/two.txt"));
+    }
+
+    #[test]
+    fn a_directory_that_an_earlier_run_moved_is_done() {
+        let (tree, targets) = tree_with_files();
+        let job = job(&tree, Operation::Move);
+        let first = Setup::new(|_| Ok(()));
+        first.run_with(&job, &SystemBackend::default());
+        let finished = first.recorder.finished.lock().unwrap().clone();
+        assert_eq!(finished.len(), 1);
+
+        let mut second = Setup::new(|_| Ok(()));
+        second.earlier = Some(finished.into_iter().map(|result| result.source).collect());
+        assert_eq!(second.run(&job).problems, []);
         assert_eq!(tree.files(), targets);
     }
 

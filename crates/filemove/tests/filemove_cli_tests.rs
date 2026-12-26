@@ -231,14 +231,14 @@ fn a_file_as_the_target_is_refused() {
 }
 
 #[test]
-fn a_file_in_use_by_another_tool_is_skipped() {
+fn a_file_in_use_by_another_tool_fails_and_stays() {
     let sandbox = Sandbox::new();
     let store = ActiveLockStore::open_at(sandbox.database(), "vconvert").unwrap();
     let busy = [sandbox.path("from/show/season/one.mkv")];
     let AcquireOutcome::Acquired(_guard) = store.try_acquire(&busy, "convert").unwrap() else {
         unreachable!("nothing else holds the file");
     };
-    let output = sandbox.run(&["move", "from/show", "to"], true);
+    let output = sandbox.run(&["move", "from/show", "to"], false);
     assert!(output.contains("In use by vconvert"), "{output}");
     assert!(busy[0].is_file());
     assert!(sandbox.path("to/show/season/two.mkv").is_file());

@@ -1,11 +1,13 @@
 //! The model of one transfer: what is copied or moved, where it goes, and what became of it.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::{fmt, fs};
 
+use cli_tools_common::{TargetReservations, paths_refer_to_same_entry};
 use serde::{Deserialize, Serialize};
 
+use crate::conflict::free_numbered_path;
 use crate::options::TransferOptions;
 
 /// Number that identifies a job in the queue and in the journal.
@@ -36,7 +38,7 @@ pub struct TransferJob {
     pub excluded: BTreeSet<PathBuf>,
 }
 
-/// A file that failed or was skipped, with where it would have gone.
+/// What became of one file, with its paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileResult {
     /// Absolute path of the source.
@@ -140,6 +142,33 @@ impl TransferJob {
         })
     }
 
+    /// The same job with a free name for every source that is copied into its own directory,
+    /// or `None` when there is no such source.
+    #[must_use]
+    pub fn with_free_names(&self) -> Option<Self> {
+        if self.operation != Operation::Copy {
+            return None;
+        }
+        let mut job = self.clone();
+        let mut is_changed = false;
+        let mut taken = TargetReservations::new();
+        for source in &mut job.sources {
+            let target = self.target.join(&source.relative_target);
+            if !paths_refer_to_same_entry(&source.path, &target) {
+                taken.reserve(&target);
+                continue;
+            }
+            let free = free_numbered_path(&target, |path| {
+                fs::symlink_metadata(path).is_err() && taken.reserve(path)
+            });
+            if let Some(relative_target) = free.as_deref().and_then(|free| free.strip_prefix(&self.target).ok()) {
+                source.relative_target = relative_target.to_path_buf();
+                is_changed = true;
+            }
+        }
+        is_changed.then_some(job)
+    }
+
     /// Check a job that came from another process.
     ///
     /// # Errors
@@ -187,7 +216,6 @@ impl TransferJob {
         }
         Some(Self {
             sources,
-            excluded: BTreeSet::new(),
             ..self.clone()
         })
     }

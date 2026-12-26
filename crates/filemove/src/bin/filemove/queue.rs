@@ -30,9 +30,9 @@ const START_INTERVAL: Duration = Duration::from_millis(20);
 pub fn hand_off(job: &TransferJob) -> Result<Option<JobId>> {
     let client = QueueClient::default();
     let submit = || {
-        client
-            .submit(job.clone())
-            .context("The queue did not take the transfer, use --no-gui to run it here")
+        client.submit(job.clone()).context(
+            "The queue did not confirm the transfer, check `filemove jobs` before running it again with --no-gui",
+        )
     };
     if let Some(id) = submit()? {
         return Ok(Some(id));

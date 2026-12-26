@@ -367,7 +367,7 @@ Copy and move files in parallel, and verify every copy against its source.
 - A copy is published under its final name only after it was verified, so a crash never leaves a partial file behind.
 - A move within a volume renames, and a move to another volume removes each source after its copy was verified.
 - A failed file is tried again and never stops the others.
-- Files that another tool of this repository is using are skipped.
+- Files that another tool of this repository is using fail, and can be tried again when that tool is done.
 - Finished files reach the filefind index while the transfer runs.
 
 ```console
