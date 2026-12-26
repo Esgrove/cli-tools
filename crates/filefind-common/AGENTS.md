@@ -35,8 +35,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `database/write_scope.rs` - Scoped write transaction for batching index reconciliation
 - `database/write_batch.rs` - `IndexWriteBatch`, which applies many index changes in one write transaction
   and records them for replay on a `MemoryIndex` after the commit
-- `index_updates.rs` - `IndexUpdater`, which applies the moves
-  and removals other tools report as `PathChange` with aliased-root resolution
+- `index_updates.rs` - `IndexUpdater`, which applies the moves, removals,
+  and additions other tools report as `PathChange` with aliased-root resolution
 - `index_updates/root_resolver.rs` - Mapping changed paths to the stored roots,
   touching only the drives the change is on
 - `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
@@ -169,12 +169,14 @@ Remember to update the example config file when adding new config options.
 
 ## Index updates from other tools
 
-cli-tools tools that rename, move, or delete files report them as `cli_tools_common::PathChange`
+cli-tools tools that rename, move, delete, or copy files report them as `cli_tools_common::PathChange`
 and queue them with `enqueue_default` at the end of a run, printing the warnings it returns.
 Queuing never creates the database and does no file system work,
 so a tool finishes without waiting on the index.
 
-- The `pending_path_changes` table holds the queue.
+- The `filefind_pending_path_changes_2` table holds the queue.
+  A daemon of schema version 1 does not know the table, so it never fails on a change it cannot decode.
+  Its own table is still drained, and both take batch ids from one sequence, so all batches apply in order.
   Paths are stored as absolute UTF-8 strings, grouped in batches applied in order.
   A simultaneous batch, such as the file swaps of flipdate, is applied as one unit with `apply_simultaneous_file_moves`.
 - `drain_pending` applies and deletes each batch atomically in one `redb` write transaction,
@@ -198,8 +200,10 @@ so a tool finishes without waiting on the index.
 - `update_default_index` still applies changes directly, for library users that need the result at once.
 - `redb` `MultiWriter` coordinates concurrent cross-process writers automatically.
 
-The updater only moves and removes entries that are already indexed and never adds new ones,
-since the daemon's exclude rules decide what belongs in the index.
+A move or a removal only changes entries that are already indexed.
+`PathChange::Created` adds or updates one entry from the size and time it carries,
+when the roots and the exclude rules of the daemon include its path.
+On an NTFS volume the entry also takes its file reference from disk, and is not added when the file is gone.
 A move out of the configured `paths` removes the entries, and a change the daemon already applied changes nothing.
 
 ## Reading files from the index

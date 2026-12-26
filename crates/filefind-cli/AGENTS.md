@@ -24,7 +24,7 @@ and the root `AGENTS.md` for the general workspace rules.
 - **IPC first with direct fallback**: `QueryBackend` sends search, duplicate, volume,
   and statistics requests to the live `filefindd` daemon's in-memory index over IPC.
   When the daemon is not running or `FILEFIND_DB` / `FILEFIND_CONFIG` isolates a run without `FILEFIND_IPC_PATH`,
-  it drains `pending_path_changes` and reads `filefind.redb` directly.
+  it drains the pending change queue and reads `filefind.redb` directly.
 - **Pattern expansion**: dot separated patterns like "some.name" also search "some name" and "somename".
 - **Glob patterns**: `*` and `?` wildcards.
 - **Regex search**: full regex support with `-r`.

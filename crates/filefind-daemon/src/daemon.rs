@@ -1613,8 +1613,8 @@ impl Daemon {
             self.update_path_cache_for_queued_change(change);
         }
         info!(
-            "Applied {} queued index change batch(es): {} moved, {} removed, {} not indexed",
-            drain.batches, drain.report.moved, drain.report.removed, drain.report.not_indexed
+            "Applied {} queued index change batch(es): {} moved, {} removed, {} added, {} unchanged",
+            drain.batches, drain.report.moved, drain.report.removed, drain.report.added, drain.report.not_indexed
         );
         for error in &drain.report.errors {
             warn!("Queued index change failed: {error}");
@@ -1660,6 +1660,8 @@ impl Daemon {
                     self.path_cache.remove_subtree(drive.to_ascii_uppercase(), &path);
                 }
             }
+            // The cache is only used for drives with a journal, which reports each new directory with its reference.
+            PathChange::Created { .. } => {}
         }
     }
 

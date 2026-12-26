@@ -117,7 +117,7 @@ and the root `AGENTS.md` for the general workspace rules.
 
 ## Queued changes from other tools
 
-- Tools queue their renames, moves, and removals in the `pending_path_changes` table of the index.
+- Tools queue their renames, moves, removals, and copies in the pending change queue of the index.
 - The daemon applies the queue at startup before building the path cache, and on every loop tick while not paused.
   The check is one query, so an empty queue costs nothing.
 - A queued directory rename on the same drive keeps its MFT references, so the cached subtree is rebased.

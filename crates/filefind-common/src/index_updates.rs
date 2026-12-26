@@ -1,11 +1,11 @@
-//! Updating the filefind index after other tools move, rename, or remove files.
+//! Updating the filefind index after other tools move, rename, remove, or copy files.
 //!
 //! cli-tools tools record what they did as [`PathChange`] values and apply them with an [`IndexUpdater`],
 //! so the index follows their changes immediately instead of waiting for the daemon,
 //! which only notices them through the USN journal on NTFS drives or the next rescan elsewhere.
 //!
-//! The updater only moves and removes entries that are already indexed.
-//! It never adds new entries, since the daemon's exclude rules decide what belongs in the index.
+//! A move or a removal only changes entries that are already indexed.
+//! A created file adds an entry when the roots and exclude rules of the daemon include its path.
 //! Every change is idempotent, so a change the daemon already applied is reported as not indexed.
 
 mod root_resolver;
@@ -13,13 +13,16 @@ mod root_resolver;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, file_reference};
 
 use crate::config::UserConfig;
+use crate::database::schema::system_time_to_unix;
 use crate::database::{Database, DatabaseWriteSession};
 use crate::scope::{IndexScope, path_to_utf8};
+use crate::types::FileEntry;
 
 use root_resolver::RootResolver;
 
@@ -38,7 +41,10 @@ pub struct IndexUpdateReport {
     pub moved: usize,
     /// Changes that removed indexed entries, including moves out of the indexed paths.
     pub removed: usize,
-    /// Changes whose source path was not indexed.
+    /// Changes that added an entry or updated the size and time of an existing one.
+    pub added: usize,
+    /// Changes that left the index as it was,
+    /// since their path is not indexed or the index already holds what they report.
     pub not_indexed: usize,
     /// Changes that failed, each described with its path and error.
     pub errors: Vec<String>,
@@ -75,7 +81,9 @@ enum ChangeOutcome {
     Moved,
     /// Indexed entries were removed.
     Removed,
-    /// The source path was not in the index, so nothing changed.
+    /// An entry was added or updated.
+    Added,
+    /// The path is not indexed, or its entry is up to date, so nothing changed.
     NotIndexed,
 }
 
@@ -155,6 +163,7 @@ impl IndexUpdater {
                 .push(format!("Failed to commit the index update: {error}"));
             report.moved = 0;
             report.removed = 0;
+            report.added = 0;
         }
         report
     }
@@ -186,6 +195,7 @@ impl IndexUpdater {
                     match applied.outcome {
                         ChangeOutcome::Moved => report.moved += 1,
                         ChangeOutcome::Removed => report.removed += 1,
+                        ChangeOutcome::Added => report.added += 1,
                         ChangeOutcome::NotIndexed => report.not_indexed += 1,
                     }
                     applied.stored_directory_change
@@ -231,6 +241,7 @@ impl IndexUpdater {
                 .push(format!("Failed to commit the index update: {error}"));
             report.moved = 0;
             report.removed = 0;
+            report.added = 0;
         }
         report
     }
@@ -378,6 +389,19 @@ impl IndexUpdater {
             PathChange::Removed { path, is_directory } => {
                 Self::apply_removal(session, &absolute_path_string(path)?, *is_directory, resolver)
             }
+            PathChange::Created {
+                path,
+                is_directory,
+                size,
+                modified,
+            } => {
+                let created = FileEntry {
+                    size: *size,
+                    modified_time: *modified,
+                    ..FileEntry::new(0, String::new(), absolute_path_string(path)?, *is_directory)
+                };
+                self.apply_creation(session, created, resolver)
+            }
         }
     }
 
@@ -458,6 +482,53 @@ impl IndexUpdater {
         } else {
             Ok(ChangeOutcome::NotIndexed.into())
         }
+    }
+
+    /// Add or update the entry of `created`, whose path is as the tool reported it, when its path belongs in the index.
+    fn apply_creation(
+        &self,
+        session: &DatabaseWriteSession,
+        mut created: FileEntry,
+        resolver: &RootResolver,
+    ) -> Result<AppliedChange> {
+        let reported = std::mem::take(&mut created.full_path);
+        let previous = Self::find_indexed_entry(session, &reported, resolver)?.map(|matched| matched.entry);
+        let path = if let Some(entry) = &previous {
+            entry.full_path.clone()
+        } else {
+            let destination = resolver.resolve_destination(&reported);
+            Self::stored_destination_spelling(session, "", "", &reported, destination)?
+        };
+        let Some(volume) = session.volume_for_path(&path) else {
+            return Ok(ChangeOutcome::NotIndexed.into());
+        };
+        if !self.scope.is_included(&path, Some(&volume.mount_point)) {
+            return Ok(ChangeOutcome::NotIndexed.into());
+        }
+        if session.is_on_ntfs_volume(&path) {
+            // The journal finds entries by their reference, and an entry that is already gone again has none.
+            created.mft_reference = file_reference(Path::new(&path));
+            if created.mft_reference.is_none() {
+                return Ok(ChangeOutcome::NotIndexed.into());
+            }
+        }
+        if let Some(entry) = previous {
+            let seconds = |time: Option<SystemTime>| time.map(system_time_to_unix);
+            let is_current = entry.is_directory == created.is_directory
+                && entry.mft_reference == created.mft_reference
+                && (created.is_directory
+                    || (entry.size == created.size && seconds(entry.modified_time) == seconds(created.modified_time)));
+            if is_current {
+                return Ok(ChangeOutcome::NotIndexed.into());
+            }
+            created.created_time = entry.created_time;
+            created.parent_id = entry.parent_id;
+        }
+        created.volume_id = volume.volume_id;
+        created.name = crate::scope::extract_entry_name(&path).to_string();
+        created.full_path = path;
+        session.insert_file(&created)?;
+        Ok(ChangeOutcome::Added.into())
     }
 
     /// Check whether `path` is on an indexed volume, inside configured roots, and not excluded.
@@ -1991,6 +2062,133 @@ mod test_windows_aliased_index_roots {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.moved, 1);
         assert_eq!(directory_index.indexed(), ["renamed.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod test_created_entries {
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+    use crate::index_queue::{drain_pending, enqueue, pending_count};
+    use crate::types::{IndexedVolume, VolumeType};
+
+    /// Create an index of the `indexed` directory in `tree`, whose `excluded` directory is left out.
+    fn open_updater(tree: &TempTree, volume_type: VolumeType) -> IndexUpdater {
+        let mut config = UserConfig::default();
+        config.daemon.database_path = Some(tree.join("filefind.redb"));
+        config.daemon.paths = vec![tree.dir("indexed").to_string_lossy().into_owned()];
+        config.daemon.exclude = vec![tree.dir("indexed/excluded").to_string_lossy().into_owned()];
+        let database = Database::open(&tree.join("filefind.redb")).unwrap();
+        let root = tree.path().to_string_lossy().into_owned();
+        database
+            .upsert_volume(&IndexedVolume::new("CREATED".into(), root, volume_type))
+            .unwrap();
+        IndexUpdater::open_with_config(&config).unwrap().unwrap()
+    }
+
+    /// A creation at a fixed time.
+    fn created(path: PathBuf, size: u64) -> PathChange {
+        PathChange::created_file(path, size, Some(UNIX_EPOCH + Duration::from_secs(1000)))
+    }
+
+    #[test]
+    fn a_queued_copy_reaches_the_index() {
+        let tree = TempTree::new();
+        let updater = open_updater(&tree, VolumeType::Local);
+        // Nothing exists on disk, so this also shows that the change alone is enough.
+        let directory = tree.join("indexed").join("show");
+        let file = directory.join("one.mkv");
+        let changes = [
+            PathChange::created_directory(&directory, None),
+            created(file.clone(), 5),
+        ];
+        assert_eq!(
+            enqueue(updater.database(), &changes, false).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(pending_count(updater.database()).unwrap(), 2);
+
+        let drain = drain_pending(&updater);
+        assert_eq!(drain.report.errors, Vec::<String>::new());
+        assert_eq!(drain.report.added, 2);
+        let entry = |path: &Path| updater.database().get_file_by_path(&path.to_string_lossy()).unwrap();
+        assert!(entry(&directory).unwrap().is_directory);
+        let file = entry(&file).unwrap();
+        assert_eq!(
+            (file.name.as_str(), file.size, file.is_directory),
+            ("one.mkv", 5, false)
+        );
+        assert_eq!(file.modified_time, Some(UNIX_EPOCH + Duration::from_secs(1000)));
+    }
+
+    #[test]
+    fn an_overwritten_file_gets_its_new_size_once() {
+        let tree = TempTree::new();
+        let updater = open_updater(&tree, VolumeType::Local);
+        let file = tree.join("indexed").join("one.mkv");
+        assert_eq!(updater.apply(&[created(file.clone(), 5)]).added, 1);
+        assert_eq!(updater.apply(&[created(file.clone(), 9)]).added, 1);
+        let again = updater.apply(&[created(file.clone(), 9)]);
+        assert_eq!((again.added, again.not_indexed), (0, 1));
+        let entry = updater.database().get_file_by_path(&file.to_string_lossy()).unwrap();
+        assert_eq!(entry.unwrap().size, 9);
+        assert_eq!(updater.database().search_by_path("", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn paths_that_do_not_belong_in_the_index_are_ignored() {
+        let tree = TempTree::new();
+        let updater = open_updater(&tree, VolumeType::Local);
+        let report = updater.apply(&[
+            created(tree.join("indexed").join("excluded").join("one.mkv"), 5),
+            created(tree.join("outside").join("one.mkv"), 5),
+        ]);
+        assert_eq!((report.added, report.not_indexed), (0, 2));
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(updater.database().search_by_path("", 10).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn a_file_on_an_ntfs_volume_carries_its_reference_and_a_missing_one_is_not_added() {
+        let tree = TempTree::new();
+        let updater = open_updater(&tree, VolumeType::Ntfs);
+        let file = tree.join("indexed").join("one.mkv");
+        assert_eq!(updater.apply(&[created(file.clone(), 5)]).added, 0);
+
+        fs::write(&file, "video").unwrap();
+        let reference = file_reference(&file);
+        assert_eq!(
+            updater.apply(&[created(file.clone(), 5)]).added,
+            usize::from(reference.is_some())
+        );
+        let entry = updater.database().get_file_by_path(&file.to_string_lossy()).unwrap();
+        assert_eq!(entry.and_then(|entry| entry.mft_reference), reference);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_letter_case_updates_the_same_entry() {
+        let tree = TempTree::new();
+        let updater = open_updater(&tree, VolumeType::Local);
+        let directory = tree.join("indexed").join("Show");
+        let _ = updater.apply(&[
+            PathChange::created_directory(&directory, None),
+            created(directory.join("One.mkv"), 5),
+        ]);
+        let lowercase = tree.join("indexed").join("show");
+        let report = updater.apply(&[
+            PathChange::created_directory(&lowercase, None),
+            created(lowercase.join("one.mkv"), 9),
+            created(lowercase.join("two.mkv"), 9),
+        ]);
+        assert_eq!((report.added, report.not_indexed), (2, 1));
+        let entries = updater.database().search_by_path("", 10).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|entry| entry.full_path.contains("Show")));
     }
 }
 

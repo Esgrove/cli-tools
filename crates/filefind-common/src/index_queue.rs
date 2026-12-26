@@ -1,6 +1,6 @@
 //! Queue of completed path changes that the filefind daemon and CLI apply to the index in the background.
 //!
-//! Tools that move, rename, or remove files record their [`PathChange`] values with [`enqueue_default`]
+//! Tools that move, rename, remove, or copy files record their [`PathChange`] values with [`enqueue_default`]
 //! or [`enqueue_default_simultaneous_file_moves`] when their run ends.
 //! Queuing is one short transaction that resolves no roots and touches no other drive,
 //! so the tools exit right after their own work.
@@ -18,7 +18,7 @@ use cli_tools_common::PathChange;
 
 use crate::config::UserConfig;
 use crate::database::Database;
-use crate::database::schema::{StoredPendingBatch, StoredPendingChange};
+use crate::database::schema::{StoredPendingBatch, StoredPendingChange, system_time_to_unix, unix_to_system_time};
 use crate::index_updates::{IndexUpdateReport, IndexUpdater, absolute_path_string};
 
 /// What draining the queue did to the index.
@@ -144,6 +144,17 @@ fn stored_change_from_path_change(change: &PathChange) -> Result<StoredPendingCh
             from_path: absolute_path_string(path)?,
             is_directory: *is_directory,
         },
+        PathChange::Created {
+            path,
+            is_directory,
+            size,
+            modified,
+        } => StoredPendingChange::Created {
+            path: absolute_path_string(path)?,
+            is_directory: *is_directory,
+            size: *size,
+            modified_time: modified.map(system_time_to_unix),
+        },
     })
 }
 
@@ -165,6 +176,17 @@ fn path_change_from_stored(stored: StoredPendingChange) -> PathChange {
         } => PathChange::Removed {
             path: from_path.into(),
             is_directory,
+        },
+        StoredPendingChange::Created {
+            path,
+            is_directory,
+            size,
+            modified_time,
+        } => PathChange::Created {
+            path: path.into(),
+            is_directory,
+            size,
+            modified: modified_time.and_then(unix_to_system_time),
         },
     }
 }
@@ -218,6 +240,7 @@ fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<b
     drain.batches += 1;
     drain.report.moved += report.moved;
     drain.report.removed += report.removed;
+    drain.report.added += report.added;
     drain.report.not_indexed += report.not_indexed;
     drain.report.errors.extend(report.errors);
     drain.directory_changes.extend(directory_changes);
@@ -237,6 +260,7 @@ mod test_index_queue {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::database::schema::{PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE};
     use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
     /// A temporary index whose volume and configured root is the `indexed` directory of a temporary tree.
@@ -353,6 +377,48 @@ mod test_index_queue {
         assert_eq!(drain.report.moved, 2);
         assert_eq!(drain.report.removed, 1);
         assert_eq!(index.indexed_names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn batches_of_older_tools_drain_in_order_with_the_new_ones() {
+        let index = QueueIndex::new();
+        let database = index.database();
+        let queue_as_version_1 = |change: &PathChange| {
+            enqueue(&database, std::slice::from_ref(change), false).unwrap();
+            let transaction = database.inner().begin_write().unwrap();
+            {
+                let mut current = transaction.open_table(PENDING_PATH_CHANGES_TABLE).unwrap();
+                let (batch_id, batch) = current
+                    .pop_last()
+                    .unwrap()
+                    .map(|(key, value)| (key.value(), value.value()))
+                    .unwrap();
+                let mut version_1 = transaction.open_table(PENDING_PATH_CHANGES_V1_TABLE).unwrap();
+                version_1.insert(batch_id, batch).unwrap();
+            }
+            transaction.commit().unwrap();
+        };
+
+        enqueue(
+            &database,
+            &[PathChange::created_file(index.path("a.txt"), 1, None)],
+            false,
+        )
+        .unwrap();
+        queue_as_version_1(&PathChange::moved_file(index.path("a.txt"), index.path("b.txt")));
+        enqueue(
+            &database,
+            &[PathChange::moved_file(index.path("b.txt"), index.path("c.txt"))],
+            false,
+        )
+        .unwrap();
+        queue_as_version_1(&PathChange::moved_file(index.path("c.txt"), index.path("d.txt")));
+        assert_eq!(pending_count(&database).unwrap(), 4);
+
+        let drain = drain_pending(&index.updater());
+        assert_eq!((drain.report.added, drain.report.moved), (1, 3));
+        assert_eq!(index.indexed_names(), vec!["d.txt"]);
+        assert!(!has_pending(&database).unwrap());
     }
 
     #[test]

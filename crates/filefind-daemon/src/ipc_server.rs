@@ -431,8 +431,12 @@ impl IpcServerState {
                 self.record_drained_directory_changes(drain.directory_changes);
                 if drain.batches > 0 {
                     info!(
-                        "Applied {} queued index change batch(es) before read: {} moved, {} removed, {} not indexed",
-                        drain.batches, drain.report.moved, drain.report.removed, drain.report.not_indexed
+                        "Applied {} queued index change batch(es) before read: {} moved, {} removed, {} added, {} unchanged",
+                        drain.batches,
+                        drain.report.moved,
+                        drain.report.removed,
+                        drain.report.added,
+                        drain.report.not_indexed
                     );
                 }
                 for error in &drain.report.errors {

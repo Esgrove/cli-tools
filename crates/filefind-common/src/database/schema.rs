@@ -21,7 +21,7 @@ use crate::types::{FileEntry, IndexedVolume, VolumeType};
 pub const INDEX_SCHEMA_COMPONENT: &str = "filefind_index";
 
 /// Current version of the index schema.
-pub const INDEX_SCHEMA_VERSION: u64 = 1;
+pub const INDEX_SCHEMA_VERSION: u64 = 2;
 
 /// Meta key storing the next monotonic volume identifier.
 pub(super) const META_NEXT_VOLUME_ID: &str = "next_volume_id";
@@ -74,7 +74,15 @@ pub(super) const FILES_BY_FOLDED_PATH_TABLE: MultimapTableDefinition<'_, &str, &
     MultimapTableDefinition::new(SECONDARY_FOLDED_PATH_INDEX_NAME);
 
 /// Queued batches of completed path changes keyed by monotonic `batch_id`.
+///
+/// Every batch is queued here.
+/// A reader of schema version 1 cannot decode [`StoredPendingChange::Created`] and does not know this table,
+/// so the batches wait for a reader that understands them.
 pub const PENDING_PATH_CHANGES_TABLE: TableDefinition<'_, u64, PostcardValue<StoredPendingBatch>> =
+    TableDefinition::new("filefind_pending_path_changes_2");
+
+/// Batches queued by tools of schema version 1, with batch ids from the same sequence.
+pub const PENDING_PATH_CHANGES_V1_TABLE: TableDefinition<'_, u64, PostcardValue<StoredPendingBatch>> =
     TableDefinition::new("filefind_pending_path_changes");
 
 /// Persisted representation of an [`IndexedVolume`].
@@ -148,6 +156,17 @@ pub enum StoredPendingChange {
         from_path: String,
         /// Whether the entry is a directory.
         is_directory: bool,
+    },
+    /// A file or directory created or overwritten at `path`.
+    Created {
+        /// Absolute path of the new entry.
+        path: String,
+        /// Whether the entry is a directory.
+        is_directory: bool,
+        /// Size in bytes.
+        size: u64,
+        /// Optional modification time as seconds since the Unix epoch.
+        modified_time: Option<i64>,
     },
 }
 
@@ -237,6 +256,11 @@ pub(super) fn initialize_schema(database: &RedbDatabase) -> Result<()> {
         |write_transaction, from_version| {
             if from_version < 1 {
                 create_version_1(write_transaction)?;
+            }
+            if from_version < 2 {
+                let _ = write_transaction
+                    .open_table(PENDING_PATH_CHANGES_TABLE)
+                    .context("Failed to create pending path changes table")?;
             }
             Ok(())
         },
@@ -494,8 +518,8 @@ fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
         .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
         .context("Failed to create secondary folded path lookup table")?;
     let _ = write_transaction
-        .open_table(PENDING_PATH_CHANGES_TABLE)
-        .context("Failed to create pending path changes table")?;
+        .open_table(PENDING_PATH_CHANGES_V1_TABLE)
+        .context("Failed to create the version 1 pending path changes table")?;
     Ok(())
 }
 

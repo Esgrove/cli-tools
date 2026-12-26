@@ -464,6 +464,8 @@ impl InProcessSource {
                         let _ = index.update_file_path(&old_path, &new_path, &new_name);
                     }
                 }
+                // The actions of the dashboard move and remove files, and never create one.
+                PathChange::Created { .. } => {}
             }
         }
         drop(index);

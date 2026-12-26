@@ -244,7 +244,7 @@ so that benchmarks can import them directly without duplicating code.
   and clean and incremental scan writes of 100 000 entries to a file-backed index
 - `crates/filefind-common/benches/index_updates.rs` - Applying 1000 generated renames of unindexed
   and indexed files inside one of ten configured roots, some of them missing like offline drives,
-  and 100 renames that miss an index of 100 000 other entries
+  1000 files that a copy created, and 100 renames that miss an index of 100 000 other entries
 - `crates/filefind-common/benches/scope.rs` - Index scope root, exclusion, and glob checks on generated paths
 - `crates/filefind-common/benches/walk.rs` - Directory walks of generated trees,
   locally and with a per-directory delay that models a network share,
@@ -305,7 +305,7 @@ A binary only crate keeps its binary in `src/main.rs`.
       batch target reservations, atomic file writes, recursive directory copy,
       and cross device moves that report copy progress in `file_handling/progress_copy.rs`,
       staged copies in `file_handling/staged_copy.rs` that a caller verifies before publishing them,
-      `PathChange` records of completed moves and removals, and the NTFS file reference of a path
+      `PathChange` records of completed moves, removals, and additions, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)
     - `date.rs` - Date parsing and formatting utilities
     - `name_normalization.rs` - Resolution and codec tag removal and dot prefix stripping,

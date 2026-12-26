@@ -1,9 +1,10 @@
-//! Records of completed file system moves and removals.
+//! Records of completed file system moves, removals, and additions.
 //!
-//! Tools collect a [`PathChange`] for every rename, move, delete, or trash they perform,
+//! Tools collect a [`PathChange`] for every rename, move, delete, trash, or copy they perform,
 //! so indexes of the file system, such as the filefind database, can be updated without rescanning.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// A completed change to a file or directory path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,19 @@ pub enum PathChange {
         path: PathBuf,
         /// Whether the removed entry is a directory, which removes everything under it too.
         is_directory: bool,
+    },
+    /// The entry at `path` was created or overwritten, for example by a copy.
+    ///
+    /// It carries what an index stores, so recording it needs no access to a slow drive.
+    Created {
+        /// Path of the new entry.
+        path: PathBuf,
+        /// Whether the new entry is a directory. Its contents are changes of their own.
+        is_directory: bool,
+        /// Size in bytes, which is zero for a directory.
+        size: u64,
+        /// Modification time, when it is known.
+        modified: Option<SystemTime>,
     },
 }
 
@@ -65,20 +79,44 @@ impl PathChange {
         }
     }
 
-    /// The path the change starts from: the old path of a move, or the removed path.
+    /// A new or overwritten file.
+    #[must_use]
+    pub fn created_file(path: impl Into<PathBuf>, size: u64, modified: Option<SystemTime>) -> Self {
+        Self::Created {
+            path: path.into(),
+            is_directory: false,
+            size,
+            modified,
+        }
+    }
+
+    /// A new directory, without its contents.
+    #[must_use]
+    pub fn created_directory(path: impl Into<PathBuf>, modified: Option<SystemTime>) -> Self {
+        Self::Created {
+            path: path.into(),
+            is_directory: true,
+            size: 0,
+            modified,
+        }
+    }
+
+    /// The path the change starts from: the old path of a move, or the removed or created path.
     #[must_use]
     pub fn source(&self) -> &Path {
         match self {
             Self::Moved { from, .. } => from,
-            Self::Removed { path, .. } => path,
+            Self::Removed { path, .. } | Self::Created { path, .. } => path,
         }
     }
 
-    /// Whether the change applies to a directory and everything under it.
+    /// Whether the change applies to a directory, and unless it was created, to everything under it.
     #[must_use]
     pub const fn is_directory(&self) -> bool {
         match self {
-            Self::Moved { is_directory, .. } | Self::Removed { is_directory, .. } => *is_directory,
+            Self::Moved { is_directory, .. }
+            | Self::Removed { is_directory, .. }
+            | Self::Created { is_directory, .. } => *is_directory,
         }
     }
 }
@@ -125,6 +163,10 @@ mod test_path_change {
     fn source_is_the_old_or_removed_path() {
         assert_eq!(PathChange::moved_file("a.txt", "b.txt").source(), Path::new("a.txt"));
         assert_eq!(PathChange::removed_directory("gone").source(), Path::new("gone"));
+        assert_eq!(
+            PathChange::created_file("new.txt", 1, None).source(),
+            Path::new("new.txt")
+        );
     }
 
     #[test]
@@ -133,5 +175,7 @@ mod test_path_change {
         assert!(PathChange::removed_directory("gone").is_directory());
         assert!(!PathChange::moved_file("a.txt", "b.txt").is_directory());
         assert!(!PathChange::removed_file("gone.txt").is_directory());
+        assert!(PathChange::created_directory("new", None).is_directory());
+        assert!(!PathChange::created_file("new.txt", 1, None).is_directory());
     }
 }

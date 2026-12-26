@@ -32,10 +32,10 @@ pub(crate) use write_scope::DatabaseWriteSession;
 use schema::unix_to_system_time;
 use schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_BATCH_ID, META_NEXT_FILE_ID,
-    META_NEXT_VOLUME_ID, META_SECONDARY_INDEXES_DROPPED, META_TABLE, PENDING_PATH_CHANGES_TABLE, StoredFile,
-    StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE, bump_index_revision_in_write,
-    fold_path_key, read_index_revision_in_read, remove_folded_paths, secondary_indexes_active_in_write,
-    system_time_to_unix, unique_stored_path_ignoring_case,
+    META_NEXT_VOLUME_ID, META_SECONDARY_INDEXES_DROPPED, META_TABLE, PENDING_PATH_CHANGES_TABLE,
+    PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE,
+    bump_index_revision_in_write, fold_path_key, read_index_revision_in_read, remove_folded_paths,
+    secondary_indexes_active_in_write, system_time_to_unix, unique_stored_path_ignoring_case,
 };
 #[cfg(test)]
 use write_scope::is_unix_path_key;
@@ -1367,10 +1367,15 @@ impl Database {
             .database
             .begin_read()
             .context("Failed to check the pending index changes")?;
-        let pending_table = read_transaction
-            .open_table(PENDING_PATH_CHANGES_TABLE)
-            .context("Failed to check the pending index changes")?;
-        Ok(!pending_table.is_empty()?)
+        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+            let pending_table = read_transaction
+                .open_table(definition)
+                .context("Failed to check the pending index changes")?;
+            if !pending_table.is_empty()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Return the total number of individual changes across all queued batches.
@@ -1382,13 +1387,15 @@ impl Database {
             .database
             .begin_read()
             .context("Failed to count the pending index changes")?;
-        let pending_table = read_transaction
-            .open_table(PENDING_PATH_CHANGES_TABLE)
-            .context("Failed to count the pending index changes")?;
         let mut total = 0usize;
-        for row in pending_table.iter()? {
-            let (_, value_guard) = row?;
-            total += value_guard.value().changes.len();
+        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+            let pending_table = read_transaction
+                .open_table(definition)
+                .context("Failed to count the pending index changes")?;
+            for row in pending_table.iter()? {
+                let (_, value_guard) = row?;
+                total += value_guard.value().changes.len();
+            }
         }
         Ok(total)
     }

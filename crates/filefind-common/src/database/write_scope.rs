@@ -14,8 +14,8 @@ use redb::{Database as RedbDatabase, ReadableMultimapTable, ReadableTable, Table
 
 use super::schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
-    PENDING_PATH_CHANGES_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUMES_TABLE,
-    bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
+    PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, StoredVolume,
+    VOLUMES_TABLE, bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
     system_time_to_unix, unique_stored_path_ignoring_case,
 };
 use super::{
@@ -913,10 +913,17 @@ impl DatabaseWriteSession {
     /// # Errors
     /// Returns an error if the pending changes table cannot be read.
     pub(crate) fn read_oldest_pending_batch(&self) -> Result<Option<(u64, StoredPendingBatch)>> {
-        let pending_table = self.transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
-        let oldest = pending_table
-            .first()?
-            .map(|(key_guard, value_guard)| (key_guard.value(), value_guard.value()));
+        let mut oldest: Option<(u64, StoredPendingBatch)> = None;
+        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+            let pending_table = self.transaction.open_table(definition)?;
+            if let Some((key_guard, value_guard)) = pending_table.first()?
+                && oldest
+                    .as_ref()
+                    .is_none_or(|(batch_id, _)| key_guard.value() < *batch_id)
+            {
+                oldest = Some((key_guard.value(), value_guard.value()));
+            }
+        }
         Ok(oldest)
     }
 
@@ -925,8 +932,10 @@ impl DatabaseWriteSession {
     /// # Errors
     /// Returns an error if the pending changes table cannot be updated.
     pub(crate) fn delete_pending_batch(&self, batch_id: u64) -> Result<()> {
-        let mut pending_table = self.transaction.open_table(PENDING_PATH_CHANGES_TABLE)?;
-        let _ = pending_table.remove(batch_id)?;
+        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+            let mut pending_table = self.transaction.open_table(definition)?;
+            let _ = pending_table.remove(batch_id)?;
+        }
         Ok(())
     }
 

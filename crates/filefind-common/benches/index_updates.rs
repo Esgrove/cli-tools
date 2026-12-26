@@ -1,7 +1,8 @@
 //! Criterion benchmarks for applying tool path changes to the index.
 //!
 //! Applies generated renames inside one of ten configured roots through `IndexUpdater`,
-//! for files that are not indexed, for indexed files, and for files that miss an index of 100 000 other entries.
+//! for files that are not indexed, for indexed files, and for files that miss an index of 100 000 other entries,
+//! and generated files that a copy created.
 //! Some roots do not exist, like offline drives, and a change must never need to resolve them.
 //! The unindexed case falls through to the alias lookup, which was the most expensive path.
 
@@ -157,6 +158,29 @@ fn bench_indexed_renames(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark files that a copy created or overwrote, giving them another size each time.
+fn bench_created_files(c: &mut Criterion) {
+    let index = BenchIndex::new();
+    index.index_files("other");
+    let mut size = 0;
+
+    let mut group = c.benchmark_group("index_updates/created_files");
+    group.throughput(Throughput::Elements(CHANGE_COUNT as u64));
+    group.sample_size(20);
+    group.bench_function("apply", |bencher| {
+        bencher.iter(|| {
+            size += 1;
+            let changes: Vec<PathChange> = (0..CHANGE_COUNT)
+                .map(|file| PathChange::created_file(index.file("new", file), size, None))
+                .collect();
+            let added = index.updater.apply(&changes).added;
+            assert_eq!(added, CHANGE_COUNT, "every file should be added");
+            black_box(added)
+        });
+    });
+    group.finish();
+}
+
 /// Benchmark renames that miss the index while it holds many other entries.
 ///
 /// A miss is the common case, since the daemon applies most changes from the USN journal before the queue drains.
@@ -188,6 +212,7 @@ criterion_group!(
     benches,
     bench_unindexed_renames,
     bench_indexed_renames,
+    bench_created_files,
     bench_missed_renames_in_large_index
 );
 criterion_main!(benches);

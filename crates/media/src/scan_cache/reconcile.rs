@@ -214,6 +214,9 @@ impl ScanCache {
                             let _ = hashes.remove(path_str).context("Failed to remove hash entry")?;
                         }
                     }
+                    // A cached row records the size and time of its file,
+                    // so a replaced file is noticed when it is read.
+                    PathChange::Created { .. } => {}
                 }
             }
         }
@@ -247,6 +250,7 @@ impl ScanCache {
                             let _ = pending.remove(path_str).context("Failed to remove pending entry")?;
                         }
                     }
+                    PathChange::Created { .. } => {}
                 }
             }
         }
