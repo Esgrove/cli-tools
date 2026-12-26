@@ -112,8 +112,8 @@ pub struct JobLocks {
 /// The locks of a batch of files.
 #[derive(Debug)]
 pub struct LockedBatch {
-    /// Releases the locks when it is dropped.
-    _guard: Option<FileLockGuard>,
+    /// Releases the locks when it is dropped, or `None` when locking is disabled.
+    guard: Option<FileLockGuard>,
     /// For each file, why it cannot be transferred, or `None` when it is locked for this job.
     pub refused: Vec<Option<String>>,
 }
@@ -317,7 +317,7 @@ impl JobLocks {
     pub fn acquire(&self, operation: Operation, files: &[PlannedFile]) -> anyhow::Result<LockedBatch> {
         let Some(store) = &self.store else {
             return Ok(LockedBatch {
-                _guard: None,
+                guard: None,
                 refused: vec![None; files.len()],
             });
         };
@@ -344,9 +344,22 @@ impl JobLocks {
             }
         }
         Ok(LockedBatch {
-            _guard: Some(batch.guard),
+            guard: Some(batch.guard),
             refused,
         })
+    }
+}
+
+impl LockedBatch {
+    /// Check that the files are still locked for this job.
+    ///
+    /// The locks expire while the computer sleeps, and another tool may then have changed the files.
+    fn check_held(&self) -> Result<(), String> {
+        match self.guard.as_ref().map_or(Ok(true), FileLockGuard::is_held) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("The lock on the file was lost, so another tool may have changed it".to_string()),
+            Err(error) => Err(format!("The lock on the file could not be checked: {error:#}")),
+        }
     }
 }
 
@@ -360,11 +373,16 @@ impl Destination {
 /// Rename a file, or copy it next to its target.
 ///
 /// Nothing visible changed yet when the result is [`StartedFile::Staged`].
-pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &dyn FileProgress) -> StartedFile {
+pub fn start_file(
+    file: &PlannedFile,
+    context: &TransferContext<'_>,
+    locks: &LockedBatch,
+    progress: &dyn FileProgress,
+) -> StartedFile {
     let options = context.control.options();
     let done = |outcome| StartedFile::Done(TransferredFile::untouched(file, outcome));
     if context.resumed
-        && let Some(finished) = finish_interrupted_file(file, context)
+        && let Some(finished) = finish_interrupted_file(file, context, locks)
     {
         return finished;
     }
@@ -378,6 +396,9 @@ pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &
     }
 
     if context.operation == Operation::Move && file.can_rename {
+        if let Err(reason) = locks.check_held() {
+            return done(FileOutcome::Failed(reason));
+        }
         let renamed = repeat(context, progress, || {
             with_parent_directory(&target, || context.backend.rename(&file.source, &target, policy))
         });
@@ -441,6 +462,7 @@ pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &
 pub fn finish_file(
     staged: StagedFile,
     context: &TransferContext<'_>,
+    locks: &LockedBatch,
     progress: &dyn FileProgress,
 ) -> Option<TransferredFile> {
     let StagedFile {
@@ -470,6 +492,9 @@ pub fn finish_file(
             }
         }
     }
+    if let Err(reason) = locks.check_held() {
+        return finished(FileOutcome::Failed(reason));
+    }
     let identity = copy.source_identity();
     if let Err(error) = copy.publish(policy) {
         return Some(TransferredFile::from_error(source, target, size, &error));
@@ -480,13 +505,17 @@ pub fn finish_file(
         ..TransferredFile::new(source, target, size, FileOutcome::Copied { verified })
     };
     if context.operation == Operation::Move {
-        match repeat(context, progress, || {
-            context.backend.remove_source(&published.result.source, identity)
-        }) {
+        let removed = locks.check_held().and_then(|()| {
+            repeat(context, progress, || {
+                context.backend.remove_source(&published.result.source, identity)
+            })
+            .map_err(|error| error.to_string())
+        });
+        match removed {
             Ok(()) => published.report_move(),
-            Err(error) => {
+            Err(reason) => {
                 published.result.outcome = FileOutcome::Failed(format!(
-                    "The copy is complete, but the source could not be removed: {error}"
+                    "The copy is complete, but the source could not be removed: {reason}"
                 ));
             }
         }
@@ -495,7 +524,11 @@ pub fn finish_file(
 }
 
 /// Finish a file whose copy was published before a crash, or return `None` when it has to be transferred.
-fn finish_interrupted_file(file: &PlannedFile, context: &TransferContext<'_>) -> Option<StartedFile> {
+fn finish_interrupted_file(
+    file: &PlannedFile,
+    context: &TransferContext<'_>,
+    locks: &LockedBatch,
+) -> Option<StartedFile> {
     let target = fs::symlink_metadata(&file.target).ok().filter(fs::Metadata::is_file)?;
     let same_time = match (file.modified, target.modified().ok()) {
         (Some(source), Some(target)) => {
@@ -525,6 +558,12 @@ fn finish_interrupted_file(file: &PlannedFile, context: &TransferContext<'_>) ->
         ..TransferredFile::untouched(file, FileOutcome::Copied { verified: true })
     };
     if context.operation == Operation::Move {
+        if let Err(reason) = locks.check_held() {
+            return Some(StartedFile::Done(TransferredFile::untouched(
+                file,
+                FileOutcome::Failed(reason),
+            )));
+        }
         if let Err(error) = context.backend.remove_source(&file.source, Some(identity)) {
             return Some(StartedFile::Done(TransferredFile::from_error(
                 file.source.clone(),
@@ -831,9 +870,12 @@ mod test_transfer_file {
             },
             resumed,
         };
-        match start_file(file, &context, progress) {
+        let locks = JobLocks::new(None)
+            .acquire(operation, std::slice::from_ref(file))
+            .unwrap();
+        match start_file(file, &context, &locks, progress) {
             StartedFile::Done(done) => Some(done),
-            StartedFile::Staged(staged) => finish_file(*staged, &context, progress),
+            StartedFile::Staged(staged) => finish_file(*staged, &context, &locks, progress),
             StartedFile::Stopped => None,
         }
     }
@@ -1131,7 +1173,18 @@ mod test_job_locks {
     use cli_tools_common::test_support::TempTree;
     use cli_tools_db::locks::AcquireOutcome;
 
+    use crate::conflict::SkipConflicts;
+
     use super::*;
+
+    struct NoProgress;
+
+    impl FileProgress for NoProgress {
+        fn advance(&self, _: u64) {}
+        fn restart(&self) {}
+        fn verifying(&self) {}
+        fn retrying(&self, _: &io::Error, _: Duration) {}
+    }
 
     fn planned(tree: &TempTree, name: &str) -> PlannedFile {
         PlannedFile {
@@ -1211,6 +1264,117 @@ mod test_job_locks {
             .unwrap();
         assert!(locks.is_any_locked_below(&tree.join("show")).unwrap());
         assert!(!locks.is_any_locked_below(&tree.join("showcase")).unwrap());
+    }
+
+    /// A file for a move onto an existing target, its locks, and the store that holds them.
+    ///
+    /// The guard reads the database on every check, since the lease is so short.
+    fn locked_move(tree: &TempTree, can_rename: bool) -> (PlannedFile, LockedBatch, ActiveLockStore) {
+        tree.file_with("from/clip.mkv", "new");
+        tree.file_with("to/clip.mkv", "old");
+        let source = tree.join("from/clip.mkv");
+        let metadata = fs::metadata(&source).unwrap();
+        let file = PlannedFile {
+            source,
+            target: tree.join("to/clip.mkv"),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            can_rename,
+            duplicate: false,
+        };
+        let store = store(tree, "filemove").with_ttl_secs(3);
+        let locks = JobLocks::new(Some(store.clone()))
+            .acquire(Operation::Move, std::slice::from_ref(&file))
+            .unwrap();
+        (file, locks, store)
+    }
+
+    /// Give the locks of `store` on `file` to another tool, as after a long sleep of the computer.
+    fn take_over(tree: &TempTree, store_of_job: &ActiveLockStore, file: &PlannedFile) -> FileLockGuard {
+        store_of_job.release_all_owned().unwrap();
+        let paths = [file.source.clone(), file.target.clone()];
+        match store(tree, "vconvert").try_acquire(&paths, "convert").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(info) => panic!("held by {}", info.tool),
+        }
+    }
+
+    /// Passes the context of a move that replaces its targets to `test`.
+    fn with_context(resumed: bool, test: impl FnOnce(&TransferContext<'_>)) {
+        test(&TransferContext {
+            operation: Operation::Move,
+            control: &JobControl::new(TransferOptions {
+                conflict: ConflictPolicy::Overwrite,
+                ..TransferOptions::default()
+            }),
+            conflicts: &ConflictGate::new(&SkipConflicts),
+            reservations: &Mutex::new(TargetReservations::new()),
+            backend: &SystemBackend::default(),
+            retry: &RetryPolicy::never(),
+            resumed,
+        });
+    }
+
+    fn assert_failed_with_lost_lock(done: &TransferredFile) {
+        let FileOutcome::Failed(reason) = &done.result.outcome else {
+            panic!("{done:?}");
+        };
+        assert!(reason.contains("lock on the file was lost"), "{reason}");
+        assert_eq!(done.changes, []);
+    }
+
+    #[test]
+    fn a_copy_whose_lock_was_taken_is_not_published() {
+        let tree = TempTree::new();
+        let (file, locks, store) = locked_move(&tree, false);
+        with_context(false, |context| {
+            let StartedFile::Staged(staged) = start_file(&file, context, &locks, &NoProgress) else {
+                panic!("the file is copied");
+            };
+            let _taken = take_over(&tree, &store, &file);
+
+            let done = finish_file(*staged, context, &locks, &NoProgress).unwrap();
+
+            assert_failed_with_lost_lock(&done);
+        });
+        assert_eq!(tree.read("from/clip.mkv"), "new");
+        assert_eq!(tree.read("to/clip.mkv"), "old");
+        let left: Vec<_> = tree
+            .files()
+            .into_iter()
+            .filter(|name| !name.contains(".redb"))
+            .collect();
+        assert_eq!(left, ["from/clip.mkv", "to/clip.mkv"]);
+    }
+
+    #[test]
+    fn a_file_whose_lock_was_taken_is_not_renamed() {
+        let tree = TempTree::new();
+        let (file, locks, store) = locked_move(&tree, true);
+        let _taken = take_over(&tree, &store, &file);
+        with_context(false, |context| {
+            let StartedFile::Done(done) = start_file(&file, context, &locks, &NoProgress) else {
+                panic!("the file fails");
+            };
+            assert_failed_with_lost_lock(&done);
+        });
+        assert_eq!(tree.read("from/clip.mkv"), "new");
+        assert_eq!(tree.read("to/clip.mkv"), "old");
+    }
+
+    #[test]
+    fn an_interrupted_move_whose_lock_was_taken_keeps_its_source() {
+        let tree = TempTree::new();
+        let (file, locks, store) = locked_move(&tree, false);
+        fs::copy(&file.source, &file.target).unwrap();
+        let _taken = take_over(&tree, &store, &file);
+        with_context(true, |context| {
+            let StartedFile::Done(done) = start_file(&file, context, &locks, &NoProgress) else {
+                panic!("the file fails");
+            };
+            assert_failed_with_lost_lock(&done);
+        });
+        assert_eq!(tree.read("from/clip.mkv"), "new");
     }
 
     #[test]

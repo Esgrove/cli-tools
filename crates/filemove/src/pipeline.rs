@@ -261,7 +261,7 @@ impl Run<'_> {
                     .settings
                     .separate_large_files
                     .then(|| self.turns.read().unwrap_or_else(PoisonError::into_inner));
-                results.extend(self.transfer_small_file(numbered, refused.as_ref()));
+                results.extend(self.transfer_small_file(numbered, &locks, refused.as_ref()));
             }
             if let Some(recorder) = self.environment.recorder {
                 recorder.finished(&results);
@@ -270,15 +270,20 @@ impl Run<'_> {
     }
 
     /// Transfer one small file from start to end, and return its result unless it was stopped.
-    fn transfer_small_file(&self, numbered: &NumberedFile, refused: Option<&String>) -> Option<FileResult> {
+    fn transfer_small_file(
+        &self,
+        numbered: &NumberedFile,
+        locks: &LockedBatch,
+        refused: Option<&String>,
+    ) -> Option<FileResult> {
         let running = RunningFile::start(self.environment, numbered);
         if let Some(reason) = refused {
             let outcome = FileOutcome::Failed(reason.clone());
             return Some(self.finish(&running, TransferredFile::untouched(&numbered.file, outcome)));
         }
-        let done = match start_file(&numbered.file, &self.context, &running) {
+        let done = match start_file(&numbered.file, &self.context, locks, &running) {
             StartedFile::Done(done) => Some(done),
-            StartedFile::Staged(staged) => finish_file(*staged, &self.context, &running),
+            StartedFile::Staged(staged) => finish_file(*staged, &self.context, locks, &running),
             StartedFile::Stopped => None,
         };
         if done.is_none() {
@@ -312,7 +317,7 @@ impl Run<'_> {
                 let outcome = FileOutcome::Failed(reason.clone());
                 StartedFile::Done(TransferredFile::untouched(&numbered.file, outcome))
             } else {
-                start_file(&numbered.file, &self.context, &running)
+                start_file(&numbered.file, &self.context, &locks, &running)
             };
             match started {
                 StartedFile::Done(done) => self.finish_and_record(&running, done),
@@ -355,7 +360,7 @@ impl Run<'_> {
             number,
             reported: AtomicU64::new(reported),
         };
-        match finish_file(*staged, &self.context, &running) {
+        match finish_file(*staged, &self.context, &locks, &running) {
             Some(done) => self.finish_and_record(&running, done),
             None => running.stop(),
         }
