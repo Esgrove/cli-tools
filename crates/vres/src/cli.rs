@@ -238,6 +238,7 @@ fn add_resolution_labels(
             continue;
         }
         if !reservations.reserve(&new_path) {
+            counts.failed += 1;
             cli_tools_common::print_error!(
                 "Skipping {}, another file is already renamed to {}",
                 cli_tools_common::path_to_string_relative(&result.file),

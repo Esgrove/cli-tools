@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use cli_tools_common::test_support::{TempTree, fake_tool};
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use filefind_common::test_support::IndexFixture;
 
 /// Run the CLI with a fake probe and no user configuration.
@@ -91,6 +92,27 @@ fn all_renames_fail() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("Renamed 0 files"));
     assert!(!output.status.success(), "{output:?}");
     assert!(tree.exists("videos/blocked.mp4"));
+}
+
+#[test]
+fn a_file_skipped_for_a_taken_target_name_counts_as_a_failure() {
+    let tree = TempTree::with_entries(&["videos/clip.1920x1080.mp4", "videos/clip.mp4"]);
+    tree.dir("home");
+    // Another tool holds the first file, so the second one is all the work the run could do.
+    let store = ActiveLockStore::open_at(tree.join("home/cli-tools.db"), "other").unwrap();
+    let AcquireOutcome::Acquired(_guard) = store
+        .try_acquire(&[tree.join("videos/clip.1920x1080.mp4")], "test")
+        .unwrap()
+    else {
+        panic!("the lock should be free");
+    };
+
+    let output = run(&tree, &tree.join("videos"));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("another file is already renamed"), "{output:?}");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(tree.exists("videos/clip.1920x1080.mp4") && tree.exists("videos/clip.mp4"));
 }
 
 #[test]
