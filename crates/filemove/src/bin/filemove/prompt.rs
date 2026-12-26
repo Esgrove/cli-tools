@@ -2,7 +2,6 @@
 
 use std::io::{self, BufRead, Write};
 
-use cli_tools_common::format_size;
 use colored::Colorize;
 use indicatif::MultiProgress;
 
@@ -43,19 +42,12 @@ impl ConflictResolver for PromptResolver<'_> {
 
 /// Ask until there is an answer, or return `None` when the input ended.
 fn ask(conflict: &Conflict, input: &mut impl BufRead, output: &mut impl Write) -> Option<ConflictAnswer> {
-    let age = match (conflict.source.modified, conflict.target.modified) {
-        (Some(source), Some(target)) if target < source => "older",
-        (Some(source), Some(target)) if target > source => "newer",
-        (Some(_), Some(_)) => "equally old",
-        _ => "existing",
-    };
     writeln!(
         output,
-        "{} {} already exists\n  The {age} target has {}, the source has {}",
+        "{} {} already exists\n  {}",
         "Conflict".yellow().bold(),
         conflict.target.path.display(),
-        format_size(conflict.target.size),
-        format_size(conflict.source.size)
+        conflict.describe()
     )
     .ok()?;
     loop {

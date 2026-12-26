@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
+use cli_tools_common::format_size;
 use serde::{Deserialize, Serialize};
 
 use crate::options::ConflictPolicy;
@@ -74,6 +75,24 @@ pub enum ConflictDecision {
     Rename,
     /// Leave the file for the next run of the job, since this one stops.
     Stop,
+}
+
+impl Conflict {
+    /// How the two files differ, as one sentence.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let age = match (self.source.modified, self.target.modified) {
+            (Some(source), Some(target)) if target < source => "older",
+            (Some(source), Some(target)) if target > source => "newer",
+            (Some(_), Some(_)) => "equally old",
+            _ => "existing",
+        };
+        format!(
+            "The {age} target has {}, the source has {}",
+            format_size(self.target.size),
+            format_size(self.source.size)
+        )
+    }
 }
 
 impl<'a> ConflictGate<'a> {
