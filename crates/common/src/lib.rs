@@ -18,6 +18,8 @@ pub mod diff;
 mod drive;
 pub mod file_handling;
 mod formatting;
+#[cfg(feature = "ipc")]
+pub mod ipc;
 mod name_normalization;
 mod paths;
 mod physical_drive;

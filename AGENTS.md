@@ -315,6 +315,9 @@ A binary only crate keeps its binary in `src/main.rs`.
       so library crates that take no command line arguments avoid clap
     - The `async` feature adds the tokio based directory entry helpers and the I/O semaphore
     - The `diff` feature adds `diff.rs`, so crates that do not render diffs avoid the `difference` dependency
+    - The `ipc` feature adds `ipc.rs` with length-prefixed messages between local processes,
+      connecting with a timeout in `ipc/client.rs`,
+      and an exclusive listener on a named pipe or a Unix socket in `ipc/server.rs`
     - The `transfer` feature adds `file_handling/pipelined_copy.rs`,
       which copies large files with overlapping reads and writes past the file cache
     - The `test-support` feature adds `test_support.rs` with `TempTree`,

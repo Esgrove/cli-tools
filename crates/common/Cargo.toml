@@ -49,6 +49,11 @@ async = ["dep:num_cpus", "dep:tokio"]
 completion = ["dep:clap", "dep:clap_complete"]
 config = ["dep:serde", "dep:toml"]
 diff = ["dep:difference"]
+ipc = [
+    "windows-sys/Win32_Security_Authorization",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_Pipes",
+]
 test-support = ["dep:tempfile"]
 transfer = []
 
