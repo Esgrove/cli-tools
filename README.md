@@ -594,7 +594,7 @@ Options:
   -B, --max-bitrate <MAX_BITRATE>    Maximum bitrate in kbps
   -u, --min-duration <MIN_DURATION>  Minimum duration in seconds
   -U, --max-duration <MAX_DURATION>  Maximum duration in seconds
-  -R, --min-resolution <PIXELS>      Skip files where either width or height is smaller than PIXELS
+  -R, --min-resolution <PIXELS>      Skip files whose height as a 16:9 frame is smaller than PIXELS
   -L, --display-limit <LIMIT>        Maximum number of files to display
   -g, --encoder <ENCODER>            Hardware HEVC encoder (auto uses `VideoToolbox` on Apple Silicon and requires NVENC elsewhere) [possible values: auto, nvenc, videotoolbox]
   -h, --help                         Print help (see more with '--help')
@@ -663,7 +663,7 @@ bitrate = 8000           # Minimum bitrate threshold (kbps)
 max_bitrate = 50000      # Maximum bitrate threshold (kbps)
 min_duration = 60        # Minimum duration (seconds)
 max_duration = 7200      # Maximum duration (seconds)
-min_resolution = 1000    # Minimum resolution — skip if width or height is below this
+min_resolution = 1000    # Minimum height of the 16:9 frame a video fits in, 1080 for 1920x800
 count = 10               # Limit number of files to process
 sort = "bitrate"         # Sort order (highest bitrate first)
 recurse = true           # Recurse into subdirectories

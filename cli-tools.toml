@@ -293,7 +293,8 @@ replace = [
 # Maximum duration in seconds (files longer than this are skipped)
 # max_duration = 7200
 
-# Minimum resolution in pixels — skip files where either width or height is below this value
+# Minimum height in pixels of the 16:9 frame that a video fits in, so 1920x800 counts as 1080.
+# Files below this are skipped.
 # min_resolution = 1000
 
 # Limit the number of files to convert

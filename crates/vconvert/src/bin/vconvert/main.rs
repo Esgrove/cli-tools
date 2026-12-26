@@ -134,7 +134,7 @@ pub(crate) struct VideoConvertArgs {
     #[arg(short = 'U', long = "max-duration", name = "MAX_DURATION")]
     max_duration: Option<f64>,
 
-    /// Skip files where either width or height is smaller than PIXELS
+    /// Skip files whose height as a 16:9 frame is smaller than PIXELS
     #[arg(short = 'R', long = "min-resolution", name = "PIXELS")]
     min_resolution: Option<u32>,
 

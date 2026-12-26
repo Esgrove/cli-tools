@@ -48,7 +48,7 @@ pub struct AnalysisFilter {
     pub min_duration: Option<f64>,
     /// Maximum duration threshold in seconds.
     pub max_duration: Option<f64>,
-    /// Minimum resolution. Both width and height must be at least this many pixels.
+    /// Minimum height in pixels of the 16:9 frame that the video fits in.
     pub min_resolution: Option<u32>,
     /// Whether to overwrite existing output files.
     pub overwrite: bool,
@@ -161,7 +161,7 @@ pub enum SkipReason {
     DurationBelowThreshold { duration: f64, threshold: f64 },
     /// File duration is above the maximum threshold
     DurationAboveThreshold { duration: f64, threshold: f64 },
-    /// Either dimension (width or height) is below the minimum resolution limit
+    /// The height of the 16:9 frame that the video fits in is below the minimum resolution limit
     ResolutionBelowLimit { width: u32, height: u32, limit: u32 },
     /// Output file already exists
     OutputExists { path: PathBuf, source_duration: f64 },

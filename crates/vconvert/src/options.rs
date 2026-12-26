@@ -50,7 +50,7 @@ pub struct ConvertOptions {
     pub min_duration: Option<f64>,
     /// Maximum duration in seconds.
     pub max_duration: Option<f64>,
-    /// Skip files where either width or height is below this many pixels.
+    /// Skip files whose height as a 16:9 frame is below this many pixels.
     pub min_resolution: Option<u32>,
     /// Preserve the MKV container, metadata, and selected stream languages, and mux subtitle sidecars.
     pub movie_mode: bool,
