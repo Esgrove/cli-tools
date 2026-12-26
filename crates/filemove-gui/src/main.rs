@@ -10,6 +10,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod closing;
 mod conflict_panel;
 mod control_ids;
 mod file_table;
@@ -43,6 +44,7 @@ use gpui_kit::{
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app::{APP_TITLE, AppView, StartError};
+use crate::closing::{WindowActions, handle_closing};
 use crate::session::{Session, claim_queue};
 use crate::window_state::WindowState;
 
@@ -132,13 +134,15 @@ fn open_main_window(session: Session, cx: &mut App) {
     })
     .detach();
     open_window(cx, |window, cx| {
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             cx.observe_window_bounds(window, move |_, window, _| {
                 state.set(Some(window.window_bounds().into()));
             })
             .detach();
-            AppView::new(session, window, cx)
-        })
+            AppView::new(session, WindowActions::default(), window, cx)
+        });
+        handle_closing(&view, window, cx);
+        view
     });
 }
 

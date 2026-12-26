@@ -6,19 +6,25 @@
 )]
 
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 
 use cli_tools_common::load_user_config_section_at;
-use cli_tools_filemove::config::{CONFIG_SECTION, FilemoveConfig};
+use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
 use cli_tools_filemove::{DriveType, JobId, JobState, VerifyMode, WaitReason};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext, Window, px, size};
 
+use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
     ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, DRIVE_TYPE, FILES, HANDLE, JOB_ROW, MAX_JOBS, NEVER_ASK,
-    ONLY_PROBLEMS, PAUSE, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY,
-    file_cell, limit_control, of_job,
+    ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION,
+    VERIFY, file_cell, limit_control, of_job,
 };
 use crate::test_helpers::{CONFIG_FILE, Fixture};
+
+/// The button of a question that says yes, whose id gpui-kit chooses.
+const CONFIRM: &str = "ok";
 
 #[gpui_kit::test]
 async fn a_submitted_job_shows_its_row_and_its_progress(cx: &mut TestAppContext) {
@@ -316,4 +322,101 @@ async fn settings_count_at_once_and_are_saved(cx: &mut TestAppContext) {
     let windows = cx.update(|cx| cx.windows().len());
     fixture.drive(cx, |window, cx| window.click(SETTINGS, cx));
     assert_eq!(cx.update(|cx| cx.windows().len()), windows);
+}
+
+/// Make the close button quit.
+fn quit_from_the_close_button(fixture: &Fixture) {
+    fixture.queue.set_config(FilemoveConfig {
+        close_button: CloseButton::Quit,
+        ..fixture.queue.config().as_ref().clone()
+    });
+}
+
+#[gpui_kit::test]
+async fn the_close_button_minimizes_and_stops_nothing(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_gate(cx);
+    let id = fixture.copy(&["one.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Running).await;
+    fixture.close(cx);
+    assert!(fixture.closing.was_minimized.get());
+    assert!(!fixture.closing.has_quit.get());
+    gate.open();
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+}
+
+#[gpui_kit::test]
+fn an_idle_app_quits_at_once(cx: &TestAppContext) {
+    let fixture = Fixture::new(cx);
+    quit_from_the_close_button(&fixture);
+    fixture.close(cx);
+    assert!(fixture.closing.has_quit.get());
+    assert!(!fixture.closing.was_minimized.get());
+}
+
+#[gpui_kit::test]
+fn the_shortcut_quits_also_when_the_close_button_minimizes(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.drive(cx, |window, cx| window.press(QUIT_KEYS, cx));
+    assert!(fixture.closing.has_quit.get());
+}
+
+#[gpui_kit::test]
+async fn quitting_during_a_transfer_asks_and_finishes_the_file(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
+    quit_from_the_close_button(&fixture);
+    let id = fixture.copy(&["one.txt", "two.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Running).await;
+    let queue = fixture.queue.clone();
+    fixture
+        .wait_for(cx, move |_, _| queue.file_count(id).unwrap() == 1)
+        .await;
+
+    // "No" changes nothing.
+    fixture.close(cx);
+    fixture.drive(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.press("escape", cx);
+    });
+    fixture.drive(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
+    assert_eq!(fixture.job(id).state, JobState::Running);
+    assert!(!fixture.closing.has_quit.get());
+
+    fixture.close(cx);
+    fixture.drive(cx, |window, cx| window.click(CONFIRM, cx));
+    fixture.drive(cx, |window, _| assert!(window.try_find(QUIT_NOW).is_some()));
+    assert!(!fixture.closing.has_quit.get());
+    gate.open();
+    let closing = Rc::clone(&fixture.closing);
+    fixture.wait_for(cx, move |_, _| closing.has_quit.get()).await;
+    assert_eq!(
+        fixture
+            .tree
+            .files()
+            .iter()
+            .filter(|file| file.starts_with("to/"))
+            .count(),
+        1
+    );
+    assert!(fixture.tree.exists("to/one.txt"));
+    assert!(!fixture.job(id).state.is_final());
+}
+
+#[gpui_kit::test]
+async fn quitting_now_leaves_no_partial_file(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_gate(cx);
+    let id = fixture.copy(&["one.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Running).await;
+    let queue = fixture.queue.clone();
+    fixture
+        .wait_for(cx, move |_, _| queue.file_count(id).unwrap() == 1)
+        .await;
+    fixture.drive(cx, |window, cx| window.press(QUIT_KEYS, cx));
+    fixture.drive(cx, |window, cx| window.click(CONFIRM, cx));
+    fixture.drive(cx, |window, cx| window.click(QUIT_NOW, cx));
+    gate.open();
+    let closing = Rc::clone(&fixture.closing);
+    fixture.wait_for(cx, move |_, _| closing.has_quit.get()).await;
+    let files = fixture.tree.files();
+    assert!(files.iter().all(|file| !file.starts_with("to/")), "{files:?}");
+    assert!(fixture.tree.exists("from/one.txt"));
 }

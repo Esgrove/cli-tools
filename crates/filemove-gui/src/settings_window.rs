@@ -5,7 +5,7 @@
 use std::num::NonZeroUsize;
 
 use cli_tools_common::{PhysicalDrive, normalize_drive_name};
-use cli_tools_filemove::config::FilemoveConfig;
+use cli_tools_filemove::config::{CloseButton, FilemoveConfig};
 use cli_tools_filemove::drives::{DriveLimits, LimitOverrides};
 use cli_tools_filemove::{ConflictPolicy, DriveType, TypeOrigin, VerifyMode};
 use gpui_kit::component::button::Button;
@@ -19,7 +19,8 @@ use gpui_kit::{
 };
 
 use crate::control_ids::{
-    DEFAULT_DRIVE_TYPE, DRIVE_TYPE, EXISTING_FILES, MAX_JOBS, NEVER_ASK, STREAMS, VERIFICATION, limit_control,
+    CLOSE_BUTTON, DEFAULT_DRIVE_TYPE, DRIVE_TYPE, EXISTING_FILES, MAX_JOBS, NEVER_ASK, STREAMS, VERIFICATION,
+    limit_control,
 };
 use crate::settings_store::SettingsStore;
 use crate::theme::{color, follow_system, palette};
@@ -53,6 +54,12 @@ const CONFLICT_POLICIES: [(ConflictPolicy, &str); 5] = [
     (ConflictPolicy::Rename, "Keep both"),
     (ConflictPolicy::Older, "Replace if older"),
     (ConflictPolicy::Overwrite, "Replace"),
+];
+
+/// What the close button can do, with the names.
+const CLOSE_BUTTONS: [(CloseButton, &str); 2] = [
+    (CloseButton::Minimize, "Minimize the window"),
+    (CloseButton::Quit, "Quit"),
 ];
 
 /// The drive types with their names.
@@ -197,6 +204,23 @@ impl SettingsView {
             }))
     }
 
+    /// How the window behaves.
+    fn render_window(config: &FilemoveConfig, cx: &Context<Self>) -> Div {
+        section("Window", cx).child(row(
+            "Close button",
+            choice(
+                CLOSE_BUTTON,
+                &CLOSE_BUTTONS,
+                config.close_button,
+                cx,
+                |config, action| {
+                    config.close_button = action;
+                },
+            ),
+            cx,
+        ))
+    }
+
     /// How new transfers behave.
     fn render_transfers(config: &FilemoveConfig, cx: &Context<Self>) -> Div {
         section("New transfers", cx)
@@ -289,6 +313,7 @@ impl Render for SettingsView {
                     .map(|error| div().text_color(color(palette.danger)).child(error)),
             )
             .child(Self::render_transfers(&config, cx))
+            .child(Self::render_window(&config, cx))
             .child(self.render_drives(&config, cx))
             .child(Self::render_limits(&config, cx))
     }

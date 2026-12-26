@@ -5,13 +5,15 @@ use std::time::Instant;
 use anyhow::Result;
 use cli_tools_filemove::{JobCommand, JobId, JobQueue};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::{
-    AnyWindowHandle, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    Anchor, AnyWindowHandle, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
-use crate::control_ids::SETTINGS;
+use crate::closing::{OpenSettings, Quit, WindowActions};
+use crate::control_ids::{MAIN_MENU, SETTINGS};
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
 use crate::overall::OverallProgress;
@@ -26,7 +28,11 @@ pub const APP_TITLE: &str = "Filemove";
 /// The content of the main window.
 pub struct AppView {
     /// The queue that this process owns, which answers other processes while the window is open.
-    session: Session,
+    pub(crate) session: Session,
+    /// Minimizes and quits.
+    pub(crate) actions: WindowActions,
+    /// Whether the app quits after the files in flight.
+    pub(crate) is_finishing: bool,
     /// One row per job, in the order of the queue.
     pub(crate) rows: Vec<JobRow>,
     /// The open file list.
@@ -57,11 +63,13 @@ pub struct StartError {
 
 impl AppView {
     /// Create the content of the main window, which follows the queue from now on.
-    pub fn new(session: Session, window: &mut Window, cx: &Context<Self>) -> Self {
+    pub fn new(session: Session, actions: WindowActions, window: &mut Window, cx: &Context<Self>) -> Self {
         Self::follow_queue(session.queue.clone(), window, cx);
         Self::follow_show_requests(&session, window, cx);
         Self {
             session,
+            actions,
+            is_finishing: false,
             rows: Vec::new(),
             file_table: None,
             apply_to_all: false,
@@ -168,6 +176,19 @@ impl AppView {
                     .small()
                     .on_click(cx.listener(|view, _, _, cx| view.open_settings(cx))),
             )
+            .child(
+                Button::new(MAIN_MENU)
+                    .icon(IconName::Menu)
+                    .tooltip("Menu")
+                    .accessibility_label("Menu")
+                    .ghost()
+                    .small()
+                    .dropdown_menu_with_anchor(Anchor::BottomRight, |menu, _, _| {
+                        menu.menu("Settings", Box::new(OpenSettings))
+                            .separator()
+                            .menu("Quit", Box::new(Quit))
+                    }),
+            )
     }
 
     /// Bring the open file list up to date, and close it when its job is gone.
@@ -233,6 +254,9 @@ impl Render for AppView {
             .size_full()
             .bg(color(palette.background))
             .text_color(color(palette.foreground));
+        if self.is_finishing {
+            return content.child(self.render_finishing(cx));
+        }
         let list = div().id("job-list").flex_1().min_h_0().flex();
         let list = if self.rows.is_empty() {
             list.items_center()

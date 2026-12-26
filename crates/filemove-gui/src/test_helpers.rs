@@ -5,7 +5,7 @@
     reason = "the test contexts of GPUI stay on their foreground thread"
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 
 use crate::app::AppView;
+use crate::closing::{WindowActions, handle_closing};
 use crate::control_ids::SETTINGS;
 use crate::session::Session;
 use crate::theme;
@@ -45,6 +46,17 @@ pub struct Fixture {
     pub window: AnyWindowHandle,
     /// Its content.
     pub view: Entity<AppView>,
+    /// What closing the window did.
+    pub closing: Rc<ClosingLog>,
+}
+
+/// What a test sees instead of a minimized window and an app that ends.
+#[derive(Default)]
+pub struct ClosingLog {
+    /// Whether the window was minimized.
+    pub was_minimized: Cell<bool>,
+    /// Whether the app ended.
+    pub has_quit: Cell<bool>,
 }
 
 impl Fixture {
@@ -58,10 +70,11 @@ impl Fixture {
         Self::behind_gate(FilemoveConfig::default(), cx)
     }
 
-    /// Open the window for a queue with a gate that runs one job at a time.
+    /// Open the window for a queue with a gate that transfers one file at a time.
     pub fn with_one_job_at_a_time(cx: &TestAppContext) -> (Self, Arc<Gate>) {
         let config = FilemoveConfig {
             max_jobs: NonZeroUsize::new(1),
+            threads: NonZeroUsize::new(1),
             ..FilemoveConfig::default()
         };
         Self::behind_gate(config, cx)
@@ -87,13 +100,21 @@ impl Fixture {
         // The queue works on real threads, which the test clock does not know.
         cx.executor().allow_parking();
         let tree = TempTree::new();
+        let closing = Rc::new(ClosingLog::default());
+        let (minimized, quit) = (Rc::clone(&closing), Rc::clone(&closing));
+        let actions = WindowActions {
+            minimize: Box::new(move |_| minimized.was_minimized.set(true)),
+            quit: Box::new(move |_| quit.has_quit.set(true)),
+        };
         let session = Session::for_test(queue.clone(), tree.join(CONFIG_FILE));
         let opened = Rc::new(RefCell::new(None));
         cx.update(|cx| {
             gpui_kit::init(cx);
             theme::install(cx);
             let opening = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| AppView::new(session, window, cx))
+                let view = cx.new(|cx| AppView::new(session, actions, window, cx));
+                handle_closing(&view, window, cx);
+                view
             });
             let opened = Rc::clone(&opened);
             cx.spawn(async move |_| *opened.borrow_mut() = Some(opening.await))
@@ -106,6 +127,7 @@ impl Fixture {
             queue,
             window,
             view,
+            closing,
         }
     }
 
@@ -124,7 +146,7 @@ impl Fixture {
             Operation::Copy,
             sources,
             &self.tree.join("to"),
-            FilemoveConfig::default().transfer_options(),
+            self.queue.config().transfer_options(),
         );
         self.queue.submit(job.unwrap()).unwrap()
     }
@@ -136,6 +158,15 @@ impl Fixture {
             .unwrap();
         cx.run_until_parked();
         result
+    }
+
+    /// Click the close button of the window.
+    pub fn close(&self, cx: &TestAppContext) {
+        assert!(
+            !VisualTestContext::from_window(self.window, cx).simulate_close(),
+            "the view decides"
+        );
+        cx.run_until_parked();
     }
 
     /// The title of the window.

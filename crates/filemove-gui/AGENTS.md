@@ -17,6 +17,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `conflict_panel.rs` - The question about a file whose target exists
 - `job_order.rs` - Moving waiting jobs by dragging, by the menu of a row, and by its keys
 - `speed_graph.rs` - The speed history and the progress line that are painted behind a row
+- `closing.rs` - The close button, quitting with its question, and finishing the last files
 - `settings_window.rs` - The window with the settings
 - `settings_store.rs` - Applying changed settings to the queue and saving them to the user config file
 - `window_state.rs` - The size and position of the main window between two starts

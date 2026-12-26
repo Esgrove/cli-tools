@@ -59,6 +59,15 @@ pub const ONLY_PROBLEMS: &str = "files-only-problems";
 /// Leaves a file out of a job, followed by its row.
 pub const REMOVE_FILE: &str = "file-remove";
 
+/// Opens the menu of the window.
+pub const MAIN_MENU: &str = "main-menu";
+
+/// Stops the last files and quits.
+pub const QUIT_NOW: &str = "quit-now";
+
+/// What the close button does.
+pub const CLOSE_BUTTON: &str = "settings-close-button";
+
 /// Opens the settings.
 pub const SETTINGS: &str = "settings";
 
