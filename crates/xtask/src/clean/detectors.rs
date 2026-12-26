@@ -310,7 +310,7 @@ fn walk_project_dir(
         }
         if inspection.has_cargo_dir
             && let Some(config_target) = detect_cargo_config_target_dir(directory)
-            && is_real_directory(&config_target)
+            && is_cargo_target_directory(&config_target)
             && !is_skipped_path(&config_target, context.normalized_skips)
         {
             output
@@ -518,8 +518,7 @@ fn detect_redirected_cargo_target(
     } else {
         detect_cargo_config_target_dir(project_root)?
     };
-    (is_real_directory(&resolved) && has_cargo_output_marker(&resolved))
-        .then(|| rust_target(project_root, &resolved, options))
+    is_cargo_target_directory(&resolved).then(|| rust_target(project_root, &resolved, options))
 }
 
 /// Read `build.target-dir` from `.cargo/config.toml` or `.cargo/config` inside `project_root`, if configured.
@@ -668,11 +667,12 @@ fn cmake_cache_path<'cache>(cache: &'cache str, key: &str) -> Option<&'cache Pat
         .map(Path::new)
 }
 
-/// Whether `directory` holds one of the files that Cargo writes to the top of every target directory.
-fn has_cargo_output_marker(directory: &Path) -> bool {
-    CARGO_OUTPUT_MARKERS
-        .iter()
-        .any(|marker| directory.join(marker).is_file())
+/// Whether `directory` is a real directory with one of the files that Cargo writes to every target directory.
+fn is_cargo_target_directory(directory: &Path) -> bool {
+    is_real_directory(directory)
+        && CARGO_OUTPUT_MARKERS
+            .iter()
+            .any(|marker| directory.join(marker).is_file())
 }
 
 /// Whether `path` exists on disk as a real directory rather than a symlink or file.
