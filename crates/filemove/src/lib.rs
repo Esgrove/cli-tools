@@ -11,6 +11,7 @@
 pub mod conflict;
 pub mod control;
 pub mod drives;
+pub mod index_sync;
 pub mod job;
 pub mod journal;
 pub mod observer;
@@ -24,6 +25,7 @@ pub mod transfer;
 pub use conflict::{Conflict, ConflictAnswer, ConflictFile, ConflictResolver, SkipConflicts};
 pub use control::{JobControl, StopMode};
 pub use drives::{DriveConfig, DriveInfo, DriveMap, DriveType, JobDrives, TypeOrigin};
+pub use index_sync::IndexSync;
 pub use job::{FileOutcome, FileResult, JobId, JobSource, JobState, Operation, TransferJob};
 pub use journal::{Journal, JournaledJob};
 pub use observer::{JobProgress, JobSnapshot, TransferEvent, TransferObserver};
