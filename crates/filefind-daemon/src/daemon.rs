@@ -966,9 +966,19 @@ impl Daemon {
                 drive_letter,
                 mft_reference: change.file_reference,
             };
-            if change.is_rename_new()
-                && let Some(old_path) = self.path_cache.get(&key).map(str::to_string)
-            {
+            // The cache holds the directories of MFT scans and journal records,
+            // so a directory that a walk indexed is found through its stored file reference.
+            let old_path = if change.is_rename_new() {
+                self.path_cache.get(&key).map(str::to_string).or_else(|| {
+                    let volume_id = self.get_volume_id_for_path(Path::new(&path))?;
+                    writes
+                        .get_path_by_mft_reference(volume_id, change.file_reference)
+                        .ok()?
+                })
+            } else {
+                None
+            };
+            if let Some(old_path) = old_path {
                 if writes.has_database()
                     && let Err(error) = writes.delete_files_under_path(&old_path)
                 {
@@ -2079,6 +2089,47 @@ mod tests {
         let database = daemon.database.as_ref().expect("database");
         assert_eq!(
             database.search_by_path("C:\\Docs\\Old\\child.txt", 1).expect("search"),
+            [] as [filefind_common::FileEntry; 0]
+        );
+    }
+
+    #[test]
+    fn test_usn_directory_moved_out_of_scope_removes_a_subtree_known_only_to_the_index() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["C:\\Docs".into()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().expect("open database");
+        let volume = IndexedVolume::new("USN-SCOPE".into(), "C:".into(), VolumeType::Ntfs);
+        let volume_id = database.upsert_volume(&volume).expect("insert volume");
+        for (name, path) in [("Old", "C:\\Docs\\Old"), ("child.txt", "C:\\Docs\\Old\\child.txt")] {
+            let mut entry = FileEntry::new(volume_id, name.into(), path.into(), name == "Old");
+            entry.mft_reference = (name == "Old").then_some(42);
+            database.insert_file(&entry).expect("insert entry");
+        }
+        daemon.database = Some(Arc::new(database));
+        let change = UsnChange {
+            usn: 1,
+            file_reference: 42,
+            parent_reference: 5,
+            name: "Old".into(),
+            reason: 0x0000_2000,
+            attributes: 0x10,
+            is_directory: true,
+        };
+
+        let mut writes = daemon.begin_changes();
+        assert!(daemon.handle_out_of_scope_change(&mut writes, 'C', &change, "C:\\Other\\Old".into()));
+        assert!(writes.finish());
+        assert_eq!(
+            daemon.path_cache.get(&DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference: 42,
+            }),
+            Some("C:\\Other\\Old")
+        );
+        let database = daemon.database.as_ref().expect("database");
+        assert_eq!(
+            database.get_all_files().expect("read the index"),
             [] as [filefind_common::FileEntry; 0]
         );
     }
