@@ -605,6 +605,7 @@ pub fn build_path_mappings(drive_letters: &[char], manual_mappings: &[PathMappin
 ///
 /// If the path starts with a known UNC prefix (from `mappings`),
 /// the UNC prefix is replaced with the corresponding drive letter prefix.
+/// A prefix only matches whole path components, and the longest matching prefix wins.
 ///
 /// For example, with mapping `"\\\\192.168.1.106\\home" → "X:"`:
 /// - `\\192.168.1.106\Home\Data\file.txt` → `X:\Data\file.txt`
@@ -627,9 +628,19 @@ pub fn build_path_mappings(drive_letters: &[char], manual_mappings: &[PathMappin
 /// ```
 #[must_use]
 pub fn resolve_unc_to_mapped_path<S: BuildHasher>(path: &str, mappings: &HashMap<String, String, S>) -> Option<String> {
-    mappings.iter().find_map(|(unc_prefix, drive_prefix)| {
-        strip_prefix_ignore_case(path, unc_prefix).map(|remainder| format!("{drive_prefix}{remainder}"))
-    })
+    mappings
+        .iter()
+        .filter_map(|(unc_prefix, drive_prefix)| {
+            let unc_prefix = unc_prefix.trim_end_matches(['\\', '/']);
+            let remainder = strip_prefix_ignore_case(path, unc_prefix)?;
+            (remainder.is_empty() || remainder.starts_with(['\\', '/'])).then_some((
+                unc_prefix.len(),
+                drive_prefix,
+                remainder,
+            ))
+        })
+        .max_by_key(|(prefix_length, _, _)| *prefix_length)
+        .map(|(_, drive_prefix, remainder)| format!("{drive_prefix}{remainder}"))
 }
 
 /// Strip a lowercase prefix from the start of `text`, comparing case-insensitively.
@@ -1060,7 +1071,37 @@ mod tests {
         mappings.insert(r"\\nas\ⱥ".to_string(), "X:".to_string());
 
         let result = resolve_unc_to_mapped_path(r"\\nas\ȺȺ.txt", &mappings);
-        assert_eq!(result, Some("X:Ⱥ.txt".to_string()));
+        assert_eq!(result, None);
+        let result = resolve_unc_to_mapped_path(r"\\nas\Ⱥ\Ⱥ.txt", &mappings);
+        assert_eq!(result, Some(r"X:\Ⱥ.txt".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_unc_to_mapped_path_matches_whole_components() {
+        for prefix in [r"\\nas\home", r"\\nas\home\"] {
+            let mappings = HashMap::from([(prefix.to_string(), "X:".to_string())]);
+
+            let result = resolve_unc_to_mapped_path(r"\\nas\homes\alice\movie.mkv", &mappings);
+            assert_eq!(result, None);
+            let result = resolve_unc_to_mapped_path(r"\\nas\home\alice\movie.mkv", &mappings);
+            assert_eq!(result, Some(r"X:\alice\movie.mkv".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_resolve_unc_to_mapped_path_uses_the_longest_share() {
+        // The iteration order of a map is random, so every new map is another chance to pick the wrong entry.
+        for _ in 0..50 {
+            let mappings = HashMap::from([
+                (r"\\nas\media".to_string(), "M:".to_string()),
+                (r"\\nas\media\tv".to_string(), "T:".to_string()),
+            ]);
+
+            let result = resolve_unc_to_mapped_path(r"\\nas\media\tv\show.mkv", &mappings);
+            assert_eq!(result, Some(r"T:\show.mkv".to_string()));
+            let result = resolve_unc_to_mapped_path(r"\\nas\media\film.mkv", &mappings);
+            assert_eq!(result, Some(r"M:\film.mkv".to_string()));
+        }
     }
 
     #[test]
