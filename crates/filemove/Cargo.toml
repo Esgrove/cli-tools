@@ -22,7 +22,13 @@ walkdir = { workspace = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+criterion = { workspace = true }
 proptest = { workspace = true }
+tempfile = { workspace = true }
+
+[[bench]]
+name = "transfer"
+harness = false
 
 [lints]
 workspace = true

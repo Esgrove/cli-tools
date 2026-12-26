@@ -783,8 +783,10 @@ dependencies = [
  "blake3",
  "cli-tools-common",
  "cli-tools-db",
+ "criterion",
  "proptest",
  "serde",
+ "tempfile",
  "walkdir 3.1.1",
 ]
 

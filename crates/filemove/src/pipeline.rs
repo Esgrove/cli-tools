@@ -1,0 +1,1067 @@
+//! Running one job on worker threads.
+//!
+//! The calling thread plans the job and creates directories while the workers already transfer files.
+//! Small files go to a pool, since opening and closing them takes most of their time.
+//! Large files go one at a time through a thread of their own that keeps both drives busy,
+//! and a second thread verifies one of them while the next is copied.
+//! Files are taken in batches, so locking and journaling them costs one database write for many files.
+
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex, PoisonError, RwLock};
+use std::thread;
+use std::time::Duration;
+
+use cli_tools_common::{OverwritePolicy, PathChange, available_disk_space};
+
+use crate::conflict::{ConflictGate, ConflictResolver};
+use crate::control::{JobControl, StopMode};
+use crate::job::{FileOutcome, FileResult, JobState, Operation, TransferJob};
+use crate::observer::{FileNumber, JobProgress, TransferEvent, TransferObserver};
+use crate::planner::{PlanItem, PlannedDirectory, PlannedFile, Planner};
+use crate::retry::RetryPolicy;
+use crate::transfer::{
+    DEFAULT_LARGE_FILE_SIZE, FileProgress, JobLocks, LockedBatch, StagedFile, StartedFile, TransferBackend,
+    TransferContext, TransferredFile, finish_file, start_file,
+};
+
+/// Default number of threads for small files.
+pub const DEFAULT_THREADS: NonZeroUsize = NonZeroUsize::new(4).expect("not zero");
+
+/// Most small files that one worker takes at once.
+const MAX_BATCH_SIZE: usize = 64;
+
+/// How the threads of a job share its drives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSettings {
+    /// Number of threads for small files.
+    pub threads: NonZeroUsize,
+    /// Files of at least this size are copied one at a time with overlapping reads and writes.
+    pub large_file_size: u64,
+    /// Verify a large file while the next one is copied, which only helps a drive that does not have to seek.
+    pub overlap_verification: bool,
+    /// Do not transfer small files while a large one is copied, for drives that have to seek.
+    pub separate_large_files: bool,
+    /// How transient errors are repeated.
+    pub retry: RetryPolicy,
+}
+
+/// Everything a job needs besides its description.
+#[derive(Clone, Copy)]
+pub struct JobEnvironment<'a> {
+    /// Pause, stop, and the current options.
+    pub control: &'a JobControl,
+    /// Counters of the job.
+    pub progress: &'a JobProgress,
+    /// Receives the steps.
+    pub observer: &'a dyn TransferObserver,
+    /// Answers conflicts.
+    pub resolver: &'a dyn ConflictResolver,
+    /// The file operations.
+    pub backend: &'a dyn TransferBackend,
+    /// Keeps other tools away from the files.
+    pub locks: &'a JobLocks,
+    /// Stores the state of the files, so the job continues after a crash.
+    pub recorder: Option<&'a dyn FileRecorder>,
+    /// How the threads share the drives.
+    pub settings: &'a RunSettings,
+    /// What an earlier run of the job already did, or `None` when this is the first one.
+    pub earlier: Option<&'a HashSet<PathBuf>>,
+}
+
+/// The end of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSummary {
+    /// `Finished`, `Cancelled`, `Failed`, or `Waiting` when the job was drained with files left.
+    pub state: JobState,
+    /// The files that failed or were skipped.
+    pub problems: Vec<FileResult>,
+    /// Number of planned files that were not handled.
+    pub files_left: u64,
+    /// Why the whole job failed.
+    pub error: Option<String>,
+}
+
+/// Stores the state of the files of a job.
+///
+/// Both methods handle their own errors, since losing the record of a file does not harm the file.
+pub trait FileRecorder: Send + Sync {
+    /// The files are about to be transferred.
+    fn starting(&self, files: &[&PlannedFile]);
+
+    /// The files need nothing more.
+    fn finished(&self, results: &[FileResult]);
+}
+
+/// The state that the threads of one run share.
+struct Run<'a> {
+    /// The job.
+    job: &'a TransferJob,
+    /// What it needs.
+    environment: JobEnvironment<'a>,
+    /// What the files share.
+    context: TransferContext<'a>,
+    /// Small files that no worker took yet.
+    small_files: WorkQueue,
+    /// Large files that were not started yet.
+    large_files: WorkQueue,
+    /// Keeps small and large files apart when the settings ask for it.
+    turns: RwLock<()>,
+    /// The files that failed or were skipped.
+    problems: Mutex<Vec<FileResult>>,
+    /// Why the whole job failed.
+    fatal: Mutex<Option<String>>,
+}
+
+/// A planned file with its number.
+struct NumberedFile {
+    /// Position in the plan.
+    number: FileNumber,
+    /// The file.
+    file: PlannedFile,
+}
+
+/// Files that wait for a worker.
+#[derive(Default)]
+struct WorkQueue {
+    /// The files, and whether more can come.
+    state: Mutex<WorkState>,
+    /// Wakes a worker when there is a file or no more can come.
+    changed: Condvar,
+}
+
+/// Contents of a [`WorkQueue`].
+#[derive(Default)]
+struct WorkState {
+    /// Files in the order they were planned.
+    files: VecDeque<NumberedFile>,
+    /// Whether no more files are added.
+    is_closed: bool,
+}
+
+/// A large file that waits for its verification, with the locks that protect it.
+struct UnverifiedFile {
+    /// Position in the plan.
+    number: FileNumber,
+    /// The complete copy.
+    staged: Box<StagedFile>,
+    /// Bytes of the file that were counted.
+    reported: u64,
+    /// Released when the file is done.
+    locks: LockedBatch,
+}
+
+/// Reports the progress of one file.
+struct RunningFile<'a> {
+    /// The observer and the counters.
+    environment: JobEnvironment<'a>,
+    /// Position in the plan.
+    number: FileNumber,
+    /// Bytes that were counted.
+    reported: AtomicU64,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            threads: DEFAULT_THREADS,
+            large_file_size: DEFAULT_LARGE_FILE_SIZE,
+            overlap_verification: true,
+            separate_large_files: false,
+            retry: RetryPolicy::default(),
+        }
+    }
+}
+
+impl Run<'_> {
+    /// Walk the sources, hand out their files, and return the source directories that a move leaves empty.
+    fn plan(&self, planner: &mut Planner<'_>) -> Vec<PathBuf> {
+        let mut emptied = Vec::new();
+        let mut next_number = 0;
+        while self.may_start() {
+            let Some(item) = planner.next() else {
+                self.finish_plan();
+                break;
+            };
+            match item {
+                PlanItem::RenameDirectory(directory) => {
+                    if self.rename_directory(&directory) {
+                        next_number += 1;
+                    } else {
+                        planner.expand(directory);
+                    }
+                }
+                PlanItem::CreateDirectory(directory) => {
+                    match fs::create_dir_all(&directory.target) {
+                        Ok(()) if self.job.operation == Operation::Move => emptied.push(directory.source),
+                        Ok(()) => {}
+                        // The files of the directory fail by themselves, but an empty one leaves no other trace.
+                        Err(error) => {
+                            let outcome = FileOutcome::Failed(error.to_string());
+                            self.record_unplanned(next_number, directory.source, directory.target, outcome);
+                            next_number += 1;
+                        }
+                    }
+                }
+                PlanItem::File(file) => {
+                    self.hand_out(NumberedFile {
+                        number: next_number,
+                        file,
+                    });
+                    next_number += 1;
+                }
+                PlanItem::Unplanned(result) => {
+                    self.record_unplanned(next_number, result.source, result.target, result.outcome);
+                    next_number += 1;
+                }
+            }
+        }
+        self.small_files.close();
+        self.large_files.close();
+        emptied
+    }
+
+    /// Transfer small files until none are left.
+    fn work_on_small_files(&self) {
+        loop {
+            let batch = self.small_files.take_batch(self.environment.settings.threads.get());
+            if batch.is_empty() || !self.may_start() {
+                return;
+            }
+            let files: Vec<&PlannedFile> = batch.iter().map(|numbered| &numbered.file).collect();
+            let Some(locks) = self.lock(&batch) else {
+                continue;
+            };
+            if let Some(recorder) = self.environment.recorder {
+                recorder.starting(&files);
+            }
+            let mut results = Vec::with_capacity(batch.len());
+            for (numbered, refused) in batch.iter().zip(&locks.refused) {
+                if !self.may_start() {
+                    break;
+                }
+                let _turn = self
+                    .environment
+                    .settings
+                    .separate_large_files
+                    .then(|| self.turns.read().unwrap_or_else(PoisonError::into_inner));
+                results.extend(self.transfer_small_file(numbered, refused.as_ref()));
+            }
+            if let Some(recorder) = self.environment.recorder {
+                recorder.finished(&results);
+            }
+        }
+    }
+
+    /// Transfer one small file from start to end, and return its result unless it was stopped.
+    fn transfer_small_file(&self, numbered: &NumberedFile, refused: Option<&String>) -> Option<FileResult> {
+        let running = RunningFile::start(self.environment, numbered);
+        if let Some(reason) = refused {
+            let outcome = FileOutcome::Skipped(reason.clone());
+            return Some(self.finish(&running, TransferredFile::untouched(&numbered.file, outcome)));
+        }
+        let done = match start_file(&numbered.file, &self.context, &running) {
+            StartedFile::Done(done) => Some(done),
+            StartedFile::Staged(staged) => finish_file(*staged, &self.context, &running),
+            StartedFile::Stopped => None,
+        };
+        if done.is_none() {
+            running.stop();
+        }
+        done.map(|done| self.finish(&running, done))
+    }
+
+    /// Copy large files one after the other, and pass them on to be verified.
+    fn work_on_large_files(&self, verify: SyncSender<UnverifiedFile>) {
+        // Without overlap the files are verified here, and the other thread has nothing to do.
+        let verify = self.environment.settings.overlap_verification.then_some(verify);
+        while let Some(numbered) = self.large_files.take_one() {
+            if !self.may_start() {
+                return;
+            }
+            let batch = std::slice::from_ref(&numbered);
+            let Some(locks) = self.lock(batch) else {
+                continue;
+            };
+            if let Some(recorder) = self.environment.recorder {
+                recorder.starting(&[&numbered.file]);
+            }
+            let _turn = self
+                .environment
+                .settings
+                .separate_large_files
+                .then(|| self.turns.write().unwrap_or_else(PoisonError::into_inner));
+            let running = RunningFile::start(self.environment, &numbered);
+            let started = if let Some(Some(reason)) = locks.refused.first() {
+                let outcome = FileOutcome::Skipped(reason.clone());
+                StartedFile::Done(TransferredFile::untouched(&numbered.file, outcome))
+            } else {
+                start_file(&numbered.file, &self.context, &running)
+            };
+            match started {
+                StartedFile::Done(done) => self.finish_and_record(&running, done),
+                StartedFile::Stopped => running.stop(),
+                StartedFile::Staged(staged) => {
+                    let unverified = UnverifiedFile {
+                        number: numbered.number,
+                        staged,
+                        reported: running.reported.into_inner(),
+                        locks,
+                    };
+                    match &verify {
+                        // The receiver only ends after this sender, so the file always arrives.
+                        Some(verify) => drop(verify.send(unverified)),
+                        None => self.verify_large_file(unverified),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verify and publish large files as they arrive.
+    #[expect(clippy::needless_pass_by_value, reason = "the thread owns its end of the channel")]
+    fn verify_large_files(&self, unverified: Receiver<UnverifiedFile>) {
+        for file in &unverified {
+            self.verify_large_file(file);
+        }
+    }
+
+    /// Verify and publish one large file.
+    fn verify_large_file(&self, unverified: UnverifiedFile) {
+        let UnverifiedFile {
+            number,
+            staged,
+            reported,
+            locks,
+        } = unverified;
+        let running = RunningFile {
+            environment: self.environment,
+            number,
+            reported: AtomicU64::new(reported),
+        };
+        match finish_file(*staged, &self.context, &running) {
+            Some(done) => self.finish_and_record(&running, done),
+            None => running.stop(),
+        }
+        drop(locks);
+    }
+
+    /// Report a file that needs nothing more, and store it.
+    fn finish_and_record(&self, running: &RunningFile<'_>, done: TransferredFile) {
+        let result = self.finish(running, done);
+        if let Some(recorder) = self.environment.recorder {
+            recorder.finished(&[result]);
+        }
+    }
+
+    /// Report a file that needs nothing more.
+    fn finish(&self, running: &RunningFile<'_>, done: TransferredFile) -> FileResult {
+        let TransferredFile {
+            result,
+            change,
+            is_drive_full,
+        } = done;
+        if is_drive_full {
+            self.fail("The target drive is full".to_string());
+        }
+        self.report(running.number, &result, running.reported.load(Ordering::Relaxed));
+        if let Some(change) = &change {
+            self.environment.observer.on_event(TransferEvent::Changed(change));
+        }
+        result
+    }
+
+    /// Count and announce the result of a file.
+    fn report(&self, number: FileNumber, result: &FileResult, reported: u64) {
+        self.environment.progress.finish_file(result, reported);
+        self.environment
+            .observer
+            .on_event(TransferEvent::FileFinished { file: number, result });
+        if matches!(result.outcome, FileOutcome::Failed(_) | FileOutcome::Skipped(_)) {
+            self.problems
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(result.clone());
+        }
+    }
+
+    /// Report a source that is not transferred.
+    fn record_unplanned(&self, number: FileNumber, source: PathBuf, target: PathBuf, outcome: FileOutcome) {
+        self.environment.progress.plan_file(0);
+        let result = FileResult {
+            source,
+            target,
+            size: 0,
+            outcome,
+        };
+        self.report(number, &result, 0);
+    }
+
+    /// Pass a planned file to its workers, unless an earlier run finished it.
+    fn hand_out(&self, numbered: NumberedFile) {
+        let file = &numbered.file;
+        self.environment.progress.plan_file(file.size);
+        if self
+            .environment
+            .earlier
+            .is_some_and(|finished| finished.contains(&file.source))
+        {
+            let result = TransferredFile::untouched(file, FileOutcome::Copied { verified: false }).result;
+            self.report(numbered.number, &result, 0);
+        } else if file.size >= self.environment.settings.large_file_size && !file.can_rename {
+            self.large_files.push(numbered);
+        } else {
+            self.small_files.push(numbered);
+        }
+    }
+
+    /// Move a whole directory with one rename, and return whether that worked.
+    fn rename_directory(&self, directory: &PlannedDirectory) -> bool {
+        let PlannedDirectory { source, target } = directory;
+        let is_in_use = self.environment.locks.is_any_locked_below(source).unwrap_or(true);
+        if is_in_use {
+            return false;
+        }
+        let renamed = target.parent().is_none_or(|parent| fs::create_dir_all(parent).is_ok())
+            && self
+                .environment
+                .backend
+                .rename(source, target, OverwritePolicy::Error)
+                .is_ok();
+        if renamed {
+            self.environment.progress.plan_file(0);
+            let result = FileResult {
+                source: source.clone(),
+                target: target.clone(),
+                size: 0,
+                outcome: FileOutcome::Renamed,
+            };
+            self.environment.progress.finish_file(&result, 0);
+            self.environment
+                .observer
+                .on_event(TransferEvent::DirectoryMoved { source, target });
+            let change = PathChange::moved_directory(source, target);
+            self.environment.observer.on_event(TransferEvent::Changed(&change));
+        }
+        renamed
+    }
+
+    /// Announce the final totals, and warn when the target drive has too little space for the rest.
+    fn finish_plan(&self) {
+        let progress = self.environment.progress;
+        progress.finish_planning();
+        let snapshot = progress.snapshot();
+        self.environment.observer.on_event(TransferEvent::Planned {
+            files: snapshot.files_total,
+            bytes: snapshot.bytes_total,
+        });
+        // Files that are renamed or replaced need less, so this is a warning and not a reason to stop.
+        let needed = snapshot.bytes_total.saturating_sub(snapshot.bytes_done);
+        let is_renaming = crate::planner::is_rename_only(self.job);
+        if let Some(available) = available_disk_space(&self.job.target)
+            && needed > available
+            && !is_renaming
+        {
+            self.environment
+                .observer
+                .on_event(TransferEvent::LowSpace { needed, available });
+        }
+    }
+
+    /// Lock a batch of files, or fail all of them when the lock database does not work.
+    fn lock(&self, batch: &[NumberedFile]) -> Option<LockedBatch> {
+        let files: Vec<PlannedFile> = batch.iter().map(|numbered| numbered.file.clone()).collect();
+        match self.environment.locks.acquire(self.job.operation, &files) {
+            Ok(locks) => Some(locks),
+            Err(error) => {
+                for numbered in batch {
+                    let outcome = FileOutcome::Failed(format!("The file could not be locked: {error:#}"));
+                    let done = TransferredFile::untouched(&numbered.file, outcome);
+                    self.report(numbered.number, &done.result, 0);
+                }
+                None
+            }
+        }
+    }
+
+    /// Remove the source directories that a move left empty, the deepest first.
+    fn remove_emptied(&self, directories: &[PathBuf]) {
+        for directory in directories.iter().rev() {
+            // A directory that still holds a file that failed or was skipped stays.
+            if fs::remove_dir(directory).is_ok() {
+                let change = PathChange::removed_directory(directory);
+                self.environment.observer.on_event(TransferEvent::Changed(&change));
+            }
+        }
+    }
+
+    /// Wait while the job is paused, and return whether another file may start.
+    fn may_start(&self) -> bool {
+        self.environment.control.may_start() && self.fatal.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+    }
+
+    /// Stop the job, since no other file can succeed either.
+    fn fail(&self, reason: String) {
+        self.fatal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(reason);
+    }
+}
+
+impl WorkQueue {
+    /// Add a file.
+    fn push(&self, file: NumberedFile) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .files
+            .push_back(file);
+        self.changed.notify_one();
+    }
+
+    /// Let the workers end once the queue is empty.
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).is_closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Wait for files and take a fair share for one of `workers`, or nothing when no more can come.
+    fn take_batch(&self, workers: usize) -> Vec<NumberedFile> {
+        let mut state = self
+            .changed
+            .wait_while(self.state.lock().unwrap_or_else(PoisonError::into_inner), |state| {
+                state.files.is_empty() && !state.is_closed
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        // Taking only a part of the rest keeps every worker busy until the end.
+        let share = state.files.len().div_ceil(workers * 2).min(MAX_BATCH_SIZE);
+        state.files.drain(..share).collect()
+    }
+
+    /// Wait for one file, or nothing when no more can come.
+    fn take_one(&self) -> Option<NumberedFile> {
+        self.changed
+            .wait_while(self.state.lock().unwrap_or_else(PoisonError::into_inner), |state| {
+                state.files.is_empty() && !state.is_closed
+            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .files
+            .pop_front()
+    }
+}
+
+impl<'a> RunningFile<'a> {
+    /// Report that a file starts.
+    fn start(environment: JobEnvironment<'a>, numbered: &NumberedFile) -> Self {
+        let file = &numbered.file;
+        environment.progress.start_file(&file.source);
+        environment.observer.on_event(TransferEvent::FileStarted {
+            file: numbered.number,
+            source: &file.source,
+            target: &file.target,
+            size: file.size,
+        });
+        Self {
+            environment,
+            number: numbered.number,
+            reported: AtomicU64::new(0),
+        }
+    }
+
+    /// Take back the counted bytes of a file that was stopped.
+    fn stop(&self) {
+        self.environment
+            .progress
+            .take_back(self.reported.swap(0, Ordering::Relaxed));
+        self.environment
+            .observer
+            .on_event(TransferEvent::FileStopped(self.number));
+    }
+}
+
+impl FileProgress for RunningFile<'_> {
+    fn advance(&self, bytes: u64) {
+        self.reported.fetch_add(bytes, Ordering::Relaxed);
+        self.environment.progress.advance(bytes);
+        self.environment.observer.on_progress(self.number, bytes);
+    }
+
+    fn restart(&self) {
+        let reported = self.reported.swap(0, Ordering::Relaxed);
+        if reported > 0 {
+            self.environment.progress.take_back(reported);
+            self.environment
+                .observer
+                .on_event(TransferEvent::FileRestarted(self.number));
+        }
+    }
+
+    fn verifying(&self) {
+        self.environment.progress.start_verifying();
+        self.environment
+            .observer
+            .on_event(TransferEvent::FileVerifying(self.number));
+    }
+
+    fn retrying(&self, error: &io::Error, delay: Duration) {
+        self.environment.observer.on_event(TransferEvent::FileRetrying {
+            file: self.number,
+            error,
+            delay,
+        });
+    }
+}
+
+/// Transfer the files of a job, and return when all of them are handled or the job was stopped.
+pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary {
+    let mut planner = Planner::new(job);
+    let reservations = planner.reservations();
+    let conflicts = ConflictGate::new(environment.resolver);
+    let run = Run {
+        job,
+        environment,
+        context: TransferContext {
+            operation: job.operation,
+            control: environment.control,
+            conflicts: &conflicts,
+            reservations: &reservations,
+            backend: environment.backend,
+            retry: &environment.settings.retry,
+            resumed: environment.earlier.is_some(),
+        },
+        small_files: WorkQueue::default(),
+        large_files: WorkQueue::default(),
+        turns: RwLock::new(()),
+        problems: Mutex::default(),
+        fatal: Mutex::default(),
+    };
+
+    let emptied = thread::scope(|scope| {
+        let (verify, unverified) = sync_channel(1);
+        for _ in 0..environment.settings.threads.get() {
+            scope.spawn(|| run.work_on_small_files());
+        }
+        scope.spawn(|| run.work_on_large_files(verify));
+        scope.spawn(|| run.verify_large_files(unverified));
+        run.plan(&mut planner)
+    });
+    run.remove_emptied(&emptied);
+
+    let snapshot = environment.progress.snapshot();
+    let files_left = snapshot.files_total.saturating_sub(snapshot.files_done);
+    let error = run.fatal.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let is_complete = files_left == 0 && snapshot.is_planned;
+    let state = match environment.control.stop_mode() {
+        _ if error.is_some() => JobState::Failed,
+        Some(StopMode::Cancel) if !is_complete => JobState::Cancelled,
+        Some(StopMode::Drain) if !is_complete => JobState::Waiting,
+        _ => JobState::Finished,
+    };
+    JobSummary {
+        state,
+        problems: run.problems.into_inner().unwrap_or_else(PoisonError::into_inner),
+        files_left,
+        error,
+    }
+}
+
+#[cfg(test)]
+mod test_run_job {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use cli_tools_common::file_handling::{ChunkObserver, CopyOptions, CopyProgress, StagedCopy};
+    use cli_tools_common::test_support::TempTree;
+    use cli_tools_common::{RegularFileIdentity, RenameOutcome};
+
+    use super::*;
+    use crate::conflict::SkipConflicts;
+    use crate::options::{ConflictPolicy, TransferOptions};
+    use crate::transfer::SystemBackend;
+
+    /// Called with the path of every file that is about to be copied.
+    type CopyHook = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+
+    /// The real file operations on two volumes, with a hook before every copy.
+    struct HookedBackend {
+        before_copy: CopyHook,
+    }
+
+    /// Keeps the events as text.
+    #[derive(Default)]
+    struct Recorder {
+        changes: Mutex<Vec<PathChange>>,
+        bytes: AtomicU64,
+        planned: Mutex<Option<(u64, u64)>>,
+        started: Mutex<Vec<PathBuf>>,
+        finished: Mutex<Vec<FileResult>>,
+    }
+
+    /// Everything a test run needs, with a backend that never renames.
+    struct Setup {
+        control: JobControl,
+        progress: JobProgress,
+        recorder: Recorder,
+        backend: HookedBackend,
+        settings: RunSettings,
+        earlier: Option<HashSet<PathBuf>>,
+    }
+
+    impl TransferBackend for HookedBackend {
+        fn rename(&self, _: &Path, _: &Path, _: OverwritePolicy) -> io::Result<RenameOutcome> {
+            Err(io::ErrorKind::CrossesDevices.into())
+        }
+
+        fn stage(
+            &self,
+            source: &Path,
+            target: &Path,
+            options: CopyOptions,
+            observe: Option<ChunkObserver<'_>>,
+            progress: CopyProgress<'_>,
+        ) -> io::Result<StagedCopy> {
+            (self.before_copy)(source)?;
+            SystemBackend::default().stage(source, target, options, observe, progress)
+        }
+
+        fn read_back(&self, path: &Path, observe: &mut dyn FnMut(&[u8]) -> bool) -> io::Result<u64> {
+            SystemBackend::default().read_back(path, observe)
+        }
+
+        fn remove_source(&self, source: &Path, identity: Option<RegularFileIdentity>) -> io::Result<()> {
+            SystemBackend::default().remove_source(source, identity)
+        }
+    }
+
+    impl TransferObserver for Recorder {
+        fn on_event(&self, event: TransferEvent<'_>) {
+            match event {
+                TransferEvent::Changed(change) => self.changes.lock().unwrap().push(change.clone()),
+                TransferEvent::Planned { files, bytes } => *self.planned.lock().unwrap() = Some((files, bytes)),
+                TransferEvent::FileStarted { source, .. } => self.started.lock().unwrap().push(source.to_path_buf()),
+                _ => {}
+            }
+        }
+
+        fn on_progress(&self, _: FileNumber, bytes: u64) {
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    impl FileRecorder for Recorder {
+        fn starting(&self, _: &[&PlannedFile]) {}
+
+        fn finished(&self, results: &[FileResult]) {
+            self.finished.lock().unwrap().extend_from_slice(results);
+        }
+    }
+
+    impl Setup {
+        fn new(before_copy: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static) -> Self {
+            Self {
+                control: JobControl::new(TransferOptions::default()),
+                progress: JobProgress::default(),
+                recorder: Recorder::default(),
+                backend: HookedBackend {
+                    before_copy: Box::new(before_copy),
+                },
+                settings: RunSettings {
+                    retry: RetryPolicy::never(),
+                    ..RunSettings::default()
+                },
+                earlier: None,
+            }
+        }
+
+        fn run_with(&self, job: &TransferJob, backend: &dyn TransferBackend) -> JobSummary {
+            run_job(
+                job,
+                JobEnvironment {
+                    control: &self.control,
+                    progress: &self.progress,
+                    observer: &self.recorder,
+                    resolver: &SkipConflicts,
+                    backend,
+                    locks: &JobLocks::new(None),
+                    recorder: Some(&self.recorder),
+                    settings: &self.settings,
+                    earlier: self.earlier.as_ref(),
+                },
+            )
+        }
+
+        fn run(&self, job: &TransferJob) -> JobSummary {
+            self.run_with(job, &self.backend)
+        }
+    }
+
+    /// A tree with 30 files in nested directories below `from`, and its files below `to`.
+    fn tree_with_files() -> (TempTree, Vec<String>) {
+        let tree = TempTree::new();
+        let mut targets = Vec::new();
+        for index in 0..30 {
+            let name = format!("{}/deep/{index:02}.bin", index % 3);
+            tree.file_with(&format!("from/{name}"), vec![1; index + 1]);
+            targets.push(format!("to/from/{name}"));
+        }
+        targets.sort();
+        (tree, targets)
+    }
+
+    fn job(tree: &TempTree, operation: Operation) -> TransferJob {
+        TransferJob::new(
+            operation,
+            [tree.join("from")],
+            &tree.join("to"),
+            TransferOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_copied_tree_is_complete_and_the_totals_add_up() {
+        let (tree, targets) = tree_with_files();
+        let setup = Setup::new(|_| Ok(()));
+
+        let summary = setup.run(&job(&tree, Operation::Copy));
+
+        assert_eq!(
+            summary,
+            JobSummary {
+                state: JobState::Finished,
+                problems: Vec::new(),
+                files_left: 0,
+                error: None,
+            }
+        );
+        let files = tree.files();
+        assert_eq!(files.len(), 60);
+        assert!(targets.iter().all(|target| files.contains(target)));
+        let bytes = (1..=30).sum();
+        let snapshot = setup.progress.snapshot();
+        assert_eq!((snapshot.files_total, snapshot.files_done), (30, 30));
+        assert_eq!(snapshot.files_verified, 30);
+        assert_eq!(
+            (snapshot.bytes_total, snapshot.bytes_done, snapshot.bytes_copied),
+            (bytes, bytes, bytes)
+        );
+        assert_eq!(setup.recorder.bytes.load(Ordering::Relaxed), bytes);
+        assert_eq!(*setup.recorder.planned.lock().unwrap(), Some((30, bytes)));
+        assert_eq!(setup.recorder.finished.lock().unwrap().len(), 30);
+        assert!(setup.recorder.changes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_move_by_copy_removes_the_emptied_directories_and_reports_every_change() {
+        let (tree, targets) = tree_with_files();
+        tree.dir("from/empty/inner");
+        let setup = Setup::new(|_| Ok(()));
+
+        let summary = setup.run(&job(&tree, Operation::Move));
+
+        assert_eq!(summary.state, JobState::Finished);
+        assert_eq!(tree.files(), targets);
+        assert!(!tree.exists("from"));
+        assert!(tree.exists("to/from/empty/inner"));
+        let changes = setup.recorder.changes.lock().unwrap();
+        let moved = changes
+            .iter()
+            .filter(|change| matches!(change, PathChange::Moved { .. }))
+            .count();
+        assert_eq!(moved, 30);
+        assert_eq!(changes.last(), Some(&PathChange::removed_directory(tree.join("from"))));
+    }
+
+    #[test]
+    fn a_directory_on_one_volume_moves_with_one_rename() {
+        let (tree, targets) = tree_with_files();
+        let setup = Setup::new(|_| Ok(()));
+
+        let summary = setup.run_with(&job(&tree, Operation::Move), &SystemBackend::default());
+
+        assert_eq!(summary.state, JobState::Finished);
+        assert_eq!(tree.files(), targets);
+        assert_eq!(
+            *setup.recorder.changes.lock().unwrap(),
+            [PathChange::moved_directory(tree.join("from"), tree.join("to/from"))]
+        );
+        let snapshot = setup.progress.snapshot();
+        assert_eq!((snapshot.files_total, snapshot.files_done), (1, 1));
+    }
+
+    #[test]
+    fn large_files_are_transferred_with_and_without_overlap() {
+        for (overlap_verification, separate_large_files) in [(true, false), (false, true)] {
+            let (tree, targets) = tree_with_files();
+            let mut setup = Setup::new(|_| Ok(()));
+            setup.settings.large_file_size = 10;
+            setup.settings.overlap_verification = overlap_verification;
+            setup.settings.separate_large_files = separate_large_files;
+
+            let summary = setup.run(&job(&tree, Operation::Move));
+
+            assert_eq!(summary.state, JobState::Finished);
+            assert_eq!(tree.files(), targets);
+            assert_eq!(setup.progress.snapshot().files_verified, 30);
+        }
+    }
+
+    #[test]
+    fn a_failed_file_does_not_stop_the_others_and_can_be_retried() {
+        let (tree, targets) = tree_with_files();
+        let setup = Setup::new(|path| {
+            if path.ends_with("07.bin") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+        let job = job(&tree, Operation::Move);
+
+        let summary = setup.run(&job);
+
+        assert_eq!(summary.state, JobState::Finished);
+        assert_eq!(summary.problems.len(), 1);
+        assert_eq!(setup.progress.snapshot().files_failed, 1);
+        assert!(tree.exists("from/1/deep/07.bin"));
+
+        let retry = job.retry_failed(&summary.problems).unwrap();
+        let second = Setup::new(|_| Ok(()));
+        assert_eq!(second.run(&retry).state, JobState::Finished);
+        assert_eq!(tree.files(), targets);
+    }
+
+    #[test]
+    fn a_full_drive_fails_the_job_and_leaves_the_rest() {
+        let (tree, _) = tree_with_files();
+        let mut setup = Setup::new(|_| Err(io::ErrorKind::StorageFull.into()));
+        setup.settings.threads = NonZeroUsize::MIN;
+
+        let summary = setup.run(&job(&tree, Operation::Move));
+
+        assert_eq!(summary.state, JobState::Failed);
+        assert_eq!(summary.error.as_deref(), Some("The target drive is full"));
+        assert_eq!(setup.recorder.started.lock().unwrap().len(), 1);
+        assert_eq!(tree.files().len(), 30);
+    }
+
+    #[test]
+    fn a_paused_job_holds_still_and_continues() {
+        let (tree, targets) = tree_with_files();
+        let setup = Setup::new(|_| Ok(()));
+        setup.control.pause();
+        let job = job(&tree, Operation::Move);
+        thread::scope(|scope| {
+            let running = scope.spawn(|| setup.run(&job));
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(setup.progress.snapshot().files_done, 0);
+            assert!(!tree.exists("to"));
+            setup.control.resume();
+            assert_eq!(running.join().unwrap().state, JobState::Finished);
+        });
+        assert_eq!(tree.files(), targets);
+    }
+
+    #[test]
+    fn stopping_keeps_every_file_in_exactly_one_place() {
+        for mode in [StopMode::Drain, StopMode::Cancel] {
+            let (tree, targets) = tree_with_files();
+            // The third copy waits until the job was asked to stop, so a file is in flight for certain.
+            let gate = Arc::new((AtomicU64::new(0), AtomicBool::new(false)));
+            let hook_gate = Arc::clone(&gate);
+            let mut setup = Setup::new(move |_| {
+                if hook_gate.0.fetch_add(1, Ordering::SeqCst) == 2 {
+                    while !hook_gate.1.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                }
+                Ok(())
+            });
+            setup.settings.threads = NonZeroUsize::MIN;
+            let job = job(&tree, Operation::Move);
+
+            let summary = thread::scope(|scope| {
+                let running = scope.spawn(|| setup.run(&job));
+                while gate.0.load(Ordering::SeqCst) < 3 {
+                    thread::yield_now();
+                }
+                match mode {
+                    StopMode::Drain => setup.control.drain(),
+                    StopMode::Cancel => setup.control.cancel(),
+                }
+                gate.1.store(true, Ordering::SeqCst);
+                running.join().unwrap()
+            });
+
+            let files = tree.files();
+            assert_eq!(files.len(), 30, "nothing is lost, doubled, or left over");
+            let moved = files.iter().filter(|file| targets.contains(file)).count();
+            let (expected_state, expected_moved) = match mode {
+                StopMode::Drain => (JobState::Waiting, 3),
+                StopMode::Cancel => (JobState::Cancelled, 2),
+            };
+            assert_eq!(summary.state, expected_state);
+            assert_eq!(moved, expected_moved);
+            assert_eq!(setup.recorder.finished.lock().unwrap().len(), expected_moved);
+            let snapshot = setup.progress.snapshot();
+            assert_eq!(snapshot.files_done, expected_moved as u64);
+            assert_eq!(summary.files_left, snapshot.files_total - snapshot.files_done);
+            // The bytes of a stopped file no longer count.
+            let done: u64 = setup
+                .recorder
+                .finished
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|file| file.size)
+                .sum();
+            assert_eq!(snapshot.bytes_done, done);
+        }
+    }
+
+    #[test]
+    fn files_of_an_earlier_run_are_not_copied_again() {
+        let (tree, _) = tree_with_files();
+        let mut setup = Setup::new(|_| Ok(()));
+        setup.earlier = Some(HashSet::from([
+            tree.join("from/0/deep/00.bin"),
+            tree.join("from/1/deep/01.bin"),
+        ]));
+
+        let summary = setup.run(&job(&tree, Operation::Copy));
+
+        assert_eq!(summary.state, JobState::Finished);
+        assert_eq!(setup.recorder.started.lock().unwrap().len(), 28);
+        assert_eq!(setup.progress.snapshot().files_done, 30);
+        assert!(!tree.exists("to/from/0/deep/00.bin"));
+    }
+
+    #[test]
+    fn sources_with_equal_names_are_all_kept() {
+        let tree = TempTree::new();
+        for index in 0..8 {
+            tree.file_with(&format!("{index}/clip.mkv"), index.to_string());
+        }
+        let options = TransferOptions {
+            conflict: ConflictPolicy::Overwrite,
+            ..TransferOptions::default()
+        };
+        let sources = (0..8).map(|index| tree.join(&format!("{index}/clip.mkv")));
+        let job = TransferJob::new(Operation::Move, sources, &tree.join("to"), options).unwrap();
+        let setup = Setup::new(|_| Ok(()));
+        setup.control.set_options(options);
+
+        setup.run(&job);
+
+        let mut contents: Vec<String> = tree.files().iter().map(|file| tree.read(file)).collect();
+        contents.sort();
+        assert_eq!(contents, ["0", "1", "2", "3", "4", "5", "6", "7"]);
+    }
+}

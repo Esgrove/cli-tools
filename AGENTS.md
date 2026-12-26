@@ -188,6 +188,7 @@ cargo bench --bench serato
 cargo bench --bench simd
 cargo bench --bench statement_rows
 cargo bench --bench subtitle_matching
+cargo bench --bench transfer
 
 # Run benchmarks matching a filter pattern.
 # Criterion arguments need --bench, since the library test harnesses reject them.
@@ -251,6 +252,9 @@ so that benchmarks can import them directly without duplicating code.
   and reading the sizes of 10 000 files on one thread and on the default size thread count
 - `crates/filefind-web/benches/analytics.rs` - Single-pass `MemoryIndex` analytics aggregation,
   directory rollup drilldown, and filtered paginated search on 100 000 generated entries
+- `crates/filemove/benches/transfer.rs` - Whole jobs of 5000 small files with 1 to 16 threads,
+  500 of them with a delay per file that models a network share,
+  and four 256 MiB files without verification, hashed, and hashed without overlap
 - `crates/media/benches/resolution.rs` - Resolution labeling and regex matching
 - `crates/rsorder/benches/rsorder.rs` - Checking every Rust source of this repository,
   and fixing a generated file with its items in reverse order

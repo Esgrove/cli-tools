@@ -19,7 +19,7 @@ use cli_tools_common::{
     OverwritePolicy, PathChange, RegularFileIdentity, RenameOutcome, TargetReservations, paths_refer_to_same_entry,
     safe_rename,
 };
-use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, LockInfo};
+use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, LockInfo, normalize_lock_path};
 
 use crate::conflict::{Conflict, ConflictDecision, ConflictFile, ConflictGate, free_numbered_path};
 use crate::control::JobControl;
@@ -268,6 +268,24 @@ impl JobLocks {
     /// Returns an error if the database cannot be opened.
     pub fn open_default() -> anyhow::Result<Self> {
         ActiveLockStore::open_default_optional(TOOL_NAME).map(Self::new)
+    }
+
+    /// Whether any tool holds a file inside `directory`.
+    ///
+    /// # Errors
+    /// Returns an error if the lock database fails.
+    pub fn is_any_locked_below(&self, directory: &Path) -> anyhow::Result<bool> {
+        let Some(store) = &self.store else {
+            return Ok(false);
+        };
+        let locks = store.list_live_locks()?;
+        if locks.is_empty() {
+            return Ok(false);
+        }
+        let directory = PathBuf::from(normalize_lock_path(directory));
+        Ok(locks
+            .iter()
+            .any(|lock| Path::new(&lock.canonical_path).starts_with(&directory)))
     }
 
     /// Lock the files that a batch changes: the targets, and the sources of a move.
@@ -1128,6 +1146,19 @@ mod test_job_locks {
             .unwrap()
             .refused;
         assert_eq!(refused, [Some("In use by filemove (move)".to_string())]);
+    }
+
+    #[test]
+    fn a_lock_inside_a_directory_is_found() {
+        let tree = TempTree::with_entries(&["show/season/one.mkv", "showcase/two.mkv"]);
+        let locks = JobLocks::new(Some(store(&tree, "filemove")));
+        assert!(!locks.is_any_locked_below(&tree.join("show")).unwrap());
+        let other = store(&tree, "vconvert");
+        let _guard = other
+            .try_acquire(&[tree.join("show/season/one.mkv")], "convert")
+            .unwrap();
+        assert!(locks.is_any_locked_below(&tree.join("show")).unwrap());
+        assert!(!locks.is_any_locked_below(&tree.join("showcase")).unwrap());
     }
 
     #[test]
