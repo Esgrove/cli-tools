@@ -8,6 +8,7 @@
 //! The [`Journal`] stores the queue, so jobs continue after a crash.
 //! Nothing here reads command line arguments or prints.
 
+pub mod config;
 pub mod conflict;
 pub mod control;
 pub mod drives;

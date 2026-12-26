@@ -12,21 +12,50 @@ readme = "README.md"
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "filemove"
+path = "src/bin/filemove/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# Dependencies of the filemove binary, left out by library users with `default-features = false`.
+cli = [
+    "cli-tools-common/completion",
+    "dep:clap",
+    "dep:clap_complete",
+    "dep:cli-tools-version",
+    "dep:colored",
+    "dep:ctrlc",
+    "dep:indicatif",
+]
+
 [dependencies]
 anyhow = { workspace = true }
 blake3 = { workspace = true }
-cli-tools-common = { workspace = true, features = ["transfer"] }
+cli-tools-common = { workspace = true, features = ["config", "transfer"] }
 cli-tools-db = { workspace = true }
 postcard = { workspace = true }
 redb = { workspace = true }
 serde = { workspace = true }
 walkdir = { workspace = true }
 
+clap = { workspace = true, optional = true }
+clap_complete = { workspace = true, optional = true }
+cli-tools-version = { workspace = true, optional = true }
+colored = { workspace = true, optional = true }
+ctrlc = { workspace = true, optional = true }
+indicatif = { workspace = true, optional = true }
+
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
+
+[[test]]
+name = "filemove_cli_tests"
+required-features = ["cli"]
 
 [[bench]]
 name = "transfer"

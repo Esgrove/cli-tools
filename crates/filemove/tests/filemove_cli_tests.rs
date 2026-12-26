@@ -1,0 +1,229 @@
+//! End to end tests of the `filemove` binary on temporary trees, without the user's config, databases, or index.
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use cli_tools_common::test_support::TempTree;
+use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+
+/// A tree with files to transfer, and a home for the state of the tool.
+struct Sandbox {
+    tree: TempTree,
+}
+
+impl Sandbox {
+    /// Create the sandbox with files in nested directories.
+    fn new() -> Self {
+        let tree = TempTree::new();
+        for name in [
+            "show/season/one.mkv",
+            "show/season/two.mkv",
+            "show/info.txt",
+            "clip.mkv",
+        ] {
+            tree.file_with(&format!("files/from/{name}"), name);
+        }
+        tree.dir("files/from/show/empty");
+        tree.dir("home");
+        Self { tree }
+    }
+
+    /// Path below the directory with the files.
+    fn path(&self, relative: &str) -> PathBuf {
+        self.tree.join("files").join(relative)
+    }
+
+    /// Path of the lock database.
+    fn database(&self) -> PathBuf {
+        self.tree.join("home/cli-tools.redb")
+    }
+
+    /// The files below the directory with the files.
+    fn files(&self) -> Vec<String> {
+        self.tree
+            .files()
+            .into_iter()
+            .filter_map(|file| file.strip_prefix("files/").map(str::to_string))
+            .collect()
+    }
+
+    /// Build a command that knows nothing of the user.
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_filemove"));
+        command
+            .args(arguments)
+            .current_dir(self.path(""))
+            .env("CLI_TOOLS_CONFIG", "")
+            .env("CLI_TOOLS_DB", self.database())
+            .env("FILEFIND_DB", self.tree.join("home/filefind.redb"))
+            .env("FILEFIND_CONFIG", self.tree.join("home/filefind.toml"))
+            .env("NO_COLOR", "1");
+        command
+    }
+
+    /// Run the tool, and check whether it succeeds.
+    fn run(&self, arguments: &[&str], expect_success: bool) -> String {
+        output_text(
+            &self
+                .command(arguments)
+                .stdin(Stdio::null())
+                .output()
+                .expect("filemove should run"),
+            expect_success,
+        )
+    }
+}
+
+/// Check the exit code, and return everything the tool printed.
+fn output_text(output: &Output, expect_success: bool) -> String {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.success(), expect_success, "{text}");
+    text
+}
+
+#[test]
+fn copies_a_nested_tree() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["copy", "from/show", "from/clip.mkv", "to"], true);
+    assert!(output.contains("Copied 4 of 4 files"), "{output}");
+    assert!(output.contains("4 verified"), "{output}");
+    let files = sandbox.files();
+    assert_eq!(files.len(), 8);
+    for name in ["show/season/one.mkv", "show/info.txt", "clip.mkv"] {
+        assert_eq!(fs::read_to_string(sandbox.path("to").join(name)).unwrap(), name);
+    }
+    assert!(sandbox.path("to/show/empty").is_dir());
+}
+
+#[test]
+fn moves_a_nested_tree_and_leaves_nothing_behind() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["move", "from/show", "from/clip.mkv", "to", "--verbose"], true);
+    assert!(output.contains("Moved 2 of 2 files"), "{output}");
+    assert_eq!(
+        sandbox.files(),
+        [
+            "to/clip.mkv",
+            "to/show/info.txt",
+            "to/show/season/one.mkv",
+            "to/show/season/two.mkv"
+        ]
+    );
+}
+
+#[test]
+fn print_mode_changes_nothing() {
+    let sandbox = Sandbox::new();
+    let before = sandbox.tree.snapshot();
+    for command in ["copy", "move"] {
+        let output = sandbox.run(&[command, "from/show", "from/clip.mkv", "to", "--print"], true);
+        assert!(output.contains("nothing was changed"), "{output}");
+        assert!(output.contains("clip.mkv"), "{output}");
+        assert_eq!(sandbox.tree.snapshot(), before);
+    }
+}
+
+#[test]
+fn existing_targets_are_kept_without_an_answer_and_follow_the_policy() {
+    let sandbox = Sandbox::new();
+    sandbox.tree.file_with("files/to/clip.mkv", "old");
+    let target = sandbox.path("to/clip.mkv");
+    for arguments in [&["-u"][..], &["--conflict", "skip"], &[]] {
+        let output = sandbox.run(&[&["copy", "from/clip.mkv", "to"], arguments].concat(), true);
+        assert!(output.contains("1 skipped"), "{output}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+    }
+    sandbox.run(&["copy", "from/clip.mkv", "to", "-c", "rename"], true);
+    assert_eq!(fs::read_to_string(sandbox.path("to/clip (2).mkv")).unwrap(), "clip.mkv");
+    sandbox.run(&["copy", "from/clip.mkv", "to", "-c", "overwrite"], true);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "clip.mkv");
+}
+
+#[test]
+fn a_typed_answer_decides_a_conflict() {
+    let sandbox = Sandbox::new();
+    sandbox.tree.file_with("files/to/clip.mkv", "old");
+    let mut child = sandbox
+        .command(&["move", "from/clip.mkv", "to"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"o\n").unwrap();
+    let output = output_text(&child.wait_with_output().unwrap(), true);
+    assert!(output.contains("already exists"), "{output}");
+    assert_eq!(fs::read_to_string(sandbox.path("to/clip.mkv")).unwrap(), "clip.mkv");
+    assert!(!sandbox.path("from/clip.mkv").exists());
+}
+
+#[test]
+fn sources_come_from_a_list() {
+    let sandbox = Sandbox::new();
+    let list = sandbox.path("list.txt");
+    fs::write(&list, "from/clip.mkv\n\nfrom/show/info.txt\n").unwrap();
+    sandbox.run(&["move", "--list", "list.txt", "to"], true);
+    assert!(sandbox.path("to/clip.mkv").is_file());
+    assert!(sandbox.path("to/info.txt").is_file());
+}
+
+#[test]
+fn a_missing_source_fails_but_the_rest_is_transferred() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["copy", "from/gone.mkv", "from/clip.mkv", "to"], false);
+    assert!(output.contains("gone.mkv"), "{output}");
+    assert!(output.contains("1 failed"), "{output}");
+    assert!(sandbox.path("to/clip.mkv").is_file());
+}
+
+#[test]
+fn a_file_as_the_target_is_refused() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["move", "from/show/info.txt", "from/clip.mkv"], false);
+    assert!(output.contains("not a directory"), "{output}");
+    assert!(sandbox.path("from/show/info.txt").is_file());
+}
+
+#[test]
+fn a_file_in_use_by_another_tool_is_skipped() {
+    let sandbox = Sandbox::new();
+    let store = ActiveLockStore::open_at(sandbox.database(), "vconvert").unwrap();
+    let busy = [sandbox.path("from/show/season/one.mkv")];
+    let AcquireOutcome::Acquired(_guard) = store.try_acquire(&busy, "convert").unwrap() else {
+        unreachable!("nothing else holds the file");
+    };
+    let output = sandbox.run(&["move", "from/show", "to"], true);
+    assert!(output.contains("In use by vconvert"), "{output}");
+    assert!(busy[0].is_file());
+    assert!(sandbox.path("to/show/season/two.mkv").is_file());
+}
+
+#[test]
+fn drives_shows_the_configured_type() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.tree.file_with(
+        "home/cli-tools.toml",
+        "[filemove.drives]\n'\\\\missing-server\\share' = \"ssd\"\n\"C:\" = \"hdd\"\n",
+    );
+    let output = output_text(
+        &sandbox
+            .command(&["drives"])
+            .env("CLI_TOOLS_CONFIG", config)
+            .output()
+            .unwrap(),
+        true,
+    );
+    let line_of = |name: &str| {
+        let line = output.lines().find(|line| line.starts_with(name));
+        line.unwrap_or_else(|| panic!("{name} is not in {output}"))
+    };
+    assert!(line_of(r"\\missing-server\share").contains("ssd"), "{output}");
+    let drive = line_of("C:");
+    assert!(drive.contains("hdd") && drive.contains("configured"), "{output}");
+}

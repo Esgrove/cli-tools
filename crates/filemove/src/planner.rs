@@ -509,6 +509,51 @@ mod test_planner {
     }
 
     #[test]
+    fn a_copy_in_place_leaves_the_name_of_another_file_of_the_job_alone() {
+        let tree = TempTree::with_entries(&["clip.mkv", "other/clip (2).mkv"]);
+        let job = job(&tree, Operation::Copy, &["other/clip (2).mkv", "clip.mkv"], "");
+        assert_eq!(
+            describe(&tree, Planner::new(&job)),
+            [
+                "file other/clip (2).mkv -> clip (2).mkv",
+                "file clip.mkv -> clip (3).mkv"
+            ]
+        );
+    }
+
+    #[test]
+    fn planned_targets_are_reserved_for_the_caller() {
+        let tree = TempTree::with_entries(&["clip.mkv", "to/"]);
+        let job = job(&tree, Operation::Copy, &["clip.mkv"], "to");
+        let mut planner = Planner::new(&job);
+        let reservations = planner.reservations();
+        let target = tree.join("to").join("clip.mkv");
+        assert!(!reservations.lock().unwrap().contains(&target));
+        planner.next().unwrap();
+        assert!(reservations.lock().unwrap().contains(&target));
+    }
+
+    #[test]
+    fn a_target_that_cannot_exist_is_an_error() {
+        let tree = TempTree::with_entries(&["show/"]);
+        directory_contains(&tree.join("show"), &tree.join("a\0b")).unwrap_err();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_move_from_another_volume_is_not_only_a_rename() {
+        let tree = TempTree::with_entries(&["clip.mkv", "to/"]);
+        let share = PathBuf::from(r"\\missing-server\share\clip.mkv");
+        let options = TransferOptions::default();
+        let to_job = |sources: Vec<PathBuf>| TransferJob::new(Operation::Move, sources, &tree.join("to"), options);
+        assert!(is_rename_only(&to_job(vec![tree.join("clip.mkv")]).unwrap()));
+        assert!(!is_rename_only(
+            &to_job(vec![tree.join("clip.mkv"), share.clone()]).unwrap()
+        ));
+        assert_eq!(volume_of(&share).as_deref(), Some(r"\\missing-server\share"));
+    }
+
+    #[test]
     fn a_missing_source_fails_without_stopping_the_rest() {
         let tree = TempTree::with_entries(&["clip.mkv"]);
         let job = job(&tree, Operation::Copy, &["gone.mkv", "clip.mkv"], "to");

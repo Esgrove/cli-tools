@@ -22,6 +22,7 @@ pub struct TransferOptions {
 
 /// How a copy is compared with its source before the source of a move is removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyMode {
     /// Trust the writes.
@@ -35,6 +36,7 @@ pub enum VerifyMode {
 
 /// What happens when a different file already exists at the target.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
 pub enum ConflictPolicy {
     /// Ask what to do.
