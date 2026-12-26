@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use tempfile::TempPath;
+use cli_tools_common::{OverwritePolicy, StagedFile};
 
 use super::VideoConvert;
 use super::file_disposal::capture_subtitle_identities;
@@ -29,31 +29,31 @@ const MIN_DURATION_ALLOWANCE_SECS: f64 = 0.5;
 
 /// RAII wrapper around a staged temporary output path that keeps the forced-abort registry in sync.
 struct StagedOutput {
-    temp_path: Option<TempPath>,
+    file: Option<StagedFile>,
     registered_path: PathBuf,
 }
 
 impl StagedOutput {
     /// Reserve a hidden sibling temp file and register it for forced-abort cleanup.
     fn create(output: &Path) -> Result<Self> {
-        let temp_path = stage_output(output)?;
-        let registered_path = temp_path.to_path_buf();
+        let file = stage_output(output)?;
+        let registered_path = file.path().to_path_buf();
         register_staged_path(registered_path.clone());
         Ok(Self {
-            temp_path: Some(temp_path),
+            file: Some(file),
             registered_path,
         })
     }
 
-    /// Borrow the underlying temporary path.
+    /// Path of the staged file.
     fn path(&self) -> &Path {
-        self.temp_path.as_deref().unwrap_or(&self.registered_path)
+        &self.registered_path
     }
 
-    /// Consume the guard and return the underlying [`TempPath`], unregistering it from forced-abort cleanup.
-    fn into_temp_path(mut self) -> Option<TempPath> {
+    /// Consume the guard and return the underlying [`StagedFile`], unregistering it from forced-abort cleanup.
+    fn into_staged_file(mut self) -> Option<StagedFile> {
         unregister_staged_path(&self.registered_path);
-        self.temp_path.take()
+        self.file.take()
     }
 }
 
@@ -343,25 +343,33 @@ impl VideoConvert<'_> {
     }
 
     /// Install a validated output before disposing of the original.
+    ///
+    /// An output that replaces its input or an existing file keeps the permissions of that file.
     fn publish_output(&self, staged: StagedOutput, input: &Path, output: &Path, in_place: bool) -> Result<()> {
         if in_place {
+            if let Some(file) = &staged.file {
+                file.copy_permissions_from(input)
+                    .context("Failed to keep the permissions of the original file")?;
+            }
             let result = self.replace_input_with_output(input, output, staged.path());
-            if result.is_ok() {
-                // The staged file has been renamed to `final_output`.
-                // Avoid attempting to delete it on drop.
-                let _ = staged.into_temp_path();
+            if result.is_ok()
+                && let Some(file) = staged.into_staged_file()
+            {
+                // The staged file has been renamed to `final_output`, so there is nothing left to remove.
+                file.release();
             }
             return result;
         }
-        let Some(temp_path) = staged.into_temp_path() else {
+        let Some(file) = staged.into_staged_file() else {
             anyhow::bail!("Staged output handle was already consumed");
         };
-        if self.options.overwrite {
-            temp_path.persist(output)
+        let policy = if self.options.overwrite {
+            OverwritePolicy::Overwrite
         } else {
-            temp_path.persist_noclobber(output)
-        }
-        .context("Failed to install validated output")?;
+            OverwritePolicy::Error
+        };
+        file.publish(output, policy)
+            .context("Failed to install validated output")?;
         self.delete_file_reporting_failure(input);
         Ok(())
     }
@@ -489,17 +497,13 @@ fn validate_converted_output(
 }
 
 /// Reserve a hidden sibling with the final extension so ffmpeg selects the right container.
-fn stage_output(output: &Path) -> Result<TempPath> {
+fn stage_output(output: &Path) -> Result<StagedFile> {
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let extension = cli_tools_common::path_to_file_extension_string(output);
-    Ok(tempfile::Builder::new()
-        .prefix(".vconvert-")
-        .suffix(&format!(".{extension}"))
-        .tempfile_in(parent)?
-        .into_temp_path())
+    Ok(StagedFile::create_in(parent, ".vconvert-", &format!(".{extension}"))?)
 }
 
 /// Clear a previous attempt so even a successful retry that writes nothing cannot publish stale bytes.

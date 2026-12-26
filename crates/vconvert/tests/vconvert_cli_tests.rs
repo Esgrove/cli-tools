@@ -5,6 +5,8 @@
 use std::fs;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
@@ -278,6 +280,44 @@ fn a_valid_remux_replaces_the_original() {
     sandbox.run(&["-d"]);
 
     assert_eq!(file_names(&sandbox.videos()), vec!["show.x265.mp4"]);
+}
+
+/// Permission bits of a file.
+#[cfg(unix)]
+fn file_mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_output_has_the_mode_of_any_new_file() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    let remuxed = sandbox.videos().join("remuxed.mkv");
+    let converted = sandbox.videos().join("converted.mkv");
+    fs::write(&remuxed, "hevc video data").unwrap();
+    fs::write(&converted, "h264 video data, longer than the converted output").unwrap();
+    let expected = file_mode(&remuxed);
+
+    sandbox.run(&["-d"]);
+
+    for name in ["remuxed.x265.mp4", "converted.x265.mp4"] {
+        assert_eq!(file_mode(&sandbox.videos().join(name)), expected, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_in_place_of_its_input_keeps_the_mode() {
+    let sandbox = Sandbox::new(MOVIE_FFMPEG);
+    sandbox.write_script("ffprobe", MOVIE_FFPROBE);
+    let video = sandbox.videos().join("Film.x265.mkv");
+    fs::write(&video, b"hevc original video\nsubtitle=eng\nsubtitle=ger\n").unwrap();
+    fs::set_permissions(&video, fs::Permissions::from_mode(0o640)).unwrap();
+
+    sandbox.run(&["--movie", "--delete"]);
+
+    assert_eq!(fs::read_to_string(&video).unwrap(), "hevc\nsubtitle=eng\n");
+    assert_eq!(file_mode(&video), 0o640);
 }
 
 #[test]
