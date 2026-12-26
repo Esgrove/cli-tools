@@ -1630,7 +1630,7 @@ mod test_string_literals_stay_verbatim {
     #[test]
     fn a_shebang_on_the_first_line_is_not_scanned() {
         for (shebang, kind, marker) in [
-            ("#!/usr/bin/env run'it", FileKind::Rust, "//"),
+            ("#!/usr/bin/env run\"it", FileKind::Rust, "//"),
             ("#!/usr/bin/env run'it", FileKind::Shell, "#"),
         ] {
             let text = format!("{shebang}\n{marker} {LONG_LINE}\n");

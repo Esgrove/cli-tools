@@ -103,6 +103,21 @@ pub fn inside_make_definition(line: &str, depth: &mut usize) -> bool {
 }
 
 #[cfg(test)]
+mod test_inside_shell_arithmetic {
+    use super::*;
+
+    #[test]
+    fn counts_the_parentheses_inside_the_arithmetic() {
+        for code in ["((", "$((1 ", "$((((1) + 2) ", "(( (1 + 2) "] {
+            assert!(inside_shell_arithmetic(code), "{code}");
+        }
+        for code in ["", "(", "$(cat ", "( (", "$((1)) ", "$((((1) + 2) + 3))"] {
+            assert!(!inside_shell_arithmetic(code), "{code}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod test_inside_make_definition {
     use super::*;
 

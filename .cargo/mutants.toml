@@ -50,4 +50,6 @@ exclude_re = [
     # Writing to the Serato directory under the home directory is checked by the trackrename CLI tests,
     # which need the cli feature that the mutation run leaves out.
     "^crates/track-rename/src/serato/serato_crate\\.rs:\\d+:\\d+: replace SeratoCrate::write_to_default_directory -> Result<PathBuf> with Ok\\(Default::default\\(\\)\\)$",
+    # The check only skips reading config files that `tool_width_for_kind` would not look for.
+    "^crates/slb/src/project_config\\.rs:\\d+:\\d+: replace has_tool_config -> bool with true$",
 ]

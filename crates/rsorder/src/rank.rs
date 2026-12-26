@@ -917,6 +917,7 @@ mod test_rank_mutation_gaps {
             "fn run() { apply!(1); seven(2) }",
             "fn run() { apply!(\"seven\") }",
             "fn run() { if a != (seven) {} }",
+            "fn run() { a + (seven) }",
         ] {
             let caller = syn::parse_str::<Item>(code).unwrap();
             assert!(!item_invokes_macro(&caller, "seven"), "{code}");

@@ -830,7 +830,7 @@ mod test_batch_rename_error_and_rollback {
             .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert!(error.to_string().contains("one.tmp"), "{error}");
+        assert_eq!(error.to_string().matches("one.tmp").count(), 1, "{error}");
         assert!(tree.exists("one.tmp"));
         assert!(tree.exists("two") && tree.exists("three"));
         assert!(!tree.exists("two.tmp") && !tree.exists("three.tmp"));
