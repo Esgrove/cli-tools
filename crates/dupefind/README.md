@@ -7,8 +7,10 @@ The library exposes the core logic so other projects can reuse and extend it wit
 With `-I/--index` it reads the candidate files from the filefind index instead of walking the directories,
 which is much faster on network shares and large libraries.
 Directories the index does not cover are walked as usual,
+such as the ones the `exclude` option of the filefind daemon names by their full path,
 and files deleted since they were indexed are left out of the groups.
-Without paths it searches every indexed volume.
+Files that the daemon leaves out by name or pattern, such as with `exclude_patterns`, are not found in this mode.
+Without paths it searches every indexed volume, and only the files in the index.
 
 Without `-p/--print` or `-m/--move`, an interactive view walks through the groups one at a time.
 It lists every group with its decision and reclaimable size beside a table of the current group's files,

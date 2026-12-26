@@ -328,8 +328,7 @@ impl DupeFind {
         let mut files = candidates.files;
         if !candidates.unindexed_roots.is_empty() {
             files.extend(self.walk_roots(&candidates.unindexed_roots));
-            files.sort_by(|left, right| left.path.cmp(&right.path));
-            files.dedup_by(|left, right| left.path == right.path);
+            index_source::sort_and_deduplicate(&mut files);
         }
         Ok(files)
     }

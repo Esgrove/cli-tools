@@ -7,6 +7,7 @@
 //! Groups built from the index are checked against the file system afterwards,
 //! since the index can still list a file that was deleted moments ago.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -52,9 +53,24 @@ impl IndexSelection<'_> {
                     .then(|| DupeFileInfo::new(path, extension))
             })
             .collect();
-        files.sort_by(|left, right| left.path.cmp(&right.path));
-        files.dedup_by(|left, right| left.path == right.path);
+        sort_and_deduplicate(&mut files);
         files
+    }
+
+    /// Whether a directory the index does not cover has files the walk of a root would include.
+    ///
+    /// The index also reports excluded directories below the roots, which follow the rules of the walk,
+    /// so they are left out without recursion and when the walk would never descend into them.
+    fn includes_directory(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| {
+            path == root
+                || self.recurse
+                    && relative_names(path, root).is_some_and(|mut names| {
+                        // The visibility check takes the last name as a file, so give the directory one.
+                        names.push(OsStr::new("file"));
+                        names_are_visible(&names)
+                    })
+        })
     }
 
     /// Whether a file path passes the root, depth, and skip rules.
@@ -84,7 +100,11 @@ pub fn read_indexed_candidates(selection: &IndexSelection) -> anyhow::Result<Ind
     let indexed = filefind_common::read_default_index_files(selection.roots)?;
     Ok(IndexedCandidates {
         files: selection.select(indexed.files),
-        unindexed_roots: indexed.uncovered_roots,
+        unindexed_roots: indexed
+            .uncovered_roots
+            .into_iter()
+            .filter(|root| selection.includes_directory(root))
+            .collect(),
         warnings: indexed.warnings,
     })
 }
@@ -99,6 +119,21 @@ pub fn drop_missing_files(groups: Vec<DuplicateGroup>) -> Vec<DuplicateGroup> {
             (group.files.len() > 1).then_some(group)
         })
         .collect()
+}
+
+/// Sort files by path and list each file once.
+///
+/// A file listed twice would form a duplicate group with itself.
+/// On Windows the comparison ignores letter case, since the index, the config of the daemon,
+/// and the arguments can each spell a directory in another way.
+pub fn sort_and_deduplicate(files: &mut Vec<DupeFileInfo>) {
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    if cfg!(windows) {
+        let mut seen_paths = HashSet::with_capacity(files.len());
+        files.retain(|file| seen_paths.insert(file.path.to_string_lossy().to_lowercase()));
+    } else {
+        files.dedup_by(|left, right| left.path == right.path);
+    }
 }
 
 /// The names of `path` below `root`, or `None` when `path` is not strictly below it.
@@ -175,6 +210,19 @@ mod test_index_selection {
 
     fn root() -> PathBuf {
         std::env::temp_dir().join("dupefind-index-root")
+    }
+
+    #[test]
+    fn a_file_in_two_spellings_is_listed_once() {
+        let path = root().join("Movies").join("a.mp4");
+        let other_spelling = PathBuf::from(path.to_string_lossy().to_uppercase());
+        let mut files: Vec<DupeFileInfo> = [path.clone(), other_spelling, path]
+            .map(|path| DupeFileInfo::new(path, "mp4".to_string()))
+            .into();
+
+        sort_and_deduplicate(&mut files);
+
+        assert_eq!(files.len(), if cfg!(windows) { 1 } else { 2 });
     }
 
     #[test]

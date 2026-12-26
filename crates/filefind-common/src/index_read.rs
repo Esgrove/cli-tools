@@ -6,14 +6,14 @@
 //! and reports the roots the index cannot answer for, so the caller can walk those itself.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use crate::config::UserConfig;
 use crate::database::Database;
 use crate::index_queue::drain_with_config;
-use crate::scope::{find_volume_id_for_path, path_to_utf8};
+use crate::scope::{IndexScope, find_volume_id_for_path, is_path_within_root, path_to_utf8};
 use crate::types::FileEntry;
 
 /// The indexed files below the requested roots, and the roots the index does not cover.
@@ -21,7 +21,10 @@ use crate::types::FileEntry;
 pub struct IndexedFiles {
     /// Files below the covered roots, without directories, each listed once even when roots overlap.
     pub files: Vec<FileEntry>,
-    /// Requested roots, as given, that are not inside any indexed volume or whose volume is offline.
+    /// Directories the index does not list, which the caller has to walk itself.
+    ///
+    /// Requested roots, as given, that are not inside any indexed volume, whose volume is offline,
+    /// or that the daemon excludes, and the excluded directories below the covered roots.
     pub uncovered_roots: Vec<PathBuf>,
     /// Errors of applying the queued path changes, which leave the read itself intact.
     pub warnings: Vec<String>,
@@ -44,7 +47,11 @@ pub fn read_default_index_files(roots: &[PathBuf]) -> Result<IndexedFiles> {
 /// Never creates the database.
 /// Applies the queued path changes first, the same way the filefind CLI does before it reads the index.
 /// Relative roots are resolved against the current directory.
-/// A root is uncovered when it is not inside any indexed volume or when its volume is offline.
+/// A root is uncovered when it is not inside any indexed volume, when its volume is offline,
+/// or when the exclude rules of the daemon leave it out.
+/// An existing directory below a covered root that an `exclude` rule names by its absolute path is uncovered too.
+/// Files that other rules leave out, such as `exclude_patterns`, are missing without a notice,
+/// since only a directory walk can find them.
 /// With no roots, returns every file of every online volume.
 ///
 /// # Errors
@@ -82,21 +89,54 @@ pub fn read_index_files_with_config(config: &UserConfig, roots: &[PathBuf]) -> R
         warnings,
         ..IndexedFiles::default()
     };
+    let scope = IndexScope::from_daemon_config(&config.daemon);
+    let mut excluded_directories: Vec<String> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
     for root in roots {
         let absolute_root = std::path::absolute(root)
             .with_context(|| format!("Failed to resolve the absolute path of {}", root.display()))?;
         let root_string = path_to_utf8(&absolute_root)?;
         let is_covered = find_volume_id_for_path(root_string, &volumes)
-            .is_some_and(|volume_id| online_volume_ids.contains(&volume_id));
+            .and_then(|volume_id| volumes.iter().find(|volume| volume.id == Some(volume_id)))
+            .is_some_and(|volume| volume.is_online && !scope.is_excluded(root_string, Some(&volume.mount_point)));
         if !is_covered {
             indexed.uncovered_roots.push(root.clone());
             continue;
         }
+        let excluded_below: Vec<&str> = scope
+            .excluded_paths_below(root_string)
+            .into_iter()
+            .filter(|path| Path::new(path).is_dir())
+            .collect();
+        for path in &excluded_below {
+            if !excluded_directories
+                .iter()
+                .any(|listed| is_path_within_root(path, listed))
+            {
+                excluded_directories.push((*path).to_string());
+            }
+        }
         for entry in database.files_under_path(root_string)? {
+            // The index can still hold files of a directory that was excluded after they were indexed.
+            // The caller finds them in its walk, and must not get them twice.
+            if excluded_below
+                .iter()
+                .any(|path| is_path_within_root(&entry.full_path, path))
+            {
+                continue;
+            }
             if online_volume_ids.contains(&entry.volume_id) && seen_paths.insert(entry.full_path.clone()) {
                 indexed.files.push(entry);
             }
+        }
+    }
+    for excluded in excluded_directories {
+        let is_listed = indexed
+            .uncovered_roots
+            .iter()
+            .any(|root| root.to_str().is_some_and(|root| is_path_within_root(&excluded, root)));
+        if !is_listed {
+            indexed.uncovered_roots.push(PathBuf::from(excluded));
         }
     }
     Ok(indexed)
@@ -104,8 +144,6 @@ pub fn read_index_files_with_config(config: &UserConfig, roots: &[PathBuf]) -> R
 
 #[cfg(test)]
 mod test_read_index_files_with_config {
-    use std::path::Path;
-
     use cli_tools_common::PathChange;
     use tempfile::TempDir;
 
@@ -267,6 +305,60 @@ mod test_read_index_files_with_config {
     }
 
     #[test]
+    fn excluded_directories_are_uncovered() {
+        let index = TestIndex::new();
+        index.insert(
+            index.online_volume_id,
+            &["online/one.txt", "online/media/two.txt", "online/skipped/stale.txt"],
+        );
+        std::fs::create_dir_all(index.path("online/skipped/nested")).unwrap();
+        let mut config = index.config();
+        config.daemon.exclude = [
+            "online/skipped",
+            "online/skipped/nested",
+            "online/missing",
+            "elsewhere/skipped",
+        ]
+        .map(|relative| path_string(&index.path(relative)))
+        .to_vec();
+        let read = |roots: &[PathBuf]| {
+            let indexed = read_index_files_with_config(&config, roots).unwrap();
+            let mut names: Vec<String> = indexed.files.into_iter().map(|entry| entry.name).collect();
+            names.sort();
+            (names, indexed.uncovered_roots)
+        };
+        let excluded = index.path("online/skipped");
+        let nested = index.path("online/skipped/nested");
+
+        // A root at or inside an excluded directory.
+        assert_eq!(read(std::slice::from_ref(&excluded)), (vec![], vec![excluded.clone()]));
+        assert_eq!(read(std::slice::from_ref(&nested)), (vec![], vec![nested]));
+        // A root above it is read from the index, and only the excluded directory that exists is left to the caller.
+        let names = vec!["one.txt".to_string(), "two.txt".to_string()];
+        assert_eq!(read(&[index.path("online")]), (names.clone(), vec![excluded.clone()]));
+        assert_eq!(
+            read(&[index.path("online"), index.path("online/media"), excluded.clone()]),
+            (names, vec![excluded])
+        );
+        // A root beside it is covered in full.
+        assert_eq!(
+            read(&[index.path("online/media")]),
+            (vec!["two.txt".to_string()], vec![])
+        );
+    }
+
+    #[test]
+    fn a_hidden_root_is_uncovered() {
+        let index = TestIndex::new();
+        let hidden = index.path("online/.stash");
+
+        let (files, indexed) = index.read_relative(std::slice::from_ref(&hidden));
+
+        assert_eq!(files, Vec::<String>::new());
+        assert_eq!(indexed.uncovered_roots, vec![hidden]);
+    }
+
+    #[test]
     fn no_roots_reads_every_file_of_the_online_volumes() {
         let index = TestIndex::new();
         index.insert(
@@ -343,7 +435,6 @@ mod test_read_index_files_with_config {
 
 #[cfg(test)]
 mod test_read_default_index_files {
-    use std::path::Path;
     use std::process::Command;
 
     use tempfile::TempDir;

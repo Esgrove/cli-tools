@@ -250,6 +250,37 @@ impl IndexScope {
         true
     }
 
+    /// Return the `exclude` rules that name one directory strictly below `root` by its absolute path.
+    ///
+    /// A rule inside another returned rule is left out.
+    /// Rules that match by name or with a wildcard can exclude any number of directories,
+    /// and finding those takes a directory walk, so they are not returned.
+    #[must_use]
+    pub fn excluded_paths_below(&self, root: &str) -> Vec<&str> {
+        let below: Vec<&str> = self
+            .exclude
+            .iter()
+            .map(String::as_str)
+            .filter(|rule| {
+                Path::new(rule).is_absolute()
+                    && !rule.ends_with('*')
+                    && is_path_within_root(rule, root)
+                    && !is_path_within_root(root, rule)
+            })
+            .collect();
+        below
+            .iter()
+            .enumerate()
+            .filter(|(index, rule)| {
+                !below.iter().enumerate().any(|(other_index, other)| {
+                    let is_same = is_path_within_root(other, rule);
+                    is_path_within_root(rule, other) && (!is_same || other_index < *index)
+                })
+            })
+            .map(|(_, rule)| *rule)
+            .collect()
+    }
+
     /// Return the most specific configured root containing `path`, if any.
     #[must_use]
     pub fn most_specific_root(&self, path: &str) -> Option<&str> {

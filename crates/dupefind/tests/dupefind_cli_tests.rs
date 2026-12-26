@@ -297,6 +297,43 @@ fn the_index_mode_walks_a_root_outside_the_index() {
 }
 
 #[test]
+fn the_index_mode_walks_a_directory_the_daemon_excludes() {
+    let tree = TempTree::new();
+    tree.file_with("library/skipped/Some.Movie.1080p.mp4", "one");
+    tree.file_with("library/skipped/Some.Movie.720p.mkv", "two");
+    tree.file_with("library/Duplicates/Old.Clip.1080p.mp4", "three");
+    tree.file_with("library/Duplicates/Old.Clip.720p.mkv", "four");
+    let resolved_root = cli_tools_common::resolve_required_input_path(&tree.join("library")).unwrap();
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.db"), &resolved_root, &[]);
+    let excluded = ["skipped", "Duplicates"]
+        .map(|name| format!("{:?}", resolved_root.join(name).to_string_lossy()))
+        .join(", ");
+    let config = home.file_with("filefind.toml", format!("[daemon]\nexclude = [{excluded}]\n"));
+    let mut environment = index.environment();
+    environment[1].1 = config.into_os_string();
+    let library = resolved_root.to_string_lossy().into_owned();
+    let skipped = resolved_root.join("skipped").to_string_lossy().into_owned();
+
+    for arguments in [
+        [library.as_str(), "-I", "-r", "-p"].as_slice(),
+        &[&skipped, "-I", "-p"],
+        &[&library, &skipped, "-I", "-r", "-p"],
+    ] {
+        let output = dupefind_with_environment(arguments, &environment);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Some.Movie.1080p.mp4"), "{arguments:?}: {text}");
+        assert!(!text.contains("Old.Clip"), "{arguments:?}: {text}");
+    }
+
+    // Without recursion only the direct files of a root are candidates.
+    let output = dupefind_with_environment(&[&library, "-I", "-p"], &environment);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("Some.Movie"), "{text}");
+}
+
+#[test]
 fn the_index_mode_walks_the_roots_when_there_is_no_index() {
     let tree = tree_with_duplicates();
     let root = tree.path().to_string_lossy().into_owned();

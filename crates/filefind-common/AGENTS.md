@@ -227,8 +227,12 @@ Tools such as dupefind can take their candidate files from the index instead of 
   It fails when the database does not exist and never creates it,
   and drains the pending queue first, the same way the CLI does.
   `IndexedFiles` holds the files, each listed once even when roots overlap,
-  the roots that are outside every indexed volume or on an offline volume, which the caller walks itself,
+  the directories the caller walks itself, which are the roots outside every indexed volume,
+  on an offline volume, or excluded by the daemon, and the excluded directories below the covered roots,
   and the warnings of the drain.
   With no roots it returns every file of every online volume.
+  An excluded directory is only reported when an `exclude` rule names it by its absolute path.
+  Files that `exclude_patterns`, wildcard rules, and rules that match a name leave out are missing without a notice,
+  since listing them takes a directory walk.
 - Its tests set `FILEFIND_DB` and `FILEFIND_CONFIG` for a child run of the test binary,
   since the environment of the test process cannot change without unsafe code.
