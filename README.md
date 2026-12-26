@@ -424,7 +424,14 @@ the second stops in the middle of them, and the third quits at once.
 and tells whether the type was configured, detected, or is the default for a drive that cannot be detected,
 such as a network share.
 The type sets how many jobs may read from the drive and write to it at once, and how many threads a job uses.
-Set the types and limits in the `[filemove]` section of the config file.
+Set the types and limits in the `[filemove]` section of the config file, or in the settings of the window.
+
+### Filemove window
+
+`filemove-gui` shows the queue with a row per transfer: its speed over time, the time left, and the current file.
+Transfers can be paused, stopped, reordered, and tried again, and a row opens into the list of its files.
+The queue is stored, so transfers that were interrupted continue at the next start.
+See [`crates/filemove-gui`](./crates/filemove-gui) for its keys.
 
 ## Flipdate
 

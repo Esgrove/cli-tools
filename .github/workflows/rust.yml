@@ -63,12 +63,14 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux tray dependencies
+      - name: Install Linux tray and window dependencies
         if: runner.os == 'Linux'
-        # The filefind-tray crate links against GTK and the app indicator library on Linux
+        # The filefind-tray crate links against GTK and the app indicator library on Linux,
+        # and the filemove-gui crate against the libraries of the two display servers and of the fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype-dev
 
       - name: Build
         run: cargo build --workspace
