@@ -1,0 +1,38 @@
+[package]
+name = "cli-tools-filemove-shell"
+description = "Explorer shell extension that hands pastes and drops to filemove"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[lib]
+name = "filemove_shell"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+anyhow = { workspace = true }
+cli-tools-filemove = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

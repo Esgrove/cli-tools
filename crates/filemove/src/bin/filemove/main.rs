@@ -17,9 +17,11 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
+#[cfg(windows)]
+use cli_tools_filemove::config::BypassKey;
 use cli_tools_filemove::config::FilemoveConfig;
 #[cfg(windows)]
-use cli_tools_filemove::explorer::ExplorerIntegration;
+use cli_tools_filemove::explorer::{ExplorerIntegration, ExplorerScope};
 use cli_tools_filemove::{ConflictPolicy, JobCommand, Operation, TransferOptions, VerifyMode};
 
 /// Command line arguments of `filemove`.
@@ -72,6 +74,15 @@ struct PasteArgs {
     /// Run here with progress bars instead of in the queue of the window
     #[arg(short = 'g', long)]
     no_gui: bool,
+}
+
+/// Arguments of the registration in Explorer.
+#[cfg(windows)]
+#[derive(Args)]
+struct RegisterArgs {
+    /// Add only the context menu entries, and leave pastes and drops to Explorer
+    #[arg(short = 'm', long)]
+    menu_only: bool,
 }
 
 /// The job that a command is for.
@@ -140,9 +151,9 @@ enum FilemoveCommand {
     /// Stop a job of the running queue
     Cancel(JobArgs),
 
-    /// Add filemove to the context menu of Explorer for this user
+    /// Let filemove perform the pastes and drops of Explorer, and add it to the context menu
     #[cfg(windows)]
-    Register,
+    Register(RegisterArgs),
 
     /// Remove filemove from Explorer again
     #[cfg(windows)]
@@ -197,14 +208,19 @@ fn main() -> Result<ExitCode> {
         FilemoveCommand::Resume(args) => queue::control(args.job, JobCommand::Resume).map(|()| ExitCode::SUCCESS),
         FilemoveCommand::Cancel(args) => queue::control(args.job, JobCommand::Cancel).map(|()| ExitCode::SUCCESS),
         #[cfg(windows)]
-        FilemoveCommand::Register => {
-            ExplorerIntegration::new()?.register()?;
-            println!("Added filemove to the context menu of Explorer");
+        FilemoveCommand::Register(args) => {
+            let (scope, message) = if args.menu_only {
+                (ExplorerScope::Menu, "Added filemove to the context menu of Explorer")
+            } else {
+                (ExplorerScope::Full, "Explorer now copies and moves with filemove")
+            };
+            ExplorerIntegration::new()?.set(scope, FilemoveConfig::load()?.bypass_key)?;
+            println!("{message}");
             Ok(ExitCode::SUCCESS)
         }
         #[cfg(windows)]
         FilemoveCommand::Unregister => {
-            ExplorerIntegration::new()?.unregister()?;
+            ExplorerIntegration::new()?.set(ExplorerScope::Off, BypassKey::Off)?;
             println!("Removed filemove from Explorer");
             Ok(ExitCode::SUCCESS)
         }

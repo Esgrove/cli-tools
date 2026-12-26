@@ -198,6 +198,9 @@ replace = [
 
 # What the close button of the window does: "minimize" or "quit"
 # close_button = "minimize"
+# Key that leaves a paste or drop to Explorer while it is held: "scroll-lock", "caps-lock", "num-lock", or "off".
+# Run "filemove register" again after changing it here.
+# bypass_key = "scroll-lock"
 
 # Drive types by letter or share, for drives that are not detected right: "nvme", "ssd", or "hdd"
 # [filemove.drives]

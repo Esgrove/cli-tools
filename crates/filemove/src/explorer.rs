@@ -2,17 +2,45 @@
 //!
 //! The context menu gets "Paste with Filemove" on folders and drives, and "Filemove..." on files and folders.
 //! Both start the window program, since Explorer would show a terminal for a console program.
+//! The shell extension also takes over the pastes and drops that Explorer would perform itself.
+//! It reads [`ShellSettings`] from the registry, so it needs no config file inside Explorer.
 
 use std::path::{Path, PathBuf};
+use std::ptr;
 
 use anyhow::{Context, Result};
 use windows_registry::{CURRENT_USER, Key};
+use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+
+use crate::config::BypassKey;
 
 /// Key of the user with the file types and the shell extensions.
 const CLASSES_KEY: &str = r"Software\Classes";
 
+/// Key of the user with the settings of the shell extension.
+const SETTINGS_KEY: &str = r"Software\filemove";
+
 /// Name of the window program.
 const GUI_NAME: &str = "filemove-gui.exe";
+
+/// Name of the shell extension.
+const LIBRARY_NAME: &str = "filemove_shell.dll";
+
+/// Class identifier of the shell extension, which has the same number in its code.
+const HANDLER_CLASS: &str = "{0324EBBD-72E7-4735-8C31-0F05B5ED527E}";
+
+/// Keys below the classes that name the drop handlers of folders.
+const HANDLER_KEYS: [&str; 3] = [
+    r"Directory\shellex\DragDropHandlers\filemove",
+    r"Drive\shellex\DragDropHandlers\filemove",
+    r"Folder\shellex\DragDropHandlers\filemove",
+];
+
+/// Value with the path of the window program.
+const PROGRAM_VALUE: &str = "Program";
+
+/// Value with the key that leaves a drop to Explorer.
+const BYPASS_KEY_VALUE: &str = "BypassKey";
 
 /// The entries of the context menu.
 const MENU_ENTRIES: [MenuEntry; 6] = [
@@ -29,8 +57,21 @@ const MENU_ENTRIES: [MenuEntry; 6] = [
 pub struct ExplorerIntegration {
     /// Key below the one of the user that holds the classes.
     classes: String,
+    /// Key below the one of the user for the settings of the shell extension.
+    settings: String,
     /// The window program that Explorer starts.
     gui: PathBuf,
+    /// The shell extension.
+    library: PathBuf,
+}
+
+/// What the shell extension has to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellSettings {
+    /// The window program that takes the files.
+    pub gui: PathBuf,
+    /// Windows number of the key that leaves a drop to Explorer while it is held, or 0.
+    pub bypass_key: u32,
 }
 
 /// One entry of the context menu.
@@ -45,6 +86,17 @@ struct MenuEntry {
     multiple: &'static str,
 }
 
+/// How much of Explorer goes through filemove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerScope {
+    /// Nothing.
+    Off,
+    /// Only the entries in the context menu.
+    Menu,
+    /// The entries, and every paste and drop that filemove can take.
+    Full,
+}
+
 impl ExplorerIntegration {
     /// The registration of the programs that are installed next to this one.
     ///
@@ -54,21 +106,93 @@ impl ExplorerIntegration {
         let program = std::env::current_exe().context("Failed to find the installed programs")?;
         Ok(Self {
             classes: CLASSES_KEY.to_string(),
+            settings: SETTINGS_KEY.to_string(),
             gui: program.with_file_name(GUI_NAME),
+            library: program.with_file_name(LIBRARY_NAME),
         })
     }
 
-    /// Add the entries to the context menu, or bring them up to date.
+    /// A registration below another key of the user, for the programs in a directory.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn below(root: &str, directory: &Path) -> Self {
+        Self {
+            classes: format!(r"{root}\classes"),
+            settings: format!(r"{root}\settings"),
+            gui: directory.join(GUI_NAME),
+            library: directory.join(LIBRARY_NAME),
+        }
+    }
+
+    /// Register this installation with the given scope, and remove what the scope does not include.
+    ///
+    /// The entries of another installation are replaced.
     ///
     /// # Errors
-    /// Returns an error if the window program is missing or the registry cannot be written.
-    pub fn register(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.gui.is_file(),
-            "The window program is not installed: {}",
-            self.gui.display()
-        );
+    /// Returns an error if a program is missing or the registry cannot be written.
+    pub fn set(&self, scope: ExplorerScope, bypass_key: BypassKey) -> Result<()> {
+        let has_menu = scope != ExplorerScope::Off;
+        let has_library = scope == ExplorerScope::Full;
+        for (is_needed, path) in [(has_menu, &self.gui), (has_library, &self.library)] {
+            anyhow::ensure!(!is_needed || path.is_file(), "Not installed: {}", path.display());
+        }
         let classes = CURRENT_USER.create(&self.classes)?;
+        if has_menu {
+            self.write_menu(&classes)?;
+        } else {
+            for entry in &MENU_ENTRIES {
+                remove_key(&classes, entry.key)?;
+            }
+        }
+        if has_library {
+            self.write_library(&classes, bypass_key)
+                .context("Failed to register the shell extension")?;
+        } else {
+            for key in HANDLER_KEYS {
+                remove_key(&classes, key)?;
+            }
+            remove_key(&classes, &class_key())?;
+            remove_key(CURRENT_USER, &self.settings)?;
+        }
+        if self.classes == CLASSES_KEY {
+            notify_explorer();
+        }
+        Ok(())
+    }
+
+    /// The settings of the shell extension, while it is on.
+    #[must_use]
+    pub fn shell_settings(&self) -> Option<ShellSettings> {
+        ShellSettings::load_from(&self.settings)
+    }
+
+    /// What is registered for this installation.
+    #[must_use]
+    pub fn scope(&self) -> ExplorerScope {
+        let has_value = |path: &str, expected: &str| {
+            CURRENT_USER
+                .open(format!(r"{}\{path}", self.classes))
+                .and_then(|key| key.get_string(""))
+                .is_ok_and(|value| value == expected)
+        };
+        let has_menu = MENU_ENTRIES.iter().all(|entry| {
+            let command = format!("\"{}\" {}", self.gui.display(), entry.arguments);
+            has_value(&format!(r"{}\command", entry.key), &command)
+        });
+        let has_library = HANDLER_KEYS.iter().all(|key| has_value(key, HANDLER_CLASS))
+            && has_value(
+                &format!(r"{}\InprocServer32", class_key()),
+                &self.library.to_string_lossy(),
+            )
+            && ShellSettings::load_from(&self.settings).is_some_and(|settings| settings.gui == self.gui);
+        match (has_menu, has_library) {
+            (true, true) => ExplorerScope::Full,
+            (true, false) => ExplorerScope::Menu,
+            (false, _) => ExplorerScope::Off,
+        }
+    }
+
+    /// Write the entries of the context menu.
+    fn write_menu(&self, classes: &Key) -> Result<()> {
         let gui = text(&self.gui)?;
         for entry in &MENU_ENTRIES {
             let write = || {
@@ -84,30 +208,38 @@ impl ExplorerIntegration {
         Ok(())
     }
 
-    /// Remove everything that [`Self::register`] added.
-    ///
-    /// # Errors
-    /// Returns an error if the registry cannot be written.
-    pub fn unregister(&self) -> Result<()> {
-        let Ok(classes) = CURRENT_USER.options().read().write().open(&self.classes) else {
-            return Ok(());
-        };
-        for entry in &MENU_ENTRIES {
-            remove_key(&classes, entry.key).with_context(|| format!("Failed to remove {}", entry.key))?;
+    /// Write the shell extension with its settings, and at last the handlers that make Explorer load it.
+    fn write_library(&self, classes: &Key, bypass_key: BypassKey) -> Result<()> {
+        let settings = CURRENT_USER.create(&self.settings)?;
+        settings.set_string(PROGRAM_VALUE, text(&self.gui)?)?;
+        settings.set_u32(BYPASS_KEY_VALUE, bypass_key.virtual_key())?;
+        let class = classes.create(class_key())?;
+        class.set_string("", "Filemove drop handler")?;
+        // Without this value Explorer ignores the default item of a handler.
+        class.set_string("MayChangeDefaultMenu", "")?;
+        let server = class.create("InprocServer32")?;
+        server.set_string("", text(&self.library)?)?;
+        server.set_string("ThreadingModel", "Apartment")?;
+        for key in HANDLER_KEYS {
+            classes.create(key)?.set_string("", HANDLER_CLASS)?;
         }
         Ok(())
     }
+}
 
-    /// Whether the context menu starts this installation.
+impl ShellSettings {
+    /// Read what [`ExplorerIntegration::set`] stored. Returns `None` when the shell extension is off.
     #[must_use]
-    pub fn is_registered(&self) -> bool {
-        CURRENT_USER.open(&self.classes).is_ok_and(|classes| {
-            MENU_ENTRIES.iter().all(|entry| {
-                classes
-                    .open(format!(r"{}\command", entry.key))
-                    .and_then(|key| key.get_string(""))
-                    .is_ok_and(|command| command == format!("\"{}\" {}", self.gui.display(), entry.arguments))
-            })
+    pub fn load() -> Option<Self> {
+        Self::load_from(SETTINGS_KEY)
+    }
+
+    /// Read the settings below this key of the user.
+    fn load_from(path: &str) -> Option<Self> {
+        let key = CURRENT_USER.open(path).ok()?;
+        Some(Self {
+            gui: key.get_string(PROGRAM_VALUE).ok()?.into(),
+            bypass_key: key.get_u32(BYPASS_KEY_VALUE).unwrap_or(0),
         })
     }
 }
@@ -155,6 +287,20 @@ fn remove_key(classes: &Key, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Key of the shell extension below the classes.
+fn class_key() -> String {
+    format!(r"CLSID\{HANDLER_CLASS}")
+}
+
+/// Tell Explorer that handlers were added or removed, so it needs no restart.
+fn notify_explorer() {
+    #[expect(unsafe_code, reason = "calls the Win32 shell API")]
+    // SAFETY: This event takes no items.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED.cast_signed(), SHCNF_IDLIST, ptr::null(), ptr::null());
+    }
+}
+
 /// The text of a path, which the registry functions take.
 fn text(path: &Path) -> Result<&str> {
     path.to_str()
@@ -163,101 +309,133 @@ fn text(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod test_explorer {
-    use cli_tools_common::test_support::TempTree;
-
     use super::*;
+    use crate::test_support::TemporaryExplorer;
 
     /// A registration below a key that is deleted again.
-    struct TemporaryKey {
-        integration: ExplorerIntegration,
-        tree: TempTree,
-    }
+    struct Setup(TemporaryExplorer);
 
-    impl TemporaryKey {
+    impl Setup {
         fn new(name: &str) -> Self {
-            let classes = format!(r"Software\filemove-test-{}-{name}", std::process::id());
-            let tree = TempTree::new();
-            let gui = tree.file("two words/filemove-gui.exe");
-            Self {
-                integration: ExplorerIntegration { classes, gui },
-                tree,
-            }
+            Self(TemporaryExplorer::new(name))
+        }
+
+        fn set(&self, scope: ExplorerScope) {
+            self.0.integration.set(scope, BypassKey::ScrollLock).unwrap();
+            assert_eq!(self.0.integration.scope(), scope);
         }
 
         fn string(&self, path: &str, name: &str) -> String {
-            let key = CURRENT_USER
-                .open(format!(r"{}\{path}", self.integration.classes))
-                .unwrap();
-            key.get_string(name).unwrap()
+            let key = CURRENT_USER.open(format!(r"{}\{path}", self.0.integration.classes));
+            key.unwrap().get_string(name).unwrap()
         }
 
-        fn child_count(&self) -> usize {
-            CURRENT_USER
-                .open(&self.integration.classes)
-                .unwrap()
-                .keys()
-                .unwrap()
-                .count()
-        }
-    }
-
-    impl Drop for TemporaryKey {
-        fn drop(&mut self) {
-            let _ = CURRENT_USER.remove_tree(&self.integration.classes);
+        /// Names of the keys below the classes.
+        fn classes(&self) -> Vec<String> {
+            let classes = CURRENT_USER.open(&self.0.integration.classes).unwrap();
+            classes.keys().unwrap().collect()
         }
     }
 
     #[test]
-    fn unregister_leaves_nothing_behind() {
-        let key = TemporaryKey::new("all");
-        let integration = &key.integration;
-        let gui = integration.gui.display();
-        assert!(!integration.is_registered());
-        integration.unregister().unwrap();
+    fn turning_it_off_leaves_nothing_behind() {
+        let setup = Setup::new("all");
+        assert_eq!(setup.0.integration.scope(), ExplorerScope::Off);
+        for scope in [
+            ExplorerScope::Off,
+            ExplorerScope::Menu,
+            ExplorerScope::Menu,
+            ExplorerScope::Off,
+            ExplorerScope::Full,
+            ExplorerScope::Full,
+            ExplorerScope::Off,
+        ] {
+            setup.set(scope);
+            if scope == ExplorerScope::Off {
+                assert_eq!(setup.classes(), Vec::<String>::new());
+                assert_eq!(setup.0.integration.shell_settings(), None);
+            }
+        }
+    }
 
-        integration.register().unwrap();
-        integration.register().unwrap();
-        assert!(integration.is_registered());
+    #[test]
+    fn the_menu_starts_the_window_program() {
+        let setup = Setup::new("menu");
+        setup.set(ExplorerScope::Menu);
+        let gui = setup.0.integration.gui.display();
         assert_eq!(
-            key.string(r"Directory\Background\shell\filemove.paste\command", ""),
+            setup.string(r"Directory\Background\shell\filemove.paste\command", ""),
             format!(r#""{gui}" paste "%V\.""#)
         );
         assert_eq!(
-            key.string(r"*\shell\filemove.select\command", ""),
+            setup.string(r"*\shell\filemove.select\command", ""),
             format!(r#""{gui}" select "%1""#)
         );
-        assert_eq!(key.string(r"*\shell\filemove.select", "MUIVerb"), "Filemove...");
+        assert_eq!(setup.string(r"*\shell\filemove.select", "MUIVerb"), "Filemove...");
+    }
 
-        integration.unregister().unwrap();
-        assert!(!integration.is_registered());
-        assert_eq!(key.child_count(), 0);
+    #[test]
+    fn the_shell_extension_is_registered_with_its_settings() {
+        let setup = Setup::new("full");
+        setup.set(ExplorerScope::Full);
+        let server = format!(r"CLSID\{HANDLER_CLASS}\InprocServer32");
+        assert_eq!(setup.string(&server, ""), setup.0.integration.library.to_string_lossy());
+        assert_eq!(setup.string(&server, "ThreadingModel"), "Apartment");
+        assert_eq!(
+            setup.string(&format!(r"CLSID\{HANDLER_CLASS}"), "MayChangeDefaultMenu"),
+            ""
+        );
+        assert_eq!(
+            setup.0.integration.shell_settings(),
+            Some(ShellSettings {
+                gui: setup.0.integration.gui.clone(),
+                bypass_key: BypassKey::ScrollLock.virtual_key(),
+            })
+        );
+        // The menu alone turns the shell extension off again.
+        setup.set(ExplorerScope::Menu);
+        assert_eq!(setup.0.integration.shell_settings(), None);
+        assert!(!setup.classes().contains(&"CLSID".to_string()));
     }
 
     #[test]
     fn entries_of_other_programs_are_kept() {
-        let key = TemporaryKey::new("others");
-        let classes = CURRENT_USER.create(&key.integration.classes).unwrap();
+        let setup = Setup::new("others");
+        let classes = CURRENT_USER.create(&setup.0.integration.classes).unwrap();
         classes.create(r"Directory\shell\other").unwrap();
         classes.create("Drive").unwrap().set_string("name", "value").unwrap();
-        key.integration.register().unwrap();
-        key.integration.unregister().unwrap();
+        setup.set(ExplorerScope::Full);
+        setup.set(ExplorerScope::Off);
         classes.open(r"Directory\shell\other").unwrap();
         assert!(classes.open(r"Directory\Background").is_err());
-        assert_eq!(key.string("Drive", "name"), "value");
-        assert_eq!(key.child_count(), 2);
+        assert_eq!(setup.string("Drive", "name"), "value");
+        assert_eq!(setup.classes(), ["Directory", "Drive"]);
     }
 
     #[test]
     fn another_installation_is_not_this_one() {
-        let key = TemporaryKey::new("moved");
-        key.integration.register().unwrap();
+        let setup = Setup::new("moved");
+        setup.set(ExplorerScope::Menu);
         let moved = ExplorerIntegration {
-            gui: key.tree.file("moved.exe"),
-            ..key.integration.clone()
+            gui: setup.0.tree.file("moved.exe"),
+            ..setup.0.integration.clone()
         };
-        assert!(!moved.is_registered());
-        moved.register().unwrap();
-        assert!(moved.is_registered());
-        assert!(!key.integration.is_registered());
+        assert_eq!(moved.scope(), ExplorerScope::Off);
+        moved.set(ExplorerScope::Full, BypassKey::Off).unwrap();
+        assert_eq!(moved.scope(), ExplorerScope::Full);
+        assert_eq!(setup.0.integration.scope(), ExplorerScope::Off);
+    }
+
+    #[test]
+    fn missing_programs_are_not_registered() {
+        let setup = Setup::new("missing");
+        let missing = ExplorerIntegration {
+            library: setup.0.tree.join("missing.dll"),
+            ..setup.0.integration.clone()
+        };
+        missing.set(ExplorerScope::Full, BypassKey::Off).unwrap_err();
+        assert_eq!(missing.scope(), ExplorerScope::Off);
+        missing.set(ExplorerScope::Menu, BypassKey::Off).unwrap();
+        assert_eq!(missing.scope(), ExplorerScope::Menu);
     }
 }

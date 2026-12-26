@@ -384,7 +384,7 @@ Commands:
   pause       Pause a job of the running queue
   resume      Continue a job that is paused, was cancelled, or failed
   cancel      Stop a job of the running queue
-  register    Add filemove to the context menu of Explorer for this user
+  register    Let filemove perform the pastes and drops of Explorer, and add it to the context menu
   unregister  Remove filemove from Explorer again
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)

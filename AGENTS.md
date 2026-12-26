@@ -403,7 +403,7 @@ A binary only crate keeps its binary in `src/main.rs`.
   The library prints nothing, reporting progress through the `TransferObserver` trait. The library modules:
     - `config.rs` - The `[filemove]` user config section, shared by every front end
     - `config_file.rs` - Saving changed settings without touching the rest of the config file
-    - `explorer.rs` - Registering filemove in Explorer
+    - `explorer.rs` - Registering the context menu entries and the shell extension in Explorer
     - `file_list.rs` - Parsing the file lists that other programs offer on the clipboard and in a drag
     - `clipboard.rs` - Reading the files on the Windows clipboard
     - `job.rs` - The transfer job, its state, and the results of its files
@@ -425,6 +425,11 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `index_sync.rs` - Collecting index changes in batches while a job runs
 - `crates/filemove-gui/` → `filemove-gui` - The window of filemove with its job queue, built on gpui-kit.
   It has its own `AGENTS.md` with its architecture notes.
+- `crates/filemove-shell/` → `filemove_shell.dll` - The drop handler that hands the pastes and drops of Explorer
+  to `filemove-gui`. It runs inside Explorer, so it does no file work and catches every panic.
+    - `decision.rs` - Which drops are taken
+    - `handler.rs` - The COM object that Explorer asks, and starting the window program
+    - `data_object.rs` - The formats of a data object, and reporting a move that was taken
 - `crates/slb/` → `slb` - Check and format prose with semantic line breaks. The library modules:
     - `options.rs` - Rule set and the options controlling checking and formatting
     - `paragraph.rs` - Hard break markers and the paragraph built from prose lines

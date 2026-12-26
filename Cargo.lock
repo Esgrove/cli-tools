@@ -1582,6 +1582,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cli-tools-filemove-shell"
+version = "17.3.0"
+dependencies = [
+ "anyhow",
+ "cli-tools-common",
+ "cli-tools-filemove",
+ "proptest",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "cli-tools-flipdate"
 version = "17.3.0"
 dependencies = [

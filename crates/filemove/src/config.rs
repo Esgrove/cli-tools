@@ -43,6 +43,8 @@ pub struct FilemoveConfig {
     pub max_jobs: Option<NonZeroUsize>,
     /// What the close button of the window does.
     pub close_button: CloseButton,
+    /// The key that leaves a paste or drop to Explorer while it is held.
+    pub bypass_key: BypassKey,
     /// Type of each listed drive, by its letter or share.
     pub drives: BTreeMap<String, DriveType>,
     /// Limits that differ from the defaults of a type.
@@ -58,6 +60,21 @@ pub enum CloseButton {
     Minimize,
     /// Quit the app, after asking when files are transferred.
     Quit,
+}
+
+/// The key that leaves a paste or drop to Explorer while it is held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BypassKey {
+    /// Scroll Lock.
+    #[default]
+    ScrollLock,
+    /// Caps Lock.
+    CapsLock,
+    /// Num Lock.
+    NumLock,
+    /// No key.
+    Off,
 }
 
 impl FilemoveConfig {
@@ -115,6 +132,19 @@ impl FilemoveConfig {
         RunSettings {
             large_file_size: self.backend().large_file_size,
             ..settings
+        }
+    }
+}
+
+impl BypassKey {
+    /// Number of the key in Windows, or 0 for none.
+    #[must_use]
+    pub const fn virtual_key(self) -> u32 {
+        match self {
+            Self::ScrollLock => 0x91,
+            Self::CapsLock => 0x14,
+            Self::NumLock => 0x90,
+            Self::Off => 0,
         }
     }
 }

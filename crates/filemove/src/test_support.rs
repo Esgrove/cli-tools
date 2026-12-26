@@ -5,8 +5,14 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use cli_tools_common::file_handling::{ChunkObserver, CopyOptions, CopyProgress, StagedCopy};
+#[cfg(windows)]
+use cli_tools_common::test_support::TempTree;
 use cli_tools_common::{OverwritePolicy, RegularFileIdentity, RenameOutcome};
+#[cfg(windows)]
+use windows_registry::CURRENT_USER;
 
+#[cfg(windows)]
+use crate::explorer::ExplorerIntegration;
 use crate::transfer::{SystemBackend, TransferBackend};
 
 /// The real file operations on two volumes, with a hook before every copy.
@@ -22,6 +28,17 @@ pub struct Gate {
     is_open: Mutex<bool>,
     /// Signals that it was opened.
     changed: Condvar,
+}
+
+/// A registration in Explorer below a key that Explorer does not read, which is deleted with the value.
+#[cfg(windows)]
+pub struct TemporaryExplorer {
+    /// The registration of empty files with the names of the programs.
+    pub integration: ExplorerIntegration,
+    /// The directory of the programs.
+    pub tree: TempTree,
+    /// Key of the user that holds everything.
+    root: String,
 }
 
 /// Called with the path of every file that is about to be copied.
@@ -83,5 +100,35 @@ impl Gate {
     pub fn pass(&self) {
         let is_open = self.is_open.lock().unwrap_or_else(PoisonError::into_inner);
         drop(self.changed.wait_while(is_open, |is_open| !*is_open));
+    }
+}
+
+#[cfg(windows)]
+impl TemporaryExplorer {
+    /// Create an empty registration. The name keeps the tests of a process apart.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let root = format!(r"Software\filemove-test-{}-{name}", std::process::id());
+        let tree = TempTree::new();
+        tree.file("two words/filemove-gui.exe");
+        tree.file("two words/filemove_shell.dll");
+        Self {
+            integration: ExplorerIntegration::below(&root, &tree.join("two words")),
+            tree,
+            root,
+        }
+    }
+
+    /// The stored bypass key, while the shell extension is on.
+    #[must_use]
+    pub fn bypass_key(&self) -> Option<u32> {
+        self.integration.shell_settings().map(|settings| settings.bypass_key)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TemporaryExplorer {
+    fn drop(&mut self) {
+        let _ = CURRENT_USER.remove_tree(&self.root);
     }
 }
