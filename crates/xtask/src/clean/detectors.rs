@@ -73,6 +73,7 @@ struct WalkOutput {
 #[derive(Default)]
 struct DirInspection {
     has_cmake_cache: bool,
+    has_cmake_files_dir: bool,
     has_cmake_lists: bool,
     has_git_entry: bool,
     has_cargo_toml: bool,
@@ -100,7 +101,7 @@ pub enum SkipReason {
     },
     /// Target directory exists but contains no files.
     Empty,
-    /// `CMake` build directory shares a directory with `CMakeLists.txt` or `.git`.
+    /// Directory with a `CMakeCache.txt` that holds sources too, or is not known to be only a build directory.
     InSourceBuild,
     /// Target path failed the dangerous-path safety check.
     UnsafePath(String),
@@ -274,16 +275,19 @@ fn walk_project_dir(
 
     // Check for a `CMake` build directory first so we prune descending into build trees immediately.
     if inspection.has_cmake_cache {
-        if inspection.has_cmake_lists || inspection.has_git_entry {
-            output.skipped.push(SkippedTarget {
-                label: format!("CMake build ({})", path_label(directory)),
-                path: directory.to_path_buf(),
-                reason: SkipReason::InSourceBuild,
-            });
-        } else {
+        let is_build_directory = !inspection.has_cmake_lists
+            && !inspection.has_git_entry
+            && inspection.has_cmake_files_dir
+            && has_outside_cmake_source(directory);
+        if is_build_directory {
             output.targets.push(cmake_target(directory, context.options));
             return output;
         }
+        output.skipped.push(SkippedTarget {
+            label: format!("CMake build ({})", path_label(directory)),
+            path: directory.to_path_buf(),
+            reason: SkipReason::InSourceBuild,
+        });
     }
 
     // Check for a Rust Cargo project paired with a real (non-symlink) `target/` directory.
@@ -423,6 +427,9 @@ fn inspect_directory_entries(
                 }
                 ".cargo" => {
                     inspection.has_cargo_dir = true;
+                }
+                "CMakeFiles" if file_type.is_dir() => {
+                    inspection.has_cmake_files_dir = true;
                 }
                 "target" if file_type.is_dir() => {
                     inspection.has_real_target_dir = true;
@@ -626,6 +633,36 @@ fn cmake_target(build_dir: &Path, options: &CleanOptions) -> CleanTarget {
     }
 }
 
+/// Whether the `CMakeCache.txt` in `build_dir` records a source directory outside `build_dir`.
+///
+/// Running `cmake` by mistake leaves a cache in a source directory, which must never be deleted.
+/// A cache that cannot be read or names no source directory counts as such a directory.
+fn has_outside_cmake_source(build_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(build_dir.join("CMakeCache.txt")) else {
+        return false;
+    };
+    let cache = String::from_utf8_lossy(&bytes);
+    let Some(source) = cmake_cache_path(&cache, "CMAKE_HOME_DIRECTORY") else {
+        return false;
+    };
+    // A build that was moved with its sources still names the old location of both.
+    if cmake_cache_path(&cache, "CMAKE_CACHEFILE_DIR").is_some_and(|recorded| source.starts_with(recorded)) {
+        return false;
+    }
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    !canonical(source).starts_with(canonical(build_dir))
+}
+
+/// Read the path stored under `key` in the text of a `CMakeCache.txt`, whose lines are `KEY:TYPE=VALUE`.
+fn cmake_cache_path<'cache>(cache: &'cache str, key: &str) -> Option<&'cache Path> {
+    cache
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':')?.split_once('='))
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+}
+
 /// Whether `path` exists on disk as a real directory rather than a symlink or file.
 fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
@@ -755,11 +792,74 @@ mod test_detectors {
         assert!(paths.contains(&dunce::canonicalize(tree.join("env-target")).unwrap()));
     }
 
+    /// Write the cache and the `CMakeFiles` directory of a configured build,
+    /// where `source` is the source directory it records.
+    fn configure_cmake(tree: &TempTree, build: &str, source: &Path) {
+        tree.dir(&format!("{build}/CMakeFiles"));
+        tree.file_with(
+            &format!("{build}/CMakeCache.txt"),
+            format!(
+                "# This is the CMakeCache file.\nCMAKE_BUILD_TYPE:STRING=Release\n\
+                 CMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_HOME_DIRECTORY:INTERNAL={}\n",
+                tree.join(build).to_string_lossy().replace('\\', "/"),
+                source.to_string_lossy().replace('\\', "/"),
+            ),
+        );
+    }
+
+    /// The paths of the discovered targets, relative to `tree`.
+    fn discovered_paths(tree: &TempTree) -> Vec<PathBuf> {
+        let options = project_only_options(Some(tree.path()), CliCleanOverrides::default());
+        discover_targets_with_env(&options, tree.path(), Platform::MacOs, &PlatformEnv::default())
+            .unwrap()
+            .targets
+            .iter()
+            .map(|target| target.path.strip_prefix(tree.path()).unwrap().to_path_buf())
+            .collect()
+    }
+
+    #[test]
+    fn a_source_directory_with_a_stray_cmake_cache_is_not_a_target() {
+        let tree = TempTree::with_entries(&[".git/"]);
+        tree.file_with("sub/src/main.cpp", "int main() {}\n");
+        tree.file_with("sub/native/CMakeLists.txt", "project(native)\n");
+        configure_cmake(&tree, "sub", &tree.join("sub/native"));
+        assert_eq!(discovered_paths(&tree), Vec::<PathBuf>::new());
+
+        // The directory that ran "cmake ." names itself.
+        configure_cmake(&tree, "sub", &tree.join("sub"));
+        assert_eq!(discovered_paths(&tree), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_cmake_cache_without_a_source_directory_or_build_files_is_not_a_target() {
+        let tree = TempTree::new();
+        tree.dir("no-key/CMakeFiles");
+        tree.file_with("no-key/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Release\n");
+        tree.dir("empty-key/CMakeFiles");
+        tree.file_with("empty-key/CMakeCache.txt", "CMAKE_HOME_DIRECTORY:INTERNAL=\n");
+        configure_cmake(&tree, "no-files", &tree.join("app"));
+        std::fs::remove_dir(tree.join("no-files/CMakeFiles")).unwrap();
+        assert_eq!(discovered_paths(&tree), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_moved_in_source_build_is_not_a_target_and_a_build_of_a_moved_source_is() {
+        let tree = TempTree::new();
+        tree.dir("moved/CMakeFiles");
+        tree.file_with(
+            "moved/CMakeCache.txt",
+            "CMAKE_CACHEFILE_DIR:INTERNAL=/old/place\nCMAKE_HOME_DIRECTORY:INTERNAL=/old/place/native\n",
+        );
+        configure_cmake(&tree, "app/build", &tree.join("missing"));
+        assert_eq!(discovered_paths(&tree), vec![Path::new("app").join("build")]);
+    }
+
     #[test]
     fn detects_out_of_source_cmake_and_skips_in_source_builds() {
         let tree = TempTree::new();
         tree.file_with("cpp-app/CMakeLists.txt", "project(app)\n");
-        tree.file_with("cpp-app/build/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Release\n");
+        configure_cmake(&tree, "cpp-app/build", &tree.join("cpp-app"));
         tree.file_with("cpp-app/build/app.o", "obj");
         tree.file_with("in-source/CMakeLists.txt", "project(bad)\n");
         tree.file_with("in-source/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Debug\n");

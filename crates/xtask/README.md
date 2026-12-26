@@ -206,8 +206,10 @@ xtask cache-clean
 ```
 
 `xtask clean` discovers Rust `target/` directories (including nested workspaces and redirected Cargo targets)
-and out-of-source CMake build directories (`CMakeCache.txt` without `CMakeLists.txt` or `.git` in the same folder),
-and inspects platform-specific global caches when they exist on disk:
+and out-of-source CMake build directories.
+A CMake build directory holds `CMakeCache.txt` and `CMakeFiles` without `CMakeLists.txt` or `.git`,
+and its cache names a source directory outside of it. Any other directory with a `CMakeCache.txt` is left alone.
+It also inspects platform-specific global caches when they exist on disk:
 
 - Cross-platform: `go-build` (`$GOCACHE` or OS cache dir), `ccache` (`$CCACHE_DIR` or OS cache dir),
   and `cargo-registry` (`${CARGO_HOME:-~/.cargo}/registry/cache` and `registry/src`).

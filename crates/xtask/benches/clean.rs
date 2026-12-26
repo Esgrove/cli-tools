@@ -39,7 +39,14 @@ fn discovery_tree() -> TempTree {
         let repo = format!("cpp-repo-{index:02}");
         tree.file_with(&format!("{repo}/CMakeLists.txt"), "project(demo)\n");
         tree.file_with(&format!("{repo}/src/main.cpp"), "int main() { return 0; }\n");
-        tree.file_with(&format!("{repo}/build/CMakeCache.txt"), "CMAKE_BUILD_TYPE=Release\n");
+        tree.dir(&format!("{repo}/build/CMakeFiles"));
+        tree.file_with(
+            &format!("{repo}/build/CMakeCache.txt"),
+            format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\n",
+                tree.join(&repo).to_string_lossy().replace('\\', "/")
+            ),
+        );
         for object in 0..15 {
             tree.file_with(&format!("{repo}/build/obj/file_{object}.o"), "obj");
         }

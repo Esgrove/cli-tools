@@ -1199,6 +1199,31 @@ fn run_xtask_clean(directory: &Path, config_path: &str, args: &[&str]) -> Output
         .expect("xtask clean should start")
 }
 
+/// Write the cache and the `CMakeFiles` directory of a configured build of `source`.
+fn configure_cmake(tree: &TempTree, build: &str, source: &Path) {
+    tree.dir(&format!("{build}/CMakeFiles"));
+    tree.file_with(
+        &format!("{build}/CMakeCache.txt"),
+        format!(
+            "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_HOME_DIRECTORY:INTERNAL={}\n",
+            source.to_string_lossy().replace('\\', "/")
+        ),
+    );
+}
+
+#[test]
+fn clean_keeps_a_source_directory_with_a_stray_cmake_cache() {
+    let tree = TempTree::with_entries(&[".git/"]);
+    tree.file_with("sub/src/main.cpp", "int main() {}\n");
+    tree.file_with("sub/native/CMakeLists.txt", "project(native)\n");
+    configure_cmake(&tree, "sub", &tree.join("sub/native"));
+
+    let output = run_xtask_clean(tree.path(), "", &["-f", "-p", "-a", "0"]);
+
+    assert!(output.status.success(), "{}", stdout(&output));
+    assert!(tree.join("sub/src/main.cpp").exists());
+}
+
 #[test]
 fn clean_dryrun_reports_sizes_and_quiet_only_prints_warnings() {
     let tree = TempTree::with_entries(&[".git/"]);
@@ -1274,7 +1299,7 @@ fn clean_works_outside_any_repository_or_cargo_project() {
     tree.file_with("rust-proj/Cargo.toml", "[package]\nname = 'r'\n");
     tree.file_with("rust-proj/target/release/bin", vec![b'r'; 2000]);
     tree.file_with("cpp-proj/CMakeLists.txt", "project(cpp)\n");
-    tree.file_with("cpp-proj/build/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Release\n");
+    configure_cmake(&tree, "cpp-proj/build", &tree.join("cpp-proj"));
     tree.file_with("cpp-proj/build/app.o", vec![b'c'; 1500]);
 
     let output = run_xtask_clean(tree.path(), "", &["-d", "-p", "-a", "0"]);
