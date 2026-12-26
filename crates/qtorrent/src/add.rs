@@ -222,6 +222,7 @@ impl<'a> TorrentAdder<'a> {
             file_updates::apply_excluded_file_priorities(
                 self.client,
                 &info_hash,
+                &info.torrent.files(),
                 &excluded_indices,
                 wait_for_metadata,
                 observer,
@@ -239,6 +240,7 @@ impl<'a> TorrentAdder<'a> {
 
     /// Complete the remaining filtered setup steps for a torrent already accepted by qBittorrent.
     ///
+    /// `info` is the parsed torrent, whose file names have to match the ones the server lists.
     /// Applies and verifies excluded file priorities when `verify_priorities` is true,
     /// then starts the torrent when `start_torrent` is true.
     ///
@@ -246,15 +248,23 @@ impl<'a> TorrentAdder<'a> {
     /// Returns an error if excluded file priorities cannot be verified or starting the torrent fails.
     pub async fn resume_filtered_setup(
         &self,
-        info_hash: &str,
+        info: &TorrentInfo,
         excluded_indices: &[usize],
         verify_priorities: bool,
         start_torrent: bool,
         observer: &mut impl AddObserver,
     ) -> Result<()> {
+        let info_hash = &info.info_hash;
         if verify_priorities && !excluded_indices.is_empty() {
-            file_updates::apply_excluded_file_priorities(self.client, info_hash, excluded_indices, false, observer)
-                .await?;
+            file_updates::apply_excluded_file_priorities(
+                self.client,
+                info_hash,
+                &info.torrent.files(),
+                excluded_indices,
+                false,
+                observer,
+            )
+            .await?;
         }
         if start_torrent {
             self.client.start_torrent(info_hash).await.with_context(|| {
@@ -539,6 +549,7 @@ mod test_torrent_adder {
     use std::sync::{Arc, Mutex};
 
     use crate::test_server::{Route, route, serve};
+    use crate::torrent::File;
     use crate::utils::test_torrent_info_helpers::create_torrent_info;
 
     use super::*;
@@ -570,6 +581,62 @@ mod test_torrent_adder {
         let mut client = QBittorrentClient::new("127.0.0.1", serve(routes).await);
         client.login("user", "password").await?;
         Ok(client)
+    }
+
+    /// File of a multi-file torrent with the given name.
+    fn torrent_file(name: &str) -> File {
+        File {
+            length: 10,
+            path: vec![name.to_owned()],
+            ..File::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn another_file_at_an_excluded_index_leaves_the_torrent_paused() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let port = crate::test_server::serve_with(
+            vec![
+                route("/api/v2/auth/login", 200, "Ok."),
+                route("/api/v2/torrents/add", 200, "Ok."),
+                route(
+                    "/api/v2/torrents/files",
+                    200,
+                    r#"[{"index":0,"name":"Show/show.mkv","priority":1},{"index":1,"name":"Show/bonus.mkv","priority":0}]"#,
+                ),
+                route("/api/v2/torrents/filePrio", 200, ""),
+                route("/api/v2/torrents/start", 200, ""),
+            ],
+            move |request| {
+                recorded.lock().unwrap().push(request.to_owned());
+                None
+            },
+        )
+        .await;
+        let mut client = QBittorrentClient::new("127.0.0.1", port);
+        client.login("user", "password").await?;
+        let mut info = create_torrent_info("Show.torrent", Some("Show"), None, true, false, None);
+        info.excluded_indices = vec![1];
+        info.torrent.info.files = Some(["show.mkv", "notes.txt"].map(torrent_file).to_vec());
+        let options = AddOptions::default();
+        let names = NameSuggester::default();
+
+        let result = TorrentAdder::new(&client, &options, &names).add(info, &mut ()).await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("was left paused"), "{error}");
+        assert!(
+            error.contains("notes.txt") && error.contains("Show/bonus.mkv"),
+            "{error}"
+        );
+        let requests = requests.lock().unwrap().clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("/filePrio") || request.contains("/start"))
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -636,6 +703,7 @@ mod test_torrent_adder {
             let mut info = create_torrent_info("Show.torrent", Some("Show.mkv"), None, true, false, None);
             info.info_hash = "test_hash".to_owned();
             info.excluded_indices = vec![1];
+            info.torrent.info.files = Some(["show.mkv", "notes.txt"].map(torrent_file).to_vec());
             let options = AddOptions {
                 paused,
                 ..AddOptions::default()

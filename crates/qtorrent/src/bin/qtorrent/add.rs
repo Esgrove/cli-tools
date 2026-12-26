@@ -216,7 +216,7 @@ impl QTorrent {
                         };
                         adder
                             .resume_filtered_setup(
-                                &info_hash,
+                                &info,
                                 &pending.excluded_indices,
                                 verify_priorities,
                                 start_torrent,
