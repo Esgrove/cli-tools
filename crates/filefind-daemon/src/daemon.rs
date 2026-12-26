@@ -458,6 +458,7 @@ impl Daemon {
             } else if needs_unavailable_retry && self.last_periodic_scan.elapsed() >= retry_interval {
                 self.last_periodic_scan = Instant::now();
                 self.ipc_state.state.store(DaemonStateInfo::Scanning);
+                self.revive_watches();
                 if let Err(error) = self.rescan_and_restart_usn(false).await {
                     warn!("Unavailable root retry failed, will retry: {error:#}");
                     self.recovery_pending = true;
@@ -470,6 +471,9 @@ impl Daemon {
                 if watcher_error || periodic {
                     self.last_periodic_scan = Instant::now();
                     self.ipc_state.state.store(DaemonStateInfo::Scanning);
+                    if periodic {
+                        self.revive_watches();
+                    }
                     if let Err(error) = self.rescan_and_restart_usn(false).await {
                         warn!("Watched paths could not be reconciled: {error:#}");
                         self.recovery_pending = true;
@@ -502,6 +506,7 @@ impl Daemon {
                 IpcToDaemon::Rescan => {
                     info!("Received rescan command via IPC");
                     self.ipc_state.state.store(DaemonStateInfo::Scanning);
+                    self.revive_watches();
                     if let Err(error) = self.rescan_and_restart_usn(false).await {
                         warn!("Requested rescan incomplete, will retry: {error:#}");
                         self.recovery_pending = true;
@@ -551,6 +556,13 @@ impl Daemon {
         }
 
         Ok(())
+    }
+
+    /// Watch the paths whose watch has died again, before a scan that finds what changed in the meantime.
+    fn revive_watches(&self) {
+        if let Some(watcher) = &self.file_watcher {
+            watcher.revive_watches();
+        }
     }
 
     /// Rescan configured paths, rebuild the directory path cache, and restart USN monitors.

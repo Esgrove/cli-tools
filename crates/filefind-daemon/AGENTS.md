@@ -18,6 +18,7 @@ and the root `AGENTS.md` for the general workspace rules.
 - `usn.rs` - USN journal monitoring
 - `usn_buffer.rs` - Bounds checked readers for raw USN record buffers, shared by MFT and USN parsing
 - `watcher.rs` - File system watcher for non-NTFS drives
+- `watcher/dead_watches.rs` - Watches that the operating system ended, until their paths are registered again
 - `watcher/pending_events.rs` - Debouncing watcher events and pairing the two halves of a rename
 
 ## MFT reading on NTFS drives
@@ -96,7 +97,13 @@ and the root `AGENTS.md` for the general workspace rules.
   the watcher is replaced by one that also watches that drive.
   Such a drive has no journal to catch up from, so the daemon walks the configured paths once at startup.
 - A share whose server rejects change notifications, such as a NAS answering with Win32 error 58,
-  reports one watcher error, and its changes reach the index only through the periodic scan.
+  accepts every watch and ends it at once, so its changes reach the index only through the periodic scan.
+  Only its first failure is logged as a warning and requests a scan.
+- A watch that dies, after an error or when its root is gone, requests a scan
+  and is registered again by the next periodic or requested scan, or as soon as an unavailable root is back.
+  A dead watch does not turn on the short retry interval of roots that were never registered.
+  The state is in `watcher/dead_watches.rs`.
+  The `notify` callback never takes a lock that is held during a call into `notify`, since that would deadlock.
 - An elevated daemon runs in its own logon session and may not reach a UNC path the user's session reaches,
   while a mapped drive letter works when `EnableLinkedConnections` is set.
 - A delete event for a watched root never removes entries,

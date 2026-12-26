@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,8 +27,10 @@ use filefind_common::types::FileChangeEvent;
 use filefind_common::walk::{ScanEntry, WalkReport, walk_directory, walk_directory_report};
 use filefind_common::{extract_drive_letter, get_persistent_drive_mapping, is_unc_path, normalize_drive_root};
 
+mod dead_watches;
 mod pending_events;
 
+use dead_watches::DeadWatches;
 use pending_events::PendingEvents;
 
 /// Default debounce duration to coalesce rapid file changes.
@@ -57,14 +59,28 @@ pub struct FileWatcher {
     /// A watcher error means changes may have been missed.
     rescan_needed: Arc<AtomicBool>,
 
-    /// Number of configured paths successfully registered with the OS watcher.
-    registered_watches: Arc<AtomicUsize>,
+    /// Registered paths whose watch the operating system ended.
+    dead_watches: Arc<DeadWatches>,
 
     /// Underlying OS watcher kept alive so newly available roots can be registered without recreating healthy watches.
     watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
 
-    /// Normalized paths already registered with `watcher`.
+    /// Normalized paths that were registered with `watcher`, also those whose watch has died.
     registered_paths: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+/// Receives the events and errors of `notify` on its thread.
+struct NotifyHandler {
+    /// The paths being watched.
+    watched_paths: Vec<PathBuf>,
+    /// Shutdown flag of the watcher.
+    shutdown: Arc<AtomicBool>,
+    /// Set when changes may have been missed.
+    rescan_needed: Arc<AtomicBool>,
+    /// Watches that the operating system ended.
+    dead_watches: Arc<DeadWatches>,
+    /// Passes the events on to be debounced.
+    events: mpsc::Sender<Event>,
 }
 
 impl FileWatcher {
@@ -91,7 +107,7 @@ impl FileWatcher {
             recursive,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -109,7 +125,7 @@ impl FileWatcher {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -154,44 +170,19 @@ impl FileWatcher {
 
         // Create a channel for notify events
         let (notify_tx, mut notify_rx) = mpsc::channel(1000);
-
-        // Create the watcher
-        let watcher_shutdown = shutdown.clone();
-        let rescan_needed = Arc::clone(&self.rescan_needed);
-        let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            if watcher_shutdown.load(Ordering::Relaxed) {
-                return;
-            }
-
-            match res {
-                Ok(event) => {
-                    if event.need_rescan() {
-                        warn!("File watcher reported overflow or rescan flag, requesting reconciliation");
-                        rescan_needed.store(true, Ordering::Release);
-                    }
-                    // Use blocking send since we're in a sync callback
-                    if notify_tx.blocking_send(event).is_err() {
-                        rescan_needed.store(true, Ordering::Release);
-                    }
-                }
-                Err(error) => {
-                    error!("File watcher error: {}", error);
-                    rescan_needed.store(true, Ordering::Release);
-                }
-            }
-        })
-        .context("Failed to create file watcher")?;
+        let handler = self.notify_handler(notify_tx);
+        let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |result| handler.handle(result))
+            .context("Failed to create file watcher")?;
 
         // Add paths to watch and record which ones actually registered.
         let mut initial_registered = HashSet::new();
-        let registered = Self::watch_configured_paths(&mut watcher, &watched_paths, recursive, &mut initial_registered);
+        Self::watch_configured_paths(&mut watcher, &watched_paths, recursive, &mut initial_registered);
         if let Ok(mut paths) = self.registered_paths.lock() {
             *paths = initial_registered;
         }
         if let Ok(mut guard) = self.watcher.lock() {
             *guard = Some(watcher);
         }
-        self.registered_watches.store(registered, Ordering::Release);
 
         // Spawn async task to process events with debouncing
         let process_shutdown = shutdown.clone();
@@ -245,47 +236,27 @@ impl FileWatcher {
     /// Register any configured paths that were unavailable at startup and are now accessible.
     ///
     /// Existing healthy watches stay registered on the same OS watcher so queued events are never dropped.
+    /// A path whose watch died waits for [`Self::revive_watches`].
     /// Returns the number of newly registered paths.
     pub fn ensure_watches(&self) -> usize {
-        let Ok(mut watcher_guard) = self.watcher.lock() else {
-            return 0;
-        };
-        let Some(ref mut watcher) = *watcher_guard else {
-            return 0;
-        };
-        let Ok(mut registered_paths) = self.registered_paths.lock() else {
-            return 0;
-        };
-        let mode = if self.recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-
-        let mut added = 0usize;
-        for path in &self.watched_paths {
-            if registered_paths.contains(path) || !path.exists() {
-                continue;
-            }
-            match watcher.watch(path, mode) {
-                Ok(()) => {
-                    info!("Watching newly available path: {}", path.display());
-                    registered_paths.insert(path.clone());
-                    added += 1;
-                }
-                Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
-            }
-        }
-        if added > 0 {
-            self.registered_watches.store(registered_paths.len(), Ordering::Release);
-        }
-        added
+        self.register_paths(|path, registered_paths| !registered_paths.contains(path))
     }
 
-    /// Return whether any configured watched path has not yet registered with the OS watcher.
+    /// Register the paths whose watch died and that are accessible again.
+    ///
+    /// This belongs to the periodic scan, and not to the scan that a dead watch asks for,
+    /// since a share that ends every watch would then be scanned without a pause.
+    /// Returns the number of registered paths.
+    pub fn revive_watches(&self) -> usize {
+        self.register_paths(|path, _| self.dead_watches.contains(path))
+    }
+
+    /// Return whether any configured path has never been registered with the OS watcher.
+    ///
+    /// A path whose watch died does not count, so it does not turn on the short scan interval.
     #[must_use]
     pub fn has_unregistered_paths(&self) -> bool {
-        self.registered_watch_count() < self.watched_paths.len()
+        self.registered_path_count() < self.watched_paths.len()
     }
 
     /// Ask for a scan of the watched paths, since changes may have been missed.
@@ -298,10 +269,10 @@ impl FileWatcher {
         self.rescan_needed.swap(false, Ordering::AcqRel)
     }
 
-    /// Return the number of configured paths successfully registered with the OS watcher.
+    /// Return the number of configured paths with a live OS watch.
     #[must_use]
     pub fn registered_watch_count(&self) -> usize {
-        self.registered_watches.load(Ordering::Acquire)
+        self.registered_path_count().saturating_sub(self.dead_watches.count())
     }
 
     /// Return whether the watcher watches exactly `paths`, comparing drive roots the way the watcher stores them.
@@ -328,6 +299,61 @@ impl FileWatcher {
         &self.exclude_patterns
     }
 
+    /// The handler of the events that `notify` reports for this watcher.
+    fn notify_handler(&self, events: mpsc::Sender<Event>) -> NotifyHandler {
+        NotifyHandler {
+            watched_paths: self.watched_paths.clone(),
+            shutdown: Arc::clone(&self.shutdown),
+            rescan_needed: Arc::clone(&self.rescan_needed),
+            dead_watches: Arc::clone(&self.dead_watches),
+            events,
+        }
+    }
+
+    /// Number of configured paths that were registered, with a live or a dead watch.
+    fn registered_path_count(&self) -> usize {
+        self.registered_paths.lock().map_or(0, |paths| paths.len())
+    }
+
+    /// Register the accessible paths that `is_selected` picks, and return how many were registered.
+    fn register_paths(&self, is_selected: impl Fn(&Path, &HashSet<PathBuf>) -> bool) -> usize {
+        let Ok(mut watcher_guard) = self.watcher.lock() else {
+            return 0;
+        };
+        let Some(ref mut watcher) = *watcher_guard else {
+            return 0;
+        };
+        let Ok(mut registered_paths) = self.registered_paths.lock() else {
+            return 0;
+        };
+        let mode = if self.recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+
+        let mut added = 0usize;
+        for path in &self.watched_paths {
+            if !is_selected(path, &registered_paths) || !path.exists() {
+                continue;
+            }
+            // The new watch can die before `watch` returns, so the old one is forgotten first.
+            self.dead_watches.revive(path);
+            match watcher.watch(path, mode) {
+                Ok(()) => {
+                    info!("Watching newly available path: {}", path.display());
+                    registered_paths.insert(path.clone());
+                    added += 1;
+                }
+                Err(error) if registered_paths.contains(path) => {
+                    self.dead_watches.bury([path], &error.to_string());
+                }
+                Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
+            }
+        }
+        added
+    }
+
     /// Check if a path should be excluded based on the exclusion patterns.
     #[cfg(test)]
     fn should_exclude(&self, path: &Path) -> bool {
@@ -336,27 +362,25 @@ impl FileWatcher {
             || filefind_common::scope::matches_exclude_globs(&path_str, &self.exclude_globs)
     }
 
-    /// Register each configured path with the underlying `notify` watcher and return how many succeeded.
+    /// Register each configured path with the underlying `notify` watcher and record the ones that succeeded.
     fn watch_configured_paths(
         watcher: &mut RecommendedWatcher,
         paths: &[PathBuf],
         recursive: bool,
         registered_paths: &mut HashSet<PathBuf>,
-    ) -> usize {
+    ) {
         let mode = if recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
 
-        let mut registered = 0usize;
         for path in paths {
             if path.exists() {
                 match watcher.watch(path, mode) {
                     Ok(()) => {
                         info!("Watching path: {}", path.display());
                         registered_paths.insert(path.clone());
-                        registered += 1;
                     }
                     Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
                 }
@@ -364,7 +388,6 @@ impl FileWatcher {
                 Self::log_inaccessible_path(path);
             }
         }
-        registered
     }
 
     /// Log a descriptive warning for a path that could not be watched.
@@ -432,9 +455,67 @@ impl Default for FileWatcher {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+}
+
+impl NotifyHandler {
+    /// Pass an event on, or record what an error says about the watches.
+    fn handle(&self, result: notify::Result<Event>) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        match result {
+            Ok(event) => self.handle_event(event),
+            Err(error) => self.handle_error(&error),
+        }
+    }
+
+    /// Pass an event on, unless it says that a watched path itself is gone.
+    fn handle_event(&self, event: Event) {
+        if event.need_rescan() {
+            warn!("File watcher reported overflow or rescan flag, requesting reconciliation");
+            self.rescan_needed.store(true, Ordering::Release);
+        }
+        if event.kind.is_remove() {
+            let gone_roots = event.paths.iter().filter(|path| self.watched_paths.contains(path));
+            if gone_roots.clone().next().is_some() {
+                // `notify` stops watching a root it reports as removed.
+                self.bury(gone_roots, "the path is gone");
+                return;
+            }
+        }
+        if let Some(path) = event.paths.first() {
+            self.dead_watches.prove(path);
+        }
+        // Use blocking send since this runs in a sync callback.
+        if self.events.blocking_send(event).is_err() {
+            self.rescan_needed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Record the watches that an error ended. An error without a path may concern all of them.
+    fn handle_error(&self, error: &notify::Error) {
+        if error.paths.is_empty() {
+            self.bury(&self.watched_paths, &error.to_string());
+            return;
+        }
+        let failed_roots = error.paths.iter().filter(|path| self.watched_paths.contains(path));
+        if failed_roots.clone().next().is_some() {
+            self.bury(failed_roots, &error.to_string());
+        } else {
+            error!("File watcher error: {error}");
+            self.rescan_needed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Record dead watches, and request a scan when changes may have been missed.
+    fn bury<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>, reason: &str) {
+        if self.dead_watches.bury(paths, reason) {
+            self.rescan_needed.store(true, Ordering::Release);
         }
     }
 }
@@ -552,6 +633,79 @@ mod tests {
         assert!(!watcher.take_rescan_request());
     }
 
+    /// A started watcher of a temporary directory, and a second handler of its events.
+    fn started_watcher(root: &Path) -> (FileWatcher, NotifyHandler) {
+        let watcher = FileWatcher::new(vec![root.to_path_buf()], Vec::new(), 100, true);
+        let _receiver = watcher.start().unwrap();
+        let (events, _) = mpsc::channel(10);
+        let handler = watcher.notify_handler(events);
+        assert_eq!(watcher.registered_watch_count(), 1);
+        (watcher, handler)
+    }
+
+    #[tokio::test]
+    async fn a_watch_that_died_is_registered_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let error = || notify::Error::generic("the network name is gone");
+        let failures: [notify::Result<Event>; 3] = [
+            Err(error().add_path(root.clone())),
+            Err(error()),
+            Ok(Event::new(notify::EventKind::Remove(notify::event::RemoveKind::Folder)).add_path(root.clone())),
+        ];
+        for failure in failures {
+            let (watcher, handler) = started_watcher(&root);
+
+            handler.handle(failure);
+
+            assert_eq!(watcher.registered_watch_count(), 0);
+            assert!(watcher.take_rescan_request());
+            assert!(!watcher.has_unregistered_paths(), "the short scan interval is off");
+            assert_eq!(
+                watcher.ensure_watches(),
+                0,
+                "the scan of the failure does not register the path"
+            );
+            assert_eq!(watcher.revive_watches(), 1);
+            assert_eq!(watcher.registered_watch_count(), 1);
+            assert_eq!(watcher.revive_watches(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_that_ends_every_watch_asks_for_one_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let (watcher, handler) = started_watcher(&root);
+        let fail = || handler.handle(Err(notify::Error::generic("not supported").add_path(root.clone())));
+
+        fail();
+        assert!(watcher.take_rescan_request());
+        for _ in 0..3 {
+            assert_eq!(watcher.revive_watches(), 1);
+            fail();
+            assert_eq!(watcher.registered_watch_count(), 0);
+            assert!(!watcher.take_rescan_request());
+        }
+
+        // A watch that delivered an event works, so the next failure counts again.
+        watcher.revive_watches();
+        watcher.dead_watches.prove(&root.join("changed.txt"));
+        fail();
+        assert!(watcher.take_rescan_request());
+    }
+
+    #[tokio::test]
+    async fn an_error_of_a_path_inside_a_root_keeps_the_watch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (watcher, handler) = started_watcher(temp.path());
+        handler.handle(Err(
+            notify::Error::generic("access denied").add_path(temp.path().join("locked"))
+        ));
+        assert_eq!(watcher.registered_watch_count(), 1);
+        assert!(watcher.take_rescan_request());
+    }
+
     #[test]
     fn test_should_exclude() {
         let watcher = FileWatcher {
@@ -566,7 +720,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -588,7 +742,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -614,7 +768,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -642,7 +796,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -667,7 +821,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -688,7 +842,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -792,7 +946,7 @@ mod tests {
             recursive: true,
             shutdown: Arc::new(AtomicBool::new(false)),
             rescan_needed: Arc::new(AtomicBool::new(false)),
-            registered_watches: Arc::new(AtomicUsize::new(0)),
+            dead_watches: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
             registered_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -938,6 +1092,42 @@ mod tests {
 
         assert!(!matches_exclude_patterns("any_file.txt", &patterns));
         assert!(!matches_exclude_patterns("", &patterns));
+    }
+}
+
+#[cfg(test)]
+mod test_removed_root {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_root_that_comes_back_is_watched_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("share");
+        std::fs::create_dir(&root).unwrap();
+        let watcher = FileWatcher::new(vec![root.clone()], Vec::new(), 100, true);
+        let (mut receiver, _shutdown) = watcher.start().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        std::fs::remove_dir(&root).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watcher.registered_watch_count() == 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(watcher.registered_watch_count(), 0);
+        assert!(watcher.take_rescan_request());
+        assert_eq!(watcher.revive_watches(), 0, "the path is still gone");
+
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(watcher.revive_watches(), 1);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .unwrap();
+        assert!(change.is_some());
+        watcher.stop();
     }
 }
 
