@@ -118,6 +118,13 @@ pub fn repair_frame(id: &str, body: &[u8], tag: &Id3v2Tag) -> Option<Repair> {
     })
 }
 
+/// Whether a frame with this id holds a date, in the version it was read from or the one it is written as.
+pub fn is_date_frame(id: &str) -> bool {
+    DATE_FRAMES
+        .iter()
+        .any(|date_frame| date_frame.id == id || date_frame.written_as == id)
+}
+
 /// Decode the text of a text frame body, joining multiple values with " / ".
 ///
 /// Returns `None` for an unknown text encoding.

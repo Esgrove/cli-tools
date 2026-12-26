@@ -227,9 +227,9 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
     for frame in raw.frames() {
         let decoded =
             decode_isolated_frame(raw.header, &raw.isolated_frame(frame), options).and_then(|decoded| match decoded {
-                // lofty skips a frame it cannot parse and reads the rest of the tag,
+                // lofty skips a frame it cannot parse and reads the rest of the tag, and keeps a wrong date as text,
                 // so a strict read of the frame tells whether it was rejected and why.
-                Some(tag) if tag.is_empty() => {
+                Some(tag) if tag.is_empty() || holds_date_as_text(&tag) => {
                     decode_isolated_frame(raw.header, &raw.isolated_frame(frame), strict_options).map(|_| Some(tag))
                 }
                 other => Ok(other),
@@ -274,6 +274,12 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
         }
     }
     FrameTag { tag, unreadable }
+}
+
+/// Whether a date frame was read as plain text, since its content is not a date.
+fn holds_date_as_text(tag: &Id3v2Tag) -> bool {
+    tag.into_iter()
+        .any(|frame| matches!(frame, Frame::Text(_)) && id3_repair::is_date_frame(frame.id_str()))
 }
 
 /// Find the `ID3 ` chunk of an AIFF or WAV file and locate the frames of the tag in it.
