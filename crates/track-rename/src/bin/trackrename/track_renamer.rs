@@ -863,18 +863,8 @@ impl TrackRenamer {
             return;
         }
 
-        let subcrates_directory = match serato_crate::default_subcrates_directory() {
-            Ok(Some(directory)) => directory,
-            Ok(None) => return,
-            Err(error) => {
-                if self.config.verbose {
-                    eprintln!(
-                        "{}",
-                        format!("Could not determine Serato Subcrates directory: {error}").yellow()
-                    );
-                }
-                return;
-            }
+        let Some(subcrates_directory) = &self.config.serato_subcrates else {
+            return;
         };
 
         if !subcrates_directory.is_dir() {
@@ -1309,6 +1299,32 @@ mod test_track_renamer {
 
         assert!(track.not_processed);
         assert_eq!(renamer.stats.to_rename, 0);
+    }
+
+    /// Run on two tracks with the same formatted name in different directories.
+    fn run_with_duplicates(serato_subcrates: PathBuf) {
+        let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
+        let tree = TempTree::new();
+        for path in ["A/one.mp3", "B/two.mp3"] {
+            copy(&source, tree.file(path)).unwrap();
+        }
+        let mut config = Config::new_for_tests();
+        config.test_mode = false;
+        config.no_state = true;
+        config.silent = true;
+        config.serato_subcrates = Some(serato_subcrates);
+        let mut renamer = TrackRenamer::new_with_config(tree.path().to_path_buf(), config);
+        renamer.run().unwrap();
+        assert!(tree.exists("A/Basic Tags - Song (16-44).mp3") && tree.exists("B/Basic Tags - Song (16-44).mp3"));
+    }
+
+    #[test]
+    fn duplicates_are_written_to_the_configured_serato_directory() {
+        let serato = TempTree::new();
+        run_with_duplicates(serato.path().to_path_buf());
+        assert_eq!(serato.files(), ["Duplicates.crate"]);
+        let duplicates = SeratoCrate::from_file(&serato.join("Duplicates.crate")).unwrap();
+        assert_eq!(duplicates.track_count(), 2);
     }
 
     /// A file that cannot be renamed is reported and counted, and the tracks after it are still renamed.

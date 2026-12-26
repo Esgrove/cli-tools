@@ -20,6 +20,7 @@ fn run_trackprint(arguments: &[&Path]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_trackprint"))
         .args(arguments)
         .env("CLI_TOOLS_CONFIG", "")
+        .env("CLI_TOOLS_SERATO_SUBCRATES", "")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()

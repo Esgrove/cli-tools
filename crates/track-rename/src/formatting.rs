@@ -152,7 +152,8 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"(?i)\bDj\b", "DJ"),
         // Ensure one whitespace after "feat."
         (r"\bfeat\.([A-Za-z0-9])", "feat. $1"),
-        // Drops the exclamation mark of "Dirty!", so "(Dirty!)" becomes "(Dirty)" and "Song Dirty!" becomes "Song Dirty"
+        // Drops the exclamation mark of "Dirty!",
+        // so "(Dirty!)" becomes "(Dirty)" and "Song Dirty!" becomes "Song Dirty"
         (r"(?i)\bdirty!", "Dirty"),
         // Removes "Original Mix" with case-insensitivity
         (r"(?i)\(Original Mix\)", ""),

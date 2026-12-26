@@ -3,6 +3,7 @@
 //! Combines the command line flags with the `[track_rename]` section of the user config file.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::RenamerArgs;
 
 use cli_tools_common::colorize_bool;
+use track_rename::serato::serato_crate;
 
 /// Section of the shared `cli-tools.toml` user config that holds the trackrename settings.
 const CONFIG_SECTION: &str = "track_rename";
@@ -33,6 +35,8 @@ pub struct Config {
     pub verbose: bool,
     pub write_all_tags: bool,
     pub overwrite_existing: bool,
+    /// Directory that the Serato crate of duplicates is written to, or `None` to write no crate.
+    pub serato_subcrates: Option<PathBuf>,
 }
 
 /// User config options from the `[track_rename]` section of the user config file.
@@ -79,6 +83,7 @@ impl Config {
             verbose: args.verbose,
             write_all_tags: args.all_tags,
             overwrite_existing: args.overwrite,
+            serato_subcrates: Self::serato_subcrates_directory(args.verbose),
         })
     }
 
@@ -91,6 +96,19 @@ impl Config {
             test_mode: true,
             ..Default::default()
         }
+    }
+
+    /// The Serato directory of the user, or `None` when it is turned off or cannot be determined.
+    fn serato_subcrates_directory(verbose: bool) -> Option<PathBuf> {
+        serato_crate::default_subcrates_directory().unwrap_or_else(|error| {
+            if verbose {
+                eprintln!(
+                    "{}",
+                    format!("Could not determine Serato Subcrates directory: {error}").yellow()
+                );
+            }
+            None
+        })
     }
 }
 
@@ -203,6 +221,10 @@ mod test_config {
         assert!(!config.write_all_tags, "write_all_tags should be false");
         assert!(!config.overwrite_existing, "overwrite_existing should be false");
         assert!(config.excluded_tracks.is_empty(), "excluded_tracks should be empty");
+        assert_eq!(
+            config.serato_subcrates, None,
+            "tests should not reach the Serato directory"
+        );
     }
 
     #[test]
@@ -425,6 +447,7 @@ mod test_config {
             verbose: true,
             write_all_tags: true,
             overwrite_existing: true,
+            serato_subcrates: None,
         };
 
         let serialized = toml::to_string(&original).expect("Failed to serialize Config to TOML");
@@ -492,6 +515,7 @@ mod test_config {
             verbose: true,
             write_all_tags: true,
             overwrite_existing: true,
+            serato_subcrates: None,
         };
         let output = format!("{config}");
         assert!(output.contains("true"), "Display with all true should contain 'true'");
