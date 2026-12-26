@@ -9,7 +9,10 @@ use cli_tools_filemove::{JobId, JobState, VerifyMode, WaitReason};
 use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt as _;
 
-use crate::control_ids::{HANDLE, JOB_ROW, PAUSE, REMOVE, RESUME, STOP, UNATTENDED, VERIFY, of_job};
+use crate::control_ids::{
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, HANDLE, JOB_ROW, PAUSE, REMOVE, RESUME, RETRY, STOP, UNATTENDED,
+    VERIFY, of_job,
+};
 use crate::test_helpers::Fixture;
 
 #[gpui_kit::test]
@@ -153,4 +156,42 @@ async fn waiting_jobs_are_moved_and_started_with_the_keyboard(cx: &mut TestAppCo
     fixture.wait_for_state(cx, second, JobState::Running).await;
     gate.open();
     fixture.wait_for_state(cx, fourth, JobState::Finished).await;
+}
+
+#[gpui_kit::test]
+async fn an_answer_for_all_files_is_asked_for_once(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        fixture.tree.file_with(&format!("to/{name}"), "existing");
+    }
+    let id = fixture.copy(&["one.txt", "two.txt", "three.txt"]);
+    fixture
+        .wait_for(cx, move |window, _| {
+            window.try_find(of_job(ANSWER_OVERWRITE, id)).is_some()
+        })
+        .await;
+    fixture.drive(cx, |window, cx| {
+        window.click(of_job(APPLY_TO_ALL, id), cx);
+        window.click(of_job(ANSWER_OVERWRITE, id), cx);
+    });
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    assert_eq!(fixture.tree.read("to/three.txt"), "three.txt");
+    fixture.drive(cx, |window, _| {
+        assert!(window.try_find(of_job(ANSWER_SKIP, id)).is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn failed_files_are_tried_again_as_a_new_job(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    // A directory in the place of the file fails the copy.
+    fixture.tree.dir("to/one.txt");
+    let id = fixture.copy(&["one.txt", "two.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    assert_eq!(fixture.job(id).progress.files_failed, 1);
+    std::fs::remove_dir(fixture.tree.join("to/one.txt")).unwrap();
+    fixture.drive(cx, |window, cx| window.click(of_job(RETRY, id), cx));
+    let retry = fixture.queue.jobs()[1].id;
+    fixture.wait_for_state(cx, retry, JobState::Finished).await;
+    assert_eq!(fixture.tree.read("to/one.txt"), "one.txt");
 }

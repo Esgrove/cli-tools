@@ -35,6 +35,21 @@ pub const VERIFY: &str = "job-verify";
 /// Chooses whether a job may ask.
 pub const UNATTENDED: &str = "job-unattended";
 
+/// Skips a file whose target exists.
+pub const ANSWER_SKIP: &str = "answer-skip";
+
+/// Gives a file whose target exists another name.
+pub const ANSWER_RENAME: &str = "answer-rename";
+
+/// Replaces an existing target that is older.
+pub const ANSWER_OLDER: &str = "answer-older";
+
+/// Replaces an existing target.
+pub const ANSWER_OVERWRITE: &str = "answer-overwrite";
+
+/// Makes the answer count for the whole job.
+pub const APPLY_TO_ALL: &str = "answer-apply-to-all";
+
 /// The id of a control in the row of a job.
 #[must_use]
 pub fn of_job(control: &'static str, id: JobId) -> ElementId {

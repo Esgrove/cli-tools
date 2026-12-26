@@ -24,7 +24,7 @@ const JOB_NUMBER_WIDTH: Pixels = px(28.0);
 
 impl AppView {
     /// One job with its paths, its state, and its numbers.
-    pub(crate) fn render_row(row: &JobRow, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_row(&self, row: &JobRow, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let hovered = theme.colors.list_hover;
         let id = row.id();
@@ -57,6 +57,12 @@ impl AppView {
                     .child(render_paths(row, cx))
                     .child(render_numbers(row, cx))
                     .child(Self::render_controls(row, cx)),
+            )
+            .children(
+                row.status
+                    .conflict
+                    .as_ref()
+                    .map(|conflict| self.render_conflict(id, conflict, cx)),
             )
             .context_menu(move |menu, _, _| fill_row_menu(menu, entries, &view))
     }

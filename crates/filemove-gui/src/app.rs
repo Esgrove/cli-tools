@@ -22,6 +22,8 @@ pub struct AppView {
     session: Session,
     /// One row per job, in the order of the queue.
     pub(crate) rows: Vec<JobRow>,
+    /// Whether the answer to a question counts for all files of its job.
+    pub(crate) apply_to_all: bool,
     /// Why the latest command was refused.
     error: Option<SharedString>,
     /// When the rows were last read. Updates from before that are out of date.
@@ -48,6 +50,7 @@ impl AppView {
         Self {
             session,
             rows: Vec::new(),
+            apply_to_all: false,
             error: None,
             updated: Instant::now(),
             _subscriptions: vec![follow_system(window, cx)],
@@ -145,7 +148,7 @@ impl Render for AppView {
                     .gap_1()
                     .p_2()
                     .overflow_y_scroll()
-                    .children(self.rows.iter().map(|row| Self::render_row(row, cx))),
+                    .children(self.rows.iter().map(|row| self.render_row(row, cx))),
             )
             .children(self.error.clone().map(|error| {
                 div()
