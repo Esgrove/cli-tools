@@ -54,8 +54,10 @@ pub struct TrackRenamer {
     tracks_count: usize,
     /// Paths of the tracks whose tags could not be read or walked, for the failure log.
     failed_files: Vec<String>,
-    /// Indices of the processed tracks by lowercase formatted name, for duplicate detection.
-    processed_files: HashMap<String, Vec<usize>>,
+    /// The processed tracks by lowercase formatted name, for duplicate detection.
+    processed_files: HashMap<String, Vec<ProcessedFile>>,
+    /// Paths of files that a renamed track replaced. The tracks gathered at these paths are gone.
+    overwritten_paths: Vec<PathBuf>,
     /// Number of tracks per genre.
     genres: HashMap<String, usize>,
     /// Number of tracks per tag version.
@@ -68,6 +70,15 @@ pub struct TrackRenamer {
     path_changes: Vec<PathChange>,
     /// Old paths of the renamed and converted tracks, whose state entries are removed after the run.
     replaced_paths: Vec<PathBuf>,
+}
+
+/// A processed track in the list of duplicate names.
+#[derive(Debug)]
+struct ProcessedFile {
+    /// Index of the track.
+    index: usize,
+    /// Its path after processing.
+    path: PathBuf,
 }
 
 /// Terminal output settings shared by all tracks during processing.
@@ -302,6 +313,11 @@ impl TrackRenamer {
         prefetch: Prefetch,
         headers: &OutputHeaders,
     ) -> Result<()> {
+        if self.is_overwritten(&track.path) {
+            // Another track has this path now, and is the one to store and to report.
+            track.not_processed = true;
+            return Ok(());
+        }
         self.print_directory_change(track);
         self.check_genre_mapping(track);
 
@@ -317,7 +333,7 @@ impl TrackRenamer {
             .needs_processing
             .unwrap_or_else(|| self.needs_processing(track));
         if !needs_processing {
-            self.record_processed(track.name.to_lowercase(), index);
+            self.record_processed(track.name.to_lowercase(), index, &track.path);
             return Ok(());
         }
 
@@ -371,7 +387,7 @@ impl TrackRenamer {
         } else if !self.config.tags_only && tag_outcome.allows_rename() {
             self.rename_file(track, &formatted_name, &formatted_name_lower, headers)?;
         }
-        self.record_processed(formatted_name_lower, index);
+        self.record_processed(formatted_name_lower, index, &track.path);
         Ok(())
     }
 
@@ -669,8 +685,11 @@ impl TrackRenamer {
         self.stats.renamed += 1;
         if is_overwrite {
             self.stats.overwritten += 1;
-            // Remove the pre-existing entry so it is not counted as a duplicate
-            self.processed_files.remove(formatted_name_lower);
+            // The replaced track is not a duplicate, unlike one of the same name in another place.
+            if let Some(files) = self.processed_files.get_mut(formatted_name_lower) {
+                files.retain(|file| !is_same_path(&file.path, &track.path));
+            }
+            self.overwritten_paths.push(track.path.clone());
         }
         track.print_divider(self.tracks_count, headers.max_index_width);
         Ok(())
@@ -706,9 +725,19 @@ impl TrackRenamer {
         self.stats.duplicates += 1;
     }
 
-    /// Remember the index of a processed track under its lowercase name for duplicate detection.
-    fn record_processed(&mut self, name: String, index: usize) {
-        self.processed_files.entry(name).or_default().push(index);
+    /// Remember a processed track under its lowercase name for duplicate detection.
+    fn record_processed(&mut self, name: String, index: usize, path: &Path) {
+        self.processed_files.entry(name).or_default().push(ProcessedFile {
+            index,
+            path: path.to_path_buf(),
+        });
+    }
+
+    /// Whether a renamed track replaced the file at this path.
+    fn is_overwritten(&self, path: &Path) -> bool {
+        self.overwritten_paths
+            .iter()
+            .any(|overwritten| is_same_path(overwritten, path))
     }
 
     /// Print statistics, logs and duplicates after all tracks have been processed.
@@ -814,24 +843,26 @@ impl TrackRenamer {
         Ok(())
     }
 
-    /// Print all paths for duplicate tracks and create a Serato "Duplicates" crate.
-    fn print_all_duplicates(&self) {
-        // Get all tracks with multiple paths for the same name.
-        // Convert to vector so names can be sorted.
+    /// The names that more than one track has, with these tracks, sorted by name.
+    fn duplicate_tracks(&self) -> Vec<(&String, Vec<&Track>)> {
         let mut duplicate_tracks: Vec<(&String, Vec<&Track>)> = self
             .processed_files
             .iter()
-            .filter_map(|(name, indices)| {
-                let tracks: Vec<_> = indices.iter().filter_map(|&index| self.tracks.get(index)).collect();
+            .filter_map(|(name, files)| {
+                let tracks: Vec<_> = files.iter().filter_map(|file| self.tracks.get(file.index)).collect();
                 (tracks.len() > 1).then_some((name, tracks))
             })
             .collect();
+        duplicate_tracks.sort_unstable();
+        duplicate_tracks
+    }
 
+    /// Print all paths for duplicate tracks and create a Serato "Duplicates" crate.
+    fn print_all_duplicates(&self) {
+        let duplicate_tracks = self.duplicate_tracks();
         if duplicate_tracks.is_empty() {
             return;
         }
-
-        duplicate_tracks.sort_unstable();
 
         if !self.config.silent {
             println!(
@@ -1022,6 +1053,13 @@ fn confirm() -> bool {
         print_error!("Failed to read the answer: {error}");
         false
     })
+}
+
+/// Whether two paths name the same file, also when only their capitalization differs.
+fn is_same_path(first: &Path, second: &Path) -> bool {
+    first == second
+        || first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
+            && cli_tools_common::paths_refer_to_same_entry(first, second)
 }
 
 #[cfg(test)]
@@ -1327,6 +1365,53 @@ mod test_track_renamer {
         assert_eq!(serato.files(), ["Duplicates.crate"]);
         let duplicates = SeratoCrate::from_file(&serato.join("Duplicates.crate")).unwrap();
         assert_eq!(duplicates.track_count(), 2);
+    }
+
+    /// Rename the fixture copies in a tree with overwriting turned on.
+    fn run_with_overwrite(paths: &[&str]) -> (TempTree, TrackRenamer) {
+        let source = BASIC_TAGS_DIRECTORY.join("Basic Tags - Song - 16-44.mp3");
+        let tree = TempTree::new();
+        for path in paths {
+            copy(&source, tree.file(path)).unwrap();
+        }
+        let mut config = Config::new_for_tests();
+        config.test_mode = false;
+        config.no_state = true;
+        config.silent = true;
+        config.overwrite_existing = true;
+        let mut renamer = TrackRenamer::new_with_config(tree.path().to_path_buf(), config);
+        renamer.run().unwrap();
+        (tree, renamer)
+    }
+
+    #[test]
+    fn an_overwritten_file_is_not_its_own_duplicate() {
+        // The track that is replaced comes after the one that replaces it, and before it.
+        for name in ["Basic Tags  - Song (16-44).mp3", "Basic Tags - Song (16-44) .mp3"] {
+            let (tree, renamer) = run_with_overwrite(&[name, "Basic Tags - Song (16-44).mp3"]);
+            assert_eq!(tree.files(), ["Basic Tags - Song (16-44).mp3"]);
+            assert_eq!(renamer.stats.overwritten, 1);
+            assert_eq!(renamer.duplicate_tracks(), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_track_of_the_same_name_elsewhere_stays_a_duplicate_after_an_overwrite() {
+        let (tree, renamer) = run_with_overwrite(&[
+            "A/Basic Tags - Song (16-44).mp3",
+            "B/Basic Tags - Song (16-44) .mp3",
+            "B/Basic Tags - Song (16-44).mp3",
+        ]);
+        let duplicates = renamer.duplicate_tracks();
+        assert_eq!(duplicates.len(), 1);
+        let paths: Vec<&Path> = duplicates[0].1.iter().map(|track| track.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                tree.join("A/Basic Tags - Song (16-44).mp3"),
+                tree.join("B/Basic Tags - Song (16-44).mp3")
+            ]
+        );
     }
 
     /// A file that cannot be renamed is reported and counted, and the tracks after it are still renamed.

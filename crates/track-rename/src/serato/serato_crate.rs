@@ -3,6 +3,7 @@
 //! A crate file is a sequence of tag, length, and value entries with UTF-16BE strings,
 //! holding the version header, the column definitions, and the track paths.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -131,16 +132,18 @@ impl SeratoCrate {
         self.tracks.push(path);
     }
 
-    /// Add multiple track paths to the crate.
+    /// Add multiple track paths to the crate, each one once.
     pub fn add_tracks(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        self.tracks.extend(paths);
+        let mut added = HashSet::new();
+        self.tracks
+            .extend(paths.into_iter().filter(|path| added.insert(path.clone())));
     }
 
     /// Merge track paths into the crate, skipping paths that already exist.
     pub fn merge_tracks(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let existing: std::collections::HashSet<&PathBuf> = self.tracks.iter().collect();
-        let new_paths: Vec<PathBuf> = paths.into_iter().filter(|path| !existing.contains(path)).collect();
-        self.tracks.extend(new_paths);
+        let mut existing: HashSet<PathBuf> = self.tracks.iter().cloned().collect();
+        self.tracks
+            .extend(paths.into_iter().filter(|path| existing.insert(path.clone())));
     }
 
     /// Serialize this crate to the Serato binary `.crate` format.
@@ -801,6 +804,17 @@ mod test_create_crate {
         serato_crate.add_track(PathBuf::from("/Users/test/Music/song.mp3"));
         assert_eq!(serato_crate.track_count(), 1);
         assert_eq!(serato_crate.tracks[0], PathBuf::from("/Users/test/Music/song.mp3"));
+    }
+
+    #[test]
+    fn a_path_repeated_within_one_call_is_added_once() {
+        let paths = ["/music/a.mp3", "/music/b.mp3", "/music/a.mp3"].map(PathBuf::from);
+        let mut added = SeratoCrate::new("Added");
+        added.add_tracks(paths.clone());
+        assert_eq!(added.track_count(), 2);
+        let mut merged = SeratoCrate::new("Merged");
+        merged.merge_tracks(paths);
+        assert_eq!(merged.track_count(), 2);
     }
 
     #[test]
