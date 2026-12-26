@@ -5,6 +5,8 @@
 //! Only whole tokens of the label match at the edges of the name, so `Somethings` does not match `Something`.
 //! The matchers return byte offsets into the file name, so the rest of the name is kept as written.
 
+use std::ops::Range;
+
 /// Separators that split a label or file name into tokens.
 const LABEL_SEPARATORS: [char; 4] = ['.', ' ', '_', '-'];
 
@@ -39,6 +41,18 @@ pub(super) fn replace_trailing_label(name: &str, label: &str) -> Option<String> 
         }
     }
     None
+}
+
+/// Byte range of the first whole token run in `name` that spells the full `label`.
+pub(super) fn find_label(name: &str, label: &str) -> Option<Range<usize>> {
+    token_starts(name).find_map(|token_start| {
+        let tail = name.get(token_start..)?;
+        // Consecutive separators have empty tokens between them, which the match would otherwise include.
+        if tail.starts_with(is_label_separator) {
+            return None;
+        }
+        match_candidate_prefix(tail, label).map(|length| token_start..token_start + length)
+    })
 }
 
 /// Whether a character separates tokens in a label or file name.
@@ -189,6 +203,16 @@ mod test_label_matching {
             replace_leading_label("Something.Something.Second.1", "Something.Second").as_deref(),
             Some("Something.Second.1")
         );
+    }
+
+    #[test]
+    fn a_label_is_found_only_as_whole_tokens() {
+        assert_eq!(find_label("Modern.Artists.Art.Talk", "Art"), Some(15..18));
+        assert_eq!(find_label("Art", "Art"), Some(0..3));
+        assert_eq!(find_label("Clip..something_SECOND.1", "Something.Second"), Some(6..22));
+        assert_eq!(find_label("Modern.Artists.Smart", "Art"), None);
+        assert_eq!(find_label("", "Art"), None);
+        assert_eq!(find_label("a..b", "."), None);
     }
 
     #[test]

@@ -332,11 +332,14 @@ impl DotFormat<'_> {
     fn apply_suffix(&self, name: &str, suffix: &str) -> String {
         let mut new_name = name.to_string();
 
-        if new_name.starts_with(suffix) {
-            new_name = new_name.replacen(suffix, "", 1);
+        if let Some(range) = label::find_label(&new_name, suffix)
+            && range.start == 0
+        {
+            new_name.replace_range(range, "");
         }
 
-        if new_name.contains(suffix) {
+        if let Some(range) = label::find_label(&new_name, suffix) {
+            new_name.replace_range(range, suffix);
             self.remove_from_start(&mut new_name);
             return new_name;
         }
@@ -427,8 +430,10 @@ impl DotFormat<'_> {
     fn apply_prefix(name: &str, prefix: &str) -> String {
         let mut new_name = name.to_string();
 
-        if !new_name.starts_with(prefix) && new_name.contains(prefix) {
-            new_name = new_name.replacen(prefix, "", 1);
+        if let Some(range) = label::find_label(&new_name, prefix)
+            && range.start > 0
+        {
+            new_name.replace_range(range, "");
         }
 
         // A leading part of the label, in any spelling, is replaced with the full label so it is not duplicated.
@@ -2074,6 +2079,41 @@ mod test_directory_label_prefix {
         assert_eq!(
             format_with_prefix("SomethingSecond", "SomethingSecondary.1"),
             "SomethingSecond.SomethingSecondary.1"
+        );
+    }
+
+    #[test]
+    fn a_label_inside_a_longer_word_is_not_the_label() {
+        assert_eq!(
+            format_with_prefix("Art", "Modern Artists Talk"),
+            "Art.Modern.Artists.Talk"
+        );
+        assert_eq!(format_with_prefix("Art", "Artists Talk"), "Art.Artists.Talk");
+        assert_eq!(format_with_suffix("Art", "Artists Talk"), "Artists.Talk.Art");
+        assert_eq!(
+            format_with_suffix("Art", "Modern Artists Talk"),
+            "Modern.Artists.Talk.Art"
+        );
+        assert_eq!(format_with_suffix("Art", "Smart Talk"), "Smart.Talk.Art");
+    }
+
+    #[test]
+    fn a_whole_label_after_a_longer_word_is_found() {
+        assert_eq!(
+            format_with_prefix("Art", "Modern Artists Art Talk"),
+            "Art.Modern.Artists.Talk"
+        );
+        assert_eq!(
+            format_with_prefix("Something.Second", "Clip SomethingSecond 1"),
+            "Something.Second.Clip.1"
+        );
+        assert_eq!(
+            format_with_suffix("Something.Second", "SomethingSecond Clip 1"),
+            "Clip.1.Something.Second"
+        );
+        assert_eq!(
+            format_with_suffix("Art", "Modern Artists Art Talk"),
+            "Modern.Artists.Art.Talk"
         );
     }
 

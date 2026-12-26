@@ -414,6 +414,36 @@ fn prefix_dir_recursive_matches_partial_label_in_subdirectory_files() {
 }
 
 #[test]
+fn a_label_inside_a_longer_word_of_the_file_name_is_not_removed() {
+    let tree = TempTree::new();
+    for directory in ["prefix", "suffix", "Art"] {
+        tree.file_with(&format!("{directory}/Modern Artists Talk.mp4"), "one");
+        tree.file_with(&format!("{directory}/Artists Talk.mp4"), "two");
+    }
+    let home = TempTree::new();
+
+    let dryrun = run_dots(home.path(), &["-p", "--prefix", "Art"], &tree.join("prefix"));
+    assert_success(&dryrun);
+    assert!(
+        stdout(&dryrun).contains("Art.Modern.Artists.Talk.mp4"),
+        "{}",
+        stdout(&dryrun)
+    );
+    assert!(tree.exists("prefix/Modern Artists Talk.mp4"));
+
+    assert_success(&run_dots(home.path(), &["--prefix", "Art"], &tree.join("prefix")));
+    assert_success(&run_dots(home.path(), &["--suffix", "Art"], &tree.join("suffix")));
+    assert_success(&run_dots(home.path(), &["-b"], &tree.join("Art")));
+
+    assert!(tree.exists("prefix/Art.Modern.Artists.Talk.mp4"));
+    assert!(tree.exists("prefix/Art.Artists.Talk.mp4"));
+    assert!(tree.exists("suffix/Artists.Talk.Art.mp4"));
+    assert!(tree.exists("suffix/Modern.Artists.Talk.Art.mp4"));
+    assert!(tree.exists("Art/Art.Modern.Artists.Talk.mp4"));
+    assert!(tree.exists("Art/Art.Artists.Talk.mp4"));
+}
+
+#[test]
 fn suffix_dir_matches_partial_and_joined_labels_in_file_names() {
     let tree = TempTree::new();
     tree.file_with("Something Second/1.Something.mp4", "one");
