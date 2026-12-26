@@ -5,6 +5,8 @@
 //! It optimizes by first checking parent directories to avoid unnecessary
 //! filesystem queries for children of missing directories.
 //!
+//! The entries of a volume that is offline, or goes offline during the check, are kept.
+//!
 //! Pruning is parallelized by volume/drive to maximize throughput.
 
 use std::collections::{HashMap, HashSet};
@@ -12,6 +14,7 @@ use std::io;
 use std::path::Path;
 
 use anyhow::Result;
+use cli_tools_common::mount_root_is_available;
 use filefind_common::types::IndexedVolume;
 use filefind_common::{Database, FileSummary, extract_drive_letter_from_str};
 use rayon::prelude::*;
@@ -39,12 +42,8 @@ type EntryToCheck = FileSummary;
 
 /// Results from checking a single volume's entries.
 struct VolumeCheckResult {
-    /// Full paths of entries to delete.
-    paths_to_delete: Vec<String>,
-    /// Count of directories to be removed.
-    directories_removed: u64,
-    /// Count of files to be removed.
-    files_removed: u64,
+    /// Entries that no longer exist on disk.
+    missing: Vec<EntryToCheck>,
     /// Count of entries checked.
     entries_checked: u64,
     /// Count of filesystem checks skipped due to missing parent.
@@ -114,23 +113,7 @@ pub fn prune_volume_entries(database: &Database, volume_id: i64, verbose: bool) 
     }
 
     let result = check_volume_entries_with_probe(entries, &probe_path_presence);
-
-    let committed_revision = if result.paths_to_delete.is_empty() {
-        None
-    } else {
-        database
-            .with_committed_revision(|| database.delete_files_by_paths(&result.paths_to_delete))?
-            .1
-    };
-
-    let stats = PruneStats {
-        directories_removed: result.directories_removed,
-        files_removed: result.files_removed,
-        entries_checked: result.entries_checked,
-        checks_skipped: result.checks_skipped,
-        removed_paths: result.paths_to_delete,
-        committed_revision,
-    };
+    let stats = delete_missing_entries(database, vec![result], &probe_path_presence)?;
 
     info!(
         "Volume {} prune: checked {} entries, removed {} files and {} directories",
@@ -208,24 +191,7 @@ pub fn prune_multiple_volumes(
         .collect();
 
     // Step 3: Aggregate results and delete from database (sequential)
-    let mut stats = PruneStats::default();
-    let mut all_paths_to_delete: Vec<String> = Vec::new();
-
-    for result in volume_results {
-        stats.directories_removed += result.directories_removed;
-        stats.files_removed += result.files_removed;
-        stats.entries_checked += result.entries_checked;
-        stats.checks_skipped += result.checks_skipped;
-        all_paths_to_delete.extend(result.paths_to_delete);
-    }
-
-    if !all_paths_to_delete.is_empty() {
-        let (deleted, committed_revision) =
-            database.with_committed_revision(|| database.delete_files_by_paths(&all_paths_to_delete))?;
-        stats.committed_revision = committed_revision;
-        debug!("Deleted {} entries from database", deleted);
-    }
-    stats.removed_paths = all_paths_to_delete;
+    let stats = delete_missing_entries(database, volume_results, &probe_path_presence)?;
 
     info!(
         "Multi-volume prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
@@ -270,26 +236,7 @@ fn prune_missing_entries_with_probe(
         })
         .collect();
 
-    // Aggregate results
-    let mut stats = PruneStats::default();
-    let mut all_paths_to_delete: Vec<String> = Vec::new();
-
-    for result in volume_results {
-        stats.directories_removed += result.directories_removed;
-        stats.files_removed += result.files_removed;
-        stats.entries_checked += result.entries_checked;
-        stats.checks_skipped += result.checks_skipped;
-        all_paths_to_delete.extend(result.paths_to_delete);
-    }
-
-    // Delete all missing entries from database
-    if !all_paths_to_delete.is_empty() {
-        let (deleted, committed_revision) =
-            database.with_committed_revision(|| database.delete_files_by_paths(&all_paths_to_delete))?;
-        stats.committed_revision = committed_revision;
-        debug!("Deleted {} entries from database", deleted);
-    }
-    stats.removed_paths = all_paths_to_delete;
+    let stats = delete_missing_entries(database, volume_results, probe)?;
 
     info!(
         "Prune complete: checked {} entries, removed {} files and {} directories ({} checks skipped)",
@@ -299,11 +246,48 @@ fn prune_missing_entries_with_probe(
     Ok(stats)
 }
 
+/// Add up the results of the volumes and delete their missing entries from the database.
+///
+/// The root of every volume with missing entries is probed once more before that.
+/// A volume that went offline during the check answers that each of its paths is missing, and keeps all its entries.
+fn delete_missing_entries(
+    database: &Database,
+    results: Vec<VolumeCheckResult>,
+    probe: &(impl Fn(&Path) -> PathPresence + Sync),
+) -> Result<PruneStats> {
+    let mut stats = PruneStats::default();
+    let mut missing = Vec::new();
+    for result in results {
+        stats.entries_checked += result.entries_checked;
+        stats.checks_skipped += result.checks_skipped;
+        missing.extend(result.missing);
+    }
+
+    for entry in filter_online_volume_entries(database, missing, probe)? {
+        if entry.is_directory {
+            stats.directories_removed += 1;
+        } else {
+            stats.files_removed += 1;
+        }
+        stats.removed_paths.push(entry.full_path);
+    }
+    if !stats.removed_paths.is_empty() {
+        let (deleted, committed_revision) =
+            database.with_committed_revision(|| database.delete_files_by_paths(&stats.removed_paths))?;
+        stats.committed_revision = committed_revision;
+        debug!("Deleted {} entries from database", deleted);
+    }
+    Ok(stats)
+}
+
 /// Probe a path with `symlink_metadata`, distinguishing confirmed absence from access or I/O errors.
+///
+/// A path is only missing when its drive or share is there,
+/// since the system also reports the paths of a disconnected drive as not found.
 fn probe_path_presence(path: &Path) -> PathPresence {
     match std::fs::symlink_metadata(path) {
         Ok(_) => PathPresence::Present,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => PathPresence::Missing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && mount_root_is_available(path) => PathPresence::Missing,
         Err(_) => PathPresence::Unknown,
     }
 }
@@ -387,9 +371,7 @@ fn check_volume_entries_with_probe(
     probe: &(impl Fn(&Path) -> PathPresence + Sync),
 ) -> VolumeCheckResult {
     let mut result = VolumeCheckResult {
-        paths_to_delete: Vec::new(),
-        directories_removed: 0,
-        files_removed: 0,
+        missing: Vec::new(),
         entries_checked: 0,
         checks_skipped: 0,
     };
@@ -412,9 +394,8 @@ fn check_volume_entries_with_probe(
         if is_parent_missing(&entry.full_path, &missing_directories) {
             trace!("Skipping {} - parent directory is missing", entry.full_path);
             result.checks_skipped += 1;
-            result.paths_to_delete.push(entry.full_path.clone());
-            result.directories_removed += 1;
-            missing_directories.insert(entry.full_path);
+            missing_directories.insert(entry.full_path.clone());
+            result.missing.push(entry);
             continue;
         }
 
@@ -431,9 +412,8 @@ fn check_volume_entries_with_probe(
             }
             PathPresence::Missing => {
                 debug!("Directory no longer exists: {}", entry.full_path);
-                result.paths_to_delete.push(entry.full_path.clone());
-                result.directories_removed += 1;
-                missing_directories.insert(entry.full_path);
+                missing_directories.insert(entry.full_path.clone());
+                result.missing.push(entry);
             }
             PathPresence::Unknown => {
                 debug!("Preserving inaccessible directory: {}", entry.full_path);
@@ -449,8 +429,7 @@ fn check_volume_entries_with_probe(
         if is_parent_missing(&entry.full_path, &missing_directories) {
             trace!("Skipping {} - parent directory is missing", entry.full_path);
             result.checks_skipped += 1;
-            result.paths_to_delete.push(entry.full_path);
-            result.files_removed += 1;
+            result.missing.push(entry);
             continue;
         }
 
@@ -476,8 +455,7 @@ fn check_volume_entries_with_probe(
             PathPresence::Missing => {
                 trace!("Skipping {} - parent directory doesn't exist", entry.full_path);
                 result.checks_skipped += 1;
-                result.paths_to_delete.push(entry.full_path);
-                result.files_removed += 1;
+                result.missing.push(entry);
                 continue;
             }
             PathPresence::Unknown => {
@@ -490,8 +468,7 @@ fn check_volume_entries_with_probe(
 
         if probe(Path::new(&entry.full_path)) == PathPresence::Missing {
             debug!("File no longer exists: {}", entry.full_path);
-            result.paths_to_delete.push(entry.full_path);
-            result.files_removed += 1;
+            result.missing.push(entry);
         }
     }
 
@@ -960,6 +937,7 @@ mod test_prune_presence_safety {
     use std::fs::{self, File};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use filefind_common::FileEntry;
     use filefind_common::types::{IndexedVolume, VolumeType};
@@ -1010,6 +988,52 @@ mod test_prune_presence_safety {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_volume_that_goes_offline_during_the_check_keeps_its_entries() {
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "SHARE".into(),
+                "/share".into(),
+                VolumeType::Network,
+            ))
+            .unwrap();
+        for (path, is_directory) in [("/share", true), ("/share/show", true), ("/share/show/one.mkv", false)] {
+            let name = path.rsplit('/').next().unwrap().to_string();
+            database
+                .insert_file(&FileEntry::new(volume_id, name, path.into(), is_directory))
+                .unwrap();
+        }
+        let is_first = AtomicBool::new(true);
+
+        let stats = prune_missing_entries_with_probe(&database, false, &|_| {
+            if is_first.swap(false, Ordering::Relaxed) {
+                PathPresence::Present
+            } else {
+                PathPresence::Missing
+            }
+        })
+        .unwrap();
+
+        assert_eq!((stats.files_removed, stats.directories_removed), (0, 0));
+        assert_eq!(stats.removed_paths, Vec::<String>::new());
+        assert_eq!(get_entries_for_volume(&database, volume_id, None).unwrap().len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_on_a_drive_that_is_not_there_is_unknown() {
+        let Some(letter) = (b'D'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
+        else {
+            return;
+        };
+        let offline = format!(r"{letter}:\Media\movie.mkv");
+        assert_eq!(probe_path_presence(Path::new(&offline)), PathPresence::Unknown);
     }
 
     #[cfg(unix)]
