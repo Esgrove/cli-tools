@@ -5,19 +5,6 @@
 //!
 //! Uses postcard binary serialization for efficient, compact messages.
 
-// The Windows named pipe server calls raw Win32 APIs throughout this module.
-#![allow(unsafe_code, reason = "the Windows named pipe server calls the Win32 API")]
-
-#[cfg(not(windows))]
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
-#[cfg(not(windows))]
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
-#[cfg(not(windows))]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
-use std::os::windows::io::{FromRawHandle, IntoRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -26,23 +13,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cli_tools_common::PathChange;
+use cli_tools_common::ipc::{IpcAccess, IpcListener, IpcListenerOptions, IpcStream};
 use filefind_web::DaemonControl;
 use filefind_web::source::AnalyticsCache;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
-#[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree};
-#[cfg(windows)]
-use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-#[cfg(windows)]
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-#[cfg(windows)]
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX};
-#[cfg(windows)]
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-};
 
 use filefind_common::{
     AnalyticsQuery, Config, DaemonCommand, DaemonResponse, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery,
@@ -115,27 +90,6 @@ struct LiveSyncContext {
     database: Arc<Database>,
     /// User configuration used when draining queued external path changes.
     config: Config,
-}
-
-/// Bound Unix domain socket paired with the exclusive lock file that owns it for the daemon lifetime.
-#[cfg(not(windows))]
-struct BoundUnixSocket {
-    /// Listening Unix domain socket.
-    listener: UnixListener,
-    /// Open lock file holding the kernel advisory lock until the server shuts down.
-    _lock_file: File,
-}
-
-/// Security descriptor of the daemon pipe, freed when dropped.
-///
-/// The DACL lets interactively logged on users read and write the pipe,
-/// so the tray app and the CLI connect when the daemon runs elevated,
-/// and gives full access to SYSTEM, administrators, and the account that owns the pipe.
-/// Other local accounts, such as services and network logons, are denied.
-#[cfg(windows)]
-struct PipeSecurity {
-    /// Self-relative descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-    descriptor: PSECURITY_DESCRIPTOR,
 }
 
 /// Commands that can be sent to the daemon from the IPC server.
@@ -548,52 +502,18 @@ impl IpcServer {
     pub fn run_blocking_with_ready(&self, ready_sender: &SyncSender<Result<()>>) {
         info!("Starting IPC server");
 
-        #[cfg(windows)]
-        {
-            self.run_windows_blocking(ready_sender);
-        }
-
-        #[cfg(not(windows))]
-        {
-            self.run_unix_blocking(ready_sender);
-        }
-    }
-
-    /// Get the effective pipe/socket path.
-    ///
-    /// Returns the custom path if set, otherwise the default from [`get_ipc_path`].
-    fn effective_pipe_path(&self) -> &Path {
-        self.pipe_path.as_deref().unwrap_or_else(|| get_ipc_path().as_path())
-    }
-
-    /// Run the IPC server on Windows using named pipes (blocking version).
-    ///
-    /// The first pipe instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` before readiness is reported,
-    /// so clients can connect as soon as the spawn returns,
-    /// and a second daemon fails to start instead of silently sharing the pipe name.
-    /// The next instance is created before a connected client is served,
-    /// so clients never find the pipe missing between connections.
-    #[cfg(windows)]
-    fn run_windows_blocking(&self, ready_sender: &SyncSender<Result<()>>) {
         let pipe_path = self.effective_pipe_path();
-        let pipe_path_wide: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-
-        // Let interactive users connect when the daemon runs elevated, and keep other accounts out.
-        let pipe_security = match PipeSecurity::new() {
-            Ok(pipe_security) => pipe_security,
-            Err(error) => {
-                error!("Failed to create pipe security attributes: {error}");
-                let _ = ready_sender.send(Err(error));
-                return;
-            }
+        let options = IpcListenerOptions {
+            // The tray app and the CLI also connect when the daemon runs elevated.
+            access: IpcAccess::InteractiveUsers,
+            read_timeout: filefind_common::ipc::IPC_TIMEOUT,
+            write_timeout: filefind_common::IPC_QUERY_TIMEOUT,
         };
-        let security_attributes = pipe_security.attributes();
-
-        let mut pipe_handle = match create_pipe_instance(&pipe_path_wide, &security_attributes, true) {
-            Ok(handle) => handle,
+        let listener = match IpcListener::bind(pipe_path, options) {
+            Ok(listener) => listener,
             Err(error) => {
                 let error = error.context(format!(
-                    "Failed to create IPC pipe {}, another daemon may already be running",
+                    "Failed to listen on {}, another daemon may already be running",
                     pipe_path.display()
                 ));
                 error!("{error:#}");
@@ -605,212 +525,40 @@ impl IpcServer {
         info!("IPC server listening on: {}", pipe_path.display());
         let _ = ready_sender.send(Ok(()));
 
-        loop {
-            if self.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            // Wait for a client to connect (blocking)
-            // SAFETY: ConnectNamedPipe is safe with a valid pipe handle.
-            let connected = unsafe { ConnectNamedPipe(pipe_handle, None) };
-
-            if self.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            // ERROR_PIPE_CONNECTED means a client connected between creation and the wait, which is a success.
-            if let Err(error) = connected
-                && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
-            {
-                warn!("ConnectNamedPipe failed: {error}");
-                close_pipe_handle(pipe_handle);
-                let Some(handle) = self.recreate_pipe_instance(&pipe_path_wide, &security_attributes) else {
-                    return;
-                };
-                pipe_handle = handle;
-                continue;
-            }
-
-            debug!("Client connected to IPC server");
-
-            // Create the next instance before serving this client, so a client connecting meanwhile finds the pipe.
-            let next_handle = create_pipe_instance(&pipe_path_wide, &security_attributes, false);
-
-            // Each client is served on its own thread,
-            // so a client that connects and never writes cannot keep the next one, or a stop command, waiting.
-            let server = self.clone();
-            let raw_handle = pipe_handle.0 as usize;
-            std::thread::spawn(move || server.serve_windows_client(HANDLE(raw_handle as *mut std::ffi::c_void)));
-
-            pipe_handle = match next_handle {
-                Ok(handle) => handle,
-                Err(error) => {
-                    warn!("Failed to create next IPC pipe instance: {error:#}");
-                    let Some(handle) = self.recreate_pipe_instance(&pipe_path_wide, &security_attributes) else {
-                        return;
-                    };
-                    handle
+        let server = self.clone();
+        listener.serve(
+            &self.shutdown,
+            |error| warn!("IPC server error: {error:#}"),
+            move |stream| {
+                debug!("Client connected to IPC server");
+                if let Err(error) = server.handle_client(stream) {
+                    warn!("Error handling client: {error}");
                 }
-            };
-        }
-
+            },
+        );
         info!("IPC server shutting down");
-        close_pipe_handle(pipe_handle);
     }
 
-    /// Serve one connected named pipe client, then flush, disconnect, and close its pipe instance.
-    #[cfg(windows)]
-    fn serve_windows_client(&self, pipe_handle: HANDLE) {
-        let raw_handle = pipe_handle.0 as RawHandle;
-
-        // SAFETY: The pipe handle is valid and is taken back with into_raw_handle below,
-        // so the File never closes it.
-        let file = unsafe { std::fs::File::from_raw_handle(raw_handle) };
-
-        if let Err(error) = self.handle_windows_client_sync(&file) {
-            warn!("Error handling client: {}", error);
-        }
-
-        let _ = file.into_raw_handle();
-
-        // SAFETY: FlushFileBuffers and DisconnectNamedPipe are safe with a valid pipe handle.
-        unsafe {
-            let _ = FlushFileBuffers(pipe_handle);
-            let _ = DisconnectNamedPipe(pipe_handle);
-        }
-        close_pipe_handle(pipe_handle);
+    /// Get the effective pipe/socket path.
+    ///
+    /// Returns the custom path if set, otherwise the default from [`get_ipc_path`].
+    fn effective_pipe_path(&self) -> &Path {
+        self.pipe_path.as_deref().unwrap_or_else(|| get_ipc_path().as_path())
     }
 
-    /// Retry creating a pipe instance once per second until it succeeds or shutdown is requested.
-    #[cfg(windows)]
-    fn recreate_pipe_instance(
-        &self,
-        pipe_path_wide: &[u16],
-        security_attributes: &SECURITY_ATTRIBUTES,
-    ) -> Option<HANDLE> {
-        loop {
-            if self.shutdown.load(Ordering::Relaxed) {
-                info!("IPC server shutting down");
-                return None;
-            }
-            match create_pipe_instance(pipe_path_wide, security_attributes, false) {
-                Ok(handle) => return Some(handle),
-                Err(error) => {
-                    error!("Failed to create named pipe: {error:#}");
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-            }
-        }
-    }
-
-    /// Handle a Windows named pipe client synchronously.
-    #[cfg(windows)]
-    fn handle_windows_client_sync(&self, file: &std::fs::File) -> Result<()> {
-        // Read the command using binary protocol
-        let mut reader = file;
-        let response = match DaemonCommand::read_from(&mut reader) {
+    /// Answer the one command of a connected client.
+    fn handle_client(&self, mut stream: &IpcStream) -> Result<()> {
+        let response = match DaemonCommand::read_from(&mut stream) {
             Ok(command) => {
                 debug!("Received command: {:?}", command);
                 self.handle_command_sync(command)
             }
             Err(error) => {
-                warn!("Failed to parse command from Windows named pipe client: {}", error);
+                warn!("Failed to parse command from IPC client: {error}");
                 DaemonResponse::Error(format!("Invalid command: failed to read/parse IPC message: {error}"))
             }
         };
-
-        // Send response
-        let mut write_file = file;
-        response.write_to(&mut write_file)?;
-
-        Ok(())
-    }
-
-    /// Run the IPC server on Unix using domain sockets with exclusive lifetime ownership.
-    #[cfg(not(windows))]
-    fn run_unix_blocking(&self, ready_sender: &SyncSender<Result<()>>) {
-        let socket_path = self.effective_pipe_path();
-        let bound = match bind_exclusive_unix_socket(socket_path) {
-            Ok(bound) => bound,
-            Err(error) => {
-                error!(
-                    "Failed to initialize Unix IPC socket {}: {error:#}",
-                    socket_path.display()
-                );
-                let _ = ready_sender.send(Err(error));
-                return;
-            }
-        };
-
-        if let Err(error) = bound.listener.set_nonblocking(true) {
-            error!("Failed to set non-blocking on IPC listener: {error}");
-            let _ = std::fs::remove_file(socket_path);
-            let _ = ready_sender.send(Err(
-                anyhow::Error::new(error).context("Failed to configure IPC listener")
-            ));
-            return;
-        }
-
-        info!("IPC server listening on: {}", socket_path.display());
-        let _ = ready_sender.send(Ok(()));
-
-        loop {
-            if self.shutdown.load(Ordering::Relaxed) {
-                info!("IPC server shutting down");
-                break;
-            }
-
-            // Try to accept a connection
-            match bound.listener.accept() {
-                Ok((stream, _)) => {
-                    debug!("Client connected to IPC server");
-                    let server = self.clone();
-                    std::thread::spawn(move || {
-                        if let Err(error) = server.handle_unix_client_sync(&stream) {
-                            warn!("Error handling client: {}", error);
-                        }
-                    });
-                }
-                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    // No connection available, sleep briefly and try again
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => {
-                    warn!("Failed to accept connection: {}", error);
-                }
-            }
-        }
-
-        // Drop the listener and unlink our owned socket before releasing the lock file.
-        drop(bound.listener);
-        let _ = std::fs::remove_file(socket_path);
-    }
-
-    /// Handle a Unix domain socket client synchronously with bounded read and write timeouts.
-    #[cfg(not(windows))]
-    fn handle_unix_client_sync(&self, stream: &UnixStream) -> Result<()> {
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(filefind_common::ipc::IPC_TIMEOUT))?;
-        stream.set_write_timeout(Some(filefind_common::IPC_QUERY_TIMEOUT))?;
-
-        // Read the command using binary protocol
-        let mut reader = stream;
-        let response = match DaemonCommand::read_from(&mut reader) {
-            Ok(command) => {
-                debug!("Received command: {:?}", command);
-                self.handle_command_sync(command)
-            }
-            Err(error) => {
-                warn!("Failed to parse command from Unix domain socket client: {}", error);
-                DaemonResponse::Error(format!("Invalid command: failed to read/parse IPC message: {error}"))
-            }
-        };
-
-        // Send response
-        let mut write_stream = stream;
-        response.write_to(&mut write_stream)?;
-
-        Ok(())
+        response.write_to(&mut stream)
     }
 
     /// Handle a daemon command synchronously and return a response.
@@ -1061,49 +809,6 @@ impl IpcServer {
     }
 }
 
-#[cfg(windows)]
-impl PipeSecurity {
-    /// Allow access to interactive users, SYSTEM, administrators, and the pipe owner.
-    const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)";
-
-    /// Build the pipe security descriptor from [`Self::SDDL`].
-    fn new() -> Result<Self> {
-        let sddl: Vec<u16> = Self::SDDL.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: The SDDL is a NUL terminated wide string, and the allocated descriptor is freed in `drop`.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                windows::core::PCWSTR(sddl.as_ptr()),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                None,
-            )
-        }
-        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
-        Ok(Self { descriptor })
-    }
-
-    /// Security attributes that point at this descriptor, valid while `self` is alive.
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
-                .expect("SECURITY_ATTRIBUTES size fits u32"),
-            lpSecurityDescriptor: self.descriptor.0,
-            bInheritHandle: false.into(),
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for PipeSecurity {
-    fn drop(&mut self) {
-        // SAFETY: The descriptor was allocated with LocalAlloc by the conversion and is freed once.
-        unsafe {
-            LocalFree(Some(HLOCAL(self.descriptor.0)));
-        }
-    }
-}
-
 /// Spawn the IPC server as a background thread and wait until its endpoint is bound.
 ///
 /// # Errors
@@ -1165,125 +870,6 @@ fn spawn_ipc_server_inner(
         .context("IPC server thread exited before reporting readiness")??;
 
     Ok((command_sender, command_receiver))
-}
-
-/// Create one named pipe instance at `pipe_path_wide` with the given security attributes.
-///
-/// With `first_instance`, creation fails when any process already owns an instance of the pipe.
-#[cfg(windows)]
-fn create_pipe_instance(
-    pipe_path_wide: &[u16],
-    security_attributes: &SECURITY_ATTRIBUTES,
-    first_instance: bool,
-) -> Result<HANDLE> {
-    /// Size of the pipe input and output buffers in bytes.
-    const PIPE_BUFFER_SIZE: u32 = 65_536;
-
-    let open_mode = if first_instance {
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-    } else {
-        PIPE_ACCESS_DUPLEX
-    };
-    // SAFETY: The path is a NUL terminated wide string and the security attributes outlive the call.
-    let handle = unsafe {
-        CreateNamedPipeW(
-            windows::core::PCWSTR(pipe_path_wide.as_ptr()),
-            open_mode,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            PIPE_BUFFER_SIZE,
-            PIPE_BUFFER_SIZE,
-            0,
-            Some(std::ptr::from_ref(security_attributes)),
-        )
-    };
-    if handle.is_invalid() {
-        return Err(anyhow::Error::new(std::io::Error::last_os_error()).context("CreateNamedPipeW failed"));
-    }
-    Ok(handle)
-}
-
-/// Close a named pipe handle owned by the server.
-#[cfg(windows)]
-fn close_pipe_handle(pipe_handle: HANDLE) {
-    // SAFETY: The caller owns the handle and never uses it after this call.
-    unsafe {
-        let _ = CloseHandle(pipe_handle);
-    }
-}
-
-/// Acquire an exclusive lifetime lock, recover only a stale socket, and bind `socket_path` with `0600` permissions.
-#[cfg(not(windows))]
-fn bind_exclusive_unix_socket(socket_path: &Path) -> Result<BoundUnixSocket> {
-    if let Some(parent) = socket_path.parent()
-        && !parent.exists()
-    {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .with_context(|| format!("Failed to create private socket directory {}", parent.display()))?;
-    }
-
-    let lock_path = socket_lock_path(socket_path);
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open daemon lock file {}", lock_path.display()))?;
-
-    match lock_file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            anyhow::bail!(
-                "Another filefindd instance already owns the control socket {}",
-                socket_path.display()
-            );
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            return Err(
-                anyhow::Error::new(error).context(format!("Failed to lock daemon lock file {}", lock_path.display()))
-            );
-        }
-    }
-
-    if let Ok(metadata) = std::fs::symlink_metadata(socket_path) {
-        if !metadata.file_type().is_socket() {
-            anyhow::bail!(
-                "Refusing to overwrite non-socket file at IPC path {}",
-                socket_path.display()
-            );
-        }
-        if UnixStream::connect(socket_path).is_ok() {
-            anyhow::bail!(
-                "Another daemon is already listening on IPC socket {}",
-                socket_path.display()
-            );
-        }
-        std::fs::remove_file(socket_path)
-            .with_context(|| format!("Failed to remove stale IPC socket {}", socket_path.display()))?;
-    }
-
-    let listener = UnixListener::bind(socket_path)
-        .with_context(|| format!("Failed to bind Unix IPC socket {}", socket_path.display()))?;
-    std::fs::set_permissions(socket_path, Permissions::from_mode(0o600))
-        .with_context(|| format!("Failed to restrict permissions on IPC socket {}", socket_path.display()))?;
-
-    Ok(BoundUnixSocket {
-        listener,
-        _lock_file: lock_file,
-    })
-}
-
-/// Derive the adjacent exclusive lock file path for a Unix domain socket.
-#[cfg(not(windows))]
-fn socket_lock_path(socket_path: &Path) -> PathBuf {
-    let mut lock_name = socket_path.as_os_str().to_os_string();
-    lock_name.push(".lock");
-    PathBuf::from(lock_name)
 }
 
 #[cfg(test)]

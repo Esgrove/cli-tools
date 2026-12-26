@@ -2,7 +2,8 @@
 //!
 //! A message is its length as four big-endian bytes, followed by its contents.
 //! [`write_message`] and [`read_message_with_limit`] work on any stream,
-//! [`exchange`] connects to a server for one request, and [`IpcListener`] serves every client on its own thread.
+//! [`connect`] opens a connection, [`exchange`] runs one request on it with a timeout,
+//! and [`IpcListener`] serves every client on its own thread.
 //! What the messages hold is up to the programs that send them.
 
 mod client;

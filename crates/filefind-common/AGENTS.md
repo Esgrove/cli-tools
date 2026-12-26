@@ -42,7 +42,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
 - `index_read.rs` - `read_default_index_files`,
   which reads the indexed files below chosen roots for tools that skip their own directory walk
-- `ipc.rs` - Daemon IPC client and 4-byte framed protocol, behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
+- `ipc.rs` - Daemon IPC client and commands on the transport of `cli_tools_common::ipc`,
+  behind the `ipc` feature (`FILEFIND_IPC_PATH` override)
 - `test_support.rs` - `IndexFixture` for tests of tools that update the index, behind the `test-support` feature
 - `test_support/pipe_daemon.rs` - `PipeDaemon`, a mock daemon on a Windows named pipe for tests of IPC clients
 - `types.rs` - File entries, volumes, and file change events
@@ -127,8 +128,9 @@ The other filefind crates have their own `AGENTS.md`:
   index stats, volumes, volume stats, index generation, web search, analytics, list directory,
   exact path lookup (`GetFileByPath`), and drain pending queue.
 - The client in `ipc.rs` is used by `filefind`, the tray app, and daemon CLI subcommands.
-  The server lives in `crates/filefind-daemon/src/ipc_server.rs`
-  and holds an exclusive lock file for the daemon lifetime on Unix.
+  The server lives in `crates/filefind-daemon/src/ipc_server.rs`.
+  Both use the framing, connecting, and listening of `cli_tools_common::ipc`,
+  whose listener holds an exclusive lock file for the daemon lifetime on Unix.
   On Windows it creates the first pipe instance exclusively, so a second daemon fails to start.
 
 ## Configuration

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::IpcStream;
 
@@ -73,21 +73,19 @@ pub fn connect(path: &Path, _max_wait: Duration) -> io::Result<IpcStream> {
     IpcStream::connect(path)
 }
 
-/// Connect to the server at `path` and run `exchange` on the connection, giving up after `timeout`.
+/// Run `exchange` on a connected stream, giving up after `timeout`.
 ///
 /// # Errors
-/// Returns an error if no server listens at `path`, the timeout expires, or `exchange` fails.
+/// Returns an error if the timeout expires or `exchange` fails.
 #[cfg(windows)]
 pub fn exchange<T: Send + 'static>(
-    path: &Path,
-    connect_wait: Duration,
+    stream: IpcStream,
     timeout: Duration,
     exchange: impl FnOnce(&IpcStream) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let pipe = Arc::new(connect(path, connect_wait).context("Failed to connect")?);
-
     // Named pipes have no read or write timeouts, so the exchange runs on a worker thread.
     // When the server does not answer in time, its pending I/O is cancelled and the worker returns.
+    let pipe = Arc::new(stream);
     let worker_pipe = Arc::clone(&pipe);
     let (sender, receiver) = mpsc::channel();
     let worker = std::thread::spawn(move || {
@@ -103,18 +101,16 @@ pub fn exchange<T: Send + 'static>(
     anyhow::bail!("IPC operation timed out after {timeout:?}")
 }
 
-/// Connect to the server at `path` and run `exchange` on the connection, giving up after `timeout`.
+/// Run `exchange` on a connected stream, giving up after `timeout`.
 ///
 /// # Errors
-/// Returns an error if no server listens at `path`, the timeout expires, or `exchange` fails.
+/// Returns an error if the timeout expires or `exchange` fails.
 #[cfg(not(windows))]
 pub fn exchange<T: Send + 'static>(
-    path: &Path,
-    connect_wait: Duration,
+    stream: IpcStream,
     timeout: Duration,
     exchange: impl FnOnce(&IpcStream) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let stream = connect(path, connect_wait).context("Failed to connect")?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     exchange(&stream)

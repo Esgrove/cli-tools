@@ -5,24 +5,14 @@
 //!
 //! Messages use postcard binary serialization framed with a 4-byte big-endian length prefix.
 
-#[cfg(windows)]
-use std::fs::OpenOptions;
 use std::io::{Read, Write};
-#[cfg(not(windows))]
-use std::os::unix::net::UnixStream;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-#[cfg(windows)]
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use cli_tools_common::ipc::{MAX_MESSAGE_SIZE, connect, exchange, ipc_path};
+pub use cli_tools_common::ipc::{read_message, read_message_with_limit, write_message};
 use serde::{Deserialize, Serialize};
 
 use crate::database::{DatabaseStats, DuplicateOptions, VolumeStats};
@@ -48,46 +38,10 @@ pub const IPC_PIPE_NAME: &str = "filefind-daemon";
 pub const MAX_REQUEST_SIZE: usize = 64 * 1024;
 
 /// Maximum response payload size in bytes (64 MiB).
-pub const MAX_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
-
-/// Windows `ERROR_PIPE_BUSY` status code returned when all named pipe instances are temporarily busy.
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "used by Windows named pipe retries and cross-platform unit tests"
-    )
-)]
-const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
-
-/// Maximum wait interval for a single `WaitNamedPipeW` call during pipe busy retries.
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "used by Windows named pipe retries and cross-platform unit tests"
-    )
-)]
-const PIPE_BUSY_MAX_WAIT: Duration = Duration::from_millis(250);
-
-/// Fallback delay between retries when `WaitNamedPipeW` returns without a ready pipe instance.
-#[cfg(windows)]
-const PIPE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(25);
+pub const MAX_RESPONSE_SIZE: usize = MAX_MESSAGE_SIZE;
 
 /// Path to the IPC socket/pipe.
-static IPC_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-    if let Some(override_path) = std::env::var_os(IPC_SOCKET_ENV).filter(|value| !value.is_empty()) {
-        return PathBuf::from(override_path);
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(format!(r"\\.\pipe\{IPC_PIPE_NAME}"))
-    }
-    #[cfg(not(windows))]
-    {
-        default_unix_socket_path()
-    }
-});
+static IPC_PATH: LazyLock<PathBuf> = LazyLock::new(|| ipc_path(IPC_SOCKET_ENV, "filefind", IPC_PIPE_NAME));
 
 /// Current daemon status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,24 +261,16 @@ impl IpcClient {
 
     /// Send a command to the daemon and receive a response.
     ///
-    /// Takes `command` by value so Windows can move it into the timed pipe worker thread.
-    ///
     /// # Errors
     ///
     /// Returns an error if the connection to the daemon fails or if the response cannot be parsed.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "Windows moves command into a worker thread while Unix borrows it"
-    )]
     pub fn send_command(&self, command: DaemonCommand) -> Result<DaemonResponse> {
-        #[cfg(windows)]
-        {
-            self.send_command_windows(command)
-        }
-        #[cfg(not(windows))]
-        {
-            self.send_command_unix(&command)
-        }
+        let stream = connect(self.pipe_path(), self.timeout.min(IPC_TIMEOUT))
+            .context("Failed to connect to daemon - is it running?")?;
+        exchange(stream, self.timeout, move |mut stream| {
+            command.write_to(&mut stream)?;
+            DaemonResponse::read_from(&mut stream)
+        })
     }
 
     /// Get the current daemon status.
@@ -555,66 +501,6 @@ impl IpcClient {
     fn pipe_path(&self) -> &Path {
         self.pipe_path.as_deref().unwrap_or_else(|| get_ipc_path())
     }
-
-    /// Send a framed IPC command over a Windows named pipe with timeout and cancellation support.
-    #[cfg(windows)]
-    fn send_command_windows(&self, command: DaemonCommand) -> Result<DaemonResponse> {
-        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-
-        let pipe_path = self.pipe_path();
-        let max_connect_wait = self.timeout.min(IPC_TIMEOUT);
-
-        // Retry transiently busy pipe instances during server turnover.
-        let pipe = open_with_pipe_busy_retry(
-            max_connect_wait,
-            || {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(FILE_FLAG_OVERLAPPED)
-                    .open(pipe_path)
-            },
-            |wait_duration| wait_for_named_pipe(pipe_path, wait_duration),
-        )
-        .context("Failed to connect to daemon - is it running?")?;
-
-        // Named pipes have no read or write timeouts, so the exchange runs on a worker thread.
-        // When the daemon does not answer in time, its pending I/O is cancelled and the worker returns.
-        let pipe = Arc::new(pipe);
-        let worker_pipe = Arc::clone(&pipe);
-        let (sender, receiver) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let mut stream = &*worker_pipe;
-            let result = command
-                .write_to(&mut stream)
-                .and_then(|()| stream.flush().context("Failed to flush IPC command"))
-                .and_then(|()| DaemonResponse::read_from(&mut stream));
-            let _ = sender.send(result);
-        });
-
-        if let Ok(result) = receiver.recv_timeout(self.timeout) {
-            let _ = worker.join();
-            return result;
-        }
-        cancel_pipe_io(&pipe);
-        let _ = worker.join();
-        anyhow::bail!("IPC operation timed out after {:?}", self.timeout)
-    }
-
-    /// Send a framed IPC command over a Unix domain socket with read and write timeouts.
-    #[cfg(not(windows))]
-    fn send_command_unix(&self, command: &DaemonCommand) -> Result<DaemonResponse> {
-        let socket_path = self.pipe_path();
-
-        let mut stream = UnixStream::connect(socket_path).context("Failed to connect to daemon - is it running?")?;
-
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-
-        command.write_to(&mut stream)?;
-
-        DaemonResponse::read_from(&mut stream)
-    }
 }
 
 impl Default for IpcClient {
@@ -732,169 +618,6 @@ impl std::fmt::Display for DaemonStateInfo {
 #[must_use]
 pub fn get_ipc_path() -> &'static PathBuf {
     &IPC_PATH
-}
-
-/// Write a length-prefixed message to a writer.
-///
-/// The message is prefixed with a 4-byte big-endian length header followed by the raw message bytes.
-///
-/// # Examples
-///
-/// ```
-/// use filefind_common::write_message;
-///
-/// let mut buffer = Vec::new();
-/// write_message(&mut buffer, b"hello").expect("write should succeed");
-/// assert_eq!(&buffer[..4], &5u32.to_be_bytes());
-/// assert_eq!(&buffer[4..], b"hello");
-/// ```
-///
-/// # Errors
-///
-/// Returns an error if the payload exceeds [`MAX_RESPONSE_SIZE`] or writing fails.
-pub fn write_message<W: Write>(writer: &mut W, data: &[u8]) -> Result<()> {
-    if data.len() > MAX_RESPONSE_SIZE {
-        anyhow::bail!("Message too large to send: {} bytes", data.len());
-    }
-    let length = u32::try_from(data.len()).context("Message too large to send")?;
-    writer.write_all(&length.to_be_bytes())?;
-    writer.write_all(data)?;
-    writer.flush()?;
-    Ok(())
-}
-
-/// Read a length-prefixed message from a reader up to [`MAX_RESPONSE_SIZE`] bytes.
-///
-/// Reads a 4-byte big-endian length header followed by that many bytes of message data.
-///
-/// # Examples
-///
-/// ```
-/// use filefind_common::{write_message, read_message};
-/// use std::io::Cursor;
-///
-/// let mut buffer = Vec::new();
-/// write_message(&mut buffer, b"hello").expect("write should succeed");
-///
-/// let mut cursor = Cursor::new(buffer);
-/// let message = read_message(&mut cursor).expect("read should succeed");
-/// assert_eq!(message, b"hello");
-/// ```
-///
-/// # Errors
-///
-/// Returns an error if reading fails or the message exceeds [`MAX_RESPONSE_SIZE`].
-pub fn read_message<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
-    read_message_with_limit(reader, MAX_RESPONSE_SIZE)
-}
-
-/// Read a length-prefixed message from a reader enforcing a caller-specified maximum byte length.
-///
-/// # Errors
-///
-/// Returns an error if reading fails or the declared frame length exceeds `max_size`.
-pub fn read_message_with_limit<R: Read>(reader: &mut R, max_size: usize) -> Result<Vec<u8>> {
-    let mut len_bytes = [0u8; 4];
-    reader.read_exact(&mut len_bytes)?;
-    let length = u32::from_be_bytes(len_bytes) as usize;
-
-    if length > max_size {
-        anyhow::bail!("Message too large: {length} bytes (max {max_size})");
-    }
-
-    let mut buffer = vec![0u8; length];
-    reader.read_exact(&mut buffer)?;
-    Ok(buffer)
-}
-
-/// Return whether `error` is a Windows `ERROR_PIPE_BUSY` (`231`) error.
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "used by Windows named pipe retries and cross-platform unit tests"
-    )
-)]
-fn is_pipe_busy_error(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(WINDOWS_ERROR_PIPE_BUSY)
-}
-
-/// Retry opening a named pipe while the server reports `ERROR_PIPE_BUSY`.
-///
-/// Stops immediately on success or any non-busy error, and stops once `max_wait` elapses.
-/// Between busy failures, invokes `wait_for_pipe` with a bounded wait duration.
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "used by Windows named pipe retries and cross-platform unit tests"
-    )
-)]
-fn open_with_pipe_busy_retry<T>(
-    max_wait: Duration,
-    mut try_open: impl FnMut() -> std::io::Result<T>,
-    mut wait_for_pipe: impl FnMut(Duration),
-) -> std::io::Result<T> {
-    let deadline = Instant::now() + max_wait;
-    loop {
-        match try_open() {
-            Ok(pipe) => return Ok(pipe),
-            Err(error) if is_pipe_busy_error(&error) => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(error);
-                };
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                wait_for_pipe(remaining.min(PIPE_BUSY_MAX_WAIT));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Resolve a private per-user Unix domain socket path without falling back to a shared fixed `/tmp` socket.
-#[cfg(not(windows))]
-fn default_unix_socket_path() -> PathBuf {
-    let base_dir = dirs::runtime_dir().or_else(dirs::cache_dir).unwrap_or_else(|| {
-        let user = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
-        std::env::temp_dir().join(format!("filefind-{user}"))
-    });
-    base_dir.join("filefind").join(format!("{IPC_PIPE_NAME}.sock"))
-}
-
-/// Wait up to `timeout` for a Windows named pipe instance to become available.
-///
-/// Falls back to a brief sleep when `WaitNamedPipeW` returns without a ready instance
-/// so callers do not spin in a tight loop while the server recreates the pipe.
-#[cfg(windows)]
-#[allow(
-    unsafe_code,
-    reason = "WaitNamedPipeW is a Win32 call taking a NUL-terminated UTF-16 pipe name"
-)]
-fn wait_for_named_pipe(pipe_path: &Path, timeout: Duration) {
-    let wide_path: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
-    // SAFETY: `wide_path` is a NUL-terminated UTF-16 string that remains valid for the duration of the call.
-    let became_available = unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(wide_path.as_ptr(), timeout_ms) };
-    if became_available == 0 {
-        std::thread::sleep(timeout.min(PIPE_BUSY_RETRY_DELAY));
-    }
-}
-
-/// Cancel every pending read and write on a named pipe, so a thread blocked on it returns an error.
-#[cfg(windows)]
-#[allow(
-    unsafe_code,
-    reason = "CancelIoEx is a plain Win32 call on a handle the caller keeps open"
-)]
-fn cancel_pipe_io(pipe: &std::fs::File) {
-    // SAFETY: The handle stays valid while `pipe` is borrowed, and a null OVERLAPPED cancels all its I/O.
-    unsafe {
-        windows_sys::Win32::System::IO::CancelIoEx(pipe.as_raw_handle(), std::ptr::null());
-    }
 }
 
 #[cfg(test)]
@@ -1307,86 +1030,5 @@ mod test_windows_client_timeout {
 
         assert!(matches!(result, Ok(Err(_))), "the client did not time out: {result:?}");
         assert!(start.elapsed() < Duration::from_secs(3));
-    }
-}
-
-#[cfg(test)]
-mod test_pipe_busy_retry {
-    use super::*;
-
-    #[test]
-    fn recognizes_windows_error_pipe_busy_code() {
-        let busy = std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY);
-        let other = std::io::Error::from_raw_os_error(2);
-
-        assert!(is_pipe_busy_error(&busy));
-        assert!(!is_pipe_busy_error(&other));
-        assert!(!is_pipe_busy_error(&std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing"
-        )));
-    }
-
-    #[test]
-    fn retries_transient_pipe_busy_errors_until_open_succeeds() {
-        let mut attempts = 0usize;
-        let mut wait_durations = Vec::new();
-
-        let result = open_with_pipe_busy_retry(
-            Duration::from_secs(1),
-            || {
-                attempts += 1;
-                if attempts < 3 {
-                    Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY))
-                } else {
-                    Ok("connected")
-                }
-            },
-            |duration| wait_durations.push(duration),
-        )
-        .unwrap();
-
-        assert_eq!(result, "connected");
-        assert_eq!(attempts, 3);
-        assert_eq!(wait_durations.len(), 2);
-        assert!(wait_durations.iter().all(|duration| *duration <= PIPE_BUSY_MAX_WAIT));
-    }
-
-    #[test]
-    fn does_not_retry_non_busy_errors() {
-        let mut attempts = 0usize;
-        let mut waits = 0usize;
-
-        let error = open_with_pipe_busy_retry::<()>(
-            Duration::from_secs(1),
-            || {
-                attempts += 1;
-                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "pipe missing"))
-            },
-            |_| waits += 1,
-        )
-        .unwrap_err();
-
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(attempts, 1);
-        assert_eq!(waits, 0);
-    }
-
-    #[test]
-    fn returns_pipe_busy_error_when_retry_budget_expires() {
-        let mut attempts = 0usize;
-
-        let error = open_with_pipe_busy_retry::<()>(
-            Duration::from_millis(30),
-            || {
-                attempts += 1;
-                Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY))
-            },
-            |duration| std::thread::sleep(duration.min(Duration::from_millis(10))),
-        )
-        .unwrap_err();
-
-        assert!(is_pipe_busy_error(&error));
-        assert!(attempts >= 2);
     }
 }

@@ -32,7 +32,7 @@ tracing-subscriber = { workspace = true, optional = true }
 # `clap::ValueEnum` derives for configuration enums used by CLI argument parsers.
 clap = ["dep:clap"]
 # The daemon IPC protocol used by the daemon, CLI, and tray.
-ipc = []
+ipc = ["cli-tools-common/ipc"]
 # `tracing_subscriber::filter::LevelFilter` conversions for `LogLevel`.
 logging = ["dep:tracing-subscriber"]
 # The index fixture for tests of tools that update the index.
@@ -46,7 +46,6 @@ windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_WNet",
     "Win32_Security",
     "Win32_Storage_FileSystem",
-    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Registry",
 ] }

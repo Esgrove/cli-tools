@@ -535,7 +535,7 @@ mod test_listener {
     /// Send a message and return the answer.
     fn send(path: &Path, message: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         let message = message.to_vec();
-        exchange(path, WAIT, timeout, move |mut stream| {
+        exchange(connect(path, WAIT)?, timeout, move |mut stream| {
             write_message(&mut stream, &message)?;
             read_message(&mut stream)
         })
