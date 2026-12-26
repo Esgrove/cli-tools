@@ -135,7 +135,8 @@ impl BatchRenamer {
     /// # Errors
     /// Returns an error if two entries share a target, a required source is missing,
     /// an external target conflicts under [`OverwritePolicy::Error`], or a filesystem rename fails.
-    /// The error lists the entries that were already renamed when it happened.
+    /// The error lists the entries that were already renamed when it happened,
+    /// and names every file that could not be moved back from its temporary path.
     pub fn execute(&self, entries: &[BatchRenameEntry]) -> Result<Vec<BatchRenameOutcome>, BatchRenameError> {
         let mut outcomes: Vec<Option<BatchRenameOutcome>> = vec![None; entries.len()];
         let mut active_indices: Vec<usize> = Vec::with_capacity(entries.len());
@@ -265,7 +266,10 @@ impl BatchRenamer {
                 }
                 Ok(RenameOutcome::SkippedExisting) => {
                     // Restore original source when a concurrent file appeared at target.
-                    restore_staged(item)?;
+                    if let Err(error) = restore_staged(item) {
+                        let remaining = staged.get(position + 1..).unwrap_or_default();
+                        return Err(rollback_staged(remaining, error));
+                    }
                     if let Some(slot) = outcomes.get_mut(item.index) {
                         *slot = Some(BatchRenameOutcome {
                             source: item.original_source.clone(),
@@ -284,10 +288,8 @@ impl BatchRenamer {
                     }
                 }
                 Err(error) => {
-                    if let Some(remaining) = staged.get(position..) {
-                        rollback_staged(remaining);
-                    }
-                    return Err(error);
+                    let remaining = staged.get(position..).unwrap_or_default();
+                    return Err(rollback_staged(remaining, error));
                 }
             }
         }
@@ -303,8 +305,7 @@ impl BatchRenamer {
             };
             let temporary_path = unique_sibling_path(&entry.source, "batch-rename-tmp");
             if let Err(error) = fs::rename(&entry.source, &temporary_path) {
-                rollback_staged(&staged);
-                return Err(error);
+                return Err(rollback_staged(&staged, error));
             }
             staged.push(StagedEntry {
                 index,
@@ -438,27 +439,38 @@ fn file_name_key(path: &Path) -> Option<String> {
 /// Restore staged temporary files back to their original source paths in reverse order.
 ///
 /// A restore never replaces another file, so a file that cannot go back stays at its temporary path.
-fn rollback_staged(staged: &[StagedEntry]) {
-    for item in staged.iter().rev() {
-        let _ = restore_staged(item);
+/// Returns `cause`, the error that led to the rollback, extended with every restore that failed.
+fn rollback_staged(staged: &[StagedEntry], cause: io::Error) -> io::Error {
+    let failures: Vec<String> = staged
+        .iter()
+        .rev()
+        .filter_map(|item| restore_staged(item).err())
+        .map(|error| error.to_string())
+        .collect();
+    if failures.is_empty() {
+        cause
+    } else {
+        io::Error::new(cause.kind(), format!("{cause}. {}", failures.join(". ")))
     }
 }
 
 /// Move one staged file back to its original source path without replacing anything there.
 ///
-/// Returns an error naming the temporary path when the original path is taken.
+/// Returns an error naming both paths when the file cannot go back, for example because its path is taken.
 fn restore_staged(item: &StagedEntry) -> io::Result<()> {
-    match safe_rename(&item.temporary_path, &item.original_source, OverwritePolicy::Skip)? {
-        RenameOutcome::SkippedExisting => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "Could not restore {} because the path is taken, the file is kept at {}",
-                item.original_source.display(),
-                item.temporary_path.display()
-            ),
-        )),
-        RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => Ok(()),
-    }
+    let error = match safe_rename(&item.temporary_path, &item.original_source, OverwritePolicy::Skip) {
+        Ok(RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged) => return Ok(()),
+        Ok(RenameOutcome::SkippedExisting) => io::Error::new(io::ErrorKind::AlreadyExists, "the path is taken"),
+        Err(error) => error,
+    };
+    Err(io::Error::new(
+        error.kind(),
+        format!(
+            "Could not restore {} from {}: {error}",
+            item.original_source.display(),
+            item.temporary_path.display()
+        ),
+    ))
 }
 
 /// Normalized case-folded comparison key for matching source and target paths within one batch.
@@ -693,6 +705,7 @@ mod test_batch_rename_error_and_rollback {
     use std::error::Error;
 
     use super::*;
+    use crate::test_support::TempTree;
     use tempfile::TempDir;
 
     #[test]
@@ -762,11 +775,65 @@ mod test_batch_rename_error_and_rollback {
             },
         ];
 
-        rollback_staged(&staged);
+        let error = rollback_staged(&staged, io::Error::new(io::ErrorKind::NotFound, "cause"));
+        assert_eq!(
+            (error.kind(), error.to_string()),
+            (io::ErrorKind::NotFound, "cause".to_string())
+        );
         assert_eq!(fs::read_to_string(&first_source).unwrap(), "one");
         assert_eq!(fs::read_to_string(&second_source).unwrap(), "two");
         assert!(!first_temp.exists());
         assert!(!second_temp.exists());
+    }
+
+    #[test]
+    fn a_failed_chain_names_the_file_that_could_not_be_restored() {
+        let tree = TempTree::new();
+        let first = tree.file_with("a.txt", "A");
+        let second = tree.file_with("b.txt", "B");
+        let other = tree.file_with("nested/other.txt", "other");
+        let entries = vec![
+            BatchRenameEntry::new(first, second.clone()),
+            BatchRenameEntry::new(second.clone(), tree.join("no_such_dir/c.txt")),
+            BatchRenameEntry::new(other.clone(), tree.join("nested/renamed.txt")),
+        ];
+
+        let error = BatchRenamer::new(OverwritePolicy::Skip).execute(&entries).unwrap_err();
+
+        // The first entry already took the place of the second, which stays at its temporary path.
+        let stranded = tree.join("b.txt.batch-rename-tmp");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&stranded).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "other");
+        assert_eq!(error.completed.len(), 1);
+        let message = error.to_string();
+        assert!(message.contains(&stranded.display().to_string()), "{message}");
+        assert!(message.contains(&second.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_go_back_does_not_stop_the_rollback() {
+        let tree = TempTree::new();
+        let make_item = |index: usize, name: &str| StagedEntry {
+            index,
+            original_source: tree.join(name),
+            temporary_path: tree.file_with(&format!("{name}.tmp"), name),
+            target: tree.file_with(&format!("{name}.target"), "taken"),
+        };
+        let staged = [make_item(0, "one"), make_item(1, "two"), make_item(2, "three")];
+        // The target of every entry is taken, so each one goes back, which fails for the first.
+        tree.file_with("one", "occupied");
+
+        let mut outcomes = vec![None; 3];
+        let error = BatchRenamer::new(OverwritePolicy::Skip)
+            .commit_staged_entries(&staged, &mut outcomes)
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("one.tmp"), "{error}");
+        assert!(tree.exists("one.tmp"));
+        assert!(tree.exists("two") && tree.exists("three"));
+        assert!(!tree.exists("two.tmp") && !tree.exists("three.tmp"));
     }
 
     #[test]
