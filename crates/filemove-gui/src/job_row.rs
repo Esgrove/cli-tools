@@ -262,6 +262,14 @@ pub fn join_present(texts: &[Option<String>]) -> String {
     texts.iter().flatten().cloned().collect::<Vec<_>>().join("  ")
 }
 
+/// A number of files.
+pub fn count_files(count: u64) -> String {
+    match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    }
+}
+
 /// The part of a job that is done from 0 to 1, or `None` before the whole job is known.
 fn fraction(progress: &JobSnapshot) -> Option<f32> {
     if !progress.is_planned {
@@ -281,14 +289,6 @@ fn fraction(progress: &JobSnapshot) -> Option<f32> {
 /// Number of files that need more work.
 const fn files_left(progress: &JobSnapshot) -> u64 {
     progress.files_total.saturating_sub(progress.files_done)
-}
-
-/// A number of files.
-fn count_files(count: u64) -> String {
-    match count {
-        1 => "1 file".to_string(),
-        count => format!("{count} files"),
-    }
 }
 
 /// A time as "m:ss" or "h:mm:ss".

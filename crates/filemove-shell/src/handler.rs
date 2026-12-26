@@ -13,7 +13,7 @@ use std::{fs, process};
 use anyhow::Context as _;
 use cli_tools_filemove::Operation;
 use cli_tools_filemove::explorer::ShellSettings;
-use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL};
+use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL, S_OK};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl, IDataObject};
 use windows::Win32::System::Registry::HKEY;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -233,7 +233,7 @@ impl IShellExtInit_Impl for DropHandler_Impl {
 impl IContextMenu_Impl for DropHandler_Impl {
     fn QueryContextMenu(&self, menu: HMENU, position: u32, first_id: u32, last_id: u32, flags: u32) -> HRESULT {
         if flags & CMF_NOVERBS != 0 || first_id > last_id {
-            return HRESULT(0);
+            return S_OK;
         }
         // The result tells how many identifiers are in use. A failure takes none and leaves the menu as it is.
         guard(|| self.add_menu_item(menu, position, first_id))

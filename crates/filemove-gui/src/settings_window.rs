@@ -37,6 +37,9 @@ const CAPTION_WIDTH: Pixels = px(200.0);
 /// Width of a column in the table of limits.
 const LIMIT_WIDTH: Pixels = px(110.0);
 
+/// Width of the number between the buttons that change it.
+const STEPPER_NUMBER_WIDTH: Pixels = px(24.0);
+
 /// Largest number that a limit can be raised to.
 const LARGEST_LIMIT: usize = 64;
 
@@ -470,7 +473,7 @@ fn stepper(
         .items_center()
         .gap_1()
         .child(button("less", IconName::Minus, "Less", less))
-        .child(div().w(px(24.0)).text_center().child(number.to_string()))
+        .child(div().w(STEPPER_NUMBER_WIDTH).text_center().child(number.to_string()))
         .child(button("more", IconName::Plus, "More", more))
 }
 

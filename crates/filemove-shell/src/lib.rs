@@ -22,7 +22,7 @@ mod handler;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_POINTER, E_UNEXPECTED, S_FALSE};
+use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK};
 use windows::Win32::System::Com::IClassFactory;
 use windows_core::{GUID, HRESULT, Interface as _, Result};
 
@@ -55,7 +55,7 @@ pub unsafe extern "system" fn DllGetClassObject(
             IClassFactory::from(HandlerFactory).query(interface, object).ok()
         }
     });
-    result.map_or_else(|error| error.code(), |()| HRESULT(0))
+    result.map_or_else(|error| error.code(), |()| S_OK)
 }
 
 /// Keep the library loaded, since unloading it could end a thread that still runs in it.

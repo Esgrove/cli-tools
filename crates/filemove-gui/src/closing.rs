@@ -16,6 +16,7 @@ use gpui_kit::{App, Context, Div, Entity, KeyBinding, ParentElement as _, Styled
 
 use crate::app::AppView;
 use crate::control_ids::QUIT_NOW;
+use crate::job_row::count_files;
 use crate::theme::{color, palette};
 
 /// Shortcut that quits.
@@ -90,10 +91,7 @@ impl AppView {
     /// What the user sees while the last files are finished.
     pub(crate) fn render_finishing(&self, cx: &Context<Self>) -> Div {
         let left = self.session.queue.in_flight();
-        let files = match left.files {
-            1 => "1 file".to_string(),
-            count => format!("{count} files"),
-        };
+        let files = count_files(left.files as u64);
         div()
             .size_full()
             .flex()

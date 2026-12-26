@@ -5,9 +5,8 @@
 //! A job that started shows its files with their states, of which only the visible ones are read.
 
 use std::ops::Range;
-use std::path::Path;
 
-use cli_tools_common::format_size;
+use cli_tools_common::{format_size, path_to_filename_string};
 use cli_tools_filemove::{FileOutcome, JobCommand, JobFile, JobFileState, JobId, JobQueue, PlannedFile};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -219,13 +218,13 @@ impl FileDelegate {
         match &self.rows {
             FileRows::Planning => String::new(),
             FileRows::Planned(files) => files.get(row).map_or_else(String::new, |file| match column {
-                FileColumn::Name => file_name(&file.source),
+                FileColumn::Name => path_to_filename_string(&file.source),
                 FileColumn::Size => format_size(file.size),
                 FileColumn::Target => file.target.display().to_string(),
                 FileColumn::State | FileColumn::Remove => String::new(),
             }),
             FileRows::Started { .. } => self.started_file(row).map_or_else(String::new, |file| match column {
-                FileColumn::Name => file_name(&file.source),
+                FileColumn::Name => path_to_filename_string(&file.source),
                 FileColumn::Size => format_size(file.size),
                 FileColumn::State => describe_state(&file.state),
                 FileColumn::Target => file.target.display().to_string(),
@@ -372,14 +371,6 @@ impl FileDelegate {
             .on_click(cx.listener(move |table, _, _, cx| table.delegate_mut().remove(row, cx)))
             .into_any_element()
     }
-}
-
-/// The name of a file without its directory.
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 /// The state of a file in a few words.

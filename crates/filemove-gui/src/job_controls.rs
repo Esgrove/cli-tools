@@ -111,7 +111,7 @@ impl AppView {
 }
 
 /// A small button of a job that shows only an icon.
-pub fn icon_button(control: &'static str, id: JobId, icon: IconName, tooltip: &'static str) -> Button {
+fn icon_button(control: &'static str, id: JobId, icon: IconName, tooltip: &'static str) -> Button {
     Button::new(of_job(control, id))
         .icon(icon)
         .tooltip(tooltip)
