@@ -1355,8 +1355,9 @@ mod test_job_queue {
     #[test]
     fn a_waiting_job_is_held_and_started() {
         let setup = Setup::new();
-        let (first, second) = (setup.submit("a"), setup.submit("b"));
+        let first = setup.submit("a");
         setup.wait_for_copy(first);
+        let second = setup.submit("b");
         setup.queue.command(second, JobCommand::Pause).unwrap();
         assert_eq!(setup.status(second).state, JobState::Paused);
         assert_eq!(setup.status(second).wait, None);
@@ -1370,8 +1371,9 @@ mod test_job_queue {
     #[test]
     fn a_cancelled_job_leaves_nothing_behind_and_can_be_continued() {
         let setup = Setup::new();
-        let (first, second) = (setup.submit("a"), setup.submit("b"));
+        let first = setup.submit("a");
         setup.wait_for_copy(first);
+        let second = setup.submit("b");
         setup.queue.command(second, JobCommand::Cancel).unwrap();
         assert_eq!(setup.status(second).state, JobState::Cancelled);
         setup.queue.command(first, JobCommand::Cancel).unwrap();
