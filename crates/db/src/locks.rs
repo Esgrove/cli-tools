@@ -4,13 +4,15 @@
 //! so two processes do not convert, move, rename, or delete the same file at the same time.
 //! Locks carry an owner ID, process ID, host name, and sliding TTL lease refreshed by a background heartbeat thread.
 //! Stale locks from crashed processes expire automatically via TTL or same-host PID liveness checks.
+//! A lease can also expire under a live holder, since no heartbeat runs while the computer sleeps,
+//! so a holder asks its guard with [`FileLockGuard::is_held`] before it replaces or removes a file.
 
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +36,8 @@ const COMPONENT_NAME: &str = "core_locks";
 const SCHEMA_VERSION: u64 = 1;
 /// Default lock lease time-to-live in seconds.
 pub const DEFAULT_LOCK_TTL_SECS: i64 = 120;
+/// Longest time in seconds that [`FileLockGuard::is_held`] trusts its last answer.
+const MAX_HELD_CHECK_INTERVAL_SECS: i64 = 5;
 /// `redb` table mapping normalized lock paths to their [`LockInfo`] records.
 const ACTIVE_LOCKS_TABLE: TableDefinition<&str, PostcardValue<LockInfo>> = TableDefinition::new("active_locks");
 /// Process-wide sequence counter ensuring distinct owner IDs within one process.
@@ -68,6 +72,11 @@ pub struct FileLockGuard {
     database: Arc<Database>,
     owner_id: String,
     locked_paths: Vec<String>,
+    /// Unix timestamp of the acquisition, which tells the entries from later ones of the same owner.
+    started_at: i64,
+    ttl_secs: i64,
+    /// Unix timestamp of the last time the entries were known to be held.
+    confirmed_at: AtomicI64,
     stop: Arc<HeartbeatStop>,
     heartbeat_handle: Option<JoinHandle<()>>,
     released: bool,
@@ -142,9 +151,65 @@ impl FileLockGuard {
         &self.locked_paths
     }
 
+    /// Whether every path is still locked by this guard.
+    ///
+    /// A lease that nobody took after it expired is renewed, and counts as held.
+    /// The answer comes from the database, not from the heartbeat thread,
+    /// which may not have run yet after the computer woke up.
+    /// It is kept for a few seconds of wall clock time, so asking for every small file of a batch is cheap.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be read or the lease cannot be renewed.
+    pub fn is_held(&self) -> Result<bool> {
+        if self.locked_paths.is_empty() {
+            return Ok(true);
+        }
+        let now = unix_now_secs();
+        let trusted_for = (self.ttl_secs / 4).min(MAX_HELD_CHECK_INTERVAL_SECS);
+        if (0..trusted_for).contains(&(now - self.confirmed_at.load(Ordering::Relaxed))) {
+            return Ok(true);
+        }
+        let Some(expires_at) = self.earliest_expiry()? else {
+            return Ok(false);
+        };
+        if expires_at.saturating_sub(now) < self.ttl_secs / 2 {
+            refresh_heartbeat(&self.database, &self.owner_id, &self.locked_paths, self.ttl_secs)?;
+            // Another owner may have taken an entry since the first read.
+            if self.earliest_expiry()?.is_none() {
+                return Ok(false);
+            }
+        }
+        self.confirmed_at.store(now, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Release the locks immediately instead of waiting for `Drop`.
     pub fn release(mut self) {
         self.release_inner();
+    }
+
+    /// Earliest expiry time of the entries, or `None` when at least one of them is gone or belongs to another guard.
+    fn earliest_expiry(&self) -> Result<Option<i64>> {
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin read transaction for lease check")?;
+        let Some(table) = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE)? else {
+            return Ok(None);
+        };
+        let mut earliest = i64::MAX;
+        for key in &self.locked_paths {
+            let info = table
+                .get(key.as_str())
+                .context("Failed to read lock for lease check")?
+                .map(|guard| guard.value())
+                .filter(|info| info.owner_id == self.owner_id && info.started_at == self.started_at);
+            let Some(info) = info else {
+                return Ok(None);
+            };
+            earliest = earliest.min(info.expires_at);
+        }
+        Ok(Some(earliest))
     }
 
     /// Stop the heartbeat thread and delete all lock entries owned by this guard.
@@ -264,7 +329,7 @@ impl ActiveLockStore {
 
         let normalized_paths = normalize_unique_lock_paths(paths);
         if normalized_paths.is_empty() {
-            return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new())));
+            return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new(), unix_now_secs())));
         }
 
         let write_txn = self
@@ -306,7 +371,7 @@ impl ActiveLockStore {
         if let Some(existing) = blocking {
             return Ok(AcquireOutcome::AlreadyLocked(existing));
         }
-        Ok(AcquireOutcome::Acquired(self.guard_for(normalized_paths)))
+        Ok(AcquireOutcome::Acquired(self.guard_for(normalized_paths, now)))
     }
 
     /// Acquire each group of `paths_per_group` independently for `operation` in one transaction.
@@ -331,7 +396,7 @@ impl ActiveLockStore {
             .collect();
         if groups.iter().all(Vec::is_empty) {
             return Ok(BatchAcquire {
-                guard: self.guard_for(Vec::new()),
+                guard: self.guard_for(Vec::new(), unix_now_secs()),
                 holders: vec![None; groups.len()],
             });
         }
@@ -375,7 +440,7 @@ impl ActiveLockStore {
         write_txn.commit().context("Failed to commit active lock acquisition")?;
 
         Ok(BatchAcquire {
-            guard: self.guard_for(acquired_keys),
+            guard: self.guard_for(acquired_keys, now),
             holders,
         })
     }
@@ -466,13 +531,17 @@ impl ActiveLockStore {
         }
     }
 
-    /// Guard holding the committed entries of `locked_paths`, with a heartbeat thread when there are any.
-    fn guard_for(&self, locked_paths: Vec<String>) -> FileLockGuard {
+    /// Guard holding the entries of `locked_paths` committed at `started_at`,
+    /// with a heartbeat thread when there are any.
+    fn guard_for(&self, locked_paths: Vec<String>, started_at: i64) -> FileLockGuard {
         if locked_paths.is_empty() {
             return FileLockGuard {
                 database: Arc::clone(&self.database),
                 owner_id: self.owner_id.clone(),
                 locked_paths,
+                started_at,
+                ttl_secs: self.ttl_secs,
+                confirmed_at: AtomicI64::new(started_at),
                 stop: Arc::new(HeartbeatStop {
                     mutex: Mutex::new(true),
                     condvar: Condvar::new(),
@@ -496,6 +565,9 @@ impl ActiveLockStore {
             database: Arc::clone(&self.database),
             owner_id: self.owner_id.clone(),
             locked_paths,
+            started_at,
+            ttl_secs: self.ttl_secs,
+            confirmed_at: AtomicI64::new(started_at),
             stop,
             heartbeat_handle: Some(heartbeat_handle),
             released: false,
@@ -1403,6 +1475,122 @@ mod test_locks_mutation_gaps {
             expires_at: unix_now_secs() + 60,
         };
         assert!(is_lock_live(&remote, unix_now_secs(), &host));
+    }
+}
+
+#[cfg(test)]
+mod test_lease_checks {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A store whose guards read the database on every check.
+    fn store(directory: &TempDir) -> ActiveLockStore {
+        ActiveLockStore::open_at(directory.path().join("locks.redb"), "tool")
+            .unwrap()
+            .with_ttl_secs(3)
+    }
+
+    fn lock(store: &ActiveLockStore, paths: &[PathBuf]) -> FileLockGuard {
+        match store.try_acquire(paths, "move").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(info) => panic!("held by {}", info.owner_id),
+        }
+    }
+
+    /// Change the entry of `path`, or remove it when `change` returns false.
+    fn change_entry(store: &ActiveLockStore, path: &Path, change: impl FnOnce(&mut LockInfo) -> bool) {
+        let key = normalize_lock_path(path);
+        let write_txn = store.database.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
+            let mut info = table.get(key.as_str()).unwrap().unwrap().value();
+            if change(&mut info) {
+                table.insert(key.as_str(), &info).unwrap();
+            } else {
+                table.remove(key.as_str()).unwrap();
+            }
+        }
+        write_txn.commit().unwrap();
+    }
+
+    #[test]
+    fn a_current_lease_is_held() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        let paths = [directory.path().join("one"), directory.path().join("two")];
+        assert!(lock(&store, &paths).is_held().unwrap());
+        assert!(lock(&store, &[]).is_held().unwrap());
+    }
+
+    #[test]
+    fn a_lease_that_another_owner_took_is_lost() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        let paths = [directory.path().join("one"), directory.path().join("two")];
+        let guard = lock(&store, &paths);
+        let other = ActiveLockStore::open_at(store.db_path().to_path_buf(), "other").unwrap();
+        change_entry(&store, &paths[1], |_| false);
+        let _taken = lock(&other, &paths[1..]);
+
+        assert!(!guard.is_held().unwrap());
+    }
+
+    #[test]
+    fn a_lease_that_was_taken_and_released_is_lost() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        let path = directory.path().join("one");
+        let guard = lock(&store, std::slice::from_ref(&path));
+        change_entry(&store, &path, |_| false);
+        assert!(!guard.is_held().unwrap());
+    }
+
+    #[test]
+    fn a_later_lease_of_the_same_owner_is_not_this_one() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        let path = directory.path().join("one");
+        let guard = lock(&store, std::slice::from_ref(&path));
+        change_entry(&store, &path, |info| {
+            info.started_at += 10;
+            true
+        });
+        assert!(!guard.is_held().unwrap());
+    }
+
+    #[test]
+    fn an_expired_lease_that_nobody_took_is_renewed() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        let path = directory.path().join("one");
+        let guard = lock(&store, std::slice::from_ref(&path));
+        change_entry(&store, &path, |info| {
+            info.expires_at = 1;
+            true
+        });
+        assert!(guard.is_held().unwrap());
+        let live = store.list_live_locks().unwrap();
+        assert!(live.iter().any(|info| info.expires_at > unix_now_secs()));
+    }
+
+    #[test]
+    fn an_answer_is_trusted_for_a_few_seconds_of_wall_clock_time() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory).with_ttl_secs(DEFAULT_LOCK_TTL_SECS);
+        let path = directory.path().join("one");
+        let guard = lock(&store, std::slice::from_ref(&path));
+        change_entry(&store, &path, |_| false);
+
+        assert!(guard.is_held().unwrap());
+        for confirmed_at in [
+            unix_now_secs() - MAX_HELD_CHECK_INTERVAL_SECS,
+            // The clock was set back.
+            unix_now_secs() + 100,
+        ] {
+            guard.confirmed_at.store(confirmed_at, Ordering::Relaxed);
+            assert!(!guard.is_held().unwrap());
+        }
     }
 }
 
