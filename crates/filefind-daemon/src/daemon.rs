@@ -1196,7 +1196,7 @@ impl Daemon {
         match event {
             FileChangeEvent::Created(path) => self.handle_created_event(writes, &path, file_reference),
             FileChangeEvent::Modified(path) => self.handle_modified_event(writes, &path, file_reference),
-            FileChangeEvent::Deleted(path) => Self::handle_deleted_event(writes, &path),
+            FileChangeEvent::Deleted(path) => self.handle_deleted_event(writes, &path),
             FileChangeEvent::Renamed { from, to } => self.handle_renamed_event(writes, &from, &to, file_reference),
         }
     }
@@ -1255,7 +1255,7 @@ impl Daemon {
                 }
                 true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::handle_deleted_event(writes, path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.handle_deleted_event(writes, path),
             Err(_) => true,
         }
     }
@@ -1696,7 +1696,17 @@ impl Daemon {
     }
 
     /// Remove a deleted file or directory subtree from the index.
-    fn handle_deleted_event(writes: &mut ChangeBatch, path: &Path) -> bool {
+    ///
+    /// The root of a watch is reported as deleted when its share goes away, so its entries stay.
+    /// The scan requested instead lets the pruner decide what is missing.
+    fn handle_deleted_event(&self, writes: &mut ChangeBatch, path: &Path) -> bool {
+        if let Some(watcher) = &self.file_watcher
+            && watcher.watched_paths().iter().any(|root| root == path)
+        {
+            warn!("Watched path is gone, keeping its entries: {}", path.display());
+            watcher.request_rescan();
+            return true;
+        }
         debug!("File deleted: {}", path.display());
         let path_str = path.to_string_lossy();
         let is_directory = match writes.get_file_by_path(&path_str) {
@@ -4161,6 +4171,57 @@ mod test_watcher_event_reconciliation {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_delete_event_for_a_watched_root_keeps_its_entries_and_asks_for_a_scan() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("disconnected");
+        let show = root.join("show");
+        let episode = show.join("one.mkv");
+        let mut config = Config::default();
+        config.daemon.paths = vec![root.to_string_lossy().into_owned()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "SHARE".into(),
+                root.to_string_lossy().into_owned(),
+                VolumeType::Network,
+            ))
+            .unwrap();
+        for (path, is_directory) in [(&root, true), (&show, true), (&episode, false)] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            database
+                .insert_file(&FileEntry::new(
+                    volume_id,
+                    name,
+                    path.to_string_lossy().into_owned(),
+                    is_directory,
+                ))
+                .unwrap();
+        }
+        let database = Arc::new(database);
+        daemon.database = Some(Arc::clone(&database));
+        daemon.file_watcher = Some(FileWatcher::new(vec![root.clone()], Vec::new(), 100, true));
+        let is_indexed = |path: &Path| {
+            let path = path.to_string_lossy();
+            database.get_file_by_path(&path).unwrap().is_some()
+        };
+
+        for event in [
+            FileChangeEvent::Deleted(root.clone()),
+            FileChangeEvent::Modified(root.clone()),
+        ] {
+            assert!(daemon.apply_change_event(event, None));
+            assert!([&root, &show, &episode].into_iter().all(|path| is_indexed(path)));
+            assert!(daemon.file_watcher.as_ref().unwrap().take_rescan_request());
+        }
+
+        assert!(daemon.apply_change_event(FileChangeEvent::Deleted(show.clone()), None));
+        assert!(is_indexed(&root));
+        assert!(!is_indexed(&show) && !is_indexed(&episode));
+        assert!(!daemon.file_watcher.as_ref().unwrap().take_rescan_request());
     }
 
     #[test]

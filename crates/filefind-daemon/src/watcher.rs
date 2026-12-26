@@ -288,6 +288,11 @@ impl FileWatcher {
         self.registered_watch_count() < self.watched_paths.len()
     }
 
+    /// Ask for a scan of the watched paths, since changes may have been missed.
+    pub fn request_rescan(&self) {
+        self.rescan_needed.store(true, Ordering::Release);
+    }
+
     /// Return whether the watcher reported potentially missed changes since the last check.
     pub fn take_rescan_request(&self) -> bool {
         self.rescan_needed.swap(false, Ordering::AcqRel)

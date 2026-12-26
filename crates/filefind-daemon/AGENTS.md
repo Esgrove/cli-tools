@@ -99,6 +99,9 @@ and the root `AGENTS.md` for the general workspace rules.
   reports one watcher error, and its changes reach the index only through the periodic scan.
 - An elevated daemon runs in its own logon session and may not reach a UNC path the user's session reaches,
   while a mapped drive letter works when `EnableLinkedConnections` is set.
+- A delete event for a watched root never removes entries,
+  since `notify` also reports the root as removed when its share goes away.
+  It requests a scan, and the pruner decides what is missing.
 - Walks the directories for the initial scan with `filefind_common::walk` on the blocking pool.
 - Receives change notifications in real time, debounced before they reach the daemon.
 - Renames become a single rename change when both the old and the new name are known.
