@@ -108,6 +108,10 @@ pub fn exchange<T: Send + 'static>(
 /// # Errors
 /// Returns an error if the timeout expires or `exchange` fails.
 #[cfg(not(windows))]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the stream closes with the exchange, as it does on Windows"
+)]
 pub fn exchange<T: Send + 'static>(
     stream: IpcStream,
     timeout: Duration,

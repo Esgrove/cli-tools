@@ -44,6 +44,7 @@ pub enum DriveId {
 
 impl PhysicalDrive {
     /// A drive known only by its share.
+    #[cfg(any(windows, test))]
     fn from_share(share: String, letter: Option<String>) -> Self {
         Self {
             ids: vec![DriveId::Share(share.clone())],
