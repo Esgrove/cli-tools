@@ -1119,16 +1119,9 @@ mod test_job_queue {
     use cli_tools_db::locks::ActiveLockStore;
 
     use super::*;
-    use crate::test_helpers::HookedBackend;
+    use crate::test_support::{Gate, HookedBackend};
 
     const WAIT: Duration = Duration::from_secs(20);
-
-    /// Lets the copies wait until the test opens it.
-    #[derive(Default)]
-    struct Gate {
-        is_open: Mutex<bool>,
-        changed: Condvar,
-    }
 
     /// A queue on temporary files that runs one job at a time.
     struct Setup {
@@ -1136,21 +1129,6 @@ mod test_job_queue {
         queue: JobQueue,
         gate: Arc<Gate>,
         changes: mpsc::Receiver<Vec<PathChange>>,
-    }
-
-    impl Gate {
-        fn open(&self) {
-            *self.is_open.lock().unwrap() = true;
-            self.changed.notify_all();
-        }
-
-        fn pass(&self) {
-            drop(
-                self.changed
-                    .wait_while(self.is_open.lock().unwrap(), |is_open| !*is_open)
-                    .unwrap(),
-            );
-        }
     }
 
     impl Setup {
@@ -1168,7 +1146,6 @@ mod test_job_queue {
         /// Create a queue on the files and the journal of an earlier one.
         fn on(tree: TempTree) -> Self {
             let gate = Arc::new(Gate::default());
-            let hook = Arc::clone(&gate);
             let (sender, changes) = mpsc::channel();
             let queue = JobQueue::new(QueueSetup {
                 config: FilemoveConfig {
@@ -1176,10 +1153,7 @@ mod test_job_queue {
                     threads: NonZeroUsize::new(1),
                     ..FilemoveConfig::default()
                 },
-                backend: Arc::new(HookedBackend::new(move |_| {
-                    hook.pass();
-                    Ok(())
-                })),
+                backend: Arc::new(HookedBackend::behind_gate(&gate)),
                 // Locks and the journal are in one database, as in the real queue.
                 locks: JobLocks::new(Some(
                     ActiveLockStore::open_at(tree.join("journal.redb"), "test").unwrap(),

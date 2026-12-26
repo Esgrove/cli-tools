@@ -694,7 +694,7 @@ mod test_run_job {
     use super::*;
     use crate::conflict::SkipConflicts;
     use crate::options::{ConflictPolicy, TransferOptions};
-    use crate::test_helpers::HookedBackend;
+    use crate::test_support::HookedBackend;
     use crate::transfer::SystemBackend;
 
     /// Keeps the events as text.

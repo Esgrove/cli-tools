@@ -30,6 +30,8 @@ cli = [
     "dep:filefind-common",
     "dep:indicatif",
 ]
+# Backends for tests that need control over the copies.
+test-support = []
 
 [dependencies]
 anyhow = { workspace = true }

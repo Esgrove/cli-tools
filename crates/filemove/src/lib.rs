@@ -27,8 +27,8 @@ pub mod protocol;
 pub mod queue;
 pub mod retry;
 pub mod scheduler;
-#[cfg(test)]
-mod test_helpers;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod transfer;
 
 pub use client::QueueClient;
