@@ -424,6 +424,22 @@ fn unreadable_files_are_logged_to_the_working_directory() {
 }
 
 #[test]
+fn an_unreadable_file_is_reported_again_on_the_next_run() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+    for arguments in [&["--print"][..], &["--force"], &["--rename"]] {
+        let output = run_trackrename_with(home.path(), arguments, &tree.join("Music"), tree.path(), &[]);
+        assert_success(&output);
+        assert!(
+            stdout(&output).contains("Failed:      1"),
+            "{arguments:?}: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
 fn genre_statistics_are_printed_and_logged_to_the_working_directory() {
     let tree = TempTree::new();
     let home = TempTree::new();

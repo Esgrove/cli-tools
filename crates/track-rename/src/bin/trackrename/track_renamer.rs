@@ -326,6 +326,7 @@ impl TrackRenamer {
             .map(ReadTags::from)
             .or_else(|| self.read_tags_or_convert(track));
         let Some(read) = read else {
+            track.not_processed = true;
             return Ok(());
         };
         if read.walk_error.is_some() {
@@ -354,6 +355,7 @@ impl TrackRenamer {
         let formatted_name = track.formatted_filename();
         if formatted_name.is_empty() {
             print_error!("\nFormatted name should never be empty: {}", track.path.display());
+            track.not_processed = true;
             return Ok(());
         }
 
