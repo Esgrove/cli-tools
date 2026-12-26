@@ -758,12 +758,9 @@ and `filemove: reject unknown keys in the drive type limits` (filemove branch)
   so the summary and the exit status report success.
 - **Reproduce:** a CLI test with two files that resolve to the same target name.
 
-7.6 `xtask: isolate the CLI tests from CARGO_TARGET_DIR`
-
-- **Claim:** `run_xtask` at `crates/xtask/tests/xtask_cli_tests.rs:179` does not remove `CARGO_TARGET_DIR`,
-  so a developer who sets it has `xtask clean` tests look at the real target directory.
-- **Reproduce:** run the clean tests with the variable set to a scratch directory and check that it is untouched.
-- **Fix if it reproduces:** `env_remove` in the helper.
+7.6 was removed. It claimed that the xtask CLI tests look at the directory in `CARGO_TARGET_DIR`,
+but all 43 of them leave a scratch directory named by the variable untouched,
+since the helper without `env_remove` never cleans inside a Cargo project.
 
 ### Phase 8: full verification
 
