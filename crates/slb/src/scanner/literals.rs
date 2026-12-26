@@ -733,6 +733,7 @@ mod test_scanner_mutation_gaps {
             r"var a = '${join(r'\')} // text';",
             r"var a = '${join('\'}')} // text';",
             "var a = '${{1: {2: 3}}.length} // text';",
+            "var a = '${{'k': 1}['// text']}';",
         ] {
             let line = format!("{code} // comment");
             let scan = scan_line(&line, ScanState::Normal, &syntax);

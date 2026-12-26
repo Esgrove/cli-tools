@@ -1618,7 +1618,7 @@ mod test_string_literals_stay_verbatim {
             );
         }
         assert_unchanged(
-            &format!("size=$((1 << 4)) text='\n# {LONG_LINE}\n# {LONG_LINE}\n'\n"),
+            &format!("size=$((123456 << 4)) '\n# {LONG_LINE}\n# {LONG_LINE}\n'\n"),
             FileKind::Shell,
         );
         for code in ["echo $((1 + 1)) && cat <<4", "(cat <<4)", "x=$(cat <<4)"] {
