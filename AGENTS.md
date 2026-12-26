@@ -43,6 +43,8 @@ Edit only the canonical files in `.agents/` and `AGENTS.md`.
   or adjusts an implementation plan with commit, test, guideline, and verification steps.
 - `/update-deps [dependency|all] [version] [check-only]` updates dependencies
   and adapts the code to their release notes.
+- `/update-gpui-kit [version] [check-only]` updates gpui-kit with its `gpui` pins,
+  and adapts the filemove window to the release notes.
 - `/commit` splits completed work into logical commits using
   [`.agents/rules/commit-messages.md`](.agents/rules/commit-messages.md).
 
