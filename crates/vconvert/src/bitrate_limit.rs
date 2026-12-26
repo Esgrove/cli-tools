@@ -28,6 +28,7 @@ pub struct BitrateTiers {
 
 /// Optional per tier overrides from the `[video_convert.bitrate_tiers]` config table.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BitrateTiersConfig {
     #[serde(default, rename = "720p")]
     hd_720: Option<u64>,
@@ -251,6 +252,12 @@ mod test_minimum_bitrate_threshold {
 #[cfg(test)]
 mod test_bitrate_tiers_config {
     use super::*;
+
+    #[test]
+    fn a_mistyped_tier_is_an_error_that_names_it() {
+        let error = toml::from_str::<BitrateTiersConfig>("1080 = 5000").unwrap_err();
+        assert!(error.to_string().contains("1080"), "{error}");
+    }
 
     #[test]
     fn empty_config_resolves_to_defaults() {
