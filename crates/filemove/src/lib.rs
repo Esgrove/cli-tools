@@ -18,6 +18,8 @@ pub mod config_file;
 pub mod conflict;
 pub mod control;
 pub mod drives;
+#[cfg(windows)]
+pub mod explorer;
 pub mod file_list;
 pub mod host;
 pub mod index_sync;

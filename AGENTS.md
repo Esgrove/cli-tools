@@ -403,6 +403,7 @@ A binary only crate keeps its binary in `src/main.rs`.
   The library prints nothing, reporting progress through the `TransferObserver` trait. The library modules:
     - `config.rs` - The `[filemove]` user config section, shared by every front end
     - `config_file.rs` - Saving changed settings without touching the rest of the config file
+    - `explorer.rs` - Registering filemove in Explorer
     - `file_list.rs` - Parsing the file lists that other programs offer on the clipboard and in a drag
     - `clipboard.rs` - Reading the files on the Windows clipboard
     - `job.rs` - The transfer job, its state, and the results of its files

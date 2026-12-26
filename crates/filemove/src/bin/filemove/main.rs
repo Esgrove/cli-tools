@@ -18,6 +18,8 @@ use clap::{Args, Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
 use cli_tools_filemove::config::FilemoveConfig;
+#[cfg(windows)]
+use cli_tools_filemove::explorer::ExplorerIntegration;
 use cli_tools_filemove::{ConflictPolicy, JobCommand, Operation, TransferOptions, VerifyMode};
 
 /// Command line arguments of `filemove`.
@@ -138,6 +140,14 @@ enum FilemoveCommand {
     /// Stop a job of the running queue
     Cancel(JobArgs),
 
+    /// Add filemove to the context menu of Explorer for this user
+    #[cfg(windows)]
+    Register,
+
+    /// Remove filemove from Explorer again
+    #[cfg(windows)]
+    Unregister,
+
     /// Generate shell completion script
     #[command(name = "completion")]
     Completion(CompletionArgs),
@@ -186,6 +196,18 @@ fn main() -> Result<ExitCode> {
         FilemoveCommand::Pause(args) => queue::control(args.job, JobCommand::Pause).map(|()| ExitCode::SUCCESS),
         FilemoveCommand::Resume(args) => queue::control(args.job, JobCommand::Resume).map(|()| ExitCode::SUCCESS),
         FilemoveCommand::Cancel(args) => queue::control(args.job, JobCommand::Cancel).map(|()| ExitCode::SUCCESS),
+        #[cfg(windows)]
+        FilemoveCommand::Register => {
+            ExplorerIntegration::new()?.register()?;
+            println!("Added filemove to the context menu of Explorer");
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(windows)]
+        FilemoveCommand::Unregister => {
+            ExplorerIntegration::new()?.unregister()?;
+            println!("Removed filemove from Explorer");
+            Ok(ExitCode::SUCCESS)
+        }
         FilemoveCommand::Copy(transfer) => run::transfer(Operation::Copy, transfer, args.verbose),
         #[cfg(windows)]
         FilemoveCommand::Paste(paste) => run::paste(paste, args.verbose),
