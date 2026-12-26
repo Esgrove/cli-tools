@@ -1,0 +1,20 @@
+# filemove-gui
+
+The window of [filemove](../filemove), with one row per copy or move and a queue that decides from the drives what runs.
+It is built on [gpui-kit](https://github.com/longbridge/gpui-kit).
+
+```console
+Window with the job queue of filemove
+
+Usage: filemove-gui [COMMAND]
+
+Commands:
+  completion  Generate shell completion script
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+```
+
+Messages go to `~/logs/filemove/`.

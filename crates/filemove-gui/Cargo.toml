@@ -1,0 +1,37 @@
+[package]
+name = "cli-tools-filemove-gui"
+description = "Window with the job queue of filemove"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[[bin]]
+name = "filemove-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+cli-tools-common = { workspace = true, features = ["completion"] }
+cli-tools-version = { workspace = true }
+cli-tools-web = { workspace = true }
+dirs = { workspace = true }
+gpui-kit = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+# Embeds the app icon and version information into the Windows executable, see `build.rs`.
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }
+
+[lints]
+workspace = true

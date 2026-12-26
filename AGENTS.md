@@ -417,6 +417,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `host.rs` - The pipe server that takes requests of other processes for the queue
     - `client.rs` - Sending jobs and commands to the process that owns the queue
     - `index_sync.rs` - Collecting index changes in batches while a job runs
+- `crates/filemove-gui/` → `filemove-gui` - The window of filemove with its job queue, built on gpui-kit.
+  It has its own `AGENTS.md` with its architecture notes.
 - `crates/slb/` → `slb` - Check and format prose with semantic line breaks. The library modules:
     - `options.rs` - Rule set and the options controlling checking and formatting
     - `paragraph.rs` - Hard break markers and the paragraph built from prose lines
