@@ -613,11 +613,12 @@ fn repeat<T>(
 fn with_parent_directory<T>(target: &Path, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     match operation() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => match target.parent() {
-            Some(parent) if !parent.exists() => {
+            Some(parent) => {
+                // Another worker may have created it since, so a directory that exists by now is no reason to give up.
                 fs::create_dir_all(parent)?;
                 operation()
             }
-            _ => Err(error),
+            None => Err(error),
         },
         result => result,
     }
@@ -1218,5 +1219,35 @@ mod test_job_locks {
             .acquire(Operation::Move, &[planned(&tree, "clip.mkv")])
             .unwrap();
         assert_eq!(batch.refused, [None]);
+    }
+}
+
+#[cfg(test)]
+mod test_with_parent_directory {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn a_directory_that_another_worker_creates_meanwhile_is_used() {
+        let tree = TempTree::new();
+        let target = tree.join("new/file.txt");
+        let mut is_first = true;
+        with_parent_directory(&target, || {
+            let result = fs::write(&target, "x");
+            if std::mem::take(&mut is_first) {
+                fs::create_dir(tree.join("new")).unwrap();
+            }
+            result
+        })
+        .unwrap();
+        assert_eq!(tree.read("new/file.txt"), "x");
+    }
+
+    #[test]
+    fn another_missing_file_is_still_an_error() {
+        let tree = TempTree::new();
+        let result = with_parent_directory(&tree.join("file.txt"), || fs::read(tree.join("missing.txt")));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 }
