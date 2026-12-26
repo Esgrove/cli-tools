@@ -167,6 +167,46 @@ replace = [
 # Groups whose display name matches any of these strings will be skipped.
 # ignore_matches = ["ABC-123"]
 
+[filemove]
+# Verification after each file: "none", "size", or "hash"
+# verify = "hash"
+
+# What to do when a target already exists: "ask", "skip", "overwrite", "older", or "rename".
+# "older" overwrites only a target that is older than its source.
+# conflict = "ask"
+
+# Never ask, and skip a file where the conflict policy is "ask"
+# unattended = false
+
+# Leave out the alternate data streams on Windows
+# skip_streams = false
+
+# Number of threads for small files, instead of the number of the drive types
+# threads = 4
+
+# Size in MiB from which files are copied one at a time with overlapping reads and writes
+# large_file_size = 16
+
+# Size in MiB of one buffer for a large file
+# buffer_size = 8
+
+# Type of the drives that are neither listed below nor detected, such as network shares
+# default_drive_type = "hdd"
+
+# Number of jobs that run at once across all drives
+# max_jobs = 4
+
+# Drive types by letter or share, for drives that are not detected right: "nvme", "ssd", or "hdd"
+# [filemove.drives]
+# "C:" = "nvme"
+# '\\nas\backup' = "hdd"
+
+# Limits of a type, shown with their defaults
+# [filemove.drive_types.nvme]
+# read_jobs = 4
+# write_jobs = 4
+# threads = 4
+
 [flip_date]
 # Only print changes without renaming
 # dryrun = false

@@ -390,6 +390,23 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `output.rs` and `utils.rs` - Rename diffs, divider lines, track collection, and file name parsing
 - `crates/dupefind/` → `dupefind` - Find duplicate files. The library holds grouping and content hashing,
   and re-exports the name normalization of `cli-tools-common`.
+- `crates/filemove/` → `filemove` - Copy and move files in parallel with verification.
+  The binary holds the CLI arguments, the conflict prompt, the progress bars, and the drive list.
+  The library prints nothing, reporting progress through the `TransferObserver` trait. The library modules:
+    - `config.rs` - The `[filemove]` user config section, shared by every front end
+    - `job.rs` - The transfer job, its state, and the results of its files
+    - `options.rs` - Verification modes, conflict policies, and the options of a job
+    - `planner.rs` - Walking the sources and planning one item per directory and file
+    - `conflict.rs` - Deciding what happens to a file whose target exists, and numbered names
+    - `transfer.rs` - Locking, copying or renaming, verifying, and publishing one file
+    - `retry.rs` - Trying a file again after a transient error
+    - `control.rs` - Pausing, draining, and cancelling a running job
+    - `pipeline.rs` - Running a whole job on worker threads
+    - `observer.rs` - The `TransferObserver` trait, its events, and the progress counters of a job
+    - `drives.rs` - Drive types from the config and detection, and the limits of each type
+    - `scheduler.rs` - Deciding which waiting jobs may start
+    - `journal.rs` - The queue and the file results in `cli-tools.redb`, so jobs continue after a crash
+    - `index_sync.rs` - Collecting index changes in batches while a job runs
 - `crates/slb/` → `slb` - Check and format prose with semantic line breaks. The library modules:
     - `options.rs` - Rule set and the options controlling checking and formatting
     - `paragraph.rs` - Hard break markers and the paragraph built from prose lines

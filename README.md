@@ -70,6 +70,7 @@ cli-tools-dirmove = { git = "https://github.com/Esgrove/cli-tools", default-feat
 | [`cli-tools-dirmove`](./crates/dirmove)   | `dirmove`  | Scanning, matching, prefix grouping, unpacking, merging    |
 | [`cli-tools-dots`](./crates/dots)         | `dots`     | Dot formatting and renaming                                |
 | [`cli-tools-dupefind`](./crates/dupefind) | `dupefind` | Name normalization and duplicate grouping                  |
+| [`cli-tools-filemove`](./crates/filemove) | `filemove` | Parallel verified transfers, drive types, and a job queue  |
 | [`cli-tools-qtorrent`](./crates/qtorrent) | `qtorrent` | Torrent parsing, naming, tagging, and the qBittorrent API  |
 | [`cli-tools-rsbump`](./crates/rsbump)     | `rsbump`   | Rust version bumps for manifests and Dockerfiles           |
 | [`cli-tools-rsorder`](./crates/rsorder)   | `rsorder`  | Rust item order checking and fixing                        |
@@ -271,7 +272,7 @@ Configuration is read from `~/.config/filefind.toml`, see [`filefind.toml`](./fi
 See [`docs/filefind.md`](./docs/filefind.md) for the full documentation and platform setup.
 
 The tools that rename, move, or delete files,
-dirmove, dots, dupefind, flipdate, qtorrent, rxrename, trackrename, vconvert, and vres,
+dirmove, dots, dupefind, filemove, flipdate, qtorrent, rxrename, trackrename, vconvert, and vres,
 queue their changes for an existing filefind index after each run, and exit without waiting for it.
 The daemon applies the queued changes within about a second, and the `filefind` CLI applies them before it searches.
 Moves on network drives and other drives without the USN journal show up in searches right away,
@@ -357,6 +358,63 @@ Options:
   -h, --help         Print help (see more with '--help')
   -V, --version      Print version
 ```
+
+## Filemove
+
+Copy and move files in parallel, and verify every copy against its source.
+
+- Small files are copied by several threads, and large files with overlapping reads and writes.
+- A copy is published under its final name only after it was verified, so a crash never leaves a partial file behind.
+- A move within a volume renames, and a move to another volume removes each source after its copy was verified.
+- A failed file is tried again and never stops the others.
+- Files that another tool of this repository is using are skipped.
+- Finished files reach the filefind index while the transfer runs.
+
+```console
+Copy and move files in parallel with verification
+
+Usage: filemove [OPTIONS] <COMMAND>
+
+Commands:
+  copy        Copy files and directories into a directory
+  move        Move files and directories into a directory
+  drives      List the drives with their types
+  completion  Generate shell completion script
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose  Print every transferred file
+  -h, --help     Print help
+  -V, --version  Print version
+```
+
+```console
+Copy files and directories into a directory
+
+Usage: filemove copy [OPTIONS] <SOURCE>... <TARGET>
+
+Arguments:
+  <PATH>...  Files and directories to transfer, and last the directory that receives them, created when it is missing
+
+Options:
+  -V, --verify <MODE>      Verification after each file [possible values: none, size, hash]
+  -c, --conflict <POLICY>  What to do when a target already exists [possible values: ask, skip, overwrite, older, rename]
+  -t, --threads <COUNT>    Number of threads for small files
+  -u, --unattended         Never ask, and skip a file where the conflict policy is to ask
+  -l, --list <FILE>        Read more sources from a file, one per line
+  -v, --verbose            Print every transferred file
+  -p, --print              Show what would happen without changing anything
+  -h, --help               Print help (see more with '--help')
+```
+
+`filemove move` has the same arguments.
+The first Ctrl+C stops after the files in flight, the second stops in the middle of them, and the third quits at once.
+
+`filemove drives` lists every drive as `nvme`, `ssd`, or `hdd`,
+and tells whether the type was configured, detected, or is the default for a drive that cannot be detected,
+such as a network share.
+The type sets how many jobs may read from the drive and write to it at once, and how many threads a job uses.
+Set the types and limits in the `[filemove]` section of the config file.
 
 ## Flipdate
 

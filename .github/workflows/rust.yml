@@ -91,6 +91,7 @@ jobs:
           cargo check -p cli-tools-dirmove --no-default-features
           cargo check -p cli-tools-dots --no-default-features
           cargo check -p cli-tools-dupefind --no-default-features
+          cargo check -p cli-tools-filemove --no-default-features
           cargo check -p cli-tools-qtorrent --no-default-features
           cargo check -p cli-tools-rsbump --no-default-features
           cargo check -p cli-tools-rsorder --no-default-features
