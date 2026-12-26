@@ -96,9 +96,10 @@ fn has_line_break(path: &Path) -> bool {
         .any(|byte| matches!(byte, b'\n' | b'\r'))
 }
 
-/// Compare two paths without regard to letter case, as Windows does.
+/// Compare two paths without regard to letter case and a trailing separator, as Windows does.
 fn is_same_path(first: &Path, second: &Path) -> bool {
-    first == second || first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
+    let lowercase = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    first == second || lowercase(first) == lowercase(second)
 }
 
 #[cfg(test)]
@@ -193,6 +194,8 @@ mod test_decision {
             (Declined::SameFolder, paths(&[r"C:\one"], r"C:\")),
             (Declined::InsideItself, paths(&[r"C:\from"], r"C:\From\a\b")),
             (Declined::InsideItself, paths(&[r"D:\x", r"C:\from"], r"C:\from")),
+            (Declined::InsideItself, paths(&[r"C:\from\"], r"C:\FROM")),
+            (Declined::SameFolder, paths(&[r"C:\from\one"], r"C:\FROM\")),
         ] {
             assert_eq!(offer.decide(), Err(expected), "{offer:?}");
         }
