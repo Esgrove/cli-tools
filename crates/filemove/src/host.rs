@@ -65,8 +65,10 @@ impl QueueHost {
     }
 
     /// Answer the requests for `queue` in the background. Clients that connected meanwhile are waiting.
+    ///
+    /// `show_window` is called on a thread of the server when a client asks for the window.
     #[must_use]
-    pub fn serve(self, queue: JobQueue) -> QueueServer {
+    pub fn serve(self, queue: JobQueue, show_window: impl Fn() + Send + Sync + 'static) -> QueueServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_shutdown = Arc::clone(&shutdown);
         let listener = self.listener;
@@ -75,7 +77,7 @@ impl QueueHost {
             // The listener tries again by itself, and nobody could do more about its errors.
             listener.serve(&server_shutdown, drop, move |stream| {
                 // An error means that the client is gone.
-                let _ = answer(stream, &queue, &client_shutdown);
+                let _ = answer(stream, &queue, &show_window, &client_shutdown);
             });
         });
         QueueServer {
@@ -110,10 +112,14 @@ fn pipe_name(user: &str) -> String {
 }
 
 /// Answer the one request of a client.
-fn answer(mut stream: &IpcStream, queue: &JobQueue, shutdown: &AtomicBool) -> Result<()> {
+fn answer(mut stream: &IpcStream, queue: &JobQueue, show_window: &impl Fn(), shutdown: &AtomicBool) -> Result<()> {
     let message = read_message(&mut stream)?;
     let response = match QueueRequest::decode(&message) {
         Ok(QueueRequest::Subscribe) => return send_updates(stream, queue, shutdown),
+        Ok(QueueRequest::ShowWindow) => {
+            show_window();
+            Ok(QueueResponse::Done)
+        }
         Ok(QueueRequest::List) => Ok(QueueResponse::Jobs(queue.jobs())),
         Ok(QueueRequest::Submit(job)) => queue.submit(job).map(QueueResponse::Submitted),
         Ok(QueueRequest::Command(id, command)) => queue.command(id, command).map(|()| QueueResponse::Done),
@@ -163,6 +169,8 @@ mod test_queue_host {
         path: PathBuf,
         server: QueueServer,
         client: QueueClient,
+        /// Number of times a client asked for the window.
+        shown: Arc<AtomicU32>,
     }
 
     impl Setup {
@@ -179,8 +187,13 @@ mod test_queue_host {
                 index: IndexSync::new(Duration::ZERO, |_| {}),
             })
             .unwrap();
+            let shown = Arc::new(AtomicU32::new(0));
+            let counter = Arc::clone(&shown);
             Self {
-                server: host.serve(queue),
+                server: host.serve(queue, move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }),
+                shown,
                 client: QueueClient::new(path.clone()),
                 path,
                 tree,
@@ -257,10 +270,14 @@ mod test_queue_host {
             path,
             server,
             client,
+            shown,
         } = setup;
+        client.show_window().unwrap().unwrap();
+        assert_eq!(shown.load(Ordering::Relaxed), 1);
         drop(server);
         assert!(!client.is_running());
         assert_eq!(client.jobs().unwrap(), None);
+        assert_eq!(client.show_window().unwrap(), None);
         assert_eq!(client.command(JobId(1), JobCommand::Pause).unwrap(), None);
         assert!(!client.subscribe(|_| true).unwrap());
         drop(QueueHost::bind(&path).unwrap());

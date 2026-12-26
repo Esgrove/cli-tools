@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use cli_tools_common::{format_size, print_error};
 use colored::Colorize;
 
-use cli_tools_filemove::{JobCommand, JobId, JobState, JobStatus, QueueClient, TransferJob, WaitReason};
+use cli_tools_filemove::{JobCommand, JobId, JobState, JobStatus, QueueClient, TransferJob};
 
 /// Environment variable that names another window program. An empty value means that there is none.
 const GUI_PATH_ENV: &str = "FILEMOVE_GUI";
@@ -108,21 +108,13 @@ fn start_detached(program: &Path) -> Result<()> {
 /// One line about a job.
 fn describe_job(job: &JobStatus) -> String {
     let progress = &job.progress;
-    let state = match (job.state, job.wait) {
-        _ if job.conflict.is_some() => "waiting for an answer".yellow(),
-        (JobState::Waiting, Some(WaitReason::Job(id))) => format!("awaiting job {id}").normal(),
-        (JobState::Waiting, Some(WaitReason::Drives)) => "finding its drives".normal(),
-        (JobState::Waiting, _) => "in queue".normal(),
-        (JobState::Running, _) if progress.is_verifying => "verifying".green(),
-        (JobState::Running, _) => "running".green(),
-        (JobState::Paused, _) => "paused".yellow(),
-        (JobState::Finished, _) => "finished".green(),
-        (JobState::Cancelled, _) => "cancelled".yellow(),
-        (JobState::Failed, _) => "failed".red(),
-    };
-    let others = match job.source_count.saturating_sub(1) {
-        0 => String::new(),
-        count => format!(" and {count} more"),
+    let state = job.describe_state().to_lowercase();
+    let state = match job.state {
+        _ if job.conflict.is_some() => state.yellow(),
+        JobState::Waiting => state.normal(),
+        JobState::Running | JobState::Finished => state.green(),
+        JobState::Paused | JobState::Cancelled => state.yellow(),
+        JobState::Failed => state.red(),
     };
     let counts = if progress.files_total > 0 {
         format!(
@@ -140,17 +132,17 @@ fn describe_job(job: &JobStatus) -> String {
         count => format!(", {count} failed").red().to_string(),
     };
     format!(
-        "{:>3}  {state}  {} {}{others} -> {}{counts}{failed}",
+        "{:>3}  {state}  {} {} -> {}{counts}{failed}",
         job.id.0,
         job.operation,
-        job.source.display(),
+        job.describe_sources(),
         job.target.display()
     )
 }
 
 #[cfg(test)]
 mod test_describe_job {
-    use cli_tools_filemove::{JobSnapshot, Operation, TransferOptions};
+    use cli_tools_filemove::{JobSnapshot, Operation, TransferOptions, WaitReason};
 
     use super::*;
 
@@ -174,6 +166,8 @@ mod test_describe_job {
     fn a_waiting_job_names_what_it_waits_for() {
         let line = describe_job(&status(JobState::Waiting, Some(WaitReason::Job(JobId(4)))));
         assert_eq!(line, "  7  awaiting job 4  move from and 2 more -> to");
+        let line = describe_job(&status(JobState::Waiting, Some(WaitReason::Drives)));
+        assert_eq!(line, "  7  finding its drives  move from and 2 more -> to");
         let line = describe_job(&status(JobState::Waiting, None));
         assert_eq!(line, "  7  in queue  move from and 2 more -> to");
     }
@@ -185,6 +179,7 @@ mod test_describe_job {
         status.progress.files_total = 4;
         status.progress.files_done = 2;
         let line = describe_job(&status);
+        assert!(line.contains("moving"), "{line}");
         assert!(line.contains("move from -> to  2 of 4 files, "), "{line}");
         assert!(!line.contains("failed"), "{line}");
         status.progress.files_failed = 1;

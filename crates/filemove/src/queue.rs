@@ -523,6 +523,40 @@ impl JobQueue {
     }
 }
 
+impl JobStatus {
+    /// What the job is doing or waiting for, in a few words.
+    #[must_use]
+    pub fn describe_state(&self) -> String {
+        if self.conflict.is_some() {
+            return "Waiting for an answer".to_string();
+        }
+        match (self.state, self.wait) {
+            (JobState::Waiting, Some(WaitReason::Job(id))) => return format!("Awaiting job {id}"),
+            (JobState::Waiting, Some(WaitReason::Drives)) => "Finding its drives",
+            (JobState::Waiting, _) => "In queue",
+            (JobState::Running, _) if self.progress.is_verifying => "Verifying",
+            (JobState::Running, _) => match self.operation {
+                Operation::Copy => "Copying",
+                Operation::Move => "Moving",
+            },
+            (JobState::Paused, _) => "Paused",
+            (JobState::Finished, _) => "Finished",
+            (JobState::Cancelled, _) => "Cancelled",
+            (JobState::Failed, _) => "Failed",
+        }
+        .to_string()
+    }
+
+    /// The sources in a few words, the first one with its whole path.
+    #[must_use]
+    pub fn describe_sources(&self) -> String {
+        match self.source_count.saturating_sub(1) {
+            0 => self.source.display().to_string(),
+            count => format!("{} and {count} more", self.source.display()),
+        }
+    }
+}
+
 impl From<FileResult> for JobFile {
     fn from(result: FileResult) -> Self {
         Self {

@@ -64,16 +64,20 @@ impl QueueClient {
         }
     }
 
+    /// Bring the window of the queue to the front.
+    ///
+    /// # Errors
+    /// Returns an error if the queue does not answer.
+    pub fn show_window(&self) -> Result<Option<()>> {
+        self.confirm(&QueueRequest::ShowWindow)
+    }
+
     /// Change a job.
     ///
     /// # Errors
     /// Returns an error if the queue refuses the command or does not answer.
     pub fn command(&self, id: JobId, command: JobCommand) -> Result<Option<()>> {
-        match self.request(&QueueRequest::Command(id, command))? {
-            None => Ok(None),
-            Some(QueueResponse::Done) => Ok(Some(())),
-            Some(_) => Err(unexpected_response()),
-        }
+        self.confirm(&QueueRequest::Command(id, command))
     }
 
     /// Pass every job to `on_jobs` now and after each change, until it returns false or the queue ends.
@@ -97,6 +101,15 @@ impl QueueClient {
             }
         }
         Ok(true)
+    }
+
+    /// Send a request that is answered without data.
+    fn confirm(&self, request: &QueueRequest) -> Result<Option<()>> {
+        match self.request(request)? {
+            None => Ok(None),
+            Some(QueueResponse::Done) => Ok(Some(())),
+            Some(_) => Err(unexpected_response()),
+        }
     }
 
     /// Send a request and wait for its answer.

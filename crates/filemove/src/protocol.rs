@@ -26,6 +26,8 @@ pub enum QueueRequest {
     Command(JobId, JobCommand),
     /// Send every job now and after each change, until the connection closes.
     Subscribe,
+    /// Bring the window of the queue to the front. Answered with [`QueueResponse::Done`].
+    ShowWindow,
 }
 
 /// What the queue answers.
@@ -174,6 +176,7 @@ mod test_protocol {
             QueueRequest::Submit(job()),
             QueueRequest::List,
             QueueRequest::Subscribe,
+            QueueRequest::ShowWindow,
             QueueRequest::Command(JobId(1), JobCommand::Pause),
             QueueRequest::Command(JobId(1), JobCommand::Reorder(QueueMove::After(JobId(2)))),
             QueueRequest::Command(JobId(1), JobCommand::Answer(PathBuf::from("a"), answer)),
