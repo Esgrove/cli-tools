@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cli_tools_common::file_handling::{
     ChunkObserver, CopyOptions, CopyProgress, PipelineOptions, StagedCopy, read_file_unbuffered, remove_copied_source,
@@ -77,6 +77,8 @@ pub struct StagedFile {
     source: PathBuf,
     /// Size of the source when it was planned.
     size: u64,
+    /// Modification time of the source, which the copy keeps.
+    modified: Option<SystemTime>,
     /// Where the copy goes, which differs from the plan when both files are kept.
     target: PathBuf,
     /// Whether an existing target is replaced.
@@ -94,8 +96,8 @@ pub struct StagedFile {
 pub struct TransferredFile {
     /// The outcome with the final paths.
     pub result: FileResult,
-    /// The change to report to the filefind index.
-    pub change: Option<PathChange>,
+    /// The changes to report to the filefind index, in order.
+    pub changes: Vec<PathChange>,
     /// Whether the target drive is full, so no other file will fit either.
     pub is_drive_full: bool,
 }
@@ -235,7 +237,7 @@ impl TransferredFile {
                 size,
                 outcome,
             },
-            change: None,
+            changes: Vec::new(),
             is_drive_full: false,
         }
     }
@@ -252,6 +254,15 @@ impl TransferredFile {
             is_drive_full: error.kind() == io::ErrorKind::StorageFull,
             ..Self::new(source, target, size, FileOutcome::Failed(error.to_string()))
         }
+    }
+
+    /// Report that the source of a published copy is gone.
+    ///
+    /// The move comes before the creation, so an indexed source keeps its entry,
+    /// and the creation adds the target when the source was not indexed.
+    fn report_move(&mut self) {
+        let change = PathChange::moved_file(&self.result.source, &self.result.target);
+        self.changes.insert(0, change);
     }
 }
 
@@ -356,9 +367,9 @@ pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &
         });
         match renamed {
             Ok(RenameOutcome::Renamed | RenameOutcome::CaseRenamed) => {
-                let change = PathChange::moved_file(&file.source, &target);
+                let changes = vec![PathChange::moved_file(&file.source, &target)];
                 return StartedFile::Done(TransferredFile {
-                    change: Some(change),
+                    changes,
                     ..TransferredFile::new(file.source.clone(), target, file.size, FileOutcome::Renamed)
                 });
             }
@@ -397,6 +408,7 @@ pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &
         Ok((copy, hash)) => StartedFile::Staged(Box::new(StagedFile {
             source: file.source.clone(),
             size: file.size,
+            modified: file.modified,
             target,
             policy,
             copy,
@@ -418,6 +430,7 @@ pub fn finish_file(
     let StagedFile {
         source,
         size,
+        modified,
         target,
         policy,
         copy,
@@ -445,18 +458,24 @@ pub fn finish_file(
     if let Err(error) = copy.publish(policy) {
         return Some(TransferredFile::from_error(source, target, size, &error));
     }
-    if context.operation == Operation::Copy {
-        return finished(FileOutcome::Copied { verified });
+    let created = PathChange::created_file(&target, size, modified);
+    let mut published = TransferredFile {
+        changes: vec![created],
+        ..TransferredFile::new(source, target, size, FileOutcome::Copied { verified })
+    };
+    if context.operation == Operation::Move {
+        match repeat(context, progress, || {
+            context.backend.remove_source(&published.result.source, identity)
+        }) {
+            Ok(()) => published.report_move(),
+            Err(error) => {
+                published.result.outcome = FileOutcome::Failed(format!(
+                    "The copy is complete, but the source could not be removed: {error}"
+                ));
+            }
+        }
     }
-    match repeat(context, progress, || context.backend.remove_source(&source, identity)) {
-        Ok(()) => Some(TransferredFile {
-            change: Some(PathChange::moved_file(&source, &target)),
-            ..TransferredFile::new(source, target, size, FileOutcome::Copied { verified })
-        }),
-        Err(error) => finished(FileOutcome::Failed(format!(
-            "The copy is complete, but the source could not be removed: {error}"
-        ))),
-    }
+    Some(published)
 }
 
 /// Finish a file whose copy was published before a crash, or return `None` when it has to be transferred.
@@ -485,7 +504,10 @@ fn finish_interrupted_file(file: &PlannedFile, context: &TransferContext<'_>) ->
     if hash_of(&file.source).ok()? != hash_of(&file.target).ok()? {
         return None;
     }
-    let mut finished = TransferredFile::untouched(file, FileOutcome::Copied { verified: true });
+    let mut finished = TransferredFile {
+        changes: vec![PathChange::created_file(&file.target, file.size, file.modified)],
+        ..TransferredFile::untouched(file, FileOutcome::Copied { verified: true })
+    };
     if context.operation == Operation::Move {
         if let Err(error) = context.backend.remove_source(&file.source, Some(identity)) {
             return Some(StartedFile::Done(TransferredFile::from_error(
@@ -495,7 +517,7 @@ fn finish_interrupted_file(file: &PlannedFile, context: &TransferContext<'_>) ->
                 &error,
             )));
         }
-        finished.change = Some(PathChange::moved_file(&file.source, &file.target));
+        finished.report_move();
     }
     Some(StartedFile::Done(finished))
 }
@@ -821,7 +843,10 @@ mod test_transfer_file {
         .unwrap();
 
         assert_eq!(done.result.outcome, FileOutcome::Copied { verified: true });
-        assert_eq!(done.change, None);
+        assert_eq!(
+            done.changes,
+            [PathChange::created_file(&file.target, file.size, file.modified)]
+        );
         assert_eq!(tree.files(), ["from/clip.mkv", "to/deep/clip.mkv"]);
         assert_eq!(tree.read("to/deep/clip.mkv"), "contents");
         assert_eq!(*progress.bytes.lock().unwrap(), 8);
@@ -869,7 +894,13 @@ mod test_transfer_file {
             let done = run_with(&file, Operation::Move, &backend, &control, &progress, false).unwrap();
             let verified = verify != VerifyMode::None;
             assert_eq!(done.result.outcome, FileOutcome::Copied { verified });
-            assert_eq!(done.change, Some(PathChange::moved_file(&file.source, &file.target)));
+            assert_eq!(
+                done.changes,
+                [
+                    PathChange::moved_file(&file.source, &file.target),
+                    PathChange::created_file(&file.target, file.size, file.modified)
+                ]
+            );
             assert_eq!(tree.files(), ["to/clip.mkv"]);
         }
     }
@@ -882,7 +913,7 @@ mod test_transfer_file {
         file.can_rename = true;
         let done = run(&file, Operation::Move, &SystemBackend::default());
         assert_eq!(done.result.outcome, FileOutcome::Renamed);
-        assert_eq!(done.change, Some(PathChange::moved_file(&file.source, &file.target)));
+        assert_eq!(done.changes, [PathChange::moved_file(&file.source, &file.target)]);
         assert_eq!(tree.files(), ["to/clip.mkv"]);
     }
 
@@ -895,7 +926,7 @@ mod test_transfer_file {
             let backend = FaultyBackend::new(Fault::CorruptCopy);
             let done = run(&planned(&tree, "from/clip.mkv", "to/clip.mkv"), operation, &backend);
             assert!(matches!(done.result.outcome, FileOutcome::Failed(_)));
-            assert_eq!(done.change, None);
+            assert_eq!(done.changes, Vec::new());
             assert_eq!(tree.files(), ["from/clip.mkv", "to/clip.mkv"]);
             assert_eq!(tree.read("from/clip.mkv"), "contents");
             assert_eq!(tree.read("to/clip.mkv"), "old");
@@ -957,13 +988,13 @@ mod test_transfer_file {
         let tree = TempTree::new();
         tree.file_with("from/clip.mkv", "contents");
         let backend = FaultyBackend::new(Fault::KeepSource);
-        let done = run(
-            &planned(&tree, "from/clip.mkv", "to/clip.mkv"),
-            Operation::Move,
-            &backend,
-        );
+        let file = planned(&tree, "from/clip.mkv", "to/clip.mkv");
+        let done = run(&file, Operation::Move, &backend);
         assert!(matches!(done.result.outcome, FileOutcome::Failed(_)));
-        assert_eq!(done.change, None);
+        assert_eq!(
+            done.changes,
+            [PathChange::created_file(&file.target, file.size, file.modified)]
+        );
         assert_eq!(tree.files(), ["from/clip.mkv", "to/clip.mkv"]);
     }
 
@@ -1050,7 +1081,9 @@ mod test_transfer_file {
             let done = run_with(&file, operation, &backend, &control, &progress, true).unwrap();
 
             assert_eq!(done.result.outcome, FileOutcome::Copied { verified: true });
-            assert_eq!(done.change.is_some(), operation == Operation::Move);
+            let created = PathChange::created_file(&file.target, file.size, file.modified);
+            assert_eq!(done.changes.last(), Some(&created));
+            assert_eq!(done.changes.len(), if operation == Operation::Move { 2 } else { 1 });
             assert_eq!(tree.files(), expected);
         }
     }

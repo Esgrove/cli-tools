@@ -262,3 +262,30 @@ fn the_index_follows_moved_files_and_directories() {
     }
     assert!(!paths.iter().any(|path| path.starts_with("from/show")), "{paths:?}");
 }
+
+#[test]
+fn copied_files_and_directories_are_added_to_the_index() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.path("");
+    // The sources are not in the index, so a move cannot carry their entries over.
+    let index = IndexFixture::create(&sandbox.tree.join("home/filefind.redb"), &root, &[]);
+    let output = sandbox
+        .command(&["copy", "from/show", "from/clip.mkv", "to"])
+        .envs(index.environment())
+        .output()
+        .unwrap();
+    output_text(&output, true);
+
+    assert_eq!(
+        index.indexed_paths(),
+        [
+            "to/clip.mkv",
+            "to/show",
+            "to/show/empty",
+            "to/show/info.txt",
+            "to/show/season",
+            "to/show/season/one.mkv",
+            "to/show/season/two.mkv"
+        ]
+    );
+}

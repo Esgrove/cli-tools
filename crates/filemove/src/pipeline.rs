@@ -198,8 +198,12 @@ impl Run<'_> {
                 }
                 PlanItem::CreateDirectory(directory) => {
                     match fs::create_dir_all(&directory.target) {
-                        Ok(()) if self.job.operation == Operation::Move => emptied.push(directory.source),
-                        Ok(()) => {}
+                        Ok(()) => {
+                            self.report_directory(&directory);
+                            if self.job.operation == Operation::Move {
+                                emptied.push(directory.source);
+                            }
+                        }
                         // The files of the directory fail by themselves, but an empty one leaves no other trace.
                         Err(error) => {
                             let outcome = FileOutcome::Failed(error.to_string());
@@ -363,14 +367,14 @@ impl Run<'_> {
     fn finish(&self, running: &RunningFile<'_>, done: TransferredFile) -> FileResult {
         let TransferredFile {
             result,
-            change,
+            changes,
             is_drive_full,
         } = done;
         if is_drive_full {
             self.fail("The target drive is full".to_string());
         }
         self.report(running.number, &result, running.reported.load(Ordering::Relaxed));
-        if let Some(change) = &change {
+        for change in &changes {
             self.environment.observer.on_event(TransferEvent::Changed(change));
         }
         result
@@ -449,6 +453,14 @@ impl Run<'_> {
             self.environment.observer.on_event(TransferEvent::Changed(&change));
         }
         renamed
+    }
+
+    /// Report the target of a directory to the filefind index, which leaves an entry that it already has.
+    ///
+    /// Its time is left out, since it changes with every file that arrives.
+    fn report_directory(&self, directory: &PlannedDirectory) {
+        let change = PathChange::created_directory(&directory.target, None);
+        self.environment.observer.on_event(TransferEvent::Changed(&change));
     }
 
     /// Announce the final totals, and warn when the target drive has too little space for the rest.
@@ -855,7 +867,16 @@ mod test_run_job {
         assert_eq!(setup.recorder.bytes.load(Ordering::Relaxed), bytes);
         assert_eq!(*setup.recorder.planned.lock().unwrap(), Some((30, bytes)));
         assert_eq!(setup.recorder.finished.lock().unwrap().len(), 30);
-        assert!(setup.recorder.changes.lock().unwrap().is_empty());
+        let changes = setup.recorder.changes.lock().unwrap();
+        let count = |is_directory| {
+            changes
+                .iter()
+                .filter(|change| matches!(change, PathChange::Created { .. }) && change.is_directory() == is_directory)
+                .count()
+        };
+        assert_eq!(count(false), 30);
+        assert!(count(true) > 0);
+        assert_eq!(changes.len(), count(false) + count(true));
     }
 
     #[test]
