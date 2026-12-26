@@ -241,9 +241,10 @@ pub fn unexported_macro_rules_name(item: &Item) -> Option<String> {
     call.ident.as_ref().map(ident_name)
 }
 
-/// Return whether `item`'s token stream contains an invocation `macro_name!`.
+/// Return whether `item`'s token stream contains an invocation `macro_name!`,
+/// or passes the name to another macro, which can invoke it.
 pub fn item_invokes_macro(item: &Item, macro_name: &str) -> bool {
-    tokens_invoke_macro(item.to_token_stream(), macro_name)
+    tokens_invoke_macro(item.to_token_stream(), macro_name, false)
 }
 
 /// Return whether `item` invokes `macro_name!` or imports `macro_name` from the local scope.
@@ -491,21 +492,40 @@ fn use_tree_imports_local_macro(tree: &syn::UseTree, macro_name: &str) -> bool {
 }
 
 /// Scan `tokens` recursively through groups for `Ident == macro_name` immediately followed by `!`.
-fn tokens_invoke_macro(tokens: TokenStream, macro_name: &str) -> bool {
+///
+/// Inside the arguments of a macro call, where `in_macro_call` is set, the name alone counts,
+/// since the called macro can add the `!` itself.
+/// A variable of the same name counts there too, which only keeps the macro definition in its place.
+fn tokens_invoke_macro(tokens: TokenStream, macro_name: &str, in_macro_call: bool) -> bool {
     let mut iterator = tokens.into_iter().peekable();
+    let mut follows_ident = false;
+    let mut expects_arguments = false;
     while let Some(tree) = iterator.next() {
         match tree {
             TokenTree::Group(group) => {
-                if tokens_invoke_macro(group.stream(), macro_name) {
+                if tokens_invoke_macro(group.stream(), macro_name, in_macro_call || expects_arguments) {
                     return true;
                 }
+                follows_ident = false;
+                expects_arguments = false;
             }
-            TokenTree::Ident(ident) if ident_name(&ident) == macro_name => {
-                if matches!(iterator.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!') {
+            TokenTree::Ident(ident) => {
+                let is_invoked =
+                    in_macro_call || matches!(iterator.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!');
+                if is_invoked && ident_name(&ident) == macro_name {
                     return true;
                 }
+                // The arguments of `macro_rules! name { .. }` come after the name, so an identifier keeps the state.
+                follows_ident = true;
             }
-            _ => {}
+            TokenTree::Punct(punct) => {
+                expects_arguments = follows_ident && punct.as_char() == '!';
+                follows_ident = false;
+            }
+            TokenTree::Literal(_) => {
+                follows_ident = false;
+                expects_arguments = false;
+            }
         }
     }
     false
@@ -879,5 +899,27 @@ mod test_rank_mutation_gaps {
         let caller = syn::parse_str::<Item>("fn run() { other_macro!(1); }").unwrap();
         assert!(!item_invokes_macro(&caller, "target_macro"));
         assert!(item_invokes_macro(&caller, "other_macro"));
+    }
+
+    #[test]
+    fn a_name_passed_to_another_macro_counts_as_an_invocation() {
+        for code in [
+            "fn run() { apply!(seven) }",
+            "fn run() { apply![[1, { seven }]] }",
+            "fn run() { apply!(r#seven) }",
+            "macro_rules! apply { () => { other!(seven) }; }",
+        ] {
+            let caller = syn::parse_str::<Item>(code).unwrap();
+            assert!(item_invokes_macro(&caller, "seven"), "{code}");
+        }
+        for code in [
+            "fn run() { apply(seven) }",
+            "fn run() { apply!(1); seven(2) }",
+            "fn run() { apply!(\"seven\") }",
+            "fn run() { if a != (seven) {} }",
+        ] {
+            let caller = syn::parse_str::<Item>(code).unwrap();
+            assert!(!item_invokes_macro(&caller, "seven"), "{code}");
+        }
     }
 }

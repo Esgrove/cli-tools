@@ -9,6 +9,7 @@
 //! and gets a blank line otherwise, so groups of single line items stay together when they do not move.
 
 use anyhow::{Result, bail};
+use quote::ToTokens;
 
 use crate::layout::{Placement, Region, SortKey, Unit};
 use crate::rank::{is_test_module, item_references_macro, unexported_macro_rules_name};
@@ -26,6 +27,15 @@ struct Piece<'source> {
     trail_end: usize,
     /// How the unit takes part in the ordering.
     placement: Placement,
+}
+
+/// An item that references a `macro_rules!` definition coming after it.
+#[derive(Debug, PartialEq, Eq)]
+struct EarlyMacroReference {
+    /// Name of the macro.
+    macro_name: String,
+    /// Tokens of the item.
+    item: String,
 }
 
 /// Return the rewritten text of `region`, which replaces the source text from its start to its end.
@@ -113,19 +123,27 @@ pub fn render_region(source: &str, region: &Region, newline: &str) -> Result<Str
 /// Return an error unless `fixed` is a valid reordering of `original`.
 ///
 /// The fixed text must parse, hold the same number of items, consist of the same non-blank lines,
-/// keep every unexported `macro_rules!` definition ahead of items that invoke it,
+/// keep every unexported `macro_rules!` definition ahead of the items that invoke it,
 /// and pass the order check.
 ///
 /// # Errors
 /// Returns an error describing the first failed check.
 pub fn verify(original: &str, fixed: &str) -> Result<()> {
-    let original_count = crate::source::with_parsed(original, |file, _| Ok(file.items.len()))?;
-    let fixed_count = crate::source::with_parsed(fixed, |file, _| {
-        verify_macro_order(&file.items)?;
-        Ok(file.items.len())
+    let (original_count, original_references) = crate::source::with_parsed(original, |file, _| {
+        Ok((file.items.len(), early_macro_references(&file.items)))
+    })?;
+    let (fixed_count, fixed_references) = crate::source::with_parsed(fixed, |file, _| {
+        Ok((file.items.len(), early_macro_references(&file.items)))
     })?;
     if original_count != fixed_count {
         bail!("the reordered text has a different number of items");
+    }
+    if let Some(reference) = fixed_references
+        .iter()
+        .find(|reference| !original_references.contains(reference))
+    {
+        let name = &reference.macro_name;
+        bail!("the reordered text places `macro_rules! {name}` after an item that references `{name}`");
     }
     if non_blank_lines(original) != non_blank_lines(fixed) {
         bail!("the reordered text changed the content of a line");
@@ -254,30 +272,36 @@ fn non_blank_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// Reject any region where an unexported `macro_rules! name` appears after an item invoking `name!`.
-fn verify_macro_order(items: &[syn::Item]) -> Result<()> {
+/// Return the items of every region that reference an unexported `macro_rules!` definition coming after them.
+///
+/// Code that compiles only has them when an unrelated name matches, such as a variable passed to `println!`.
+fn early_macro_references(items: &[syn::Item]) -> Vec<EarlyMacroReference> {
+    let mut references = Vec::new();
     let end = items
         .iter()
         .position(|item| matches!(item, syn::Item::Mod(module) if is_test_module(module)))
         .unwrap_or(items.len());
     let region_items = items.get(..end).unwrap_or(items);
     for (macro_index, item) in region_items.iter().enumerate() {
-        if let Some(name) = unexported_macro_rules_name(item)
-            && region_items
-                .get(..macro_index)
-                .unwrap_or_default()
-                .iter()
-                .any(|earlier| item_references_macro(earlier, &name))
-        {
-            bail!("the reordered text places `macro_rules! {name}` after an item that references `{name}`");
+        if let Some(name) = unexported_macro_rules_name(item) {
+            let earlier_items = region_items.get(..macro_index).unwrap_or_default();
+            references.extend(
+                earlier_items
+                    .iter()
+                    .filter(|earlier| item_references_macro(earlier, &name))
+                    .map(|earlier| EarlyMacroReference {
+                        macro_name: name.clone(),
+                        item: earlier.to_token_stream().to_string(),
+                    }),
+            );
         }
         if let syn::Item::Mod(module) = item
             && let Some((_, nested_items)) = &module.content
         {
-            verify_macro_order(nested_items)?;
+            references.extend(early_macro_references(nested_items));
         }
     }
-    Ok(())
+    references
 }
 
 #[cfg(test)]
@@ -582,6 +606,21 @@ mod test_textually_scoped_macros {
 mod test_fix_mutation_gaps {
     use crate::{check_source, fix_source};
 
+    /// Return whether `rustc` accepts `source` as a library.
+    fn compiles_with_rustc(source: &str) -> bool {
+        let tree = cli_tools_common::test_support::TempTree::new();
+        let input = tree.file_with("lib.rs", source);
+        let output = tree.join("lib.rmeta");
+        std::process::Command::new("rustc")
+            .args(["--edition=2024", "--crate-type=lib", "--emit=metadata", "-o"])
+            .arg(&output)
+            .arg(&input)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
     #[test]
     fn leading_macro_rules_acts_as_barrier_before_out_of_order_items() {
         let code = concat!(
@@ -655,21 +694,56 @@ mod test_fix_mutation_gaps {
     }
 
     #[test]
-    fn macro_reexports_keep_local_macro_rules_as_a_barrier_and_still_compile() {
-        fn compiles_with_rustc(source: &str) -> bool {
-            let tree = cli_tools_common::test_support::TempTree::new();
-            let input = tree.file_with("lib.rs", source);
-            let output = tree.join("lib.rmeta");
-            std::process::Command::new("rustc")
-                .args(["--edition=2024", "--crate-type=lib", "--emit=metadata", "-o"])
-                .arg(&output)
-                .arg(&input)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        }
+    fn a_macro_passed_to_another_macro_stays_above_its_use_and_still_compiles() {
+        let code = concat!(
+            "macro_rules! apply {\n    ($name:ident) => {\n        $name!()\n    };\n}\n\n",
+            "fn helper() {}\n\n",
+            "macro_rules! seven {\n    () => {\n        7\n    };\n}\n\n",
+            "fn local() {\n    helper();\n}\n\n",
+            "pub fn entry() -> i32 {\n    local();\n    apply!(seven)\n}\n",
+        );
+        assert!(compiles_with_rustc(code), "original snippet must compile");
 
+        let fixed = fix_source(code).unwrap().expect("the public function should move");
+
+        assert!(
+            compiles_with_rustc(&fixed),
+            "reordered snippet must still compile:\n{fixed}"
+        );
+        assert_eq!(
+            fixed,
+            concat!(
+                "macro_rules! apply {\n    ($name:ident) => {\n        $name!()\n    };\n}\n\n",
+                "fn helper() {}\n\n",
+                "macro_rules! seven {\n    () => {\n        7\n    };\n}\n\n",
+                "pub fn entry() -> i32 {\n    local();\n    apply!(seven)\n}\n\n",
+                "fn local() {\n    helper();\n}\n",
+            )
+        );
+        assert_eq!(fix_source(&fixed).unwrap(), None);
+    }
+
+    #[test]
+    fn a_variable_named_like_a_later_macro_does_not_block_the_fix() {
+        let code = concat!(
+            "fn print() {\n    let seven = 7;\n    println!(\"{}\", seven);\n}\n\n",
+            "macro_rules! seven {\n    () => {\n        7\n    };\n}\n\n",
+            "fn local() {\n    print();\n}\n\n",
+            "pub fn entry() -> i32 {\n    local();\n    seven!()\n}\n",
+        );
+        assert!(compiles_with_rustc(code), "original snippet must compile");
+
+        let fixed = fix_source(code).unwrap().expect("the public function should move");
+
+        assert!(
+            compiles_with_rustc(&fixed),
+            "reordered snippet must still compile:\n{fixed}"
+        );
+        assert!(fixed.find("pub fn entry").unwrap() < fixed.find("fn local").unwrap());
+    }
+
+    #[test]
+    fn macro_reexports_keep_local_macro_rules_as_a_barrier_and_still_compile() {
         let code = concat!(
             "fn helper() {}\n\n",
             "macro_rules! make {\n    () => {\n        1\n    };\n}\n\n",
