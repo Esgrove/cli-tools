@@ -56,6 +56,22 @@ struct TransferArgs {
     print: bool,
 }
 
+/// Arguments of a paste.
+#[cfg(windows)]
+#[derive(Args)]
+struct PasteArgs {
+    /// Directory that receives the files
+    #[arg(value_name = "TARGET", value_hint = clap::ValueHint::DirPath)]
+    target: PathBuf,
+
+    #[command(flatten)]
+    options: OptionArgs,
+
+    /// Run here with progress bars instead of in the queue of the window
+    #[arg(short = 'g', long)]
+    no_gui: bool,
+}
+
 /// The job that a command is for.
 #[derive(Args)]
 struct JobArgs {
@@ -102,6 +118,10 @@ enum FilemoveCommand {
     /// Move files and directories into a directory
     #[command(override_usage = "filemove move [OPTIONS] <SOURCE>... <TARGET>")]
     Move(TransferArgs),
+
+    /// Copy or move the files on the clipboard into a directory, as they were copied or cut
+    #[cfg(windows)]
+    Paste(PasteArgs),
 
     /// List the drives with their types
     Drives,
@@ -167,6 +187,8 @@ fn main() -> Result<ExitCode> {
         FilemoveCommand::Resume(args) => queue::control(args.job, JobCommand::Resume).map(|()| ExitCode::SUCCESS),
         FilemoveCommand::Cancel(args) => queue::control(args.job, JobCommand::Cancel).map(|()| ExitCode::SUCCESS),
         FilemoveCommand::Copy(transfer) => run::transfer(Operation::Copy, transfer, args.verbose),
+        #[cfg(windows)]
+        FilemoveCommand::Paste(paste) => run::paste(paste, args.verbose),
         FilemoveCommand::Move(transfer) => run::transfer(Operation::Move, transfer, args.verbose),
     }
 }

@@ -53,6 +53,18 @@ ctrlc = { workspace = true, optional = true }
 filefind-common = { workspace = true, optional = true }
 indicatif = { workspace = true, optional = true }
 
+# The clipboard that `src/clipboard.rs` reads.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_StationsAndDesktops"] }
+
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }

@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use cli_tools_common::{format_duration, format_size, print_error, print_yellow_bold};
 use colored::Colorize;
 
+#[cfg(windows)]
+use cli_tools_filemove::clipboard::ClipboardFiles;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::drives::mixed_type_warnings;
 use cli_tools_filemove::{
@@ -18,6 +20,8 @@ use cli_tools_filemove::{
     Operation, PlanItem, Planner, TransferJob, run_job,
 };
 
+#[cfg(windows)]
+use crate::PasteArgs;
 use crate::prompt::PromptResolver;
 use crate::queue::hand_off;
 use crate::reporter::Reporter;
@@ -33,22 +37,46 @@ pub fn transfer(operation: Operation, args: &TransferArgs, verbose: bool) -> Res
     if let Some(list) = &args.list {
         sources.extend(read_source_list(list)?);
     }
+    ensure_directory(&target)?;
+    let job = TransferJob::new(operation, sources, &target, args.options.resolve(&config))?;
+    if args.print {
+        return Ok(print_plan(&job));
+    }
+    hand_off_or_run(&job, args.no_gui, &config, verbose)
+}
+
+/// Transfer the files that were copied or cut in another program.
+#[cfg(windows)]
+pub fn paste(args: &PasteArgs, verbose: bool) -> Result<ExitCode> {
+    let config = FilemoveConfig::load()?;
+    ensure_directory(&args.target)?;
+    let files = ClipboardFiles::read()?.context("There are no files on the clipboard")?;
+    let options = args.options.resolve(&config);
+    let job = TransferJob::new(files.operation, files.sources.clone(), &args.target, options)?;
+    let exit_code = hand_off_or_run(&job, args.no_gui, &config, verbose)?;
+    if let Err(error) = files.clear_after_move() {
+        cli_tools_common::print_warning!("{error:#}");
+    }
+    Ok(exit_code)
+}
+
+/// Give a job to the queue of the window, or run it here when there is none or it is not wanted.
+fn hand_off_or_run(job: &TransferJob, no_gui: bool, config: &FilemoveConfig, verbose: bool) -> Result<ExitCode> {
+    if !no_gui && let Some(id) = hand_off(job)? {
+        println!("Queued as job {id}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    run(job, config, verbose)
+}
+
+/// Fail for a target that is something else than a directory. A missing one is created by the job.
+fn ensure_directory(target: &Path) -> Result<()> {
     anyhow::ensure!(
         !target.exists() || target.is_dir(),
         "The target is not a directory: {}",
         target.display()
     );
-    let job = TransferJob::new(operation, sources, &target, args.options.resolve(&config))?;
-    if args.print {
-        return Ok(print_plan(&job));
-    }
-    if !args.no_gui
-        && let Some(id) = hand_off(&job)?
-    {
-        println!("Queued as job {id}");
-        return Ok(ExitCode::SUCCESS);
-    }
-    run(&job, &config, verbose)
+    Ok(())
 }
 
 /// Run a job and print its result.

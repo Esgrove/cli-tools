@@ -378,6 +378,7 @@ Usage: filemove [OPTIONS] <COMMAND>
 Commands:
   copy        Copy files and directories into a directory
   move        Move files and directories into a directory
+  paste       Copy or move the files on the clipboard into a directory, as they were copied or cut
   drives      List the drives with their types
   jobs        List the jobs of the running queue
   pause       Pause a job of the running queue
@@ -416,6 +417,7 @@ Options:
 When the `filemove-gui` window is installed, the transfer goes to its queue and the command returns at once,
 and the window is started when it does not run yet.
 `filemove jobs` lists that queue, and `pause`, `resume`, and `cancel` take the number of a job in it.
+`filemove paste <TARGET>` takes the files that were copied or cut in Explorer from the clipboard, on Windows only.
 Without the window, or with `--no-gui`, the transfer runs in the terminal.
 There the first Ctrl+C stops after the files in flight,
 the second stops in the middle of them, and the third quits at once.

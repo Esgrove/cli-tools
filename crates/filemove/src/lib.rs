@@ -11,11 +11,14 @@
 //! Nothing here reads command line arguments or prints.
 
 pub mod client;
+#[cfg(windows)]
+pub mod clipboard;
 pub mod config;
 pub mod config_file;
 pub mod conflict;
 pub mod control;
 pub mod drives;
+pub mod file_list;
 pub mod host;
 pub mod index_sync;
 pub mod job;

@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "filemove_file_list"
+path = "fuzz_targets/filemove_file_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "filemove_request"
 path = "fuzz_targets/filemove_request.rs"
 test = false
