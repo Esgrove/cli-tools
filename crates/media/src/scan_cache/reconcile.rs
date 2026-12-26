@@ -1,8 +1,7 @@
-//! Path reconciliation and mount-root availability checks for [`ScanCache`].
+//! Path reconciliation for [`ScanCache`].
 //!
 //! Keeps `scanned_files`, `file_hashes`, and `pending_files` synchronized across file moves,
-//! directory rebases, and deletions in single atomic `redb` transactions,
-//! and detects whether removable or network volumes are mounted before pruning missing entries.
+//! directory rebases, and deletions in single atomic `redb` transactions.
 
 use std::path::{Path, PathBuf};
 
@@ -260,28 +259,6 @@ impl ScanCache {
     }
 }
 
-/// Return whether `path` is confirmed missing on a currently mounted volume.
-///
-/// Paths on unmounted external/network volumes
-/// or paths whose existence check fails with a transient permission/IO error return `false`
-/// so valid cache entries are not wiped.
-#[must_use]
-pub fn is_definitively_missing(path: &Path) -> bool {
-    if !mount_root_is_available(path) {
-        return false;
-    }
-    matches!(path.try_exists(), Ok(false))
-}
-
-/// Return whether the drive or mount root containing `path` appears to be online/mounted.
-#[must_use]
-pub fn mount_root_is_available(path: &Path) -> bool {
-    let Some(mount_root) = volume_mount_root(path) else {
-        return true;
-    };
-    matches!(mount_root.try_exists(), Ok(true))
-}
-
 /// Collect all string keys from a read-only table.
 pub(super) fn collect_table_keys<V: redb::Value + 'static>(
     table: &redb::ReadOnlyTable<&str, V>,
@@ -292,56 +269,6 @@ pub(super) fn collect_table_keys<V: redb::Value + 'static>(
         keys.push(key.value().to_string());
     }
     Ok(keys)
-}
-
-/// Extract the mount root for removable/network volumes so offline mounts can be detected.
-pub(super) fn volume_mount_root(path: &Path) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut components = path.components();
-        if matches!(components.next(), Some(std::path::Component::RootDir))
-            && matches!(components.next(), Some(std::path::Component::Normal(name)) if name == "Volumes")
-            && let Some(std::path::Component::Normal(volume)) = components.next()
-        {
-            return Some(Path::new("/Volumes").join(volume));
-        }
-        None
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut components = path.components();
-        if matches!(components.next(), Some(std::path::Component::RootDir))
-            && let Some(std::path::Component::Normal(first)) = components.next()
-        {
-            if first == "mnt"
-                && let Some(std::path::Component::Normal(mount)) = components.next()
-            {
-                return Some(Path::new("/mnt").join(mount));
-            }
-            if first == "media"
-                && let Some(std::path::Component::Normal(user)) = components.next()
-                && let Some(std::path::Component::Normal(mount)) = components.next()
-            {
-                return Some(Path::new("/media").join(user).join(mount));
-            }
-        }
-        None
-    }
-    #[cfg(windows)]
-    {
-        let mut components = path.components();
-        if let Some(std::path::Component::Prefix(prefix)) = components.next() {
-            let mut root = PathBuf::from(prefix.as_os_str());
-            root.push(std::path::MAIN_SEPARATOR_STR);
-            return Some(root);
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = path;
-        None
-    }
 }
 
 /// Return whether a table named `table_name` already exists inside `write_txn`.

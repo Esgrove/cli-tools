@@ -1,7 +1,8 @@
-//! Network drive detection and free disk space queries.
+//! Network drive detection, free disk space queries, and offline mount checks.
 //!
 //! `is_network_path` recognizes UNC paths and mapped network drives,
 //! and `try_available_disk_space` asks the platform for the space left on the volume of a path.
+//! `is_definitively_missing` tells a deleted file from one on a drive that is not connected.
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -321,6 +322,28 @@ pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
     )
 }
 
+/// Return whether `path` is confirmed missing on a currently mounted volume.
+///
+/// Paths on unmounted external/network volumes
+/// or paths whose existence check fails with a transient permission/IO error return `false`
+/// so valid cache entries are not wiped.
+#[must_use]
+pub fn is_definitively_missing(path: &Path) -> bool {
+    if !mount_root_is_available(path) {
+        return false;
+    }
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// Return whether the drive or mount root containing `path` appears to be online/mounted.
+#[must_use]
+pub fn mount_root_is_available(path: &Path) -> bool {
+    let Some(mount_root) = volume_mount_root(path) else {
+        return true;
+    };
+    matches!(mount_root.try_exists(), Ok(true))
+}
+
 /// Walk up from `path` to find the nearest existing directory on disk.
 #[must_use]
 pub fn nearest_existing_directory(path: &Path) -> PathBuf {
@@ -388,6 +411,56 @@ fn extract_drive_letter(text: &str) -> Option<u8> {
     let first = *bytes.first()?;
     let second = *bytes.get(1)?;
     (first.is_ascii_alphabetic() && second == b':').then_some(first.to_ascii_uppercase())
+}
+
+/// Extract the mount root for removable/network volumes so offline mounts can be detected.
+fn volume_mount_root(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut components = path.components();
+        if matches!(components.next(), Some(std::path::Component::RootDir))
+            && matches!(components.next(), Some(std::path::Component::Normal(name)) if name == "Volumes")
+            && let Some(std::path::Component::Normal(volume)) = components.next()
+        {
+            return Some(Path::new("/Volumes").join(volume));
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut components = path.components();
+        if matches!(components.next(), Some(std::path::Component::RootDir))
+            && let Some(std::path::Component::Normal(first)) = components.next()
+        {
+            if first == "mnt"
+                && let Some(std::path::Component::Normal(mount)) = components.next()
+            {
+                return Some(Path::new("/mnt").join(mount));
+            }
+            if first == "media"
+                && let Some(std::path::Component::Normal(user)) = components.next()
+                && let Some(std::path::Component::Normal(mount)) = components.next()
+            {
+                return Some(Path::new("/media").join(user).join(mount));
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let mut components = path.components();
+        if let Some(std::path::Component::Prefix(prefix)) = components.next() {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            return Some(root);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 #[cfg(test)]
@@ -510,5 +583,56 @@ mod test_is_read_only_filesystem {
 
         let missing = temp.path().join("does-not-exist");
         assert!(is_read_only_filesystem(&missing).is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_offline_mounts {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unmounted_macos_volume_is_not_treated_as_missing() {
+        let offline = Path::new("/Volumes/DefinitelyUnmountedTestDrive99999/movie.mkv");
+        assert!(!mount_root_is_available(offline));
+        assert!(!is_definitively_missing(offline));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_mount_root_is_the_drive_or_share_root() {
+        assert_eq!(
+            volume_mount_root(Path::new(r"D:\Media\movie.mkv")),
+            Some(PathBuf::from(r"D:\"))
+        );
+        assert_eq!(
+            volume_mount_root(Path::new(r"\\server\share\Media\movie.mkv")),
+            Some(PathBuf::from(r"\\server\share\"))
+        );
+        assert_eq!(volume_mount_root(Path::new(r"Media\movie.mkv")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unmapped_windows_drive_is_not_treated_as_missing() {
+        let Some(letter) = (b'D'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
+        else {
+            return;
+        };
+        let offline = PathBuf::from(format!(r"{letter}:\Media\movie.mkv"));
+        assert!(!mount_root_is_available(&offline));
+        assert!(!is_definitively_missing(&offline));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_file_on_a_local_drive_is_definitively_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("movie.mkv");
+        assert!(mount_root_is_available(&missing));
+        assert!(is_definitively_missing(&missing));
     }
 }

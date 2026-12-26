@@ -37,7 +37,10 @@ pub use config::{load_user_config_section, load_user_config_section_at, parse_us
 pub use desktop::{open_path, reveal_path};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
-pub use drive::{available_disk_space, is_network_path, is_read_only_filesystem, try_available_disk_space};
+pub use drive::{
+    available_disk_space, is_definitively_missing, is_network_path, is_read_only_filesystem, mount_root_is_available,
+    try_available_disk_space,
+};
 pub use file_handling::{
     CopyOptions, CopyOutcome, CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RegularFileIdentity,
     RenameOutcome, StagedCopy, TargetReservations, check_destination_parents, copy_dir_recursive,

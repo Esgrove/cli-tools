@@ -28,14 +28,13 @@ use crate::file_hash::{FileFingerprint, fingerprint_file};
 use crate::video_info::VideoInfo;
 
 use self::reconcile::collect_table_keys;
-#[cfg(all(test, windows))]
-use self::reconcile::volume_mount_root;
+
+pub use cli_tools_common::{is_definitively_missing, mount_root_is_available};
 
 pub use self::pending_files::{
     NEXT_ID_KEY, PENDING_COMPONENT, PENDING_META_TABLE, PENDING_SCHEMA_VERSION, PendingAction, StoredPendingFile,
     allocate_next_id, decode_pending, encode_pending, ensure_pending_files_schema,
 };
-pub use self::reconcile::{is_definitively_missing, mount_root_is_available};
 
 /// Schema migration component name for the media scan and hash cache.
 const COMPONENT_NAME: &str = "media_cache";
@@ -964,52 +963,6 @@ mod test_scan_cache_upsert {
         assert_eq!(cache.remove_missing_file_hashes().unwrap(), 1);
         assert_eq!(cache.scanned_file_count().unwrap(), 1);
         assert_eq!(cache.file_hash_count().unwrap(), 1);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn unmounted_macos_volume_is_not_treated_as_missing() {
-        let offline = Path::new("/Volumes/DefinitelyUnmountedTestDrive99999/movie.mkv");
-        assert!(!mount_root_is_available(offline));
-        assert!(!is_definitively_missing(offline));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn volume_mount_root_is_the_drive_or_share_root() {
-        assert_eq!(
-            volume_mount_root(Path::new(r"D:\Media\movie.mkv")),
-            Some(PathBuf::from(r"D:\"))
-        );
-        assert_eq!(
-            volume_mount_root(Path::new(r"\\server\share\Media\movie.mkv")),
-            Some(PathBuf::from(r"\\server\share\"))
-        );
-        assert_eq!(volume_mount_root(Path::new(r"Media\movie.mkv")), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn unmapped_windows_drive_is_not_treated_as_missing() {
-        let Some(letter) = (b'D'..=b'Z')
-            .rev()
-            .map(char::from)
-            .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
-        else {
-            return;
-        };
-        let offline = PathBuf::from(format!(r"{letter}:\Media\movie.mkv"));
-        assert!(!mount_root_is_available(&offline));
-        assert!(!is_definitively_missing(&offline));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn missing_file_on_a_local_drive_is_definitively_missing() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("movie.mkv");
-        assert!(mount_root_is_available(&missing));
-        assert!(is_definitively_missing(&missing));
     }
 
     #[cfg(windows)]

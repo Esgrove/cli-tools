@@ -299,7 +299,7 @@ A binary only crate keeps its binary in `src/main.rs`.
 - `crates/common/` → `cli-tools-common` - Shared helpers used by every tool:
     - `lib.rs` - Path resolution, formatting, hidden and system directory checks, user config path, and the re-exports
     - `print.rs` - Coloured print functions and their macros like `print_error!`
-    - `drive.rs` - Network drive detection and free disk space queries
+    - `drive.rs` - Network drive detection, free disk space queries, and offline mount checks
     - `physical_drive.rs` - The physical disks or the share behind a path, and their bus and seek penalty
     - `desktop.rs` - Opening a path with its default application and revealing it in the file manager
     - `utils.rs` - Shared path and text helpers (path to display string, relative paths, glob to regex)
