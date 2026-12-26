@@ -949,6 +949,28 @@ mod test_scope_exclusions {
     use super::*;
 
     #[test]
+    fn excluded_paths_below_a_root_name_only_the_outermost_directories_once() {
+        let root = std::env::temp_dir().join("root");
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let rules = [
+            "skipped/nested/deeper",
+            "skipped/nested",
+            "skipped",
+            "other",
+            "skipped",
+            "other/*",
+        ];
+        let mut exclude: Vec<String> = rules.iter().map(|rule| path(rule)).collect();
+        exclude.extend(["node_modules".to_string(), root.to_string_lossy().into_owned()]);
+        let scope = IndexScope::new(Vec::new(), exclude, Vec::new());
+
+        assert_eq!(
+            scope.excluded_paths_below(&root.to_string_lossy()),
+            [path("skipped"), path("other")]
+        );
+    }
+
+    #[test]
     fn applies_exclude_globs_hidden_components_and_unix_literal_backslashes() {
         let scope = IndexScope::new(
             vec!["/Users/me/.hidden_parent/work".to_string()],

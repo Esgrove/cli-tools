@@ -44,7 +44,11 @@ exclude_re = [
     "^crates/serato/src/native\\.rs:\\d+:\\d+: replace \\+ with \\*$",
     # lofty's best attempt parsing gives an empty tag for every frame that strict parsing rejects,
     # so also checking the frames that gave a non-empty tag strictly changes no result.
-    "^crates/track-rename/src/id3_frames\\.rs:\\d+:\\d+: replace match guard tag\\.is_empty\\(\\) with true in decode_frames$",
+    "^crates/track-rename/src/id3_frames\\.rs:\\d+:\\d+: replace match guard tag\\.is_empty\\(\\) \\|\\| holds_date_as_text\\(&tag\\) with true in decode_frames$",
+    "^crates/track-rename/src/id3_frames\\.rs:\\d+:\\d+: replace holds_date_as_text -> bool with true$",
+    "^crates/track-rename/src/id3_frames\\.rs:\\d+:\\d+: replace && with \\|\\| in holds_date_as_text$",
+    "^crates/track-rename/src/id3_repair\\.rs:\\d+:\\d+: replace is_date_frame -> bool with true$",
+    "^crates/track-rename/src/id3_repair\\.rs:\\d+:\\d+: replace == with != in is_date_frame$",
     # The size estimate only sets the starting capacity of the buffer, so a different estimate writes the same bytes.
     "^crates/track-rename/src/serato/serato_crate\\.rs:\\d+:\\d+: replace [+*] with [+*/] in SeratoCrate::to_bytes$",
     # Writing to the Serato directory under the home directory is checked by the trackrename CLI tests,

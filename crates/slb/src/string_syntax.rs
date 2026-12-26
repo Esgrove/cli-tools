@@ -257,8 +257,6 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         },
         FileKind::Dart => StringSyntax {
             nested_block_comments: true,
-            single_quote: SingleQuote::String,
-            triple_quotes: true,
             dart_strings: true,
             ..base
         },

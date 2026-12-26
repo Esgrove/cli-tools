@@ -1562,6 +1562,7 @@ mod test_string_literals_stay_verbatim {
             r#"echo \"quoted"#,
             r"echo \# it\'s",
             r"echo a\ # it\'s",
+            r"echo a\ 'b' it\'s",
             r"echo \\",
         ] {
             let text = format!("{code}\necho 'first line\n# {LONG_LINE}\n# {LONG_LINE}\n'\n");
@@ -1616,6 +1617,10 @@ mod test_string_literals_stay_verbatim {
                 "{code}: the real comment should be reflowed"
             );
         }
+        assert_unchanged(
+            &format!("size=$((1 << 4)) text='\n# {LONG_LINE}\n# {LONG_LINE}\n'\n"),
+            FileKind::Shell,
+        );
         for code in ["echo $((1 + 1)) && cat <<4", "(cat <<4)", "x=$(cat <<4)"] {
             assert_unchanged(&format!("{code}\n# {LONG_LINE}\n4\n"), FileKind::Shell);
         }
@@ -1659,6 +1664,7 @@ mod test_string_literals_stay_verbatim {
             "rock - 'n roll",
             "5 \" wide",
             "a !b 'n c",
+            "a:'n b",
         ] {
             let text = format!("title: {value}\nbody: |\n  It's a summary\n  # {LONG_LINE}\n  # {LONG_LINE}\n");
             assert_unchanged(&text, FileKind::Yaml);

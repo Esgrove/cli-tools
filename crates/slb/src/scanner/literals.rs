@@ -721,6 +721,35 @@ mod test_scanner_mutation_gaps {
     use crate::string_syntax::string_syntax;
 
     #[test]
+    fn dart_strings_end_at_their_own_quote() {
+        let syntax = string_syntax(FileKind::Dart).unwrap();
+        for code in [
+            "var a = '''x''';",
+            "var a = '$name { // text';",
+            r"var a = '\' // text';",
+            r"var a = r'\';",
+            r"var a = b_r'\' // text';",
+            "var a = '${join('}')} // text';",
+            r"var a = '${join(r'\')} // text';",
+            r"var a = '${join('\'}')} // text';",
+            "var a = '${{1: {2: 3}}.length} // text';",
+        ] {
+            let line = format!("{code} // comment");
+            let scan = scan_line(&line, ScanState::Normal, &syntax);
+            assert_eq!(scan.state, ScanState::Normal, "{code}");
+            assert_eq!(scan.comment_start, line.rfind("//"), "{code}");
+        }
+
+        // Interpolations nested deeper than the limit are not followed, so the rest of the line stays unread.
+        let finds_comment = |depth: usize| {
+            let line = format!("var a = {}{}; // comment", "'${".repeat(depth), "}'".repeat(depth));
+            scan_line(&line, ScanState::Normal, &syntax).comment_start.is_some()
+        };
+        assert!(finds_comment(MAX_NESTED_STRING_DEPTH));
+        assert!(!finds_comment(MAX_NESTED_STRING_DEPTH + 1));
+    }
+
+    #[test]
     fn csharp_verbatim_strings_handle_doubled_quotes_and_interpolation() {
         let syntax = string_syntax(FileKind::CSharp).unwrap();
         // Multiline verbatim string with doubled quote and comment-like text inside.
