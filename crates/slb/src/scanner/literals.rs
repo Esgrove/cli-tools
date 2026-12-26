@@ -10,6 +10,9 @@ use crate::regex_literals::{
 };
 use crate::string_syntax::StringSyntax;
 
+/// Deepest nesting of strings inside the interpolated expressions of other strings that is followed.
+const MAX_NESTED_STRING_DEPTH: usize = 16;
+
 /// Advance a C# raw string literal (`"""..."""`, `""""...""""`, etc.).
 ///
 /// Backslashes are literal and only a run of at least `quotes` consecutive double quotes closes the literal.
@@ -202,6 +205,9 @@ pub(super) fn scan_slash(line: &str, chars: LineChars<'_>, cursor: &mut Cursor, 
 /// Scan a string or character literal starting at the cursor.
 pub(super) fn scan_quote(chars: LineChars<'_>, cursor: &mut Cursor, syntax: &StringSyntax, quote: char) -> NormalStep {
     let index = cursor.index;
+    if syntax.dart_strings {
+        return scan_dart_string(chars, cursor, quote);
+    }
     if quote == '\'' && syntax.single_quote == SingleQuote::CharLiteral {
         cursor.index = skip_char_literal(chars, index);
         return NormalStep::Continue(ScanState::Normal);
@@ -424,6 +430,84 @@ fn ruby_value_expected_before(chars: LineChars<'_>, index: usize) -> bool {
     true
 }
 
+/// Scan a Dart string starting at its opening quote.
+///
+/// A raw string has no escapes and no interpolation, and a triple quoted string may span lines.
+fn scan_dart_string(chars: LineChars<'_>, cursor: &mut Cursor, quote: char) -> NormalStep {
+    let index = cursor.index;
+    let is_raw = has_dart_raw_prefix(chars, index);
+    if is_triple(chars, index, quote) {
+        cursor.index += 3;
+        return NormalStep::Continue(if is_raw {
+            ScanState::InDelimitedString(String::from_iter([quote; 3]))
+        } else {
+            ScanState::InTripleQuote(quote)
+        });
+    }
+    let end = if is_raw {
+        find_string_end(chars, index + 1, quote, false, false)
+    } else {
+        find_dart_string_end(chars, index + 1, quote, 0)
+    };
+    end.map_or(NormalStep::Uncertain, |end| {
+        cursor.index = end;
+        NormalStep::Continue(ScanState::Normal)
+    })
+}
+
+/// Whether the quote at `index` follows the `r` of a Dart raw string, which has to be a word of its own.
+fn has_dart_raw_prefix(chars: LineChars<'_>, index: usize) -> bool {
+    let before = |offset: usize| index.checked_sub(offset).and_then(|position| char_at(chars, position));
+    before(1) == Some('r')
+        && before(2).is_none_or(|character| !(character.is_alphanumeric() || character == '_' || character == '$'))
+}
+
+/// Index one past the closing quote of a single line Dart string whose text starts at `start`.
+///
+/// An interpolation may hold strings with any quote, including the closing one.
+/// Returns `None` when the string does not close on the line or nests too deeply.
+fn find_dart_string_end(chars: LineChars<'_>, start: usize, quote: char, depth: usize) -> Option<usize> {
+    let mut index = start;
+    while let Some(character) = char_at(chars, index) {
+        match character {
+            '\\' => index += 2,
+            '$' if char_at(chars, index + 1) == Some('{') => {
+                index = find_dart_interpolation_end(chars, index + 2, depth)?;
+            }
+            _ if character == quote => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Index one past the brace that closes a Dart interpolation whose code starts at `start`.
+fn find_dart_interpolation_end(chars: LineChars<'_>, start: usize, depth: usize) -> Option<usize> {
+    if depth >= MAX_NESTED_STRING_DEPTH {
+        return None;
+    }
+    let mut index = start;
+    let mut open_braces: usize = 0;
+    while let Some(character) = char_at(chars, index) {
+        match character {
+            '"' | '\'' if has_dart_raw_prefix(chars, index) => {
+                index = find_string_end(chars, index + 1, character, false, false)?;
+            }
+            '"' | '\'' => index = find_dart_string_end(chars, index + 1, character, depth + 1)?,
+            '}' if open_braces == 0 => return Some(index + 1),
+            _ => {
+                match character {
+                    '{' => open_braces += 1,
+                    '}' => open_braces -= 1,
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
 /// Whether the quote at `index` opens a Python format string, an f-string or a template string.
 ///
 /// The prefix is up to two letters such as `f`, `rf`, or `Fr` right before the quote,
@@ -466,10 +550,7 @@ fn find_format_string_end(chars: LineChars<'_>, start: usize, quote: char, depth
 
 /// Index one past the brace that closes a format string replacement field whose code starts at `start`.
 fn find_replacement_field_end(chars: LineChars<'_>, start: usize, depth: usize) -> Option<usize> {
-    /// Deepest nesting of format strings inside replacement fields that is followed.
-    const MAX_FORMAT_STRING_DEPTH: usize = 16;
-
-    if depth >= MAX_FORMAT_STRING_DEPTH {
+    if depth >= MAX_NESTED_STRING_DEPTH {
         return None;
     }
     let mut index = start;

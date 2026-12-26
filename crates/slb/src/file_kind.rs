@@ -50,6 +50,8 @@ pub enum FileKind {
     /// Groovy source, including Jenkins pipelines and Gradle build scripts,
     /// with `//` and `/* */` comments and single quoted and triple quoted strings.
     Groovy,
+    /// Dart source with `//` and `/* */` comments and single quoted, triple quoted, and raw strings.
+    Dart,
     /// Python source with `#` comments and docstrings.
     Python,
     /// Shell scripts with `#` comments.
@@ -85,6 +87,7 @@ impl FileKind {
         Self::Jsx,
         Self::Go,
         Self::Groovy,
+        Self::Dart,
         Self::Python,
         Self::Shell,
         Self::Toml,
@@ -129,7 +132,8 @@ impl FileKind {
         let kind = match extension.to_ascii_lowercase().as_str() {
             "rs" => Self::Rust,
             "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "java" | "kt" | "kts" | "swift" | "scala"
-            | "dart" | "m" | "mm" => Self::CLike,
+            | "m" | "mm" => Self::CLike,
+            "dart" => Self::Dart,
             "cs" => Self::CSharp,
             "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => Self::JavaScript,
             "jsx" | "tsx" => Self::Jsx,
@@ -165,7 +169,7 @@ impl FileKind {
                 block: Some(C_BLOCK),
                 docstrings: false,
             },
-            Self::CLike | Self::CSharp | Self::JavaScript | Self::Jsx | Self::Go => CommentStyle {
+            Self::CLike | Self::CSharp | Self::JavaScript | Self::Jsx | Self::Go | Self::Dart => CommentStyle {
                 line_markers: &["///", "//"],
                 block: Some(C_BLOCK),
                 docstrings: false,
@@ -212,6 +216,7 @@ impl FileKind {
                 | Self::Jsx
                 | Self::Go
                 | Self::Groovy
+                | Self::Dart
                 | Self::Python
                 | Self::Shell
                 | Self::Toml
@@ -303,7 +308,7 @@ mod test_file_kind_extensions {
             ("swift", FileKind::CLike),
             ("cs", FileKind::CSharp),
             ("scala", FileKind::CLike),
-            ("dart", FileKind::CLike),
+            ("dart", FileKind::Dart),
             ("mm", FileKind::CLike),
             ("ts", FileKind::JavaScript),
             ("mjs", FileKind::JavaScript),
@@ -408,6 +413,7 @@ mod test_file_kind_extensions {
             FileKind::JavaScript,
             FileKind::Go,
             FileKind::Groovy,
+            FileKind::Dart,
             FileKind::Python,
             FileKind::Shell,
             FileKind::Toml,

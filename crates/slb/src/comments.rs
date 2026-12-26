@@ -1398,6 +1398,26 @@ mod test_trailing_other_languages {
     }
 
     #[test]
+    fn dart_strings_hide_slashes() {
+        let dart = FileKind::from_extension("dart").unwrap();
+        for code in [
+            "var a = 'see // here';",
+            r#"var a = "it's // here";"#,
+            r"var a = 'it\'s // here';",
+            r"var path = r'C:\';",
+            "var a = '${map['b // c']} // d';",
+            "var a = '${items.map((item) => '{${item[\"//\"]}}')}';",
+            "var a = '';",
+            r"var a = '\${';",
+        ] {
+            assert_eq!(replacement(code, dart), None, "{code}");
+            assert_eq!(replacement(&format!("{code} // e"), dart), Some(pair("// e", code)));
+        }
+        let regions = split_source_regions(&["/* outer /* inner */", "// still inside */", "int x;"], dart);
+        assert!(regions.iter().all(|region| matches!(region, Region::Verbatim { .. })));
+    }
+
+    #[test]
     fn toml_literal_string_keeps_backslash_and_hash() {
         let (replacements, violations) = fix(&["p = 'C:\\#x' # c"], FileKind::Toml);
         assert_eq!(replacements, vec![Some(pair("# c", "p = 'C:\\#x'"))]);

@@ -23,6 +23,7 @@ const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
     cpp_raw_strings: false,
     csharp_raw_strings: false,
     csharp_verbatim_strings: false,
+    dart_strings: false,
     dollar_quotes: false,
     bracket_strings: false,
     backslash_escapes: true,
@@ -77,6 +78,8 @@ pub struct StringSyntax {
     pub(super) csharp_raw_strings: bool,
     /// Whether C# verbatim strings (`@"..."`, `$@"..."`, `@$"..."`) exist.
     pub(super) csharp_verbatim_strings: bool,
+    /// Whether Dart strings with `${...}` interpolation and raw `r'...'` strings exist.
+    pub(super) dart_strings: bool,
     /// Whether SQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) exist.
     pub(super) dollar_quotes: bool,
     /// Whether Lua/CMake bracket strings (`[[...]]`, `[=[...]=]`) exist.
@@ -250,6 +253,13 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         FileKind::Groovy => StringSyntax {
             single_quote: SingleQuote::String,
             triple_quotes: true,
+            ..base
+        },
+        FileKind::Dart => StringSyntax {
+            nested_block_comments: true,
+            single_quote: SingleQuote::String,
+            triple_quotes: true,
+            dart_strings: true,
             ..base
         },
         FileKind::Python => StringSyntax {

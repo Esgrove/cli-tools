@@ -1571,6 +1571,21 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn a_multi_line_dart_string_stays_verbatim() {
+        let dart = FileKind::from_extension("dart").unwrap();
+        for quotes in ["'''", "\"\"\""] {
+            for prefix in ["", "r"] {
+                let text = format!("var a = {prefix}{quotes}\n// {LONG_LINE}\n// {LONG_LINE}\n{quotes};\n");
+                assert_unchanged(&text, dart);
+            }
+        }
+        let raw = format!("var a = r'''\n\\''';\n// {LONG_LINE}\n");
+        assert!(format(&raw, dart, &narrow()).fixed_text.is_some());
+        let word = format!("var a = for'''\n\\'''\n// {LONG_LINE}\n''';\n");
+        assert_unchanged(&word, dart);
+    }
+
+    #[test]
     fn a_shift_in_shell_arithmetic_is_not_a_heredoc() {
         for code in [
             "size=$((1 << 4))",

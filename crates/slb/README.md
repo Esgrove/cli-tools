@@ -6,6 +6,9 @@ Provides the `slb` binary.
 The library exposes the core logic so other projects can reuse and extend it without the rest of `cli-tools`.
 See the [`slb` section](../../README.md#slb) of the main README for usage.
 
+The supported file kinds are Rust, C, C++, Objective-C, Java, Kotlin, Swift, Scala, C#, JavaScript, TypeScript, JSX, TSX,
+Go, Groovy, Dart, Python, shell scripts, TOML, YAML, Dockerfiles, Makefiles, CMake, Ruby, SQL, Lua, and Markdown.
+
 ```shell
 cargo run --bin slb -- -h
 cargo test -p cli-tools-slb
