@@ -6,12 +6,12 @@
 )]
 
 use cli_tools_filemove::{JobId, JobState, VerifyMode, WaitReason};
-use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{TestAppContext, Window};
 
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, HANDLE, JOB_ROW, PAUSE, REMOVE, RESUME, RETRY, STOP, UNATTENDED,
-    VERIFY, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, FILES, HANDLE, JOB_ROW, ONLY_PROBLEMS, PAUSE, REMOVE, REMOVE_FILE,
+    RESUME, RETRY, STOP, UNATTENDED, VERIFY, file_cell, of_job,
 };
 use crate::test_helpers::Fixture;
 
@@ -194,4 +194,55 @@ async fn failed_files_are_tried_again_as_a_new_job(cx: &mut TestAppContext) {
     let retry = fixture.queue.jobs()[1].id;
     fixture.wait_for_state(cx, retry, JobState::Finished).await;
     assert_eq!(fixture.tree.read("to/one.txt"), "one.txt");
+}
+
+/// The text of a cell of the open file list.
+fn cell(window: &Window, row: usize, column: usize) -> Option<String> {
+    let cell = window.try_find(file_cell(row, column))?;
+    cell.label().map(ToString::to_string)
+}
+
+#[gpui_kit::test]
+async fn a_file_is_removed_from_a_waiting_job(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
+    let first = fixture.copy(&["zero.txt"]);
+    fixture.wait_for_state(cx, first, JobState::Running).await;
+    let id = fixture.copy(&["one.txt", "two.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Waiting).await;
+    fixture.drive(cx, |window, cx| window.click(of_job(FILES, id), cx));
+    fixture
+        .wait_for(cx, |window, _| cell(window, 1, 0).as_deref() == Some("two.txt"))
+        .await;
+    fixture.drive(cx, |window, cx| window.click((REMOVE_FILE, 0_usize), cx));
+    fixture.drive(cx, |window, _| {
+        assert_eq!(cell(window, 0, 0).as_deref(), Some("two.txt"));
+        assert_eq!(cell(window, 1, 0), None);
+    });
+    gate.open();
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    assert!(!fixture.tree.exists("to/one.txt"));
+    assert!(fixture.tree.exists("to/two.txt"));
+    fixture.drive(cx, |window, _| {
+        assert_eq!(cell(window, 0, 2).as_deref(), Some("Copied and verified"));
+    });
+}
+
+#[gpui_kit::test]
+async fn the_file_list_can_show_only_the_problems(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.tree.dir("to/two.txt");
+    let id = fixture.copy(&["one.txt", "two.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    fixture.drive(cx, |window, cx| window.click(of_job(FILES, id), cx));
+    fixture.drive(cx, |window, cx| {
+        assert!(cell(window, 1, 0).is_some());
+        window.click(of_job(ONLY_PROBLEMS, id), cx);
+    });
+    fixture.drive(cx, |window, cx| {
+        assert_eq!(cell(window, 0, 0).as_deref(), Some("two.txt"));
+        assert!(cell(window, 0, 2).unwrap().starts_with("Failed: "));
+        assert_eq!(cell(window, 1, 0), None);
+        window.click(of_job(FILES, id), cx);
+    });
+    fixture.drive(cx, |window, _| assert_eq!(cell(window, 0, 0), None));
 }

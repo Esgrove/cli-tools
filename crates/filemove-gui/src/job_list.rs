@@ -53,6 +53,7 @@ impl AppView {
                     .gap_3()
                     .px_3()
                     .py_2()
+                    .child(self.render_files_button(id, cx))
                     .child(render_number(row, cx))
                     .child(render_paths(row, cx))
                     .child(render_numbers(row, cx))
@@ -63,6 +64,12 @@ impl AppView {
                     .conflict
                     .as_ref()
                     .map(|conflict| self.render_conflict(id, conflict, cx)),
+            )
+            .children(
+                self.file_table
+                    .as_ref()
+                    .filter(|table| table.job == id)
+                    .map(|table| table.render(cx)),
             )
             .context_menu(move |menu, _, _| fill_row_menu(menu, entries, &view))
     }

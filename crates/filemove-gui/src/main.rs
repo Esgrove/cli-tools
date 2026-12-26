@@ -12,6 +12,7 @@ extern crate gpui_kit as gpui;
 mod app;
 mod conflict_panel;
 mod control_ids;
+mod file_table;
 mod job_controls;
 mod job_list;
 mod job_order;

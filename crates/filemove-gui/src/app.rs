@@ -9,6 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
+use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
 use crate::session::{QueueUpdate, Session, watch};
 use crate::theme::{color, follow_system, palette};
@@ -22,6 +23,8 @@ pub struct AppView {
     session: Session,
     /// One row per job, in the order of the queue.
     pub(crate) rows: Vec<JobRow>,
+    /// The open file list.
+    pub(crate) file_table: Option<FileTable>,
     /// Whether the answer to a question counts for all files of its job.
     pub(crate) apply_to_all: bool,
     /// Why the latest command was refused.
@@ -50,6 +53,7 @@ impl AppView {
         Self {
             session,
             rows: Vec::new(),
+            file_table: None,
             apply_to_all: false,
             error: None,
             updated: Instant::now(),
@@ -69,6 +73,18 @@ impl AppView {
         self.show_result(result, cx);
     }
 
+    /// Open the file list of a job, or close it.
+    pub(crate) fn toggle_files(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let is_open = self.file_table.as_ref().is_some_and(|table| table.job == id);
+        self.file_table = (!is_open).then(|| {
+            let table = FileTable::new(id, self.session.queue.clone(), window, cx);
+            table.plan(cx);
+            table
+        });
+        self.follow_files(cx);
+        cx.notify();
+    }
+
     /// Take over the state of the queue.
     fn update(&mut self, update: QueueUpdate, cx: &mut Context<Self>) {
         if update.time < self.updated {
@@ -76,7 +92,20 @@ impl AppView {
         }
         self.updated = update.time;
         update_rows(&mut self.rows, update.jobs, update.time);
+        self.follow_files(cx);
         cx.notify();
+    }
+
+    /// Bring the open file list up to date, and close it when its job is gone.
+    fn follow_files(&mut self, cx: &mut Context<Self>) {
+        let Some(table) = &self.file_table else {
+            return;
+        };
+        match self.rows.iter().find(|row| row.id() == table.job) {
+            None => self.file_table = None,
+            Some(row) if row.can_move() => {}
+            Some(_) => table.follow(cx),
+        }
     }
 
     /// Show what a command did, or why it was refused.

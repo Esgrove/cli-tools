@@ -11,6 +11,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing
 - `job_list.rs` - Drawing the rows of the job list
 - `job_controls.rs` - The buttons and the options of a job
+- `file_table.rs` - The files of one job as a table below its row
 - `conflict_panel.rs` - The question about a file whose target exists
 - `job_order.rs` - Moving waiting jobs by dragging, by the menu of a row, and by its keys
 - `speed_graph.rs` - The speed history and the progress line that are painted behind a row

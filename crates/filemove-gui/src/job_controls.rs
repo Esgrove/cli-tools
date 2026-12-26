@@ -9,11 +9,23 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{Anchor, Context, Div, ParentElement as _, Styled as _, div};
 
 use crate::app::AppView;
-use crate::control_ids::{MENU, PAUSE, REMOVE, RESUME, RETRY, STOP, UNATTENDED, VERIFY, of_job};
+use crate::control_ids::{FILES, MENU, PAUSE, REMOVE, RESUME, RETRY, STOP, UNATTENDED, VERIFY, of_job};
 use crate::job_order::{RowMenu, fill_row_menu};
 use crate::job_row::JobRow;
 
 impl AppView {
+    /// The button that opens the file list of a job.
+    pub(crate) fn render_files_button(&self, id: JobId, cx: &Context<Self>) -> Button {
+        let is_open = self.file_table.as_ref().is_some_and(|table| table.job == id);
+        let (icon, tooltip) = if is_open {
+            (IconName::ChevronDown, "Hide the files")
+        } else {
+            (IconName::ChevronRight, "Show the files")
+        };
+        icon_button(FILES, id, icon, tooltip)
+            .on_click(cx.listener(move |view, _, window, cx| view.toggle_files(id, window, cx)))
+    }
+
     /// The buttons and the options of a job.
     pub(crate) fn render_controls(row: &JobRow, cx: &Context<Self>) -> Div {
         div()
