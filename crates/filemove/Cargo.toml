@@ -17,6 +17,8 @@ anyhow = { workspace = true }
 blake3 = { workspace = true }
 cli-tools-common = { workspace = true, features = ["transfer"] }
 cli-tools-db = { workspace = true }
+postcard = { workspace = true }
+redb = { workspace = true }
 serde = { workspace = true }
 walkdir = { workspace = true }
 

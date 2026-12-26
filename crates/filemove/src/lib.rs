@@ -5,12 +5,14 @@
 //! [`transfer`] moves one file at a time and never removes a source before its copy is complete and verified.
 //! [`run_job`] does all of it on worker threads and reports to a [`TransferObserver`].
 //! [`DriveMap`] finds the drives of a job, and the [`Scheduler`] decides from them which job may start.
+//! The [`Journal`] stores the queue, so jobs continue after a crash.
 //! Nothing here reads command line arguments or prints.
 
 pub mod conflict;
 pub mod control;
 pub mod drives;
 pub mod job;
+pub mod journal;
 pub mod observer;
 pub mod options;
 pub mod pipeline;
@@ -23,6 +25,7 @@ pub use conflict::{Conflict, ConflictAnswer, ConflictFile, ConflictResolver, Ski
 pub use control::{JobControl, StopMode};
 pub use drives::{DriveConfig, DriveInfo, DriveMap, DriveType, JobDrives, TypeOrigin};
 pub use job::{FileOutcome, FileResult, JobId, JobSource, JobState, Operation, TransferJob};
+pub use journal::{Journal, JournaledJob};
 pub use observer::{JobProgress, JobSnapshot, TransferEvent, TransferObserver};
 pub use options::{ConflictPolicy, TransferOptions, VerifyMode};
 pub use pipeline::{FileRecorder, JobEnvironment, JobSummary, RunSettings, run_job};

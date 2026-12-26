@@ -1,0 +1,587 @@
+//! The queue and the state of its files in the database that all cli-tools share.
+//!
+//! A job is stored when it is added, and leaves the journal when it is cleared from the list.
+//! Every file is recorded before and after it is transferred,
+//! so a job that ended in a crash continues where it stopped.
+//! [`remove_stale_copies`] cleans up the partial copies that a crash left behind.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context, Result};
+use cli_tools_common::file_handling::STAGED_COPY_EXTENSION;
+use cli_tools_db::store::{self, OptionalDatabasePath};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+
+use crate::job::{FileOutcome, FileResult, JobId, JobState, TransferJob};
+use crate::pipeline::FileRecorder;
+use crate::planner::PlannedFile;
+
+/// Name of the journal in the schema versions of the shared database.
+const COMPONENT_NAME: &str = "filemove_journal";
+
+/// Current schema version of the journal.
+const SCHEMA_VERSION: u64 = 1;
+
+/// Jobs by their number, as postcard.
+const JOBS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("filemove_jobs");
+
+/// Files by the number of their job and the path of their source, as postcard.
+const FILES_TABLE: TableDefinition<(u64, &str), &[u8]> = TableDefinition::new("filemove_files");
+
+/// The stored queue.
+#[derive(Debug, Clone)]
+pub struct Journal {
+    /// The shared database.
+    database: Arc<Database>,
+}
+
+/// A job as it was when the journal was last written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournaledJob {
+    /// Its number.
+    pub id: JobId,
+    /// What it transfers.
+    pub job: TransferJob,
+    /// Its state. A job that ended in a crash still is [`JobState::Running`].
+    pub state: JobState,
+    /// The files that need nothing more.
+    pub finished: Vec<FileResult>,
+    /// Targets of the files that were in flight.
+    pub interrupted: Vec<PathBuf>,
+}
+
+/// Records the files of one job in the journal.
+#[derive(Debug)]
+pub struct JournalRecorder {
+    /// The journal.
+    journal: Journal,
+    /// The job.
+    id: JobId,
+    /// The first error, since a broken database would repeat it for every file.
+    error: Mutex<Option<String>>,
+}
+
+/// The stored form of a job.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredJob {
+    /// What it transfers.
+    job: TransferJob,
+    /// Its state.
+    state: JobState,
+    /// Its place in the queue.
+    position: u64,
+}
+
+/// The stored form of a file.
+#[derive(Debug, Serialize, Deserialize)]
+enum StoredFile {
+    /// The file was in flight, on its way to this path.
+    Started(PathBuf),
+    /// The file needs nothing more.
+    Finished(FileResult),
+}
+
+impl Journal {
+    /// Open the journal in the default database, or return `None` when that is disabled.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened or migrated.
+    pub fn open_default() -> Result<Option<Self>> {
+        match store::optional_database_path()? {
+            OptionalDatabasePath::Disabled => Ok(None),
+            OptionalDatabasePath::Path(path) => Self::open_at(&path).map(Some),
+        }
+    }
+
+    /// Open the journal in the database at `path`.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened or migrated.
+    pub fn open_at(path: &Path) -> Result<Self> {
+        let database = store::open_at(path)?;
+        store::migrate_component(&database, COMPONENT_NAME, SCHEMA_VERSION, |transaction, version| {
+            if version < 1 {
+                transaction.open_table(JOBS_TABLE)?;
+                transaction.open_table(FILES_TABLE)?;
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            database: Arc::new(database),
+        })
+    }
+
+    /// Store a new job at the end of the queue, and return its number.
+    ///
+    /// # Errors
+    /// Returns an error if a path is not valid Unicode or the database cannot be written.
+    pub fn add(&self, job: &TransferJob) -> Result<JobId> {
+        let transaction = self.database.begin_write()?;
+        let id = {
+            let mut table = transaction.open_table(JOBS_TABLE)?;
+            let mut last_id = 0;
+            let mut last_position = 0;
+            for entry in table.iter()? {
+                let (id, stored) = entry?;
+                last_id = id.value();
+                last_position = last_position.max(decode::<StoredJob>(stored.value())?.position);
+            }
+            let stored = StoredJob {
+                job: job.clone(),
+                state: JobState::Waiting,
+                position: last_position + 1,
+            };
+            table.insert(last_id + 1, encode(&stored)?.as_slice())?;
+            last_id + 1
+        };
+        transaction.commit()?;
+        Ok(JobId(id))
+    }
+
+    /// Store the current state of a job.
+    ///
+    /// # Errors
+    /// Returns an error if the job is unknown or the database cannot be written.
+    pub fn set_state(&self, id: JobId, state: JobState) -> Result<()> {
+        self.update(&[id], |_, stored| stored.state = state)
+    }
+
+    /// Store a changed job, such as one with other options or without some of its files.
+    ///
+    /// # Errors
+    /// Returns an error if the job is unknown or the database cannot be written.
+    pub fn set_job(&self, id: JobId, job: &TransferJob) -> Result<()> {
+        self.update(&[id], |_, stored| stored.job = job.clone())
+    }
+
+    /// Store the order of the queue. Jobs that are not named keep their positions behind the named ones.
+    ///
+    /// # Errors
+    /// Returns an error if a job is unknown or the database cannot be written.
+    pub fn set_order(&self, order: &[JobId]) -> Result<()> {
+        self.update(order, |index, stored| stored.position = index as u64)
+    }
+
+    /// Forget a job and its files.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be written.
+    pub fn remove(&self, id: JobId) -> Result<()> {
+        let transaction = self.database.begin_write()?;
+        transaction.open_table(JOBS_TABLE)?.remove(id.0)?;
+        transaction
+            .open_table(FILES_TABLE)?
+            .retain_in((id.0, "")..(id.0 + 1, ""), |_, _| false)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Read all jobs in the order of the queue.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be read.
+    pub fn load(&self) -> Result<Vec<JournaledJob>> {
+        let transaction = self.database.begin_read()?;
+        let files = transaction.open_table(FILES_TABLE)?;
+        let mut jobs = Vec::new();
+        for entry in transaction.open_table(JOBS_TABLE)?.iter()? {
+            let (id, stored) = entry?;
+            let id = id.value();
+            let StoredJob { job, state, position } = decode(stored.value())?;
+            let mut finished = Vec::new();
+            let mut interrupted = Vec::new();
+            for file in files.range((id, "")..(id + 1, ""))? {
+                match decode(file?.1.value())? {
+                    StoredFile::Started(target) => interrupted.push(target),
+                    StoredFile::Finished(result) => finished.push(result),
+                }
+            }
+            let journaled = JournaledJob {
+                id: JobId(id),
+                job,
+                state,
+                finished,
+                interrupted,
+            };
+            jobs.push((position, journaled));
+        }
+        jobs.sort_by_key(|(position, job)| (*position, job.id));
+        Ok(jobs.into_iter().map(|(_, job)| job).collect())
+    }
+
+    /// Create the recorder for the files of a job.
+    #[must_use]
+    pub fn recorder(&self, id: JobId) -> JournalRecorder {
+        JournalRecorder {
+            journal: self.clone(),
+            id,
+            error: Mutex::new(None),
+        }
+    }
+
+    /// Change stored jobs in one transaction. `change` gets the index of each job in `ids`.
+    fn update(&self, ids: &[JobId], change: impl Fn(usize, &mut StoredJob)) -> Result<()> {
+        let transaction = self.database.begin_write()?;
+        {
+            let mut table = transaction.open_table(JOBS_TABLE)?;
+            for (index, id) in ids.iter().enumerate() {
+                let mut stored: StoredJob = {
+                    let entry = table
+                        .get(id.0)?
+                        .with_context(|| format!("Job {id} is not in the journal"))?;
+                    decode(entry.value())?
+                };
+                change(index, &mut stored);
+                table.insert(id.0, encode(&stored)?.as_slice())?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Store files of a job in one transaction. A path that is not valid Unicode cannot be stored.
+    fn store_files<'a>(&self, id: JobId, files: impl Iterator<Item = (&'a Path, StoredFile)>) -> Result<()> {
+        let transaction = self.database.begin_write()?;
+        {
+            let mut table = transaction.open_table(FILES_TABLE)?;
+            for (source, file) in files {
+                if let Some(source) = source.to_str()
+                    && let Ok(encoded) = encode(&file)
+                {
+                    table.insert((id.0, source), encoded.as_slice())?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+impl JournaledJob {
+    /// The sources that a further run of the job leaves out.
+    ///
+    /// Failed files are not among them, so continuing the job tries them again.
+    #[must_use]
+    pub fn completed_sources(&self) -> HashSet<PathBuf> {
+        self.finished
+            .iter()
+            .filter(|result| !matches!(result.outcome, FileOutcome::Failed(_)))
+            .map(|result| result.source.clone())
+            .collect()
+    }
+}
+
+impl JournalRecorder {
+    /// The first error of the journal, if there was one.
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Keep the first error.
+    fn check(&self, result: Result<()>) {
+        if let Err(error) = result {
+            self.error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| format!("The progress of the job could not be stored: {error:#}"));
+        }
+    }
+}
+
+impl FileRecorder for JournalRecorder {
+    fn starting(&self, files: &[&PlannedFile]) {
+        let files = files
+            .iter()
+            .map(|file| (file.source.as_path(), StoredFile::Started(file.target.clone())));
+        self.check(self.journal.store_files(self.id, files));
+    }
+
+    fn finished(&self, results: &[FileResult]) {
+        let files = results
+            .iter()
+            .map(|result| (result.source.as_path(), StoredFile::Finished(result.clone())));
+        self.check(self.journal.store_files(self.id, files));
+    }
+}
+
+/// Remove the partial copies that a crash left next to these targets, and return them.
+#[must_use]
+pub fn remove_stale_copies(targets: &[PathBuf]) -> Vec<PathBuf> {
+    let mut names_by_directory: BTreeMap<&Path, Vec<&str>> = BTreeMap::new();
+    for target in targets {
+        if let (Some(directory), Some(name)) = (target.parent(), target.file_name().and_then(|name| name.to_str())) {
+            names_by_directory.entry(directory).or_default().push(name);
+        }
+    }
+    let mut removed = Vec::new();
+    for (directory, targets) in names_by_directory {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_stale = name
+                .to_str()
+                .is_some_and(|name| targets.iter().any(|target| is_staged_copy_of(name, target)));
+            if is_stale && fs::remove_file(entry.path()).is_ok() {
+                removed.push(entry.path());
+            }
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Whether a file name is one that a staged copy of `target` gets, also when both files were kept.
+fn is_staged_copy_of(name: &str, target: &str) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let Some(name) = name
+        .strip_suffix(STAGED_COPY_EXTENSION)
+        .and_then(|name| name.strip_suffix('.'))
+    else {
+        return false;
+    };
+    let is_target = |name: &str| {
+        if name == target {
+            return true;
+        }
+        let (stem, extension) = target.rsplit_once('.').unwrap_or((target, ""));
+        let numbered = name.strip_prefix(stem).and_then(|rest| rest.strip_prefix(" ("));
+        numbered
+            .and_then(|rest| rest.split_once(')'))
+            .is_some_and(|(number, rest)| is_number(number) && rest.trim_start_matches('.') == extension)
+    };
+    is_target(name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(name, counter)| is_number(counter) && is_target(name))
+}
+
+/// Encode a stored value.
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    postcard::to_allocvec(value).context("The journal cannot store a path that is not valid Unicode")
+}
+
+/// Decode a stored value.
+fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
+    postcard::from_bytes(bytes).context("The journal holds an entry that cannot be read")
+}
+
+#[cfg(test)]
+mod test_journal {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+    use crate::conflict::SkipConflicts;
+    use crate::control::JobControl;
+    use crate::job::Operation;
+    use crate::observer::JobProgress;
+    use crate::options::{ConflictPolicy, TransferOptions, VerifyMode};
+    use crate::pipeline::{JobEnvironment, JobSummary, RunSettings, run_job};
+    use crate::transfer::{JobLocks, SystemBackend};
+
+    fn journal(tree: &TempTree) -> Journal {
+        Journal::open_at(&tree.join("journal.redb")).unwrap()
+    }
+
+    fn job(tree: &TempTree, source: &str) -> TransferJob {
+        let options = TransferOptions {
+            conflict: ConflictPolicy::Skip,
+            verify: VerifyMode::Hash,
+            ..TransferOptions::default()
+        };
+        TransferJob::new(Operation::Move, [tree.join(source)], &tree.join("to"), options).unwrap()
+    }
+
+    fn ids(journal: &Journal) -> Vec<u64> {
+        journal.load().unwrap().iter().map(|job| job.id.0).collect()
+    }
+
+    fn planned(source: PathBuf, target: PathBuf) -> PlannedFile {
+        PlannedFile {
+            source,
+            target,
+            size: 1,
+            modified: None,
+            can_rename: false,
+            duplicate: false,
+        }
+    }
+
+    #[test]
+    fn jobs_survive_a_restart_in_their_order() {
+        let tree = TempTree::new();
+        let jobs = ["a", "b", "c"].map(|name| job(&tree, name));
+        {
+            let journal = journal(&tree);
+            for (index, job) in jobs.iter().enumerate() {
+                assert_eq!(journal.add(job).unwrap(), JobId(index as u64 + 1));
+            }
+            journal.set_order(&[JobId(3), JobId(1), JobId(2)]).unwrap();
+            journal.set_state(JobId(3), JobState::Running).unwrap();
+        }
+        let journal = journal(&tree);
+        let loaded = journal.load().unwrap();
+        assert_eq!(ids(&journal), [3, 1, 2]);
+        assert_eq!(loaded[0].job, jobs[2]);
+        assert_eq!(loaded[0].state, JobState::Running);
+        assert_eq!(loaded[1].state, JobState::Waiting);
+        journal.add(&jobs[0]).unwrap();
+        assert_eq!(ids(&journal), [3, 1, 2, 4]);
+    }
+
+    #[test]
+    fn a_changed_job_is_stored() {
+        let tree = TempTree::new();
+        let journal = journal(&tree);
+        let mut job = job(&tree, "a");
+        let id = journal.add(&job).unwrap();
+        job.excluded.insert(tree.join("a/skip.txt"));
+        job.options.unattended = true;
+        journal.set_job(id, &job).unwrap();
+        assert_eq!(journal.load().unwrap()[0].job, job);
+        journal.set_job(JobId(9), &job).unwrap_err();
+    }
+
+    #[test]
+    fn a_removed_job_leaves_with_its_files_only() {
+        let tree = TempTree::new();
+        let journal = journal(&tree);
+        for name in ["a", "b"] {
+            let id = journal.add(&job(&tree, name)).unwrap();
+            journal
+                .recorder(id)
+                .starting(&[&planned(tree.join(name), tree.join("to").join(name))]);
+        }
+        journal.remove(JobId(1)).unwrap();
+        let left = journal.load().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].interrupted, [tree.join("to/b")]);
+        // The number is free again only when no later job has it.
+        assert_eq!(journal.add(&job(&tree, "c")).unwrap(), JobId(3));
+        assert_eq!(journal.load().unwrap()[1].interrupted, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_finished_file_replaces_its_started_record() {
+        let tree = TempTree::new();
+        let journal = journal(&tree);
+        let id = journal.add(&job(&tree, "from")).unwrap();
+        let recorder = journal.recorder(id);
+        let files = ["one", "two", "three"].map(|name| planned(tree.join(name), tree.join("to").join(name)));
+        recorder.starting(&files.each_ref());
+        let results = [
+            FileOutcome::Copied { verified: true },
+            FileOutcome::Failed("lost".to_string()),
+        ];
+        let results: Vec<FileResult> = files
+            .iter()
+            .zip(results)
+            .map(|(file, outcome)| FileResult {
+                source: file.source.clone(),
+                target: file.target.clone(),
+                size: 1,
+                outcome,
+            })
+            .collect();
+        recorder.finished(&results);
+
+        let loaded = journal.load().unwrap().remove(0);
+
+        assert_eq!(loaded.interrupted, [tree.join("to/three")]);
+        assert_eq!(loaded.finished.len(), 2);
+        assert_eq!(loaded.completed_sources(), HashSet::from([tree.join("one")]));
+        assert_eq!(recorder.take_error(), None);
+    }
+
+    #[test]
+    fn a_job_continues_after_a_crash() {
+        let tree = TempTree::new();
+        for index in 0..6 {
+            tree.file_with(&format!("from/{index}.bin"), index.to_string());
+        }
+        let database = tree.join("journal.redb");
+        let job = job(&tree, "from");
+        let file = |index: usize| {
+            let name = format!("{index}.bin");
+            planned(tree.join("from").join(&name), tree.join("to/from").join(name))
+        };
+        {
+            let journal = Journal::open_at(&database).unwrap();
+            let id = journal.add(&job).unwrap();
+            journal.set_state(id, JobState::Running).unwrap();
+            let recorder = journal.recorder(id);
+            recorder.starting(&[&file(0), &file(1), &file(2)]);
+            // The first file was done, the second was published but still has its source,
+            // and the third was in the middle of its copy.
+            fs::create_dir_all(tree.join("to/from")).unwrap();
+            fs::rename(file(0).source, file(0).target).unwrap();
+            fs::copy(file(1).source, file(1).target).unwrap();
+            fs::write(tree.join("to/from/2.bin.copy-tmp"), "partial").unwrap();
+            fs::write(tree.join("to/from/other.copy-tmp"), "not ours").unwrap();
+        }
+
+        let journal = Journal::open_at(&database).unwrap();
+        let loaded = journal.load().unwrap().remove(0);
+        assert_eq!(loaded.state, JobState::Running);
+        assert_eq!(
+            remove_stale_copies(&loaded.interrupted),
+            [tree.join("to/from/2.bin.copy-tmp")]
+        );
+        let recorder = journal.recorder(loaded.id);
+        let summary = run_job(
+            &loaded.job,
+            JobEnvironment {
+                control: &JobControl::new(loaded.job.options),
+                progress: &JobProgress::default(),
+                observer: &(),
+                resolver: &SkipConflicts,
+                backend: &SystemBackend::default(),
+                locks: &JobLocks::new(None),
+                recorder: Some(&recorder),
+                settings: &RunSettings::default(),
+                earlier: Some(&loaded.completed_sources()),
+            },
+        );
+
+        assert_eq!(
+            summary,
+            JobSummary {
+                state: JobState::Finished,
+                problems: Vec::new(),
+                files_left: 0,
+                error: None,
+            }
+        );
+        assert!(!tree.exists("from"));
+        for index in 0..6 {
+            assert_eq!(tree.read(&format!("to/from/{index}.bin")), index.to_string());
+        }
+        assert!(tree.exists("to/from/other.copy-tmp"));
+    }
+
+    #[test]
+    fn only_names_of_staged_copies_are_stale() {
+        for (name, expected) in [
+            ("clip.mkv.copy-tmp", true),
+            ("clip.mkv.3.copy-tmp", true),
+            ("clip (2).mkv.copy-tmp", true),
+            ("clip (12).mkv.4.copy-tmp", true),
+            ("clip.mkv", false),
+            ("clip.copy-tmp", false),
+            ("clip.mkv.x.copy-tmp", false),
+            ("clip.mkvcopy-tmp", false),
+            ("clip (x).mkv.copy-tmp", false),
+            ("other.mkv.copy-tmp", false),
+            ("clip.mkv.copy-tmp.txt", false),
+        ] {
+            assert_eq!(is_staged_copy_of(name, "clip.mkv"), expected, "{name}");
+        }
+        assert!(is_staged_copy_of("README (2).copy-tmp", "README"));
+        assert!(!is_staged_copy_of("README (2).md.copy-tmp", "README"));
+    }
+}
