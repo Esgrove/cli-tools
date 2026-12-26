@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree};
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -165,7 +165,9 @@ impl IpcListener {
             }
             // The code means that a client connected between the creation and the wait, which is a success.
             let is_connected = connected || error.raw_os_error() == Some(ERROR_PIPE_CONNECTED.cast_signed());
-            if is_connected {
+            // The code means that a client connected and left again before the wait.
+            let has_left = !is_connected && error.raw_os_error() == Some(ERROR_NO_DATA.cast_signed());
+            if is_connected || has_left {
                 // The next instance exists before this client is served,
                 // so a client connecting meanwhile finds the pipe.
                 let next = create_pipe_instance(&self.path, &self.security, false);
@@ -181,7 +183,9 @@ impl IpcListener {
                         continue;
                     }
                 };
-                spawn_client(client, &handler);
+                if is_connected {
+                    spawn_client(client, &handler);
+                }
             } else {
                 on_error(anyhow::Error::new(error).context("ConnectNamedPipe failed"));
                 drop(instance);
@@ -565,6 +569,15 @@ mod test_listener {
                 });
             }
         });
+    }
+
+    #[test]
+    fn clients_that_leave_at_once_never_hide_the_server() {
+        let server = EchoServer::start(IpcAccess::Owner);
+        for _ in 0..300 {
+            drop(connect(&server.path, WAIT).unwrap());
+        }
+        assert_eq!(send(&server.path, b"hello", WAIT).unwrap(), b"hello");
     }
 
     #[test]
