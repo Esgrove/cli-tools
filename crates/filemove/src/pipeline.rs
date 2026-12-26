@@ -970,6 +970,29 @@ mod test_run_job {
     }
 
     #[test]
+    fn a_directory_moved_up_replaces_files_that_do_not_leave_with_it() {
+        let tree = TempTree::new();
+        tree.file_with("foo/foo/zz", "left out");
+        tree.file_with("foo/foo/foo/zz", "deep");
+        tree.file_with("foo/foo/bar", "new");
+        tree.file_with("foo/bar", "old");
+        let options = TransferOptions {
+            conflict: ConflictPolicy::Overwrite,
+            ..TransferOptions::default()
+        };
+        let mut job = TransferJob::new(Operation::Move, [tree.join("foo/foo")], tree.path(), options).unwrap();
+        job.excluded.insert(tree.join("foo/foo/zz"));
+        let setup = Setup::new(|_| Ok(()));
+        setup.control.set_options(options);
+
+        assert_eq!(setup.run(&job).problems, []);
+
+        assert_eq!(tree.files(), ["foo/bar", "foo/foo/zz"]);
+        assert_eq!(tree.read("foo/bar"), "new");
+        assert_eq!(tree.read("foo/foo/zz"), "deep");
+    }
+
+    #[test]
     fn a_retried_directory_still_leaves_out_what_was_removed_from_the_job() {
         let tree = TempTree::with_entries(&["from/one.txt", "from/two.txt"]);
         let blocker = tree.file("to/from");
