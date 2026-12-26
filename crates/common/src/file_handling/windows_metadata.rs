@@ -20,6 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, SetFileAttributesW, WIN32_FIND_STREAM_DATA,
 };
 
+use crate::utils::null_terminated;
 use crate::with_verbatim_prefix;
 
 /// Attributes that describe the file rather than how the file system stores it.
@@ -56,7 +57,7 @@ pub(super) fn copy_attributes(metadata: &fs::Metadata, target: &Path) -> io::Res
     if attributes == current {
         return Ok(());
     }
-    let path = null_terminated(target);
+    let path = null_terminated_path(target);
     // SAFETY: The path is null terminated and outlives the call.
     #[expect(unsafe_code, reason = "the standard library only sets the read-only attribute")]
     let succeeded = unsafe { SetFileAttributesW(path.as_ptr(), attributes) } != 0;
@@ -69,7 +70,7 @@ pub(super) fn copy_attributes(metadata: &fs::Metadata, target: &Path) -> io::Res
 
 /// Names of the alternate data streams of a file, such as `:Zone.Identifier:$DATA`.
 fn stream_names(path: &Path) -> io::Result<Vec<OsString>> {
-    let path = null_terminated(path);
+    let path = null_terminated_path(path);
     let mut data = WIN32_FIND_STREAM_DATA::default();
     // SAFETY: The path is null terminated, and the data matches the requested information level.
     #[expect(unsafe_code, reason = "the standard library cannot list streams")]
@@ -142,13 +143,9 @@ fn has_code(error: &io::Error, codes: &[u32]) -> bool {
 }
 
 /// The path in its verbatim form, which has no length limit, as a null terminated wide string.
-fn null_terminated(path: &Path) -> Vec<u16> {
+fn null_terminated_path(path: &Path) -> Vec<u16> {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    with_verbatim_prefix(&absolute)
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    null_terminated(with_verbatim_prefix(&absolute).as_os_str().encode_wide())
 }
 
 #[cfg(test)]

@@ -542,6 +542,12 @@ pub fn collect_entries(root: &Path, options: &WalkOptions, mut on_error: impl Fn
     entries
 }
 
+/// The UTF-16 text with a terminating null, as the Win32 API takes strings.
+#[cfg(windows)]
+pub(crate) fn null_terminated(text: impl Iterator<Item = u16>) -> Vec<u16> {
+    text.chain(std::iter::once(0)).collect()
+}
+
 /// Resolve an executable path, checking Windows `PATHEXT` extensions.
 ///
 /// A path that already ends in one of the extensions is used as is.

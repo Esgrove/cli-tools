@@ -36,6 +36,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 use super::IpcStream;
+#[cfg(windows)]
+use crate::utils::null_terminated;
 
 /// Delay between two attempts to create the next pipe instance after a failure.
 #[cfg(windows)]
@@ -237,7 +239,7 @@ impl IpcListener {
 impl PipeSecurity {
     /// Build the security descriptor that allows `access`.
     fn new(access: IpcAccess) -> Result<Self> {
-        let sddl: Vec<u16> = access.sddl().encode_utf16().chain(std::iter::once(0)).collect();
+        let sddl = null_terminated(access.sddl().encode_utf16());
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: The SDDL is a NUL terminated wide string, and the allocated descriptor is freed in `drop`.
         #[expect(unsafe_code, reason = "building a security descriptor through the Win32 API")]
@@ -326,7 +328,7 @@ fn create_pipe_instance(path: &Path, security: &PipeSecurity, first_instance: bo
     /// Size of the pipe input and output buffers in bytes.
     const PIPE_BUFFER_SIZE: u32 = 65_536;
 
-    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_path = null_terminated(path.as_os_str().encode_wide());
     let attributes = security.attributes();
     let open_mode = if first_instance {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE

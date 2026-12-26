@@ -6,6 +6,8 @@
 //! Nothing here touches the contents of a drive, but resolving a path on an offline share can still take a while.
 
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 #[cfg(windows)]
@@ -78,8 +80,6 @@ pub fn physical_drive(path: &Path) -> io::Result<PhysicalDrive> {
 /// Returns an error if no directory above the path exists.
 #[cfg(unix)]
 pub fn physical_drive(path: &Path) -> io::Result<PhysicalDrive> {
-    use std::os::unix::fs::MetadataExt;
-
     let absolute = std::path::absolute(path)?;
     let metadata = absolute
         .ancestors()

@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Ioctl::{
 
 use super::{DriveId, PhysicalDrive, normalize_drive_name};
 use crate::drive::nearest_existing_directory;
+use crate::utils::null_terminated;
 
 /// Length in UTF-16 code units of the buffers that receive paths, the longest path Windows supports.
 const PATH_CAPACITY: usize = 32_768;
@@ -188,11 +189,6 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 fn until_null(buffer: &[u16]) -> String {
     let text = buffer.split(|unit| *unit == 0).next().unwrap_or_default();
     String::from_utf16_lossy(text)
-}
-
-/// The text with a terminating null.
-fn null_terminated(text: impl Iterator<Item = u16>) -> Vec<u16> {
-    text.chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

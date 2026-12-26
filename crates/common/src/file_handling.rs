@@ -26,6 +26,8 @@ use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 use crate::into_nfc;
 use crate::paths::trash_or_delete_file;
+#[cfg(windows)]
+use crate::utils::null_terminated;
 
 mod copy;
 mod identity;
@@ -518,7 +520,7 @@ fn rename_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
         } else {
             path.to_path_buf()
         };
-        path.as_os_str().encode_wide().chain([0]).collect()
+        null_terminated(path.as_os_str().encode_wide())
     };
     let (source, target) = (wide(source), wide(target));
     // Without flags the call neither replaces a file nor copies to another volume.

@@ -11,6 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use crate::utils::null_terminated;
 #[cfg(any(unix, windows))]
 use anyhow::Context;
 use anyhow::Result;
@@ -80,7 +82,7 @@ pub const fn is_network_path(_path: &Path) -> bool {
 /// Returns an error if `path` cannot be encoded for the OS or the system call fails.
 #[cfg(windows)]
 pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = null_terminated(path.as_os_str().encode_wide());
 
     let mut free_bytes_available: u64 = 0;
     // SAFETY: GetDiskFreeSpaceExW reads the null-terminated path
@@ -206,7 +208,7 @@ pub fn available_disk_space(path: &Path) -> Option<u64> {
 #[cfg(windows)]
 pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
     std::fs::metadata(path).with_context(|| format!("Failed to query filesystem flags for {}", path.display()))?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = null_terminated(path.as_os_str().encode_wide());
     let mut volume_root = vec![0_u16; wide.len().max(260)];
 
     // SAFETY: GetVolumePathNameW reads the null-terminated path and writes up to `volume_root.len()` UTF-16 code units.

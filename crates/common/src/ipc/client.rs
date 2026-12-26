@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::IpcStream;
+#[cfg(windows)]
+use crate::utils::null_terminated;
 
 /// Windows `ERROR_PIPE_BUSY` status code returned when all named pipe instances are temporarily busy.
 #[cfg_attr(
@@ -168,7 +170,7 @@ fn open_with_pipe_busy_retry<T>(
 /// so callers do not spin in a tight loop while the server recreates the pipe.
 #[cfg(windows)]
 fn wait_for_named_pipe(pipe_path: &Path, timeout: Duration) {
-    let wide_path: Vec<u16> = pipe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_path = null_terminated(pipe_path.as_os_str().encode_wide());
     let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
     // SAFETY: `wide_path` is a NUL-terminated UTF-16 string that remains valid for the duration of the call.
     #[expect(unsafe_code, reason = "waiting for a named pipe through the Win32 API")]

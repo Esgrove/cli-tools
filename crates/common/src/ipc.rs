@@ -99,9 +99,9 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
 ///
 /// Returns an error if reading fails or the declared frame length exceeds `max_size`.
 pub fn read_message_with_limit<R: Read>(reader: &mut R, max_size: usize) -> Result<Vec<u8>> {
-    let mut len_bytes = [0u8; 4];
-    reader.read_exact(&mut len_bytes)?;
-    let length = u32::from_be_bytes(len_bytes) as usize;
+    let mut length_bytes = [0u8; 4];
+    reader.read_exact(&mut length_bytes)?;
+    let length = u32::from_be_bytes(length_bytes) as usize;
 
     if length > max_size {
         anyhow::bail!("Message too large: {length} bytes (max {max_size})");
