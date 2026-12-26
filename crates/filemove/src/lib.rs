@@ -4,10 +4,12 @@
 //! [`Planner`] expands it into files, and [`conflict`] decides about targets that already exist.
 //! [`transfer`] moves one file at a time and never removes a source before its copy is complete and verified.
 //! [`run_job`] does all of it on worker threads and reports to a [`TransferObserver`].
+//! [`DriveMap`] finds the drives of a job.
 //! Nothing here reads command line arguments or prints.
 
 pub mod conflict;
 pub mod control;
+pub mod drives;
 pub mod job;
 pub mod observer;
 pub mod options;
@@ -18,6 +20,7 @@ pub mod transfer;
 
 pub use conflict::{Conflict, ConflictAnswer, ConflictFile, ConflictResolver, SkipConflicts};
 pub use control::{JobControl, StopMode};
+pub use drives::{DriveConfig, DriveInfo, DriveMap, DriveType, JobDrives, TypeOrigin};
 pub use job::{FileOutcome, FileResult, JobId, JobSource, JobState, Operation, TransferJob};
 pub use observer::{JobProgress, JobSnapshot, TransferEvent, TransferObserver};
 pub use options::{ConflictPolicy, TransferOptions, VerifyMode};
