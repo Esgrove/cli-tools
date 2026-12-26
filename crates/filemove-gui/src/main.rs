@@ -22,6 +22,8 @@ mod overall;
 mod session;
 mod settings_store;
 mod settings_window;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 mod speed_graph;
 mod taskbar;
 #[cfg(test)]
@@ -165,6 +167,8 @@ fn open_window<V: Render>(cx: &mut App, build: impl FnOnce(&mut Window, &mut App
     let opening = gpui_kit::open_window(options, cx, build);
     cx.spawn(async move |cx| match opening.await {
         Ok((window, _)) => cx.update(|cx| {
+            #[cfg(feature = "snapshot")]
+            snapshot::schedule(window, cx);
             let main_window = window.window_id();
             cx.on_window_closed(move |cx, closed| {
                 if closed == main_window {

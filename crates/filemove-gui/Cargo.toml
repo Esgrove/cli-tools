@@ -13,6 +13,10 @@ readme = "README.md"
 name = "filemove-gui"
 path = "src/main.rs"
 
+[features]
+# Saves an image of the window for checking the layout, see `src/snapshot.rs`.
+snapshot = ["dep:gpui", "dep:gpui_platform"]
+
 [dependencies]
 anyhow = { workspace = true }
 async-channel = { workspace = true }
@@ -25,7 +29,9 @@ cli-tools-version = { workspace = true }
 cli-tools-web = { workspace = true }
 dirs = { workspace = true }
 filefind-common = { workspace = true }
+gpui = { workspace = true, optional = true }
 gpui-kit = { workspace = true }
+gpui_platform = { workspace = true, optional = true }
 serde = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }

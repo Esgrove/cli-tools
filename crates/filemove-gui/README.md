@@ -17,4 +17,9 @@ Options:
   -V, --version  Print version
 ```
 
+Drag a waiting job by its number to change the order, or use Alt with the arrow keys, Home, and Enter.
+The menu of a row has the same commands.
+The close button minimizes the window unless the settings say otherwise,
+and Ctrl+Q quits after finishing the files that are being transferred.
+
 Messages go to `~/logs/filemove/`.

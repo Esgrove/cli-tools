@@ -21,6 +21,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `settings_window.rs` - The window with the settings
 - `settings_store.rs` - Applying changed settings to the queue and saving them to the user config file
 - `window_state.rs` - The size and position of the main window between two starts
+- `snapshot.rs` - Saving an image of the window for layout checks, behind the `snapshot` feature
 - `control_ids.rs` - The ids of the controls, shared by the views and the tests
 - `test_helpers.rs` - `Fixture`, a window with a real queue on temporary files
 - `window_tests.rs` - Tests that drive the window
@@ -33,3 +34,18 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - The UI thread never touches the file system, since a dead share can block a single metadata call for half a minute.
 - `assets/icon.ico` is generated from `assets/icon.svg` with
   `magick -background none icon.svg -define icon:auto-resize=256,128,64,48,32,24,16 icon.ico`.
+- Actions the window does not run in tests, minimizing and quitting, go through `closing::WindowActions`.
+
+## Checking the layout
+
+The `snapshot` feature saves an image of the window and quits, see `snapshot.rs` for its environment variables.
+Point the storage away from the queue of the user, or the window only shows the running one:
+
+```shell
+FILEMOVE_IPC_PATH='\\.\pipe\filemove-snapshot' CLI_TOOLS_DB=target/snapshot/cli-tools.redb CLI_TOOLS_CONFIG= \
+    FILEFIND_DB=target/snapshot/filefind.redb FILEMOVE_GUI_SNAPSHOT=target/snapshot/window.png \
+    cargo run -p cli-tools-filemove-gui --features snapshot
+```
+
+No workspace command enables the feature, so check a change to it with
+`cargo clippy -p cli-tools-filemove-gui --features snapshot --all-targets -- -Dwarnings`.
