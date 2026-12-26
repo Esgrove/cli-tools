@@ -243,6 +243,7 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
                         Some(binary) if matches!(&decoded_frame, Frame::Url(url) if url.url().is_empty()) => {
                             tag.insert(binary);
                         }
+                        _ if is_empty_duplicate(&decoded_frame, &tag) => {}
                         _ => {
                             tag.insert(decoded_frame);
                         }
@@ -274,6 +275,13 @@ fn decode_frames(raw: &RawTag) -> FrameTag {
         }
     }
     FrameTag { tag, unreadable }
+}
+
+/// Whether a text frame is empty while the tag already has a frame with its id.
+///
+/// Inserting it would replace the value of the earlier frame.
+fn is_empty_duplicate(frame: &Frame<'_>, tag: &Id3v2Tag) -> bool {
+    matches!(frame, Frame::Text(text) if text.value.is_empty()) && tag.get(frame.id()).is_some()
 }
 
 /// Whether a date frame was read as plain text, since its content is not a date.
@@ -620,6 +628,26 @@ mod test_walk_tag {
         assert_eq!(read(&version_3).tag.title().as_deref(), Some("Three"));
         assert_eq!(read(&version_4).tag.title().as_deref(), Some("Four"));
         assert_eq!(read(&version_2).tag.title().as_deref(), Some("Two"));
+    }
+
+    #[test]
+    fn an_empty_text_frame_does_not_replace_an_earlier_value() {
+        let frames = [
+            (*b"TPE1", "Artist"),
+            (*b"TPE1", ""),
+            (*b"TALB", ""),
+            (*b"TALB", "Album"),
+            (*b"TIT2", "First"),
+            (*b"TIT2", "Second"),
+        ];
+        let body: Vec<u8> = frames
+            .iter()
+            .flat_map(|(id, value)| frame_v3(*id, [0, 0], &text(value)))
+            .collect();
+        let tag = read(&tag(3, 0, &body)).tag;
+        assert_eq!(tag.artist().as_deref(), Some("Artist"));
+        assert_eq!(tag.album().as_deref(), Some("Album"));
+        assert_eq!(tag.title().as_deref(), Some("Second"));
     }
 
     #[test]

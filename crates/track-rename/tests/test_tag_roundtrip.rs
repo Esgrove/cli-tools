@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use lofty::id3::v2::{BinaryFrame, Frame, FrameId, Id3v2Tag};
+use lofty::prelude::Accessor;
 use tempfile::TempPath;
 use track_rename::file_format::FileFormat;
 use track_rename::tags::{FileTags, write_tags};
@@ -294,6 +295,21 @@ fn writing_puts_repaired_frames_in_the_file() {
     assert_eq!(read.unreadable, []);
     assert_eq!(frames_with_id(&read.tags, "TDRL"), [] as [Frame<'_>; 0]);
     assert_eq!(recording_date(&read.tags), Some(String::from("2016-04-19")));
+}
+
+#[test]
+fn writing_keeps_a_value_that_an_empty_duplicate_follows() {
+    let path = temp_mp3_with_tag(&id3v23_tag(&[
+        text_frame(*b"TIT2", "Title"),
+        text_frame(*b"TALB", "Album"),
+        text_frame(*b"TALB", ""),
+    ]));
+
+    let track = write_artist_and_title(&path, "Artist", "Title");
+
+    let tags = FileTags::read(&track, false).expect("The written tag should read");
+    let id3 = tags.get_id3().expect("Expected an ID3v2 tag");
+    assert_eq!(id3.album().as_deref(), Some("Album"));
 }
 
 #[test]
