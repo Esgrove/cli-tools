@@ -29,6 +29,7 @@ CORE_TARGETS=(
     vconvert
     filefind-common
     filefind-daemon
+    filemove
     dirmove
     serato
     track-rename
@@ -54,7 +55,8 @@ OPTIONS: All options are optional
     -t | --target <NAME>
         Run a named high-value target preset. May be repeated.
         Targets: common, media, dupefind, dots, rsorder, vconvert,
-                 filefind-common, filefind-daemon, dirmove, serato, track-rename, slb, core, all.
+                 filefind-common, filefind-daemon, filemove, dirmove, serato,
+                 track-rename, slb, core, all.
 
     -l | --list
         List generated mutants without building or running tests.
@@ -99,7 +101,7 @@ expand_target() {
         all)
             RESOLVED_TARGETS+=("${ALL_TARGETS[@]}")
             ;;
-        common | media | dupefind | dots | rsorder | vconvert | filefind-common | filefind-daemon | dirmove | serato | track-rename | slb)
+        common | media | dupefind | dots | rsorder | vconvert | filefind-common | filefind-daemon | filemove | dirmove | serato | track-rename | slb)
             RESOLVED_TARGETS+=("$target")
             ;;
         *)
@@ -216,6 +218,14 @@ run_target() {
                 -f crates/filefind-daemon/src/path_cache.rs
                 -f crates/filefind-daemon/src/watcher/pending_events.rs
                 --cargo-test-arg=--bins
+            )
+            ;;
+        filemove)
+            args=(
+                -p cli-tools-filemove
+                -f crates/filemove/src/planner.rs
+                -f crates/filemove/src/conflict.rs
+                -f crates/filemove/src/scheduler.rs
             )
             ;;
         dirmove)

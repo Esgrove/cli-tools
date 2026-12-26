@@ -648,7 +648,8 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
 - Mutation testing uses `cargo-mutants` configured in `.cargo/mutants.toml`,
   with `./mutants.sh` and the opt-in `xtask` groups (`mutants`, `mutants-core`, `mutants-all`)
   running diff checks or the high-value pure-logic target presets (`common`, `media`, `dupefind`, `dots`, `rsorder`,
-  `vconvert`, `filefind-common`, `filefind-daemon`, `dirmove`, `serato`, `track-rename`, `slb`).
+  `vconvert`, `filefind-common`, `filefind-daemon`, `filemove`, `dirmove`, `serato`, `track-rename`,
+  `slb`).
   Its `exclude_re` list skips equivalent mutants, each scoped to its file with a comment saying why no test can catch it.
 - `./miri.sh` and the opt-in `xtask miri` group run the unit tests of the Serato tag parsers under Miri.
   Tests that would take hours under Miri, such as the property tests, carry `#[cfg_attr(miri, ignore = "...")]`.
