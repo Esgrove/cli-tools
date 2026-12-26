@@ -47,7 +47,7 @@ pub struct DriveConfig {
 
 /// Changed limits of one drive type. A missing value keeps its default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LimitOverrides {
     /// Number of jobs that read from the drive at once.
     pub read_jobs: Option<NonZeroUsize>,

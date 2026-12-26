@@ -239,6 +239,8 @@ mod test_filemove_config {
     #[test]
     fn unknown_settings_and_values_are_refused() {
         parse("[filemove]\nverfy = \"hash\"").unwrap_err();
+        let error = parse("[filemove.drive_types.ssd]\nthread = 2").unwrap_err();
+        assert!(format!("{error:?}").contains("thread"), "{error:?}");
         parse("[filemove]\nverify = \"md5\"").unwrap_err();
         parse("[filemove]\nmax_jobs = 0").unwrap_err();
         parse("[filemove.drives]\n\"C:\" = \"floppy\"").unwrap_err();
