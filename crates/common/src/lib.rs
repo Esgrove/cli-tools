@@ -43,7 +43,7 @@ pub use drive::{
 };
 pub use file_handling::{
     CopyOptions, CopyOutcome, CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RegularFileIdentity,
-    RenameOutcome, StagedCopy, TargetReservations, check_destination_parents, copy_dir_recursive,
+    RenameOutcome, StagedCopy, StagedFile, TargetReservations, check_destination_parents, copy_dir_recursive,
     copy_dir_recursive_exclusive, copy_file_with_progress, copy_file_with_times, create_unique_sibling_directory,
     directory_is_case_sensitive, dispose_verified_regular_file, dispose_verified_regular_file_with, file_reference,
     is_case_only_change, move_file_by_copy, paths_refer_to_same_entry, paths_refer_to_same_file, remove_copied_source,

@@ -261,22 +261,37 @@ pub(super) fn create_unique_sibling_file(
     extension: &str,
     target_permissions: Option<&fs::Permissions>,
 ) -> io::Result<(fs::File, PathBuf)> {
+    create_unique_file(
+        |counter| {
+            if counter == 0 {
+                append_extension_to_path(target, extension)
+            } else {
+                append_extension_to_path(target, format!("{counter}.{extension}"))
+            }
+        },
+        target_permissions,
+    )
+}
+
+/// Create a brand-new file at the first path of `candidate_path` that is free, counting up from zero.
+///
+/// The file is as restrictive as `permissions` on Unix, and has the mode of any new file without them.
+pub(super) fn create_unique_file(
+    candidate_path: impl Fn(u32) -> PathBuf,
+    permissions: Option<&fs::Permissions>,
+) -> io::Result<(fs::File, PathBuf)> {
     let mut counter: u32 = 0;
     loop {
-        let candidate = if counter == 0 {
-            append_extension_to_path(target, extension)
-        } else {
-            append_extension_to_path(target, format!("{counter}.{extension}"))
-        };
+        let candidate = candidate_path(counter);
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        if let Some(permissions) = target_permissions {
+        if let Some(permissions) = permissions {
             // Ensure the file starts at least as restrictive as the target while remaining writable during staging.
             options.mode(permissions.mode() | 0o200);
         }
         #[cfg(not(unix))]
-        let _ = target_permissions;
+        let _ = permissions;
         match options.open(&candidate) {
             Ok(file) => return Ok((file, candidate)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

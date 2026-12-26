@@ -36,6 +36,7 @@ mod path_change;
 mod pipelined_copy;
 mod progress_copy;
 mod staged_copy;
+mod staged_file;
 #[cfg(windows)]
 mod windows_metadata;
 
@@ -66,6 +67,7 @@ pub use staged_copy::{
     CopyOptions, CopyOutcome, STAGED_COPY_EXTENSION, StagedCopy, copy_file_with_progress, remove_copied_source,
     stage_file_copy,
 };
+pub use staged_file::StagedFile;
 
 /// Extension of the hidden sibling directory that holds a file while it is disposed of.
 pub const DISPOSAL_DIRECTORY_EXTENSION: &str = "dispose-tmp";
