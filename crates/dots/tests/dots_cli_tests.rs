@@ -515,3 +515,15 @@ fn real_rename_error_exits_nonzero_while_recording_completed_moves_and_keeping_s
     assert_eq!(skip_tree.read("Skip Clip.mp4"), "source");
     assert_eq!(skip_tree.read("Skip.Clip.mp4"), "existing");
 }
+
+#[test]
+fn a_name_with_spaces_after_its_last_dot_has_no_extension() {
+    let tree = TempTree::new();
+    tree.file_with("input/Dr. Strangelove 1964", "film");
+    tree.file_with("input/Dr. Who 1996.mkv", "video");
+    let home = TempTree::new();
+
+    assert_success(&run_dots(home.path(), &[], &tree.join("input")));
+
+    assert_eq!(tree.files(), ["input/Dr.Strangelove.1964", "input/Dr.Who.1996.mkv"]);
+}

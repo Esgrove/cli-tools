@@ -54,12 +54,12 @@ pub use formatting::{
 };
 pub use name_normalization::{CODEC_PATTERNS, normalize_stem, normalize_stem_cow, strip_ignored_prefixes};
 pub use paths::{
-    append_extension_to_path, get_normalized_dir_name, get_normalized_file_name_and_extension, get_unique_path,
-    get_unique_path_with_reservations, get_unique_path_with_reservations_from, has_name_windows_trims,
+    FileNameParts, append_extension_to_path, get_normalized_dir_name, get_normalized_file_name_and_extension,
+    get_unique_path, get_unique_path_with_reservations, get_unique_path_with_reservations_from, has_name_windows_trims,
     insert_suffix_before_extension, into_nfc, is_directory_empty, is_hidden, is_hidden_path, is_system_directory,
     is_system_directory_path, move_to_trash, resolve_input_path, resolve_input_path_preserving_symlink,
     resolve_input_path_str, resolve_output_path, resolve_required_input_path, resolve_required_input_path_str,
-    should_skip_entry, should_skip_path, trash_or_delete, trash_or_delete_file, with_verbatim_prefix,
+    should_skip_entry, should_skip_path, split_file_name, trash_or_delete, trash_or_delete_file, with_verbatim_prefix,
     without_verbatim_prefix,
 };
 #[cfg(feature = "async")]
@@ -941,6 +941,8 @@ mod format_duration_tests {
 
 #[cfg(test)]
 mod path_utility_tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     use std::fs::File;
@@ -1067,6 +1069,27 @@ mod path_utility_tests {
         let (stem, ext) = get_normalized_file_name_and_extension(path).unwrap();
         assert_eq!(stem, "file");
         assert_eq!(ext, "txt");
+    }
+
+    #[test]
+    fn text_with_spaces_after_a_dot_is_not_an_extension() {
+        for (name, stem, extension) in [
+            ("Dr. Strangelove 1964", "Dr. Strangelove 1964", ""),
+            ("Vol. 2 notes", "Vol. 2 notes", ""),
+            ("Dr. Strangelove 1964.mkv", "Dr. Strangelove 1964", "mkv"),
+            ("archive.tar.gz", "archive.tar", "gz"),
+            (".gitignore", ".gitignore", ""),
+            ("name.", "name", ""),
+        ] {
+            let parts = split_file_name(Path::new(name)).unwrap();
+            assert_eq!(parts.stem, OsStr::new(stem));
+            assert_eq!(parts.extension.unwrap_or_default(), OsStr::new(extension));
+            assert_eq!(
+                get_normalized_file_name_and_extension(Path::new(name)).unwrap(),
+                (stem.to_string(), extension.to_string())
+            );
+        }
+        assert!(split_file_name(Path::new("..")).is_none());
     }
 
     #[test]

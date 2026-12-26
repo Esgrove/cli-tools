@@ -34,6 +34,15 @@ const SYSTEM_DIRECTORIES: &[&str] = &[
     "_Serato_",
 ];
 
+/// A file name split into its stem and its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileNameParts<'a> {
+    /// The name without its extension and the dot before it.
+    pub stem: &'a OsStr,
+    /// The extension without its dot, or `None` when the name has none.
+    pub extension: Option<&'a OsStr>,
+}
+
 /// Append an extension to `PathBuf`, stripping any trailing path separators first.
 #[must_use]
 pub fn append_extension_to_path(path: &Path, extension: impl AsRef<OsStr>) -> PathBuf {
@@ -48,13 +57,33 @@ pub fn append_extension_to_path(path: &Path, extension: impl AsRef<OsStr>) -> Pa
     os_string.into()
 }
 
+/// Split the file name of a path at its last dot, or return `None` when the path has no file name.
+///
+/// Text with whitespace after the last dot is part of the name,
+/// so "Dr. Strangelove 1964" has no extension.
+#[must_use]
+pub fn split_file_name(path: &Path) -> Option<FileNameParts<'_>> {
+    let extension = path
+        .extension()
+        .filter(|extension| !extension.to_string_lossy().contains(char::is_whitespace));
+    let stem = if extension.is_some() {
+        path.file_stem()
+    } else {
+        path.file_name()
+    }?;
+    Some(FileNameParts { stem, extension })
+}
+
 /// Get filename from Path with special characters retained instead of decomposed.
+///
+/// The name is split as in [`split_file_name`].
 ///
 /// # Errors
 /// Returns an error if the file stem cannot be extracted from the path.
 pub fn get_normalized_file_name_and_extension(path: &Path) -> Result<(String, String)> {
-    let file_stem = os_str_to_string(path.file_stem().context("Failed to get file stem")?);
-    let file_extension = os_str_to_string(path.extension().unwrap_or_default());
+    let FileNameParts { stem, extension } = split_file_name(path).context("Failed to get file stem")?;
+    let file_stem = os_str_to_string(stem);
+    let file_extension = os_str_to_string(extension.unwrap_or_default());
 
     // Rust uses Unicode NFD (Normalization Form Decomposed) by default,
     // which converts special chars like "å" to "a\u{30a}",
