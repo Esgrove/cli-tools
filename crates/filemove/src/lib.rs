@@ -4,7 +4,7 @@
 //! [`Planner`] expands it into files, and [`conflict`] decides about targets that already exist.
 //! [`transfer`] moves one file at a time and never removes a source before its copy is complete and verified.
 //! [`run_job`] does all of it on worker threads and reports to a [`TransferObserver`].
-//! [`DriveMap`] finds the drives of a job.
+//! [`DriveMap`] finds the drives of a job, and the [`Scheduler`] decides from them which job may start.
 //! Nothing here reads command line arguments or prints.
 
 pub mod conflict;
@@ -16,6 +16,7 @@ pub mod options;
 pub mod pipeline;
 pub mod planner;
 pub mod retry;
+pub mod scheduler;
 pub mod transfer;
 
 pub use conflict::{Conflict, ConflictAnswer, ConflictFile, ConflictResolver, SkipConflicts};
@@ -27,4 +28,5 @@ pub use options::{ConflictPolicy, TransferOptions, VerifyMode};
 pub use pipeline::{FileRecorder, JobEnvironment, JobSummary, RunSettings, run_job};
 pub use planner::{PlanItem, PlannedDirectory, PlannedFile, Planner, is_rename_only};
 pub use retry::RetryPolicy;
+pub use scheduler::{QueueMove, Scheduler, WaitReason};
 pub use transfer::{JobLocks, SystemBackend, TransferBackend};
