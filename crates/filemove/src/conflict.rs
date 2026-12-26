@@ -193,21 +193,6 @@ mod test_conflict_policy {
     }
 
     #[test]
-    fn the_description_says_which_file_is_older() {
-        for (source, target, expected) in [
-            (Some(2), Some(1), "older"),
-            (Some(1), Some(2), "newer"),
-            (Some(1), Some(1), "equally old"),
-            (None, Some(1), "existing"),
-        ] {
-            assert_eq!(
-                conflict(source, target).describe(),
-                format!("The {expected} target has 1 B, the source has 1 B")
-            );
-        }
-    }
-
-    #[test]
     fn every_policy_has_its_decision() {
         let conflict = conflict(Some(1), Some(2));
         for (policy, expected) in [

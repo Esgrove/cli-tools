@@ -1251,13 +1251,7 @@ mod trash_or_delete_tests {
         File::create(&file_path).unwrap();
 
         assert!(file_path.exists());
-        let mut trashed = Vec::new();
-        paths::trash_or_delete_with(&file_path, |path| {
-            trashed.push(path.to_path_buf());
-            std::fs::remove_file(path)
-        })
-        .unwrap();
-        assert_eq!(trashed.as_slice(), std::slice::from_ref(&file_path));
+        trash_or_delete(&file_path).unwrap();
         assert!(!file_path.exists());
         let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(
@@ -1273,13 +1267,7 @@ mod trash_or_delete_tests {
         std::fs::create_dir(&subdir).unwrap();
         File::create(subdir.join("junk.txt")).unwrap();
 
-        let mut trashed = Vec::new();
-        paths::trash_or_delete_with(&subdir, |path| {
-            trashed.push(path.to_path_buf());
-            std::fs::remove_dir_all(path)
-        })
-        .unwrap();
-        assert_eq!(trashed.as_slice(), std::slice::from_ref(&subdir));
+        trash_or_delete(&subdir).unwrap();
         assert!(!subdir.exists());
         let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(

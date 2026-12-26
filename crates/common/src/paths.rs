@@ -481,7 +481,15 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
 /// # Errors
 /// Returns an error if the path cannot be deleted or trashed.
 pub fn trash_or_delete(path: &Path) -> std::io::Result<()> {
-    trash_or_delete_with(path, move_to_trash)
+    if is_network_path(path) {
+        if std::fs::symlink_metadata(path)?.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    } else {
+        move_to_trash(path)
+    }
 }
 
 /// Delete a regular file, moving it to the system trash when possible.
@@ -617,27 +625,6 @@ pub fn has_name_windows_trims(path: &Path) -> bool {
     path.components().any(|component| {
         matches!(component, std::path::Component::Normal(name) if name.to_string_lossy().ends_with([' ', '.']))
     })
-}
-
-/// Delete a network path, or hand a local path to `move_to_trash`.
-///
-/// The operation is a parameter, so tests never fill the trash of the user.
-///
-/// # Errors
-/// Returns an error if the path cannot be deleted or trashed.
-pub fn trash_or_delete_with(
-    path: &Path,
-    move_to_trash: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if is_network_path(path) {
-        if std::fs::symlink_metadata(path)?.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        }
-    } else {
-        move_to_trash(path)
-    }
 }
 
 /// Trim surrounding whitespace from a UTF-8 path unless the literal path already exists on disk.
