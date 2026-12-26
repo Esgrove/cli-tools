@@ -5,10 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use askama::Template;
 use filefind_common::{
     CategoryBreakdown, DirectoryNode, DirectorySummary, DuplicateSummary, EntryKindFilter, ExtensionBreakdown,
-    FileEntry, HistogramBucket, SearchMode, WebSearchFilter, WebSortDirection, WebSortField,
+    FileCategory, FileEntry, HistogramBucket, SearchMode, WebSearchFilter, WebSortDirection, WebSortField,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::errors::ApiError;
 use crate::source::{DaemonStatusSnapshot, DataSourceKind, VolumeOverviewRow};
 use crate::state::AppState;
 
@@ -238,7 +239,13 @@ pub(super) struct MoveRequest {
 }
 
 /// Build a [`WebSearchFilter`] from URL query parameters.
-pub(super) fn build_search_filter(params: &SearchQueryParams, default_page_size: usize) -> WebSearchFilter {
+///
+/// # Errors
+/// Returns an error if the category is not a known category.
+pub(super) fn build_search_filter(
+    params: &SearchQueryParams,
+    default_page_size: usize,
+) -> Result<WebSearchFilter, ApiError> {
     let extensions = params.ext.as_deref().map_or_default(|raw| {
         raw.split(',')
             .map(|part| part.trim().trim_start_matches('.').to_ascii_lowercase())
@@ -249,8 +256,19 @@ pub(super) fn build_search_filter(params: &SearchQueryParams, default_page_size:
     let category = params
         .category
         .as_deref()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty());
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            FileCategory::parse(value)
+                .map(|category| category.as_str().to_string())
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "Unknown category \"{value}\", expected one of: {}",
+                        FileCategory::ALL.map(FileCategory::as_str).join(", ")
+                    ))
+                })
+        })
+        .transpose()?;
     let mode = match params.mode.as_deref() {
         Some("glob") => SearchMode::Glob,
         Some("regex") => SearchMode::Regex,
@@ -267,7 +285,7 @@ pub(super) fn build_search_filter(params: &SearchQueryParams, default_page_size:
     let page_size = params.limit.unwrap_or(default_page_size).clamp(1, 500);
     let page = params.page.unwrap_or_else(|| params.offset.unwrap_or(0) / page_size);
 
-    WebSearchFilter {
+    Ok(WebSearchFilter {
         query: params.q.clone().unwrap_or_default(),
         mode,
         case_sensitive: params.case_sensitive.unwrap_or(false),
@@ -286,7 +304,7 @@ pub(super) fn build_search_filter(params: &SearchQueryParams, default_page_size:
         sort_dir: parse_sort_direction(params.dir.as_deref()).unwrap_or(WebSortDirection::Asc),
         page,
         page_size,
-    }
+    })
 }
 
 /// Parse a sort field query string into [`WebSortField`].

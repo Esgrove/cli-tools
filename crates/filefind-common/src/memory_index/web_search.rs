@@ -207,6 +207,8 @@ impl CompiledTerm {
 impl MemoryIndex {
     /// Execute a filtered, sorted, paginated web search across all live entries.
     ///
+    /// A category name that is not a known category matches nothing.
+    ///
     /// # Errors
     /// Returns an error if [`SearchMode::Regex`] is requested with an invalid regular expression.
     pub fn search_filtered(&self, filter: &WebSearchFilter) -> Result<WebSearchPage> {
@@ -228,7 +230,18 @@ impl MemoryIndex {
             .filter(|ext| !ext.is_empty())
             .collect();
 
-        let category_filter = filter.category.as_deref().and_then(FileCategory::parse);
+        let category_name = filter.category.as_deref().filter(|name| !name.trim().is_empty());
+        let category_filter = category_name.and_then(FileCategory::parse);
+        if category_name.is_some() && category_filter.is_none() {
+            return Ok(WebSearchPage {
+                entries: Vec::new(),
+                total_matches: 0,
+                total_matched_bytes: 0,
+                page: filter.page,
+                page_size,
+                duration_ms: 0,
+            });
+        }
 
         let mut matching_slots: Vec<usize> = self
             .entries
@@ -525,6 +538,25 @@ mod test_memory_index_web_search {
             modified_time,
             mft_reference: None,
         }
+    }
+
+    #[test]
+    fn an_unknown_category_matches_nothing() {
+        let index = sample_index();
+        let search = |category: &str| {
+            index
+                .search_filtered(&WebSearchFilter {
+                    category: Some(category.to_string()),
+                    ..WebSearchFilter::default()
+                })
+                .unwrap()
+        };
+
+        let unknown = search("videos");
+        assert_eq!((unknown.total_matches, unknown.total_matched_bytes), (0, 0));
+        assert_eq!(unknown.entries, Vec::<FileEntry>::new());
+        assert!(search("video").total_matches > 0);
+        assert!(search("").total_matches > search("video").total_matches);
     }
 
     fn sample_index() -> MemoryIndex {

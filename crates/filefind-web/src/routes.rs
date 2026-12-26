@@ -386,7 +386,7 @@ async fn search_handler(
     State(state): State<AppState>,
     QueryParams(params): QueryParams<SearchQueryParams>,
 ) -> Result<Json<SearchResponse>, ApiError> {
-    let filter = build_search_filter(&params, state.default_page_size);
+    let filter = build_search_filter(&params, state.default_page_size)?;
     let app_state = state.clone();
     let payload = tokio::task::spawn_blocking(move || -> anyhow::Result<SearchResponse> {
         let generation = app_state.source.daemon_status().index_generation;

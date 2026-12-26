@@ -67,6 +67,27 @@ async fn search_and_explorer_return_expected_results() {
 }
 
 #[tokio::test]
+async fn search_rejects_an_unknown_category() {
+    let app = TestApp::new();
+
+    for category in ["videos", "video%20audio"] {
+        let response = app.get(&format!("/api/search?category={category}")).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{category}");
+        let error = response.json();
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("category") && message.contains("video, audio")),
+            "{error}"
+        );
+    }
+    for category in ["video", "%20Video%20", ""] {
+        let response = app.get(&format!("/api/search?category={category}")).await;
+        assert_eq!(response.status, StatusCode::OK, "{category}");
+    }
+}
+
+#[tokio::test]
 async fn daemon_control_routes_dispatch_to_embedded_controller_and_reject_offline() {
     let daemon_app = TestApp::with_daemon();
     let daemon = daemon_app.daemon.as_ref().expect("mock daemon present");
