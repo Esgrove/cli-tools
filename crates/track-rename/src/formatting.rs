@@ -138,8 +138,6 @@ static REGEX_NAME_SUBSTITUTES: LazyLock<RegexRules> = LazyLock::new(|| {
         (r"(?i)\bSza\b", "SZA"),
         // Fix spelling for "You're"
         (r"(?i)\bYoure\b", "You're"),
-        // Fix spelling for "I'm"
-        (r"(?i)\bIm\b", "I'm"),
         // Fix spelling for "You've"
         (r"(?i)\bYouve\b", "You've"),
         // Fix spelling for "Can't"

@@ -410,7 +410,7 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
     FormattingTestData {
         artist: "Evelyn 'Champagne' King",
         correct_artist: "Evelyn 'Champagne' King",
-        title: "Im In Love (TRAYZE QUANT REMASTER)",
+        title: "I'm In Love (TRAYZE QUANT REMASTER)",
         correct_title: "I'm In Love (TRAYZE QUANT REMASTER)",
     },
     FormattingTestData {
@@ -651,7 +651,19 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
         artist: "Kraftwerk",
         correct_artist: "Kraftwerk",
         title: "Tief Im Westen",
-        correct_title: "Tief I'm Westen",
+        correct_title: "Tief Im Westen",
+    },
+    FormattingTestData {
+        artist: "Ofra Haza",
+        correct_artist: "Ofra Haza",
+        title: "Im Nin'alu",
+        correct_title: "Im Nin'alu",
+    },
+    FormattingTestData {
+        artist: "Henry Valentino",
+        correct_artist: "Henry Valentino",
+        title: "Im Wagen Vor Mir",
+        correct_title: "Im Wagen Vor Mir",
     },
     FormattingTestData {
         artist: "Artist",
@@ -992,7 +1004,7 @@ static FORMATTING_TEST_DATA: &[FormattingTestData] = &[
     FormattingTestData {
         artist: "Artist",
         correct_artist: "Artist",
-        title: "Im Coming",
+        title: "I'm Coming",
         correct_title: "I'm Coming",
     },
     FormattingTestData {
