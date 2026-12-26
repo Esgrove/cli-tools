@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use async_channel::{Receiver, Sender};
@@ -34,7 +34,7 @@ pub struct Session {
     /// Receives a message when another process asks for the window.
     pub show_requests: Receiver<()>,
     /// Takes the requests of other processes.
-    _server: QueueServer,
+    _server: Option<QueueServer>,
 }
 
 /// The jobs at one moment.
@@ -42,6 +42,8 @@ pub struct Session {
 pub struct QueueUpdate {
     /// Every job in the order of the queue.
     pub jobs: Vec<JobStatus>,
+    /// When they were read.
+    pub time: Instant,
 }
 
 impl Session {
@@ -68,8 +70,19 @@ impl Session {
         Ok(Self {
             queue,
             show_requests,
-            _server: server,
+            _server: Some(server),
         })
+    }
+
+    /// A session for a test, which no other process can reach.
+    #[cfg(test)]
+    pub fn for_test(queue: JobQueue) -> Self {
+        let (_, show_requests) = async_channel::bounded(1);
+        Self {
+            queue,
+            show_requests,
+            _server: None,
+        }
     }
 }
 
@@ -105,7 +118,8 @@ fn send_updates(queue: &JobQueue, sender: &Sender<QueueUpdate>) {
     loop {
         let jobs = queue.jobs();
         let is_running = jobs.iter().any(|job| job.state == JobState::Running);
-        if sender.force_send(QueueUpdate { jobs }).is_err() {
+        let time = Instant::now();
+        if sender.force_send(QueueUpdate { jobs, time }).is_err() {
             return;
         }
         thread::sleep(UPDATE_INTERVAL);

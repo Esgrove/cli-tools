@@ -10,8 +10,16 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod control_ids;
+mod job_list;
+mod job_row;
 mod session;
+mod speed_graph;
+#[cfg(test)]
+mod test_helpers;
 mod theme;
+#[cfg(test)]
+mod window_tests;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, Parser, Subcommand};

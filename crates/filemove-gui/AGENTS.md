@@ -8,6 +8,12 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `main.rs` - Command line arguments, logging, and opening the window
 - `app.rs` - The state behind the main window, and the message shown when the queue cannot be opened
 - `session.rs` - The queue of this process, and the messages from its threads to the UI thread
+- `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing
+- `job_list.rs` - Drawing the rows of the job list
+- `speed_graph.rs` - The speed history and the progress line that are painted behind a row
+- `control_ids.rs` - The ids of the controls, shared by the views and the tests
+- `test_helpers.rs` - `Fixture`, a window with a real queue on temporary files
+- `window_tests.rs` - Tests that drive the window
 - `theme.rs` - The gpui-kit themes, made from `cli_tools_web::palette`
 - `build.rs` - The icon and version information of the Windows executable
 

@@ -1,10 +1,12 @@
 //! The main window: the state behind the job list.
 
-use cli_tools_filemove::{JobQueue, JobStatus};
+use cli_tools_filemove::JobQueue;
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
+use crate::job_row::{JobRow, update_rows};
 use crate::session::{QueueUpdate, Session, watch};
 use crate::theme::{color, follow_system, palette};
 
@@ -15,8 +17,8 @@ pub const APP_TITLE: &str = "Filemove";
 pub struct AppView {
     /// The queue that this process owns, which answers other processes while the window is open.
     _session: Session,
-    /// The jobs in the order of the queue.
-    jobs: Vec<JobStatus>,
+    /// One row per job, in the order of the queue.
+    pub(crate) rows: Vec<JobRow>,
     /// Keep the view informed about the system.
     _subscriptions: Vec<Subscription>,
 }
@@ -38,14 +40,14 @@ impl AppView {
         Self::follow_show_requests(&session, window, cx);
         Self {
             _session: session,
-            jobs: Vec::new(),
+            rows: Vec::new(),
             _subscriptions: vec![follow_system(window, cx)],
         }
     }
 
     /// Take over the state of the queue.
     fn update(&mut self, update: QueueUpdate, cx: &mut Context<Self>) {
-        self.jobs = update.jobs;
+        update_rows(&mut self.rows, update.jobs, update.time);
         cx.notify();
     }
 
@@ -79,17 +81,32 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
-        div()
+        let content = div()
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
             .bg(color(palette.background))
-            .text_color(color(palette.muted_foreground))
-            .child(match self.jobs.len() {
-                0 => "No transfers".to_string(),
-                count => format!("{count} transfers"),
-            })
+            .text_color(color(palette.foreground));
+        if self.rows.is_empty() {
+            return content
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(color(palette.muted_foreground))
+                .child("No transfers")
+                .into_any_element();
+        }
+        content
+            .child(
+                div()
+                    .id("job-list")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .overflow_y_scroll()
+                    .children(self.rows.iter().map(|row| Self::render_row(row, cx))),
+            )
+            .into_any_element()
     }
 }
 
