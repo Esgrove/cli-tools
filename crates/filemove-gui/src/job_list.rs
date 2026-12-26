@@ -46,7 +46,8 @@ impl AppView {
                     .py_2()
                     .child(render_number(row, cx))
                     .child(render_paths(row, cx))
-                    .child(render_numbers(row, cx)),
+                    .child(render_numbers(row, cx))
+                    .child(Self::render_controls(row, cx)),
             )
     }
 }

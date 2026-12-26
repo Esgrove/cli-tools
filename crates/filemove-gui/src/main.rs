@@ -11,6 +11,7 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod control_ids;
+mod job_controls;
 mod job_list;
 mod job_row;
 mod session;

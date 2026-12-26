@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use cli_tools_common::test_support::TempTree;
 use cli_tools_filemove::config::FilemoveConfig;
+use cli_tools_filemove::test_support::{Gate, HookedBackend};
 use cli_tools_filemove::{
-    IndexSync, JobId, JobLocks, JobQueue, Operation, QueueSetup, SystemBackend, TransferBackend, TransferJob,
+    IndexSync, JobId, JobLocks, JobQueue, JobState, JobStatus, Operation, QueueSetup, SystemBackend, TransferBackend,
+    TransferJob,
 };
 use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, TestAppContext, Window, WindowOptions};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, WindowOptions};
 
 use crate::app::AppView;
 use crate::session::Session;
@@ -34,6 +36,8 @@ pub struct Fixture {
     pub queue: JobQueue,
     /// The window.
     pub window: AnyWindowHandle,
+    /// Its content.
+    pub view: Entity<AppView>,
 }
 
 impl Fixture {
@@ -67,12 +71,27 @@ impl Fixture {
                 .detach();
         });
         cx.run_until_parked();
-        let (window, _) = opened.take().unwrap().unwrap();
+        let (window, view) = opened.take().unwrap().unwrap();
         Self {
             tree: TempTree::new(),
             queue,
             window,
+            view,
         }
+    }
+
+    /// Open the window for a queue whose copies wait until the gate opens.
+    pub fn with_gate(cx: &TestAppContext) -> (Self, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        (
+            Self::with_backend(Arc::new(HookedBackend::behind_gate(&gate)), cx),
+            gate,
+        )
+    }
+
+    /// The job as the queue reports it.
+    pub fn job(&self, id: JobId) -> JobStatus {
+        self.queue.jobs().into_iter().find(|job| job.id == id).unwrap()
     }
 
     /// Add a job that copies the files with these names from "from" into "to".
@@ -102,5 +121,20 @@ impl Fixture {
     /// Wait until the window shows something.
     pub async fn wait_for(&self, cx: &mut TestAppContext, condition: impl FnMut(&mut Window, &mut App) -> bool) {
         cx.wait_for(self.window, WAIT_LIMIT, condition).await;
+    }
+
+    /// Wait until the queue and the row of the job have this state.
+    pub async fn wait_for_state(&self, cx: &mut TestAppContext, id: JobId, state: JobState) {
+        let queue = self.queue.clone();
+        let expected = move || queue.jobs().iter().any(|job| job.id == id && job.state == state);
+        self.wait_for(cx, move |_, _| expected()).await;
+        let view = self.view.clone();
+        self.wait_for(cx, move |_, cx| {
+            view.read(cx)
+                .rows
+                .iter()
+                .any(|row| row.id() == id && row.status.state == state)
+        })
+        .await;
     }
 }

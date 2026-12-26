@@ -42,7 +42,7 @@ pub struct Session {
 pub struct QueueUpdate {
     /// Every job in the order of the queue.
     pub jobs: Vec<JobStatus>,
-    /// When they were read.
+    /// When reading them began.
     pub time: Instant,
 }
 
@@ -116,9 +116,9 @@ pub fn stop(queue: &JobQueue) {
 fn send_updates(queue: &JobQueue, sender: &Sender<QueueUpdate>) {
     let mut revision = 0;
     loop {
+        let time = Instant::now();
         let jobs = queue.jobs();
         let is_running = jobs.iter().any(|job| job.state == JobState::Running);
-        let time = Instant::now();
         if sender.force_send(QueueUpdate { jobs, time }).is_err() {
             return;
         }

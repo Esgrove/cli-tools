@@ -106,8 +106,7 @@ impl JobRow {
         let state = self.status.describe_state();
         match self.status.progress.files_failed {
             0 => state,
-            1 => format!("{state}, 1 file failed"),
-            count => format!("{state}, {count} files failed"),
+            count => format!("{state}, {} failed", count_files(count)),
         }
     }
 
@@ -144,10 +143,31 @@ impl JobRow {
             (progress.files_verified > 0).then(|| format!("{} verified", progress.files_verified)),
             (progress.files_skipped > 0).then(|| format!("{} skipped", progress.files_skipped)),
             (progress.files_total > 0).then(|| match left {
-                0 => format!("{} files", progress.files_total),
-                left => format!("{left} files left"),
+                0 => count_files(progress.files_total),
+                left => format!("{} left", count_files(left)),
             }),
         ])
+    }
+
+    /// Whether the job can be held still.
+    #[must_use]
+    pub const fn can_pause(&self) -> bool {
+        matches!(self.status.state, JobState::Waiting | JobState::Running)
+    }
+
+    /// Whether the job can go on.
+    #[must_use]
+    pub const fn can_resume(&self) -> bool {
+        matches!(
+            self.status.state,
+            JobState::Paused | JobState::Cancelled | JobState::Failed
+        )
+    }
+
+    /// Whether the job ended with files that can be tried again. A failed job is continued instead.
+    #[must_use]
+    pub const fn can_retry(&self) -> bool {
+        matches!(self.status.state, JobState::Finished) && self.status.progress.files_failed > 0
     }
 
     /// Whether files are being transferred.
@@ -235,6 +255,14 @@ fn fraction(progress: &JobSnapshot) -> Option<f32> {
 /// Number of files that need more work.
 const fn files_left(progress: &JobSnapshot) -> u64 {
     progress.files_total.saturating_sub(progress.files_done)
+}
+
+/// A number of files.
+fn count_files(count: u64) -> String {
+    match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    }
 }
 
 /// A percentage, which reaches 100 only when everything is done.

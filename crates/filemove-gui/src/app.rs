@@ -1,6 +1,9 @@
 //! The main window: the state behind the job list.
 
-use cli_tools_filemove::JobQueue;
+use std::time::Instant;
+
+use anyhow::Result;
+use cli_tools_filemove::{JobCommand, JobId, JobQueue};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
@@ -16,9 +19,13 @@ pub const APP_TITLE: &str = "Filemove";
 /// The content of the main window.
 pub struct AppView {
     /// The queue that this process owns, which answers other processes while the window is open.
-    _session: Session,
+    session: Session,
     /// One row per job, in the order of the queue.
     pub(crate) rows: Vec<JobRow>,
+    /// Why the latest command was refused.
+    error: Option<SharedString>,
+    /// When the rows were last read. Updates from before that are out of date.
+    updated: Instant,
     /// Keep the view informed about the system.
     _subscriptions: Vec<Subscription>,
 }
@@ -39,16 +46,47 @@ impl AppView {
         Self::follow_queue(session.queue.clone(), cx);
         Self::follow_show_requests(&session, window, cx);
         Self {
-            _session: session,
+            session,
             rows: Vec::new(),
+            error: None,
+            updated: Instant::now(),
             _subscriptions: vec![follow_system(window, cx)],
         }
     }
 
+    /// Change a job, and show the result at once.
+    pub(crate) fn run_command(&mut self, id: JobId, command: JobCommand, cx: &mut Context<Self>) {
+        let result = self.session.queue.command(id, command);
+        self.show_result(result, cx);
+    }
+
+    /// Submit the failed files of a job as a new job.
+    pub(crate) fn retry_failed(&mut self, id: JobId, cx: &mut Context<Self>) {
+        let result = self.session.queue.retry_failed(id).map(drop);
+        self.show_result(result, cx);
+    }
+
     /// Take over the state of the queue.
     fn update(&mut self, update: QueueUpdate, cx: &mut Context<Self>) {
+        if update.time < self.updated {
+            return;
+        }
+        self.updated = update.time;
         update_rows(&mut self.rows, update.jobs, update.time);
         cx.notify();
+    }
+
+    /// Show what a command did, or why it was refused.
+    fn show_result(&mut self, result: Result<()>, cx: &mut Context<Self>) {
+        self.error = result.err().map(|error| format!("{error:#}").into());
+        let time = Instant::now();
+        self.update(
+            QueueUpdate {
+                jobs: self.session.queue.jobs(),
+                time,
+            },
+            cx,
+        );
     }
 
     /// Show the updates of the queue.
@@ -95,10 +133,13 @@ impl Render for AppView {
                 .into_any_element();
         }
         content
+            .flex()
+            .flex_col()
             .child(
                 div()
                     .id("job-list")
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -106,6 +147,15 @@ impl Render for AppView {
                     .overflow_y_scroll()
                     .children(self.rows.iter().map(|row| Self::render_row(row, cx))),
             )
+            .children(self.error.clone().map(|error| {
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .text_color(color(palette.danger))
+                    .child(error)
+            }))
             .into_any_element()
     }
 }
