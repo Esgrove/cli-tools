@@ -10,36 +10,39 @@
     reason = "the journal has to get the changes in the order the state had them, so they are sent under its lock"
 )]
 
+mod job_files;
+mod run_observer;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cli_tools_common::format_size;
 use serde::{Deserialize, Serialize};
 
+pub use job_files::{JobFile, JobFileState};
+use job_files::{JobFiles, is_failure};
+use run_observer::RunObserver;
+
 use crate::config::FilemoveConfig;
-use crate::conflict::{Conflict, ConflictAnswer, ConflictResolver};
+use crate::conflict::{Conflict, ConflictAnswer};
 use crate::control::{JobControl, StopMode};
 use crate::drives::{DriveMap, JobDrives};
 use crate::index_sync::IndexSync;
 use crate::job::{FileOutcome, FileResult, JobId, JobState, Operation, TransferJob};
 use crate::journal::{InterruptedFile, Journal, JournaledJob, clean_up_after_crash};
-use crate::observer::{FileNumber, JobProgress, JobSnapshot, TransferEvent, TransferObserver};
-use crate::options::{ConflictPolicy, TransferOptions};
+use crate::observer::{JobProgress, JobSnapshot};
+use crate::options::TransferOptions;
 use crate::pipeline::{FileRecorder, JobEnvironment, JobSummary, run_job};
 use crate::planner::{PlanItem, PlannedFile, Planner};
 use crate::scheduler::{QueueMove, Scheduler, WaitReason};
 use crate::transfer::{JobLocks, TransferBackend};
-
-/// Longest time a question waits before it looks at the options of its job again.
-const QUESTION_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What a queue needs from its process.
 pub struct QueueSetup {
@@ -96,19 +99,6 @@ pub struct FilesInFlight {
     pub files: usize,
     /// Bytes of them that are still to be copied.
     pub bytes: u64,
-}
-
-/// One file of a job that was started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobFile {
-    /// Absolute path of the source.
-    pub source: PathBuf,
-    /// Absolute path of the target.
-    pub target: PathBuf,
-    /// Size in bytes.
-    pub size: u64,
-    /// What happens to it.
-    pub state: JobFileState,
 }
 
 /// Changes the journal on its thread.
@@ -209,38 +199,12 @@ struct JobRun {
     interrupted: Vec<InterruptedFile>,
 }
 
-/// The files of a job, in the order they were started.
-#[derive(Debug, Default)]
-struct JobFiles {
-    /// The files and where they are.
-    list: Mutex<FileList>,
-    /// Grows with every change.
-    revision: AtomicU64,
-}
-
-/// Contents of [`JobFiles`].
-#[derive(Debug, Default)]
-struct FileList {
-    /// The files.
-    files: Vec<JobFile>,
-    /// Places of the files of the current run.
-    places: HashMap<FileNumber, usize>,
-}
-
 /// Changes the journal on a thread of its own, since every change waits for the drive.
 struct JournalWriter {
     /// Records the files, which their workers wait for.
     journal: Journal,
     /// Takes the changes to the thread, which ends with it.
     tasks: Sender<JournalTask>,
-}
-
-/// Follows a run and asks its questions.
-struct RunObserver<'a> {
-    /// The queue.
-    shared: &'a Shared,
-    /// The run.
-    run: &'a JobRun,
 }
 
 /// What to do with a job.
@@ -264,21 +228,6 @@ pub enum JobCommand {
     Exclude(PathBuf),
     /// Answer its question about this source.
     Answer(PathBuf, ConflictAnswer),
-}
-
-/// What happens to a file of a job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum JobFileState {
-    /// Its bytes are being copied.
-    Copying,
-    /// Its copy is being compared with the source.
-    Verifying,
-    /// A step failed for this reason, and is tried again soon.
-    Retrying(String),
-    /// It was stopped before it was complete, and is as it was before.
-    Stopped,
-    /// It needs nothing more.
-    Done(FileOutcome),
 }
 
 impl JobQueue {
@@ -679,17 +628,6 @@ impl JobStatus {
     }
 }
 
-impl From<FileResult> for JobFile {
-    fn from(result: FileResult) -> Self {
-        Self {
-            source: result.source,
-            target: result.target,
-            size: result.size,
-            state: JobFileState::Done(result.outcome),
-        }
-    }
-}
-
 impl Shared {
     /// The current settings.
     fn settings(&self) -> QueueSettings {
@@ -1040,90 +978,6 @@ impl From<JournaledJob> for QueuedJob {
     }
 }
 
-impl JobFiles {
-    /// The files that an earlier process handled.
-    fn from_results(results: Vec<FileResult>) -> Self {
-        let files = results.into_iter().map(JobFile::from).collect();
-        Self {
-            list: Mutex::new(FileList {
-                files,
-                places: HashMap::new(),
-            }),
-            revision: AtomicU64::new(0),
-        }
-    }
-
-    /// Forget the files that the next run handles again.
-    fn begin_run(&self) {
-        self.change(|list| {
-            list.places.clear();
-            list.files
-                .retain(|file| matches!(&file.state, JobFileState::Done(outcome) if !is_failure(outcome)));
-        });
-    }
-
-    /// Add a file that starts.
-    fn add(&self, number: FileNumber, file: JobFile) {
-        self.change(|list| {
-            list.places.insert(number, list.files.len());
-            list.files.push(file);
-        });
-    }
-
-    /// Change the state of a file that was started.
-    fn set_state(&self, number: FileNumber, state: JobFileState) {
-        self.change(|list| {
-            let place = list.places.get(&number).copied();
-            if let Some(file) = place.and_then(|place| list.files.get_mut(place)) {
-                file.state = state;
-            }
-        });
-    }
-
-    /// Note the result of a file, which may never have started.
-    fn finish(&self, number: FileNumber, result: &FileResult) {
-        self.change(|list| {
-            let file = JobFile::from(result.clone());
-            let place = list.places.get(&number).copied();
-            match place.and_then(|place| list.files.get_mut(place)) {
-                Some(started) => *started = file,
-                None => list.files.push(file),
-            }
-        });
-    }
-
-    /// Add a result that belongs to no planned file, such as a directory that moved whole.
-    fn add_result(&self, result: &FileResult) {
-        self.change(|list| list.files.push(JobFile::from(result.clone())));
-    }
-
-    /// The results of the files that are done.
-    fn results(&self) -> Vec<FileResult> {
-        let list = self.lock();
-        let done = list.files.iter().filter_map(|file| match &file.state {
-            JobFileState::Done(outcome) => Some(FileResult {
-                source: file.source.clone(),
-                target: file.target.clone(),
-                size: file.size,
-                outcome: outcome.clone(),
-            }),
-            _ => None,
-        });
-        done.collect()
-    }
-
-    /// Change the list.
-    fn change(&self, change: impl FnOnce(&mut FileList)) {
-        change(&mut self.lock());
-        self.revision.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Lock the list. A panic in another thread does not make it unusable.
-    fn lock(&self) -> MutexGuard<'_, FileList> {
-        self.list.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 impl JournalWriter {
     /// Start the thread.
     fn new(journal: Journal) -> Self {
@@ -1154,111 +1008,6 @@ impl JournalWriter {
     }
 }
 
-impl RunObserver<'_> {
-    /// Show a problem of the whole job.
-    fn show(&self, message: String) {
-        let mut state = self.shared.lock();
-        if let Ok(job) = state.job(self.run.id) {
-            job.message = Some(message);
-        }
-        self.shared.notify(&mut state);
-    }
-}
-
-impl TransferObserver for RunObserver<'_> {
-    fn on_event(&self, event: TransferEvent<'_>) {
-        let files = &self.run.files;
-        match event {
-            TransferEvent::FileStarted {
-                file,
-                source,
-                target,
-                size,
-            } => {
-                let started = JobFile {
-                    source: source.to_path_buf(),
-                    target: target.to_path_buf(),
-                    size,
-                    state: JobFileState::Copying,
-                };
-                files.add(file, started);
-            }
-            TransferEvent::FileRestarted(file) => files.set_state(file, JobFileState::Copying),
-            TransferEvent::FileVerifying(file) => files.set_state(file, JobFileState::Verifying),
-            TransferEvent::FileStopped(file) => files.set_state(file, JobFileState::Stopped),
-            TransferEvent::FileFinished { file, result } => {
-                // The files of earlier runs are reported again, but are still in the list.
-                let is_earlier = self
-                    .run
-                    .earlier
-                    .as_ref()
-                    .is_some_and(|earlier| earlier.contains(&result.source));
-                if !is_earlier {
-                    files.finish(file, result);
-                }
-            }
-            TransferEvent::Changed(change) => {
-                if let Some(index) = &*self.shared.index.lock().unwrap_or_else(PoisonError::into_inner) {
-                    index.push(change.clone());
-                }
-            }
-            TransferEvent::LowSpace { needed, available } => self.show(format!(
-                "The target drive has {} free, but up to {} may be needed",
-                format_size(available),
-                format_size(needed)
-            )),
-            TransferEvent::FileRetrying { file, error, .. } => {
-                files.set_state(file, JobFileState::Retrying(error.to_string()));
-            }
-            TransferEvent::Warning(message) => self.show(message.to_string()),
-            TransferEvent::DirectoryMoved { source, target } => files.add_result(&FileResult {
-                source: source.to_path_buf(),
-                target: target.to_path_buf(),
-                size: 0,
-                outcome: FileOutcome::Renamed,
-            }),
-            TransferEvent::Planned { .. } => {}
-        }
-    }
-}
-
-impl ConflictResolver for RunObserver<'_> {
-    fn resolve(&self, conflict: &Conflict) -> Option<ConflictAnswer> {
-        let mut state = self.shared.lock();
-        state.job(self.run.id).ok()?.conflict = Some(conflict.clone());
-        self.shared.notify(&mut state);
-        let answer = loop {
-            if self.run.control.stop_mode().is_some() {
-                break None;
-            }
-            // The options can change while the question is open.
-            let policy = self.run.control.options().effective_conflict();
-            if policy != ConflictPolicy::Ask {
-                break Some(ConflictAnswer {
-                    policy,
-                    apply_to_all: false,
-                });
-            }
-            if let Some(answer) = state.job(self.run.id).ok()?.answer.take() {
-                break Some(answer);
-            }
-            state = self
-                .shared
-                .changed
-                .wait_timeout(state, QUESTION_INTERVAL)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        };
-        if let Ok(job) = state.job(self.run.id) {
-            job.conflict = None;
-            job.answer = None;
-        }
-        self.shared.notify(&mut state);
-        drop(state);
-        answer
-    }
-}
-
 /// The sources that a further run leaves out.
 fn completed_sources(results: &[FileResult]) -> HashSet<PathBuf> {
     results
@@ -1273,11 +1022,6 @@ const fn is_problem(result: &FileResult) -> bool {
     matches!(result.outcome, FileOutcome::Failed(_) | FileOutcome::Skipped(_))
 }
 
-/// Whether a file failed.
-const fn is_failure(outcome: &FileOutcome) -> bool {
-    matches!(outcome, FileOutcome::Failed(_))
-}
-
 #[cfg(test)]
 mod test_job_queue {
     use std::num::NonZeroUsize;
@@ -1289,6 +1033,7 @@ mod test_job_queue {
     use cli_tools_db::locks::ActiveLockStore;
 
     use super::*;
+    use crate::options::ConflictPolicy;
     use crate::test_support::{Gate, HookedBackend};
 
     const WAIT: Duration = Duration::from_secs(20);

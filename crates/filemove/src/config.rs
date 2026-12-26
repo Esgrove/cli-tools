@@ -13,6 +13,15 @@ use crate::options::{ConflictPolicy, TransferOptions, VerifyMode};
 use crate::pipeline::RunSettings;
 use crate::transfer::SystemBackend;
 
+/// Number of the Scroll Lock key in Windows.
+const VIRTUAL_KEY_SCROLL_LOCK: u32 = 0x91;
+
+/// Number of the Caps Lock key in Windows.
+const VIRTUAL_KEY_CAPS_LOCK: u32 = 0x14;
+
+/// Number of the Num Lock key in Windows.
+const VIRTUAL_KEY_NUM_LOCK: u32 = 0x90;
+
 /// Name of the section in the config file.
 pub const CONFIG_SECTION: &str = "filemove";
 
@@ -141,9 +150,9 @@ impl BypassKey {
     #[must_use]
     pub const fn virtual_key(self) -> u32 {
         match self {
-            Self::ScrollLock => 0x91,
-            Self::CapsLock => 0x14,
-            Self::NumLock => 0x90,
+            Self::ScrollLock => VIRTUAL_KEY_SCROLL_LOCK,
+            Self::CapsLock => VIRTUAL_KEY_CAPS_LOCK,
+            Self::NumLock => VIRTUAL_KEY_NUM_LOCK,
             Self::Off => 0,
         }
     }

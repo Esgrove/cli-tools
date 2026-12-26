@@ -44,6 +44,7 @@ struct TransferArgs {
     #[arg(value_name = "PATH", value_hint = clap::ValueHint::AnyPath, required = true)]
     paths: Vec<PathBuf>,
 
+    /// How the files are transferred.
     #[command(flatten)]
     options: OptionArgs,
 
@@ -68,6 +69,7 @@ struct PasteArgs {
     #[arg(value_name = "TARGET", value_hint = clap::ValueHint::DirPath)]
     target: PathBuf,
 
+    /// How the files are transferred.
     #[command(flatten)]
     options: OptionArgs,
 

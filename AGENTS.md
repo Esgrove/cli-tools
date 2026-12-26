@@ -307,6 +307,7 @@ A binary only crate keeps its binary in `src/main.rs`.
       batch target reservations, atomic file writes, recursive directory copy,
       and cross device moves that report copy progress in `file_handling/progress_copy.rs`,
       staged copies in `file_handling/staged_copy.rs` that a caller verifies before publishing them,
+      alternate data streams and Windows attributes in `file_handling/windows_metadata.rs`,
       `PathChange` records of completed moves, removals, and additions, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)
     - `date.rs` - Date parsing and formatting utilities
@@ -420,13 +421,17 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `journal.rs` - The queue and the file results in `cli-tools.redb`, so jobs continue after a crash
     - `protocol.rs` - The requests that other processes send to the queue, and its answers
     - `queue.rs` - The `JobQueue` of one process, with its commands and the threads that run the jobs
+    - `queue/job_files.rs` - The started files of a job and their states
+    - `queue/run_observer.rs` - What the queue does with the events and the questions of a running job
     - `host.rs` - The pipe server that takes requests of other processes for the queue
     - `client.rs` - Sending jobs and commands to the process that owns the queue
     - `index_sync.rs` - Collecting index changes in batches while a job runs
+    - The `test-support` feature adds `test_support.rs` with file operations that tests can hold and fail
 - `crates/filemove-gui/` → `filemove-gui` - The window of filemove with its job queue, built on gpui-kit.
   It has its own `AGENTS.md` with its architecture notes.
-- `crates/filemove-shell/` → `filemove_shell.dll` - The drop handler that hands the pastes and drops of Explorer
-  to `filemove-gui`. It runs inside Explorer, so it does no file work and catches every panic.
+- `crates/filemove-shell/` → `filemove_shell.dll` - The drop handler
+  that hands the pastes and drops of Explorer to `filemove-gui`.
+  It runs inside Explorer, so it does no file work and catches every panic.
     - `decision.rs` - Which drops are taken
     - `handler.rs` - The COM object that Explorer asks, and starting the window program
     - `data_object.rs` - The formats of a data object, and reporting a move that was taken

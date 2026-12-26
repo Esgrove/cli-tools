@@ -167,6 +167,14 @@ pub trait FileProgress: Sync {
     fn retrying(&self, error: &io::Error, delay: Duration);
 }
 
+/// Where a file goes.
+struct Destination {
+    /// Path of the file there.
+    target: PathBuf,
+    /// Whether a file at the path is replaced.
+    policy: OverwritePolicy,
+}
+
 /// Result of [`start_file`].
 #[derive(Debug)]
 pub enum StartedFile {
@@ -342,6 +350,13 @@ impl JobLocks {
     }
 }
 
+impl Destination {
+    /// Create a destination.
+    const fn new(target: PathBuf, policy: OverwritePolicy) -> Self {
+        Self { target, policy }
+    }
+}
+
 /// Rename a file, or copy it next to its target.
 ///
 /// Nothing visible changed yet when the result is [`StartedFile::Staged`].
@@ -353,7 +368,7 @@ pub fn start_file(file: &PlannedFile, context: &TransferContext<'_>, progress: &
     {
         return finished;
     }
-    let (target, policy) = match choose_target(file, context, options) {
+    let Destination { target, policy } = match choose_target(file, context, options) {
         Ok(chosen) => chosen,
         Err(Some(outcome)) => return done(outcome),
         Err(None) => return StartedFile::Stopped,
@@ -530,7 +545,7 @@ fn choose_target(
     file: &PlannedFile,
     context: &TransferContext<'_>,
     options: TransferOptions,
-) -> Result<(PathBuf, OverwritePolicy), Option<FileOutcome>> {
+) -> Result<Destination, Option<FileOutcome>> {
     let untransferred = |outcome| Err(Some(outcome));
     let policy = options.effective_conflict();
     if file.duplicate {
@@ -545,7 +560,7 @@ fn choose_target(
     }
     let Ok(metadata) = fs::symlink_metadata(&file.target) else {
         // The operation itself reports any other problem with the target.
-        return Ok((file.target.clone(), OverwritePolicy::Error));
+        return Ok(Destination::new(file.target.clone(), OverwritePolicy::Error));
     };
     if paths_refer_to_same_entry(&file.source, &file.target) {
         return untransferred(FileOutcome::Skipped("Already in the target directory".to_string()));
@@ -567,19 +582,19 @@ fn choose_target(
     };
     match context.conflicts.decide(policy, &conflict) {
         ConflictDecision::Skip => untransferred(FileOutcome::Skipped("The target already exists".to_string())),
-        ConflictDecision::Overwrite => Ok((file.target.clone(), OverwritePolicy::Overwrite)),
+        ConflictDecision::Overwrite => Ok(Destination::new(file.target.clone(), OverwritePolicy::Overwrite)),
         ConflictDecision::Rename => keep_both(file, context).or_else(untransferred),
         ConflictDecision::Stop => Err(None),
     }
 }
 
 /// Reserve a new name for a file whose target is taken.
-fn keep_both(file: &PlannedFile, context: &TransferContext<'_>) -> Result<(PathBuf, OverwritePolicy), FileOutcome> {
+fn keep_both(file: &PlannedFile, context: &TransferContext<'_>) -> Result<Destination, FileOutcome> {
     let mut reservations = context.reservations.lock().unwrap_or_else(PoisonError::into_inner);
     free_numbered_path(&file.target, |path| {
         !reservations.contains(path) && fs::symlink_metadata(path).is_err() && reservations.reserve(path)
     })
-    .map(|path| (path, OverwritePolicy::Error))
+    .map(|path| Destination::new(path, OverwritePolicy::Error))
     .ok_or_else(|| FileOutcome::Failed("No free name is left for the file".to_string()))
 }
 
