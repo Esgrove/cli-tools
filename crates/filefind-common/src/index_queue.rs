@@ -10,6 +10,7 @@
 //! Each batch is deleted in the same transaction that applies it,
 //! so a crash or a second drainer never applies a batch twice or loses one.
 //! Every change is idempotent, so a batch the daemon already followed through the USN journal changes nothing.
+//! A removal is skipped when its path exists again by the time the batch is applied.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,7 @@ use cli_tools_common::PathChange;
 use crate::config::UserConfig;
 use crate::database::Database;
 use crate::database::schema::{StoredPendingBatch, StoredPendingChange, system_time_to_unix, unix_to_system_time};
-use crate::index_updates::{IndexUpdateReport, IndexUpdater, absolute_path_string};
+use crate::index_updates::{IndexUpdateReport, IndexUpdater, RemovalProbe, absolute_path_string};
 
 /// What draining the queue did to the index.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -107,8 +108,9 @@ pub fn pending_count(database: &Database) -> Result<usize> {
 #[must_use]
 pub fn drain_pending(updater: &IndexUpdater) -> DrainReport {
     let mut drain = DrainReport::default();
+    let mut removal_probe = RemovalProbe::default();
     loop {
-        match drain_next_batch(updater, &mut drain) {
+        match drain_next_batch(updater, &mut removal_probe, &mut drain) {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => {
@@ -213,7 +215,7 @@ fn enqueue_with_config(config: &UserConfig, changes: &[PathChange], simultaneous
 }
 
 /// Apply and remove the oldest queued batch in one transaction, returning false when the queue is empty.
-fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<bool> {
+fn drain_next_batch(updater: &IndexUpdater, removal_probe: &mut RemovalProbe, drain: &mut DrainReport) -> Result<bool> {
     let database = updater.database();
     let session = database
         .begin_write_session()
@@ -230,7 +232,7 @@ fn drain_next_batch(updater: &IndexUpdater, drain: &mut DrainReport) -> Result<b
     let report = if batch.simultaneous {
         updater.apply_simultaneous_file_moves_in_session(&session, &changes)
     } else {
-        updater.apply_in_session_reporting_directories(&session, &changes, &mut directory_changes)
+        updater.apply_in_session_reporting_directories(&session, &changes, removal_probe, &mut directory_changes)
     };
     session.delete_pending_batch(batch_id)?;
     session
@@ -538,6 +540,33 @@ mod test_index_queue {
                 PathChange::moved_directory(index.path("old"), index.path("new")),
                 PathChange::removed_directory(index.path("gone")),
             ]
+        );
+    }
+
+    #[test]
+    fn a_queued_removal_of_a_path_that_exists_again_changes_nothing() {
+        let index = QueueIndex::new();
+        index.index(&["video.mp4", "show"]);
+        enqueue(
+            &index.database(),
+            &[
+                PathChange::removed_file(index.path("video.mp4")),
+                PathChange::removed_directory(index.path("show")),
+            ],
+            false,
+        )
+        .unwrap();
+        fs::write(index.path("video.mp4"), "converted").unwrap();
+        fs::create_dir(index.path("show")).unwrap();
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(drain.batches, 1);
+        assert_eq!(index.indexed_names(), vec!["show", "video.mp4"]);
+        assert_eq!(
+            drain.directory_changes,
+            Vec::new(),
+            "cached paths of the directory stay"
         );
     }
 

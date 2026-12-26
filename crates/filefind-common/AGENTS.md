@@ -39,6 +39,7 @@ The other filefind crates have their own `AGENTS.md`:
   and additions other tools report as `PathChange` with aliased-root resolution
 - `index_updates/root_resolver.rs` - Mapping changed paths to the stored roots,
   touching only the drives the change is on
+- `index_updates/removal_probe.rs` - Checking on disk whether a removed path exists again
 - `index_queue.rs` - The pending change queue that tools fill and the daemon and the CLI drain
 - `index_read.rs` - `read_default_index_files`,
   which reads the indexed files below chosen roots for tools that skip their own directory walk
@@ -207,6 +208,10 @@ A move or a removal only changes entries that are already indexed.
 when the roots and the exclude rules of the daemon include its path.
 On an NTFS volume the entry also takes its file reference from disk, and is not added when the file is gone.
 A move out of the configured `paths` removes the entries, and a change the daemon already applied changes nothing.
+A removal looks its indexed path up on disk and is skipped when a file or directory of the same kind exists there again,
+since the daemon may have indexed the new one already.
+A path that cannot be checked is removed, and a volume that does not answer is asked only once per drain.
+The old children of a directory that was created again stay until the next scan.
 
 ## Reading files from the index
 

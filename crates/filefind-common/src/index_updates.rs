@@ -7,7 +7,9 @@
 //! A move or a removal only changes entries that are already indexed.
 //! A created file adds an entry when the roots and exclude rules of the daemon include its path.
 //! Every change is idempotent, so a change the daemon already applied is reported as not indexed.
+//! A removal of a path that exists on disk again also changes nothing, since the daemon may have indexed the new file.
 
+mod removal_probe;
 mod root_resolver;
 
 use std::collections::HashSet;
@@ -24,6 +26,7 @@ use crate::database::{Database, DatabaseWriteSession};
 use crate::scope::{IndexScope, path_to_utf8};
 use crate::types::FileEntry;
 
+pub(crate) use removal_probe::RemovalProbe;
 use root_resolver::RootResolver;
 
 /// Applies completed file system changes to the filefind index database.
@@ -85,6 +88,8 @@ enum ChangeOutcome {
     Added,
     /// The path is not indexed, or its entry is up to date, so nothing changed.
     NotIndexed,
+    /// The removed path exists on disk again, so its entries stay.
+    ExistsAgain,
 }
 
 impl IndexUpdater {
@@ -171,7 +176,7 @@ impl IndexUpdater {
     /// Apply `changes` in order inside an existing [`DatabaseWriteSession`].
     #[must_use]
     pub(crate) fn apply_in_session(&self, session: &DatabaseWriteSession, changes: &[PathChange]) -> IndexUpdateReport {
-        self.apply_in_session_reporting_directories(session, changes, &mut Vec::new())
+        self.apply_in_session_reporting_directories(session, changes, &mut RemovalProbe::default(), &mut Vec::new())
     }
 
     /// Apply `changes` in order inside an existing [`DatabaseWriteSession`],
@@ -179,24 +184,31 @@ impl IndexUpdater {
     ///
     /// A change that moved or removed an indexed directory is appended with the paths the index stores,
     /// which can differ from the reported paths in letter case, trailing separators, and aliased roots.
-    /// Any other change reported as a directory change is appended as it was reported.
+    /// Any other change reported as a directory change is appended as it was reported,
+    /// except the removal of a directory that exists again.
+    /// `removal_probe` finds those, and is shared by the batches of one drain.
     #[must_use]
     pub(crate) fn apply_in_session_reporting_directories(
         &self,
         session: &DatabaseWriteSession,
         changes: &[PathChange],
+        removal_probe: &mut RemovalProbe,
         directory_changes: &mut Vec<PathChange>,
     ) -> IndexUpdateReport {
         let mut report = IndexUpdateReport::default();
         let resolver = self.root_resolver(session);
         for change in changes {
-            let stored_directory_change = match self.apply_change(session, change, &resolver) {
+            let stored_directory_change = match self.apply_change(session, change, &resolver, removal_probe) {
                 Ok(applied) => {
                     match applied.outcome {
                         ChangeOutcome::Moved => report.moved += 1,
                         ChangeOutcome::Removed => report.removed += 1,
                         ChangeOutcome::Added => report.added += 1,
                         ChangeOutcome::NotIndexed => report.not_indexed += 1,
+                        ChangeOutcome::ExistsAgain => {
+                            report.not_indexed += 1;
+                            continue;
+                        }
                     }
                     applied.stored_directory_change
                 }
@@ -377,6 +389,7 @@ impl IndexUpdater {
         session: &DatabaseWriteSession,
         change: &PathChange,
         resolver: &RootResolver,
+        removal_probe: &mut RemovalProbe,
     ) -> Result<AppliedChange> {
         match change {
             PathChange::Moved { from, to, is_directory } => self.apply_move(
@@ -386,9 +399,13 @@ impl IndexUpdater {
                 *is_directory,
                 resolver,
             ),
-            PathChange::Removed { path, is_directory } => {
-                Self::apply_removal(session, &absolute_path_string(path)?, *is_directory, resolver)
-            }
+            PathChange::Removed { path, is_directory } => Self::apply_removal(
+                session,
+                &absolute_path_string(path)?,
+                *is_directory,
+                resolver,
+                removal_probe,
+            ),
             PathChange::Created {
                 path,
                 is_directory,
@@ -539,15 +556,22 @@ impl IndexUpdater {
         self.scope.is_included(path, Some(&volume.mount_point))
     }
 
-    /// Remove the indexed entry at `path`, and everything under it for a directory.
+    /// Remove the indexed entry at `path`, and everything under it for a directory, unless the path exists again.
+    ///
+    /// The old children of a directory that exists again stay until the next scan.
     fn apply_removal(
         session: &DatabaseWriteSession,
         path: &str,
         is_directory: bool,
         resolver: &RootResolver,
+        removal_probe: &mut RemovalProbe,
     ) -> Result<AppliedChange> {
         if let Some(matched) = Self::find_indexed_entry(session, path, resolver)? {
-            if is_directory || matched.entry.is_directory {
+            let is_directory = is_directory || matched.entry.is_directory;
+            if removal_probe.exists_again(matched.entry.volume_id, Path::new(path), is_directory) {
+                return Ok(ChangeOutcome::ExistsAgain.into());
+            }
+            if is_directory {
                 if session.delete_files_under_path(&matched.stored_path)? > 0 {
                     return Ok(AppliedChange::removed_directory(matched.stored_path));
                 }
@@ -557,11 +581,15 @@ impl IndexUpdater {
             return Ok(ChangeOutcome::NotIndexed.into());
         }
 
-        if is_directory
-            && let Some(resolved_path) = Self::find_indexed_subtree(session, path, resolver)?
-            && session.delete_files_under_path(&resolved_path)? > 0
-        {
-            return Ok(AppliedChange::removed_directory(resolved_path));
+        if is_directory && let Some(resolved_path) = Self::find_indexed_subtree(session, path, resolver)? {
+            if let Some(volume) = session.volume_for_path(&resolved_path)
+                && removal_probe.exists_again(volume.volume_id, Path::new(path), is_directory)
+            {
+                return Ok(ChangeOutcome::ExistsAgain.into());
+            }
+            if session.delete_files_under_path(&resolved_path)? > 0 {
+                return Ok(AppliedChange::removed_directory(resolved_path));
+            }
         }
 
         Ok(ChangeOutcome::NotIndexed.into())
@@ -1221,8 +1249,6 @@ mod test_index_updater {
     fn a_directory_removed_after_a_differently_spelled_move_takes_the_moved_file() {
         let index = TestIndex::new();
         index.index(&["indexed/show/", "indexed/show/x.txt"]);
-        fs::create_dir_all(index.path("indexed/show")).unwrap();
-        fs::write(index.path("indexed/show/y.txt"), "moved").unwrap();
 
         let report = index.updater().apply(&[
             PathChange::moved_file(index.path("INDEXED/SHOW/X.TXT"), index.path("INDEXED/SHOW/y.txt")),
@@ -1474,6 +1500,76 @@ mod test_index_updater {
 
         assert_eq!(report.removed, 2);
         assert_eq!(index.indexed(), vec!["indexed/kept.txt"]);
+    }
+
+    #[test]
+    fn a_removed_path_that_exists_again_keeps_its_entries() {
+        let index = TestIndex::new();
+        index.index(&["indexed/video.mp4", "indexed/show/", "indexed/show/one.mkv"]);
+        fs::write(index.path("indexed/video.mp4"), "converted").unwrap();
+        fs::create_dir(index.path("indexed/show")).unwrap();
+        fs::write(index.path("indexed/show/one.mkv"), "new").unwrap();
+
+        let report = index.updater().apply(&[
+            PathChange::removed_file(index.path("indexed/video.mp4")),
+            PathChange::removed_directory(index.path("indexed/show")),
+        ]);
+
+        assert_eq!((report.removed, report.not_indexed), (0, 2), "{report:?}");
+        assert_eq!(
+            index.indexed(),
+            vec!["indexed/show", "indexed/show/one.mkv", "indexed/video.mp4"]
+        );
+    }
+
+    #[test]
+    fn a_removed_path_that_exists_as_another_kind_leaves_the_index() {
+        let index = TestIndex::new();
+        index.index(&["indexed/name", "indexed/dir/", "indexed/dir/a.txt"]);
+        fs::create_dir(index.path("indexed/name")).unwrap();
+        fs::write(index.path("indexed/dir"), "a file").unwrap();
+
+        let report = index.updater().apply(&[
+            PathChange::removed_file(index.path("indexed/name")),
+            PathChange::removed_directory(index.path("indexed/dir")),
+        ]);
+
+        assert_eq!(report.removed, 2);
+        assert_eq!(index.indexed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_moved_over_a_removed_path_takes_its_place() {
+        let index = TestIndex::new();
+        index.index(&["indexed/video.mp4", "indexed/video.tmp"]);
+        fs::write(index.path("indexed/video.mp4"), "converted").unwrap();
+
+        let report = index.updater().apply(&[
+            PathChange::removed_file(index.path("indexed/video.mp4")),
+            PathChange::moved_file(index.path("indexed/video.tmp"), index.path("indexed/video.mp4")),
+        ]);
+
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(index.indexed(), vec!["indexed/video.mp4"]);
+    }
+
+    #[test]
+    fn a_source_directory_created_again_after_a_move_keeps_its_entry() {
+        let index = TestIndex::new();
+        index.index(&["indexed/from/", "indexed/from/a.txt", "indexed/from/b.txt"]);
+        fs::create_dir(index.path("indexed/from")).unwrap();
+
+        let report = index.updater().apply(&[
+            PathChange::moved_file(index.path("indexed/from/a.txt"), index.path("indexed/to/a.txt")),
+            PathChange::moved_file(index.path("indexed/from/b.txt"), index.path("indexed/to/b.txt")),
+            PathChange::removed_directory(index.path("indexed/from")),
+        ]);
+
+        assert_eq!((report.moved, report.removed), (2, 0), "{report:?}");
+        assert_eq!(
+            index.indexed(),
+            vec!["indexed/from", "indexed/to/a.txt", "indexed/to/b.txt"]
+        );
     }
 
     #[test]
