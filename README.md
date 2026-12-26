@@ -437,6 +437,11 @@ Transfers can be paused, stopped, reordered, and tried again, and a row opens in
 The queue is stored, so transfers that were interrupted continue at the next start.
 See [`crates/filemove-gui`](./crates/filemove-gui) for its keys.
 
+### Filemove in Explorer
+
+`filemove register` lets filemove perform what you paste or drop in Explorer, and `filemove unregister` turns it off.
+[docs/filemove-explorer.md](./docs/filemove-explorer.md) describes the setup, the key that bypasses it, and its limits.
+
 ## Flipdate
 
 Rename files and directories to use `yyyy.mm.dd` date format for files,
