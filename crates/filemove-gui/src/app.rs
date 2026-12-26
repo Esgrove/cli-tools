@@ -4,15 +4,19 @@ use std::time::Instant;
 
 use anyhow::Result;
 use cli_tools_filemove::{JobCommand, JobId, JobQueue};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyWindowHandle, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
+use crate::control_ids::SETTINGS;
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
 use crate::overall::OverallProgress;
 use crate::session::{QueueUpdate, Session, watch};
+use crate::settings_window;
 use crate::taskbar::TaskbarButton;
 use crate::theme::{color, follow_system, palette};
 
@@ -29,6 +33,8 @@ pub struct AppView {
     pub(crate) file_table: Option<FileTable>,
     /// Whether the answer to a question counts for all files of its job.
     pub(crate) apply_to_all: bool,
+    /// The settings window, which may be closed by now.
+    pub(crate) settings_window: Option<AnyWindowHandle>,
     /// The taskbar button of the window.
     taskbar: TaskbarButton,
     /// Why the latest command was refused.
@@ -59,6 +65,7 @@ impl AppView {
             rows: Vec::new(),
             file_table: None,
             apply_to_all: false,
+            settings_window: None,
             taskbar: TaskbarButton::new(window),
             error: None,
             updated: Instant::now(),
@@ -90,6 +97,29 @@ impl AppView {
         cx.notify();
     }
 
+    /// Open the settings, or bring their window to the front.
+    pub(crate) fn open_settings(&self, cx: &mut Context<Self>) {
+        let shown = self
+            .settings_window
+            .map(|window| window.update(cx, |_, window, _| window.activate_window()));
+        if matches!(shown, Some(Ok(()))) {
+            return;
+        }
+        let opening = settings_window::open(self.session.settings.clone(), cx);
+        cx.spawn(async move |view, cx| {
+            let opened = opening.await;
+            // The view is gone only when the app ends.
+            let _ = view.update(cx, |view, cx| {
+                match opened {
+                    Ok(window) => view.settings_window = Some(window),
+                    Err(error) => view.error = Some(format!("The settings cannot be opened: {error:#}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Take over the state of the queue.
     fn update(&mut self, update: QueueUpdate, cx: &mut Context<Self>) {
         if update.time < self.updated {
@@ -109,6 +139,35 @@ impl AppView {
         if self.taskbar.show(progress) {
             window.set_window_title(&progress.title());
         }
+    }
+
+    /// The line at the bottom with the latest problem and the settings.
+    fn render_bar(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .pb_1()
+            .text_sm()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .text_color(color(palette(cx).danger))
+                    .children(self.error.clone()),
+            )
+            .child(
+                Button::new(SETTINGS)
+                    .icon(IconName::Settings)
+                    .tooltip("Settings")
+                    .accessibility_label("Settings")
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|view, _, _, cx| view.open_settings(cx))),
+            )
     }
 
     /// Bring the open file list up to date, and close it when its job is gone.
@@ -174,40 +233,20 @@ impl Render for AppView {
             .size_full()
             .bg(color(palette.background))
             .text_color(color(palette.foreground));
-        if self.rows.is_empty() {
-            return content
-                .flex()
-                .items_center()
+        let list = div().id("job-list").flex_1().min_h_0().flex();
+        let list = if self.rows.is_empty() {
+            list.items_center()
                 .justify_center()
                 .text_color(color(palette.muted_foreground))
                 .child("No transfers")
-                .into_any_element();
-        }
-        content
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("job-list")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .overflow_y_scroll()
-                    .children(self.rows.iter().map(|row| self.render_row(row, cx))),
-            )
-            .children(self.error.clone().map(|error| {
-                div()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(color(palette.danger))
-                    .child(error)
-            }))
-            .into_any_element()
+        } else {
+            list.flex_col()
+                .gap_1()
+                .p_2()
+                .overflow_y_scroll()
+                .children(self.rows.iter().map(|row| self.render_row(row, cx)))
+        };
+        content.flex().flex_col().child(list).child(self.render_bar(cx))
     }
 }
 

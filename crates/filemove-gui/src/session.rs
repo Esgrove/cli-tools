@@ -4,19 +4,29 @@
 //! A thread per kind of message waits for it and sends to a channel that the foreground executor drains,
 //! so the UI thread never waits.
 
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use async_channel::{Receiver, Sender};
+#[cfg(test)]
+use cli_tools_common::PhysicalDrive;
+use cli_tools_common::config_path;
 use cli_tools_filemove::config::FilemoveConfig;
+use cli_tools_filemove::drives::connected_drives;
 use cli_tools_filemove::host::queue_path;
 use cli_tools_filemove::index_sync::DEFAULT_INTERVAL;
+#[cfg(test)]
+use cli_tools_filemove::{DriveConfig, DriveInfo};
 use cli_tools_filemove::{
     IndexSync, JobLocks, JobQueue, JobState, JobStatus, Journal, QueueClient, QueueHost, QueueServer, QueueSetup,
     StopMode,
 };
+
+use crate::settings_store::SettingsStore;
 
 /// Shortest time between two updates, which limits how often the window is drawn for the progress of the jobs.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
@@ -31,6 +41,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(5);
 pub struct Session {
     /// The queue.
     pub queue: JobQueue,
+    /// The settings of the queue.
+    pub settings: SettingsStore,
     /// Receives a message when another process asks for the window.
     pub show_requests: Receiver<()>,
     /// Takes the requests of other processes.
@@ -68,6 +80,7 @@ impl Session {
             let _ = sender.try_send(());
         });
         Ok(Self {
+            settings: SettingsStore::new(queue.clone(), config_path(), connected_drives),
             queue,
             show_requests,
             _server: Some(server),
@@ -76,9 +89,10 @@ impl Session {
 
     /// A session for a test, which no other process can reach.
     #[cfg(test)]
-    pub fn for_test(queue: JobQueue) -> Self {
+    pub fn for_test(queue: JobQueue, config_path: PathBuf) -> Self {
         let (_, show_requests) = async_channel::bounded(1);
         Self {
+            settings: SettingsStore::new(queue.clone(), Some(config_path), one_drive),
             queue,
             show_requests,
             _server: None,
@@ -110,6 +124,17 @@ pub fn stop(queue: &JobQueue) {
         tracing::error!("The transfers did not stop in {} s", STOP_LIMIT.as_secs());
     }
     queue.close();
+}
+
+/// The drives of a test, which does not depend on the machine.
+#[cfg(test)]
+fn one_drive(config: &DriveConfig) -> Vec<DriveInfo> {
+    vec![config.classify(PhysicalDrive {
+        names: vec!["T:".to_string()],
+        ids: Vec::new(),
+        is_nvme: None,
+        has_seek_penalty: Some(false),
+    })]
 }
 
 /// Send the jobs after every change, and at a steady pace while one runs.

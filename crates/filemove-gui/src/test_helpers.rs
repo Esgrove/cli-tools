@@ -19,17 +19,21 @@ use cli_tools_filemove::{
     IndexSync, JobId, JobLocks, JobQueue, JobState, JobStatus, Operation, QueueSetup, SystemBackend, TransferBackend,
     TransferJob,
 };
-use gpui_kit::test::TestAppContextExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window, WindowOptions,
 };
 
 use crate::app::AppView;
+use crate::control_ids::SETTINGS;
 use crate::session::Session;
 use crate::theme;
 
 /// Longest wait for something that the engine does.
 const WAIT_LIMIT: Duration = Duration::from_secs(20);
+
+/// Name of the config file that the settings are saved to.
+pub const CONFIG_FILE: &str = "cli-tools.toml";
 
 /// The main window with its queue and files.
 pub struct Fixture {
@@ -82,7 +86,8 @@ impl Fixture {
         .unwrap();
         // The queue works on real threads, which the test clock does not know.
         cx.executor().allow_parking();
-        let session = Session::for_test(queue.clone());
+        let tree = TempTree::new();
+        let session = Session::for_test(queue.clone(), tree.join(CONFIG_FILE));
         let opened = Rc::new(RefCell::new(None));
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -97,7 +102,7 @@ impl Fixture {
         cx.run_until_parked();
         let (window, view) = opened.take().unwrap().unwrap();
         Self {
-            tree: TempTree::new(),
+            tree,
             queue,
             window,
             view,
@@ -138,6 +143,15 @@ impl Fixture {
         VisualTestContext::from_window(self.window, cx)
             .window_title()
             .unwrap_or_default()
+    }
+
+    /// Open the settings and return their window.
+    pub async fn open_settings(&self, cx: &mut TestAppContext) -> AnyWindowHandle {
+        self.drive(cx, |window, cx| window.click(SETTINGS, cx));
+        let view = self.view.clone();
+        self.wait_for(cx, move |_, cx| view.read(cx).settings_window.is_some())
+            .await;
+        cx.update(|cx| self.view.read(cx).settings_window).unwrap()
     }
 
     /// Wait until the window shows something.

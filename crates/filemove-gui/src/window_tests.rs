@@ -5,15 +5,20 @@
     reason = "the test contexts of GPUI stay on their foreground thread"
 )]
 
-use cli_tools_filemove::{JobId, JobState, VerifyMode, WaitReason};
+use std::num::NonZeroUsize;
+
+use cli_tools_common::load_user_config_section_at;
+use cli_tools_filemove::config::{CONFIG_SECTION, FilemoveConfig};
+use cli_tools_filemove::{DriveType, JobId, JobState, VerifyMode, WaitReason};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{TestAppContext, Window};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext, Window, px, size};
 
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, FILES, HANDLE, JOB_ROW, ONLY_PROBLEMS, PAUSE, REMOVE, REMOVE_FILE,
-    RESUME, RETRY, STOP, UNATTENDED, VERIFY, file_cell, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, DRIVE_TYPE, FILES, HANDLE, JOB_ROW, MAX_JOBS, NEVER_ASK,
+    ONLY_PROBLEMS, PAUSE, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY,
+    file_cell, limit_control, of_job,
 };
-use crate::test_helpers::Fixture;
+use crate::test_helpers::{CONFIG_FILE, Fixture};
 
 #[gpui_kit::test]
 async fn a_submitted_job_shows_its_row_and_its_progress(cx: &mut TestAppContext) {
@@ -262,4 +267,53 @@ async fn the_title_shows_the_progress_of_the_running_jobs(cx: &mut TestAppContex
     gate.open();
     fixture.wait_for_state(cx, id, JobState::Finished).await;
     assert_eq!(fixture.title(cx), "Filemove");
+}
+
+#[gpui_kit::test]
+async fn settings_count_at_once_and_are_saved(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let settings = fixture.open_settings(cx).await;
+    cx.update_window(settings, |_, window, cx| {
+        // Everything is in view.
+        window.resize(size(px(600.0), px(1200.0)));
+        window.render_frame(cx);
+        window.click(NEVER_ASK, cx);
+        window.click((ElementId::from(MAX_JOBS), "more"), cx);
+        window.click((limit_control(DriveType::Hdd, 2), "less"), cx);
+        window.click(VERIFICATION, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(settings, |_, window, cx| {
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        // "Automatic" comes first and "SSD" third.
+        window.click((DRIVE_TYPE, 0_usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(settings, |_, window, cx| {
+        for key in ["down", "down", "down", "enter"] {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    let config = fixture.queue.config();
+    assert!(config.unattended);
+    assert_eq!(config.verify, VerifyMode::Size);
+    assert_eq!(config.max_jobs, NonZeroUsize::new(5));
+    assert_eq!(config.drives, [("T:".to_string(), DriveType::Ssd)].into());
+    assert_eq!(config.drive_config().limits(DriveType::Hdd).threads.get(), 3);
+
+    let path = fixture.tree.join(CONFIG_FILE);
+    fixture
+        .wait_for(cx, move |_, _| {
+            load_user_config_section_at::<FilemoveConfig>(&path, CONFIG_SECTION).is_ok_and(|saved| saved == *config)
+        })
+        .await;
+    // A second click shows the same window.
+    let windows = cx.update(|cx| cx.windows().len());
+    fixture.drive(cx, |window, cx| window.click(SETTINGS, cx));
+    assert_eq!(cx.update(|cx| cx.windows().len()), windows);
 }

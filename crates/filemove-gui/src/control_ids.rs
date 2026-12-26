@@ -2,7 +2,7 @@
 //!
 //! The controls of a row are told apart by the number of their job, see [`of_job`].
 
-use cli_tools_filemove::JobId;
+use cli_tools_filemove::{DriveType, JobId};
 use gpui_kit::ElementId;
 
 /// The row of a job.
@@ -59,6 +59,30 @@ pub const ONLY_PROBLEMS: &str = "files-only-problems";
 /// Leaves a file out of a job, followed by its row.
 pub const REMOVE_FILE: &str = "file-remove";
 
+/// Opens the settings.
+pub const SETTINGS: &str = "settings";
+
+/// How new transfers are verified.
+pub const VERIFICATION: &str = "settings-verification";
+
+/// What new transfers do with existing files.
+pub const EXISTING_FILES: &str = "settings-existing-files";
+
+/// Whether new transfers never ask.
+pub const NEVER_ASK: &str = "settings-never-ask";
+
+/// Whether new transfers copy alternate data streams.
+pub const STREAMS: &str = "settings-streams";
+
+/// How many jobs run at once.
+pub const MAX_JOBS: &str = "settings-max-jobs";
+
+/// The type of the drives that nothing is known about.
+pub const DEFAULT_DRIVE_TYPE: &str = "settings-default-drive-type";
+
+/// The type of a drive, followed by its place.
+pub const DRIVE_TYPE: &str = "settings-drive-type";
+
 /// The id of a control in the row of a job.
 #[must_use]
 pub fn of_job(control: &'static str, id: JobId) -> ElementId {
@@ -69,4 +93,10 @@ pub fn of_job(control: &'static str, id: JobId) -> ElementId {
 #[must_use]
 pub fn file_cell(row: usize, column: usize) -> ElementId {
     ElementId::from((ElementId::from(("file-cell", row)), column.to_string()))
+}
+
+/// The id of a limit of a drive type, by its place among the limits.
+#[must_use]
+pub fn limit_control(drive_type: DriveType, place: usize) -> ElementId {
+    ElementId::from((ElementId::from(("settings-limit", place)), drive_type.to_string()))
 }

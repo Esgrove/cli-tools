@@ -19,13 +19,19 @@ mod job_order;
 mod job_row;
 mod overall;
 mod session;
+mod settings_store;
+mod settings_window;
 mod speed_graph;
 mod taskbar;
 #[cfg(test)]
 mod test_helpers;
 mod theme;
+mod window_state;
 #[cfg(test)]
 mod window_tests;
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, Parser, Subcommand};
@@ -38,6 +44,7 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app::{APP_TITLE, AppView, StartError};
 use crate::session::{Session, claim_queue};
+use crate::window_state::WindowState;
 
 /// Size of the window when nothing was saved.
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (900.0, 560.0);
@@ -115,14 +122,35 @@ fn open_main_window(session: Session, cx: &mut App) {
         std::future::ready(())
     })
     .detach();
-    open_window(cx, |window, cx| cx.new(|cx| AppView::new(session, window, cx)));
+    let state = Rc::new(Cell::new(None));
+    let last_state = Rc::clone(&state);
+    cx.on_app_quit(move |_| {
+        if let Some(Err(error)) = last_state.get().map(|state: WindowState| state.save()) {
+            tracing::warn!("Failed to save the place of the window: {error:#}");
+        }
+        std::future::ready(())
+    })
+    .detach();
+    open_window(cx, |window, cx| {
+        cx.new(|cx| {
+            cx.observe_window_bounds(window, move |_, window, _| {
+                state.set(Some(window.window_bounds().into()));
+            })
+            .detach();
+            AppView::new(session, window, cx)
+        })
+    });
 }
 
-/// Open the only window with this content. The app ends with it.
+/// Open the main window with this content. The app ends with it.
 fn open_window<V: Render>(cx: &mut App, build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static) {
     let default_size = size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, default_size, cx))),
+        window_bounds: Some(
+            WindowState::load()
+                .and_then(|state| state.visible_bounds(cx))
+                .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, default_size, cx))),
+        ),
         window_min_size: Some(size(px(MINIMUM_WINDOW_SIZE.0), px(MINIMUM_WINDOW_SIZE.1))),
         titlebar: Some(TitlebarOptions {
             title: Some(APP_TITLE.into()),
@@ -131,16 +159,19 @@ fn open_window<V: Render>(cx: &mut App, build: impl FnOnce(&mut Window, &mut App
         ..Default::default()
     };
     let opening = gpui_kit::open_window(options, cx, build);
-    cx.spawn(async move |cx| {
-        if let Err(error) = opening.await {
+    cx.spawn(async move |cx| match opening.await {
+        Ok((window, _)) => cx.update(|cx| {
+            let main_window = window.window_id();
+            cx.on_window_closed(move |cx, closed| {
+                if closed == main_window {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }),
+        Err(error) => {
             tracing::error!("Failed to open the window: {error:#}");
             cx.update(|cx| cx.quit());
-        }
-    })
-    .detach();
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            cx.quit();
         }
     })
     .detach();
