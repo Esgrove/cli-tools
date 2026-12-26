@@ -1085,6 +1085,10 @@ fn build_command(directory: &Path, program: &str, args: &[&str]) -> Command {
     if program == "git" {
         // Recognize Git's ordinary nonrepository diagnostic independently of the user's locale.
         command.env("LC_ALL", "C");
+        // A status call refreshes the index under its lock by default,
+        // which can fail the commit of another project in the same repository.
+        // The setting only drops such optional locks, so a commit still takes the ones it needs.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
     }
     if program == "cargo" && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
         command.env("CARGO_TERM_COLOR", "always");
@@ -1194,6 +1198,17 @@ mod test_streaming_output {
     fn passes_the_last_state_of_a_redrawn_line() {
         let (lines, _) = collect("Building 1/3\rBuilding 2/3\rBuilding 3/3\r\nDone");
         assert_eq!(lines, ["Building 3/3", "Done"]);
+    }
+
+    #[test]
+    fn git_commands_skip_the_locks_they_do_not_need() {
+        let has_setting = |program: &str, arguments: &[&str]| {
+            build_command(Path::new("."), program, arguments)
+                .get_envs()
+                .any(|(name, value)| name == "GIT_OPTIONAL_LOCKS" && value == Some("0".as_ref()))
+        };
+        assert!(has_setting("git", &["status", "--porcelain"]));
+        assert!(!has_setting("cargo", &["update"]));
     }
 
     #[test]
