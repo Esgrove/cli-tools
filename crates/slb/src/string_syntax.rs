@@ -28,6 +28,7 @@ const BASE_STRING_SYNTAX: StringSyntax = StringSyntax {
     backslash_escapes: true,
     single_quote_escapes: true,
     escaped_single_quote_prefixes: &[],
+    backslash_escapes_in_code: false,
     doubled_quote_escape: false,
     multiline_strings: false,
     marker_needs_leading_space: false,
@@ -88,6 +89,8 @@ pub struct StringSyntax {
     /// such as the shell `$'...'` and the SQL `E'...'`.
     /// A letter prefix only counts at the start of a word.
     pub(super) escaped_single_quote_prefixes: &'static [char],
+    /// Whether backslash makes the next character ordinary text outside strings.
+    pub(super) backslash_escapes_in_code: bool,
     /// Whether a doubled quote escapes itself inside a string.
     pub(super) doubled_quote_escape: bool,
     /// Whether plain double quoted strings may span lines.
@@ -107,7 +110,7 @@ pub struct StringSyntax {
     /// The trigger bytes as a precomputed set, see [`StringSyntax::trigger_bytes`].
     pub(super) trigger_set: ByteSet,
     /// Bytes that can change the state of the scanner in code,
-    /// which are the trigger bytes and the `r` that starts a Rust raw string.
+    /// which are the trigger bytes, the letter that starts a raw string, and a backslash that escapes in code.
     pub(super) normal_set: ByteSet,
     /// Bytes that can close, or for nesting languages open, a block comment.
     pub(super) block_comment_set: Option<ByteSet>,
@@ -122,6 +125,8 @@ impl StringSyntax {
             b'r'
         } else if self.cpp_raw_strings {
             b'R'
+        } else if self.backslash_escapes_in_code {
+            b'\\'
         } else {
             b'/'
         };
@@ -255,6 +260,7 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
         FileKind::Shell => StringSyntax {
             single_quote_escapes: false,
             escaped_single_quote_prefixes: &['$'],
+            backslash_escapes_in_code: true,
             // A backtick command substitution may hold a hash, so it is read as an opaque span.
             backtick: Backtick::RawString,
             multiline_strings: true,
@@ -303,6 +309,7 @@ pub(super) const fn string_syntax(kind: FileKind) -> Option<StringSyntax> {
             ..hash
         },
         FileKind::Dockerfile => StringSyntax {
+            backslash_escapes_in_code: true,
             multiline_strings: true,
             heredoc: true,
             supports_trailing_comments: false,

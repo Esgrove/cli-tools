@@ -1383,6 +1383,19 @@ mod test_trailing_other_languages {
     }
 
     #[test]
+    fn an_escaped_shell_character_is_not_a_marker_or_a_quote() {
+        assert_eq!(
+            replacement(r"echo \# it\'s # c", FileKind::Shell),
+            Some(pair("# c", r"echo \# it\'s"))
+        );
+        assert_eq!(replacement(r"echo a\ #b", FileKind::Shell), None);
+        assert_eq!(
+            replacement(r"echo \\ # c", FileKind::Shell),
+            Some(pair("# c", r"echo \\"))
+        );
+    }
+
+    #[test]
     fn toml_literal_string_keeps_backslash_and_hash() {
         let (replacements, violations) = fix(&["p = 'C:\\#x' # c"], FileKind::Toml);
         assert_eq!(replacements, vec![Some(pair("# c", "p = 'C:\\#x'"))]);

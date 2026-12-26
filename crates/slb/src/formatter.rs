@@ -1555,6 +1555,22 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn an_escaped_shell_quote_does_not_open_a_string() {
+        for code in [
+            r"echo it\'s ready",
+            r"echo 'it'\''s'",
+            r#"echo \"quoted"#,
+            r"echo \# it\'s",
+            r"echo a\ # it\'s",
+            r"echo \\",
+        ] {
+            let text = format!("{code}\necho 'first line\n# {LONG_LINE}\n# {LONG_LINE}\n'\n");
+            assert_unchanged(&text, FileKind::Shell);
+            assert_unchanged(&format!("RUN {text}"), FileKind::Dockerfile);
+        }
+    }
+
+    #[test]
     fn a_bash_ansi_c_quoted_string_may_span_lines() {
         let text = format!("z=$'first line \\'\n# {LONG_LINE}\n'\n");
         assert_unchanged(&text, FileKind::Shell);

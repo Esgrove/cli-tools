@@ -451,6 +451,15 @@ fn scan_normal(
         return NormalStep::Continue(ScanState::Normal);
     };
 
+    if character == '\\' && syntax.backslash_escapes_in_code {
+        let is_escaped_space = char_at(chars, index + 1).is_some_and(char::is_whitespace);
+        cursor.index += 2;
+        // An escaped space is part of a word, so a marker after it does not start a comment.
+        if is_escaped_space && rest_starts_with(chars, cursor.index, syntax.line_marker) {
+            cursor.index += syntax.line_marker.chars().count();
+        }
+        return NormalStep::Continue(ScanState::Normal);
+    }
     if let Some((open, _)) = syntax.block_comment
         && rest_starts_with(chars, index, open)
     {
