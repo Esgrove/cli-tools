@@ -1,12 +1,13 @@
-//! Progress bars and messages of a running job.
+//! Progress bars and messages of a running job, and handing its changes to the filefind index.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use cli_tools_common::{format_size, print_warning};
+use cli_tools_filemove::index_sync::DEFAULT_INTERVAL;
 use cli_tools_filemove::observer::FileNumber;
-use cli_tools_filemove::{FileOutcome, FileResult, Operation, TransferEvent, TransferObserver};
+use cli_tools_filemove::{FileOutcome, FileResult, IndexSync, Operation, TransferEvent, TransferObserver};
 use colored::Colorize;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
@@ -28,6 +29,8 @@ pub struct Reporter {
     job_bar: ProgressBar,
     /// The large files that are being copied.
     files: Mutex<HashMap<FileNumber, FileBar>>,
+    /// Passes changes to the filefind index while the job runs.
+    index: IndexSync,
 }
 
 /// A file in flight.
@@ -48,12 +51,22 @@ impl Reporter {
         let job_bar = bars.add(ProgressBar::new(0));
         job_bar.set_style(style.unwrap_or_else(|_| ProgressStyle::default_bar()));
         job_bar.enable_steady_tick(TICK_INTERVAL);
+        let printer = bars.clone();
+        let index = IndexSync::new(DEFAULT_INTERVAL, move |changes| {
+            let warnings = filefind_common::enqueue_default(changes);
+            printer.suspend(|| {
+                for warning in &warnings {
+                    print_warning!("{warning}");
+                }
+            });
+        });
         Self {
             operation,
             verbose,
             bars,
             job_bar,
             files: Mutex::default(),
+            index,
         }
     }
 
@@ -62,7 +75,7 @@ impl Reporter {
         self.bars.clone()
     }
 
-    /// Remove the bars.
+    /// Remove the bars and hand over the last changes.
     pub fn finish(self) {
         self.job_bar.finish_and_clear();
     }
@@ -170,7 +183,7 @@ impl TransferObserver for Reporter {
             TransferEvent::DirectoryMoved { source, target } => self.bars.suspend(|| {
                 println!("{} {} -> {}", "Moved".green(), source.display(), target.display());
             }),
-            TransferEvent::Changed(_) => {}
+            TransferEvent::Changed(change) => self.index.push(change.clone()),
             TransferEvent::Warning(message) => self.bars.suspend(|| print_warning!("{message}")),
         }
     }

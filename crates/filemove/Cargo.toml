@@ -27,6 +27,7 @@ cli = [
     "dep:cli-tools-version",
     "dep:colored",
     "dep:ctrlc",
+    "dep:filefind-common",
     "dep:indicatif",
 ]
 
@@ -45,11 +46,13 @@ clap_complete = { workspace = true, optional = true }
 cli-tools-version = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 ctrlc = { workspace = true, optional = true }
+filefind-common = { workspace = true, optional = true }
 indicatif = { workspace = true, optional = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
+filefind-common = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 

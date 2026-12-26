@@ -7,6 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 use cli_tools_common::test_support::TempTree;
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use filefind_common::test_support::IndexFixture;
 
 /// A tree with files to transfer, and a home for the state of the tool.
 struct Sandbox {
@@ -226,4 +227,38 @@ fn drives_shows_the_configured_type() {
     assert!(line_of(r"\\missing-server\share").contains("ssd"), "{output}");
     let drive = line_of("C:");
     assert!(drive.contains("hdd") && drive.contains("configured"), "{output}");
+}
+
+#[test]
+fn the_index_follows_moved_files_and_directories() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.path("");
+    let entries = [
+        "from",
+        "from/show",
+        "from/show/season",
+        "from/show/season/one.mkv",
+        "from/show/season/two.mkv",
+        "from/show/info.txt",
+        "from/clip.mkv",
+    ]
+    .map(|name| sandbox.path(name));
+    let index = IndexFixture::create(&sandbox.tree.join("home/filefind.redb"), &root, &entries);
+
+    let output = sandbox
+        .command(&["move", "from/show", "from/clip.mkv", "to"])
+        .envs(index.environment())
+        .output()
+        .unwrap();
+    output_text(&output, true);
+
+    assert_eq!(index.pending_change_count(), 2);
+    let paths = index.indexed_paths();
+    for path in ["to/show", "to/show/season/one.mkv", "to/show/info.txt", "to/clip.mkv"] {
+        assert!(
+            paths.iter().any(|indexed| indexed == path),
+            "{path} is not in {paths:?}"
+        );
+    }
+    assert!(!paths.iter().any(|path| path.starts_with("from/show")), "{paths:?}");
 }

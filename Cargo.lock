@@ -789,6 +789,7 @@ dependencies = [
  "colored",
  "criterion",
  "ctrlc",
+ "filefind-common",
  "indicatif",
  "postcard",
  "proptest",
