@@ -14,10 +14,15 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 #[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::path::{Component, Path};
+
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 use crate::into_nfc;
 use crate::paths::trash_or_delete_file;
@@ -59,6 +64,10 @@ pub use staged_copy::{
     CopyOptions, CopyOutcome, STAGED_COPY_EXTENSION, StagedCopy, copy_file_with_progress, remove_copied_source,
     stage_file_copy,
 };
+
+/// Length from which Windows needs the verbatim form of a path, with room for a short name in a directory.
+#[cfg(windows)]
+const LONGEST_PLAIN_PATH: usize = 247;
 
 /// Planned destination paths for one batch of renames or moves.
 ///
@@ -145,8 +154,9 @@ impl TargetReservations {
 /// - When the target is a different existing entry, the `policy` decides.
 ///   An existing directory is never replaced.
 ///
-/// The existence check and the rename are separate system calls,
-/// so a file created at the target in between can still be replaced.
+/// On Windows a file that appears at the target after that check is not replaced either,
+/// unless the policy is [`OverwritePolicy::Overwrite`].
+/// Other platforms check and rename with separate system calls, so such a file can be replaced there.
 ///
 /// # Errors
 /// Returns an error if `source` does not exist or a rename fails,
@@ -201,8 +211,17 @@ pub fn safe_rename(source: &Path, target: &Path, policy: OverwritePolicy) -> io:
         }
     }
 
-    fs::rename(source, target)?;
-    Ok(RenameOutcome::Renamed)
+    if policy == OverwritePolicy::Overwrite {
+        fs::rename(source, target)?;
+        return Ok(RenameOutcome::Renamed);
+    }
+    match rename_without_replacing(source, target) {
+        Ok(()) => Ok(RenameOutcome::Renamed),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && policy == OverwritePolicy::Skip => {
+            Ok(RenameOutcome::SkippedExisting)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Move a file to `destination`, falling back to verified copy-and-remove only on `CrossesDevices`.
@@ -483,6 +502,36 @@ fn publish_copy(
             Ok(MoveResult::CopiedAndRemoved)
         }
     }
+}
+
+/// Rename `source` to `target`, and fail with `AlreadyExists` when something is there.
+#[cfg(windows)]
+fn rename_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
+    let wide = |path: &Path| -> Vec<u16> {
+        // Longer paths only work in their verbatim form.
+        let is_long = path.as_os_str().len() >= LONGEST_PLAIN_PATH;
+        let path = if is_long {
+            crate::paths::with_verbatim_prefix(path)
+        } else {
+            path.to_path_buf()
+        };
+        path.as_os_str().encode_wide().chain([0]).collect()
+    };
+    let (source, target) = (wide(source), wide(target));
+    // Without flags the call neither replaces a file nor copies to another volume.
+    #[expect(unsafe_code, reason = "the standard library always replaces the target")]
+    // SAFETY: Both strings end with a zero and live through the call.
+    let is_renamed = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) };
+    if is_renamed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Rename `source` to `target`, which the caller has checked to be free.
+#[cfg(not(windows))]
+fn rename_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(source, target)
 }
 
 /// Return whether an existing non-directory `target` must be staged aside before `fs::rename(source, target)`.
@@ -2511,5 +2560,53 @@ mod test_fat_volume {
 
         assert!(paths_refer_to_same_entry(&file.path, &other_spelling));
         assert!(paths_refer_to_same_file(&file.path, &other_spelling));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod test_rename_without_replacing {
+    use super::*;
+    use crate::test_support::TempTree;
+
+    #[test]
+    fn an_existing_target_is_kept() {
+        let tree = TempTree::new();
+        let source = tree.file_with("one.txt", "one");
+        let target = tree.file_with("two.txt", "two");
+        let directory = tree.dir("directory");
+        for existing in [&target, &directory] {
+            let error = rename_without_replacing(&source, existing).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read_to_string(source).unwrap(), "one");
+        assert_eq!(fs::read_to_string(target).unwrap(), "two");
+        assert!(directory.is_dir());
+    }
+
+    #[test]
+    fn long_paths_read_only_files_and_directories_are_renamed() {
+        let tree = TempTree::new();
+        let deep = tree.path().join("deep directory name/".repeat(20));
+        fs::create_dir_all(&deep).unwrap();
+        let source = tree.file_with("one.txt", "one");
+        let mut permissions = fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source, permissions.clone()).unwrap();
+        let target = deep.join("Two \u{e4}.txt");
+        rename_without_replacing(&source, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "one");
+        #[expect(clippy::permissions_set_readonly_false, reason = "the tree is deleted afterwards")]
+        permissions.set_readonly(false);
+        fs::set_permissions(&target, permissions).unwrap();
+
+        rename_without_replacing(&tree.path().join("deep directory name"), &tree.join("moved")).unwrap();
+        assert!(tree.exists("moved") && !tree.exists("deep directory name"));
+    }
+
+    #[test]
+    fn a_missing_source_is_not_found() {
+        let tree = TempTree::new();
+        let error = rename_without_replacing(&tree.join("missing"), &tree.join("target")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }
