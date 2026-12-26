@@ -196,6 +196,9 @@ replace = [
 # Number of jobs that run at once across all drives
 # max_jobs = 4
 
+# What the close button of the window does: "minimize" or "quit"
+# close_button = "minimize"
+
 # Drive types by letter or share, for drives that are not detected right: "nvme", "ssd", or "hdd"
 # [filemove.drives]
 # "C:" = "nvme"

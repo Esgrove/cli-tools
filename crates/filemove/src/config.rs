@@ -41,10 +41,23 @@ pub struct FilemoveConfig {
     pub default_drive_type: DriveType,
     /// Number of jobs that run at once across all drives.
     pub max_jobs: Option<NonZeroUsize>,
+    /// What the close button of the window does.
+    pub close_button: CloseButton,
     /// Type of each listed drive, by its letter or share.
     pub drives: BTreeMap<String, DriveType>,
     /// Limits that differ from the defaults of a type.
     pub drive_types: BTreeMap<DriveType, LimitOverrides>,
+}
+
+/// What the close button of the window does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseButton {
+    /// Minimize the window, so the transfers go on.
+    #[default]
+    Minimize,
+    /// Quit the app, after asking when files are transferred.
+    Quit,
 }
 
 impl FilemoveConfig {

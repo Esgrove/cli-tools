@@ -45,7 +45,7 @@ pub use options::{ConflictPolicy, TransferOptions, VerifyMode};
 pub use pipeline::{FileRecorder, JobEnvironment, JobSummary, RunSettings, run_job};
 pub use planner::{PlanItem, PlannedDirectory, PlannedFile, Planner, is_rename_only};
 pub use protocol::{QueueRequest, QueueResponse};
-pub use queue::{JobCommand, JobFile, JobFileState, JobQueue, JobStatus, QueueSetup};
+pub use queue::{FilesInFlight, JobCommand, JobFile, JobFileState, JobQueue, JobStatus, QueueSetup};
 pub use retry::RetryPolicy;
 pub use scheduler::{QueueMove, Scheduler, WaitReason};
 pub use transfer::{JobLocks, SystemBackend, TransferBackend};

@@ -89,6 +89,15 @@ pub struct JobStatus {
     pub message: Option<String>,
 }
 
+/// The files that are being transferred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilesInFlight {
+    /// Number of files.
+    pub files: usize,
+    /// Bytes of them that are still to be copied.
+    pub bytes: u64,
+}
+
 /// One file of a job that was started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobFile {
@@ -567,6 +576,27 @@ impl JobQueue {
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.shared.lock().running > 0
+    }
+
+    /// The files that are being transferred, which a drain finishes.
+    #[must_use]
+    pub fn in_flight(&self) -> FilesInFlight {
+        let state = self.shared.lock();
+        let mut in_flight = FilesInFlight::default();
+        for job in state.jobs.iter().filter(|job| job.is_active) {
+            let list = job.files.lock();
+            let sizes = |is_wanted: fn(&JobFileState) -> bool| -> u64 {
+                let files = list.files.iter().filter(|file| is_wanted(&file.state));
+                files.map(|file| file.size).sum()
+            };
+            let is_moving = |state: &JobFileState| !matches!(state, JobFileState::Done(_) | JobFileState::Stopped);
+            let done = sizes(|state| matches!(state, JobFileState::Done(_)));
+            // The count covers the finished files whole, so the rest of it belongs to the files in flight.
+            let copied = job.progress.snapshot().bytes_done.saturating_sub(done);
+            in_flight.files += list.files.iter().filter(|file| is_moving(&file.state)).count();
+            in_flight.bytes += sizes(is_moving).saturating_sub(copied);
+        }
+        in_flight
     }
 
     /// Start no more files. The jobs that are not complete stay in the journal and continue in the next process.
@@ -1476,6 +1506,20 @@ mod test_job_queue {
         setup.gate.open();
         setup.wait_for_state(first, JobState::Finished);
         setup.wait_for_state(second, JobState::Finished);
+    }
+
+    #[test]
+    fn files_in_flight_are_counted() {
+        let setup = Setup::new();
+        assert_eq!(setup.queue.in_flight(), FilesInFlight::default());
+        let id = setup.submit("a");
+        setup.wait_for_copy(id);
+        // Every file of the fixture has two bytes, and one thread copies them.
+        assert_eq!(setup.queue.in_flight(), FilesInFlight { files: 1, bytes: 2 });
+        setup.gate.open();
+        setup.wait_for_state(id, JobState::Finished);
+        assert!(setup.queue.wait_until_idle(WAIT));
+        assert_eq!(setup.queue.in_flight(), FilesInFlight::default());
     }
 
     #[test]
