@@ -72,7 +72,9 @@ pub struct DaemonConfig {
     pub paths: Vec<String>,
 
     /// Directories to exclude from indexing.
-    #[serde(default)]
+    ///
+    /// A config without this key gets the default list, and an empty list excludes nothing.
+    #[serde(default = "default_exclude")]
     pub exclude: Vec<String>,
 
     /// File patterns to exclude (glob syntax).
@@ -316,11 +318,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             paths: Vec::new(),
-            exclude: vec![
-                "C:\\Windows".to_string(),
-                "C:\\$Recycle.Bin".to_string(),
-                "C:\\System Volume Information".to_string(),
-            ],
+            exclude: default_exclude(),
             exclude_patterns: Vec::new(),
             scan_interval_seconds: default_scan_interval_seconds(),
             log_level: LogLevel::default(),
@@ -507,6 +505,13 @@ impl From<LogLevel> for LevelFilter {
 /// Default rescan interval in seconds for non-NTFS volumes.
 const fn default_scan_interval_seconds() -> u64 {
     3600
+}
+
+/// Default directories to exclude from indexing.
+fn default_exclude() -> Vec<String> {
+    ["C:\\Windows", "C:\\$Recycle.Bin", "C:\\System Volume Information"]
+        .map(String::from)
+        .to_vec()
 }
 
 /// Default output format for search results.
@@ -757,8 +762,21 @@ max_results = 200
 
         // Default values
         assert_eq!(config.daemon.scan_interval_seconds, 3600);
+        assert_eq!(config.daemon.exclude, DaemonConfig::default().exclude);
         assert_eq!(config.cli.format, OutputFormat::Grouped);
         assert!(config.cli.color);
+    }
+
+    #[test]
+    fn empty_sections_equal_the_defaults() {
+        let config: UserConfig = toml::from_str("[daemon]\n[cli]\n[web]\n").expect("parse config");
+        assert_eq!(format!("{config:?}"), format!("{:?}", UserConfig::default()));
+    }
+
+    #[test]
+    fn an_empty_exclude_list_turns_the_default_excludes_off() {
+        let config: UserConfig = toml::from_str("[daemon]\nexclude = []\n").expect("parse config");
+        assert_eq!(config.daemon.exclude, Vec::<String>::new());
     }
 
     #[test]

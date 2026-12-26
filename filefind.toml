@@ -32,6 +32,7 @@
 # but not "D:\Videos\EpicTrailer.mp4". Use "*text*" to match any substring.
 # Recycle bins and system folders are always excluded on every drive and share:
 # "$Recycle.Bin", "RECYCLER", "System Volume Information", "#recycle", and "@Recycle".
+# Without this option "C:\Windows" is excluded, and an empty list excludes nothing more.
 exclude = [
     "C:\\Windows",
     "C:\\ProgramData\\Microsoft",

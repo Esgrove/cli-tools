@@ -146,7 +146,7 @@ Remember to update the example config file when adding new config options.
 ### Daemon options
 
 - `paths` - Drives, directories, or network paths to index
-- `exclude` - Directories to exclude from indexing
+- `exclude` - Directories to exclude from indexing, `C:\Windows` and the system folders of `C:` when the key is missing
 - `exclude_patterns` - Glob patterns for files to exclude
 - `scan_interval_seconds` - Rescan interval for non-NTFS drives in seconds
 - `log_level` - Log level: error, warn, info, debug, trace
