@@ -6,13 +6,16 @@
 //! [`run_job`] does all of it on worker threads and reports to a [`TransferObserver`].
 //! [`DriveMap`] finds the drives of a job, and the [`Scheduler`] decides from them which job may start.
 //! The [`Journal`] stores the queue, so jobs continue after a crash.
-//! A [`JobQueue`] owns all of these for a program that runs many jobs.
+//! A [`JobQueue`] owns all of these for a program that runs many jobs,
+//! a [`QueueHost`] takes requests of other processes for it, and a [`QueueClient`] sends them.
 //! Nothing here reads command line arguments or prints.
 
+pub mod client;
 pub mod config;
 pub mod conflict;
 pub mod control;
 pub mod drives;
+pub mod host;
 pub mod index_sync;
 pub mod job;
 pub mod journal;
@@ -28,9 +31,11 @@ pub mod scheduler;
 mod test_helpers;
 pub mod transfer;
 
+pub use client::QueueClient;
 pub use conflict::{Conflict, ConflictAnswer, ConflictFile, ConflictResolver, SkipConflicts};
 pub use control::{JobControl, StopMode};
 pub use drives::{DriveConfig, DriveInfo, DriveMap, DriveType, JobDrives, TypeOrigin};
+pub use host::{QueueHost, QueueServer};
 pub use index_sync::IndexSync;
 pub use job::{FileOutcome, FileResult, JobId, JobSource, JobState, Operation, TransferJob};
 pub use journal::{Journal, JournaledJob};

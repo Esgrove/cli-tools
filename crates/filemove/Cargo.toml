@@ -34,7 +34,7 @@ cli = [
 [dependencies]
 anyhow = { workspace = true }
 blake3 = { workspace = true }
-cli-tools-common = { workspace = true, features = ["config", "transfer"] }
+cli-tools-common = { workspace = true, features = ["config", "ipc", "transfer"] }
 cli-tools-db = { workspace = true }
 postcard = { workspace = true }
 redb = { workspace = true }

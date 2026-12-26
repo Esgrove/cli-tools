@@ -411,6 +411,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `journal.rs` - The queue and the file results in `cli-tools.redb`, so jobs continue after a crash
     - `protocol.rs` - The requests that other processes send to the queue, and its answers
     - `queue.rs` - The `JobQueue` of one process, with its commands and the threads that run the jobs
+    - `host.rs` - The pipe server that takes requests of other processes for the queue
+    - `client.rs` - Sending jobs and commands to the process that owns the queue
     - `index_sync.rs` - Collecting index changes in batches while a job runs
 - `crates/slb/` → `slb` - Check and format prose with semantic line breaks. The library modules:
     - `options.rs` - Rule set and the options controlling checking and formatting
