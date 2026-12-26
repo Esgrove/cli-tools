@@ -11,6 +11,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing
 - `job_list.rs` - Drawing the rows of the job list
 - `job_controls.rs` - The buttons and the options of a job
+- `job_order.rs` - Moving waiting jobs by dragging, by the menu of a row, and by its keys
 - `speed_graph.rs` - The speed history and the progress line that are painted behind a row
 - `control_ids.rs` - The ids of the controls, shared by the views and the tests
 - `test_helpers.rs` - `Fixture`, a window with a real queue on temporary files

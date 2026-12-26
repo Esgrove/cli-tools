@@ -8,6 +8,12 @@ use gpui_kit::ElementId;
 /// The row of a job.
 pub const JOB_ROW: &str = "job-row";
 
+/// The handle that a waiting job is dragged by.
+pub const HANDLE: &str = "job-handle";
+
+/// Opens the menu of a job.
+pub const MENU: &str = "job-menu";
+
 /// Holds a job still.
 pub const PAUSE: &str = "job-pause";
 

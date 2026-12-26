@@ -155,6 +155,17 @@ impl JobRow {
         matches!(self.status.state, JobState::Waiting | JobState::Running)
     }
 
+    /// Whether the job can change its place, which a running job keeps.
+    #[must_use]
+    pub const fn can_move(&self) -> bool {
+        match self.status.state {
+            JobState::Waiting => true,
+            // A job that was paused while it ran keeps its place, and its files tell it from one that never started.
+            JobState::Paused => self.status.progress.files_total == 0,
+            _ => false,
+        }
+    }
+
     /// Whether the job can go on.
     #[must_use]
     pub const fn can_resume(&self) -> bool {

@@ -6,6 +6,7 @@
 )]
 
 use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,13 +44,34 @@ pub struct Fixture {
 impl Fixture {
     /// Open the window for an empty queue without a journal.
     pub fn new(cx: &TestAppContext) -> Self {
-        Self::with_backend(Arc::new(SystemBackend::default()), cx)
+        Self::with_queue(FilemoveConfig::default(), Arc::new(SystemBackend::default()), cx)
     }
 
-    /// Open the window for a queue that transfers files with `backend`.
-    pub fn with_backend(backend: Arc<dyn TransferBackend>, cx: &TestAppContext) -> Self {
+    /// Open the window for a queue whose copies wait until the gate opens.
+    pub fn with_gate(cx: &TestAppContext) -> (Self, Arc<Gate>) {
+        Self::behind_gate(FilemoveConfig::default(), cx)
+    }
+
+    /// Open the window for a queue with a gate that runs one job at a time.
+    pub fn with_one_job_at_a_time(cx: &TestAppContext) -> (Self, Arc<Gate>) {
+        let config = FilemoveConfig {
+            max_jobs: NonZeroUsize::new(1),
+            ..FilemoveConfig::default()
+        };
+        Self::behind_gate(config, cx)
+    }
+
+    /// Open the window for a queue with these settings and a gate.
+    fn behind_gate(config: FilemoveConfig, cx: &TestAppContext) -> (Self, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        let backend = Arc::new(HookedBackend::behind_gate(&gate));
+        (Self::with_queue(config, backend, cx), gate)
+    }
+
+    /// Open the window for a queue with these settings that transfers files with `backend`.
+    fn with_queue(config: FilemoveConfig, backend: Arc<dyn TransferBackend>, cx: &TestAppContext) -> Self {
         let queue = JobQueue::new(QueueSetup {
-            config: FilemoveConfig::default(),
+            config,
             backend,
             locks: JobLocks::new(None),
             journal: None,
@@ -78,15 +100,6 @@ impl Fixture {
             window,
             view,
         }
-    }
-
-    /// Open the window for a queue whose copies wait until the gate opens.
-    pub fn with_gate(cx: &TestAppContext) -> (Self, Arc<Gate>) {
-        let gate = Arc::new(Gate::default());
-        (
-            Self::with_backend(Arc::new(HookedBackend::behind_gate(&gate)), cx),
-            gate,
-        )
     }
 
     /// The job as the queue reports it.

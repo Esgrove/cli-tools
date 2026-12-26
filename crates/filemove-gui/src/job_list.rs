@@ -1,15 +1,17 @@
 //! Drawing the rows of the job list.
 
 use cli_tools_filemove::{JobState, Operation};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
+    App, AppContext as _, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
 use crate::app::AppView;
-use crate::control_ids::{JOB_ROW, of_job};
+use crate::control_ids::{HANDLE, JOB_ROW, of_job};
+use crate::job_order::{DraggedJob, RowMenu, fill_row_menu};
 use crate::job_row::JobRow;
 use crate::speed_graph::speed_graph;
 use crate::theme::{color, palette};
@@ -24,10 +26,17 @@ impl AppView {
     /// One job with its paths, its state, and its numbers.
     pub(crate) fn render_row(row: &JobRow, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let hovered = theme.colors.list_hover;
+        let id = row.id();
+        let (entries, view) = (RowMenu::from(row), cx.weak_entity());
         div()
-            .id(of_job(JOB_ROW, row.id()))
+            .id(of_job(JOB_ROW, id))
             .role(Role::ListItem)
             .aria_label(row_label(row))
+            .tab_index(0)
+            .on_key_down(cx.listener(move |view, event, _, cx| view.on_row_key(id, event, cx)))
+            .drag_over::<DraggedJob>(move |style, _, _, _| style.bg(hovered))
+            .on_drop(cx.listener(move |view, dragged: &DraggedJob, _, cx| view.drop_job(dragged.id, id, cx)))
             .test_support()
             .relative()
             .flex_none()
@@ -49,23 +58,34 @@ impl AppView {
                     .child(render_numbers(row, cx))
                     .child(Self::render_controls(row, cx)),
             )
+            .context_menu(move |menu, _, _| fill_row_menu(menu, entries, &view))
     }
 }
 
-/// The number of the job below the icon of its operation.
-fn render_number(row: &JobRow, cx: &App) -> Div {
+/// The number of the job below the icon of its operation. A waiting job is dragged by it.
+fn render_number(row: &JobRow, cx: &App) -> impl IntoElement + use<> {
     let icon = match row.status.operation {
         Operation::Copy => IconName::Copy,
         Operation::Move => IconName::ArrowRight,
     };
-    div()
+    let number = div()
+        .id(of_job(HANDLE, row.id()))
+        .test_support()
         .flex()
         .flex_col()
         .flex_none()
         .items_center()
         .gap_1()
         .w(JOB_NUMBER_WIDTH)
-        .text_color(cx.theme().muted_foreground)
+        .text_color(cx.theme().muted_foreground);
+    let number = if row.can_move() {
+        number
+            .cursor_grab()
+            .on_drag(DraggedJob::new(row), |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+    } else {
+        number
+    };
+    number
         .child(Icon::new(icon).small())
         .child(div().text_xs().child(row.id().to_string()))
 }

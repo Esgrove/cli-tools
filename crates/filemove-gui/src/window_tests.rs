@@ -5,11 +5,11 @@
     reason = "the test contexts of GPUI stay on their foreground thread"
 )]
 
-use cli_tools_filemove::{JobState, VerifyMode};
+use cli_tools_filemove::{JobId, JobState, VerifyMode, WaitReason};
 use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt as _;
 
-use crate::control_ids::{JOB_ROW, PAUSE, REMOVE, RESUME, STOP, UNATTENDED, VERIFY, of_job};
+use crate::control_ids::{HANDLE, JOB_ROW, PAUSE, REMOVE, RESUME, STOP, UNATTENDED, VERIFY, of_job};
 use crate::test_helpers::Fixture;
 
 #[gpui_kit::test]
@@ -78,4 +78,79 @@ async fn the_options_of_a_running_job_can_be_changed(cx: &mut TestAppContext) {
     assert_eq!(fixture.job(id).options.verify, VerifyMode::Hash);
     gate.open();
     fixture.wait_for_state(cx, id, JobState::Finished).await;
+}
+
+/// Start a job, and queue three more behind it.
+async fn queue_of_four(fixture: &Fixture, cx: &mut TestAppContext) -> [JobId; 4] {
+    let first = fixture.copy(&["one.txt"]);
+    fixture.wait_for_state(cx, first, JobState::Running).await;
+    let jobs = [
+        first,
+        fixture.copy(&["two.txt"]),
+        fixture.copy(&["three.txt"]),
+        fixture.copy(&["four.txt"]),
+    ];
+    let queue = fixture.queue.clone();
+    let is_settled = move || {
+        queue
+            .jobs()
+            .iter()
+            .skip(1)
+            .all(|job| job.wait.is_some_and(|wait| wait != WaitReason::Drives))
+    };
+    fixture.wait_for(cx, move |_, _| is_settled()).await;
+    fixture.wait_for_state(cx, jobs[3], JobState::Waiting).await;
+    jobs
+}
+
+/// The numbers of the jobs from the first to the last.
+fn order(fixture: &Fixture) -> Vec<u64> {
+    fixture.queue.jobs().iter().map(|job| job.id.0).collect()
+}
+
+#[gpui_kit::test]
+async fn waiting_jobs_are_dragged_into_another_order(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
+    let [first, second, third, fourth] = queue_of_four(&fixture, cx).await;
+    let drag = |cx: &mut TestAppContext, from, onto| {
+        fixture.drive(cx, |window, cx| {
+            window.drag_to(of_job(HANDLE, from), of_job(JOB_ROW, onto), cx);
+        });
+    };
+    drag(cx, fourth, second);
+    assert_eq!(order(&fixture), [1, 4, 2, 3]);
+    drag(cx, fourth, third);
+    assert_eq!(order(&fixture), [1, 2, 3, 4]);
+    // The running job keeps its place, and nothing goes before it.
+    drag(cx, first, third);
+    drag(cx, second, first);
+    assert_eq!(order(&fixture), [1, 2, 3, 4]);
+
+    drag(cx, third, second);
+    gate.open();
+    for id in [first, second, third, fourth] {
+        fixture.wait_for_state(cx, id, JobState::Finished).await;
+    }
+}
+
+#[gpui_kit::test]
+async fn waiting_jobs_are_moved_and_started_with_the_keyboard(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
+    let [_, second, _, fourth] = queue_of_four(&fixture, cx).await;
+    let press = |cx: &mut TestAppContext, id, key: &str| {
+        fixture.drive(cx, |window, cx| {
+            window.click(of_job(JOB_ROW, id), cx);
+            window.press(key, cx);
+        });
+    };
+    press(cx, second, "alt-down");
+    assert_eq!(order(&fixture), [1, 3, 2, 4]);
+    press(cx, fourth, "alt-home");
+    assert_eq!(order(&fixture), [1, 4, 3, 2]);
+    press(cx, second, "alt-up");
+    assert_eq!(order(&fixture), [1, 4, 2, 3]);
+    press(cx, second, "alt-enter");
+    fixture.wait_for_state(cx, second, JobState::Running).await;
+    gate.open();
+    fixture.wait_for_state(cx, fourth, JobState::Finished).await;
 }

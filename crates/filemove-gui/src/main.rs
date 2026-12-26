@@ -13,6 +13,7 @@ mod app;
 mod control_ids;
 mod job_controls;
 mod job_list;
+mod job_order;
 mod job_row;
 mod session;
 mod speed_graph;

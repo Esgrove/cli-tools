@@ -3,12 +3,14 @@
 use cli_tools_filemove::{JobCommand, JobId, TransferOptions, VerifyMode};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{Context, Div, ParentElement as _, Styled as _, div};
+use gpui_kit::{Anchor, Context, Div, ParentElement as _, Styled as _, div};
 
 use crate::app::AppView;
-use crate::control_ids::{PAUSE, REMOVE, RESUME, RETRY, STOP, UNATTENDED, VERIFY, of_job};
+use crate::control_ids::{MENU, PAUSE, REMOVE, RESUME, RETRY, STOP, UNATTENDED, VERIFY, of_job};
+use crate::job_order::{RowMenu, fill_row_menu};
 use crate::job_row::JobRow;
 
 impl AppView {
@@ -29,6 +31,7 @@ impl AppView {
     /// The buttons that fit the state of the job.
     fn render_buttons(row: &JobRow, cx: &Context<Self>) -> Div {
         let id = row.id();
+        let (entries, view) = (RowMenu::from(row), cx.weak_entity());
         let command = |control, icon, tooltip, command: JobCommand| {
             icon_button(control, id, icon, tooltip)
                 .on_click(cx.listener(move |view, _, _, cx| view.run_command(id, command.clone(), cx)))
@@ -53,6 +56,10 @@ impl AppView {
             } else {
                 command(STOP, IconName::Square, "Stop", JobCommand::Cancel)
             })
+            .child(
+                icon_button(MENU, id, IconName::EllipsisVertical, "More")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| fill_row_menu(menu, entries, &view)),
+            )
     }
 
     /// The options that can be changed while the job waits or runs.
