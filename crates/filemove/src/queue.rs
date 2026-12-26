@@ -34,6 +34,7 @@ use crate::journal::{Journal, JournaledJob, remove_stale_copies};
 use crate::observer::{FileNumber, JobProgress, JobSnapshot, TransferEvent, TransferObserver};
 use crate::options::{ConflictPolicy, TransferOptions};
 use crate::pipeline::{FileRecorder, JobEnvironment, JobSummary, run_job};
+use crate::planner::{PlanItem, PlannedFile, Planner};
 use crate::scheduler::{QueueMove, Scheduler, WaitReason};
 use crate::transfer::{JobLocks, TransferBackend};
 
@@ -243,6 +244,8 @@ pub enum JobCommand {
     Reorder(QueueMove),
     /// Change its options, for the files that start next.
     SetOptions(TransferOptions),
+    /// Leave this source file out of a job that has not started.
+    Exclude(PathBuf),
     /// Answer its question about this source.
     Answer(PathBuf, ConflictAnswer),
 }
@@ -405,6 +408,14 @@ impl JobQueue {
                 self.shared.write_journal(move |journal| journal.set_job(id, &changed));
                 Ok(())
             }
+            JobCommand::Exclude(source) => {
+                let job = state.job(id)?;
+                anyhow::ensure!(!job.is_active && !job.state.is_final(), "Job {id} has started");
+                Arc::make_mut(&mut job.job).excluded.insert(source);
+                let changed = Arc::clone(&job.job);
+                self.shared.write_journal(move |journal| journal.set_job(id, &changed));
+                Ok(())
+            }
             JobCommand::Answer(source, answer) => {
                 let job = state.job(id)?;
                 let is_asked = job
@@ -450,6 +461,42 @@ impl JobQueue {
         let list = files.lock();
         let end = range.end.min(list.files.len());
         Ok(list.files.get(range.start.min(end)..end).unwrap_or_default().to_vec())
+    }
+
+    /// The files of a job that failed or were skipped, in the order they started.
+    ///
+    /// # Errors
+    /// Returns an error if there is no such job.
+    pub fn problem_files(&self, id: JobId) -> Result<Vec<JobFile>> {
+        let files = self.files_of(id)?;
+        let list = files.lock();
+        let problems = list.files.iter().filter(|file| {
+            matches!(
+                file.state,
+                JobFileState::Done(FileOutcome::Failed(_) | FileOutcome::Skipped(_))
+            )
+        });
+        Ok(problems.cloned().collect())
+    }
+
+    /// The files that a job transfers when it starts.
+    ///
+    /// This walks its sources, which can take long, so it does not belong on a thread that must not wait.
+    ///
+    /// # Errors
+    /// Returns an error if there is no such job.
+    pub fn planned_files(&self, id: JobId) -> Result<Vec<PlannedFile>> {
+        let job = Arc::clone(&self.shared.lock().job(id)?.job);
+        let mut planner = Planner::new(&job);
+        let mut files = Vec::new();
+        while let Some(item) = planner.next() {
+            match item {
+                PlanItem::File(file) => files.push(file),
+                PlanItem::RenameDirectory(directory) => planner.expand(directory),
+                PlanItem::CreateDirectory(_) | PlanItem::Unplanned(_) => {}
+            }
+        }
+        Ok(files)
     }
 
     /// A number that grows whenever the file list of a job changes.
@@ -1324,6 +1371,34 @@ mod test_job_queue {
         assert_eq!(setup.copied().len(), 3);
         setup.queue.command(id, JobCommand::Pause).unwrap_err();
         setup.queue.command(id, JobCommand::Resume).unwrap_err();
+    }
+
+    #[test]
+    fn a_file_is_left_out_of_a_waiting_job() {
+        let setup = Setup::new();
+        let first = setup.submit("a");
+        setup.wait_for_copy(first);
+        let second = setup.submit("b");
+        let left_out = setup.tree.join("b/2.txt");
+        let planned = |id| -> Vec<PathBuf> {
+            let files = setup.queue.planned_files(id).unwrap();
+            files.into_iter().map(|file| file.source).collect()
+        };
+        assert_eq!(planned(second).len(), 3);
+        setup
+            .queue
+            .command(second, JobCommand::Exclude(left_out.clone()))
+            .unwrap();
+        assert_eq!(
+            planned(second),
+            [setup.tree.join("b/1.txt"), setup.tree.join("b/3.txt")]
+        );
+        setup.queue.command(first, JobCommand::Exclude(left_out)).unwrap_err();
+        setup.gate.open();
+        setup.wait_for_state(second, JobState::Finished);
+        assert!(!setup.tree.exists("to/b/2.txt"));
+        assert_eq!(setup.queue.file_count(second).unwrap(), 2);
+        assert_eq!(setup.queue.problem_files(second).unwrap(), []);
     }
 
     #[test]

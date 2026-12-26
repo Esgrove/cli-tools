@@ -178,6 +178,7 @@ mod test_protocol {
             QueueRequest::Subscribe,
             QueueRequest::ShowWindow,
             QueueRequest::Command(JobId(1), JobCommand::Pause),
+            QueueRequest::Command(JobId(1), JobCommand::Exclude(PathBuf::from("a"))),
             QueueRequest::Command(JobId(1), JobCommand::Reorder(QueueMove::After(JobId(2)))),
             QueueRequest::Command(JobId(1), JobCommand::Answer(PathBuf::from("a"), answer)),
         ] {
