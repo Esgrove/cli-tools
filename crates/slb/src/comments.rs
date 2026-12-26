@@ -1371,6 +1371,18 @@ mod test_trailing_other_languages {
     }
 
     #[test]
+    fn an_apostrophe_in_a_plain_yaml_value_leaves_the_trailing_comment() {
+        assert_eq!(
+            replacement("title: Don't panic # c", FileKind::Yaml),
+            Some(pair("# c", "title: Don't panic"))
+        );
+        assert_eq!(
+            replacement("items: ['a # not', 'b # not'] # c", FileKind::Yaml),
+            Some(pair("# c", "items: ['a # not', 'b # not']"))
+        );
+    }
+
+    #[test]
     fn toml_literal_string_keeps_backslash_and_hash() {
         let (replacements, violations) = fix(&["p = 'C:\\#x' # c"], FileKind::Toml);
         assert_eq!(replacements, vec![Some(pair("# c", "p = 'C:\\#x'"))]);

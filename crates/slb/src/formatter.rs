@@ -1567,6 +1567,55 @@ mod test_string_literals_stay_verbatim {
     }
 
     #[test]
+    fn an_apostrophe_in_a_plain_yaml_value_does_not_open_a_string() {
+        for value in [
+            "Don't panic",
+            "see [the 'guide",
+            "rock, paper, 'n scissors",
+            "rock - 'n roll",
+            "5 \" wide",
+            "a !b 'n c",
+        ] {
+            let text = format!("title: {value}\nbody: |\n  It's a summary\n  # {LONG_LINE}\n  # {LONG_LINE}\n");
+            assert_unchanged(&text, FileKind::Yaml);
+
+            let comment = format!("title: {value}\n# {LONG_LINE}\nname: other\n");
+            let result = format(&comment, FileKind::Yaml, &narrow());
+            assert!(
+                result.fixed_text.is_some(),
+                "{value}: the real comment should be reflowed"
+            );
+        }
+        let text = "title: Don't panic\nbody: |\n  It's a summary\n  # Changes in the build that the\n  # pipeline produced today\n";
+        assert_unchanged(text, FileKind::Yaml);
+    }
+
+    #[test]
+    fn a_quoted_yaml_scalar_may_span_lines_wherever_a_scalar_starts() {
+        for start in [
+            "",
+            "key: ",
+            "- ",
+            "- - ",
+            "? ",
+            "--- ",
+            "- key: ",
+            "key: [",
+            "key: [a, ",
+            "key: {a: ",
+            "key: !!str ",
+            "key: &anchor ",
+            "key: !tag &anchor ",
+            "{\"key\":",
+        ] {
+            for quote in ['\'', '"'] {
+                let text = format!("{start}{quote}first line\n\n  # {LONG_LINE}\n  end{quote}\n");
+                assert_unchanged(&text, FileKind::Yaml);
+            }
+        }
+    }
+
+    #[test]
     fn every_ruby_percent_literal_is_a_string() {
         for (open, close) in [
             ("SQL = %Q{", "}"),

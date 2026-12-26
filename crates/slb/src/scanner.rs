@@ -23,7 +23,7 @@ use self::line_chars::{char_at, quote_run_len};
 use self::literals::{
     continue_csharp_raw_string, continue_ruby_percent, continue_template, continue_verbatim_string,
     is_raw_string_start, opens_escaped_single_quote, scan_escaped_single_quote, scan_quote, scan_slash,
-    try_open_special_string,
+    try_open_special_string, yaml_quote_opens_scalar,
 };
 pub use super::literal_syntax::Heredoc;
 use super::string_syntax::StringSyntax;
@@ -470,6 +470,10 @@ fn scan_normal(
     }
     if let Some(state) = try_open_special_string(chars, cursor, syntax, character) {
         return NormalStep::Continue(state);
+    }
+    if syntax.block_scalars && matches!(character, '"' | '\'') && !yaml_quote_opens_scalar(line, byte, character) {
+        cursor.index += 1;
+        return NormalStep::Continue(ScanState::Normal);
     }
     if character == '\'' && opens_escaped_single_quote(chars, index, syntax) {
         return scan_escaped_single_quote(chars, cursor);

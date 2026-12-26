@@ -246,6 +246,18 @@ pub(super) fn scan_quote(chars: LineChars<'_>, cursor: &mut Cursor, syntax: &Str
     }
 }
 
+/// Whether the YAML quote at byte offset `byte` opens a quoted scalar.
+///
+/// A quote inside a plain value, such as the apostrophe in `title: Don't panic`, is ordinary text.
+/// A comma separates values only in a flow collection.
+/// One that was opened on an earlier line is not known here,
+/// so without an open bracket on the line the quote also has to close on it.
+pub(super) fn yaml_quote_opens_scalar(line: &str, byte: usize, quote: char) -> bool {
+    let before = line.get(..byte).unwrap_or_default();
+    let closes_on_line = line.get(byte + 1..).is_some_and(|rest| rest.contains(quote));
+    yaml_scalar_can_start(before, closes_on_line)
+}
+
 /// Whether the single quote at `index` follows a prefix that makes backslash escape quotes in the string.
 ///
 /// A letter prefix such as the SQL `E` only counts at the start of a word, so `name'...'` stays a plain string.
@@ -334,6 +346,36 @@ pub(super) fn is_raw_string_start(chars: LineChars<'_>, index: usize) -> bool {
             .and_then(|position| char_at(chars, position))
             .is_none_or(|before| !is_identifier_char(before)),
         Some(previous) => !is_identifier_char(previous),
+    }
+}
+
+/// Whether a YAML scalar can start after the text `before` it on the same line.
+fn yaml_scalar_can_start(before: &str, closes_on_line: bool) -> bool {
+    let trimmed = before.trim_end();
+    let is_separated = trimmed.len() < before.len();
+    let mut characters = trimmed.chars();
+    let Some(last) = characters.next_back() else {
+        return true;
+    };
+    let rest = characters.as_str();
+    match last {
+        '[' | '{' => yaml_scalar_can_start(rest, closes_on_line),
+        ',' => closes_on_line || rest.contains(['[', '{']),
+        // The colon after a quoted key in a flow collection needs no space.
+        ':' => is_separated || rest.ends_with(['"', '\'']),
+        '-' | '?'
+            if rest
+                .chars()
+                .all(|character| character.is_whitespace() || "-?".contains(character)) =>
+        {
+            is_separated
+        }
+        _ => {
+            // A tag or an anchor stands between the start of the value and its text.
+            let property_start = trimmed.rfind(char::is_whitespace).map_or(0, |position| position + 1);
+            let (value_start, property) = trimmed.split_at_checked(property_start).unwrap_or(("", trimmed));
+            is_separated && property.starts_with(['!', '&']) && yaml_scalar_can_start(value_start, closes_on_line)
+        }
     }
 }
 
