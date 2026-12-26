@@ -850,7 +850,8 @@ fn deduplicate_identical_file(
         database.reconcile_identical_file(&file.full_path, &target.key, file_name)
     } else {
         database.delete_file_by_path(&file.full_path)
-    };
+    }
+    .and_then(|updated| Ok(updated || index_holds_move(target, database)?));
 
     match reconciliation {
         Ok(true) => {
@@ -955,6 +956,8 @@ fn resolve_destination_target(destination: &Path, context: &MoveContext<'_>) -> 
 }
 
 /// Reconcile a moved file in `database`, or remove the source entry when `target` is outside scope.
+///
+/// Returns false when the source entry is missing.
 fn reconcile_moved_entry(
     file: &FileEntry,
     destination: &Path,
@@ -975,6 +978,22 @@ fn reconcile_moved_entry(
         None
     };
     database.reconcile_moved_file(&file.full_path, &target.key, file_name, overwrite_existing, reference)
+}
+
+/// Whether the index has an entry at `path`.
+fn is_indexed(path: &str, database: &Database) -> Result<bool, MoveError> {
+    let entry = database.get_file_by_path(path).map_err(MoveError::Failed)?;
+    Ok(entry.is_some())
+}
+
+/// Whether an index that lost the source entry during a move already holds what the move leaves behind.
+///
+/// The daemon follows the rename on disk too, and can update the index before the mover does.
+/// When the move replaced the destination file, this holds only for a source that was indexed before the move,
+/// since the entry at the destination can be that of the replaced file.
+/// A destination outside the indexed paths has no entry, so the missing source entry is all there is.
+fn index_holds_move(target: &DestinationTarget, database: &Database) -> Result<bool> {
+    Ok(!target.in_scope || database.get_file_by_path_ignoring_case(&target.key)?.is_some())
 }
 
 /// Stage an existing destination entry into a sibling temporary directory before overwriting it.
@@ -1060,6 +1079,7 @@ fn move_indexed_file_with(
         }
     }
 
+    let source_was_indexed = is_indexed(&file.full_path, context.database)?;
     let backup = if dest_meta.is_some() {
         Some(stage_destination_backup(destination, file_name, context.destination)?)
     } else {
@@ -1089,7 +1109,8 @@ fn move_indexed_file_with(
         &target,
         backup.is_some(),
         context.database,
-    );
+    )
+    .and_then(|updated| Ok(updated || (source_was_indexed && index_holds_move(&target, context.database)?)));
     if matches!(reconciliation, Ok(true)) {
         if let Some(backup) = backup
             && let Err(error) = fs::remove_file(&backup.backup_path)
@@ -3432,6 +3453,114 @@ mod test_moved_file_reference {
 
     use super::*;
     use crate::test_utils::make_file;
+
+    /// Which entry the daemon left in the index before the mover reconciles its move.
+    #[derive(Clone, Copy, Debug)]
+    enum DaemonChange {
+        Renamed,
+        Deleted,
+    }
+
+    /// Move a video whose index entry the daemon updates between the rename on disk and the reconcile step.
+    ///
+    /// Returns whether the move succeeded, whether the video is at the destination, and the indexed paths.
+    fn move_with_daemon_change(
+        change: DaemonChange,
+        identical_copy: bool,
+        in_scope: bool,
+    ) -> (bool, bool, Vec<PathBuf>) {
+        let tree = TempTree::new();
+        let source = tree.file_with("Downloads/movie.mkv", "video");
+        let destination_directory = tree.dir("Movies");
+        let destination = destination_directory.join("movie.mkv");
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "DAEMON-FIRST".into(),
+                tree.path().to_string_lossy().into_owned(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let mut entry = make_file("movie.mkv", &source.to_string_lossy(), 5);
+        entry.volume_id = volume_id;
+        database.insert_file(&entry).unwrap();
+        let index_scope = if in_scope {
+            IndexScope::default()
+        } else {
+            let root = tree.join("Downloads").to_string_lossy().into_owned();
+            IndexScope::new(vec![root], Vec::new(), Vec::new())
+        };
+        let abort_flag = AtomicBool::new(false);
+        let context = MoveContext {
+            destination: &destination_directory,
+            force_overwrite: identical_copy,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &index_scope,
+        };
+        let apply_daemon_change = || match change {
+            DaemonChange::Renamed => {
+                let (from, to) = (source.to_string_lossy(), destination.to_string_lossy());
+                database
+                    .reconcile_moved_file(&from, &to, "movie.mkv", true, None)
+                    .unwrap();
+            }
+            DaemonChange::Deleted => {
+                database.delete_file_by_path(&source.to_string_lossy()).unwrap();
+            }
+        };
+        if identical_copy {
+            fs::copy(&source, &destination).unwrap();
+            apply_daemon_change();
+        }
+
+        let result = move_indexed_file_with(
+            &entry,
+            &source,
+            &destination,
+            "movie.mkv",
+            &ProgressBar::hidden(),
+            &context,
+            |from, to, size, progress_bar, abort_flag| {
+                move_single_file(from, to, size, progress_bar, abort_flag)?;
+                apply_daemon_change();
+                Ok(())
+            },
+        );
+
+        let is_moved = destination.exists() && !source.exists();
+        let indexed = database.search_by_path("", 10).unwrap();
+        let paths = indexed.into_iter().map(|file| PathBuf::from(file.full_path));
+        let relative = |path: PathBuf| path.strip_prefix(tree.path()).unwrap().to_path_buf();
+        (result.is_ok(), is_moved, paths.map(relative).collect())
+    }
+
+    #[test]
+    fn a_move_the_daemon_has_indexed_first_succeeds() {
+        let indexed_destination = vec![Path::new("Movies").join("movie.mkv")];
+        for identical_copy in [false, true] {
+            assert_eq!(
+                move_with_daemon_change(DaemonChange::Renamed, identical_copy, true),
+                (true, true, indexed_destination.clone()),
+                "identical copy: {identical_copy}"
+            );
+            assert_eq!(
+                move_with_daemon_change(DaemonChange::Deleted, identical_copy, false),
+                (true, true, Vec::new()),
+                "out of the indexed paths, identical copy: {identical_copy}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_whose_entry_is_gone_everywhere_is_undone() {
+        assert_eq!(
+            move_with_daemon_change(DaemonChange::Deleted, false, true),
+            (false, false, Vec::new())
+        );
+    }
 
     #[test]
     fn moved_video_keeps_a_reference_that_a_later_journal_delete_finds() {
