@@ -1,5 +1,6 @@
 //! Window with the job queue of `filemove`.
 //!
+//! The process owns the queue of the user. A second launch shows the window of the first one and ends.
 //! The arguments only cover the version and the shell completions.
 //! Messages go to `~/logs/filemove/filemove-gui.<date>.log`, since a window program has no terminal.
 
@@ -9,16 +10,20 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod session;
 mod theme;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_complete::Shell;
 use cli_tools_common::generate_shell_completion;
-use gpui_kit::{App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    App, AppContext as _, Bounds, Entity, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
-use crate::app::{APP_TITLE, AppView};
+use crate::app::{APP_TITLE, AppView, StartError};
+use crate::session::{Session, claim_queue};
 
 /// Size of the window when nothing was saved.
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (900.0, 560.0);
@@ -68,17 +73,39 @@ fn main() -> Result<()> {
         return generate_shell_completion(shell, Args::command(), install, verbose, env!("CARGO_BIN_NAME"));
     }
     init_logging()?;
+    let session = match claim_queue().and_then(|host| host.map(Session::start).transpose()) {
+        Ok(Some(session)) => Ok(session),
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            tracing::error!("{error:#}");
+            Err(error)
+        }
+    };
     tracing::info!("{}", cli_tools_version::VERSION_INFO);
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(open_main_window);
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
+        match session {
+            Ok(session) => open_main_window(session, cx),
+            Err(error) => open_window(cx, move |window, cx| cx.new(|cx| StartError::new(&error, window, cx))),
+        }
+    });
     Ok(())
 }
 
-/// Prepare the app and open its window. The app ends with the window.
-fn open_main_window(cx: &mut App) {
-    gpui_kit::init(cx);
-    theme::install(cx);
+/// Open the window of the queue, and end the transfers with the app.
+fn open_main_window(session: Session, cx: &mut App) {
+    let queue = session.queue.clone();
+    cx.on_app_quit(move |_| {
+        session::stop(&queue);
+        std::future::ready(())
+    })
+    .detach();
+    open_window(cx, |window, cx| cx.new(|cx| AppView::new(session, window, cx)));
+}
+
+/// Open the only window with this content. The app ends with it.
+fn open_window<V: Render>(cx: &mut App, build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static) {
     let default_size = size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, default_size, cx))),
@@ -89,7 +116,7 @@ fn open_main_window(cx: &mut App) {
         }),
         ..Default::default()
     };
-    let opening = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| AppView::new(window, cx)));
+    let opening = gpui_kit::open_window(options, cx, build);
     cx.spawn(async move |cx| {
         if let Err(error) = opening.await {
             tracing::error!("Failed to open the window: {error:#}");

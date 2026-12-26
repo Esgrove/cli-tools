@@ -6,7 +6,8 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 ## Modules
 
 - `main.rs` - Command line arguments, logging, and opening the window
-- `app.rs` - The content of the main window
+- `app.rs` - The state behind the main window, and the message shown when the queue cannot be opened
+- `session.rs` - The queue of this process, and the messages from its threads to the UI thread
 - `theme.rs` - The gpui-kit themes, made from `cli_tools_web::palette`
 - `build.rs` - The icon and version information of the Windows executable
 

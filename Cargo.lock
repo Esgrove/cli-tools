@@ -1554,12 +1554,15 @@ name = "cli-tools-filemove-gui"
 version = "17.3.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "clap",
  "clap_complete",
  "cli-tools-common",
+ "cli-tools-filemove",
  "cli-tools-version",
  "cli-tools-web",
  "dirs 7.0.0",
+ "filefind-common",
  "gpui-kit",
  "tracing",
  "tracing-appender",

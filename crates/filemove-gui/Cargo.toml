@@ -15,18 +15,22 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+async-channel = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 cli-tools-common = { workspace = true, features = ["completion"] }
+cli-tools-filemove = { workspace = true }
 cli-tools-version = { workspace = true }
 cli-tools-web = { workspace = true }
 dirs = { workspace = true }
+filefind-common = { workspace = true }
 gpui-kit = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 # Embeds the app icon and version information into the Windows executable, see `build.rs`.
