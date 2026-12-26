@@ -18,6 +18,9 @@ const HEX_CHARS: &[u8] = b"0123456789abcdef";
 const BYTES_PER_KB: u64 = 1024;
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
+/// Text in the names of the padding files that `BitComet` creates.
+const BITCOMET_PADDING_NAME: &str = "_____padding_file_";
+
 /// Deepest nesting of bencode lists and dictionaries accepted when measuring a value.
 /// Real torrents nest a handful of levels, so this only rejects hostile input.
 const MAX_BENCODE_DEPTH: usize = 512;
@@ -82,9 +85,19 @@ pub struct Info {
 /// Represents a file within a multi-file torrent.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct File {
+    /// File size in bytes.
     pub length: i64,
+    /// Directory names and the file name.
     #[serde(deserialize_with = "lossy_string_vec")]
     pub path: Vec<String>,
+    /// BEP 47 attributes, where "p" marks a padding file.
+    #[serde(
+        default,
+        deserialize_with = "lossy_string_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attr: Option<String>,
+    /// MD5 checksum of the file, as hexadecimal text.
     #[serde(default)]
     pub md5sum: Option<String>,
 }
@@ -92,7 +105,7 @@ pub struct File {
 /// Information about a single file in a torrent.
 #[derive(Debug, Clone)]
 pub struct FileInfo<'a> {
-    /// File index in the torrent.
+    /// File index in the torrent, counted without padding files like qBittorrent does.
     pub index: usize,
     /// Full path within the torrent.
     pub path: Cow<'a, str>,
@@ -167,7 +180,7 @@ impl Torrent {
         self.info.name.as_deref()
     }
 
-    /// Get total size of all files in the torrent.
+    /// Get total size of all files in the torrent, without padding files.
     #[must_use]
     pub fn total_size(&self) -> u64 {
         self.info.files.as_ref().map_or_else(
@@ -175,13 +188,14 @@ impl Torrent {
             |files| {
                 files
                     .iter()
+                    .filter(|file| !file.is_padding())
                     .map(|file| u64::try_from(file.length).unwrap_or(0))
                     .fold(0_u64, u64::saturating_add)
             },
         )
     }
 
-    /// Get the list of files in a multi-file torrent.
+    /// Get the list of files in a multi-file torrent, without padding files.
     #[must_use]
     pub fn files(&self) -> Vec<FileInfo<'_>> {
         self.info.files.as_ref().map_or_else(
@@ -197,6 +211,7 @@ impl Torrent {
             |files| {
                 files
                     .iter()
+                    .filter(|file| !file.is_padding())
                     .enumerate()
                     .map(|(index, file)| FileInfo {
                         index,
@@ -267,6 +282,17 @@ impl Torrent {
         let mut id = to_hex(&Sha256::digest(info_bytes));
         id.truncate(TORRENT_ID_LENGTH);
         Ok(id)
+    }
+}
+
+impl File {
+    /// Whether this is a padding file, which only aligns the next file to a piece and is never written to disk.
+    ///
+    /// Hybrid torrents mark them with the BEP 47 attribute, and `BitComet` with a reserved name.
+    #[must_use]
+    pub fn is_padding(&self) -> bool {
+        self.attr.as_deref().is_some_and(|attributes| attributes.contains('p'))
+            || self.path.iter().any(|name| name.contains(BITCOMET_PADDING_NAME))
     }
 }
 
@@ -1250,6 +1276,9 @@ mod test_torrent_parsing_from_file {
     /// Hybrid v1 and v2 torrent created by qBittorrent 5.3 for one 70000 byte file.
     const HYBRID_TORRENT: &str = "tests/fixtures/hybrid.torrent";
 
+    /// Hybrid torrent of three files with a padding file after each of the first two.
+    const HYBRID_MULTI_FILE_TORRENT: &str = "tests/fixtures/hybrid-multi.torrent";
+
     #[test]
     fn a_hybrid_torrent_is_identified_by_its_truncated_v2_hash() {
         let buffer = fs::read(HYBRID_TORRENT).unwrap();
@@ -1262,6 +1291,54 @@ mod test_torrent_parsing_from_file {
             Torrent::torrent_id_from_bytes(&buffer).unwrap(),
             "670c465e90ad9ac861938287baec6a7bdee5b392"
         );
+    }
+
+    #[test]
+    fn padding_files_are_left_out_of_the_file_list() {
+        let torrent = Torrent::from_buffer(&fs::read(HYBRID_MULTI_FILE_TORRENT).unwrap()).unwrap();
+
+        assert_eq!(torrent.info.files.as_ref().unwrap().len(), 5);
+        let files: Vec<(usize, String)> = torrent
+            .files()
+            .into_iter()
+            .map(|file| (file.index, file.path.into_owned()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (0, "a one.mkv".to_string()),
+                (1, "b two.nfo".to_string()),
+                (2, "c three.txt".to_string())
+            ]
+        );
+        assert_eq!(torrent.total_size(), 20_110);
+    }
+
+    #[test]
+    fn padding_files_of_bitcomet_are_recognized_by_their_name() {
+        let torrent = Torrent {
+            info: Info {
+                files: Some(
+                    [
+                        "one.mkv",
+                        "_____padding_file_0_if you see this file, please update to BitComet 0.85 or above____",
+                        "two.nfo",
+                    ]
+                    .map(|name| File {
+                        length: 10,
+                        path: vec![name.to_string()],
+                        ..File::default()
+                    })
+                    .to_vec(),
+                ),
+                ..Info::default()
+            },
+            ..Torrent::default()
+        };
+
+        let files = torrent.files();
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[1].index, files[1].path.as_ref()), (1, "two.nfo"));
     }
 
     #[test]

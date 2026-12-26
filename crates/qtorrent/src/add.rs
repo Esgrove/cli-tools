@@ -535,6 +535,7 @@ mod test_parse_torrents {
 
 #[cfg(test)]
 mod test_torrent_adder {
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use crate::test_server::{Route, route, serve};
@@ -657,6 +658,54 @@ mod test_torrent_adder {
                 assert!(result.is_err());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_skipped_file_of_a_hybrid_torrent_has_the_index_of_the_server() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let port = crate::test_server::serve_with(
+            vec![
+                route("/api/v2/auth/login", 200, "Ok."),
+                route("/api/v2/torrents/add", 200, "Ok."),
+                route(
+                    "/api/v2/torrents/files",
+                    200,
+                    concat!(
+                        r#"[{"index":0,"name":"hybrid files/a one.mkv","priority":1},"#,
+                        r#"{"index":1,"name":"hybrid files/b two.nfo","priority":0},"#,
+                        r#"{"index":2,"name":"hybrid files/c three.txt","priority":0}]"#
+                    ),
+                ),
+                route("/api/v2/torrents/filePrio", 200, ""),
+            ],
+            move |request| {
+                if request.contains("/filePrio") {
+                    recorded.lock().unwrap().push(request.to_owned());
+                }
+                None
+            },
+        )
+        .await;
+        let mut client = QBittorrentClient::new("127.0.0.1", port);
+        client.login("user", "password").await?;
+        let filter = FileFilter {
+            skip_extensions: vec!["nfo".to_string()],
+            ..FileFilter::default()
+        };
+        let info = parse_torrent(Path::new("tests/fixtures/hybrid-multi.torrent"), &filter, None)?;
+        let options = AddOptions {
+            paused: true,
+            ..AddOptions::default()
+        };
+        let names = NameSuggester::default();
+
+        TorrentAdder::new(&client, &options, &names).add(info, &mut ()).await?;
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].ends_with("id=1&priority=0"), "{}", requests[0]);
         Ok(())
     }
 
