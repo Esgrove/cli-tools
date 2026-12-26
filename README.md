@@ -379,6 +379,10 @@ Commands:
   copy        Copy files and directories into a directory
   move        Move files and directories into a directory
   drives      List the drives with their types
+  jobs        List the jobs of the running queue
+  pause       Pause a job of the running queue
+  resume      Continue a job that is paused, was cancelled, or failed
+  cancel      Stop a job of the running queue
   completion  Generate shell completion script
   help        Print this message or the help of the given subcommand(s)
 
@@ -402,13 +406,19 @@ Options:
   -t, --threads <COUNT>    Number of threads for small files
   -u, --unattended         Never ask, and skip a file where the conflict policy is to ask
   -l, --list <FILE>        Read more sources from a file, one per line
-  -v, --verbose            Print every transferred file
+  -g, --no-gui             Run here with progress bars instead of in the queue of the window
   -p, --print              Show what would happen without changing anything
+  -v, --verbose            Print every transferred file
   -h, --help               Print help (see more with '--help')
 ```
 
 `filemove move` has the same arguments.
-The first Ctrl+C stops after the files in flight, the second stops in the middle of them, and the third quits at once.
+When the `filemove-gui` window is installed, the transfer goes to its queue and the command returns at once,
+and the window is started when it does not run yet.
+`filemove jobs` lists that queue, and `pause`, `resume`, and `cancel` take the number of a job in it.
+Without the window, or with `--no-gui`, the transfer runs in the terminal.
+There the first Ctrl+C stops after the files in flight,
+the second stops in the middle of them, and the third quits at once.
 
 `filemove drives` lists every drive as `nvme`, `ssd`, or `hdd`,
 and tells whether the type was configured, detected, or is the default for a drive that cannot be detected,

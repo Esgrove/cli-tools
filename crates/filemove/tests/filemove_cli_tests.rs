@@ -4,9 +4,15 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 use cli_tools_common::test_support::TempTree;
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_filemove::config::FilemoveConfig;
+use cli_tools_filemove::{
+    IndexSync, JobCommand, JobId, JobLocks, JobQueue, JobState, QueueHost, QueueServer, QueueSetup, SystemBackend,
+};
 use filefind_common::test_support::IndexFixture;
 
 /// A tree with files to transfer, and a home for the state of the tool.
@@ -41,6 +47,37 @@ impl Sandbox {
         self.tree.join("home/cli-tools.redb")
     }
 
+    /// Pipe or socket of a queue that only this sandbox knows.
+    fn queue_path(&self) -> PathBuf {
+        let name = self
+            .tree
+            .path()
+            .file_name()
+            .expect("a temporary directory has a name")
+            .to_string_lossy()
+            .into_owned();
+        if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\filemove-cli-test-{name}"))
+        } else {
+            self.tree.join("home/queue.sock")
+        }
+    }
+
+    /// Run a queue for the tool in this process.
+    fn start_queue(&self) -> (JobQueue, QueueServer) {
+        let host = QueueHost::bind(&self.queue_path()).expect("the pipe should be free");
+        let queue = JobQueue::new(QueueSetup {
+            config: FilemoveConfig::default(),
+            backend: Arc::new(SystemBackend::default()),
+            locks: JobLocks::new(None),
+            journal: None,
+            index: IndexSync::new(Duration::ZERO, |_| {}),
+        })
+        .expect("a queue without a journal should start");
+        let server = host.serve(queue.clone());
+        (queue, server)
+    }
+
     /// The files below the directory with the files.
     fn files(&self) -> Vec<String> {
         self.tree
@@ -60,6 +97,8 @@ impl Sandbox {
             .env("CLI_TOOLS_DB", self.database())
             .env("FILEFIND_DB", self.tree.join("home/filefind.redb"))
             .env("FILEFIND_CONFIG", self.tree.join("home/filefind.toml"))
+            .env("FILEMOVE_IPC_PATH", self.queue_path())
+            .env("FILEMOVE_GUI", "")
             .env("NO_COLOR", "1");
         command
     }
@@ -288,4 +327,65 @@ fn copied_files_and_directories_are_added_to_the_index() {
             "to/show/season/two.mkv"
         ]
     );
+}
+
+#[test]
+fn a_running_queue_takes_the_transfer() {
+    let sandbox = Sandbox::new();
+    let (queue, _server) = sandbox.start_queue();
+    assert!(sandbox.run(&["jobs"], true).contains("The queue is empty"));
+
+    let output = sandbox.run(&["copy", "from/show", "to"], true);
+
+    assert_eq!(output.trim(), "Queued as job 1");
+    assert!(queue.wait_until_idle(Duration::from_secs(20)));
+    // The job may not have started when the queue was asked first.
+    let mut revision = 0;
+    while !queue.jobs()[0].state.is_final() {
+        revision = queue.wait_for_change(revision, Duration::from_secs(20));
+    }
+    assert_eq!(fs::read_dir(sandbox.path("to/show/season")).unwrap().count(), 2);
+    let output = sandbox.run(&["jobs"], true);
+    assert!(
+        output.contains("finished") && output.contains("3 of 3 files"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_job_of_the_queue_is_controlled() {
+    let sandbox = Sandbox::new();
+    let (queue, _server) = sandbox.start_queue();
+    // The question about the existing file keeps the job running.
+    sandbox.tree.file_with("files/to/clip.mkv", "other contents");
+    sandbox.run(&["copy", "from/clip.mkv", "to", "-c", "ask"], true);
+    let mut revision = 0;
+    while queue.jobs()[0].conflict.is_none() {
+        revision = queue.wait_for_change(revision, Duration::from_secs(20));
+    }
+    assert!(sandbox.run(&["jobs"], true).contains("waiting for an answer"));
+
+    sandbox.run(&["pause", "1"], true);
+    assert_eq!(queue.jobs()[0].state, JobState::Paused);
+    sandbox.run(&["resume", "1"], true);
+    assert_eq!(queue.jobs()[0].state, JobState::Running);
+    sandbox.run(&["cancel", "1"], true);
+    assert!(queue.wait_until_idle(Duration::from_secs(20)));
+    assert_eq!(queue.jobs()[0].state, JobState::Cancelled);
+    let output = sandbox.run(&["cancel", "1"], false);
+    assert!(output.contains("Job 1 has ended"), "{output}");
+    queue.command(JobId(1), JobCommand::Remove).unwrap();
+}
+
+#[test]
+fn a_transfer_runs_here_when_asked_to_or_without_a_queue() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["jobs"], true).contains("No queue is running"));
+    let output = sandbox.run(&["pause", "1"], false);
+    assert!(output.contains("No queue is running"), "{output}");
+
+    let (queue, _server) = sandbox.start_queue();
+    let output = sandbox.run(&["copy", "from/clip.mkv", "to", "--no-gui"], true);
+    assert!(output.contains("Copied 1 of 1 files"), "{output}");
+    assert_eq!(queue.jobs(), []);
 }

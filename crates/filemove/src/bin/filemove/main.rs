@@ -1,9 +1,11 @@
 //! Command line entry point of `filemove`.
 //!
-//! Defines the arguments and subcommands, and dispatches to the transfer in [`run`] or the drive list in [`drives`].
+//! Defines the arguments and subcommands, and dispatches to the transfer in [`run`],
+//! the running queue in [`queue`], or the drive list in [`drives`].
 
 mod drives;
 mod prompt;
+mod queue;
 mod reporter;
 mod run;
 
@@ -16,7 +18,7 @@ use clap::{Args, Parser, Subcommand};
 use cli_tools_common::CompletionArgs;
 
 use cli_tools_filemove::config::FilemoveConfig;
-use cli_tools_filemove::{ConflictPolicy, Operation, TransferOptions, VerifyMode};
+use cli_tools_filemove::{ConflictPolicy, JobCommand, Operation, TransferOptions, VerifyMode};
 
 /// Command line arguments of `filemove`.
 #[derive(Parser)]
@@ -45,9 +47,21 @@ struct TransferArgs {
     #[arg(short = 'l', long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     list: Option<PathBuf>,
 
+    /// Run here with progress bars instead of in the queue of the window
+    #[arg(short = 'g', long)]
+    no_gui: bool,
+
     /// Show what would happen without changing anything
     #[arg(short = 'p', long)]
     print: bool,
+}
+
+/// The job that a command is for.
+#[derive(Args)]
+struct JobArgs {
+    /// Number of the job, as shown by "filemove jobs"
+    #[arg(value_name = "JOB")]
+    job: u64,
 }
 
 /// The paths of a transfer, told apart.
@@ -91,6 +105,18 @@ enum FilemoveCommand {
 
     /// List the drives with their types
     Drives,
+
+    /// List the jobs of the running queue
+    Jobs,
+
+    /// Pause a job of the running queue
+    Pause(JobArgs),
+
+    /// Continue a job that is paused, was cancelled, or failed
+    Resume(JobArgs),
+
+    /// Stop a job of the running queue
+    Cancel(JobArgs),
 
     /// Generate shell completion script
     #[command(name = "completion")]
@@ -136,6 +162,10 @@ fn main() -> Result<ExitCode> {
             drives::print_drives(&FilemoveConfig::load()?);
             Ok(ExitCode::SUCCESS)
         }
+        FilemoveCommand::Jobs => queue::print_jobs().map(|()| ExitCode::SUCCESS),
+        FilemoveCommand::Pause(args) => queue::control(args.job, JobCommand::Pause).map(|()| ExitCode::SUCCESS),
+        FilemoveCommand::Resume(args) => queue::control(args.job, JobCommand::Resume).map(|()| ExitCode::SUCCESS),
+        FilemoveCommand::Cancel(args) => queue::control(args.job, JobCommand::Cancel).map(|()| ExitCode::SUCCESS),
         FilemoveCommand::Copy(transfer) => run::transfer(Operation::Copy, transfer, args.verbose),
         FilemoveCommand::Move(transfer) => run::transfer(Operation::Move, transfer, args.verbose),
     }

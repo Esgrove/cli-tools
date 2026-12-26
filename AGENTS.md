@@ -394,7 +394,8 @@ A binary only crate keeps its binary in `src/main.rs`.
 - `crates/dupefind/` → `dupefind` - Find duplicate files. The library holds grouping and content hashing,
   and re-exports the name normalization of `cli-tools-common`.
 - `crates/filemove/` → `filemove` - Copy and move files in parallel with verification.
-  The binary holds the CLI arguments, the conflict prompt, the progress bars, and the drive list.
+  The binary holds the CLI arguments, the conflict prompt, the progress bars, the drive list,
+  and the hand off of a job to the queue of a running window.
   The library prints nothing, reporting progress through the `TransferObserver` trait. The library modules:
     - `config.rs` - The `[filemove]` user config section, shared by every front end
     - `job.rs` - The transfer job, its state, and the results of its files
@@ -685,6 +686,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   and `pending_change_count` shows that a run queued its changes.
 - CLI tests set `CLI_TOOLS_CONFIG` for every binary run, to an empty string or a temporary config file,
   since Windows ignores `HOME` and the binary would otherwise read the user's `cli-tools.toml`.
+- CLI tests of `filemove` set `FILEMOVE_IPC_PATH` to a pipe
+  or socket of their own and `FILEMOVE_GUI` to an empty string,
+  since a run would otherwise hand its job to the user's window or start one.
 - CLI tests of the track-rename binaries set `CLI_TOOLS_SERATO_SUBCRATES` for every binary run,
   to a directory inside the temporary home or to an empty string, which turns the Serato directory off,
   since Windows ignores `HOME` and a run would otherwise write the user's `Duplicates.crate`.

@@ -19,6 +19,7 @@ use cli_tools_filemove::{
 };
 
 use crate::prompt::PromptResolver;
+use crate::queue::hand_off;
 use crate::reporter::Reporter;
 use crate::{TransferArgs, TransferPaths};
 
@@ -40,6 +41,12 @@ pub fn transfer(operation: Operation, args: &TransferArgs, verbose: bool) -> Res
     let job = TransferJob::new(operation, sources, &target, args.options.resolve(&config))?;
     if args.print {
         return Ok(print_plan(&job));
+    }
+    if !args.no_gui
+        && let Some(id) = hand_off(&job)?
+    {
+        println!("Queued as job {id}");
+        return Ok(ExitCode::SUCCESS);
     }
     run(&job, &config, verbose)
 }
