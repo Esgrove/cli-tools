@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod config;
+pub mod config_file;
 pub mod conflict;
 pub mod control;
 pub mod drives;

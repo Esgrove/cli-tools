@@ -41,6 +41,8 @@ cli-tools-db = { workspace = true }
 postcard = { workspace = true }
 redb = { workspace = true }
 serde = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
 walkdir = { workspace = true }
 
 clap = { workspace = true, optional = true }

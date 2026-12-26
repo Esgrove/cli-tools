@@ -106,6 +106,11 @@ impl Scheduler {
         }
     }
 
+    /// Change how many jobs run at once. The ones that run already are not stopped.
+    pub const fn set_max_jobs(&mut self, max_jobs: NonZeroUsize) {
+        self.max_jobs = max_jobs;
+    }
+
     /// Add a job at the end of the queue.
     ///
     /// Without its drives it keeps its place and starts after [`Self::set_drives`].

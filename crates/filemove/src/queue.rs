@@ -107,10 +107,8 @@ type JournalTask = Box<dyn FnOnce(&Journal) + Send>;
 
 /// What the handles and the threads of a queue share.
 struct Shared {
-    /// Settings of the user.
-    config: FilemoveConfig,
-    /// Finds the drives of the jobs.
-    drives: DriveMap,
+    /// Settings of the user, with the drives that follow from them.
+    settings: Mutex<QueueSettings>,
     /// The file operations.
     backend: Arc<dyn TransferBackend>,
     /// Keeps other tools away from the files.
@@ -123,6 +121,15 @@ struct Shared {
     state: Mutex<QueueState>,
     /// Wakes everything that waits for a change of the state.
     changed: Condvar,
+}
+
+/// The settings that new runs use.
+#[derive(Clone)]
+struct QueueSettings {
+    /// Settings of the user.
+    config: Arc<FilemoveConfig>,
+    /// Finds the drives of the jobs.
+    drives: Arc<DriveMap>,
 }
 
 /// The jobs and their order.
@@ -277,8 +284,10 @@ impl JobQueue {
         let drive_config = setup.config.drive_config();
         let max_jobs = drive_config.max_jobs;
         let shared = Arc::new(Shared {
-            config: setup.config,
-            drives: DriveMap::new(drive_config),
+            settings: Mutex::new(QueueSettings {
+                config: Arc::new(setup.config),
+                drives: Arc::new(DriveMap::new(drive_config)),
+            }),
             backend: setup.backend,
             locks: setup.locks,
             index: Mutex::new(Some(setup.index)),
@@ -350,6 +359,42 @@ impl JobQueue {
         }
         self.shared.find_drives(id);
         Ok(id)
+    }
+
+    /// The settings that the queue uses.
+    #[must_use]
+    pub fn config(&self) -> Arc<FilemoveConfig> {
+        self.shared.settings().config
+    }
+
+    /// Use other settings from now on.
+    ///
+    /// The running jobs keep the drive limits they started with, and every job keeps its own options.
+    /// The sizes of the file operations belong to the backend, so they only change with a new queue.
+    pub fn set_config(&self, config: FilemoveConfig) {
+        let drive_config = config.drive_config();
+        let max_jobs = drive_config.max_jobs;
+        let is_same = drive_config == *self.shared.settings().drives.config();
+        {
+            let mut settings = self.shared.settings.lock().unwrap_or_else(PoisonError::into_inner);
+            settings.config = Arc::new(config);
+            if !is_same {
+                settings.drives = Arc::new(DriveMap::new(drive_config));
+            }
+        }
+        if is_same {
+            return;
+        }
+        let waiting: Vec<JobId> = {
+            let mut state = self.shared.lock();
+            state.scheduler.set_max_jobs(max_jobs);
+            Shared::start_ready(&self.shared, &mut state);
+            let waiting = state.jobs.iter().filter(|job| !job.is_active && !job.state.is_final());
+            waiting.map(|job| job.id).collect()
+        };
+        for id in waiting {
+            self.shared.find_drives(id);
+        }
     }
 
     /// Submit the failed files of a job as a new job.
@@ -616,6 +661,11 @@ impl From<FileResult> for JobFile {
 }
 
 impl Shared {
+    /// The current settings.
+    fn settings(&self) -> QueueSettings {
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Find the drives of a job on a thread of its own, since a share that is offline takes long to say so.
     fn find_drives(self: &Arc<Self>, id: JobId) {
         let shared = Arc::clone(self);
@@ -623,7 +673,7 @@ impl Shared {
             let Some(job) = shared.lock().job(id).ok().map(|job| Arc::clone(&job.job)) else {
                 return;
             };
-            let found = shared.drives.drives_of_job(&job);
+            let found = shared.settings().drives.drives_of_job(&job);
             let mut state = shared.lock();
             match (state.job(id), found) {
                 (Ok(job), Ok(drives)) => {
@@ -746,7 +796,10 @@ impl Shared {
     fn run(this: &Arc<Self>, run: &JobRun) {
         // A partial copy can only be left by a crash, so this is empty for a new job.
         drop(remove_stale_copies(&run.interrupted));
-        let settings = this.config.run_settings(run.drives.run_settings(&run.job.options));
+        let settings = this
+            .settings()
+            .config
+            .run_settings(run.drives.run_settings(&run.job.options));
         let recorder = this.journal.as_ref().map(|writer| writer.journal.recorder(run.id));
         let observer = RunObserver { shared: this, run };
         let summary = catch_unwind(AssertUnwindSafe(|| {
@@ -1399,6 +1452,30 @@ mod test_job_queue {
         assert!(!setup.tree.exists("to/b/2.txt"));
         assert_eq!(setup.queue.file_count(second).unwrap(), 2);
         assert_eq!(setup.queue.problem_files(second).unwrap(), []);
+    }
+
+    #[test]
+    fn a_changed_job_limit_applies_to_waiting_jobs() {
+        let setup = Setup::new();
+        let first = setup.submit("a");
+        setup.wait_for_copy(first);
+        let second = setup.submit("b");
+        setup.wait_for("waiting for the limit", |jobs| {
+            jobs[1].wait == Some(WaitReason::JobLimit)
+        });
+        let config = FilemoveConfig {
+            max_jobs: NonZeroUsize::new(2),
+            ..setup.queue.config().as_ref().clone()
+        };
+        setup.queue.set_config(config.clone());
+        assert_eq!(*setup.queue.config(), config);
+        // It starts, unless both jobs need a drive that allows only one of them.
+        setup.wait_for("free to start", |jobs| {
+            !matches!(jobs[1].wait, Some(WaitReason::JobLimit | WaitReason::Drives))
+        });
+        setup.gate.open();
+        setup.wait_for_state(first, JobState::Finished);
+        setup.wait_for_state(second, JobState::Finished);
     }
 
     #[test]

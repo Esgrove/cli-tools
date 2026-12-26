@@ -9,7 +9,10 @@ use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cli_tools_common::{DriveId, PhysicalDrive, normalize_drive_name, physical_drive};
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,9 @@ const DEFAULT_MAX_JOBS: NonZeroUsize = NonZeroUsize::new(4).expect("not zero");
 
 /// Number of jobs that read from a fast drive at once, and that write to it at once.
 const FAST_DRIVE_JOBS: NonZeroUsize = NonZeroUsize::new(4).expect("not zero");
+
+/// Longest wait for the connected drives. A share answers well within it.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Drive settings of the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +322,43 @@ impl fmt::Display for TypeOrigin {
     }
 }
 
+/// Find every connected drive, and the configured ones that are not connected through a letter.
+///
+/// The drives are resolved at the same time, and the ones that do not answer within a few seconds are left out.
+#[must_use]
+pub fn connected_drives(config: &DriveConfig) -> Vec<DriveInfo> {
+    let map = Arc::new(DriveMap::new(config.clone()));
+    let roots = roots(config);
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    let (sender, answers) = channel();
+    for (position, root) in roots.into_iter().enumerate() {
+        let map = Arc::clone(&map);
+        let sender = sender.clone();
+        // Not joined, since an offline share can block the thread for much longer than the timeout.
+        thread::spawn(move || {
+            if let Some(info) = root.exists().then(|| map.find(&root).ok()).flatten() {
+                let _ = sender.send((position, info));
+            }
+        });
+    }
+    drop(sender);
+    let mut found = BTreeMap::new();
+    while let Ok((position, info)) = answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        found.insert(position, info);
+    }
+    // A mapped share is found by its letter and by its path, and the letter comes first.
+    let mut drives: Vec<DriveInfo> = Vec::new();
+    for info in found.into_values() {
+        let is_known = drives
+            .iter()
+            .any(|known| info.drive.names.iter().all(|name| known.drive.names.contains(name)));
+        if !is_known {
+            drives.push(info);
+        }
+    }
+    drives
+}
+
 /// Describe the disks whose volumes have different types, where the slower type applies.
 #[must_use]
 pub fn mixed_type_warnings(drives: &[DriveInfo]) -> Vec<String> {
@@ -342,6 +385,22 @@ pub fn mixed_type_warnings(drives: &[DriveInfo]) -> Vec<String> {
             ))
         })
         .collect()
+}
+
+/// Roots of the drives that may exist: every drive letter on Windows, and the configured names.
+fn roots(config: &DriveConfig) -> Vec<PathBuf> {
+    let connected: Vec<PathBuf> = if cfg!(windows) {
+        ('A'..='Z')
+            .map(|letter| PathBuf::from(format!(r"{letter}:\")))
+            .collect()
+    } else {
+        vec![PathBuf::from("/")]
+    };
+    let configured = config
+        .drives
+        .keys()
+        .map(|name| PathBuf::from(format!("{}{}", normalize_drive_name(name), std::path::MAIN_SEPARATOR)));
+    connected.into_iter().chain(configured).collect()
 }
 
 #[cfg(test)]
