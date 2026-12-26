@@ -158,7 +158,8 @@ impl TransferJob {
                 taken.reserve(&target);
                 continue;
             }
-            let free = free_numbered_path(&target, |path| {
+            let is_directory = fs::symlink_metadata(&source.path).is_ok_and(|metadata| metadata.is_dir());
+            let free = free_numbered_path(&target, is_directory, |path| {
                 fs::symlink_metadata(path).is_err() && taken.reserve(path)
             });
             if let Some(relative_target) = free.as_deref().and_then(|free| free.strip_prefix(&self.target).ok()) {

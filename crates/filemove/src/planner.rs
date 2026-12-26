@@ -137,7 +137,7 @@ impl<'a> Planner<'a> {
             }
             // A copy into its own directory gets a new name, as in Explorer.
             let is_free = |path: &Path| !self.is_reserved(path) && fs::symlink_metadata(path).is_err();
-            target = free_numbered_path(&target, is_free).unwrap_or(target);
+            target = free_numbered_path(&target, metadata.is_dir(), is_free).unwrap_or(target);
         }
         let can_rename = self.job.operation == Operation::Move
             && self.target_volume.is_some()
@@ -536,6 +536,28 @@ mod test_planner {
                 "Skipped(\"Already in the target directory\") show",
                 "Skipped(\"Already in the target directory\") clip.mkv",
             ]
+        );
+    }
+
+    #[test]
+    fn a_dot_in_a_directory_name_is_no_extension() {
+        let tree = TempTree::with_entries(&["Dr. Strangelove 1964/a.txt", "v1.2/b.txt"]);
+        let copy = job(&tree, Operation::Copy, &["Dr. Strangelove 1964", "v1.2"], "");
+        let described = describe(&tree, Planner::new(&copy));
+        assert!(
+            described.contains(&"create Dr. Strangelove 1964 (2)".to_string()),
+            "{described:?}"
+        );
+        assert!(described.contains(&"create v1.2 (2)".to_string()), "{described:?}");
+        let named = copy.with_free_names().unwrap();
+        let targets: Vec<_> = named
+            .sources
+            .iter()
+            .map(|source| source.relative_target.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [PathBuf::from("Dr. Strangelove 1964 (2)"), PathBuf::from("v1.2 (2)")]
         );
     }
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use cli_tools_common::format_size;
+use cli_tools_common::{FileNameParts, format_size, split_file_name};
 use serde::{Deserialize, Serialize};
 
 use crate::options::ConflictPolicy;
@@ -153,12 +153,19 @@ pub fn apply_policy(policy: ConflictPolicy, conflict: &Conflict) -> ConflictDeci
 
 /// The name that keeps both files, numbered from 2, such as `clip (2).mkv` for `clip.mkv`.
 ///
-/// The number goes before the extension. A name that starts with its only dot has no extension.
+/// The number goes before the extension of a file, as [`split_file_name`] finds it.
+/// A directory has no extension, so its number goes to the end.
 #[must_use]
-pub fn numbered_path(path: &Path, number: u32) -> PathBuf {
-    let mut name = path.file_stem().map_or_default(OsString::from);
+pub fn numbered_path(path: &Path, is_directory: bool, number: u32) -> PathBuf {
+    let whole_name = FileNameParts {
+        stem: path.file_name().unwrap_or_default(),
+        extension: None,
+    };
+    let parts = (!is_directory).then(|| split_file_name(path)).flatten();
+    let FileNameParts { stem, extension } = parts.unwrap_or(whole_name);
+    let mut name = OsString::from(stem);
     name.push(format!(" ({number})"));
-    if let Some(extension) = path.extension() {
+    if let Some(extension) = extension {
         name.push(".");
         name.push(extension);
     }
@@ -168,9 +175,9 @@ pub fn numbered_path(path: &Path, number: u32) -> PathBuf {
 /// The first numbered name of `path` that `is_free` accepts.
 ///
 /// Returns `None` when every number is taken.
-pub fn free_numbered_path(path: &Path, mut is_free: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
+pub fn free_numbered_path(path: &Path, is_directory: bool, mut is_free: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
     (2..=u32::MAX)
-        .map(|number| numbered_path(path, number))
+        .map(|number| numbered_path(path, is_directory, number))
         .find(|candidate| is_free(candidate))
 }
 
@@ -346,14 +353,28 @@ mod test_numbered_path {
             (".gitignore", ".gitignore (2)"),
             ("clip (2).mkv", "clip (2) (2).mkv"),
         ] {
-            assert_eq!(numbered_path(Path::new(path), 2), PathBuf::from(expected));
+            assert_eq!(numbered_path(Path::new(path), false, 2), PathBuf::from(expected));
+        }
+    }
+
+    #[test]
+    fn a_name_without_an_extension_is_numbered_at_its_end() {
+        for (path, is_directory, expected) in [
+            ("Dr. Strangelove 1964", true, "Dr. Strangelove 1964 (2)"),
+            ("v1.2", true, "v1.2 (2)"),
+            ("Dr. Strangelove 1964", false, "Dr. Strangelove 1964 (2)"),
+            ("Vol. 2 notes", false, "Vol. 2 notes (2)"),
+        ] {
+            assert_eq!(numbered_path(Path::new(path), is_directory, 2), PathBuf::from(expected));
         }
     }
 
     #[test]
     fn taken_numbers_are_passed_over() {
         let taken = [PathBuf::from("clip (2).mkv"), PathBuf::from("clip (3).mkv")];
-        let free = free_numbered_path(Path::new("clip.mkv"), |path| !taken.iter().any(|name| name == path));
+        let free = free_numbered_path(Path::new("clip.mkv"), false, |path| {
+            !taken.iter().any(|name| name == path)
+        });
         assert_eq!(free, Some(PathBuf::from("clip (4).mkv")));
     }
 }
@@ -370,18 +391,22 @@ mod test_numbered_path_properties {
         /// Keeping both files of any number of equal names never produces a name twice, in the directory of the original.
         #[test]
         fn property_kept_names_never_collide(
-            names in proptest::collection::vec("[a-c]{1,2}( \\([2-3]\\))?(\\.[xy])?", 1..40),
+            names in proptest::collection::vec("[a-c]{1,2}( \\([2-3]\\))?(\\. ?[xy])?", 1..40),
+            is_directory in any::<bool>(),
         ) {
             let mut taken = HashSet::new();
             for name in &names {
                 let path = Path::new("directory").join(name);
                 let kept = if taken.contains(&path) {
-                    free_numbered_path(&path, |candidate| !taken.contains(candidate)).unwrap()
+                    free_numbered_path(&path, is_directory, |candidate| !taken.contains(candidate)).unwrap()
                 } else {
                     path.clone()
                 };
                 prop_assert_eq!(kept.parent(), path.parent());
-                prop_assert_eq!(kept.extension(), path.extension());
+                if !is_directory {
+                    let extension = |path: &Path| split_file_name(path).and_then(|parts| parts.extension.map(OsString::from));
+                    prop_assert_eq!(extension(&kept), extension(&path));
+                }
                 prop_assert!(taken.insert(kept));
             }
             prop_assert_eq!(taken.len(), names.len());

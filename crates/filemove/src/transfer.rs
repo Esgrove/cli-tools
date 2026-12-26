@@ -630,7 +630,7 @@ fn choose_target(
 /// Reserve a new name for a file whose target is taken.
 fn keep_both(file: &PlannedFile, context: &TransferContext<'_>) -> Result<Destination, FileOutcome> {
     let mut reservations = context.reservations.lock().unwrap_or_else(PoisonError::into_inner);
-    free_numbered_path(&file.target, |path| {
+    free_numbered_path(&file.target, false, |path| {
         !reservations.contains(path) && fs::symlink_metadata(path).is_err() && reservations.reserve(path)
     })
     .map(|path| Destination::new(path, OverwritePolicy::Error))
