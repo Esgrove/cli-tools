@@ -110,14 +110,18 @@ require_build_tools() {
     fi
 }
 
-# Run `cargo build` with the given arguments and write `{name, executable}` JSON lines for binary targets to `manifest_path`.
+# Run `cargo build` with the given arguments and write `{name, executable}` JSON lines to `manifest_path`,
+# for the binary targets and for the DLLs that a build with `--lib` makes.
 collect_cargo_binary_artifacts() {
     local manifest_path="$1"
     shift
     mkdir -p "$(dirname "$manifest_path")"
     cargo build "$@" --message-format=json-render-diagnostics |
-        jq -Rc 'fromjson? | objects | select(.reason == "compiler-artifact" and .executable != null and
-            (.target.kind | index("bin"))) | {name: .target.name, executable}' > "$manifest_path"
+        jq -Rc 'fromjson? | objects | select(.reason == "compiler-artifact") | .target.name as $name |
+            if .executable != null and (.target.kind | index("bin")) then {name: $name, executable}
+            elif (.target.kind | index("cdylib")) then
+                .filenames[] | select(endswith(".dll")) | {name: $name, executable: .}
+            else empty end' > "$manifest_path"
 }
 
 # Resolve the unique built executable path for `executable` from `manifest_path`,
@@ -126,8 +130,9 @@ collect_cargo_binary_artifacts() {
 resolve_binary_artifact() {
     local manifest_path="$1"
     local executable="$2"
+    local name="${executable%.exe}"
     local replacement
-    if ! replacement=$(jq -esj --arg name "${executable%.exe}" \
+    if ! replacement=$(jq -esj --arg name "${name%.dll}" \
         'map(select(.name == $name) | .executable) | select(length == 1) | first' "$manifest_path"); then
         print_error_and_exit "Expected exactly one Cargo replacement for $executable."
     fi

@@ -10,7 +10,7 @@ source "$DIR/common.sh"
 
 USAGE="Usage: $0 [OPTIONS]
 
-Build and/or copy every workspace binary into the Cargo bin directory:
+Build and/or copy every workspace binary, and on Windows the shell extension of filemove, into the Cargo bin directory:
 \$CARGO_INSTALL_ROOT/bin, else \$CARGO_HOME/bin, else ~/.cargo/bin.
 Reads the exact executable paths reported by Cargo's JSON build output.
 
@@ -27,6 +27,9 @@ OPTIONS: All options are optional
     -v | --verbose
         Display commands being executed.
 "
+
+# Libraries that Windows programs load, which are installed next to the binaries.
+WINDOWS_LIBRARIES=(filemove_shell.dll)
 
 BUILD_ONLY=false
 MANIFEST_PATH=""
@@ -80,8 +83,9 @@ replace_binary() {
     if mv -f "$temporary" "$target" 2> /dev/null; then
         return
     fi
-    rm -f "$target.old" 2> /dev/null || true
-    if mv -f "$target" "$target.old" && mv -f "$temporary" "$target"; then
+    # Explorer keeps an old library in use until it restarts, so every replaced file gets a name of its own.
+    rm -f "$target".old "$target".*.old 2> /dev/null || true
+    if mv -f "$target" "$target.$$.old" && mv -f "$temporary" "$target"; then
         return
     fi
     rm -f "$temporary"
@@ -89,6 +93,11 @@ replace_binary() {
 }
 
 cd "$REPO_ROOT"
+
+BUILD_TARGETS=(--bins)
+if [ "$BASH_PLATFORM" = "windows" ]; then
+    BUILD_TARGETS+=(--lib)
+fi
 
 if [ "$BUILD_ONLY" = true ]; then
     require_build_tools
@@ -99,7 +108,7 @@ if [ "$BUILD_ONLY" = true ]; then
             print_usage_and_exit "Pass --manifest <PATH> or set XTASK_LOG_DIR when using --build-only"
         fi
     fi
-    collect_cargo_binary_artifacts "$MANIFEST_PATH" --release --locked --workspace --bins
+    collect_cargo_binary_artifacts "$MANIFEST_PATH" --release --locked --workspace "${BUILD_TARGETS[@]}"
     exit 0
 fi
 
@@ -121,7 +130,7 @@ else
     require_build_tools
     TEMP_MANIFEST=$(mktemp)
     trap 'rm -f "$TEMP_MANIFEST"' EXIT
-    collect_cargo_binary_artifacts "$TEMP_MANIFEST" --release --locked --workspace --bins
+    collect_cargo_binary_artifacts "$TEMP_MANIFEST" --release --locked --workspace "${BUILD_TARGETS[@]}"
     artifacts_file="$TEMP_MANIFEST"
 fi
 
@@ -135,6 +144,13 @@ while IFS= read -r executable; do
     executables+=("$executable")
     replacements+=("$RESOLVED_BINARY_ARTIFACT")
 done <<< "$executable_names"
+if [ "$BASH_PLATFORM" = "windows" ]; then
+    for library in "${WINDOWS_LIBRARIES[@]}"; do
+        resolve_binary_artifact "$artifacts_file" "$library"
+        executables+=("$library")
+        replacements+=("$RESOLVED_BINARY_ARTIFACT")
+    done
+fi
 
 BIN_DIRECTORY=$(cargo_bin_directory)
 mkdir -p "$BIN_DIRECTORY"
@@ -143,4 +159,4 @@ for index in "${!executables[@]}"; do
     replace_binary "${replacements[index]}" "$BIN_DIRECTORY/${executables[index]}"
 done
 
-print_green "Copied ${#executables[@]} binaries to $BIN_DIRECTORY"
+print_green "Copied ${#executables[@]} files to $BIN_DIRECTORY"
