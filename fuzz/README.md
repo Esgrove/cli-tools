@@ -10,6 +10,7 @@ The crate is its own workspace, so the stable workspace builds never compile it.
 | `dots_format_name` | Name formatting never panics and never produces repeated, leading, or trailing dots                  |
 | `common_date`      | Date reordering never panics, and separator collapsing matches a plain loop and is idempotent        |
 | `common_simd`      | Every SIMD byte scanning kernel returns what the plain iterator code returns                         |
+| `filemove_request` | Queue requests of other processes decode without panics and survive another encoding                  |
 | `visaparse_amounts`| Signed currency extraction, integer-cent parsing, and formatting round trips agree and never panic   |
 | `filefind_index_parity` | In-memory `redb` database and `MemoryIndex` stay identical across upserts, moves, deletes, and searches |
 | `track_rename_format` | Tag, album, genre, and file name formatting never panics, trims, is idempotent, and leaves no forbidden file name characters |
