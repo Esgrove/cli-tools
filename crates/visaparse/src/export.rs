@@ -14,6 +14,9 @@ use crate::parse::dj_items;
 use crate::stats::VisaStatistics;
 use crate::types::{VisaItem, cents_to_euros};
 
+/// First characters of a cell that make a spreadsheet read it as a formula.
+const FORMULA_PREFIXES: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+
 /// Resolved output file paths for CSV, Excel, and HTML reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportPaths {
@@ -285,12 +288,20 @@ fn write_categories_sheet(
     Ok(())
 }
 
-/// Format one CSV field according to RFC 4180, quoting when it contains `,`, `"`, `\r`, or `\n`.
+/// Format one CSV text field according to RFC 4180, quoting when it contains `,`, `"`, `\r`, or `\n`.
+///
+/// Text that a spreadsheet would run as a formula gets a leading apostrophe, which keeps the cell as text.
+/// Numbers and dates must not go through this function, since a negative amount would become text.
 fn escape_csv_field(field: &str) -> Cow<'_, str> {
-    if field.contains([',', '"', '\n', '\r']) {
-        Cow::Owned(format!("\"{}\"", field.replace('"', "\"\"")))
+    let text = if field.starts_with(FORMULA_PREFIXES) {
+        Cow::Owned(format!("'{field}"))
     } else {
         Cow::Borrowed(field)
+    };
+    if text.contains([',', '"', '\n', '\r']) {
+        Cow::Owned(format!("\"{}\"", text.replace('"', "\"\"")))
+    } else {
+        text
     }
 }
 
@@ -341,6 +352,41 @@ mod test_write_to_csv {
         assert_eq!(
             std::fs::read_to_string(&quoted_output).unwrap(),
             "Date,Name,Sum\n2024.02.05,\"CAFE, \"\"HELSINKI\"\"\",12.50\n"
+        );
+    }
+
+    #[test]
+    fn a_name_that_a_spreadsheet_would_run_as_a_formula_stays_text() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let output = directory.path().join("VISA.csv");
+        let names = ["=1+1", "+358 SHOP", "-DISCOUNT", "@HOME, ESPOO", "\tTAB", "A=B"];
+        let items: Vec<VisaItem> = names
+            .iter()
+            .map(|name| {
+                VisaItem::new(
+                    Date::constant(2024, 1, 5),
+                    (*name).to_string(),
+                    (*name).to_string(),
+                    -500,
+                    "Other".to_string(),
+                )
+            })
+            .collect();
+
+        write_to_csv(&items, &output).unwrap();
+
+        let content = std::fs::read_to_string(&output).unwrap();
+        let rows: Vec<&str> = content.lines().skip(1).collect();
+        assert_eq!(
+            rows,
+            [
+                "2024.01.05,'=1+1,-5.00",
+                "2024.01.05,'+358 SHOP,-5.00",
+                "2024.01.05,'-DISCOUNT,-5.00",
+                "2024.01.05,\"'@HOME, ESPOO\",-5.00",
+                "2024.01.05,'\tTAB,-5.00",
+                "2024.01.05,A=B,-5.00",
+            ]
         );
     }
 

@@ -64,9 +64,13 @@ export function compareTransactionRows(
   return direction === "asc" ? comparison : -comparison;
 }
 
-/** Quotes an RFC 4180 CSV field when it contains commas, quotes, or line breaks. */
+/**
+ * Quotes an RFC 4180 CSV text field when it contains commas, quotes, or line breaks.
+ * Text that a spreadsheet would run as a formula gets a leading apostrophe, which keeps the cell as text.
+ */
 function escapeCsvField(value: string): string {
-  return /[",\n\r]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+  const text = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\n\r]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
 /** Formats matching transaction rows as an RFC 4180 CSV document. */

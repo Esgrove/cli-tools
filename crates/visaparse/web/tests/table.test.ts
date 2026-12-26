@@ -74,4 +74,20 @@ describe("transaction table helpers", () => {
     const csv = buildCsvFromRows([SAMPLE_ROWS[2]!]);
     expect(csv).toBe('Date,Name,Category,Sum\n2025-01-20,"CAFE, ""HELSINKI""",Dining & Delivery,-5.00\n');
   });
+
+  test("keeps text that a spreadsheet would run as a formula as text", () => {
+    const rows = ["=1+1", "+358 SHOP", "-DISCOUNT", "@HOME, ESPOO", "\tTAB", "A=B"].map((name) => ({
+      ...SAMPLE_ROWS[2]!,
+      name,
+      category: name,
+    }));
+    expect(buildCsvFromRows(rows).trimEnd().split("\n").slice(1)).toEqual([
+      "2025-01-20,'=1+1,'=1+1,-5.00",
+      "2025-01-20,'+358 SHOP,'+358 SHOP,-5.00",
+      "2025-01-20,'-DISCOUNT,'-DISCOUNT,-5.00",
+      `2025-01-20,"'@HOME, ESPOO","'@HOME, ESPOO",-5.00`,
+      "2025-01-20,'\tTAB,'\tTAB,-5.00",
+      "2025-01-20,A=B,A=B,-5.00",
+    ]);
+  });
 });
