@@ -1,8 +1,10 @@
 # Code review fixes plan
 
-A plan for fixing the findings of the whole workspace code review made on 2026-12-26 at commit `569d0bb9`.
+A plan for fixing the findings of the whole workspace code review made on 2026-12-26 at commit `569d0bb9`,
+checked again the same day on the `filemove` branch at commit `c0bb5477`.
 The review covered every crate under `crates/`, the `fuzz/` workspace, the root scripts, and the manifests.
 It found no release blocking defect, twelve normal defects, and a set of low impact ones.
+The second check dropped none of them, added tasks 0.1, 0.2, and 1.7, and extended tasks 4.2, 7.3, and 7.4 to filemove.
 
 ## Goal
 
@@ -12,13 +14,78 @@ It found no release blocking defect, twelve normal defects, and a set of low imp
 
 ## How to read the tasks
 
-- File and line references are from commit `569d0bb9`. Find the function by name when the lines have moved.
+- File and line references are from commit `c0bb5477`. Find the function by name when the lines have moved.
 - Each numbered task is one commit unless it says otherwise.
   The text in backticks after a task number is its commit summary,
   and every commit gets a short body saying what was wrong and what changed.
-- "Reproduced" means the defect was seen by running the release binary on scratch files during the review.
+- Task numbers name the area, not the order. The order is in [Order of work](#order-of-work).
+- "Reproduced" means the defect was seen by running a binary or a test on scratch files.
   "Traced" means the code was read from the trigger to the failure, and nothing was run.
   "Unconfirmed" means the code path exists and the trigger was not shown.
+
+## Relation to the filemove plan
+
+[filemove-plan.md](filemove-plan.md) is implemented on the `filemove` branch from another machine.
+Phases 1 to 5 are done at `c0bb5477`, and task 6.1 followed in `60760321`.
+The rest of phase 6, the GUI, phase 7, the Explorer integration, phase 8, one engine for the existing movers,
+and phase 9, the verification, remain.
+
+### What filemove changed for this plan
+
+| Change on the branch | Tasks it affects |
+| --- | --- |
+| `PathChange::Created` adds copied files to the index | 5.1, 5.3, 5.6 |
+| `drive.rs` and `physical_drive.rs` hold more drive helpers | 1.3 |
+| `StagedCopy` and `create_unique_sibling_file` exist in `common` | 6.3 |
+| The filemove queue, its journal, and its locks use `cli-tools.redb` from several processes | 7.2, 7.3 |
+| filemove numbers existing names with the same extension split | 4.2 |
+| filemove has a config section with a nested table | 7.4 |
+| Lint findings and a failing test off Windows | 0.1, 0.2 |
+
+The sources of xtask, slb, track-rename, qtorrent, dots, vconvert, thumbs, visaparse, vres, rsorder, rsbump,
+dupefind, and db are the same as at the review.
+
+### Branch and ownership
+
+- The fixes go on their own branch, `code-review-fixes`, cut from `origin/filemove`.
+  Fetch and merge `origin/filemove` before each phase, and never rebase or push it without being asked.
+- The commits inside `crates/filemove`, and tasks 0.1 and 0.2, belong to the machine that works on filemove.
+  They are marked "filemove branch" below.
+  Doing them on both sides would only produce conflicts.
+- The remaining filemove phases also edit the root `Cargo.toml` and `Cargo.lock`, `AGENTS.md`, `README.md`,
+  `cli-tools.toml`, `xtask.toml`, the install scripts, and `fuzz/`.
+  Keep edits to these files small and in the commit of their task.
+- `docs/filemove-plan.md` is not edited from here.
+
+### Order of work
+
+| Step | Tasks | Must land before | Why |
+| --- | --- | --- | --- |
+| 1 | 0.1, 0.2 | Every other task | Clippy and the tests fail off Windows, so no other task can pass its checks there |
+| 2 | 3.1, then 6.1 | Any full test run on a Mac | The tests write to the real Serato library and the real Trash |
+| 3 | 7.2, 7.3, 4.2, 7.4 | filemove 6.3, and 6.11 for 7.4 | The GUI and the terminal share the database and the locks, and the GUI edits the drive types |
+| 4 | 1.3, 1.5, 1.7, 5.1, 5.3, 5.6 | filemove phase 7 | Explorer copies and moves then reach the index through these paths, and 1.7 needs 1.3 and 1.5 |
+| 5 | 1.1, 1.2, 1.4, 1.6 | Nothing in filemove | The other data loss defects, which are the most important of the independent tasks |
+| 6 | 7.1 | filemove phase 8 | Phase 8 replaces this mover and has to port the new test |
+| 7 | All other tasks | Phase 8 of this plan | Independent of filemove |
+
+Step 5 does not wait for steps 3 and 4 when filemove is not ready for them.
+A task whose filemove phase has started first still lands, with the merge handled on this branch.
+
+### Platforms
+
+- macOS verifies tasks 3.1, 6.3, 6.4, 7.2, and the `/Volumes` half of 1.4.
+- Windows or its CI job verifies the drive letter half of 1.4, the NTFS branches of 5.1 and 5.7,
+  and the real behavior behind 1.7 and 5.6.
+- CI builds, lints, and tests on Linux, macOS, and Windows for every pull request.
+  Report a task as not verified on a platform until a run there has passed.
+
+### Test baseline at the second check
+
+On macOS, 1956 of 1957 tests passed in `filemove`, `filefind-common`, `filefind-daemon`, `db`, and `common`,
+in a run started at `822c30c5` without the two Trash tests of task 6.1. The one failure is task 0.2.
+The 149 `filemove` tests were run again at `c0bb5477` with the same single failure.
+The other crates were not run, and nothing was run on Windows.
 
 ## Rules for every task
 
@@ -29,7 +96,10 @@ It found no release blocking defect, twelve normal defects, and a set of low imp
   Do not widen an assertion or change an unrelated expectation to get a pass.
 - Tests are root level `#[cfg(test)] mod test_*` modules with no nesting, build trees with `TempTree`,
   and never write to the terminal.
-  CLI tests set `CLI_TOOLS_CONFIG`, `CLI_TOOLS_DB`, `FILEFIND_DB`, and `FILEFIND_CONFIG` for every binary run.
+  CLI tests set `CLI_TOOLS_CONFIG`, `CLI_TOOLS_DB`, `FILEFIND_DB`, and `FILEFIND_CONFIG` for every binary run,
+  and filemove tests that reach the queue also set `FILEMOVE_IPC_PATH`.
+- Until task 3.1 has landed, set `CLI_TOOLS_SERATO_SUBCRATES` to an empty string for every test run on a Mac.
+  Until task 6.1 has landed, leave out the tests that match `deletes_local`.
 - Before each commit, run on the touched package:
   `cargo fmt`, `cargo clippy -p <package> --all-targets -- -Dwarnings`,
   `cargo nextest run --workspace -E 'package(<package>)'`,
@@ -42,8 +112,8 @@ It found no release blocking defect, twelve normal defects, and a set of low imp
   narrow visibility, and comments that describe the current behavior instead of the change.
 - A fix on a hot path runs the benchmark of that path before and after.
   A slowdown needs a reason in the commit body.
-- `clippy --fix` on Windows removes imports that only the Unix branches use.
-  Review its diff in every file with `cfg(unix)` code.
+- `clippy --fix` removes imports that only the branches of another platform use.
+  Review its diff in every file with `cfg(unix)` code on Windows, and with `cfg(windows)` code on macOS.
 - When a task changes CLI help text or a config option,
   update the usage output in `README.md` and the example in `cli-tools.toml` or `filefind.toml` in the same commit.
 - When a task changes a behavior that an `AGENTS.md` or a crate `README.md` describes, update that text in the same commit.
@@ -52,7 +122,8 @@ It found no release blocking defect, twelve normal defects, and a set of low imp
 
 | Phase | Area | Tasks |
 | --- | --- | --- |
-| 1 | Data loss | 1.1 to 1.6 |
+| 0 | Checks that fail off Windows | 0.1 to 0.2 |
+| 1 | Data loss | 1.1 to 1.7 |
 | 2 | slb changing code and missing prose | 2.1 to 2.7 |
 | 3 | track-rename and qtorrent | 3.1 to 3.6 |
 | 4 | dots | 4.1 to 4.2 |
@@ -61,7 +132,33 @@ It found no release blocking defect, twelve normal defects, and a set of low imp
 | 7 | Unconfirmed findings | 7.1 to 7.6 |
 | 8 | Full verification | 8.1 to 8.3 |
 
-The phases are ordered by impact and do not depend on each other, except where a task names an earlier one.
+The phases group the tasks by area. [Order of work](#order-of-work) says when each one is done.
+
+### Phase 0: checks that fail off Windows
+
+0.1 `common: fix the lints that only show off Windows` (filemove branch)
+
+- **Defect, reproduced on macOS:** `cargo clippy --workspace --all-targets -- -Dwarnings` stops in `common`.
+  `PhysicalDrive::from_share` at `crates/common/src/physical_drive.rs:45` is used only by Windows code and by tests,
+  and `exchange` at `crates/common/src/ipc/client.rs:110` takes its `IpcStream` by value without consuming it.
+  The `prek` clippy hook fails for the same reason, and the CI jobs for macOS and Linux would too.
+- **Fix:** gate `from_share` with `cfg(any(windows, test))`, as `drive_letter_name` in the same file is.
+  Give the Unix `exchange` a signature that passes without changing the Windows one,
+  or expect the lint there with a reason.
+- **Test:** none, since behavior does not change. Clippy passes on macOS, and still passes on Windows.
+- **Note:** these are the only two findings when the lints are capped to warnings for the whole workspace.
+
+0.2 `filemove: set the drive type in the queue tests` (filemove branch)
+
+- **Defect, reproduced on macOS in every run:**
+  `jobs_run_after_each_other_and_report_what_they_did` in `crates/filemove/src/queue.rs`
+  waits 20 seconds for `WaitReason::JobLimit` and fails.
+  The drive type cannot be detected off Windows, so the temporary directory counts as `hdd`,
+  which allows one job, and the second job waits with `WaitReason::Job` instead.
+  The same happens on a Windows machine whose temporary directory is on a hard disk or a SATA drive.
+- **Fix:** the `Setup` of these tests sets the drive type to `nvme` in its config,
+  so only the global limit holds the second job.
+- **Test:** the test itself, on macOS and on Windows.
 
 ### Phase 1: data loss
 
@@ -93,13 +190,16 @@ The phases are ordered by impact and do not depend on each other, except where a
 
 1.3 `common: move the offline mount checks out of media`
 
-- **Why:** tasks 1.4 and 1.5 need `is_definitively_missing` and `mount_root_is_available`,
-  which live in `crates/media/src/scan_cache/reconcile.rs:265-330` behind the `scan-cache` feature.
+- **Why:** tasks 1.4, 1.5, and 1.7 need `is_definitively_missing` and `mount_root_is_available`,
+  which live in `crates/media/src/scan_cache/reconcile.rs:269-330` behind the `scan-cache` feature.
   visaparse and the filefind daemon do not depend on `cli-tools-media`.
 - **Change:**
   move `is_definitively_missing`, `mount_root_is_available`, and `volume_mount_root` to `crates/common/src/drive.rs`
   and re-export them from `cli_tools_media::scan_cache`, so vconvert keeps compiling unchanged.
-- **Tests:** move every test of the three functions with them, including the cases at `scan_cache.rs:973-1012`.
+- **Keep apart:** `nearest_existing_directory` in `drive.rs`
+  and the share parsing in `physical_drive.rs` answer other questions,
+  so do not merge the functions with them.
+- **Tests:** move every test of the three functions with them, including the cases at `scan_cache.rs:965-1012`.
   No case is dropped.
 - **Checks:** the whole workspace, since `common` changed.
 
@@ -140,6 +240,23 @@ The phases are ordered by impact and do not depend on each other, except where a
 - **Fix:** set `not_processed` in both branches, as the walk error, zero size, and duplicate branches do.
 - **Note:** files stored by earlier runs stay skipped until they change. One run with `--no-state` reads them again.
   Do not bump the state version for this, since that would reprocess every library once.
+
+1.7 `filefind-daemon: keep the index of a watched root that disappears`
+
+- **Defect, traced in notify 9.0.1 and the daemon, found in the second check:**
+  when a directory read fails with "access denied" and the watched directory is missing or being deleted,
+  notify on Windows sends a remove event for the watched root itself, not an error, and stops watching it.
+  `handle_deleted_event` at `crates/filefind-daemon/src/daemon.rs:1699` then deletes the entry and everything below it.
+  The walk stores the root as its first entry, so a share that drops this way can lose its whole index.
+- **Confirm first, on Windows:** disconnect a share while it is watched and record what notify reports.
+  When a dropped share always reports an error instead, this only concerns a root that was really deleted.
+  The fix is still correct then, and the commit body says what was seen.
+- **Test first:** pass a delete event for a configured root with indexed children, while the root cannot be reached.
+  Every entry must stay and a rescan must be requested.
+  A delete event for a directory below the root still removes its subtree.
+- **Fix:** a remove event for a watched root never deletes entries.
+  It marks the watch as dead for task 5.6 and requests a rescan,
+  and the pruner with the rule of task 1.5 decides what is missing.
 
 ### Phase 2: slb changing code and missing prose
 
@@ -231,12 +348,14 @@ and run the `slb_format` fuzz target for five minutes after the phase.
 
 3.1 `track-rename: take the Serato directory from the run config`
 
-- **Defect, traced, Unix only:**
+- **Defect, reproduced, Unix only:**
   `failed_rename_does_not_stop_the_following_tracks` is a unit test at `track_renamer.rs:1315-1353`.
   It sets `test_mode = false` and produces two tracks with the same name.
   `write_duplicates_crate` at `:853-941` then resolves `~/Music/_Serato_/Subcrates` itself,
   so `cargo test` on a Mac with Serato rewrites the developer's real `Duplicates.crate`.
-- **Do not reproduce this against the real directory.**
+- **Seen in practice:** with `CLI_TOOLS_SERATO_SUBCRATES` set to a scratch directory, the test wrote a crate there.
+  The real `Duplicates.crate` on the Mac of the second check held 98 tracks, all of them below temporary directories.
+- **Do not reproduce this against the real directory.** Use the variable, which wins over the home directory.
 - **Fix first, as the seam:** the run `Config` gets a `serato_subcrates` field of type `Option<PathBuf>`.
   The binary fills it from `serato_crate::default_subcrates_directory()`,
   `Config::new_for_tests` sets `None`, and `write_duplicates_crate` reads only the field.
@@ -324,13 +443,25 @@ and the dots fuzz target for five minutes after the phase.
 - **Also:** keep `apply_prefix_handles_existing_leading_and_middle_prefix` at `format.rs:1881-1887` passing.
 
 4.2 `common: do not read text with spaces as a file extension`
+and `filemove: number names with spaces after a dot at their end` (filemove branch)
 
 - **Defect, reproduced:**
   `get_normalized_file_name_and_extension` at `crates/common/src/paths.rs:55-67` splits at the last dot,
   so the extensionless `Dr. Strangelove 1964` becomes `Dr. strangelove 1964`
   through `formatted_filepath` at `crates/dots/src/rename.rs:728-751`.
+- **The same defect in filemove, reproduced:**
+  `numbered_path` at `crates/filemove/src/conflict.rs:139` splits with `file_stem` and `extension`,
+  also for directories, which have no extension.
+  Copying the directory `Dr. Strangelove 1964` beside itself gives `Dr (2). Strangelove 1964`,
+  and the file `Vol. 2 notes` gives `Vol (2). 2 notes`.
 - **Test first:** a unit test in `common` for the split, and a dots CLI test expecting `Dr.Strangelove.1964`.
+  In filemove, unit tests expecting `Dr. Strangelove 1964 (2)`, `Vol. 2 notes (2)`,
+  and `v1.2 (2)` for a directory named `v1.2`, while the file `movie.mkv` still gives `movie (2).mkv`.
 - **Fix:** a tail that holds whitespace is part of the name, and the extension is empty.
+  Put the rule in one `common` function that both callers use.
+  `numbered_path` also needs to know whether the item is a directory, which its callers do.
+- **Also:** the property test at `conflict.rs:350` compares `Path::extension`,
+  so change it to compare the extension of the shared function.
 - **Checks:** the function is shared, so run the tests of dots, qtorrent, and vres, and the whole workspace.
   Run `cargo bench --bench lib -- --quick`.
 
@@ -341,19 +472,29 @@ and update them where a task changes what they describe.
 
 5.1 `filefind-common: skip a queued removal of a path that exists again`
 
-- **Defect, traced:** `apply_removal` at `crates/filefind-common/src/index_updates.rs:472-497` deletes the entry,
+- **Defect, traced:** `apply_removal` at `crates/filefind-common/src/index_updates.rs:543-571` deletes the entry,
   or the whole subtree, without looking at the disk.
   A tool that removes a file and publishes a new one at the same path, such as an in place conversion,
   loses the live entry when the queue drains after the daemon has indexed the new file.
-  The moves have guards at `:729-777`, and the module documentation at `index_updates.rs:9`
+  The moves have guards at `:800` and `:832`, and the module documentation at `index_updates.rs:9`
   and `index_queue.rs:12` calls every change idempotent.
+- **What `PathChange::Created` changes:** a removal followed by a creation of the same path ends with the entry,
+  since the queue applies them in order.
+  Only filemove reports creations, so every other tool still needs the guard.
 - **Test first:** with `IndexFixture`, index a file, queue its removal, create the file again, and drain.
   The entry must stay. The same for a directory with children.
   A removal of a path that is gone still deletes the entry, and a removal on an unreachable drive still deletes it.
-- **Fix:** a removal is skipped when the path exists on disk at drain time.
+  Add the batch a filemove move sends, the moved files and then the removal of the emptied source directory,
+  with the source directory created again before the drain.
+- **Fix:** look the entry up first, and probe the disk only when it is indexed.
+  Skip the removal when `symlink_metadata` finds the path and its kind, file or directory, matches the change.
   Any probe error, `NotFound` included, applies the removal, so offline drives behave as they do today.
+- **Limit the cost:** the probe runs inside the write transaction, and a dead share can block it for a long time.
+  After a probe fails with anything but `NotFound`, do not probe that volume again in the same drain.
+- **Limit to document:** the old children of a directory that was created again stay until the next scan.
 - **Also:** a batch that removes a path and then moves another file onto it must still end with the moved entry.
-  Run `cargo bench --bench index_updates -- --quick`, since every removal gains one metadata read.
+  Update both module documentation comments and `crates/filefind-common/AGENTS.md`.
+  Run `cargo bench --bench index_updates -- --quick`, since a removal of an indexed path gains one metadata read.
 
 5.2 `filefind-common: match a mapped share only at a path component`
 
@@ -373,6 +514,8 @@ and update them where a task changes what they describe.
 - **Defect, traced:** `exclude` at `crates/filefind-common/src/config.rs:74-76` has a bare `#[serde(default)]`,
   while `impl Default for DaemonConfig` at `:315-333` lists directories such as `C:\Windows`.
   A `[daemon]` table that sets only `paths` gets an empty list.
+  The index then also takes files that filemove copies below such a directory,
+  since `apply_creation` in `index_updates.rs` follows the same rules.
 - **Test first:** extend `test_load_partial_config_file` at `:738-761` to expect the default list,
   and add a case where `exclude = []` gives an empty one.
 - **Fix:** a named default function, as `scan_interval_seconds` has.
@@ -409,12 +552,21 @@ and update them where a task changes what they describe.
   The error callback at `crates/filefind-daemon/src/watcher.rs:161-182` only sets `rescan_needed`,
   and `ensure_watches` at `:249-283` skips every path still in `registered_paths`, which is never pruned.
   A share that disconnects once is updated only by the hourly scan until the daemon restarts.
-- **Confirm first:** read which paths the notify error carries for this case in the pinned notify version.
+  The changes that tools queue, copies by filemove included, still arrive. Changes by anything else do not.
+- **Confirmed in the notify source:** each such error carries the watched path.
+  The other way a watch dies is the remove event for the root of task 1.7, so do that task first.
 - **Test first:** drive the error callback with an error for one registered path, then call `ensure_watches`.
   The path must be registered again and `registered_watch_count` must have dropped in between.
+  The same for a remove event of the root.
   Add a small trait over the watcher if the existing tests have no seam for this.
 - **Fix:** the callback removes the failed paths from `registered_paths`, or all of them when the error names none.
   Log one warning per path until it registers again, so a share that rejects change notifications does not log every hour.
+- **Avoid a scan loop:**
+  `has_unregistered_paths` at `watcher.rs:287` makes `daemon.rs:442-448` rescan every 5 to 60 seconds
+  while a path is unregistered.
+  A share that accepts a watch and then kills it would be scanned again every minute.
+  A path whose watch died does not count there, and registers again with the periodic scan.
+  Add a test that a dead watch does not turn on the short interval.
 - **Also:** update the watcher section of `crates/filefind-daemon/AGENTS.md`.
 
 5.7 `filefind-daemon: resolve a directory moved out of scope through the index`
@@ -440,6 +592,9 @@ and update them where a task changes what they describe.
 - **Test:** the two tests keep their assertions and add one that the injected operation ran.
 - **Also:** search the tests of every crate for `move_to_trash`, `trash_or_delete`, and `trash::delete`,
   and give any other in process caller the same treatment. List what was found in the commit body.
+  The callers to check are in dirmove `unpack.rs`, qtorrent `add.rs`, dupefind `tui/actions.rs`, vres `cli.rs`,
+  rxrename `main.rs`, vconvert `file_disposal.rs`, filefind-web `actions.rs`, and track-rename `track.rs`.
+  filemove does not use the trash.
 
 6.2 `common: report and finish a batch rename rollback`
 
@@ -459,9 +614,16 @@ and update them where a task changes what they describe.
   and publishes them at `:346-367` and `crates/vconvert/src/convert/file_disposal.rs:87-116`.
   thumbs does the same at `crates/thumbs/src/thumbnail.rs:416-421` and `:437-445`.
   tempfile creates the file with mode 0600, so converted videos and thumbnail sheets are owner only on macOS and Linux.
-- **Change:** a helper in `crates/common/src/file_handling` that creates the staged sibling with mode 0666 under the umask,
-  through `tempfile::Builder::permissions`, following what `file_handling/copy.rs` does for its atomic writes.
-- **Test:** a `#[cfg(unix)]` test that the staged file has the mode a plain `File::create` gives in the same directory.
+- **Change:** extend `create_unique_sibling_file` at `crates/common/src/file_handling/copy.rs:259`,
+  which already creates files with the normal mode under the umask.
+  It appends its extension to the name, while ffmpeg picks the container from the last extension,
+  so the new form takes a prefix and a suffix.
+  Wrap it in a guard that removes the file unless it is published, as `StagedCopy` in `staged_copy.rs` does.
+- **Do not change** `StagedCopy` or its users. filemove gives its copies the permissions of the source.
+- **Checked and left alone:** `write_staged` at `crates/track-rename/src/tags.rs:545` also uses `tempfile_in`,
+  but `fs::copy` then gives the staged file the mode of the track.
+- **Test:** a `#[cfg(unix)]` test that the staged file has the mode a plain `File::create` gives in the same directory,
+  and one that a dropped guard leaves nothing behind.
 
 6.4 `vconvert: publish outputs with normal permissions` and `thumbs: publish sheets with normal permissions`
 
@@ -469,18 +631,18 @@ and update them where a task changes what they describe.
 - **Test first:** a `#[cfg(unix)]` test per crate with a fake `ffmpeg` from `fake_tool`,
   expecting the output mode to match a newly created file.
   A file replaced in place keeps the mode of the file it replaces.
-- **Limit:** these tests cannot run on the Windows development machine.
-  They need a macOS checkout or CI, see task 8.2.
+- **Limit:** these tests run on macOS and in CI only, see [Platforms](#platforms).
 
 6.5 `vconvert: describe the minimum resolution as the code applies it`
 
 - **Defect, traced:** the help at `crates/vconvert/src/bin/vconvert/main.rs:137`
-  and `cli-tools.toml:250` say "either width or height",
+  and `cli-tools.toml:290` say "either width or height",
   while `classification.rs:238-239` compares `equivalent_height` from `bitrate_limit.rs:164-168`,
   so 1920x800 passes a minimum of 1000.
   The tests show the code is intended.
-- **Change:** the help text, the example config comment, and the usage block at `README.md:513`,
-  taken from `cargo run --bin vconvert -- -h`. No behavior change, so no new test.
+- **Change:** the help text, the example config comment, and the usage block
+  and config example at `README.md:581` and `:650`, taken from `cargo run --bin vconvert -- -h`.
+  No behavior change, so no new test.
 
 6.6 `visaparse: neutralize formula cells in the CSV exports`
 
@@ -540,29 +702,55 @@ A finding that does not reproduce is removed from this plan with one line saying
   with "Source path was absent from the index".
 - **Reproduce:** with `IndexFixture`, move the entry in the index to the destination before the reconcile step runs.
 - **Fix if it reproduces:** `Ok(false)` is a success when the index already holds the destination entry.
+- **filemove:** its phase 8 moves this mover to the shared engine and ports the tests, so land this test before it.
 
 7.2 `db: wait for a database that another process is creating`
 
-- **Claim:** the header check at `crates/db/src/store.rs:76-113` reads the file without a lock,
+- **Claim:** `inspect_database_file` at `crates/db/src/store.rs:76-113` reads the file without a lock,
   so a second process on macOS or Linux can see a partly written header and refuse to open the database.
+- **Why it matters more:**
+  the filemove terminal command, the GUI it starts,
+  and the Explorer extension can all be the first to open `cli-tools.redb`, within the same second.
 - **Reproduce:** a test that starts several child processes opening a new database at the same time, run on macOS.
 - **Fix if it reproduces:** retry the header check for a short bounded time before refusing.
 
-7.3 `db: decide what happens to an expired lease of a live process`
+7.3 `db: tell the holder when its lease was lost`
+and `filemove: check the locks before publishing a file` (filemove branch)
 
-- **Claim:** `prune_stale_locks`
+- **Claim, traced:** `prune_stale_locks`
   and `is_lock_live` at `crates/db/src/locks.rs:884-926` prune a lease past its 120 second lifetime even
-  when its process is alive on the same host, for example after sleep, and the holder is never told.
-- **This may be intended,** since a process id can be reused. See [Open decisions](#open-decisions).
-- **Reproduce:** a unit test with an expired lease of the current process.
+  when its process is alive on the same host, for example after sleep.
+  `spawn_heartbeat` at `:755-781` ignores every error,
+  and `refresh_heartbeat` skips entries it does not own, so the holder is never told.
+- **Why it matters more:** a filemove job can hold its locks while the computer sleeps in the middle of a large file.
+  Another tool can then take the file, and filemove still publishes its copy and removes the source.
+- **Needs a decision,** see [Open decisions](#open-decisions).
+- **Test first:** in `db`, a guard whose lease has expired and was taken by another owner reports that it is lost,
+  and a guard whose lease is current reports that it is held.
+  In filemove, a job whose lock is taken by another owner between the copy and `finish_file` must fail
+  that file, remove the staged copy, and keep the source and the old target.
+- **Fix:** `FileLockGuard` gets a method that reads the database and says whether every path is still its own.
+  It reads on demand, since the heartbeat thread may not have run yet after a wake up.
+  `finish_file` at `crates/filemove/src/transfer.rs:426` calls it before it publishes over a target
+  and before it removes a source,
+  and `finish_interrupted_file` at `:483` calls it before it removes a source.
+  The guard exists already as the `_guard` field of `LockedBatch`, and has to reach both functions.
+- **Limit the cost:** small files share one guard, so skip the read when the last one is a few seconds old.
+  Measure that with the wall clock, since `Instant` stops during sleep on some platforms.
+  Run `cargo bench --bench locks -- --quick` and `cargo bench --bench transfer -- --quick`.
 
 7.4 `vconvert: reject unknown keys in the bitrate tiers`
+and `filemove: reject unknown keys in the drive type limits` (filemove branch)
 
-- **Claim, read in the code:**
-  `BitrateTiersConfig` at `crates/vconvert/src/bitrate_limit.rs:30-44` ignores a mistyped tier key,
-  so the user's limit silently does not apply.
-- **Check first:** whether the other config sections accept unknown keys on purpose.
-  Add `deny_unknown_fields` only if that does not break the convention, with a test for the error message.
+- **Confirmed:** the `[vconvert]` and `[filemove]` sections use `deny_unknown_fields`, as most tools do,
+  so these two nested tables are an oversight.
+  The trackrename section and `filefind.toml` accept unknown keys, and are not changed here.
+  `BitrateTiersConfig` at `crates/vconvert/src/bitrate_limit.rs:30-44` was read,
+  and `LimitOverrides` at `crates/filemove/src/drives.rs:45` was reproduced.
+  The key `thread` below `[filemove.drive_types.ssd]` is accepted without a word,
+  while the same key directly below `[filemove]` is an error.
+- **Test first:** per crate, a config with a mistyped key expects an error that names the key.
+- **Fix:** add `deny_unknown_fields` to both. Land the filemove half before its settings window writes this table.
 
 7.5 `vres: count a skipped reservation as a failure`
 
@@ -589,17 +777,24 @@ A finding that does not reproduce is removed from this plan with one line saying
   and `prek run --all-files`.
 - The three Bun commands, since tasks 5.5 and 6.6 touch the web sources.
 - `bash fuzz.sh`, and `./mutants.sh --diff` for the phases that changed pure logic.
+- `./mutants.sh --target filemove` and the `transfer` and `index_updates` benches,
+  when phase 9 of the filemove plan has not run after the last fix.
 - `PROPTEST_CASES=20000 cargo test --workspace property`.
 
-8.2 Run the tests on macOS, since tasks 3.1, 6.3, 6.4, and 7.2 have branches that Windows cannot compile or run.
-Report them as not verified until that run has happened.
+8.2 Run the tests on both macOS and Windows, since each has branches that the other cannot compile or run.
+[Platforms](#platforms) lists the tasks. Report a task as not verified until the run on its platform has happened.
+Check that the size and time of the real `Duplicates.crate` on the Mac are the same before and after the run.
 
 8.3 Run the release binaries once more on the scratch inputs of the review
 and confirm each reproduced defect is gone: the dots names, the CMake tree, the slb files, the rsorder macro file,
-and the unreadable MP3 run twice.
+the unreadable MP3 run twice, and the filemove copies of `Dr. Strangelove 1964` and `Vol. 2 notes` beside themselves.
 
 ## Open decisions
 
+- **Ownership of the filemove commits.**
+  Tasks 0.1 and 0.2 and the filemove halves of 4.2, 7.3, and 7.4 change files that the other machine is working on.
+  Recommended: do them on the `filemove` branch between its phases, and everything else on `code-review-fixes`.
+  The other choice is to do everything here and merge often.
 - **Task 3.6, the "Im" rule.** The rule cannot tell the English "Im" from the German word.
   Recommended: remove the rule, since a wrong apostrophe written into a tag is worse than a missing one.
   The other choice is to keep it and accept the German titles as wrong.
@@ -607,8 +802,9 @@ and the unreadable MP3 run twice.
   A file header separated by a blank line would still move with the item below,
   because it cannot be told apart from the banner comments that move on purpose today.
   Moving the header rule too would change the tested banner behavior.
-- **Task 7.3, expired leases.** Recommended: keep pruning by lifetime and make the holder notice,
-  by failing its next heartbeat with a clear error, instead of trusting the process id.
+- **Task 7.3, expired leases.** Recommended: keep pruning by lifetime, since a process id can be reused,
+  and let the holder check its lease before it replaces or removes a file.
+  A failing heartbeat alone is not enough, since the thread may run only after the file was published.
 - **Task 1.1, a stray cache with an outside source directory.**
   A cache made by `cmake ../other` inside a source directory still looks like a build directory after the fix.
   Recommended: accept this, since `CMakeFiles` and the recorded source directory are all CMake leaves behind.
