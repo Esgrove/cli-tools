@@ -280,7 +280,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli-tools-common"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-db"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "cli-tools-common",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-dots"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-filemove"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -353,6 +353,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "walkdir 3.1.1",
+ "windows-registry",
  "windows-sys 0.101.0",
 ]
 
@@ -373,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-serato"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "base64",
  "byteorder",
@@ -382,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-slb"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -400,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-track-rename"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -426,14 +427,14 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-version"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "jiff",
 ]
 
 [[package]]
 name = "cli-tools-visaparse"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -453,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools-web"
-version = "17.3.0"
+version = "17.4.0"
 
 [[package]]
 name = "cobs"
@@ -740,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "filefind-common"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "anyhow",
  "cli-tools-common",
@@ -1614,22 +1615,23 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1945,8 +1947,8 @@ dependencies = [
  "windows-implement",
  "windows-interface",
  "windows-link 0.2.1",
- "windows-result",
- "windows-strings",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
 ]
 
 [[package]]
@@ -2005,6 +2007,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-registry"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
+dependencies = [
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
+]
+
+[[package]]
 name = "windows-result"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2014,12 +2027,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-result"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
