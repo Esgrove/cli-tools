@@ -1859,6 +1859,66 @@ static GENRE_TEST_DATA: &[TextTestData] = &[
         input: "Funk (Soul))",
         correct: "Funk (Soul)",
     },
+    TextTestData {
+        input: "90s R&B",
+        correct: "R&B 90s",
+    },
+    TextTestData {
+        input: "1990s Hip-Hop",
+        correct: "Hip-Hop 90s",
+    },
+    TextTestData {
+        input: "2010s Pop",
+        correct: "Pop 2010s",
+    },
+    TextTestData {
+        input: "Classic X 80s",
+        correct: "80s",
+    },
+    TextTestData {
+        input: "Classics X 80s",
+        correct: "80s",
+    },
+    TextTestData {
+        input: "Dub Techno",
+        correct: "Techno Dub",
+    },
+    TextTestData {
+        input: "West Coast Rap",
+        correct: "Hip-Hop West Coast",
+    },
+    TextTestData {
+        input: "Nu Disco",
+        correct: "Disco Nu",
+    },
+    TextTestData {
+        input: "Indie Hip-Hop",
+        correct: "Hip-Hop Indie",
+    },
+    TextTestData {
+        input: "Hip-Hop X R&B",
+        correct: "Hip-Hop R&B",
+    },
+    TextTestData {
+        input: "Hip-Hop 24",
+        correct: "Hip-Hop 2024",
+    },
+    TextTestData {
+        input: "Hip-Hop 90, West Coast",
+        correct: "Hip-Hop 90s, West Coast",
+    },
+    TextTestData {
+        input: "Funk afrobeat",
+        correct: "Funk Afrobeat",
+    },
+    TextTestData {
+        input: "R&B R&B",
+        correct: "R&B",
+    },
+    TextTestData {
+        input: "Soul X Boogie X Jazz",
+        correct: "Soul, Boogie, Jazz",
+    },
 ];
 
 /// File names without the extension with the artist and title read from them.

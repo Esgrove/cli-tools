@@ -1,4 +1,8 @@
 //! Genre normalization with lookup tables and regex rules.
+//!
+//! A formatted genre is a sort key rather than a readable name.
+//! The main genre comes first, followed by the narrower style and the decade or year,
+//! so sorting a library by genre groups every "House" or "Hip-Hop" track and then sorts them by style.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -6,6 +10,20 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::formatting;
+
+/// Main genres that lead a genre tag, in their canonical spelling.
+///
+/// A genre that ends in one of them starts with it instead,
+/// so sorting by genre groups all tracks of a main genre and then sorts them by the narrower style.
+const MAIN_GENRES: [&str; 11] = [
+    "Disco", "Funk", "Hip-Hop", "House", "Jazz", "Pop", "R&B", "Rock", "Soul", "Techno", "Trance",
+];
+
+/// Established genre names that end in a main genre, which keep their order.
+const KEPT_GENRE_NAMES: [&str; 2] = ["Baile Funk", "Brazilian Funk"];
+
+/// Lowercase words that stay lowercase inside a genre.
+const LOWERCASE_WORDS: [&str; 9] = ["and", "de", "del", "des", "du", "la", "le", "of", "the"];
 
 /// Map folder names to default genre for that folder.
 /// If the genre tag is empty, can apply default genre tag.
@@ -373,7 +391,7 @@ static RE_REPEATED_COMMAS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r",(?:\s*,)+").expect("Failed to compile repeated commas regex"));
 
 /// Map various genres to the correct version
-static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 44]> = LazyLock::new(|| {
+static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 56]> = LazyLock::new(|| {
     [
         (
             Regex::new(r"(?i)\br\s*[&'n]*\s*b\b").expect("Failed to compile R&B regex"),
@@ -405,14 +423,6 @@ static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 44]> = LazyLock::new(|| 
         ),
         (
             Regex::new(r"(?i)\bHip-Hop 80's\b").expect("Failed to compile Hip-Hop 80's regex"),
-            "Hip-Hop 80s",
-        ),
-        (
-            Regex::new(r"(?i)\bHip-Hop 90$").expect("Failed to compile Hip-Hop 90 regex"),
-            "Hip-Hop 90s",
-        ),
-        (
-            Regex::new(r"(?i)\bHip-Hop 80$").expect("Failed to compile Hip-Hop 80 regex"),
             "Hip-Hop 80s",
         ),
         (
@@ -551,15 +561,68 @@ static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 44]> = LazyLock::new(|| 
             Regex::new(r"(?i)\b90's\b").expect("Failed to compile 90's regex"),
             "90s",
         ),
+        (
+            Regex::new(r"(?i)\bWestcoast\b").expect("Failed to compile Westcoast regex"),
+            "West Coast",
+        ),
+        (
+            Regex::new(r"(?i)\bHip-Hop, West(?: Coast)?\b").expect("Failed to compile Hip-Hop, West Coast regex"),
+            "Hip-Hop West Coast",
+        ),
+        (
+            Regex::new(r"(?i)\bNu-Disco\b").expect("Failed to compile Nu-Disco regex"),
+            "Nu Disco",
+        ),
+        (
+            Regex::new(r"(?i)\bNuFunk\b").expect("Failed to compile NuFunk regex"),
+            "Nu Funk",
+        ),
+        (
+            Regex::new(r"(?i)\bItaly Disco\b").expect("Failed to compile Italy Disco regex"),
+            "Italo Disco",
+        ),
+        (
+            Regex::new(r"(?i)\bAfroHouse\b").expect("Failed to compile AfroHouse regex"),
+            "Afro House",
+        ),
+        (
+            Regex::new(r"(?i)^Soulful House Deep$").expect("Failed to compile Soulful House Deep regex"),
+            "House Soulful Deep",
+        ),
+        (
+            Regex::new(r"(?i)\bHip-Hop (?:Classic\b|\(Old School\))").expect("Failed to compile Hip-Hop Classic regex"),
+            "Hip-Hop Old School",
+        ),
+        (
+            Regex::new(r"(?i)\bSoul and R&B\b").expect("Failed to compile Soul and R&B regex"),
+            "Soul, R&B",
+        ),
+        (
+            Regex::new(r"(?i)\bHi-NRG\b").expect("Failed to compile Hi-NRG regex"),
+            "Hi-NRG",
+        ),
+        (Regex::new(r"\bUk\b").expect("Failed to compile Uk regex"), "UK"),
+        // A classic decade is only the decade, so it sorts with the other tracks of that decade
+        (
+            Regex::new(r"(?i)^Classics? X (\d{2,4}s)$").expect("Failed to compile Classic X decade regex"),
+            "$1",
+        ),
+        // Joins the tracks tagged "Hip-Hop X R&B" with the ones tagged "Hip-Hop R&B"
+        (
+            Regex::new(r"(?i)\bHip-Hop X R&B\b").expect("Failed to compile Hip-Hop X R&B regex"),
+            "Hip-Hop R&B",
+        ),
+        // DJ pools separate the genres of a list with an "X"
+        (
+            Regex::new(r"(?i)\s+x\s+").expect("Failed to compile X separator regex"),
+            ", ",
+        ),
     ]
 });
 
 /// Matches a pair of parentheses with nothing but whitespace between them.
 static RE_EMPTY_PARENTHESES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\s*\)").expect("Failed to compile empty parentheses regex"));
-
-static RE_HOUSE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[^,]* House$").expect("Failed to compile house genre regex"));
 
 /// Format genre tag.
 ///
@@ -594,7 +657,7 @@ fn format_genre_once(genre: &str) -> String {
     formatting::replace_literal(&mut formatted_genre, "Original Samples / ", "");
     formatting::replace_literal(&mut formatted_genre, " / ", ", ");
 
-    reorder_house_genres(&mut formatted_genre);
+    format_genre_items(&mut formatted_genre);
     formatting::fix_whitespace(&mut formatted_genre);
 
     formatting::replace_literal(&mut formatted_genre, " / ", ", ");
@@ -634,16 +697,169 @@ fn remove_duplicate_genres(genre: &mut String) {
     }
 }
 
-/// Reorder house genres to start with "House".
+/// Format each item of a comma separated genre list so that it sorts with the other tracks of its main genre.
+fn format_genre_items(genre: &mut String) {
+    let formatted = genre.split(", ").map(format_genre_item).collect::<Vec<_>>().join(", ");
+    if formatted != *genre {
+        *genre = formatted;
+    }
+}
+
+/// Format one genre so that the main genre comes first, followed by the narrower style and the decade or year.
 ///
-/// For example, "Tech House" -> "House Tech".
-fn reorder_house_genres(genre: &mut String) {
-    if RE_HOUSE.is_match(genre) {
-        let parts: Vec<&str> = genre.split(' ').collect();
-        if let Some((last, elements)) = parts.split_last() {
-            *genre = format!("{} {}", last, elements.join(" "));
+/// For example, "90s R&B" becomes "R&B 90s", "Indie Hip-Hop" becomes "Hip-Hop Indie",
+/// and "Hip-Hop 24" becomes "Hip-Hop 2024".
+fn format_genre_item(item: &str) -> String {
+    let mut words: Vec<String> = item.split_whitespace().map(normalize_word).collect();
+    if words.is_empty() {
+        return item.to_string();
+    }
+    collapse_repeated_words(&mut words);
+    move_leading_decade_last(&mut words);
+    complete_trailing_decade_or_year(&mut words);
+    replace_rap_with_hip_hop(&mut words);
+    move_main_genre_first(&mut words);
+    words.join(" ")
+}
+
+/// Give a main genre its canonical spelling, and capitalize a word written in lowercase letters only.
+///
+/// This keeps "Funk afrobeat" and "Funk Afrobeat" in one sort group.
+fn normalize_word(word: &str) -> String {
+    if let Some(main_genre) = main_genre(word) {
+        return main_genre.to_string();
+    }
+    let is_lowercase = word
+        .chars()
+        .all(|character| character.is_alphabetic() && character.is_lowercase());
+    if !is_lowercase || LOWERCASE_WORDS.contains(&word) {
+        return word.to_string();
+    }
+    let mut characters = word.chars();
+    characters
+        .next()
+        .map_or_else(String::new, |first| first.to_uppercase().chain(characters).collect())
+}
+
+/// Keep one half of a genre whose words repeat, so "R&B R&B" becomes "R&B" and "Top 40 Top 40" becomes "Top 40".
+fn collapse_repeated_words(words: &mut Vec<String>) {
+    let half = words.len() / 2;
+    if half == 0 || !words.len().is_multiple_of(2) {
+        return;
+    }
+    let (first_half, second_half) = words.split_at(half);
+    if first_half
+        .iter()
+        .zip(second_half)
+        .all(|(first, second)| first.eq_ignore_ascii_case(second))
+    {
+        words.truncate(half);
+    }
+}
+
+/// Move a decade at the start to the end, so "1990s Hip-Hop" becomes "Hip-Hop 90s".
+fn move_leading_decade_last(words: &mut Vec<String>) {
+    if words.len() > 1
+        && let Some(decade) = words.first().and_then(|word| decade_label(word))
+    {
+        words.remove(0);
+        words.push(decade);
+    }
+}
+
+/// Write a trailing decade or year in full.
+///
+/// A decade before 2000 has two digits and a later one four, so "Hip-Hop 1990s" becomes "Hip-Hop 90s",
+/// and a decade without its "s" gains one, so "R&B 80" becomes "R&B 80s".
+/// A two-digit year from "00" to "29" is a release year of a DJ pool, so "Hip-Hop 24" becomes "Hip-Hop 2024".
+/// Chart sizes such as "Top 10" stay.
+fn complete_trailing_decade_or_year(words: &mut [String]) {
+    let [.., previous, last] = words else {
+        return;
+    };
+    if let Some(decade) = decade_label(last) {
+        *last = decade;
+        return;
+    }
+    if last.len() != 2 || !last.bytes().all(|byte| byte.is_ascii_digit()) || previous.eq_ignore_ascii_case("Top") {
+        return;
+    }
+    match last.parse::<u8>() {
+        Ok(50 | 60 | 70 | 80 | 90) => last.push('s'),
+        Ok(0..=29) => last.insert_str(0, "20"),
+        _ => {}
+    }
+}
+
+/// Turn a rap style into a Hip-Hop style, so "West Coast Rap" becomes "Hip-Hop West Coast".
+fn replace_rap_with_hip_hop(words: &mut Vec<String>) {
+    if words.len() > 1 && words.last().is_some_and(|word| word.eq_ignore_ascii_case("Rap")) {
+        words.pop();
+        if words.first().is_none_or(|word| word != "Hip-Hop") {
+            words.insert(0, "Hip-Hop".to_string());
         }
     }
+}
+
+/// Move a trailing main genre in front of the narrower style, keeping a trailing decade or year last.
+///
+/// For example, "Nu Disco" becomes "Disco Nu" and "Indie Hip-Hop 90s" becomes "Hip-Hop Indie 90s".
+/// A genre that already starts with a main genre, joins genres with "&" or "and",
+/// or is an established name such as "Baile Funk" keeps its order.
+fn move_main_genre_first(words: &mut [String]) {
+    let style_end = if words.len() > 1 && words.last().is_some_and(|word| is_decade_or_year(word)) {
+        words.len() - 1
+    } else {
+        words.len()
+    };
+    let Some(style) = words.get_mut(..style_end) else {
+        return;
+    };
+    let [first, .., last] = &*style else {
+        return;
+    };
+    if main_genre(first).is_some()
+        || main_genre(last).is_none()
+        || style.iter().any(|word| word == "&" || word == "and")
+    {
+        return;
+    }
+    let name = style.join(" ");
+    if KEPT_GENRE_NAMES.iter().any(|kept| kept.eq_ignore_ascii_case(&name)) {
+        return;
+    }
+    style.rotate_right(1);
+}
+
+/// Return the canonical spelling of a main genre.
+fn main_genre(word: &str) -> Option<&'static str> {
+    MAIN_GENRES.iter().find(|main| main.eq_ignore_ascii_case(word)).copied()
+}
+
+/// Return a decade such as "1990s", "90s", or "2010s" with two digits before 2000 and four after.
+///
+/// "00s", "10s", and "20s" are the decades of this century.
+fn decade_label(word: &str) -> Option<String> {
+    let digits = word.strip_suffix('s')?;
+    if !matches!(digits.len(), 2 | 4) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let year: u16 = digits.parse().ok()?;
+    if !year.is_multiple_of(10) {
+        return None;
+    }
+    let label = match year {
+        0..=20 => format!("{}s", 2000 + year),
+        30..=90 | 2000.. => format!("{year}s"),
+        1900..=1999 => format!("{}s", year - 1900),
+        _ => return None,
+    };
+    Some(label)
+}
+
+/// Return `true` for a decade such as "90s" or "2010s", or a year such as "2024".
+fn is_decade_or_year(word: &str) -> bool {
+    decade_label(word).is_some() || (word.len() == 4 && word.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -830,5 +1046,157 @@ mod test_genre_format_multiple_genres {
     fn original_samples_prefix_removed() {
         assert_eq!(format_genre("Original Samples / Funk"), "Funk");
         assert_eq!(format_genre("Original Samples / Jazz"), "Jazz");
+    }
+}
+
+#[cfg(test)]
+mod test_genre_sort_order {
+    use super::*;
+
+    /// Assert that the genre formats to the expected value and that formatting it again changes nothing.
+    fn assert_sorts_as(genre: &str, expected: &str) {
+        let formatted = format_genre(genre);
+        assert_eq!(formatted, expected, "{genre:?}");
+        assert_eq!(format_genre(&formatted), formatted, "{genre:?} is not stable");
+    }
+
+    #[test]
+    fn a_leading_decade_moves_to_the_end() {
+        assert_sorts_as("90s R&B", "R&B 90s");
+        assert_sorts_as("1990s Hip-Hop", "Hip-Hop 90s");
+        assert_sorts_as("2010s Pop", "Pop 2010s");
+        assert_sorts_as("Hip-Hop, 80s R&B", "Hip-Hop, R&B 80s");
+    }
+
+    #[test]
+    fn a_decade_without_its_s_gains_one() {
+        assert_sorts_as("Hip-Hop 90", "Hip-Hop 90s");
+        assert_sorts_as("R&B 80", "R&B 80s");
+        assert_sorts_as("Hip-Hop 90, West Coast", "Hip-Hop 90s, West Coast");
+        assert_sorts_as("Hip-Hop 80, Hip-Hop 90s", "Hip-Hop 80s, Hip-Hop 90s");
+    }
+
+    #[test]
+    fn a_two_digit_year_becomes_the_full_year() {
+        assert_sorts_as("Hip-Hop 24", "Hip-Hop 2024");
+        assert_sorts_as("R&B 22, Pop", "R&B 2022, Pop");
+        assert_sorts_as("Hip-Hop 10, Alternative", "Hip-Hop 2010, Alternative");
+    }
+
+    #[test]
+    fn chart_numbers_are_not_years() {
+        assert_sorts_as("Top 40", "Top 40");
+        assert_sorts_as("Top 10", "Top 10");
+    }
+
+    #[test]
+    fn a_classic_decade_is_only_the_decade() {
+        assert_sorts_as("Classic X 80s", "80s");
+        assert_sorts_as("Classics X 80s", "80s");
+    }
+
+    #[test]
+    fn a_trailing_main_genre_moves_to_the_front() {
+        assert_sorts_as("Dub Techno", "Techno Dub");
+        assert_sorts_as("Deep Techno", "Techno Deep");
+        assert_sorts_as("Nu Disco", "Disco Nu");
+        assert_sorts_as("Nu-Disco", "Disco Nu");
+        assert_sorts_as("Italo Disco", "Disco Italo");
+        assert_sorts_as("Italy Disco", "Disco Italo");
+        assert_sorts_as("Indie Hip-Hop", "Hip-Hop Indie");
+        assert_sorts_as("Conscious Hip-Hop", "Hip-Hop Conscious");
+        assert_sorts_as("Smooth Jazz", "Jazz Smooth");
+        assert_sorts_as("Classic Rock", "Rock Classic");
+        assert_sorts_as("Indie Pop", "Pop Indie");
+        assert_sorts_as("NuFunk", "Funk Nu");
+        assert_sorts_as("AfroHouse", "House Afro");
+        assert_sorts_as("Soulful House Deep", "House Soulful Deep");
+        assert_sorts_as("Indie Dance, Nu Disco", "Indie Dance, Disco Nu");
+    }
+
+    #[test]
+    fn a_decade_stays_last_when_the_main_genre_moves() {
+        assert_sorts_as("Indie Hip-Hop 90s", "Hip-Hop Indie 90s");
+    }
+
+    #[test]
+    fn a_genre_that_starts_with_a_main_genre_keeps_its_order() {
+        assert_sorts_as("Hip-Hop R&B", "Hip-Hop R&B");
+        assert_sorts_as("Hip-Hop R&B 90s", "Hip-Hop R&B 90s");
+        assert_sorts_as("Funk Afrobeat", "Funk Afrobeat");
+        assert_sorts_as("Pop Suomi", "Pop Suomi");
+    }
+
+    #[test]
+    fn established_genre_names_keep_their_order() {
+        assert_sorts_as("Baile Funk", "Baile Funk");
+        assert_sorts_as("Brazilian Funk", "Brazilian Funk");
+        assert_sorts_as("Drum & Bass", "Drum & Bass");
+        assert_sorts_as("Melodic House & Techno", "Melodic House & Techno");
+        assert_sorts_as("Hip-House", "Hip-House");
+        assert_sorts_as("Trip-Hop", "Trip-Hop");
+    }
+
+    #[test]
+    fn rap_styles_are_hip_hop() {
+        assert_sorts_as("West Coast Rap", "Hip-Hop West Coast");
+        assert_sorts_as("Gangsta Rap", "Hip-Hop Gangsta");
+        assert_sorts_as("Hip-Hop Gangsta Rap", "Hip-Hop Gangsta");
+        assert_sorts_as("Alternative rap", "Hip-Hop Alternative");
+    }
+
+    #[test]
+    fn west_coast_spellings_become_one() {
+        assert_sorts_as("Hip-Hop Westcoast", "Hip-Hop West Coast");
+        assert_sorts_as("Hip-hop West Coast", "Hip-Hop West Coast");
+        assert_sorts_as("Hip-Hop, West Coast", "Hip-Hop West Coast");
+        assert_sorts_as("Hip-Hop, West", "Hip-Hop West Coast");
+    }
+
+    #[test]
+    fn hip_hop_classics_are_old_school() {
+        assert_sorts_as("Hip-Hop Classic", "Hip-Hop Old School");
+        assert_sorts_as("Hip-Hop (Old School)", "Hip-Hop Old School");
+    }
+
+    #[test]
+    fn an_x_separates_genres() {
+        assert_sorts_as("Hip-Hop X R&B", "Hip-Hop R&B");
+        assert_sorts_as("Funk X Disco", "Funk, Disco");
+        assert_sorts_as("Soul x Boogie x Jazz", "Soul, Boogie, Jazz");
+        assert_sorts_as("Latin Freestyle X Hi-Nrg", "Latin Freestyle, Hi-NRG");
+        assert_sorts_as("Trap X Twerk", "Trap, Twerk");
+    }
+
+    #[test]
+    fn soul_and_rnb_is_a_list() {
+        assert_sorts_as("Soul and R&B", "Soul, R&B");
+    }
+
+    #[test]
+    fn a_repeated_genre_within_an_item_is_removed() {
+        assert_sorts_as("R&B R&B", "R&B");
+        assert_sorts_as("Pop Pop", "Pop");
+        assert_sorts_as("House House", "House");
+        assert_sorts_as("Hip-Hop Hip-Hop", "Hip-Hop");
+        assert_sorts_as("Top 40 Top 40", "Top 40");
+    }
+
+    #[test]
+    fn spelling_is_the_same_in_every_sort_group() {
+        assert_sorts_as("Funk afrobeat", "Funk Afrobeat");
+        assert_sorts_as("Funk, rare groove", "Funk, Rare Groove");
+        assert_sorts_as("HOuse", "House");
+        assert_sorts_as("hip-Hop", "Hip-Hop");
+        assert_sorts_as("disco", "Disco");
+        assert_sorts_as("Disco HI-NRG", "Disco Hi-NRG");
+        assert_sorts_as("Uk Funky", "UK Funky");
+        assert_sorts_as("Uk Garage", "UK Garage");
+        assert_sorts_as("Pop, synth Pop, funk", "Pop, Pop Synth, Funk");
+    }
+
+    #[test]
+    fn short_words_stay_lowercase() {
+        assert_sorts_as("Musiques du monde", "Musiques du Monde");
     }
 }
