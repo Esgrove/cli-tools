@@ -189,6 +189,10 @@ impl Track {
 
         let mut formatted_album = formatting::format_album(&tags.current_album);
         let mut formatted_genre = genre::format_genre(&tags.current_genre);
+        // A chart genre such as "2017 charts" keeps only "Pop", so its year goes to a file that has none
+        if tags.current_year.is_none() {
+            tags.formatted_year = genre::charts_year(&tags.current_genre);
+        }
 
         if formatted_album.is_empty() {
             let directory = self.directory.to_lowercase();

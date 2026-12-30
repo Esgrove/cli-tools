@@ -13,6 +13,12 @@ struct FixtureCase {
     extension: &'static str,
 }
 
+/// The genre and year read back from a file.
+struct GenreAndYear {
+    genre: Option<String>,
+    year: Option<u16>,
+}
+
 /// Return the path of the fixture file for the given case.
 fn fixture_path(case: &FixtureCase) -> PathBuf {
     Path::new("tests/files")
@@ -382,4 +388,57 @@ fn test_m4a_write_keeps_other_atoms() {
     assert_eq!(reread.title().as_deref(), Some("New Title"));
     assert_eq!(reread.version_label(), "MP4/iTunes");
     assert_eq!(other_lines(&reread), original);
+}
+
+/// Write a raw genre into a copy of the fixture, format and write its tags as trackrename does,
+/// and return the genre and year read back from the file.
+fn format_written_genre(case: &FixtureCase, raw_genre: &str) -> GenreAndYear {
+    let (_tree, temp_path) = make_temp_fixture_copy(case);
+    let mut track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
+    let mut file_tags = track.read_tags(false).expect("Failed to read fixture tags");
+    track.format_tags(&file_tags);
+    track.tags.formatted_genre = raw_genre.to_string();
+    write_tags(&track, &mut file_tags).expect("Failed to write tags");
+
+    let mut track = Track::try_from_path(&temp_path).expect("Failed to create Track from fixture");
+    let mut file_tags = track.read_tags(false).expect("Failed to read fixture tags");
+    track.format_tags(&file_tags);
+    write_tags(&track, &mut file_tags).expect("Failed to write tags");
+
+    let reread = Track::try_from_path(&temp_path)
+        .expect("Failed to create Track from fixture")
+        .read_tags(false)
+        .expect("Failed to read fixture tags");
+    GenreAndYear {
+        genre: reread.genre().map(std::borrow::Cow::into_owned),
+        year: reread.year(),
+    }
+}
+
+#[test]
+fn test_charts_genre_becomes_pop_and_sets_the_missing_year() {
+    for extension in ["mp3", "aif", "flac", "m4a"] {
+        let case = FixtureCase {
+            fixture_directory: "basic_tags",
+            base_name: "Basic Tags - Song - 16-44",
+            extension,
+        };
+        let result = format_written_genre(&case, "2017 charts");
+        assert_eq!(result.genre.as_deref(), Some("Pop"), "{extension}");
+        assert_eq!(result.year, Some(2017), "{extension}");
+    }
+}
+
+#[test]
+fn test_charts_genre_keeps_an_existing_year() {
+    for extension in ["mp3", "aif", "flac", "m4a"] {
+        let case = FixtureCase {
+            fixture_directory: "extended_tags",
+            base_name: "Extended Tags - Song - 16-44",
+            extension,
+        };
+        let result = format_written_genre(&case, "2017 charts");
+        assert_eq!(result.genre.as_deref(), Some("Pop"), "{extension}");
+        assert_eq!(result.year, Some(2024), "{extension}");
+    }
 }

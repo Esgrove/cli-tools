@@ -630,6 +630,10 @@ static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 57]> = LazyLock::new(|| 
 static RE_EMPTY_PARENTHESES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\s*\)").expect("Failed to compile empty parentheses regex"));
 
+/// Matches a chart genre such as "2017 charts", capturing its year.
+static RE_CHARTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(\d{4}) charts?$").expect("Failed to compile charts regex"));
+
 /// Format genre tag.
 ///
 /// The passes repeat until the result no longer changes,
@@ -637,6 +641,17 @@ static RE_EMPTY_PARENTHESES: LazyLock<Regex> =
 #[must_use]
 pub fn format_genre(genre: &str) -> String {
     formatting::format_until_stable(genre.to_string(), |genre| format_genre_once(genre))
+}
+
+/// Return the year of a chart genre such as "2017 charts", which formats to "Pop".
+///
+/// The year belongs in the year tag of the track, since the genre keeps only "Pop".
+#[must_use]
+pub fn charts_year(genre: &str) -> Option<u16> {
+    RE_CHARTS
+        .captures(genre.trim())
+        .and_then(|captures| captures.get(1))
+        .and_then(|year| year.as_str().parse().ok())
 }
 
 /// Apply one pass of the genre formatting rules.
@@ -659,6 +674,7 @@ fn format_genre_once(genre: &str) -> String {
     for (regex, replacement) in REGEX_MAPPINGS.iter() {
         formatting::replace_regex(&mut formatted_genre, regex, replacement);
     }
+    formatting::replace_regex(&mut formatted_genre, &RE_CHARTS, "Pop");
 
     formatting::replace_literal(&mut formatted_genre, "Original Samples / ", "");
     formatting::replace_literal(&mut formatted_genre, " / ", ", ");
@@ -1240,5 +1256,33 @@ mod test_eurodance {
     #[test]
     fn eurodance_in_a_list_stays_an_item() {
         assert_eq!(format_genre("Pop, Euro-House"), "Pop, Eurodance");
+    }
+}
+
+#[cfg(test)]
+mod test_charts_genre {
+    use super::*;
+
+    #[test]
+    fn a_charts_genre_is_pop() {
+        assert_eq!(format_genre("2017 charts"), "Pop");
+        assert_eq!(format_genre("2019 Charts"), "Pop");
+        assert_eq!(format_genre("2017 chart"), "Pop");
+    }
+
+    #[test]
+    fn the_year_comes_from_a_charts_genre() {
+        assert_eq!(charts_year("2017 charts"), Some(2017));
+        assert_eq!(charts_year(" 2019 Charts "), Some(2019));
+        assert_eq!(charts_year("2017 chart"), Some(2017));
+    }
+
+    #[test]
+    fn other_genres_have_no_year() {
+        assert_eq!(charts_year("Pop"), None);
+        assert_eq!(charts_year("Charts"), None);
+        assert_eq!(charts_year("2017"), None);
+        assert_eq!(charts_year("Hip-Hop 2024"), None);
+        assert_eq!(charts_year("Top 40 charts"), None);
     }
 }

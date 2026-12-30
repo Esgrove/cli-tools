@@ -24,6 +24,7 @@ use lofty::ogg::OggPictureStorage;
 use lofty::ogg::tag::VorbisComments;
 use lofty::picture::Picture;
 use lofty::prelude::{Accessor, TagExt};
+use lofty::tag::items::Timestamp;
 use tempfile::Builder;
 
 use crate::file_format::FileFormat;
@@ -39,6 +40,8 @@ const REMOVED_ID3_FRAMES: [&str; 2] = ["USLT", "SYLT"];
 const VORBIS_KEYS: [&str; 4] = ["ARTIST", "TITLE", "ALBUM", "GENRE"];
 /// Frame id of a general encapsulated object, which Serato uses for its data.
 const GEOB_FRAME_ID: &str = "GEOB";
+/// Frame id of the year in an `ID3v2.3` tag, which `ID3v2.4` replaced with the recording time.
+const YEAR_FRAME_ID: &str = "TYER";
 
 /// Track tag data with current and formatted field values.
 #[derive(Debug, Default, Clone)]
@@ -51,6 +54,8 @@ pub struct TrackTags {
     pub current_album: String,
     /// Genre value currently read from the file.
     pub current_genre: String,
+    /// Year currently read from the file.
+    pub current_year: Option<u16>,
     /// Current combined display name derived from artist and title.
     pub current_name: String,
     /// Final combined display name after formatting.
@@ -63,6 +68,8 @@ pub struct TrackTags {
     pub formatted_album: String,
     /// Final formatted genre value.
     pub formatted_genre: String,
+    /// Final year, which differs from the current one only when a chart genre gives a file without a year its year.
+    pub formatted_year: Option<u16>,
     /// Whether downstream processing marked the tags for update.
     pub update_needed: bool,
     /// `ID3v2` frames with clearly wrong content that reading repaired or removed,
@@ -154,7 +161,12 @@ impl TrackTags {
         }
         let album = into_nfc(tag.album().unwrap_or_default().into_owned());
         let genre = into_nfc(tag.genre().unwrap_or_default().into_owned());
-        Self::new(current_name, artist, title, album, genre)
+        let year = tag.year();
+        Self {
+            current_year: year,
+            formatted_year: year,
+            ..Self::new(current_name, artist, title, album, genre)
+        }
     }
 
     /// Returns true if any of the formatted tag fields differ from their current value,
@@ -167,6 +179,7 @@ impl TrackTags {
             || self.current_title != self.formatted_title
             || self.current_album != self.formatted_album
             || self.current_genre != self.formatted_genre
+            || self.current_year != self.formatted_year
     }
 
     /// Print coloured diff for changes in tags.
@@ -183,6 +196,10 @@ impl TrackTags {
         if self.current_genre != self.formatted_genre {
             print!("{}: ", "Genre".bold());
             print_diff(&self.current_genre, &self.formatted_genre);
+        }
+        if self.current_year != self.formatted_year {
+            print!("{}: ", "Year".bold());
+            print_diff(&year_label(self.current_year), &year_label(self.formatted_year));
         }
         for repair in &self.repaired_frames {
             println!("{}: {}", "Repair".bold(), repair.yellow());
@@ -301,6 +318,22 @@ impl FileTags {
             Self::Id3(tag) => tag.genre(),
             Self::Vorbis(tag) => tag.genre(),
             Self::Mp4(tag) => tag.genre(),
+        }
+    }
+
+    /// Return the year of the recording date if present.
+    ///
+    /// An `ID3v2.3` tag can keep the year in a "TYER" frame instead of a recording date.
+    #[must_use]
+    pub fn year(&self) -> Option<u16> {
+        match self {
+            Self::Id3(tag) => tag.date().map(|date| date.year).or_else(|| {
+                tag.get_text(&FrameId::Valid(Cow::Borrowed(YEAR_FRAME_ID)))
+                    .and_then(|year| year.trim().get(..4))
+                    .and_then(|year| year.parse().ok())
+            }),
+            Self::Vorbis(tag) => tag.date().map(|date| date.year),
+            Self::Mp4(tag) => tag.date().map(|date| date.year),
         }
     }
 
@@ -536,6 +569,11 @@ fn read_id3_tags(track: &Track) -> anyhow::Result<ReadTags> {
     }
 }
 
+/// Return a year for printing, or an empty string when there is none.
+fn year_label(year: Option<u16>) -> String {
+    year.map_or_default(|year| year.to_string())
+}
+
 /// Return the tag value, or `None` when it holds only whitespace.
 fn non_blank(value: Option<Cow<'_, str>>) -> Option<Cow<'_, str>> {
     value.filter(|value| !value.trim().is_empty())
@@ -558,7 +596,17 @@ fn write_staged(track: &Track, write: impl FnOnce(&Path) -> anyhow::Result<()>) 
 }
 
 /// Set the artist, title, album, and genre through lofty's generic accessors, removing the empty ones.
+///
+/// The year is written only when it changed, so an existing recording date is never rewritten.
 fn set_accessor_fields(tag: &mut impl Accessor, tags: &TrackTags) {
+    if let Some(year) = tags.formatted_year
+        && tags.current_year != tags.formatted_year
+    {
+        tag.set_date(Timestamp {
+            year,
+            ..Timestamp::default()
+        });
+    }
     if tags.formatted_artist.is_empty() {
         tag.remove_artist();
     } else {
@@ -734,6 +782,21 @@ mod test_track_tags {
             tags.changed(),
             "Expected changed() to be true when formatted_genre differs"
         );
+    }
+
+    #[test]
+    fn a_year_from_a_chart_genre_is_a_change() {
+        let mut tags = create_matching_tags();
+        tags.formatted_year = Some(2017);
+        assert!(tags.changed());
+    }
+
+    #[test]
+    fn the_same_year_is_no_change() {
+        let mut tags = create_matching_tags();
+        tags.current_year = Some(2017);
+        tags.formatted_year = Some(2017);
+        assert!(!tags.changed());
     }
 
     #[test]
