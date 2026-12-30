@@ -250,8 +250,8 @@ pub static GENRE_MAPPINGS: LazyLock<HashMap<&'static str, &'static str>> = LazyL
         ("HOUSE DISCO", "House Disco"),
         ("HOUSE ELECTRO", "House Electro"),
         ("HOUSE ELECTRONICA", "House"),
-        ("HOUSE EURODANCE NEW", "House Eurodance"),
-        ("HOUSE EURODANCE", "House Eurodance"),
+        ("HOUSE EURODANCE NEW", "Eurodance"),
+        ("HOUSE EURODANCE", "Eurodance"),
         ("HOUSE FUNKY JAM", "House Funky"),
         ("HOUSE FUNKY", "House Funky"),
         ("HOUSE JAM CHILL", "House"),
@@ -324,7 +324,7 @@ pub static GENRE_MAPPINGS: LazyLock<HashMap<&'static str, &'static str>> = LazyL
         ("POP 1", "Pop"),
         ("POP 80s SYNTH", "Pop 80s"),
         ("POP 80s", "Pop 80s"),
-        ("POP 90s EURODANCE", "House Eurodance"),
+        ("POP 90s EURODANCE", "Eurodance"),
         ("POP 90s", "Pop 90s"),
         ("POP CHILL 1", "Pop"),
         ("POP CHILL HITAAT", "Pop"),
@@ -391,7 +391,7 @@ static RE_REPEATED_COMMAS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r",(?:\s*,)+").expect("Failed to compile repeated commas regex"));
 
 /// Map various genres to the correct version
-static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 56]> = LazyLock::new(|| {
+static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 57]> = LazyLock::new(|| {
     [
         (
             Regex::new(r"(?i)\br\s*[&'n]*\s*b\b").expect("Failed to compile R&B regex"),
@@ -616,6 +616,12 @@ static REGEX_MAPPINGS: LazyLock<[(Regex, &'static str); 56]> = LazyLock::new(|| 
         (
             Regex::new(r"(?i)\s+x\s+").expect("Failed to compile X separator regex"),
             ", ",
+        ),
+        // Eurodance is one word, unlike the wide-first genres, so the main genre ordering never splits it
+        (
+            Regex::new(r"(?i)\b(?:House,? Eurodance|Euro[- ]?(?:Dance|House)|Dance, Euro|Italodance)\b")
+                .expect("Failed to compile Eurodance regex"),
+            "Eurodance",
         ),
     ]
 });
@@ -1198,5 +1204,41 @@ mod test_genre_sort_order {
     #[test]
     fn short_words_stay_lowercase() {
         assert_sorts_as("Musiques du monde", "Musiques du Monde");
+    }
+}
+
+#[cfg(test)]
+mod test_eurodance {
+    use super::*;
+
+    #[test]
+    fn every_spelling_is_eurodance() {
+        for genre in [
+            "Eurodance",
+            "House, Eurodance",
+            "House Eurodance",
+            "Euro-dance",
+            "Euro Dance",
+            "Dance, Euro",
+            "Euro-House",
+            "Euro House",
+            "Italodance",
+        ] {
+            let formatted = format_genre(genre);
+            assert_eq!(formatted, "Eurodance", "{genre:?}");
+            assert_eq!(format_genre(&formatted), formatted, "{genre:?} is not stable");
+        }
+    }
+
+    #[test]
+    fn eurodance_folders_default_to_eurodance() {
+        for folder in ["HOUSE EURODANCE", "HOUSE EURODANCE NEW", "POP 90s EURODANCE"] {
+            assert_eq!(GENRE_MAPPINGS.get(folder), Some(&"Eurodance"), "{folder}");
+        }
+    }
+
+    #[test]
+    fn eurodance_in_a_list_stays_an_item() {
+        assert_eq!(format_genre("Pop, Euro-House"), "Pop, Eurodance");
     }
 }

@@ -1919,6 +1919,18 @@ static GENRE_TEST_DATA: &[TextTestData] = &[
         input: "Soul X Boogie X Jazz",
         correct: "Soul, Boogie, Jazz",
     },
+    TextTestData {
+        input: "House, Eurodance",
+        correct: "Eurodance",
+    },
+    TextTestData {
+        input: "Euro-House",
+        correct: "Eurodance",
+    },
+    TextTestData {
+        input: "Dance, Euro",
+        correct: "Eurodance",
+    },
 ];
 
 /// File names without the extension with the artist and title read from them.
