@@ -135,7 +135,7 @@ impl LaunchRequest {
         not(windows),
         expect(clippy::unused_self, reason = "only Windows has a clipboard with cut files")
     )]
-    fn finish(&self) {
+    const fn finish(&self) {
         #[cfg(windows)]
         if let Some(Err(error)) = self.clipboard.as_ref().map(ClipboardFiles::clear_after_move) {
             tracing::warn!("{error:#}");
