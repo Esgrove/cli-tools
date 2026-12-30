@@ -219,6 +219,8 @@ mod test_launch {
         assert!(request.claim_queue(&path).unwrap().is_none());
         assert_eq!(queue.jobs().len(), 1);
         assert!(requests.try_recv().is_err());
+        // A second copy into the same directory would wait for an answer about the existing file.
+        request.job.as_mut().unwrap().target = tree.join("again");
         assert_eq!(request.run(&queue).unwrap(), None);
         assert_eq!(queue.jobs().len(), 2);
         assert!(queue.wait_until_idle(Duration::from_secs(30)));

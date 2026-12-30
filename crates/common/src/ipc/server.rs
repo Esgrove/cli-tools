@@ -214,7 +214,11 @@ impl IpcListener {
             match self.socket.listener.accept() {
                 Ok((stream, _)) => {
                     if let Err(error) = configure_client(&stream, self.options) {
-                        on_error(anyhow::Error::new(error).context("Failed to configure an IPC client"));
+                        // macOS fails socket options with EINVAL once the peer has closed,
+                        // which only means the client left before it was served.
+                        if error.kind() != io::ErrorKind::InvalidInput {
+                            on_error(anyhow::Error::new(error).context("Failed to configure an IPC client"));
+                        }
                         continue;
                     }
                     let handler = Arc::clone(&handler);
@@ -575,8 +579,11 @@ mod test_listener {
 
     #[test]
     fn clients_that_leave_at_once_never_hide_the_server() {
+        // A Unix socket refuses connections past its listen backlog, 128 on macOS,
+        // and the server accepts a burst only after its poll interval.
+        let client_count = if cfg!(windows) { 300 } else { 100 };
         let server = EchoServer::start(IpcAccess::Owner);
-        for _ in 0..300 {
+        for _ in 0..client_count {
             drop(connect(&server.path, WAIT).unwrap());
         }
         assert_eq!(send(&server.path, b"hello", WAIT).unwrap(), b"hello");

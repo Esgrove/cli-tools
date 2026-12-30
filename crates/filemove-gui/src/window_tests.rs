@@ -295,16 +295,16 @@ async fn settings_count_at_once_and_are_saved(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(settings, |_, window, cx| {
-        window.press("down", cx);
+        // A menu opens with its checked item highlighted, "Compare the contents", followed by "Compare the size".
         window.press("down", cx);
         window.press("enter", cx);
-        // "Automatic" comes first and "SSD" third.
+        // "Automatic" comes first and is checked, and "SSD" is third.
         window.click((DRIVE_TYPE, 0_usize), cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(settings, |_, window, cx| {
-        for key in ["down", "down", "down", "enter"] {
+        for key in ["down", "down", "enter"] {
             window.press(key, cx);
         }
     })

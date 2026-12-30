@@ -285,7 +285,7 @@ fn a_valid_remux_replaces_the_original() {
 /// Permission bits of a file.
 #[cfg(unix)]
 fn file_mode(path: &Path) -> u32 {
-    fs::metadata(path).unwrap().permissions().mode() & 0o777
+    fs::metadata(path).expect("file should exist").permissions().mode() & 0o777
 }
 
 #[cfg(unix)]
