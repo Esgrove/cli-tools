@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand};
-use clap_complete::Shell;
+use clap::{Parser, Subcommand};
+use cli_tools_common::CompletionArgs;
 use colored::Colorize;
 
 use track_rename::track::Track;
@@ -27,7 +27,7 @@ struct Args {
     debug: bool,
 
     /// Verbose output
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     verbose: bool,
 }
 
@@ -36,38 +36,15 @@ struct Args {
 enum TrackprintCommand {
     /// Generate shell completion script
     #[command(name = "completion")]
-    Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install completion script to the shell's completion directory
-        #[arg(short = 'I', long)]
-        install: bool,
-
-        /// Print verbose output
-        #[arg(short, long)]
-        verbose: bool,
-    },
+    Completion(CompletionArgs),
 }
 
 /// Parse the command line arguments and run the command.
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    if let Some(TrackprintCommand::Completion {
-        shell,
-        install,
-        verbose,
-    }) = &args.command
-    {
-        return cli_tools_common::generate_shell_completion(
-            *shell,
-            Args::command(),
-            *install,
-            *verbose,
-            env!("CARGO_BIN_NAME"),
-        );
+    if let Some(TrackprintCommand::Completion(completion)) = &args.command {
+        return completion.generate::<Args>(args.verbose, env!("CARGO_BIN_NAME"));
     }
 
     let tracks = collect_input_tracks(&args.paths)?;

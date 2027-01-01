@@ -37,7 +37,6 @@ default = ["cli"]
 cli = [
     "cli-tools-common/completion",
     "dep:clap",
-    "dep:clap_complete",
     "dep:cli-tools-version",
     "dep:filefind-common",
 ]
@@ -65,7 +64,6 @@ toml = { workspace = true }
 unicode-normalization = { workspace = true }
 
 clap = { workspace = true, optional = true }
-clap_complete = { workspace = true, optional = true }
 filefind-common = { workspace = true, optional = true }
 
 [dev-dependencies]

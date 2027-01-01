@@ -1778,7 +1778,6 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-db",
  "cli-tools-serato",
