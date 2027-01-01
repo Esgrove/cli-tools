@@ -16,13 +16,13 @@ use cli_tools_common::file_handling::{
     stage_file_copy, stage_file_copy_pipelined,
 };
 use cli_tools_common::{
-    OverwritePolicy, PathChange, RegularFileIdentity, RenameOutcome, TargetReservations, paths_refer_to_same_entry,
-    safe_rename,
+    OverwritePolicy, PathChange, PowerRequest, RegularFileIdentity, RenameOutcome, TargetReservations,
+    paths_refer_to_same_entry, safe_rename,
 };
 use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, LockInfo, normalize_lock_path};
 
 use crate::conflict::{Conflict, ConflictDecision, ConflictFile, ConflictGate, free_numbered_path};
-use crate::control::JobControl;
+use crate::control::{JobControl, WakeRequest};
 use crate::job::{FileOutcome, FileResult, Operation};
 use crate::options::{ConflictPolicy, TransferOptions, VerifyMode};
 use crate::planner::PlannedFile;
@@ -118,7 +118,7 @@ pub struct LockedBatch {
     pub refused: Vec<Option<String>>,
 }
 
-/// The file operations that a transfer needs.
+/// The operations of the operating system that a transfer needs.
 pub trait TransferBackend: Send + Sync {
     /// Rename a file on its volume.
     ///
@@ -150,6 +150,14 @@ pub trait TransferBackend: Send + Sync {
     /// # Errors
     /// Returns `InvalidInput` when the source changed, or any I/O error.
     fn remove_source(&self, source: &Path, identity: Option<RegularFileIdentity>) -> io::Result<()>;
+
+    /// A request that keeps the computer awake while a job works, or `None` when it may go to sleep.
+    ///
+    /// # Errors
+    /// Returns an error if the operating system refuses the request.
+    fn wake_request(&self) -> io::Result<Option<Box<dyn WakeRequest>>> {
+        Ok(None)
+    }
 }
 
 /// Receives the progress of one file.
@@ -232,6 +240,10 @@ impl TransferBackend for SystemBackend {
 
     fn remove_source(&self, source: &Path, identity: Option<RegularFileIdentity>) -> io::Result<()> {
         remove_copied_source(source, identity)
+    }
+
+    fn wake_request(&self) -> io::Result<Option<Box<dyn WakeRequest>>> {
+        Ok(Some(Box::new(PowerRequest::new("Filemove is transferring files")?)))
     }
 }
 

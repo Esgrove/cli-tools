@@ -11,6 +11,7 @@ use cli_tools_common::{OverwritePolicy, RegularFileIdentity, RenameOutcome};
 #[cfg(windows)]
 use windows_registry::CURRENT_USER;
 
+use crate::control::WakeRequest;
 #[cfg(windows)]
 use crate::explorer::ExplorerIntegration;
 use crate::transfer::{SystemBackend, TransferBackend};
@@ -19,6 +20,17 @@ use crate::transfer::{SystemBackend, TransferBackend};
 pub struct HookedBackend {
     /// The hook. Its error fails the copy.
     before_copy: CopyHook,
+    /// Records the requests to keep the computer awake, which are not made without it.
+    wake_log: Option<WakeLog>,
+}
+
+/// Records when jobs keep the computer awake, without asking the operating system. Clones share the record.
+#[derive(Debug, Default, Clone)]
+pub struct WakeLog {
+    /// Every change, in order. The end of a request counts as one that lets the computer sleep.
+    changes: Arc<Mutex<Vec<bool>>>,
+    /// Whether the requests fail.
+    is_refused: bool,
 }
 
 /// Lets the copies wait until the test opens it.
@@ -41,6 +53,10 @@ pub struct TemporaryExplorer {
     root: String,
 }
 
+/// A request that only changes its log.
+#[derive(Debug)]
+struct LoggedWakeRequest(WakeLog);
+
 /// Called with the path of every file that is about to be copied.
 type CopyHook = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
@@ -59,7 +75,15 @@ impl HookedBackend {
     pub fn new(before_copy: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static) -> Self {
         Self {
             before_copy: Box::new(before_copy),
+            wake_log: None,
         }
+    }
+
+    /// Record the requests to keep the computer awake.
+    #[must_use]
+    pub fn with_wake_log(mut self, log: WakeLog) -> Self {
+        self.wake_log = Some(log);
+        self
     }
 }
 
@@ -86,6 +110,39 @@ impl TransferBackend for HookedBackend {
 
     fn remove_source(&self, source: &Path, identity: Option<RegularFileIdentity>) -> io::Result<()> {
         SystemBackend::default().remove_source(source, identity)
+    }
+
+    fn wake_request(&self) -> io::Result<Option<Box<dyn WakeRequest>>> {
+        Ok(self.wake_log.as_ref().map(WakeLog::request))
+    }
+}
+
+impl WakeLog {
+    /// Create a log whose requests fail.
+    #[must_use]
+    pub fn refusing() -> Self {
+        Self {
+            is_refused: true,
+            ..Self::default()
+        }
+    }
+
+    /// Create a request that is recorded here.
+    #[must_use]
+    pub fn request(&self) -> Box<dyn WakeRequest> {
+        Box::new(LoggedWakeRequest(self.clone()))
+    }
+
+    /// Whether the computer was kept awake, after every change so far.
+    #[must_use]
+    pub fn changes(&self) -> Vec<bool> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Add a change.
+    fn push(&self, is_active: bool) {
+        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        changes.push(is_active);
     }
 }
 
@@ -130,5 +187,21 @@ impl TemporaryExplorer {
 impl Drop for TemporaryExplorer {
     fn drop(&mut self) {
         let _ = CURRENT_USER.remove_tree(&self.root);
+    }
+}
+
+impl WakeRequest for LoggedWakeRequest {
+    fn set_active(&mut self, is_active: bool) -> io::Result<()> {
+        if self.0.is_refused {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.0.push(is_active);
+        Ok(())
+    }
+}
+
+impl Drop for LoggedWakeRequest {
+    fn drop(&mut self) {
+        self.0.push(false);
     }
 }

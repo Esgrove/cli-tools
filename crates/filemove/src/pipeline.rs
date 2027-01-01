@@ -19,7 +19,7 @@ use std::time::Duration;
 use cli_tools_common::available_disk_space;
 
 use crate::conflict::{ConflictGate, ConflictResolver};
-use crate::control::{JobControl, StopMode};
+use crate::control::{JobControl, StayAwake, StopMode};
 use crate::job::{FileOutcome, FileResult, JobState, Operation, TransferJob};
 use crate::observer::{FileNumber, JobProgress, TransferEvent, TransferObserver};
 use crate::planner::{PlanItem, PlannedFile, Planner};
@@ -620,6 +620,7 @@ pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary
         problems: Mutex::default(),
         fatal: Mutex::default(),
     };
+    let _awake = stay_awake(&environment);
 
     let emptied = thread::scope(|scope| {
         let (verify, unverified) = sync_channel(1);
@@ -650,9 +651,24 @@ pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary
     }
 }
 
+/// Keep the computer awake until the result is dropped, or warn that it may go to sleep.
+fn stay_awake<'a>(environment: &JobEnvironment<'a>) -> Option<StayAwake<'a>> {
+    let control = environment.control;
+    environment
+        .backend
+        .wake_request()
+        .and_then(|request| request.map(|request| control.stay_awake(request)).transpose())
+        .unwrap_or_else(|error| {
+            let warning = format!("The computer may go to sleep during the transfer: {error}");
+            environment.observer.on_event(TransferEvent::Warning(&warning));
+            None
+        })
+}
+
 #[cfg(test)]
 mod test_run_job {
     use std::fs;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -662,7 +678,7 @@ mod test_run_job {
     use super::*;
     use crate::conflict::SkipConflicts;
     use crate::options::{ConflictPolicy, TransferOptions};
-    use crate::test_support::HookedBackend;
+    use crate::test_support::{HookedBackend, WakeLog};
     use crate::transfer::SystemBackend;
 
     /// Keeps the events as text.
@@ -673,6 +689,7 @@ mod test_run_job {
         planned: Mutex<Option<(u64, u64)>>,
         started: Mutex<Vec<PathBuf>>,
         finished: Mutex<Vec<FileResult>>,
+        warnings: Mutex<Vec<String>>,
     }
 
     /// Everything a test run needs, with a backend that never renames.
@@ -691,6 +708,7 @@ mod test_run_job {
                 TransferEvent::Changed(change) => self.changes.lock().unwrap().push(change.clone()),
                 TransferEvent::Planned { files, bytes } => *self.planned.lock().unwrap() = Some((files, bytes)),
                 TransferEvent::FileStarted { source, .. } => self.started.lock().unwrap().push(source.to_path_buf()),
+                TransferEvent::Warning(warning) => self.warnings.lock().unwrap().push(warning.to_string()),
                 _ => {}
             }
         }
@@ -1000,6 +1018,47 @@ mod test_run_job {
             assert_eq!(running.join().unwrap().state, JobState::Finished);
         });
         assert_eq!(tree.files(), targets);
+    }
+
+    #[test]
+    fn the_computer_stays_awake_until_the_job_ends() {
+        for (error, expected) in [
+            (None, JobState::Finished),
+            (Some(io::ErrorKind::StorageFull), JobState::Failed),
+        ] {
+            let (tree, _) = tree_with_files();
+            let log = WakeLog::default();
+            let during = log.clone();
+            let mut setup = Setup::new(move |_| {
+                assert_eq!(during.changes(), [true]);
+                error.map_or(Ok(()), |error| Err(error.into()))
+            });
+            setup.backend = setup.backend.with_wake_log(log.clone());
+            assert_eq!(setup.run(&job(&tree, Operation::Copy)).state, expected);
+            assert_eq!(log.changes(), [true, false]);
+        }
+    }
+
+    #[test]
+    fn the_computer_may_sleep_again_after_a_panic() {
+        let (tree, _) = tree_with_files();
+        let log = WakeLog::default();
+        let mut setup = Setup::new(|_| panic!("a bug"));
+        setup.backend = setup.backend.with_wake_log(log.clone());
+        let job = job(&tree, Operation::Copy);
+        catch_unwind(AssertUnwindSafe(|| setup.run(&job))).unwrap_err();
+        assert_eq!(log.changes(), [true, false]);
+    }
+
+    #[test]
+    fn a_refused_request_to_stay_awake_is_a_warning() {
+        let (tree, _) = tree_with_files();
+        let mut setup = Setup::new(|_| Ok(()));
+        setup.backend = setup.backend.with_wake_log(WakeLog::refusing());
+        assert_eq!(setup.run(&job(&tree, Operation::Copy)).state, JobState::Finished);
+        let warnings = setup.recorder.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("may go to sleep"), "{warnings:?}");
     }
 
     #[test]
