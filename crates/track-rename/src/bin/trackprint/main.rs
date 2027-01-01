@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cli_tools_common::CompletionArgs;
+use cli_tools_common::{CompletionArgs, resolve_input_paths};
 use colored::Colorize;
 
 use track_rename::track::Track;
@@ -73,18 +73,11 @@ fn main() -> Result<()> {
 }
 
 /// Resolve input paths and collect all supported audio tracks, sorted by name.
+///
+/// A path that is given more than once is collected once.
 fn collect_input_tracks(paths: &[PathBuf]) -> Result<Vec<Track>> {
-    let resolved_paths = if paths.is_empty() {
-        vec![utils::resolve_input_path(None)?]
-    } else {
-        paths
-            .iter()
-            .map(|path| utils::resolve_input_path(Some(path.as_path())))
-            .collect::<Result<Vec<_>>>()?
-    };
-
     let mut tracks = Vec::new();
-    for path in resolved_paths {
+    for path in resolve_input_paths(paths)? {
         if path.is_file() {
             if let Some(track) = Track::try_from_path(&path) {
                 tracks.push(track);

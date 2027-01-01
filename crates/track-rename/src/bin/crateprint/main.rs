@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cli_tools_common::CompletionArgs;
+use cli_tools_common::{CompletionArgs, resolve_required_input_path};
 use colored::Colorize;
 
 use track_rename::serato::serato_crate::{self, SeratoCrate};
@@ -48,8 +48,7 @@ fn main() -> Result<()> {
     }
 
     let input_path = if let Some(path) = &args.path {
-        dunce::canonicalize(path)
-            .with_context(|| format!("Input path does not exist or is not accessible: '{}'", path.display()))?
+        resolve_required_input_path(path)?
     } else {
         let Some(default_directory) = serato_crate::default_subcrates_directory()? else {
             anyhow::bail!(

@@ -144,6 +144,50 @@ fn prints_several_paths_in_sorted_order() {
 }
 
 #[test]
+fn a_path_given_twice_is_printed_once() {
+    let tree = TempTree::new();
+    copy_fixture(
+        &tree,
+        "basic_tags",
+        "Basic Tags - Song - 16-44",
+        "mp3",
+        "Music/track.mp3",
+    );
+    let directory = tree.join("Music");
+
+    let output = run_trackprint(&[&directory, &directory.join("..").join("Music"), &directory]);
+
+    assert_success(&output);
+    let text = stdout(&output);
+    assert_eq!(text.matches("track.mp3").count(), 1, "{text}");
+}
+
+#[test]
+fn spaces_around_a_path_are_ignored() {
+    let tree = TempTree::new();
+    copy_fixture(
+        &tree,
+        "basic_tags",
+        "Basic Tags - Song - 16-44",
+        "mp3",
+        "Music/track.mp3",
+    );
+
+    let output = run_trackprint(&[Path::new(&format!(" {} ", tree.join("Music").display()))]);
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("track.mp3"), "{}", stdout(&output));
+}
+
+#[test]
+fn the_completion_command_accepts_verbose_after_it() {
+    let output = run_trackprint(&["completion", "bash", "--verbose"].map(Path::new));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("_trackprint()"), "{}", stdout(&output));
+}
+
+#[test]
 fn hidden_files_are_not_printed() {
     let tree = TempTree::new();
     copy_fixture(&tree, "basic_tags", "Basic Tags - Song - 16-44", "mp3", ".hidden.mp3");

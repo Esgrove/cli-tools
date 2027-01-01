@@ -145,6 +145,24 @@ fn directory_without_crates_prints_a_notice() {
 }
 
 #[test]
+fn spaces_around_a_path_are_ignored() {
+    let path = format!(" {} ", crate_fixture().display());
+
+    let output = run_crateprint(&[], Path::new(&path));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("TEST: 5 tracks"), "{}", stdout(&output));
+}
+
+#[test]
+fn the_completion_command_accepts_verbose_after_it() {
+    let output = run_crateprint(&["completion", "--verbose"], Path::new("bash"));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("_crateprint()"), "{}", stdout(&output));
+}
+
+#[test]
 fn missing_path_fails() {
     let tree = TempTree::new();
 
