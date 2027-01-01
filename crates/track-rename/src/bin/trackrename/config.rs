@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::RenamerArgs;
 
-use cli_tools_common::colorize_bool;
+use cli_tools_common::{colorize_bool, print_yellow};
 use track_rename::serato::serato_crate;
 
 /// Section of the shared `cli-tools.toml` user config that holds the trackrename settings.
@@ -102,10 +102,7 @@ impl Config {
     fn serato_subcrates_directory(verbose: bool) -> Option<PathBuf> {
         serato_crate::default_subcrates_directory().unwrap_or_else(|error| {
             if verbose {
-                eprintln!(
-                    "{}",
-                    format!("Could not determine Serato Subcrates directory: {error}").yellow()
-                );
+                print_yellow!("Could not determine Serato Subcrates directory: {error}");
             }
             None
         })

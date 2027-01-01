@@ -10,7 +10,9 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use anyhow::Context;
-use cli_tools_common::{OverwritePolicy, StagedFile, into_nfc, path_to_file_stem_string, path_to_filename_string};
+use cli_tools_common::{
+    OverwritePolicy, StagedFile, into_nfc, path_to_file_stem_string, path_to_filename_string, print_yellow,
+};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
@@ -176,13 +178,9 @@ impl Track {
 
     /// Print a warning for files that are likely Dropbox online-only placeholders.
     pub fn print_zero_size_warning(&self) {
-        eprintln!(
-            "{}",
-            format!(
-                "WARNING: Skipping zero-size file (likely a Dropbox online-only file that is not synced): {}",
-                self.path.display()
-            )
-            .yellow()
+        print_yellow!(
+            "WARNING: Skipping zero-size file (likely a Dropbox online-only file that is not synced): {}",
+            self.path.display()
         );
     }
 

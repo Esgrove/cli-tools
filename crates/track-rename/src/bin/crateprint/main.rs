@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cli_tools_common::{CompletionArgs, resolve_required_input_path};
+use cli_tools_common::{CompletionArgs, print_error, resolve_required_input_path};
 use colored::Colorize;
 
 use track_rename::serato::serato_crate::{self, SeratoCrate};
@@ -86,7 +86,7 @@ fn main() -> Result<()> {
                     print_crate(&serato_crate, args.tracks, args.verbose);
                 }
                 Err(error) => {
-                    eprintln!("{} Failed to parse {}: {error}", "Error:".red().bold(), path.display());
+                    print_error!("Failed to parse {}: {error}", path.display());
                 }
             }
         }

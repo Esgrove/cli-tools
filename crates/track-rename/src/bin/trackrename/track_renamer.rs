@@ -902,13 +902,9 @@ impl TrackRenamer {
 
         if !subcrates_directory.is_dir() {
             if self.config.verbose {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "Serato Subcrates directory not found: {}",
-                        subcrates_directory.display()
-                    )
-                    .yellow()
+                print_yellow!(
+                    "Serato Subcrates directory not found: {}",
+                    subcrates_directory.display()
                 );
             }
             return;
@@ -927,10 +923,7 @@ impl TrackRenamer {
                 }
                 Err(error) => {
                     if self.config.verbose {
-                        eprintln!(
-                            "{}",
-                            format!("Failed to read existing Duplicates crate, creating new: {error}").yellow()
-                        );
+                        print_yellow!("Failed to read existing Duplicates crate, creating new: {error}");
                     }
                     let mut new_crate = SeratoCrate::new("Duplicates");
                     new_crate.add_tracks(new_paths);
@@ -946,14 +939,10 @@ impl TrackRenamer {
         match duplicates_crate.write_to_file(&crate_path) {
             Ok(()) => {
                 if !self.config.silent {
-                    println!(
-                        "{}",
-                        format!(
-                            "Updated Serato crate: {} ({} tracks)",
-                            dunce::simplified(&crate_path).display(),
-                            duplicates_crate.track_count(),
-                        )
-                        .green()
+                    print_green!(
+                        "Updated Serato crate: {} ({} tracks)",
+                        dunce::simplified(&crate_path).display(),
+                        duplicates_crate.track_count(),
                     );
                 }
             }

@@ -438,7 +438,7 @@ impl FileTags {
                 if !warnings.is_empty() {
                     eprintln!();
                     for warning in &warnings {
-                        eprintln!("{}", warning.yellow());
+                        print_yellow!("{warning}");
                     }
                     if verbose {
                         print_tag_data(&read.tags);

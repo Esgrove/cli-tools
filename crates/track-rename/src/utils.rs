@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
-use colored::Colorize;
 use rayon::prelude::*;
 
 pub use cli_tools_common::{
@@ -12,7 +11,7 @@ pub use cli_tools_common::{
     resolve_input_path,
 };
 
-use cli_tools_common::{WalkOptions, collect_entries, write_atomically};
+use cli_tools_common::{WalkOptions, collect_entries, print_yellow, write_atomically};
 
 use crate::track::Track;
 
@@ -30,7 +29,7 @@ pub fn collect_tracks(root: &Path) -> Vec<Track> {
         skip_hidden_and_system: true,
     };
     let paths = collect_entries(root, &options, |error| {
-        eprintln!("{}", format!("Failed to read directory entry: {error}").yellow());
+        print_yellow!("Failed to read directory entry: {error}");
     });
     paths.par_iter().filter_map(|path| Track::try_from_path(path)).collect()
 }
@@ -117,10 +116,7 @@ pub fn get_file_modified_time(path: &Path) -> anyhow::Result<u64> {
 pub fn get_tags_from_filename(filename: &str) -> Option<(String, String)> {
     let filename = filename.strip_prefix("Various Artists - ").unwrap_or(filename);
     if !filename.contains(" - ") {
-        eprintln!(
-            "{}",
-            format!("Can't parse full tag data from malformed filename: {filename}").yellow()
-        );
+        print_yellow!("Can't parse full tag data from malformed filename: {filename}");
         return if filename.is_empty() {
             None
         } else {
