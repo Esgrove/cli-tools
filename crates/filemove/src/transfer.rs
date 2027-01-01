@@ -471,11 +471,14 @@ pub fn finish_file(
         modified,
         target,
         policy,
-        copy,
+        mut copy,
         hash,
         options,
     } = staged;
-    let finished = |outcome| Some(TransferredFile::new(source.clone(), target.clone(), size, outcome));
+    let failed = |copy: StagedCopy, reason: String| {
+        let outcome = FileOutcome::Failed(discard_copy(copy, reason));
+        Some(TransferredFile::new(source.clone(), target.clone(), size, outcome))
+    };
 
     // A symbolic link has no contents of its own to compare.
     let verified = options.verify != VerifyMode::None && copy.source_identity().is_some();
@@ -483,21 +486,24 @@ pub fn finish_file(
         progress.verifying();
         match repeat(context, progress, || copy_matches(&copy, hash, context)) {
             Ok(true) => {}
-            Ok(false) => {
-                return finished(FileOutcome::Failed("The copy differs from its source".to_string()));
-            }
+            Ok(false) => return failed(copy, "The copy differs from its source".to_string()),
             Err(_) if !context.control.checkpoint() => return None,
-            Err(error) => {
-                return finished(FileOutcome::Failed(format!("The copy could not be verified: {error}")));
-            }
+            Err(error) => return failed(copy, format!("The copy could not be verified: {error}")),
         }
     }
-    if let Err(reason) = locks.check_held() {
-        return finished(FileOutcome::Failed(reason));
-    }
     let identity = copy.source_identity();
-    if let Err(error) = copy.publish(policy) {
-        return Some(TransferredFile::from_error(source, target, size, &error));
+    let renamed = repeat(context, progress, || {
+        // Another tool may take the file while this one waits for its next attempt.
+        locks.check_held().map_err(io::Error::other)?;
+        copy.try_publish(policy)
+    });
+    match renamed {
+        Ok(_) => {}
+        Err(_) if !context.control.checkpoint() => return None,
+        Err(error) => {
+            let error = io::Error::new(error.kind(), discard_copy(copy, error.to_string()));
+            return Some(TransferredFile::from_error(source, target, size, &error));
+        }
     }
     let created = PathChange::created_file(&target, size, modified);
     let mut published = TransferredFile {
@@ -635,6 +641,14 @@ fn keep_both(file: &PlannedFile, context: &TransferContext<'_>) -> Result<Destin
     })
     .map(|path| Destination::new(path, OverwritePolicy::Error))
     .ok_or_else(|| FileOutcome::Failed("No free name is left for the file".to_string()))
+}
+
+/// Remove a copy that is not published, and name its temporary file in the reason when that stays behind.
+fn discard_copy(copy: StagedCopy, reason: String) -> String {
+    match copy.discard() {
+        Some(path) => format!("{reason}. The temporary copy could not be removed: {}", path.display()),
+        None => reason,
+    }
 }
 
 /// Whether a staged copy has the size of its source, and its hash when there is one.
@@ -1444,5 +1458,174 @@ mod test_with_parent_directory {
         let tree = TempTree::new();
         let result = with_parent_directory(&tree.join("file.txt"), || fs::read(tree.join("missing.txt")));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_publishing_a_copy_in_use {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cli_tools_common::test_support::TempTree;
+    use cli_tools_db::locks::AcquireOutcome;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    use super::*;
+    use crate::conflict::SkipConflicts;
+
+    /// Calls a function before every further attempt.
+    struct OnRetry<F>(F);
+
+    impl<F: Fn() + Sync> FileProgress for OnRetry<F> {
+        fn advance(&self, _: u64) {}
+        fn restart(&self) {}
+        fn verifying(&self) {}
+        fn retrying(&self, _: &io::Error, _: Duration) {
+            (self.0)();
+        }
+    }
+
+    /// Move `from/clip.mkv` while another program has the finished copy open, as a virus scanner does.
+    ///
+    /// The program gets the slot of its open file before every further attempt, and closes the file by emptying it.
+    fn move_while_in_use(
+        tree: &TempTree,
+        control: &JobControl,
+        locks: &JobLocks,
+        on_retry: impl Fn(&mut Option<fs::File>) + Sync,
+    ) -> Option<TransferredFile> {
+        let source = tree.file_with("from/clip.mkv", "contents");
+        let file = PlannedFile {
+            size: 8,
+            modified: fs::metadata(&source).unwrap().modified().ok(),
+            source,
+            target: tree.join("to/clip.mkv"),
+            can_rename: false,
+            duplicate: false,
+        };
+        let context = TransferContext {
+            operation: Operation::Move,
+            control,
+            conflicts: &ConflictGate::new(&SkipConflicts),
+            reservations: &Mutex::new(TargetReservations::new()),
+            backend: &SystemBackend::default(),
+            retry: &RetryPolicy {
+                delays: vec![Duration::from_millis(1); 3],
+            },
+            resumed: false,
+        };
+        let locks = locks.acquire(Operation::Move, std::slice::from_ref(&file)).unwrap();
+        let program = Mutex::new(None);
+        let progress = OnRetry(|| on_retry(&mut program.lock().unwrap()));
+        let StartedFile::Staged(staged) = start_file(&file, &context, &locks, &progress) else {
+            panic!("the file is copied");
+        };
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(staged.copy.path())
+            .unwrap();
+        *program.lock().unwrap() = Some(opened);
+        finish_file(*staged, &context, &locks, &progress)
+    }
+
+    fn control() -> JobControl {
+        JobControl::new(TransferOptions::default())
+    }
+
+    fn failure(done: Option<TransferredFile>) -> String {
+        match done.unwrap().result.outcome {
+            FileOutcome::Failed(reason) => reason,
+            outcome => panic!("{outcome:?}"),
+        }
+    }
+
+    #[test]
+    fn a_copy_is_published_once_the_other_program_closes_it() {
+        let tree = TempTree::new();
+        let retries = AtomicUsize::new(0);
+
+        let done = move_while_in_use(&tree, &control(), &JobLocks::new(None), |program| {
+            if retries.fetch_add(1, Ordering::Relaxed) == 1 {
+                *program = None;
+            }
+        });
+
+        assert_eq!(done.unwrap().result.outcome, FileOutcome::Copied { verified: true });
+        assert_eq!(retries.into_inner(), 2);
+        assert_eq!(tree.snapshot(), ["from/", "to/", "to/clip.mkv: contents"]);
+    }
+
+    #[test]
+    fn a_copy_that_stays_in_use_is_named_in_the_error() {
+        let tree = TempTree::new();
+        let retries = AtomicUsize::new(0);
+
+        let done = move_while_in_use(&tree, &control(), &JobLocks::new(None), |_| {
+            retries.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let reason = failure(done);
+        assert!(reason.contains("os error 32"), "{reason}");
+        assert!(
+            reason.contains(tree.join("to").join("clip.mkv.copy-tmp").to_str().unwrap()),
+            "{reason}"
+        );
+        assert_eq!(retries.into_inner(), 3);
+        assert_eq!(tree.files(), ["from/clip.mkv", "to/clip.mkv.copy-tmp"]);
+    }
+
+    #[test]
+    fn a_cancelled_job_stops_waiting_for_the_other_program() {
+        let tree = TempTree::new();
+        let control = control();
+
+        let done = move_while_in_use(&tree, &control, &JobLocks::new(None), |program| {
+            control.cancel();
+            *program = None;
+        });
+
+        assert!(done.is_none());
+        assert_eq!(tree.files(), ["from/clip.mkv"]);
+    }
+
+    #[test]
+    fn a_target_that_appears_during_the_wait_is_kept() {
+        let tree = TempTree::new();
+
+        let done = move_while_in_use(&tree, &control(), &JobLocks::new(None), |program| {
+            tree.file_with("to/clip.mkv", "other");
+            *program = None;
+        });
+
+        let reason = failure(done);
+        assert!(reason.contains("exists"), "{reason}");
+        assert_eq!(
+            tree.snapshot(),
+            ["from/", "from/clip.mkv: contents", "to/", "to/clip.mkv: other"]
+        );
+    }
+
+    #[test]
+    fn a_lock_that_is_lost_during_the_wait_stops_the_copy() {
+        let tree = TempTree::new();
+        let store = |tool: &str| ActiveLockStore::open_at(tree.join("locks.redb"), tool).unwrap();
+        // The guard reads the database on every check, since the lease is so short.
+        let own = store("filemove").with_ttl_secs(3);
+        let taken = Mutex::new(None);
+
+        let done = move_while_in_use(&tree, &control(), &JobLocks::new(Some(own.clone())), |program| {
+            own.release_all_owned().unwrap();
+            let outcome = store("vconvert").try_acquire(&[tree.join("to/clip.mkv")], "convert");
+            *taken.lock().unwrap() = Some(outcome.unwrap());
+            *program = None;
+        });
+
+        assert!(matches!(*taken.lock().unwrap(), Some(AcquireOutcome::Acquired(_))));
+        let reason = failure(done);
+        assert!(reason.contains("lock on the file was lost"), "{reason}");
+        assert!(tree.exists("from/clip.mkv"));
+        assert!(!tree.exists("to/clip.mkv"));
     }
 }
