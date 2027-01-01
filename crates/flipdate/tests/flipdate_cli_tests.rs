@@ -6,30 +6,20 @@
 //! so every option starts from its default and each test passes the flags it relies on.
 //! The filefind index variables point inside the tree, so no run touches the user's index.
 
-use std::process::{Command, Output};
+use std::process::Output;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command, stdout};
 use filefind_common::Database;
 use filefind_common::test_support::IndexFixture;
 
 /// Run the binary with the given arguments and an isolated home directory.
 fn run_flipdate(tree: &TempTree, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_flipdate"))
+    isolated_command(env!("CARGO_BIN_EXE_flipdate"), &tree.join("home"))
         .args(args)
         .current_dir(tree.path())
         .env("HOME", tree.path())
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        .env("NO_COLOR", "1")
-        .env("FILEFIND_DB", tree.join("home/filefind.db"))
-        .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))
         .output()
         .expect("flipdate should start")
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Realistic library with dated files at several depths, plus files that must stay as they are.
@@ -208,7 +198,7 @@ fn renames_move_the_entries_of_an_existing_filefind_index() {
     let tree = TempTree::new();
     let report = tree.file_with("media/Report 31.12.2020.txt", "report");
     tree.file_with("media/Song 01.05.2021.mp3", "song");
-    let index = IndexFixture::create(&tree.join("home/filefind.db"), &tree.join("media"), &[report]);
+    let index = IndexFixture::create(&tree.join("home/filefind.redb"), &tree.join("media"), &[report]);
 
     let output = run_flipdate(&tree, &["--recurse", "media"]);
 
@@ -271,7 +261,7 @@ fn swap_and_chain_preserve_both_index_rows_and_their_metadata() {
     let swap_second = tree.file_with("media/photo 2023.12.05.jpg", "much longer B payload");
     let chain_first = tree.file_with("media/05.12.2023.jpg", "chain first");
     let chain_second = tree.file_with("media/2023.12.05.jpg", "chain second longer");
-    let db_path = tree.join("home/filefind.db");
+    let db_path = tree.join("home/filefind.redb");
     let index = IndexFixture::create(
         &db_path,
         &tree.join("media"),
@@ -316,7 +306,7 @@ fn swap_with_one_unindexed_input_never_inserts_the_unindexed_file() {
     let tree = TempTree::new();
     let indexed_source = tree.file_with("media/photo 2005.12.23.jpg", "short A");
     tree.file_with("media/photo 2023.12.05.jpg", "unindexed payload");
-    let db_path = tree.join("home/filefind.db");
+    let db_path = tree.join("home/filefind.redb");
     let index = IndexFixture::create(&db_path, &tree.join("media"), &[indexed_source]);
 
     let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
@@ -341,7 +331,7 @@ fn partial_chain_failure_reconciles_completed_move_and_preserved_recovery_path()
     let first = tree.file_with("media/05.12.2023.jpg", "first chain");
     let second = tree.file_with("media/2023.12.05.jpg", "second chain longer");
     tree.dir("media/2005.12.23.jpg");
-    let db_path = tree.join("home/filefind.db");
+    let db_path = tree.join("home/filefind.redb");
     let index = IndexFixture::create(&db_path, &tree.join("media"), &[first, second]);
 
     let output = run_flipdate(&tree, &["media", "--swap", "--force"]);
@@ -428,7 +418,7 @@ fn explicit_symlink_operand_renames_the_link_and_never_traverses_directory_symli
     let Some(file_link) = tree.try_symlink("outside/12.05.2023.jpg", "links/05.12.2023.jpg") else {
         return;
     };
-    let db_path = tree.join("home/filefind.db");
+    let db_path = tree.join("home/filefind.redb");
     let index = IndexFixture::create(&db_path, tree.path(), &[referent, file_link.clone()]);
 
     let output = run_flipdate(&tree, &["links/05.12.2023.jpg"]);
