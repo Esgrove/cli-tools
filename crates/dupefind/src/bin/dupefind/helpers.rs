@@ -16,14 +16,15 @@ use colored::Colorize;
 use indicatif::ProgressBar;
 #[cfg(not(test))]
 use indicatif::ProgressStyle;
-use rayon::prelude::*;
 
 use cli_tools_common::print_yellow;
 pub use cli_tools_dupefind::hash::HashSearchOutcome;
 use cli_tools_dupefind::hash::{HashProgressObserver, find_cached_hash_matches};
 use cli_tools_dupefind::{DupeFileInfo, DuplicateGroup};
-use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
 use cli_tools_media::scan_cache::ScanCache;
+use cli_tools_media::scan_cache::probe::{
+    ProbeCandidate, ProbedVideo, find_cached_videos, probe_videos, store_probed_videos,
+};
 use cli_tools_media::video_info::VideoInfo;
 
 #[cfg(not(test))]
@@ -44,24 +45,6 @@ static HASH_ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Ensures the process `Ctrl+C` handler is registered only once.
 #[cfg(not(test))]
 static CTRLC_HANDLER_INSTALLED: Once = Once::new();
-
-/// Cache-miss video file queued for parallel metadata probing.
-struct ProbeCandidate {
-    /// Path to the video file.
-    path: PathBuf,
-    /// File fingerprint captured before probing, when available.
-    fingerprint: Option<FileFingerprint>,
-}
-
-/// Probed video metadata paired with its path and optional cache fingerprint.
-struct ProbedMetadata {
-    /// Path to the video file.
-    path: PathBuf,
-    /// Probed video metadata.
-    info: VideoInfo,
-    /// File fingerprint captured before probing, when available.
-    fingerprint: Option<FileFingerprint>,
-}
 
 /// Hash progress observer that drives a byte progress bar and prints problems in yellow.
 struct ProgressBarHashObserver {
@@ -296,67 +279,41 @@ fn collect_metadata_for_groups_with_cache(
         return HashMap::new();
     }
 
-    let cached_entries = scan_cache
-        .as_ref()
-        .and_then(|cache| cache.get_all().ok())
-        .unwrap_or_default();
-
-    let mut metadata: HashMap<PathBuf, VideoInfo> = HashMap::new();
-    let mut cache_misses: Vec<ProbeCandidate> = Vec::new();
-
-    for path in &all_files {
-        let fingerprint = fingerprint_file(path).ok();
-        if let Some(path_key) = path.to_str()
-            && let Some(cached) = cached_entries.get(path_key)
-            && fingerprint.is_some_and(|fingerprint| cached.is_current(&fingerprint))
-        {
-            metadata.insert(path.clone(), cached.to_video_info());
-        } else {
-            cache_misses.push(ProbeCandidate {
-                path: path.clone(),
-                fingerprint,
-            });
-        }
-    }
-
-    let cache_hit_count = metadata.len();
-    if cache_hit_count > 0 {
+    let lookup = find_cached_videos(all_files, scan_cache.as_ref(), |_| true);
+    if !lookup.hits.is_empty() {
         println!(
             "Scan cache: {}, {}",
-            cli_tools_common::count_label(cache_hit_count, "hit", "hits"),
-            cli_tools_common::count_label(cache_misses.len(), "miss", "misses")
+            cli_tools_common::count_label(lookup.hits.len(), "hit", "hits"),
+            cli_tools_common::count_label(lookup.misses.len(), "miss", "misses")
         );
     }
+    let mut metadata: HashMap<PathBuf, VideoInfo> = lookup.hits.into_iter().map(|hit| (hit.path, hit.info)).collect();
 
-    if !cache_misses.is_empty() {
-        let probed = collect_metadata_parallel(cache_misses);
-
-        if let Some(mut cache) = scan_cache {
-            let entries: Vec<(&Path, &VideoInfo, FileFingerprint)> = probed
-                .iter()
-                .filter_map(|item| {
-                    item.fingerprint
-                        .map(|fingerprint| (item.path.as_path(), &item.info, fingerprint))
-                })
-                .collect();
-            if let Err(error) = cache.batch_upsert_with_fingerprints(&entries) {
-                print_yellow!("Failed to write scan cache: {error}");
-            }
+    if !lookup.misses.is_empty() {
+        let probed_videos = probe_with_progress_bar(lookup.misses);
+        if let Some(mut cache) = scan_cache
+            && let Err(error) = store_probed_videos(&mut cache, &probed_videos)
+        {
+            print_yellow!("Failed to write scan cache: {error}");
         }
-
-        for item in probed {
-            metadata.insert(item.path, item.info);
+        for video in probed_videos {
+            match video.result {
+                Ok(info) => {
+                    metadata.insert(video.path, info);
+                }
+                Err(error) => eprintln!("Error: {error}"),
+            }
         }
     }
 
     metadata
 }
 
-/// Collect video metadata in parallel using Rayon.
-fn collect_metadata_parallel(files: Vec<ProbeCandidate>) -> Vec<ProbedMetadata> {
+/// Probe video files in parallel and show the progress.
+fn probe_with_progress_bar(candidates: Vec<ProbeCandidate>) -> Vec<ProbedVideo> {
     #[cfg(not(test))]
     let progress_bar = {
-        let progress_bar = ProgressBar::new(files.len() as u64);
+        let progress_bar = ProgressBar::new(candidates.len() as u64);
         progress_bar.set_style(
             ProgressStyle::default_bar()
                 .template(PROGRESS_BAR_TEMPLATE)
@@ -368,27 +325,9 @@ fn collect_metadata_parallel(files: Vec<ProbeCandidate>) -> Vec<ProbedMetadata> 
     #[cfg(test)]
     let progress_bar = ProgressBar::hidden();
 
-    let results: Vec<ProbedMetadata> = files
-        .into_par_iter()
-        .filter_map(|candidate| {
-            let result = VideoInfo::from_path(&candidate.path);
-            progress_bar.inc(1);
-            match result {
-                Ok(info) => Some(ProbedMetadata {
-                    path: candidate.path,
-                    info,
-                    fingerprint: candidate.fingerprint,
-                }),
-                Err(error) => {
-                    eprintln!("Error: {error}");
-                    None
-                }
-            }
-        })
-        .collect();
-
+    let probed_videos = probe_videos(candidates, VideoInfo::from_path, || progress_bar.inc(1));
     progress_bar.finish_and_clear();
-    results
+    probed_videos
 }
 
 #[cfg(test)]
