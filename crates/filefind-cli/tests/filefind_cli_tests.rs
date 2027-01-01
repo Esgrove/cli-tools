@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cli_tools_common::PathChange;
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command, stdout};
 use filefind_common::{Database, FileEntry, IndexedVolume, VolumeType, index_queue};
 
 /// Test harness holding an isolated temp tree, database path, config path, and lock database path.
@@ -67,14 +67,12 @@ impl CliHarness {
 
     /// Build a configured `filefind` command with all environment overrides isolated.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_filefind"));
+        let mut command = isolated_command(env!("CARGO_BIN_EXE_filefind"), &self.root);
         command
             .args(args)
             .current_dir(&self.root)
-            .env("HOME", &self.root)
             .env("FILEFIND_DB", &self.db_path)
             .env("FILEFIND_CONFIG", &self.config_path)
-            .env("CLI_TOOLS_CONFIG", "")
             .env("CLI_TOOLS_DB", &self.tools_db_path)
             .env("FILEFIND_IPC_PATH", &self.ipc_path)
             .env_remove("NO_COLOR")
@@ -116,14 +114,9 @@ impl CliHarness {
     }
 }
 
-/// Convert captured stdout bytes to a UTF-8 string.
-fn stdout_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 /// Convert captured stdout bytes to owned lines.
 fn stdout_lines(output: &Output) -> Vec<String> {
-    stdout_text(output).lines().map(String::from).collect()
+    stdout(output).lines().map(String::from).collect()
 }
 
 /// Format a path as a TOML basic string with escaped backslashes.
@@ -275,11 +268,11 @@ fn duplicates_match_normalized_names() {
 
     let stem = harness.run(&["duplicates"]);
     assert!(stem.status.success(), "{stem:?}");
-    assert_eq!(stdout_text(&stem), "");
+    assert_eq!(stdout(&stem), "");
 
     let normalized = harness.run(&["duplicates", "-m", "normalized"]);
     assert!(normalized.status.success(), "{normalized:?}");
-    let text = stdout_text(&normalized);
+    let text = stdout(&normalized);
     assert!(text.starts_with("movie (2)"), "{text}");
     assert!(!text.contains("Other.mkv"), "{text}");
 }
@@ -299,11 +292,11 @@ fn duplicates_match_size_with_a_minimum() {
 
     let all_sizes = harness.run(&["duplicates", "-m", "size"]);
     assert!(all_sizes.status.success(), "{all_sizes:?}");
-    assert_eq!(stdout_text(&all_sizes).matches("(2)").count(), 2);
+    assert_eq!(stdout(&all_sizes).matches("(2)").count(), 2);
 
     let large_only = harness.run(&["duplicates", "-m", "size", "-z", "5"]);
     assert!(large_only.status.success(), "{large_only:?}");
-    let text = stdout_text(&large_only);
+    let text = stdout(&large_only);
     assert_eq!(text.matches("(2)").count(), 1, "{text}");
     assert!(text.contains("large_a.bin") && text.contains("large_b.dat"), "{text}");
 }
@@ -323,7 +316,7 @@ fn duplicates_hash_keeps_only_identical_contents() {
     let output = harness.run(&["duplicates", "-H"]);
 
     assert!(output.status.success(), "{output:?}");
-    let text = stdout_text(&output);
+    let text = stdout(&output);
     assert!(text.starts_with("identical, "), "{text}");
     assert!(text.contains(&*paths[0].to_string_lossy()), "{text}");
     assert!(text.contains(&*paths[1].to_string_lossy()), "{text}");
@@ -354,7 +347,7 @@ fn duplicates_hash_counts_files_it_cannot_read() {
     let output = harness.run(&["duplicates", "-H"]);
 
     assert!(output.status.success(), "{output:?}");
-    let text = format!("{}{}", stdout_text(&output), String::from_utf8_lossy(&output.stderr));
+    let text = format!("{}{}", stdout(&output), String::from_utf8_lossy(&output.stderr));
     assert!(text.contains("Skipped 1 file that could not be read"), "{text}");
     assert!(text.contains(&*paths[0].to_string_lossy()), "{text}");
     assert!(!text.contains(&*paths[2].to_string_lossy()), "{text}");
@@ -448,14 +441,14 @@ fn color_false_config_disables_ansi_escapes() {
     let colored_output = harness.run_with_forced_color(&["-l", "report"]);
     assert!(colored_output.status.success(), "{colored_output:?}");
     assert!(
-        stdout_text(&colored_output).contains("\x1b["),
+        stdout(&colored_output).contains("\x1b["),
         "expected ANSI color codes when color = true"
     );
 
     harness.write_config("[cli]\ncolor = false\n");
     let plain_output = harness.run_with_forced_color(&["-l", "report"]);
     assert!(plain_output.status.success(), "{plain_output:?}");
-    let plain = stdout_text(&plain_output);
+    let plain = stdout(&plain_output);
     assert!(
         !plain.contains("\x1b["),
         "expected no ANSI color codes when color = false, got: {plain:?}"
@@ -497,7 +490,7 @@ fn move_uses_live_file_size_when_file_grew_since_indexing() {
     let moved_path = dest_dir.join("growing.bin");
     assert!(!source_file.exists());
     assert_eq!(fs::read(&moved_path).unwrap(), live_contents);
-    let printed = stdout_text(&output);
+    let printed = stdout(&output);
     assert!(
         printed.contains("64 B"),
         "expected live 64 B size in move output, got:\n{printed}"
@@ -759,10 +752,8 @@ fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
     });
 
     // 1. Compatible reuse (matching DB + allow_mutations=true) succeeds and exits 0.
-    let ok_reuse = Command::new(env!("CARGO_BIN_EXE_filefind"))
+    let ok_reuse = isolated_command(env!("CARGO_BIN_EXE_filefind"), temp_a.path())
         .args(["web", "--no-open", "--host", "127.0.0.1", "--port", &port.to_string()])
-        .env("FILEFIND_DB", &db_a)
-        .env("FILEFIND_CONFIG", &cfg_a)
         .env("FILEFIND_IPC_PATH", "")
         .output()
         .unwrap();
@@ -773,7 +764,7 @@ fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
     );
 
     // 2. --read-only must REFUSE to attach to a write-enabled server.
-    let read_only_refused = Command::new(env!("CARGO_BIN_EXE_filefind"))
+    let read_only_refused = isolated_command(env!("CARGO_BIN_EXE_filefind"), temp_a.path())
         .args([
             "web",
             "--no-open",
@@ -783,8 +774,6 @@ fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
             "--port",
             &port.to_string(),
         ])
-        .env("FILEFIND_DB", &db_a)
-        .env("FILEFIND_CONFIG", &cfg_a)
         .env("FILEFIND_IPC_PATH", "")
         .output()
         .unwrap();
@@ -794,10 +783,8 @@ fn web_subcommand_enforces_identity_read_only_policy_and_ephemeral_port() {
     );
 
     // 3. Different database path must REFUSE to attach.
-    let diff_db_refused = Command::new(env!("CARGO_BIN_EXE_filefind"))
+    let diff_db_refused = isolated_command(env!("CARGO_BIN_EXE_filefind"), temp_b.path())
         .args(["web", "--no-open", "--host", "127.0.0.1", "--port", &port.to_string()])
-        .env("FILEFIND_DB", &db_b)
-        .env("FILEFIND_CONFIG", &cfg_b)
         .env("FILEFIND_IPC_PATH", "")
         .output()
         .unwrap();
@@ -829,7 +816,7 @@ fn web_subcommand_refuses_unrelated_listener() {
             let _ = stream.write_all(resp.as_bytes());
         }
     });
-    let unrelated_refused = Command::new(env!("CARGO_BIN_EXE_filefind"))
+    let unrelated_refused = isolated_command(env!("CARGO_BIN_EXE_filefind"), temp_a.path())
         .args([
             "web",
             "--no-open",
@@ -838,8 +825,6 @@ fn web_subcommand_refuses_unrelated_listener() {
             "--port",
             &unrelated_port.to_string(),
         ])
-        .env("FILEFIND_DB", &db_a)
-        .env("FILEFIND_CONFIG", &cfg_a)
         .env("FILEFIND_IPC_PATH", "")
         .output()
         .unwrap();
@@ -858,10 +843,8 @@ fn web_subcommand_binds_ephemeral_port_when_port_zero_requested() {
     std::fs::write(&cfg, "").unwrap();
     let _ = filefind_common::Database::open(&db).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filefind"))
+    let mut child = isolated_command(env!("CARGO_BIN_EXE_filefind"), temp.path())
         .args(["web", "--no-open", "--read-only", "--host", "127.0.0.1", "--port", "0"])
-        .env("FILEFIND_DB", &db)
-        .env("FILEFIND_CONFIG", &cfg)
         .env("FILEFIND_IPC_PATH", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
