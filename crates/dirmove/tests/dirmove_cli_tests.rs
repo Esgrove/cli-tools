@@ -12,9 +12,9 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use cli_tools_common::test_support::TempTree;
 #[cfg(windows)]
 use cli_tools_common::test_support::create_junction;
+use cli_tools_common::test_support::{TempTree, assert_success, isolated_command, stdout};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use cli_tools_media::scan_cache::{
     PENDING_FILES_TABLE, PENDING_META_TABLE, PendingAction, StoredPendingFile, allocate_next_id, encode_pending,
@@ -56,20 +56,8 @@ fn run_dirmove_with_input(home: &Path, arguments: &[&str], root: &Path, input: &
 
 /// Build a binary invocation that reads its config and keeps its database under `home`.
 fn dirmove_command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_dirmove"));
-    command
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("XDG_CONFIG_HOME")
-        .env("HOME", home)
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        // Windows resolves the data directory from the known folder API and ignores HOME.
-        .env("CLI_TOOLS_DB", home.join(".local/share/cli-tools/cli-tools.redb"))
-        .env("FILEFIND_DB", home.join("filefind.db"))
-        .env("FILEFIND_CONFIG", home.join("filefind.toml"))
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null());
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_dirmove"), home);
+    command.env("CLI_TOOLS_DB", home.join(".local/share/cli-tools/cli-tools.redb"));
     command
 }
 
@@ -112,21 +100,6 @@ fn seed_pending_file(redb_path: &Path, full_path: &str) {
             .expect("insert pending file");
     }
     write_txn.commit().expect("commit pending file");
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Assert that the process exited successfully, showing its output otherwise.
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "dirmove should succeed\nstdout:\n{}\nstderr:\n{}",
-        stdout(output),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 /// Library with loose episodes for an existing show directory, a nested unpack directory,
@@ -476,7 +449,7 @@ fn moves_and_unpacks_move_the_entries_of_an_existing_filefind_index() {
         "Library/Unrelated.File.mkv",
     ]
     .map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let output = run_dirmove(home.path(), &ARGUMENTS, &tree.join("Library"));
 
@@ -541,7 +514,7 @@ fn assert_moves_update_an_index_seeded_through(tree: &TempTree, home: &TempTree,
         "Library/Unrelated.File.mkv",
     ]
     .map(|relative| alias_root.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), alias_root, &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), alias_root, &indexed);
 
     let output = run_dirmove(home.path(), &ARGUMENTS, &tree.join("Library"));
 
@@ -578,7 +551,7 @@ fn force_move_of_hard_linked_file_removes_source_and_updates_index() {
     .expect("hard link should be created");
     let home = TempTree::new();
     let index = IndexFixture::create(
-        &home.join("filefind.db"),
+        &home.join("filefind.redb"),
         tree.path(),
         &[
             tree.join("Library/Show Alpha"),
@@ -752,7 +725,7 @@ fn two_same_basename_sources_cannot_bypass_foreign_destination_lease_under_force
         "Library/Show Alpha/Show.Alpha.S01E01.mkv",
     ]
     .map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let db_path = home.join(".local/share/cli-tools/cli-tools.redb");
     let store = ActiveLockStore::open_at(db_path, "vconvert").expect("open lock store");
@@ -826,7 +799,7 @@ fn custom_and_normal_matches_under_force_do_not_overwrite_same_run_destination()
         "Library/Show Alpha",
     ]
     .map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let dryrun = dirmove_command(home.path())
         .args([
@@ -906,7 +879,7 @@ fn directory_merge_and_loose_file_pass_under_force_do_not_overwrite_same_run_des
         "Library/Show Alpha",
     ]
     .map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let dryrun = dirmove_command(home.path())
         .args([
@@ -1129,7 +1102,7 @@ fn force_mode_shares_destination_reservations_across_unpack_prefix_merge_and_fil
         "Inbox/Show.Alpha.S01E01.mkv",
     ]
     .map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let dryrun = dirmove_command(home.path())
         .args([
