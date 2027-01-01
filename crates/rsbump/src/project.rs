@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 
-use cli_tools_common::{command_exists, count_label, get_relative_path_or_filename};
+use cli_tools_common::{command_exists, count_label, get_relative_path_or_filename, path_to_slash_string};
 
 use crate::discovery::{canonical_or_self, find_dockerfiles, find_member_manifests, find_nested_projects};
 use crate::dockerfile::update_dockerfile;
@@ -932,7 +932,7 @@ fn resolve_git_layout(root: &Path, external_targets: &[PathBuf], nested: &[PathB
         if let Some(ref repo_root) = toplevel
             && let Ok(relative) = target.strip_prefix(repo_root)
         {
-            specs.push(format!(":(top){}", normalize_git_path(relative)));
+            specs.push(format!(":(top){}", path_to_slash_string(relative)));
             if target.is_dir() {
                 for nested_root in nested {
                     let canonical_nested = canonical_or_self(nested_root);
@@ -940,7 +940,7 @@ fn resolve_git_layout(root: &Path, external_targets: &[PathBuf], nested: &[PathB
                         && canonical_nested.starts_with(target)
                         && let Ok(nested_relative) = canonical_nested.strip_prefix(repo_root)
                     {
-                        specs.push(format!(":(top,exclude){}", normalize_git_path(nested_relative)));
+                        specs.push(format!(":(top,exclude){}", path_to_slash_string(nested_relative)));
                     }
                 }
             }
@@ -980,7 +980,7 @@ fn read_git_state_for_scope(root: &Path, scope: &ProjectScope) -> Result<(GitSta
             let member_specs = if target.is_dir() {
                 pathspecs(target, &scope.nested)
             } else if let Ok(relative) = target.strip_prefix(&member_top) {
-                vec![format!(":(top){}", normalize_git_path(relative))]
+                vec![format!(":(top){}", path_to_slash_string(relative))]
             } else {
                 vec![".".to_string()]
             };
@@ -1011,11 +1011,6 @@ fn has_changes_for_pathspecs(directory: &Path, specs: &[String], untracked_mode:
     Ok(!result.stdout.is_empty())
 }
 
-/// Format a relative path with forward slashes for Git pathspecs.
-fn normalize_git_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
 /// Git pathspecs covering the project directory without the nested project roots.
 fn pathspecs(root: &Path, roots: &[PathBuf]) -> Vec<String> {
     let canonical_root = canonical_or_self(root);
@@ -1029,7 +1024,7 @@ fn pathspecs(root: &Path, roots: &[PathBuf]) -> Vec<String> {
                 other
                     .strip_prefix(&canonical_root)
                     .ok()
-                    .map(|relative| format!(":(exclude){}", normalize_git_path(relative)))
+                    .map(|relative| format!(":(exclude){}", path_to_slash_string(relative)))
             }),
     );
     specs
@@ -1532,6 +1527,19 @@ mod test_git_state {
                 .stdout;
             assert_eq!(current_head, initial_head);
         }
+    }
+
+    /// A backslash is an ordinary file name character outside Windows.
+    #[cfg(unix)]
+    #[test]
+    fn nested_project_with_a_backslash_in_its_name_is_excluded() {
+        let (_temp, root) = init_repo(&[("Cargo.toml", "[package]\n"), ("nes\\ted/Cargo.toml", "[package]\n")]);
+        let nested = root.join("nes\\ted");
+        fs::write(nested.join("Cargo.toml"), "[package]\nname = \"changed\"\n").expect("modify nested Cargo.toml");
+
+        let specs = pathspecs(&root, std::slice::from_ref(&nested));
+        assert_eq!(specs, [".", ":(exclude)nes\\ted"]);
+        assert!(!has_changes_for_pathspecs(&root, &specs, "--untracked-files=normal").expect("git status"));
     }
 
     #[cfg(unix)]
