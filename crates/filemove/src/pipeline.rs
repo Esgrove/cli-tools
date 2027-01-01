@@ -188,6 +188,7 @@ impl Run<'_> {
     fn plan(&self, planner: &mut Planner<'_>) -> WalkedDirectories {
         let mut walked = WalkedDirectories::default();
         let mut next_number = 0;
+        let mut problems = Vec::new();
         // The workers wait until both queues are closed, also when this thread panics.
         let _queues = ClosesQueues(self);
         while self.may_start() {
@@ -213,7 +214,7 @@ impl Run<'_> {
                     // The files of the directory fail by themselves, but an empty one leaves no other trace.
                     Err(error) => {
                         let outcome = FileOutcome::Failed(error.to_string());
-                        self.record_unplanned(next_number, directory.source, directory.target, outcome);
+                        problems.push(self.report_unplanned(next_number, directory.source, directory.target, outcome));
                         next_number += 1;
                     }
                 },
@@ -226,13 +227,24 @@ impl Run<'_> {
                 }
                 PlanItem::Unplanned(mut result) => {
                     // A source that an earlier run moved is not there any more.
-                    if self.is_done_earlier(&result.source) {
+                    let is_done = self.is_done_earlier(&result.source);
+                    if is_done {
                         result.outcome = FileOutcome::Renamed;
                     }
-                    self.record_unplanned(next_number, result.source, result.target, result.outcome);
+                    let result = self.report_unplanned(next_number, result.source, result.target, result.outcome);
+                    if !is_done {
+                        problems.push(result);
+                    }
                     next_number += 1;
                 }
             }
+        }
+        // All at once, since every change of the journal waits for the drive.
+        // A run that crashes before this finds the same problems again.
+        if let Some(recorder) = self.environment.recorder
+            && !problems.is_empty()
+        {
+            recorder.finished(&problems);
         }
         walked
     }
@@ -406,8 +418,14 @@ impl Run<'_> {
         }
     }
 
-    /// Report a source that is not transferred.
-    fn record_unplanned(&self, number: FileNumber, source: PathBuf, target: PathBuf, outcome: FileOutcome) {
+    /// Report a source that is not transferred, and return its result for the journal.
+    fn report_unplanned(
+        &self,
+        number: FileNumber,
+        source: PathBuf,
+        target: PathBuf,
+        outcome: FileOutcome,
+    ) -> FileResult {
         self.environment.progress.plan_file(0);
         let result = FileResult {
             source,
@@ -416,6 +434,7 @@ impl Run<'_> {
             outcome,
         };
         self.report(number, &result, 0);
+        result
     }
 
     /// Pass a planned file to its workers, unless an earlier run finished it.
@@ -467,10 +486,15 @@ impl Run<'_> {
         match self.environment.locks.acquire(self.job.operation, &files) {
             Ok(locks) => Some(locks),
             Err(error) => {
-                for numbered in batch {
+                let refuse = |numbered: &NumberedFile| {
                     let outcome = FileOutcome::Failed(format!("The file could not be locked: {error:#}"));
-                    let done = TransferredFile::untouched(&numbered.file, outcome);
-                    self.report(numbered.number, &done.result, 0);
+                    let result = TransferredFile::untouched(&numbered.file, outcome).result;
+                    self.report(numbered.number, &result, 0);
+                    result
+                };
+                let results: Vec<FileResult> = batch.iter().map(refuse).collect();
+                if let Some(recorder) = self.environment.recorder {
+                    recorder.finished(&results);
                 }
                 None
             }
@@ -686,6 +710,9 @@ mod test_run_job {
     use cli_tools_common::test_support::TempTree;
     #[cfg(windows)]
     use cli_tools_common::test_support::{create_junction, hide};
+    use cli_tools_db::locks::ActiveLockStore;
+    use cli_tools_db::store;
+    use redb::TableDefinition;
     #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
@@ -757,6 +784,10 @@ mod test_run_job {
         }
 
         fn run_with(&self, job: &TransferJob, backend: &dyn TransferBackend) -> JobSummary {
+            self.run_locked(job, backend, &JobLocks::new(None))
+        }
+
+        fn run_locked(&self, job: &TransferJob, backend: &dyn TransferBackend, locks: &JobLocks) -> JobSummary {
             run_job(
                 job,
                 JobEnvironment {
@@ -765,7 +796,7 @@ mod test_run_job {
                     observer: &self.recorder,
                     resolver: &SkipConflicts,
                     backend,
-                    locks: &JobLocks::new(None),
+                    locks,
                     recorder: Some(&self.recorder),
                     settings: &self.settings,
                     earlier: self.earlier.as_ref(),
@@ -1338,6 +1369,32 @@ mod test_run_job {
         let warnings = setup.recorder.warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("may go to sleep"), "{warnings:?}");
+    }
+
+    #[test]
+    fn files_that_cannot_be_locked_are_stored_as_failures() {
+        let (tree, _) = tree_with_files();
+        let path = tree.join("locks.redb");
+        let locks = JobLocks::new(Some(ActiveLockStore::open_at(path.clone(), "test").unwrap()));
+        // A table with other types makes every lock request fail.
+        let database = store::open_at(&path).unwrap();
+        let transaction = database.begin_write().unwrap();
+        let damaged: TableDefinition<u64, u64> = TableDefinition::new("active_locks");
+        transaction.delete_table(damaged).unwrap();
+        transaction.open_table(damaged).unwrap().insert(1, 1).unwrap();
+        transaction.commit().unwrap();
+        let setup = Setup::new(|_| Ok(()));
+
+        let summary = setup.run_locked(&job(&tree, Operation::Copy), &setup.backend, &locks);
+
+        assert_eq!(summary.problems.len(), 30);
+        let stored = setup.recorder.finished.lock().unwrap().clone();
+        assert_eq!(stored.len(), 30);
+        assert!(
+            stored
+                .iter()
+                .all(|result| matches!(&result.outcome, FileOutcome::Failed(reason) if reason.contains("locked")))
+        );
     }
 
     #[test]

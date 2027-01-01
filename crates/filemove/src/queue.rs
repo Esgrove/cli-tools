@@ -1599,6 +1599,21 @@ mod test_job_queue {
     }
 
     #[test]
+    fn a_missing_source_is_still_shown_by_the_next_process() {
+        let setup = Setup::new();
+        setup.gate.open();
+        let mut job = setup.job("a");
+        job.sources.push(JobSource::new(setup.tree.join("gone")).unwrap());
+        let id = setup.queue.submit(job).unwrap();
+        setup.wait_for_state(id, JobState::Finished);
+        let problems = setup.queue.problem_files(id).unwrap();
+        assert_eq!(problems.len(), 1);
+
+        let setup = setup.restart();
+        assert_eq!(setup.queue.problem_files(id).unwrap(), problems);
+    }
+
+    #[test]
     fn a_kept_copy_is_named_in_the_message() {
         let setup = Setup::new();
         let id = setup.submit("a");
