@@ -5,14 +5,13 @@
 //! the default mode reports violations and exits with code 1,
 //! `--fix` rewrites files, `--print` shows a diff, and `--stdin` formats text from stdin.
 //!
-//! The user config during tests resolves to `crates/common/tests/fixtures/sample_config.toml`,
-//! which sets `width = 110` and `extensions = ["rs", "md"]`,
-//! so tests that depend on the width or on other file types pass the matching option explicitly.
+//! An empty `CLI_TOOLS_CONFIG` disables the user config, so every option starts from its default.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use cli_tools_common::test_support::{stderr, stdout};
 use tempfile::TempDir;
 
 /// A doc comment with two sentences on one line, which the formatter splits at the sentence end.
@@ -67,16 +66,6 @@ fn run_with_stdin(arguments: &[&str], input: &str) -> Output {
 /// Exit code of a finished process.
 fn exit_code(output: &Output) -> i32 {
     output.status.code().expect("the process should exit normally")
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Standard error as text.
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 /// Path as a command line argument.

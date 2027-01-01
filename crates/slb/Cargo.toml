@@ -54,6 +54,7 @@ serde = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 
 [dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
 cli-tools-version = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
