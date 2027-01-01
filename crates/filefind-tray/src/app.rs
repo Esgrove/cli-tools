@@ -5,8 +5,6 @@
 
 #[cfg(windows)]
 use std::ffi::OsStr;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
@@ -26,7 +24,6 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
-use serde::Deserialize;
 use tracing::{error, info, trace, warn};
 use tray_icon::menu::{AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
@@ -34,11 +31,12 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SW_HIDE, SW_SHOWNORMAL, TranslateMessage, WM_QUIT,
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SW_HIDE, TranslateMessage, WM_QUIT,
 };
 
-use cli_tools_common::format_number;
+use cli_tools_common::{format_number, open_url};
 use filefind_common::config::UserConfig;
+use filefind_common::web_health::{ReuseDecision, evaluate_server_reuse, format_host_port_url, probe_existing_server};
 use filefind_common::{DaemonStateInfo, DaemonStatus, IPC_QUERY_TIMEOUT, IpcClient, database_identity};
 
 use crate::icons;
@@ -56,9 +54,6 @@ mod menu_ids {
 /// Highest value `ShellExecuteW` returns for a failure. Any greater value means success.
 #[cfg(windows)]
 const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
-
-/// Timeout for probing whether `filefind-web` is already listening before spawning `filefind web`.
-const WEB_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Polling interval for daemon status checks on the background worker thread.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -104,21 +99,6 @@ struct IpcWorkerHandle {
     thread: JoinHandle<()>,
 }
 
-/// Structured health payload parsed from `filefind-web`'s `GET /api/health` endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct TrayWebHealth {
-    /// Service marker (`"filefind-web"`).
-    service: String,
-    /// Health status (`"ok"`).
-    status: String,
-    /// Active backend data source slug (`embedded_daemon`, `daemon_ipc`, or `offline_database`).
-    source: String,
-    /// Whether file move and trash mutations are enabled on the running server.
-    allow_mutations: bool,
-    /// Canonical database identity string served by the running dashboard.
-    database_id: Option<String>,
-}
-
 /// Commands sent from the UI event loop to the background IPC worker thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerCommand {
@@ -132,28 +112,6 @@ enum WorkerCommand {
     OpenWeb,
     /// Shut down the background worker thread.
     Shutdown,
-}
-
-/// Result of probing a configured `filefind-web` host and port from the tray.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TrayWebProbe {
-    /// No process accepted a connection on the target address.
-    NotRunning,
-    /// A `filefind-web` dashboard responded with structured capabilities.
-    FilefindWeb(TrayWebHealth),
-    /// Another listener occupies the port.
-    OtherListener,
-}
-
-/// Reuse decision for opening the local web dashboard from the tray.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TrayWebReuse {
-    /// Start a new `filefind web` process.
-    SpawnNew,
-    /// Reuse the already running compatible dashboard.
-    ReuseExisting,
-    /// Refuse to attach to an incompatible server or unrelated listener.
-    Refuse(String),
 }
 
 impl IpcWorkerHandle {
@@ -668,26 +626,26 @@ fn open_web_ui() -> Result<Option<Child>> {
     let host = user_config.web.host.trim();
     let host = if host.is_empty() { "127.0.0.1" } else { host };
     let port = user_config.web.port;
-    let url = format_web_url(host, port);
+    let url = format_host_port_url(host, port);
     let expected_database_id = database_identity(&user_config.database_path());
     let daemon_is_live = IpcClient::with_timeout(IPC_QUERY_TIMEOUT).is_daemon_running();
 
     if port != 0 {
-        let probe = probe_web_health(host, port);
-        match evaluate_tray_web_reuse(
+        let probe = probe_existing_server(host, port);
+        match evaluate_server_reuse(
             probe,
             &expected_database_id,
             user_config.web.allow_mutations,
             daemon_is_live,
             &url,
         ) {
-            TrayWebReuse::ReuseExisting => {
+            ReuseDecision::ReuseExisting(_) => {
                 info!("Reusing running filefind web dashboard at {url}");
-                open_url_in_browser(&url)?;
+                open_url(&url).with_context(|| format!("Failed to open browser for {url}"))?;
                 return Ok(None);
             }
-            TrayWebReuse::Refuse(reason) => bail!("{reason}"),
-            TrayWebReuse::SpawnNew => {}
+            ReuseDecision::Incompatible { reason, .. } => bail!("{reason}"),
+            ReuseDecision::StartNew => {}
         }
     }
 
@@ -727,176 +685,6 @@ fn stop_web_process(web_process: &mut Child) {
     }
     if let Err(error) = web_process.wait() {
         warn!("Failed to wait for the filefind web process: {error}");
-    }
-}
-
-/// Format an `http://host:port` URL, bracketing IPv6 literals.
-fn format_web_url(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("http://[{host}]:{port}")
-    } else {
-        format!("http://{host}:{port}")
-    }
-}
-
-/// Format a `host:port` HTTP `Host` header value, bracketing IPv6 literals.
-fn format_web_host_header(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-/// Probe `http://<host>:<port>/api/health` and parse structured `filefind-web` capabilities.
-fn probe_web_health(host: &str, port: u16) -> TrayWebProbe {
-    if port == 0 {
-        return TrayWebProbe::NotRunning;
-    }
-    let connect_host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let Ok(addrs) = (connect_host, port).to_socket_addrs() else {
-        return TrayWebProbe::NotRunning;
-    };
-
-    let mut connected_stream = None;
-    for addr in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&addr, WEB_HEALTH_PROBE_TIMEOUT) {
-            connected_stream = Some(stream);
-            break;
-        }
-    }
-    let Some(mut stream) = connected_stream else {
-        return TrayWebProbe::NotRunning;
-    };
-
-    let _ = stream.set_read_timeout(Some(WEB_HEALTH_PROBE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(WEB_HEALTH_PROBE_TIMEOUT));
-    let host_header = format_web_host_header(host, port);
-    let request = format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return TrayWebProbe::OtherListener;
-    }
-
-    let mut buffer = [0u8; 2048];
-    let mut received = Vec::new();
-    while received.len() < 16 * 1024 {
-        match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(bytes_read) => {
-                if let Some(chunk) = buffer.get(..bytes_read) {
-                    received.extend_from_slice(chunk);
-                }
-            }
-        }
-    }
-
-    let Ok(text) = std::str::from_utf8(&received) else {
-        return TrayWebProbe::OtherListener;
-    };
-    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
-        return TrayWebProbe::OtherListener;
-    };
-    let Some(status_line) = headers.lines().next() else {
-        return TrayWebProbe::OtherListener;
-    };
-    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
-        return TrayWebProbe::OtherListener;
-    }
-
-    match serde_json::from_str::<TrayWebHealth>(body.trim()) {
-        Ok(health) if health.service == "filefind-web" && health.status == "ok" => TrayWebProbe::FilefindWeb(health),
-        _ => TrayWebProbe::OtherListener,
-    }
-}
-
-/// Evaluate whether an existing listener on `url` is safe for the tray to open.
-fn evaluate_tray_web_reuse(
-    probe: TrayWebProbe,
-    expected_database_id: &str,
-    desired_allow_mutations: bool,
-    daemon_is_live: bool,
-    url: &str,
-) -> TrayWebReuse {
-    match probe {
-        TrayWebProbe::NotRunning => TrayWebReuse::SpawnNew,
-        TrayWebProbe::OtherListener => TrayWebReuse::Refuse(format!(
-            "Another listener is already bound at {url} and is not a filefind-web dashboard"
-        )),
-        TrayWebProbe::FilefindWeb(health) => {
-            if health.database_id.as_deref() != Some(expected_database_id) {
-                return TrayWebReuse::Refuse(format!(
-                    "The filefind-web server at {url} serves a different index database"
-                ));
-            }
-            if !desired_allow_mutations && health.allow_mutations {
-                return TrayWebReuse::Refuse(format!(
-                    "Refusing to attach read-only tray config to write-enabled filefind-web server at {url}"
-                ));
-            }
-            if desired_allow_mutations && !health.allow_mutations {
-                return TrayWebReuse::Refuse(format!(
-                    "The filefind-web server at {url} is read-only while tray config expects mutations enabled"
-                ));
-            }
-            if daemon_is_live && health.source == "offline_database" {
-                return TrayWebReuse::Refuse(format!(
-                    "The filefind-web server at {url} is serving an offline snapshot while filefindd is live"
-                ));
-            }
-            TrayWebReuse::ReuseExisting
-        }
-    }
-}
-
-/// Open `url` in the system's default browser without inheriting stdio.
-fn open_url_in_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to open browser for {url}"))?;
-        Ok(())
-    }
-
-    // The shell opens the URL itself.
-    // Going through `cmd` would flash a console window, since the tray has none, and would read "&" as its own.
-    #[cfg(windows)]
-    {
-        let verb = to_wide(OsStr::new("open"));
-        let target = to_wide(OsStr::new(url));
-        // SAFETY: `ShellExecuteW` is a standard Windows API call.
-        // Both strings are null-terminated UTF-16 buffers that outlive the call, and the unused ones are null.
-        #[expect(unsafe_code, reason = "opening a URL through the Win32 shell API")]
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (result as usize) <= SHELL_EXECUTE_ERROR_LIMIT {
-            bail!("Failed to open browser for {url}: ShellExecuteW failed with code {result:?}");
-        }
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to open browser for {url}"))?;
-        Ok(())
     }
 }
 
@@ -1325,17 +1113,7 @@ mod test_unix_daemon_launcher {
 
 #[cfg(test)]
 mod test_web_launcher {
-    use std::io::Write;
-    use std::net::TcpListener;
-
     use super::*;
-
-    #[test]
-    fn formats_ipv4_hostname_and_ipv6_web_urls() {
-        assert_eq!(format_web_url("127.0.0.1", 7878), "http://127.0.0.1:7878");
-        assert_eq!(format_web_url("localhost", 8080), "http://localhost:8080");
-        assert_eq!(format_web_url("::1", 7878), "http://[::1]:7878");
-    }
 
     #[test]
     fn resolves_sibling_filefind_cli_executable() {
@@ -1347,62 +1125,6 @@ mod test_web_launcher {
 
         assert_eq!(resolve_cli_executable(Some(&tray_path)), cli_path);
         assert_eq!(resolve_cli_executable(None), PathBuf::from(cli_name));
-    }
-
-    #[test]
-    fn probes_running_health_endpoint_and_enforces_identity_and_policy() {
-        let valid_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let valid_port = valid_listener.local_addr().unwrap().port();
-        let valid_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = valid_listener.accept() {
-                let mut discard = [0u8; 512];
-                let _ = stream.read(&mut discard);
-                let body = r#"{"service":"filefind-web","status":"ok","source":"embedded_daemon","generation":1,"allow_mutations":true,"database_id":"/db/a.redb"}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-
-        let probe = probe_web_health("127.0.0.1", valid_port);
-        valid_thread.join().unwrap();
-        assert!(matches!(probe, TrayWebProbe::FilefindWeb(_)));
-        assert_eq!(
-            evaluate_tray_web_reuse(probe.clone(), "/db/a.redb", true, true, "http://127.0.0.1:7878"),
-            TrayWebReuse::ReuseExisting
-        );
-        assert!(matches!(
-            evaluate_tray_web_reuse(probe.clone(), "/db/a.redb", false, true, "http://127.0.0.1:7878"),
-            TrayWebReuse::Refuse(_)
-        ));
-        assert!(matches!(
-            evaluate_tray_web_reuse(probe, "/db/other.redb", true, true, "http://127.0.0.1:7878"),
-            TrayWebReuse::Refuse(_)
-        ));
-
-        // Unrelated HTTP server returning {"status":"ok"} must NOT be treated as filefind-web.
-        let other_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let other_port = other_listener.local_addr().unwrap().port();
-        let other_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = other_listener.accept() {
-                let mut discard = [0u8; 512];
-                let _ = stream.read(&mut discard);
-                let body = r#"{"status":"ok"}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        assert_eq!(probe_web_health("127.0.0.1", other_port), TrayWebProbe::OtherListener);
-        other_thread.join().unwrap();
-
-        // Closed port and ephemeral port 0 return NotRunning.
-        assert_eq!(probe_web_health("127.0.0.1", valid_port), TrayWebProbe::NotRunning);
-        assert_eq!(probe_web_health("127.0.0.1", 0), TrayWebProbe::NotRunning);
     }
 }
 
