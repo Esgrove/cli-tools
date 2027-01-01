@@ -1512,7 +1512,7 @@ mod test_output_root {
 
         let config = Config {
             auto: true,
-            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true),
+            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true).unwrap(),
             ..Default::default()
         };
         let dirmove = make_dirmove_with_output(input_root.clone(), output_root, config);
@@ -1538,7 +1538,7 @@ mod test_output_root {
 
         let config = Config {
             auto: true,
-            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true),
+            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true).unwrap(),
             ..Default::default()
         };
         let dirmove = make_dirmove_with_output(input_root.clone(), output_root, config);
@@ -1565,7 +1565,7 @@ mod test_output_root {
 
         let config = Config {
             auto: true,
-            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true),
+            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true).unwrap(),
             ..Default::default()
         };
         let dirmove = make_dirmove_with_output(input_root.clone(), output_root, config);
@@ -1736,7 +1736,7 @@ mod test_output_root {
         let config = Config {
             auto: true,
             custom_mappings: vec![CustomMapping::new("mapped", "Target").unwrap()],
-            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true),
+            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true).unwrap(),
             ..Default::default()
         };
         let dirmove = make_dirmove_with_roots(vec![input_root.clone()], vec![output_root_a, output_root_b], config);
@@ -1914,7 +1914,7 @@ mod test_dirmove_regressions {
         let config = Config {
             auto: true,
             files_only: true,
-            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true),
+            scan: ScanOptions::new(Vec::<String>::new(), Vec::<String>::new(), true).unwrap(),
             ..Default::default()
         };
         let dirmove = make_dirmove_with_output(nested_dir, tree.join("Library"), config);

@@ -280,6 +280,22 @@ fn a_missing_path_is_an_error() {
 }
 
 #[test]
+fn an_invalid_glob_is_an_error_that_names_the_pattern() {
+    for option in ["--include", "--exclude"] {
+        let tree = library_tree();
+        let home = TempTree::new();
+        let before = tree.snapshot();
+
+        let output = run_dirmove(home.path(), &["--auto", option, "*.mkv", option, "[abc"], tree.path());
+
+        assert!(!output.status.success(), "{option}: {}", stdout(&output));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Invalid glob pattern: '[abc'"), "{option}: {error}");
+        assert_eq!(tree.snapshot(), before);
+    }
+}
+
+#[test]
 fn dryrun_does_not_create_the_name_database() {
     let tree = library_tree();
     let home = TempTree::new();

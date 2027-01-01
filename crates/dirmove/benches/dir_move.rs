@@ -907,7 +907,8 @@ fn bench_matching_and_grouping_scaled(c: &mut Criterion) {
         .collect();
     let grouping_options = GroupingOptions::new(3, 4, ["episode", "part"], Vec::<String>::new());
     let grouper = PrefixGrouper::new(&grouping_options, &name_filter);
-    let scan_options = ScanOptions::new(["*.mkv", "*.mp4", "alpha"], ["*sample*", "x265", "*.part.?.*"], false);
+    let scan_options = ScanOptions::new(["*.mkv", "*.mp4", "alpha"], ["*sample*", "x265", "*.part.?.*"], false)
+        .expect("the patterns should be valid");
     let mut group = c.benchmark_group("dir_move/scaled");
     group.sample_size(10);
     for count in [500, 5_000] {

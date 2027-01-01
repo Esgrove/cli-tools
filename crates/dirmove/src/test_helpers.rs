@@ -144,7 +144,7 @@ impl Fixture {
     /// Create a fixture using the same path as both input and output root.
     pub fn new(root: PathBuf, config: TestConfig) -> Self {
         let name_filter = NameFilter::new(&config.prefix_ignores, &config.ignored_group_names);
-        let scan_options = ScanOptions::new(&config.include, &config.exclude, config.recurse);
+        let scan_options = ScanOptions::new(&config.include, &config.exclude, config.recurse).unwrap();
         let grouping_options = GroupingOptions::new(
             config.min_group_size,
             config.min_prefix_chars,

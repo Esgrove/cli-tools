@@ -110,7 +110,10 @@ impl DirMoveConfig {
     /// Create the final config by combining command line args with this user config.
     ///
     /// List options from the user config come first, followed by the ones from the command line.
-    fn into_config(self, args: DirMoveArgs) -> Config {
+    ///
+    /// # Errors
+    /// Returns an error if an include or exclude pattern is an invalid glob.
+    fn into_config(self, args: DirMoveArgs) -> Result<Config> {
         let user_config = self;
 
         // Command line mappings use the "pattern:dirname" format.
@@ -145,7 +148,7 @@ impl DirMoveConfig {
             .chain(args.unpack_directory)
             .collect();
 
-        Config {
+        Ok(Config {
             auto: args.auto || user_config.auto,
             create: args.create || user_config.create,
             custom_mappings,
@@ -166,7 +169,7 @@ impl DirMoveConfig {
                 user_config.include.into_iter().chain(args.include),
                 user_config.exclude.into_iter().chain(args.exclude),
                 recurse,
-            ),
+            )?,
             grouping: GroupingOptions::new(
                 args.group
                     .or(user_config.min_group_size)
@@ -180,16 +183,16 @@ impl DirMoveConfig {
                     .chain(args.ignored_group_part),
                 user_config.prefix_overrides.into_iter().chain(args.prefix_override),
             ),
-        }
+        })
     }
 }
 
 /// Create config from given command line args and user config file.
 ///
 /// # Errors
-/// Returns an error if the config file cannot be read or parsed.
+/// Returns an error if the config file cannot be read or parsed, or an include or exclude pattern is an invalid glob.
 pub fn config_from_args(args: DirMoveArgs) -> Result<Config> {
-    Ok(DirMoveConfig::get_user_config()?.into_config(args))
+    DirMoveConfig::get_user_config()?.into_config(args)
 }
 
 /// Add a group name to `ignored_group_names` in the user config file.
@@ -310,7 +313,9 @@ fn add_ignored_name_to_toml(content: &str, name: &str) -> Result<(String, bool)>
 /// Create config from command line args only, ignoring the user config file.
 #[cfg(test)]
 fn config_from_args_default_config(args: DirMoveArgs) -> Config {
-    DirMoveConfig::default().into_config(args)
+    DirMoveConfig::default()
+        .into_config(args)
+        .expect("the arguments should be valid")
 }
 
 #[cfg(test)]
