@@ -25,7 +25,7 @@ use crate::conflict::{Conflict, ConflictDecision, ConflictFile, ConflictGate, fr
 use crate::control::{JobControl, WakeRequest};
 use crate::job::{FileOutcome, FileResult, Operation};
 use crate::options::{ConflictPolicy, TransferOptions, VerifyMode};
-use crate::planner::PlannedFile;
+use crate::planner::{FOLDER_LINK_REASON, PlannedFile, is_folder_link};
 use crate::retry::{RetryPolicy, with_retries};
 
 /// Files of at least this size are copied through the pipeline.
@@ -425,7 +425,12 @@ pub fn start_file(
             Ok(RenameOutcome::Unchanged | RenameOutcome::SkippedExisting) => {
                 return done(FileOutcome::Skipped("The target already exists".to_string()));
             }
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                // The planner let the link through, since a rename would have kept it.
+                if is_folder_link(&file.source) {
+                    return done(FileOutcome::Failed(FOLDER_LINK_REASON.to_string()));
+                }
+            }
             Err(error) => return failed_or_stopped(file, target, context, &error),
         }
     }

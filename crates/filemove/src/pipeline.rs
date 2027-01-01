@@ -685,7 +685,7 @@ mod test_run_job {
     use cli_tools_common::file_handling::set_directory_times;
     use cli_tools_common::test_support::TempTree;
     #[cfg(windows)]
-    use cli_tools_common::test_support::hide;
+    use cli_tools_common::test_support::{create_junction, hide};
     #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
@@ -1259,6 +1259,44 @@ mod test_run_job {
         let warnings = setup.recorder.warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains(&directory.display().to_string()), "{warnings:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_link_stays_when_it_would_have_to_be_copied() {
+        for operation in [Operation::Copy, Operation::Move] {
+            let tree = TempTree::with_entries(&["real/a.txt", "from/b.txt", "to/"]);
+            let link = tree.join("from/link");
+            create_junction(&tree.join("real"), &link);
+            let setup = Setup::new(|_| Ok(()));
+
+            let summary = setup.run(&job(&tree, operation));
+
+            assert_eq!(summary.problems.len(), 1, "{operation}");
+            assert_eq!(summary.problems[0].source, tree.join("from").join("link"));
+            let FileOutcome::Failed(reason) = &summary.problems[0].outcome else {
+                unreachable!("the link fails, not {:?}", summary.problems);
+            };
+            assert!(reason.contains("Links to folders"), "{reason}");
+            assert!(tree.exists("to/from/b.txt") && !tree.exists("to/from/link"));
+            assert!(tree.exists("real/a.txt"));
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(tree.exists("from/b.txt"), operation == Operation::Copy);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_link_is_renamed_on_the_same_drive() {
+        let tree = TempTree::with_entries(&["real/a.txt", "from/b.txt", "to/from/"]);
+        create_junction(&tree.join("real"), &tree.join("from/link"));
+        let setup = Setup::new(|_| Ok(()));
+        let summary = setup.run_with(&job(&tree, Operation::Move), &SystemBackend::default());
+        assert_eq!(summary.problems, []);
+        let moved = tree.join("to/from/link");
+        assert!(fs::symlink_metadata(&moved).unwrap().is_symlink());
+        assert!(moved.join("a.txt").exists() && tree.exists("real/a.txt"));
+        assert!(!tree.exists("from"));
     }
 
     #[test]

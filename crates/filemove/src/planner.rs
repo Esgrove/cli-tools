@@ -8,6 +8,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -17,6 +19,10 @@ use walkdir::WalkDir;
 
 use crate::conflict::free_numbered_path;
 use crate::job::{FileOutcome, FileResult, JobSource, Operation, TransferJob};
+
+/// Why a link to a folder is not transferred.
+pub(crate) const FOLDER_LINK_REASON: &str =
+    "Links to folders are not copied. Transfer the folder that it points to instead";
 
 /// One file to transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +148,10 @@ impl<'a> Planner<'a> {
         let can_rename = self.job.operation == Operation::Move
             && self.target_volume.is_some()
             && volume_of(&source.path) == self.target_volume;
+        if !can_rename && metadata.is_symlink() && is_folder_link(&source.path) {
+            let outcome = FileOutcome::Failed(FOLDER_LINK_REASON.to_string());
+            return Some(unplanned(source.path, target, outcome));
+        }
         if !metadata.is_dir() {
             return Some(self.plan_file(
                 source.path,
@@ -205,6 +215,10 @@ impl<'a> Planner<'a> {
                 source: entry.into_path(),
                 target,
             }));
+        }
+        if !can_rename && entry.file_type().is_symlink() && is_folder_link(entry.path()) {
+            let outcome = FileOutcome::Failed(FOLDER_LINK_REASON.to_string());
+            return Some(unplanned(entry.into_path(), target, outcome));
         }
         match entry.metadata() {
             Ok(metadata) => {
@@ -310,6 +324,17 @@ pub fn is_rename_only(job: &TransferJob) -> bool {
     target.is_some() && job.sources.iter().all(|source| volume_of(&source.path) == target)
 }
 
+/// Whether `path` is a junction or a symbolic link to a directory on Windows, which a copy cannot recreate.
+///
+/// Other platforms copy every symbolic link as a link.
+pub(crate) fn is_folder_link(path: &Path) -> bool {
+    #[cfg(windows)]
+    let is_folder_link = |metadata: fs::Metadata| metadata.file_type().is_symlink_dir();
+    #[cfg(not(windows))]
+    let is_folder_link = |_: fs::Metadata| false;
+    fs::symlink_metadata(path).is_ok_and(is_folder_link)
+}
+
 /// Name of the volume or the share that holds a path, which does not need to exist.
 fn volume_of(path: &Path) -> Option<String> {
     // The last name is the share for a mapped drive, and the only name for a local volume.
@@ -353,6 +378,8 @@ const fn unplanned(source: PathBuf, target: PathBuf, outcome: FileOutcome) -> Pl
 #[cfg(test)]
 mod test_planner {
     use cli_tools_common::test_support::TempTree;
+    #[cfg(windows)]
+    use cli_tools_common::test_support::create_junction;
 
     use super::*;
     use crate::options::TransferOptions;
@@ -630,12 +657,44 @@ mod test_planner {
             return;
         }
         let job = job(&tree, Operation::Copy, &["show"], "to");
+        let link = if cfg!(windows) {
+            format!("Failed({FOLDER_LINK_REASON:?}) show/link")
+        } else {
+            "file show/link -> to/show/link".to_string()
+        };
         assert_eq!(
             describe(&tree, Planner::new(&job)),
+            ["create to/show", "file show/b.txt -> to/show/b.txt", &link]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_link_is_only_renamed() {
+        let tree = TempTree::with_entries(&["real/a.txt", "show/b.txt", "to/show/"]);
+        create_junction(&tree.join("real"), &tree.join("show/link"));
+        create_junction(&tree.join("real"), &tree.join("source"));
+        let failed = |source: &str| format!("Failed({FOLDER_LINK_REASON:?}) {source}");
+        let plan = |operation| {
+            let job = job(&tree, operation, &["show", "source"], "to");
+            describe(&tree, Planner::new(&job))
+        };
+        assert_eq!(
+            plan(Operation::Copy),
+            [
+                "create to/show",
+                "file show/b.txt -> to/show/b.txt",
+                &failed("show/link"),
+                &failed("source"),
+            ]
+        );
+        assert_eq!(
+            plan(Operation::Move),
             [
                 "create to/show",
                 "file show/b.txt -> to/show/b.txt",
                 "file show/link -> to/show/link",
+                "file source -> to/source",
             ]
         );
     }

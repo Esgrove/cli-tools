@@ -40,6 +40,8 @@ They show in the classic context menu, not in the short one of Windows 11.
 ## Limits
 
 - The undo list of Explorer does not know what filemove did.
+- A link to a folder, such as a junction, is not copied. It fails with a reason, and the folder that it points to stays.
+  A move on the same drive renames the link.
 - A target that needs administrator rights fails with access denied.
   Hold the bypass key for those, so Explorer asks for the rights and copies by itself.
 - Programs that call the copy engine of Windows themselves are not affected.
