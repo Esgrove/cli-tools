@@ -79,7 +79,8 @@ pub(super) fn local_volume(path: &Path) -> io::Result<PhysicalDrive> {
 }
 
 /// The remote path of a drive letter such as "Z:", or `None` when it is not a mapped network drive.
-pub(super) fn mapped_share(letter: &str) -> Option<String> {
+#[must_use]
+pub fn mapped_share(letter: &str) -> Option<String> {
     let local_name = null_terminated(letter.encode_utf16());
     let mut buffer = vec![0_u16; PATH_CAPACITY];
     let mut length = u32::try_from(buffer.len()).ok()?;

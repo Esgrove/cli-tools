@@ -38,8 +38,8 @@ pub use desktop::{open_path, reveal_path};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
 pub use drive::{
-    available_disk_space, is_definitively_missing, is_network_path, is_read_only_filesystem, mount_root_is_available,
-    try_available_disk_space,
+    available_disk_space, is_definitively_missing, is_network_path, is_read_only_filesystem, is_unc_path,
+    mount_root_is_available, try_available_disk_space,
 };
 pub use file_handling::{
     CopyOptions, CopyOutcome, CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RegularFileIdentity,
@@ -67,6 +67,8 @@ pub use paths::{
 };
 #[cfg(feature = "async")]
 pub use paths::{is_hidden_tokio, is_system_directory_tokio};
+#[cfg(windows)]
+pub use physical_drive::mapped_share;
 pub use physical_drive::{DriveId, PhysicalDrive, normalize_drive_name, physical_drive};
 pub use print::{
     ColorEnv, ColorStyle, colors_enabled_for_stderr, colors_enabled_for_stdout, init_colors, print_bold, print_cyan,

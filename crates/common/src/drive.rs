@@ -1,6 +1,6 @@
 //! Network drive detection, free disk space queries, and offline mount checks.
 //!
-//! `is_network_path` recognizes UNC paths and mapped network drives,
+//! `is_network_path` recognizes UNC paths and mapped network drives, `is_unc_path` only the former,
 //! and `try_available_disk_space` asks the platform for the space left on the volume of a path.
 //! `is_definitively_missing` tells a deleted file from one on a drive that is not connected.
 
@@ -31,7 +31,6 @@ const DRIVE_REMOTE: u32 = 4;
 const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
 
 /// Classification of a Windows path prefix for network drive detection.
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowsPathPrefix {
     /// A UNC network share path such as `\\server\share`, `//server/share`, or `\\?\UNC\server\share`.
@@ -71,6 +70,17 @@ pub fn is_network_path(path: &Path) -> bool {
 #[must_use]
 pub const fn is_network_path(_path: &Path) -> bool {
     false
+}
+
+/// Check if a path names a network share, such as `\\server\share` or `\\?\UNC\server\share`.
+///
+/// Every platform recognizes the backslash forms, since an index can hold paths of a Windows machine.
+/// `//server/share` is a share only on Windows, as it is an ordinary absolute path elsewhere.
+/// A verbatim or device path of a local drive, such as `\\?\C:\`, is not a share.
+#[must_use]
+pub fn is_unc_path(path: &Path) -> bool {
+    let path_str = path.to_string_lossy();
+    (cfg!(windows) || !path_str.starts_with('/')) && classify_windows_path_prefix(&path_str) == WindowsPathPrefix::Unc
 }
 
 /// Get the available disk space in bytes at `path`, returning an error when the probe fails.
@@ -370,7 +380,6 @@ pub fn nearest_existing_directory(path: &Path) -> PathBuf {
 ///
 /// Verbatim local paths (`\\?\C:\...`) and device paths (`\\.\...`)
 /// are distinguished from UNC network shares (`\\server\share`, `//server/share`, and `\\?\UNC\server\share`).
-#[cfg(any(windows, test))]
 fn classify_windows_path_prefix(path_str: &str) -> WindowsPathPrefix {
     let bytes = path_str.as_bytes();
     let starts_with_double_sep = bytes.get(..2).is_some_and(|prefix| prefix == br"\\" || prefix == b"//");
@@ -405,7 +414,6 @@ fn classify_windows_path_prefix(path_str: &str) -> WindowsPathPrefix {
 }
 
 /// Extract an ASCII drive letter from a path beginning with `X:`.
-#[cfg(any(windows, test))]
 fn extract_drive_letter(text: &str) -> Option<u8> {
     let bytes = text.as_bytes();
     let first = *bytes.first()?;
@@ -513,6 +521,25 @@ mod network_path_tests {
             classify_windows_path_prefix(r"d:\Media\video.mp4"),
             WindowsPathPrefix::DriveLetter(b'D')
         );
+    }
+
+    #[test]
+    fn unc_paths_are_recognized_on_every_platform() {
+        for path in [r"\\server\share", r"\\server", r"\\", r"\\?\UNC\server\share"] {
+            assert!(is_unc_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "",
+            "relative",
+            r"\single",
+            r"C:\Users",
+            r"\\?\C:\Users",
+            r"\\.\PhysicalDrive0",
+            "/home",
+        ] {
+            assert!(!is_unc_path(Path::new(path)), "{path}");
+        }
+        assert_eq!(is_unc_path(Path::new("//server/share")), cfg!(windows));
     }
 
     #[test]

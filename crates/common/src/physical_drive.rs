@@ -14,7 +14,9 @@ use std::path::Path;
 mod windows;
 
 #[cfg(windows)]
-use windows::{local_volume, mapped_share};
+use windows::local_volume;
+#[cfg(windows)]
+pub use windows::mapped_share;
 
 /// The drive that holds a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
