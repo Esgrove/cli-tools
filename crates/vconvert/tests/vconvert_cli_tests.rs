@@ -16,7 +16,7 @@ use std::sync::mpsc;
 #[cfg(unix)]
 use std::time::Duration;
 
-use cli_tools_common::test_support::{fake_tool, unstartable_tool};
+use cli_tools_common::test_support::{fake_tool, isolated_command, unstartable_tool};
 use filefind_common::test_support::IndexFixture;
 use tempfile::TempDir;
 
@@ -144,25 +144,14 @@ impl Sandbox {
     /// Build a command whose media tools, config, and database are isolated from the host.
     fn command(&self, arguments: &[&str]) -> Command {
         let path = self.root.path().join("bin");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vconvert"));
+        let mut command = isolated_command(env!("CARGO_BIN_EXE_vconvert"), &self.root.path().join("home"));
         command.args(arguments);
         if !arguments.contains(&"--from-db") {
             command.arg(self.videos());
         }
         command
             .env("PATH", path)
-            .env("HOME", self.root.path().join("home"))
-            // Skip the user config, since Windows resolves the home directory without HOME.
-            .env("CLI_TOOLS_CONFIG", "")
-            // Windows resolves the data directory from the known folder API and ignores HOME.
-            .env("CLI_TOOLS_DB", self.root.path().join("home/cli-tools.redb"))
-            .env("FILEFIND_DB", self.root.path().join("home/filefind.db"))
-            .env("FILEFIND_CONFIG", self.root.path().join("home/filefind.toml"))
-            .env("VCONVERT_LOG_DIR", self.root.path().join("home/logs"))
-            // The shared config lookup treats a set manifest directory as a test run and reads a fixture config.
-            .env_remove("CARGO_MANIFEST_DIR")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME");
+            .env("VCONVERT_LOG_DIR", self.root.path().join("home/logs"));
         command
     }
 }
@@ -739,7 +728,7 @@ printf 'hevc converted video data\n' > "$last"
     fs::write(&broken, b"h264 broken source and plenty of video data to compress").unwrap();
 
     let index = IndexFixture::create(
-        &sandbox.root.path().join("home/filefind.db"),
+        &sandbox.root.path().join("home/filefind.redb"),
         sandbox.root.path(),
         &[already_hevc, to_convert.clone(), broken.clone()],
     );
@@ -890,14 +879,9 @@ fn show_db_and_list_extensions_run_without_media_tools_or_creating_the_database(
     fs::create_dir_all(&empty_bin).unwrap();
 
     let run_vconvert = |flag: &str| {
-        Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        isolated_command(env!("CARGO_BIN_EXE_vconvert"), temp.path())
             .arg(flag)
-            .env("CLI_TOOLS_CONFIG", "")
-            .env("CLI_TOOLS_DB", &redb_path)
-            .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-            .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
             .env("PATH", &empty_bin)
-            .env("NO_COLOR", "1")
             .output()
             .expect("vconvert should run")
     };
@@ -953,13 +937,8 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
 
     // 1. Absent database: preview mutating commands must fail without creating cli-tools.redb.
     for flag in ["--clear-db", "--clean-cache"] {
-        let cli_preview = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        let cli_preview = isolated_command(env!("CARGO_BIN_EXE_vconvert"), temp.path())
             .args(["--print", flag])
-            .env("CLI_TOOLS_CONFIG", "")
-            .env("CLI_TOOLS_DB", &redb_path)
-            .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-            .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
-            .env("NO_COLOR", "1")
             .output()
             .expect("vconvert should run");
         assert!(
@@ -971,13 +950,9 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
             "vconvert --print {flag} must not create cli-tools.redb"
         );
 
-        let config_preview = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        let config_preview = isolated_command(env!("CARGO_BIN_EXE_vconvert"), temp.path())
             .arg(flag)
             .env("CLI_TOOLS_CONFIG", &config_path)
-            .env("CLI_TOOLS_DB", &redb_path)
-            .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-            .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
-            .env("NO_COLOR", "1")
             .output()
             .expect("vconvert should run");
         assert!(
@@ -1018,13 +993,8 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
     drop(db);
 
     for flag in ["--clear-db", "--clean-cache"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        let output = isolated_command(env!("CARGO_BIN_EXE_vconvert"), temp.path())
             .args(["--print", flag])
-            .env("CLI_TOOLS_CONFIG", "")
-            .env("CLI_TOOLS_DB", &redb_path)
-            .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-            .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
-            .env("NO_COLOR", "1")
             .output()
             .expect("vconvert should run");
         assert!(!output.status.success(), "vconvert --print {flag} must fail");
@@ -1040,13 +1010,8 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
     drop(db);
 
     for readonly_flag in ["--show-db", "--list-extensions"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_vconvert"))
+        let output = isolated_command(env!("CARGO_BIN_EXE_vconvert"), temp.path())
             .args(["--print", readonly_flag])
-            .env("CLI_TOOLS_CONFIG", "")
-            .env("CLI_TOOLS_DB", &redb_path)
-            .env("FILEFIND_DB", temp.path().join("filefind.redb"))
-            .env("FILEFIND_CONFIG", temp.path().join("filefind.toml"))
-            .env("NO_COLOR", "1")
             .output()
             .expect("vconvert readonly mode should run");
         assert!(
