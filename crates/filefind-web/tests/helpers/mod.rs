@@ -255,23 +255,9 @@ pub fn encode_query_value(value: &str) -> String {
     encoded
 }
 
-/// Send one HTTP request through `router` and collect the full response.
-pub async fn send_request(router: &Router, request: Request<Body>) -> TestResponse {
-    let response = router.clone().oneshot(request).await.expect("router responds");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("body collects")
-        .to_bytes()
-        .to_vec();
-    TestResponse { status, headers, body }
-}
-
 /// Seed an in-memory index with sample files created under `root`.
-fn build_seeded_index(root: &Path) -> MemoryIndex {
+#[must_use]
+pub fn build_seeded_index(root: &Path) -> MemoryIndex {
     let media_dir = root.join("Media");
     let docs_dir = root.join("Docs");
     let archive_dir = root.join("Archive");
@@ -312,13 +298,30 @@ fn build_seeded_index(root: &Path) -> MemoryIndex {
 }
 
 /// Build a file entry with an explicit byte size.
-fn make_file(volume_id: i64, name: &str, path: &Path, size: u64) -> FileEntry {
+#[must_use]
+pub fn make_file(volume_id: i64, name: &str, path: &Path, size: u64) -> FileEntry {
     let mut entry = FileEntry::new(volume_id, name.to_string(), path.to_string_lossy().into_owned(), false);
     entry.size = size;
     entry
 }
 
 /// Build a directory entry.
-fn make_dir(volume_id: i64, name: &str, path: &Path) -> FileEntry {
+#[must_use]
+pub fn make_dir(volume_id: i64, name: &str, path: &Path) -> FileEntry {
     FileEntry::new(volume_id, name.to_string(), path.to_string_lossy().into_owned(), true)
+}
+
+/// Send one HTTP request through `router` and collect the full response.
+pub async fn send_request(router: &Router, request: Request<Body>) -> TestResponse {
+    let response = router.clone().oneshot(request).await.expect("router responds");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body collects")
+        .to_bytes()
+        .to_vec();
+    TestResponse { status, headers, body }
 }

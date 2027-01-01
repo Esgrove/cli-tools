@@ -1,6 +1,7 @@
 //! End-to-end HTTP integration tests for the `filefind-web` server.
 
-use std::fmt::Write as _;
+mod helpers;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener as StdTcpListener;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use filefind_common::test_support::PipeDaemon;
 #[cfg(any(unix, windows))]
 use filefind_common::{DaemonCommand, DaemonResponse, pending_count};
-use filefind_common::{Database, FileEntry, IndexScope, IndexedVolume, MemoryIndex, VolumeType};
+use filefind_common::{Database, IndexScope, IndexedVolume, MemoryIndex, VolumeType};
 #[cfg(any(unix, windows))]
 use filefind_web::IpcSource;
 use filefind_web::actions::{move_indexed_paths, trash_indexed_paths_with};
@@ -28,6 +29,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+
+use helpers::{build_seeded_index, encode_query_value, make_dir, make_file};
 
 /// Test daemon control tracking status poll counts and pause state transitions.
 struct CountingToggleControl {
@@ -124,19 +127,6 @@ fn extract_csrf_token(html: &str) -> String {
     rest.get(..end).expect("csrf token slice").to_string()
 }
 
-/// Percent-encode a query parameter value for test URLs.
-fn encode_query_value(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
 /// Fetch a JSON response body via GET.
 async fn get_json(client: &reqwest::Client, url: &str) -> Value {
     let response = client.get(url).send().await.expect("GET request succeeds");
@@ -145,59 +135,10 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Value {
     serde_json::from_str(&body).expect("valid JSON response")
 }
 
-/// Build a file entry with an explicit size.
-fn make_file(volume_id: i64, name: &str, path: &std::path::Path, size: u64) -> FileEntry {
-    let mut entry = FileEntry::new(volume_id, name.to_string(), path.to_string_lossy().into_owned(), false);
-    entry.size = size;
-    entry
-}
-
-/// Build a directory entry.
-fn make_dir(volume_id: i64, name: &str, path: &std::path::Path) -> FileEntry {
-    FileEntry::new(volume_id, name.to_string(), path.to_string_lossy().into_owned(), true)
-}
-
 /// Build an in-memory index seeded with sample files under a real temporary directory.
 fn build_seeded_source(temp_dir: &TempDir) -> Arc<WebDataSource> {
     let root = temp_dir.path();
-    let media_dir = root.join("Media");
-    let docs_dir = root.join("Docs");
-    let archive_dir = root.join("Archive");
-    fs::create_dir_all(&media_dir).expect("create media dir");
-    fs::create_dir_all(&docs_dir).expect("create docs dir");
-    fs::create_dir_all(&archive_dir).expect("create archive dir");
-
-    let video_path = media_dir.join("holiday.clip.mkv");
-    let doc_path = docs_dir.join("notes.pdf");
-    let copy_path = archive_dir.join("notes.pdf");
-    fs::write(&video_path, vec![1u8; 4096]).expect("write video");
-    fs::write(&doc_path, vec![2u8; 1024]).expect("write doc");
-    fs::write(&copy_path, vec![2u8; 1024]).expect("write copy");
-
-    let root_str = root.to_string_lossy().into_owned();
-    let mut index = MemoryIndex::new();
-    let volume = IndexedVolume {
-        id: Some(1),
-        serial_number: "TEST-SER".to_string(),
-        label: Some("TestVol".to_string()),
-        mount_point: root_str,
-        volume_type: VolumeType::Ntfs,
-        is_online: true,
-        last_scan_time: None,
-        last_usn: None,
-    };
-    index.set_volumes(vec![volume]);
-
-    let entries = vec![
-        make_dir(1, "Media", &media_dir),
-        make_dir(1, "Docs", &docs_dir),
-        make_dir(1, "Archive", &archive_dir),
-        make_file(1, "holiday.clip.mkv", &video_path, 4096),
-        make_file(1, "notes.pdf", &doc_path, 1024),
-        make_file(1, "notes.pdf", &copy_path, 1024),
-    ];
-    index.upsert_files(&entries);
-
+    let index = build_seeded_index(root);
     Arc::new(WebDataSource::InProcess(InProcessSource::from_memory_index(
         Arc::new(RwLock::new(index)),
         None,
