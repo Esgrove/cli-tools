@@ -69,16 +69,23 @@ pub struct LockInfo {
 /// RAII guard holding one or more `active_locks` entries until dropped or explicitly released.
 #[derive(Debug)]
 pub struct FileLockGuard {
+    /// Database that holds the entries.
     database: Arc<Database>,
+    /// Identifier of the store that acquired the entries.
     owner_id: String,
+    /// Keys of the held entries.
     locked_paths: Vec<String>,
     /// Unix timestamp of the acquisition, which tells the entries from later ones of the same owner.
     started_at: i64,
+    /// Seconds after which an entry expires without a heartbeat.
     ttl_secs: i64,
     /// Unix timestamp of the last time the entries were known to be held.
     confirmed_at: AtomicI64,
+    /// Signal that ends the heartbeat thread.
     stop: Arc<HeartbeatStop>,
+    /// Heartbeat thread, joined when the entries are released.
     heartbeat_handle: Option<JoinHandle<()>>,
+    /// Whether the entries have been released already.
     released: bool,
 }
 

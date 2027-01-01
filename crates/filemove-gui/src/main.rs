@@ -74,6 +74,7 @@ struct Args {
 /// What to do besides opening the window.
 #[derive(Subcommand)]
 enum GuiCommand {
+    /// Open the window for a job, or run one of the commands of Explorer
     #[command(flatten)]
     Launch(LaunchCommand),
 

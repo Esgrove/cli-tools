@@ -1728,7 +1728,7 @@ mod hidden_file_tests {
         let entry = WalkDir::new(dir.path())
             .into_iter()
             .filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().eq(".hidden"))
+            .find(|entry| entry.file_name().to_string_lossy().eq(".hidden"))
             .unwrap();
 
         assert!(is_hidden(&entry));
@@ -1743,7 +1743,7 @@ mod hidden_file_tests {
         let entry = WalkDir::new(dir.path())
             .into_iter()
             .filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().eq("visible"))
+            .find(|entry| entry.file_name().to_string_lossy().eq("visible"))
             .unwrap();
 
         assert!(!is_hidden(&entry));
@@ -1757,7 +1757,7 @@ mod hidden_file_tests {
         let entry = WalkDir::new(dir.path())
             .into_iter()
             .filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().eq(".hidden_dir"))
+            .find(|entry| entry.file_name().to_string_lossy().eq(".hidden_dir"))
             .unwrap();
 
         assert!(is_hidden(&entry));
@@ -2184,14 +2184,14 @@ mod test_resolve_input_paths {
     #[test]
     fn resolve_input_paths_deduplicates_preserving_order() {
         let dir = TempDir::new().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
+        let first = dir.path().join("a");
+        let second = dir.path().join("b");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
 
-        let resolved = resolve_input_paths(&[b.clone(), a.clone(), b]).unwrap();
+        let resolved = resolve_input_paths(&[second.clone(), first.clone(), second]).unwrap();
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0], dunce::canonicalize(dir.path().join("b")).unwrap());
-        assert_eq!(resolved[1], dunce::canonicalize(&a).unwrap());
+        assert_eq!(resolved[1], dunce::canonicalize(&first).unwrap());
     }
 }
