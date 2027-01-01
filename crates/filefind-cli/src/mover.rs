@@ -1473,16 +1473,12 @@ mod tests {
 
     // --- is_cross_device_error tests ---
 
+    /// The code of a cross-device error on this platform, and the one of the other platform that means something else.
     #[test]
-    fn test_is_cross_device_error_windows() {
-        let error = io::Error::from_raw_os_error(17);
-        assert!(is_cross_device_error(&error));
-    }
-
-    #[test]
-    fn test_is_cross_device_error_unix() {
-        let error = io::Error::from_raw_os_error(18);
-        assert!(is_cross_device_error(&error));
+    fn test_is_cross_device_error_knows_the_code_of_the_platform() {
+        let (cross_device, other) = if cfg!(windows) { (17, 18) } else { (18, 17) };
+        assert!(is_cross_device_error(&io::Error::from_raw_os_error(cross_device)));
+        assert!(!is_cross_device_error(&io::Error::from_raw_os_error(other)));
     }
 
     #[test]
@@ -1855,6 +1851,27 @@ mod tests {
             fs::read_to_string(&dest_file).expect("failed to read dest"),
             "hello world"
         );
+    }
+
+    #[test]
+    fn test_move_single_file_never_replaces_a_destination_that_appeared() {
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let source_file = temp_dir.path().join("source.txt");
+        let dest_file = temp_dir.path().join("dest.txt");
+        fs::write(&source_file, "new").expect("failed to write source file");
+        fs::write(&dest_file, "appeared").expect("failed to write dest file");
+
+        let result = move_single_file(
+            &source_file,
+            &dest_file,
+            3,
+            &ProgressBar::hidden(),
+            &AtomicBool::new(false),
+        );
+
+        assert!(matches!(result, Err(MoveError::Failed(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(&dest_file).expect("read dest"), "appeared");
+        assert_eq!(fs::read_to_string(&source_file).expect("read source"), "new");
     }
 
     #[test]

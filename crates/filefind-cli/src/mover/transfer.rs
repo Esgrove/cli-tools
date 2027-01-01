@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use indicatif::ProgressBar;
 
-use cli_tools_common::{OverwritePolicy, move_file_by_copy, print_yellow};
+use cli_tools_common::{OverwritePolicy, move_file_by_copy, print_yellow, safe_rename};
 
 /// Errors that can occur when moving a single file.
 #[derive(Debug)]
@@ -24,10 +24,11 @@ pub(super) enum MoveError {
 
 /// Move a single file from source to destination.
 ///
-/// Tries `fs::rename` first for same-device moves.
+/// Tries a rename first for same-device moves.
 /// Otherwise copies the file to a temporary sibling of the destination,
 /// verifies its size, publishes it, and deletes the source.
 /// Copied bytes advance the progress bar, and setting `abort_flag` stops the copy between chunks.
+/// A file that exists at the destination is never replaced and fails the move.
 pub(super) fn move_single_file(
     source: &Path,
     destination: &Path,
@@ -35,8 +36,8 @@ pub(super) fn move_single_file(
     progress_bar: &ProgressBar,
     abort_flag: &AtomicBool,
 ) -> Result<(), MoveError> {
-    match fs::rename(source, destination) {
-        Ok(()) => {
+    match safe_rename(source, destination, OverwritePolicy::Error) {
+        Ok(_) => {
             progress_bar.inc(expected_size);
             return Ok(());
         }
@@ -63,6 +64,10 @@ pub(super) fn move_single_file(
                     source.display(),
                     destination.display(),
                 )));
+            }
+
+            if rename_error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(MoveError::Failed(rename_error.into()));
             }
 
             if !is_cross_device_error(&rename_error) {
@@ -131,8 +136,6 @@ pub(super) fn move_by_verified_copy(
 }
 
 /// Check whether an I/O error means the rename crossed devices.
-///
-/// Windows reports `ERROR_NOT_SAME_DEVICE` (17) and Unix reports `EXDEV` (18).
 pub(super) fn is_cross_device_error(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(17) || error.raw_os_error() == Some(18)
+    error.kind() == io::ErrorKind::CrossesDevices
 }
