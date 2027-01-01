@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use cli_tools_common::{
-    MoveResult, OverwritePolicy, PathChange, has_name_windows_trims, move_to_trash, safe_move_file,
-    with_verbatim_prefix,
+    MoveResult, OverwritePolicy, PathChange, TargetReservations, has_name_windows_trims, move_to_trash,
+    paths_refer_to_same_entry, safe_move_file, with_verbatim_prefix,
 };
 use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, LockRefusal, lock_or_skip};
 use filefind_common::normalize_drive_root;
@@ -214,6 +214,9 @@ where
 /// Move one or more indexed files into `destination_dir` using `safe_move_file` and reconcile the index.
 ///
 /// Preserves and reconciles earlier successes when later items in the batch encounter errors.
+/// When several sources have the same name, the first one is moved and the others fail,
+/// so `overwrite` only replaces files that are not part of the batch.
+/// A source that is already in the destination keeps its name ahead of every other source.
 ///
 /// # Errors
 /// Returns an error if no paths are supplied, the destination directory is invalid, locking fails,
@@ -247,6 +250,7 @@ pub fn move_indexed_paths(
         OverwritePolicy::Skip
     };
     let lock_store = open_lock_store()?;
+    let mut reservations = reserve_sources_in_place(paths, destination_root);
     let mut results = Vec::with_capacity(paths.len());
     let mut changes = Vec::new();
     let mut succeeded = 0usize;
@@ -260,6 +264,7 @@ pub fn move_indexed_paths(
             destination_root,
             policy,
             lock_store.as_ref(),
+            &mut reservations,
             &mut changes,
         ) {
             Ok(outcome) => outcome,
@@ -320,6 +325,25 @@ fn reconcile_completed_changes(state: &AppState, changes: &[PathChange]) -> (Ind
     }
 }
 
+/// Reserve the targets of the sources that are already in `destination_root`.
+fn reserve_sources_in_place(paths: &[String], destination_root: &Path) -> TargetReservations {
+    let mut reservations = TargetReservations::new();
+    for source in paths.iter().map(Path::new) {
+        if let Some(file_name) = source.file_name() {
+            let target = destination_root.join(file_name);
+            if is_in_place(source, &target) {
+                reservations.reserve(&target);
+            }
+        }
+    }
+    reservations
+}
+
+/// Whether a source is already the directory entry at its target.
+fn is_in_place(source: &Path, target: &Path) -> bool {
+    paths_refer_to_same_entry(&disk_path(source), &disk_path(target))
+}
+
 /// Move one validated indexed path into `destination_root` and record any [`PathChange`].
 fn move_single_indexed_path(
     state: &AppState,
@@ -327,6 +351,7 @@ fn move_single_indexed_path(
     destination_root: &Path,
     policy: OverwritePolicy,
     lock_store: Option<&ActiveLockStore>,
+    reservations: &mut TargetReservations,
     changes: &mut Vec<PathChange>,
 ) -> Result<FileActionItemResult> {
     if raw_path.is_empty() {
@@ -359,6 +384,14 @@ fn move_single_indexed_path(
         });
     };
     let target_path = destination_root.join(file_name);
+    if !is_in_place(&source_path, &target_path) && !reservations.reserve(&target_path) {
+        return Ok(FileActionItemResult {
+            source_path: raw_path.to_string(),
+            destination_path: Some(target_path.to_string_lossy().into_owned()),
+            ok: false,
+            message: Some("Another source of this move has the same name".to_string()),
+        });
+    }
     let lock_paths = [source_path.clone(), target_path.clone()];
     let _guard = match acquire_lock_guard(lock_store, &lock_paths, "move") {
         Ok(guard) => guard,
@@ -885,5 +918,118 @@ mod test_exact_path_preservation {
         assert_eq!(revealed, Some(spaced));
         assert!(reveal_indexed_path_with(&state, "", |_| Ok(())).is_err());
         assert!(move_indexed_paths(&state, std::slice::from_ref(&spaced_str), "", false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_move_name_collisions {
+    use std::sync::{Arc, RwLock};
+
+    use cli_tools_common::test_support::TempTree;
+    use filefind_common::memory_index::MemoryIndex;
+    use filefind_common::types::FileEntry;
+
+    use super::*;
+    use crate::source::{InProcessSource, WebDataSource};
+
+    /// Build a tree with the given files and an application state that has each of them indexed.
+    fn tree_with_indexed_files(files: &[(&str, &str)]) -> (TempTree, AppState) {
+        let tree = TempTree::new();
+        tree.dir("dest");
+        let mut index = MemoryIndex::new();
+        for (position, (relative, content)) in files.iter().enumerate() {
+            tree.file_with(relative, content);
+            let path = tree.join(relative);
+            index.upsert_file(&FileEntry {
+                id: Some(i64::try_from(position + 1).unwrap()),
+                volume_id: 1,
+                parent_id: None,
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                full_path: path.to_string_lossy().into_owned(),
+                is_directory: false,
+                size: content.len() as u64,
+                created_time: None,
+                modified_time: None,
+                mft_reference: None,
+            });
+        }
+        let source = InProcessSource::from_memory_index(Arc::new(RwLock::new(index)), None, None);
+        let state = AppState::new(Arc::new(WebDataSource::InProcess(source)), true, 100, &[]);
+        (tree, state)
+    }
+
+    fn overwrite_move(tree: &TempTree, state: &AppState, sources: &[&str]) -> FileActionReport {
+        let paths: Vec<String> = sources
+            .iter()
+            .map(|relative| tree.join(relative).to_string_lossy().into_owned())
+            .collect();
+        move_indexed_paths(state, &paths, &tree.join("dest").to_string_lossy(), true).unwrap()
+    }
+
+    fn assert_second_collides(report: &FileActionReport) {
+        assert_eq!((report.succeeded, report.failed), (1, 1), "{:?}", report.results);
+        assert!(report.results[0].ok);
+        assert!(!report.results[1].ok);
+        let message = report.results[1].message.as_deref().unwrap();
+        assert!(message.contains("same name"), "{message}");
+    }
+
+    #[test]
+    fn second_source_with_the_same_name_stays_in_place() {
+        let (tree, state) = tree_with_indexed_files(&[("a/notes.txt", "first"), ("b/notes.txt", "second")]);
+
+        let report = overwrite_move(&tree, &state, &["a/notes.txt", "b/notes.txt"]);
+
+        assert_second_collides(&report);
+        assert_eq!(tree.read("dest/notes.txt"), "first");
+        assert_eq!(tree.read("b/notes.txt"), "second");
+        assert!(!tree.join("a/notes.txt").exists());
+    }
+
+    #[test]
+    fn names_that_differ_in_letter_case_collide() {
+        let (tree, state) = tree_with_indexed_files(&[("a/Notes.txt", "first"), ("b/notes.txt", "second")]);
+
+        let report = overwrite_move(&tree, &state, &["a/Notes.txt", "b/notes.txt"]);
+
+        assert_second_collides(&report);
+        assert_eq!(tree.read("dest/Notes.txt"), "first");
+        assert_eq!(tree.read("b/notes.txt"), "second");
+    }
+
+    #[test]
+    fn source_already_in_the_destination_is_not_replaced() {
+        let (tree, state) = tree_with_indexed_files(&[("dest/notes.txt", "kept"), ("b/notes.txt", "second")]);
+
+        let report = overwrite_move(&tree, &state, &["dest/notes.txt", "b/notes.txt"]);
+
+        assert_second_collides(&report);
+        assert_eq!(tree.read("dest/notes.txt"), "kept");
+        assert_eq!(tree.read("b/notes.txt"), "second");
+    }
+
+    #[test]
+    fn source_already_in_the_destination_is_not_replaced_by_an_earlier_source() {
+        let (tree, state) = tree_with_indexed_files(&[("b/notes.txt", "second"), ("dest/notes.txt", "kept")]);
+
+        let report = overwrite_move(&tree, &state, &["b/notes.txt", "dest/notes.txt"]);
+
+        assert_eq!((report.succeeded, report.failed), (1, 1), "{:?}", report.results);
+        assert!(!report.results[0].ok);
+        assert!(report.results[1].ok);
+        assert_eq!(tree.read("dest/notes.txt"), "kept");
+        assert_eq!(tree.read("b/notes.txt"), "second");
+    }
+
+    #[test]
+    fn single_source_still_replaces_an_existing_destination_file() {
+        let (tree, state) = tree_with_indexed_files(&[("a/notes.txt", "new")]);
+        tree.file_with("dest/notes.txt", "old");
+
+        let report = overwrite_move(&tree, &state, &["a/notes.txt"]);
+
+        assert_eq!((report.succeeded, report.failed), (1, 0), "{:?}", report.results);
+        assert_eq!(tree.read("dest/notes.txt"), "new");
+        assert!(!tree.join("a/notes.txt").exists());
     }
 }

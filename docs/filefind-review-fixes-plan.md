@@ -95,7 +95,7 @@ It lists files with the same name, so selecting all of them and moving them with
 A source that is already in the destination returns `MoveResult::Unchanged`,
 and a later source with the same name replaces it in the same way.
 
-- [ ] **1.1** `filefind-web: keep same-named sources of a move from replacing each other`
+- [x] **1.1** `filefind-web: keep same-named sources of a move from replacing each other`
 
   Tests, next to the move tests in `actions.rs` or in `tests/server_tests.rs`, each with `overwrite` set:
 
