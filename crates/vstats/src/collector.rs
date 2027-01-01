@@ -1,16 +1,14 @@
 //! Video file discovery, shared scan-cache lookup, parallel probing, and aggregate statistics collection.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use cli_tools_common::{print_error, print_yellow};
-use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
-use cli_tools_media::scan_cache::{CachedVideoInfo, ScanCache};
+use cli_tools_media::scan_cache::ScanCache;
+use cli_tools_media::scan_cache::probe::{find_cached_videos, probe_videos, store_probed_videos};
 use cli_tools_media::video_info::{VideoInfo, VideoStats};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
-use rayon::prelude::*;
 
 use crate::config::Config;
 
@@ -34,34 +32,6 @@ struct ProbedFile {
     name: String,
     /// Video metadata from the scan cache or ffprobe.
     info: VideoInfo,
-}
-
-/// A cache-miss video file queued for ffprobe metadata extraction.
-struct ProbeCandidate {
-    /// Path to the video file.
-    path: PathBuf,
-    /// Display name (relative path or filename).
-    display_name: String,
-    /// Fingerprint captured before probing, when available.
-    fingerprint: Option<FileFingerprint>,
-}
-
-/// Freshly probed video metadata waiting to be written back to the scan cache.
-struct ProbedCacheEntry {
-    /// Path to the video file.
-    path: PathBuf,
-    /// Probed video metadata.
-    info: VideoInfo,
-    /// File fingerprint captured before probing.
-    fingerprint: FileFingerprint,
-}
-
-/// Result of probing one cache-miss file in parallel.
-struct ProbeAttempt {
-    path: PathBuf,
-    name: String,
-    fingerprint: Option<FileFingerprint>,
-    result: Result<VideoInfo>,
 }
 
 impl StatsCollector {
@@ -210,110 +180,45 @@ fn sort_for_listing(probed_files: &mut [ProbedFile]) {
 
 /// Probe video files in parallel using Rayon, reusing and populating the shared `ScanCache`.
 fn probe_files_with_cache(files: Vec<PathBuf>, root: &Path, cache: Option<&mut ScanCache>) -> (Vec<ProbedFile>, usize) {
-    let cached_entries: HashMap<String, CachedVideoInfo> = cache
-        .as_ref()
-        .and_then(|scan_cache| scan_cache.get_all().ok())
-        .unwrap_or_default();
-
-    let mut probed_files = Vec::with_capacity(files.len());
-    let mut cache_misses: Vec<ProbeCandidate> = Vec::new();
-
-    // Fingerprint every file and build its display name in parallel first, since each fingerprint reads file metadata.
-    // The collected list keeps the input order for the cache lookup below.
-    let fingerprinted: Vec<ProbeCandidate> = files
-        .into_par_iter()
-        .map(|path| ProbeCandidate {
-            display_name: cli_tools_common::get_relative_path_or_filename(&path, root),
-            fingerprint: fingerprint_file(&path).ok(),
-            path,
+    let display_name = |path: &Path| cli_tools_common::get_relative_path_or_filename(path, root);
+    let lookup = find_cached_videos(files, cache.as_deref(), |_| true);
+    let mut probed_files: Vec<ProbedFile> = lookup
+        .hits
+        .into_iter()
+        .map(|hit| ProbedFile {
+            name: display_name(&hit.path),
+            info: hit.info,
         })
         .collect();
-
-    for ProbeCandidate {
-        path,
-        display_name: name,
-        fingerprint,
-    } in fingerprinted
-    {
-        if let (Some(path_str), Some(fingerprint)) = (path.to_str(), fingerprint)
-            && let Some(cached) = cached_entries.get(path_str)
-            && cached.is_current(&fingerprint)
-        {
-            probed_files.push(ProbedFile {
-                name,
-                info: cached.to_video_info(),
-            });
-        } else {
-            cache_misses.push(ProbeCandidate {
-                path,
-                display_name: name,
-                fingerprint,
-            });
-        }
-    }
-
-    if cache_misses.is_empty() {
+    if lookup.misses.is_empty() {
         return (probed_files, 0);
     }
 
     let progress_bar = if cfg!(test) {
         ProgressBar::hidden()
     } else {
-        let bar = ProgressBar::new(cache_misses.len() as u64);
+        let bar = ProgressBar::new(lookup.misses.len() as u64);
         if let Ok(style) = ProgressStyle::default_bar().template(PROGRESS_BAR_TEMPLATE) {
             bar.set_style(style.progress_chars(PROGRESS_BAR_CHARS));
         }
         bar
     };
-
-    let attempts: Vec<ProbeAttempt> = cache_misses
-        .into_par_iter()
-        .map(|candidate| {
-            let result = VideoInfo::from_path(&candidate.path);
-            progress_bar.inc(1);
-            ProbeAttempt {
-                path: candidate.path,
-                name: candidate.display_name,
-                fingerprint: candidate.fingerprint,
-                result,
-            }
-        })
-        .collect();
+    let probed_videos = probe_videos(lookup.misses, VideoInfo::from_path, || progress_bar.inc(1));
     progress_bar.finish_and_clear();
+    if let Some(scan_cache) = cache {
+        let _ = store_probed_videos(scan_cache, &probed_videos);
+    }
 
     let mut error_count: usize = 0;
-    let mut newly_probed: Vec<ProbedCacheEntry> = Vec::new();
-
-    for attempt in attempts {
-        match attempt.result {
-            Ok(info) => {
-                if let Some(fingerprint) = attempt.fingerprint {
-                    newly_probed.push(ProbedCacheEntry {
-                        path: attempt.path,
-                        info: info.clone(),
-                        fingerprint,
-                    });
-                }
-                probed_files.push(ProbedFile {
-                    name: attempt.name,
-                    info,
-                });
-            }
+    for video in probed_videos {
+        let name = display_name(&video.path);
+        match video.result {
+            Ok(info) => probed_files.push(ProbedFile { name, info }),
             Err(error) => {
-                print_error!("Failed to probe {}: {error}", attempt.name);
+                print_error!("Failed to probe {name}: {error}");
                 error_count += 1;
             }
         }
-    }
-
-    if let Some(scan_cache) = cache
-        && !newly_probed.is_empty()
-    {
-        let batch: Vec<(&Path, &VideoInfo, FileFingerprint)> = newly_probed
-            .iter()
-            .map(|entry| (entry.path.as_path(), &entry.info, entry.fingerprint))
-            .collect();
-        let _ = scan_cache.batch_upsert_with_fingerprints(&batch);
     }
 
     (probed_files, error_count)
@@ -486,6 +391,7 @@ mod test_sort_for_listing {
 mod test_run {
     use super::*;
     use cli_tools_media::Resolution;
+    use cli_tools_media::file_hash::fingerprint_file;
 
     #[test]
     fn non_recursive_discovery_skips_hidden_files_and_symlinks() -> anyhow::Result<()> {
