@@ -1161,7 +1161,10 @@ mod test_job_queue {
     #[test]
     fn jobs_run_after_each_other_and_report_what_they_did() {
         let setup = Setup::new();
-        let (first, second) = (setup.submit("a"), setup.submit("b"));
+        let first = setup.submit("a");
+        // The second job would start first if its drives were found sooner.
+        setup.wait_for_copy(first);
+        let second = setup.submit("b");
         setup.wait_for("waiting for the first job", |jobs| {
             jobs[0].state == JobState::Running && jobs[1].wait == Some(WaitReason::JobLimit)
         });
