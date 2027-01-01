@@ -759,17 +759,19 @@ impl Shared {
                 };
                 this.write_journal(move |journal| journal.set_state(id, JobState::Running));
                 let shared = Arc::clone(this);
-                thread::spawn(move || Self::run(&shared, &run));
+                thread::spawn(move || Self::run(&shared, run));
             }
         }
         this.notify(state);
     }
 
     /// Run a job until it ends or stops, and start the jobs that waited for it.
-    fn run(this: &Arc<Self>, run: &JobRun) {
-        this.wait_for_cleanups(run);
+    fn run(this: &Arc<Self>, mut run: JobRun) {
+        this.wait_for_cleanups(&run);
+        let cleanup = clean_up_after_crash(&run.interrupted);
+        this.note_moved(run.id, run.job.operation, &run.files, &mut run.earlier, &cleanup.moved);
+        let run = &run;
         let job = Self::settle_names(this, run);
-        let kept = clean_up_after_crash(&run.interrupted).kept;
         let settings = this
             .settings()
             .config
@@ -798,7 +800,7 @@ impl Shared {
             files_left: 0,
             error: Some("The transfer ended because of a bug".to_string()),
         });
-        let message = describe_kept(&kept)
+        let message = describe_kept(&cleanup.kept)
             .or(summary.error)
             .or_else(|| recorder.and_then(|recorder| recorder.take_error()));
 
@@ -1005,6 +1007,7 @@ mod test_job_queue {
     use super::*;
     use crate::drives::DriveType;
     use crate::job::JobSource;
+    use crate::journal::CrashCleanup;
     use crate::options::ConflictPolicy;
     use crate::test_support::{Gate, HookedBackend};
 
@@ -1580,7 +1583,7 @@ mod test_job_queue {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(setup.queue.file_count(id).unwrap(), 0);
 
-        setup.queue.shared.finish_cleanup(other, &[]);
+        setup.queue.shared.finish_cleanup(other, &CrashCleanup::default());
         setup.wait_for_state(id, JobState::Finished);
         assert_eq!(setup.copied().len(), 3);
     }
@@ -1611,6 +1614,106 @@ mod test_job_queue {
 
         let setup = setup.restart();
         assert_eq!(setup.queue.problem_files(id).unwrap(), problems);
+    }
+
+    /// Run a move whose process crashed while `started` was on its way, after `change` was made to the files.
+    fn continue_move(sources: &[&str], started: &str, change: impl FnOnce(&TempTree)) -> (Setup, Vec<JobFile>) {
+        let tree = Setup::sources();
+        let target = tree.dir("to");
+        let options = TransferOptions::default();
+        let paths = sources.iter().map(|source| tree.join(source));
+        let job = TransferJob::new(Operation::Move, paths, &target, options).unwrap();
+        let id = JobId(1);
+        let journal = Journal::open_at(&tree.join("journal.redb")).unwrap();
+        journal.add(id, &job).unwrap();
+        journal.recorder(id).starting(&[&PlannedFile {
+            source: tree.join(started),
+            target: target.join(Path::new(started).file_name().unwrap()),
+            size: 2,
+            modified: None,
+            can_rename: true,
+            duplicate: false,
+        }]);
+        journal.set_state(id, JobState::Running).unwrap();
+        drop(journal);
+        change(&tree);
+
+        let setup = Setup::on(tree);
+        setup.gate.open();
+        setup.wait_for_state(id, JobState::Finished);
+        let problems = setup.queue.problem_files(id).unwrap();
+        (setup, problems)
+    }
+
+    #[test]
+    fn a_file_that_was_moved_just_before_a_crash_is_done() {
+        let (setup, problems) = continue_move(&["a/1.txt", "a/2.txt"], "a/1.txt", |tree| {
+            fs::rename(tree.join("a/1.txt"), tree.join("to/1.txt")).unwrap();
+        });
+        assert_eq!(problems, []);
+        assert_eq!(setup.copied(), ["to/1.txt", "to/2.txt"]);
+        assert_eq!(setup.queue.file_count(JobId(1)).unwrap(), 2);
+        assert_eq!(setup.restart().queue.jobs(), []);
+    }
+
+    #[test]
+    fn a_folder_that_was_moved_just_before_a_crash_is_done() {
+        let (setup, problems) = continue_move(&["a", "b"], "a", |tree| {
+            fs::rename(tree.join("a"), tree.join("to/a")).unwrap();
+        });
+        assert_eq!(problems, []);
+        assert_eq!(setup.copied().len(), 6);
+    }
+
+    #[test]
+    fn a_source_that_is_missing_for_another_reason_is_a_failure() {
+        // Nothing arrived at the target.
+        let (_, problems) = continue_move(&["a/1.txt"], "a/1.txt", |tree| {
+            fs::remove_file(tree.join("a/1.txt")).unwrap();
+        });
+        assert_eq!(problems.len(), 1);
+        // The whole folder is away, as on a drive that is offline.
+        let (_, problems) = continue_move(&["a/1.txt"], "a/1.txt", |tree| {
+            tree.file_with("to/1.txt", "a1");
+            fs::rename(tree.join("a"), tree.join("offline")).unwrap();
+        });
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_moved_file_is_done_when_the_job_is_stopped_and_continued() {
+        let setup = Setup::new();
+        let (job, id) = (setup.job("a"), JobId(1));
+        let job = TransferJob {
+            operation: Operation::Move,
+            sources: ["a/1.txt", "a/2.txt"]
+                .into_iter()
+                .filter_map(|source| JobSource::new(setup.tree.join(source)))
+                .collect(),
+            ..job
+        };
+        let journal = Journal::open_at(&setup.tree.join("journal.redb")).unwrap();
+        journal.add(id, &job).unwrap();
+        journal.recorder(id).starting(&[&PlannedFile {
+            source: setup.tree.join("a/1.txt"),
+            target: setup.tree.join("to/1.txt"),
+            size: 2,
+            modified: None,
+            can_rename: true,
+            duplicate: false,
+        }]);
+        journal.set_state(id, JobState::Paused).unwrap();
+        drop(journal);
+        setup.tree.dir("to");
+        fs::rename(setup.tree.join("a/1.txt"), setup.tree.join("to/1.txt")).unwrap();
+
+        let setup = setup.restart();
+        setup.gate.open();
+        setup.queue.command(id, JobCommand::Cancel).unwrap();
+        setup.queue.command(id, JobCommand::Resume).unwrap();
+        setup.wait_for_state(id, JobState::Finished);
+        assert_eq!(setup.queue.problem_files(id).unwrap(), []);
+        assert_eq!(setup.copied(), ["to/1.txt", "to/2.txt"]);
     }
 
     #[test]

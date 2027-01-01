@@ -91,13 +91,16 @@ pub struct JobSummary {
 
 /// Stores the state of the files of a job.
 ///
-/// Both methods handle their own errors, since losing the record of a file does not harm the file.
+/// The methods handle their own errors, since losing the record of a file does not harm the file.
 pub trait FileRecorder: Send + Sync {
     /// The files are about to be transferred.
     fn starting(&self, files: &[&PlannedFile]);
 
     /// The files need nothing more.
     fn finished(&self, results: &[FileResult]);
+
+    /// A file or directory that was about to be transferred was not, and nothing is left of the attempt.
+    fn abandoned(&self, source: &Path);
 }
 
 /// The state that the threads of one run share.
@@ -730,6 +733,7 @@ mod test_run_job {
         bytes: AtomicU64,
         planned: Mutex<Option<(u64, u64)>>,
         started: Mutex<Vec<PathBuf>>,
+        stored_starts: Mutex<Vec<PathBuf>>,
         finished: Mutex<Vec<FileResult>>,
         warnings: Mutex<Vec<String>>,
     }
@@ -761,7 +765,14 @@ mod test_run_job {
     }
 
     impl FileRecorder for Recorder {
-        fn starting(&self, _: &[&PlannedFile]) {}
+        fn starting(&self, files: &[&PlannedFile]) {
+            let sources = files.iter().map(|file| file.source.clone());
+            self.stored_starts.lock().unwrap().extend(sources);
+        }
+
+        fn abandoned(&self, source: &Path) {
+            self.stored_starts.lock().unwrap().retain(|started| started != source);
+        }
 
         fn finished(&self, results: &[FileResult]) {
             self.finished.lock().unwrap().extend_from_slice(results);
@@ -1369,6 +1380,29 @@ mod test_run_job {
         let warnings = setup.recorder.warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("may go to sleep"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_directory_is_stored_before_it_moves_and_before_it_is_removed() {
+        let is_stored = |setup: &Setup, tree: &TempTree| {
+            let started = setup.recorder.stored_starts.lock().unwrap();
+            started.contains(&tree.join("from"))
+        };
+        let (tree, _) = tree_with_files();
+        let setup = Setup::new(|_| Ok(()));
+        setup.run_with(&job(&tree, Operation::Move), &SystemBackend::default());
+        assert!(is_stored(&setup, &tree));
+
+        let (tree, _) = tree_with_files();
+        let setup = Setup::new(|_| Ok(()));
+        setup.run(&job(&tree, Operation::Move));
+        assert!(is_stored(&setup, &tree));
+
+        // A run that stopped early leaves the folder to the next one.
+        let (tree, _) = tree_with_files();
+        let setup = Setup::new(|_| Err(io::ErrorKind::StorageFull.into()));
+        assert_eq!(setup.run(&job(&tree, Operation::Move)).state, JobState::Failed);
+        assert!(!is_stored(&setup, &tree));
     }
 
     #[test]

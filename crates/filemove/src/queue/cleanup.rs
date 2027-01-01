@@ -6,14 +6,17 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs;
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::thread;
 
+use super::job_files::JobFiles;
 use super::{JobRun, QueueState, Shared};
-use crate::job::JobId;
-use crate::journal::clean_up_after_crash;
+use crate::job::{FileOutcome, FileResult, JobId, Operation};
+use crate::journal::{CrashCleanup, InterruptedFile, clean_up_after_crash};
+use crate::pipeline::FileRecorder;
 
 /// A cleanup that has not ended yet.
 pub(super) struct PendingCleanup {
@@ -55,15 +58,55 @@ impl Shared {
         );
     }
 
+    /// Note that the last run of a move finished these sources, although the crash came before it could store that.
+    ///
+    /// The next run would report them as missing otherwise.
+    pub(super) fn note_moved(
+        &self,
+        id: JobId,
+        operation: Operation,
+        files: &JobFiles,
+        earlier: &mut Option<Arc<HashSet<PathBuf>>>,
+        moved: &[InterruptedFile],
+    ) {
+        // A copy never removes a source, so somebody else did.
+        if operation != Operation::Move || moved.is_empty() {
+            return;
+        }
+        let results: Vec<FileResult> = moved
+            .iter()
+            .map(|file| FileResult {
+                source: file.source.clone(),
+                target: file.target.clone(),
+                size: fs::metadata(&file.target)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map_or(0, |metadata| metadata.len()),
+                outcome: FileOutcome::Renamed,
+            })
+            .collect();
+        for result in &results {
+            files.add_result(result);
+        }
+        Arc::make_mut(earlier.get_or_insert_default()).extend(moved.iter().map(|file| file.source.clone()));
+        self.write_journal(move |journal| {
+            journal.recorder(id).finished(&results);
+            Ok(())
+        });
+    }
+
     /// Show what a cleanup kept, or take the job off the list when that was asked for.
-    pub(super) fn finish_cleanup(&self, id: JobId, kept: &[PathBuf]) {
+    pub(super) fn finish_cleanup(&self, id: JobId, cleanup: &CrashCleanup) {
         let mut state = self.lock();
+        if let Ok(job) = state.job(id) {
+            self.note_moved(id, job.job.operation, &job.files, &mut job.earlier, &cleanup.moved);
+        }
         let is_removal = state
             .cleanups
             .iter()
             .any(|cleanup| cleanup.id == id && cleanup.is_removal);
         state.cleanups.retain(|cleanup| cleanup.id != id);
-        if let Some(message) = describe_kept(kept) {
+        if let Some(message) = describe_kept(&cleanup.kept) {
             // The job stays on the list then, since nothing else names the copies.
             if let Ok(job) = state.job(id) {
                 job.message = Some(message);
@@ -90,8 +133,8 @@ impl Shared {
         let shared = Arc::clone(this);
         thread::spawn(move || {
             // A panic must not leave the cleanup pending, since runs wait for it.
-            let kept = catch_unwind(|| clean_up_after_crash(&files).kept).unwrap_or_default();
-            shared.finish_cleanup(id, &kept);
+            let cleanup = catch_unwind(|| clean_up_after_crash(&files)).unwrap_or_default();
+            shared.finish_cleanup(id, &cleanup);
         });
     }
 

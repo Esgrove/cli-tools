@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -71,6 +72,8 @@ pub struct CrashCleanup {
     pub removed: Vec<PathBuf>,
     /// Copies that were kept, because their source is gone.
     pub kept: Vec<PathBuf>,
+    /// Files and directories whose source is gone and whose target exists, as a finished move leaves them.
+    pub moved: Vec<InterruptedFile>,
 }
 
 /// Records the files of one job in the journal.
@@ -270,6 +273,16 @@ impl Journal {
         Ok(())
     }
 
+    /// Forget one file of a job.
+    fn remove_file(&self, id: JobId, source: &Path) -> Result<()> {
+        if let Some(source) = source.to_str() {
+            let transaction = self.database.begin_write()?;
+            transaction.open_table(FILES_TABLE)?.remove((id.0, source))?;
+            transaction.commit()?;
+        }
+        Ok(())
+    }
+
     /// Store files of a job in one transaction. A path that is not valid Unicode cannot be stored.
     fn store_files<'a>(&self, id: JobId, files: impl Iterator<Item = (&'a Path, StoredFile)>) -> Result<()> {
         let transaction = self.database.begin_write()?;
@@ -333,6 +346,10 @@ impl FileRecorder for JournalRecorder {
             .map(|result| (result.source.as_path(), StoredFile::Finished(result.clone())));
         self.check(self.journal.store_files(self.id, files));
     }
+
+    fn abandoned(&self, source: &Path) {
+        self.check(self.journal.remove_file(self.id, source));
+    }
 }
 
 /// Clean up after files whose transfer ended in a crash.
@@ -345,28 +362,45 @@ impl FileRecorder for JournalRecorder {
 pub fn clean_up_after_crash(files: &[InterruptedFile]) -> CrashCleanup {
     restore_sources(files);
     let mut cleanup = CrashCleanup::default();
+    let mut unpublished = HashSet::new();
     for (directory, files) in by_directory(files, |file| &file.target) {
         for entry in entries_of(directory) {
             let name = entry.file_name();
-            let mut copied = files
+            let copied: Vec<&NamedFile<'_>> = files
                 .iter()
                 .filter(|named| name.to_str().is_some_and(|name| is_staged_copy_of(name, named.name)))
-                .peekable();
-            if copied.peek().is_none() {
+                .collect();
+            if copied.is_empty() {
                 continue;
             }
-            if copied.all(|named| fs::symlink_metadata(&named.file.source).is_ok()) {
+            if copied
+                .iter()
+                .all(|named| fs::symlink_metadata(&named.file.source).is_ok())
+            {
                 if fs::remove_file(entry.path()).is_ok() {
                     cleanup.removed.push(entry.path());
                 }
             } else {
                 cleanup.kept.push(entry.path());
+                unpublished.extend(copied.iter().map(|named| &named.file.source));
             }
         }
     }
+    let moved = files
+        .iter()
+        .filter(|file| !unpublished.contains(&file.source) && was_moved(file));
+    cleanup.moved = moved.cloned().collect();
     cleanup.removed.sort();
     cleanup.kept.sort();
     cleanup
+}
+
+/// Whether the source of a file is gone and its target exists.
+///
+/// A share that is offline also says that the source does not exist, so its directory has to be there.
+fn was_moved(file: &InterruptedFile) -> bool {
+    let is_missing = fs::symlink_metadata(&file.source).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    is_missing && file.source.parent().is_some_and(Path::is_dir) && fs::symlink_metadata(&file.target).is_ok()
 }
 
 /// Put the sources back that a crash left in the directory where they wait for their removal.
@@ -665,7 +699,12 @@ mod test_journal {
 
     #[test]
     fn a_copy_whose_source_is_gone_is_kept() {
-        let tree = TempTree::with_entries(&["from/one.txt", "to/one.txt.copy-tmp", "to/two.txt.copy-tmp"]);
+        let tree = TempTree::with_entries(&[
+            "from/one.txt",
+            "to/one.txt.copy-tmp",
+            "to/two.txt",
+            "to/two.txt.copy-tmp",
+        ]);
         let files = [
             interrupted(&tree, "from/one.txt", "to/one.txt"),
             interrupted(&tree, "from/two.txt", "to/two.txt"),
@@ -673,9 +712,24 @@ mod test_journal {
         let expected = CrashCleanup {
             removed: vec![tree.join("to/one.txt.copy-tmp")],
             kept: vec![tree.join("to/two.txt.copy-tmp")],
+            // The target of the second file is an older one.
+            moved: Vec::new(),
         };
         assert_eq!(clean_up_after_crash(&files), expected);
-        assert_eq!(tree.files(), ["from/one.txt", "to/two.txt.copy-tmp"]);
+        assert_eq!(tree.files(), ["from/one.txt", "to/two.txt", "to/two.txt.copy-tmp"]);
+    }
+
+    #[test]
+    fn a_finished_move_is_recognized() {
+        let tree = TempTree::with_entries(&["from/here.txt", "to/gone.txt", "to/here.txt", "to/offline.txt"]);
+        let files = [
+            interrupted(&tree, "from/gone.txt", "to/gone.txt"),
+            interrupted(&tree, "from/here.txt", "to/here.txt"),
+            interrupted(&tree, "from/lost.txt", "to/lost.txt"),
+            interrupted(&tree, "missing/offline.txt", "to/offline.txt"),
+        ];
+        let [gone, ..] = files.clone();
+        assert_eq!(clean_up_after_crash(&files).moved, [gone]);
     }
 
     #[test]

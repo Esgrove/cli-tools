@@ -6,6 +6,7 @@
 //! so the new directories get the dates and attributes of their sources at the end of the run.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use cli_tools_common::{OverwritePolicy, PathChange};
 use super::Run;
 use crate::job::{FileOutcome, FileResult, JobSource, Operation};
 use crate::observer::TransferEvent;
-use crate::planner::PlannedDirectory;
+use crate::planner::{PlannedDirectory, PlannedFile};
 
 /// The directories that a run walked through, in the order of the plan.
 #[derive(Default)]
@@ -57,6 +58,7 @@ impl Run<'_> {
         if is_in_use {
             return false;
         }
+        self.store_start(source, target);
         let renamed = target.parent().is_none_or(|parent| fs::create_dir_all(parent).is_ok())
             && self
                 .environment
@@ -80,6 +82,8 @@ impl Run<'_> {
                 .on_event(TransferEvent::DirectoryMoved { source, target });
             let change = PathChange::moved_directory(source, target);
             self.environment.observer.on_event(TransferEvent::Changed(&change));
+        } else if let Some(recorder) = self.environment.recorder {
+            recorder.abandoned(source);
         }
         renamed
     }
@@ -140,12 +144,22 @@ impl Run<'_> {
         if self.job.operation != Operation::Move {
             return;
         }
-        let is_kept = |directory: &Path| !is_complete && self.job.sources.iter().any(|source| source.path == directory);
+        let targets: HashMap<&Path, &Path> = self
+            .job
+            .sources
+            .iter()
+            .map(|source| (source.path.as_path(), source.relative_target.as_path()))
+            .collect();
         let mut parents: Vec<&Path> = self.job.sources.iter().flat_map(transferred_parents).collect();
         parents.sort_unstable_by_key(|directory| (Reverse(directory.components().count()), *directory));
         parents.dedup();
         let directories = walked.iter().rev().map(PathBuf::as_path).chain(parents);
-        for directory in directories.filter(|directory| !is_kept(directory)) {
+        for directory in directories {
+            match targets.get(directory) {
+                Some(_) if !is_complete => continue,
+                Some(target) => self.store_start(directory, &self.job.target.join(target)),
+                None => {}
+            }
             match remove_empty_directory(directory) {
                 Ok(true) => {
                     let change = PathChange::removed_directory(directory);
@@ -158,6 +172,22 @@ impl Run<'_> {
                     self.environment.observer.on_event(TransferEvent::Warning(&warning));
                 }
             }
+        }
+    }
+
+    /// Store that a source directory is about to leave.
+    ///
+    /// When a crash follows, the next run finds it missing and knows that it was moved.
+    fn store_start(&self, source: &Path, target: &Path) {
+        if let Some(recorder) = self.environment.recorder {
+            recorder.starting(&[&PlannedFile {
+                source: source.to_path_buf(),
+                target: target.to_path_buf(),
+                size: 0,
+                modified: None,
+                can_rename: true,
+                duplicate: false,
+            }]);
         }
     }
 }
