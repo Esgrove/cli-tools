@@ -205,13 +205,7 @@ pub fn stage_file_copy(
     options: CopyOptions,
     progress: Option<CopyProgress<'_>>,
 ) -> io::Result<StagedCopy> {
-    stage_copy_with(source, target, options, |mut files| {
-        if let Some(progress) = progress {
-            progress_copy::copy_with_progress(&mut files.source, &mut files.target, progress)
-        } else {
-            io::copy(&mut files.source, &mut files.target)
-        }
-    })
+    stage_copy_with(source, target, options, |files| write_contents(&files, progress))
 }
 
 /// Remove the source of a move once its copy is published.
@@ -229,6 +223,19 @@ pub fn remove_copied_source(source: &Path, identity: Option<RegularFileIdentity>
     )
 }
 
+/// Stage the copy of a regular file that is being moved to `target`.
+///
+/// The target may be a hard link or a symbolic link to the source,
+/// since publishing the copy replaces that link and the source is removed afterwards.
+pub(super) fn stage_moved_file(
+    source: &Path,
+    target: &Path,
+    options: CopyOptions,
+    progress: Option<CopyProgress<'_>>,
+) -> io::Result<StagedCopy> {
+    stage_contents(source, target, options, |files| write_contents(&files, progress))
+}
+
 /// Stage a copy whose bytes are moved by `write`, which returns the number of bytes it wrote.
 ///
 /// Everything around the bytes is shared by the plain and the pipelined copy:
@@ -239,9 +246,8 @@ pub(super) fn stage_copy_with(
     options: CopyOptions,
     write: impl FnOnce(CopyFiles<'_>) -> io::Result<u64>,
 ) -> io::Result<StagedCopy> {
-    let is_symlink = fs::symlink_metadata(source)?.file_type().is_symlink();
     #[cfg(unix)]
-    if is_symlink {
+    if fs::symlink_metadata(source)?.file_type().is_symlink() {
         return stage_symlink(source, target);
     }
     if paths_refer_to_same_file(source, target) {
@@ -255,6 +261,17 @@ pub(super) fn stage_copy_with(
         ));
     }
 
+    stage_contents(source, target, options, write)
+}
+
+/// Stage a copy of one file without comparing the source with the target.
+fn stage_contents(
+    source: &Path,
+    target: &Path,
+    options: CopyOptions,
+    write: impl FnOnce(CopyFiles<'_>) -> io::Result<u64>,
+) -> io::Result<StagedCopy> {
+    let is_symlink = fs::symlink_metadata(source)?.file_type().is_symlink();
     let source_file = fs::File::open(source)?;
     let identity = RegularFileIdentity::from_open_file(&source_file)?;
     let metadata = source_file.metadata()?;
@@ -301,6 +318,16 @@ pub(super) fn stage_copy_with(
     #[cfg(not(windows))]
     fs::set_permissions(&temporary_path, metadata.permissions())?;
     Ok(staged)
+}
+
+/// Copy the bytes of the open source to the open temporary file, reporting them to `progress` when provided.
+fn write_contents(files: &CopyFiles<'_>, progress: Option<CopyProgress<'_>>) -> io::Result<u64> {
+    let (mut source, mut target) = (files.source, files.target);
+    if let Some(progress) = progress {
+        progress_copy::copy_with_progress(&mut source, &mut target, progress)
+    } else {
+        io::copy(&mut source, &mut target)
+    }
 }
 
 /// The times of the source that the copy keeps: the modification time, and on Windows also the creation time.

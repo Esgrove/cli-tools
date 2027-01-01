@@ -44,12 +44,13 @@ mod windows_metadata;
 use copy::resolve_symlink_target;
 #[cfg(test)]
 use copy::{copy_dir_contents_exclusive, copy_file_with_times_reporting, replace_target_with_staged_copy};
-use copy::{copy_file_for_move, copy_symlink, create_unique_sibling_file};
+use copy::{copy_symlink, create_unique_sibling_file};
 use identity::same_entry_metadata_without_following;
 #[cfg(test)]
 use identity::{
     has_valid_windows_file_id, paths_refer_to_same_file_by_canonical_path, same_windows_file_id, windows_file_reference,
 };
+use staged_copy::stage_moved_file;
 
 pub use copy::{
     copy_dir_recursive, copy_dir_recursive_exclusive, copy_file_with_times, create_unique_sibling_directory,
@@ -281,6 +282,7 @@ pub fn safe_move_file_with_progress(
 /// publishes it respecting `policy`, and only then removes `source`.
 /// The copied bytes are reported to `progress` when provided.
 /// A failed or stopped copy removes the temporary file and keeps the source.
+/// The copy keeps the metadata that [`copy_file_with_progress`] keeps.
 ///
 /// # Errors
 /// Returns an error if copying, verifying, publishing, or removing the source file fails, or the copy was stopped.
@@ -332,7 +334,7 @@ pub fn move_file_by_copy(
         let mut visited = HashSet::new();
         let publish_result = (|| -> io::Result<MoveResult> {
             copy_symlink(source, &temp_path, &mut visited)?;
-            publish_copy(&temp_path, source, destination, policy, None)
+            publish_copy(&temp_path, source, destination, policy)
         })();
         if publish_result.is_err() {
             remove_staging_path(&temp_path);
@@ -340,19 +342,18 @@ pub fn move_file_by_copy(
         return publish_result;
     }
 
-    let (temp_file, temp_path) = create_unique_sibling_file(destination, "move-tmp", None)?;
-    drop(temp_file);
-    let copy_result = (|| -> io::Result<MoveResult> {
-        let source_identity = copy_file_for_move(source, &temp_path, progress)?;
-        if let Some(verify) = verify_copy {
-            verify(source, &temp_path)?;
-        }
-        publish_copy(&temp_path, source, destination, policy, Some(source_identity))
-    })();
-    if copy_result.is_err() {
-        remove_staging_path(&temp_path);
+    let staged = stage_moved_file(source, destination, CopyOptions::new(policy), progress)?;
+    if let Some(verify) = verify_copy {
+        verify(source, staged.path())?;
     }
-    copy_result
+    let source_identity = staged.source_identity();
+    match staged.publish(policy)? {
+        CopyOutcome::SkippedExisting => Ok(MoveResult::SkippedExisting),
+        CopyOutcome::Copied(_) => {
+            remove_copied_source(source, source_identity)?;
+            Ok(MoveResult::CopiedAndRemoved)
+        }
+    }
 }
 
 /// Recursively remove empty subdirectories beneath `root` without following symlinks or deleting `root`.
@@ -482,10 +483,8 @@ pub(super) fn remove_staging_path(path: &Path) {
     }
 }
 
-/// Publish a finished copy at `destination` respecting `policy`, and remove `source` once it is published.
+/// Publish the finished copy of a link at `destination` respecting `policy`, and remove `source` once it is published.
 ///
-/// When `expected_source_identity` is provided, `source` is removed only
-/// after staging and verifying that its regular-file identity still matches what was copied.
 /// When a destination appeared since the copy started and `policy` skips it,
 /// the copy is discarded and the source is kept.
 fn publish_copy(
@@ -493,7 +492,6 @@ fn publish_copy(
     source: &Path,
     destination: &Path,
     policy: OverwritePolicy,
-    expected_source_identity: Option<RegularFileIdentity>,
 ) -> io::Result<MoveResult> {
     match safe_rename(temp_path, destination, policy)? {
         RenameOutcome::SkippedExisting => {
@@ -501,11 +499,7 @@ fn publish_copy(
             Ok(MoveResult::SkippedExisting)
         }
         RenameOutcome::Renamed | RenameOutcome::CaseRenamed | RenameOutcome::Unchanged => {
-            if let Some(expected_identity) = expected_source_identity {
-                dispose_verified_regular_file_with(source, expected_identity, remove_file_or_symlink)?;
-            } else {
-                remove_file_or_symlink(source)?;
-            }
+            remove_file_or_symlink(source)?;
             Ok(MoveResult::CopiedAndRemoved)
         }
     }
@@ -1271,6 +1265,10 @@ mod test_target_reservations {
 #[cfg(test)]
 mod test_move_file_by_copy {
     use std::cell::Cell;
+    #[cfg(windows)]
+    use std::os::windows::fs::{FileTimesExt, MetadataExt};
+    #[cfg(windows)]
+    use std::time::{Duration, SystemTime};
 
     use super::*;
 
@@ -1309,7 +1307,7 @@ mod test_move_file_by_copy {
         let copy = tree.file_with("target/link.txt.move-tmp", "copy");
         let destination = tree.file_with("target/link.txt", "appeared meanwhile");
 
-        let result = publish_copy(&copy, &source, &destination, OverwritePolicy::Skip, None).unwrap();
+        let result = publish_copy(&copy, &source, &destination, OverwritePolicy::Skip).unwrap();
 
         assert_eq!(result, MoveResult::SkippedExisting);
         assert_eq!(
@@ -1408,7 +1406,7 @@ mod test_move_file_by_copy {
         let staged_dir = tree.join("target/link.move-tmp");
         let destination = tree.file_with("target/link", "appeared meanwhile");
 
-        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Skip, None).unwrap();
+        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Skip).unwrap();
 
         assert_eq!(result, MoveResult::SkippedExisting);
         assert!(!staged_dir.exists(), "staged directory should be removed");
@@ -1423,7 +1421,7 @@ mod test_move_file_by_copy {
         let staged_dir = tree.join("target/link.move-tmp");
         let destination = tree.file_with("target/link", "old file");
 
-        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Overwrite, None).unwrap();
+        let result = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Overwrite).unwrap();
 
         assert_eq!(result, MoveResult::CopiedAndRemoved);
         assert!(!source.exists());
@@ -1439,7 +1437,7 @@ mod test_move_file_by_copy {
         let staged_dir = tree.join("target/link.move-tmp");
         let destination = tree.file_with("target/link", "existing");
 
-        let error = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Error, None).unwrap_err();
+        let error = publish_copy(&staged_dir, &source, &destination, OverwritePolicy::Error).unwrap_err();
         remove_staging_path(&staged_dir);
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
@@ -1524,6 +1522,60 @@ mod test_move_file_by_copy {
                 .collect();
             assert!(names.iter().any(|name| name == "photo.jpg"), "{names:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_times_the_streams_and_the_attributes() {
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        let tree = TempTree::new();
+        let source = tree.file_with("source/show/episode.mkv", "content");
+        let destination = tree.dir("target/show").join("episode.mkv");
+        fs::write(format!("{}:Zone.Identifier", source.display()), "[ZoneTransfer]").unwrap();
+        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created).set_modified(modified))
+            .unwrap();
+        let status = std::process::Command::new("attrib")
+            .args(["+h", "+s"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let result = move_file_by_copy(&source, &destination, OverwritePolicy::Error, None, None).unwrap();
+
+        assert_eq!(result, MoveResult::CopiedAndRemoved);
+        assert!(!source.exists());
+        let metadata = fs::metadata(&destination).unwrap();
+        assert_eq!(metadata.modified().unwrap(), modified);
+        assert_eq!(metadata.created().unwrap(), created);
+        assert_eq!(metadata.file_attributes() & (HIDDEN | SYSTEM), HIDDEN | SYSTEM);
+        let stream = fs::read_to_string(format!("{}:Zone.Identifier", destination.display())).unwrap();
+        assert_eq!(stream, "[ZoneTransfer]");
+    }
+
+    #[test]
+    fn a_destination_link_to_the_source_is_replaced_by_the_file() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/file.txt", "content");
+        tree.dir("target");
+        if tree.try_symlink("source/file.txt", "target/link.txt").is_none() {
+            return;
+        }
+        let destination = tree.join("target/link.txt");
+
+        let result = move_file_by_copy(&source, &destination, OverwritePolicy::Overwrite, None, None).unwrap();
+
+        assert_eq!(result, MoveResult::CopiedAndRemoved);
+        assert!(!source.exists());
+        assert!(fs::symlink_metadata(&destination).unwrap().is_file());
+        assert_eq!(tree.read("target/link.txt"), "content");
     }
 
     #[test]
