@@ -1,13 +1,11 @@
 //! Handing jobs to the queue of the window, and showing and controlling the jobs in it.
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{format_size, print_error};
+use cli_tools_common::{detach_process, format_size, print_error};
 use colored::Colorize;
 
 use cli_tools_filemove::{JobCommand, JobId, JobState, JobStatus, QueueClient, TransferJob};
@@ -40,7 +38,9 @@ pub fn hand_off(job: &TransferJob) -> Result<Option<JobId>> {
     let Some(gui) = gui_path() else {
         return Ok(None);
     };
-    start_detached(&gui)?;
+    detach_process(&mut Command::new(&gui))
+        .spawn()
+        .with_context(|| format!("Failed to start {}", gui.display()))?;
     let start = Instant::now();
     while start.elapsed() < START_TIMEOUT {
         if let Some(id) = submit()? {
@@ -87,22 +87,6 @@ fn gui_path() -> Option<PathBuf> {
             .with_file_name(format!("{GUI_NAME}{}", std::env::consts::EXE_SUFFIX)),
     };
     path.is_file().then_some(path)
-}
-
-/// Start a program that outlives this one and its terminal.
-fn start_detached(program: &Path) -> Result<()> {
-    let mut command = Command::new(program);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    command
-        .spawn()
-        .with_context(|| format!("Failed to start {}", program.display()))?;
-    Ok(())
 }
 
 /// One line about a job.
