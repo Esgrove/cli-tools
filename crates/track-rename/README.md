@@ -49,6 +49,8 @@ A formatted file name that is invalid on any platform, such as a name Windows re
 is refused on every platform, since music libraries are often synced between computers.
 Renames go through the collision aware rename of `cli-tools-common`,
 and crate files and logs are written atomically.
+trackrename takes none of the file locks that other tools in this repository hold on the files they work on,
+so do not run it on files that one of them is moving or converting at the same time.
 The confirmation prompt accepts "y", "yes", or an empty answer, and any other answer or closed input declines.
 
 The earlier SQLite state in `track-rename/state.db` under the platform data directory is no longer read

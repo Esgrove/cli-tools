@@ -278,6 +278,11 @@ The daemon applies the queued changes within about a second, and the `filefind` 
 Moves on network drives and other drives without the USN journal show up in searches right away,
 instead of after the next rescan.
 
+dirmove, dupefind, filefind, filemove, thumbs, vconvert, and vres lock the files they work on in the shared database,
+so two of them never change the same file at the same time.
+dots, flipdate, qtorrent, rxrename, and trackrename take no locks,
+so do not run them on files that another tool is moving or converting.
+
 ```console
 Search the filefind index from the command line and move matching files
 
