@@ -11,6 +11,7 @@
 )]
 
 mod job_files;
+mod journal_writer;
 mod run_observer;
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +19,7 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 pub use job_files::{JobFile, JobFileState};
 use job_files::{JobFiles, is_failure};
+use journal_writer::JournalWriter;
 use run_observer::RunObserver;
 
 use crate::config::FilemoveConfig;
@@ -100,9 +102,6 @@ pub struct FilesInFlight {
     /// Bytes of them that are still to be copied.
     pub bytes: u64,
 }
-
-/// Changes the journal on its thread.
-type JournalTask = Box<dyn FnOnce(&Journal) + Send>;
 
 /// What the handles and the threads of a queue share.
 struct Shared {
@@ -197,14 +196,6 @@ struct JobRun {
     earlier: Option<Arc<HashSet<PathBuf>>>,
     /// The files that were in flight when a crash ended an earlier run.
     interrupted: Vec<InterruptedFile>,
-}
-
-/// Changes the journal on a thread of its own, since every change waits for the drive.
-struct JournalWriter {
-    /// Records the files, which their workers wait for.
-    journal: Journal,
-    /// Takes the changes to the thread, which ends with it.
-    tasks: Sender<JournalTask>,
 }
 
 /// What to do with a job.
@@ -975,36 +966,6 @@ impl From<JournaledJob> for QueuedJob {
             interrupted: stored.interrupted,
             ..Self::new(stored.id, Arc::new(stored.job))
         }
-    }
-}
-
-impl JournalWriter {
-    /// Start the thread.
-    fn new(journal: Journal) -> Self {
-        let (tasks, receiver): (Sender<JournalTask>, Receiver<JournalTask>) = channel();
-        let writer = Self {
-            journal: journal.clone(),
-            tasks,
-        };
-        thread::spawn(move || {
-            for task in receiver {
-                task(&journal);
-            }
-        });
-        writer
-    }
-
-    /// Add a change.
-    fn send(&self, task: impl FnOnce(&Journal) + Send + 'static) {
-        let _ = self.tasks.send(Box::new(task));
-    }
-
-    /// Wait until every change so far is written.
-    fn flush(&self) {
-        let (sender, receiver) = channel::<()>();
-        self.send(move |_| drop(sender));
-        // The other end closes when the task is done.
-        let _ = receiver.recv();
     }
 }
 

@@ -436,6 +436,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `protocol.rs` - The requests that other processes send to the queue, and its answers
     - `queue.rs` - The `JobQueue` of one process, with its commands and the threads that run the jobs
     - `queue/job_files.rs` - The started files of a job and their states
+    - `queue/journal_writer.rs` - The thread that stores the changes of the queue
     - `queue/run_observer.rs` - What the queue does with the events and the questions of a running job
     - `host.rs` - The pipe server that takes requests of other processes for the queue
     - `client.rs` - Sending jobs and commands to the process that owns the queue
