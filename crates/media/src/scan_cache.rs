@@ -24,8 +24,6 @@ use crate::Resolution;
 use crate::file_hash::{FileFingerprint, fingerprint_file};
 use crate::video_info::VideoInfo;
 
-use self::reconcile::collect_table_keys;
-
 pub use cli_tools_common::{is_definitively_missing, mount_root_is_available};
 
 pub use self::pending_files::{
@@ -450,99 +448,6 @@ impl ScanCache {
             })
             .collect();
         self.write_scanned_entries(&prepared)
-    }
-
-    /// Remove entries from `scanned_files` whose files no longer exist on mounted volumes.
-    ///
-    /// Existence checks happen outside any write transaction, and paths on unmounted drives
-    /// or paths that fail with permission/IO errors are preserved.
-    ///
-    /// # Errors
-    /// Returns an error if querying or deleting fails.
-    pub fn remove_missing_scanned_files(&mut self) -> Result<usize> {
-        let paths = {
-            let read_txn = self.database.begin_read()?;
-            let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
-                return Ok(0);
-            };
-            collect_table_keys(&table)?
-        };
-        let missing: Vec<String> = paths
-            .into_iter()
-            .filter(|path_str| is_definitively_missing(Path::new(path_str)))
-            .collect();
-        if missing.is_empty() {
-            return Ok(0);
-        }
-
-        let database = self.database.writable()?;
-        let write_txn = database
-            .begin_write()
-            .context("Failed to begin remove_missing_scanned_files transaction")?;
-        let mut removed = 0;
-        {
-            let mut table = write_txn
-                .open_table(SCANNED_FILES_TABLE)
-                .context("Failed to open scanned_files table")?;
-            for path_str in &missing {
-                if table
-                    .remove(path_str.as_str())
-                    .context("Failed to delete missing scanned entry")?
-                    .is_some()
-                {
-                    removed += 1;
-                }
-            }
-        }
-        write_txn
-            .commit()
-            .context("Failed to commit remove_missing_scanned_files")?;
-        Ok(removed)
-    }
-
-    /// Remove entries from `file_hashes` whose files no longer exist on mounted volumes.
-    ///
-    /// # Errors
-    /// Returns an error if querying or deleting fails.
-    pub fn remove_missing_file_hashes(&mut self) -> Result<usize> {
-        let paths = {
-            let read_txn = self.database.begin_read()?;
-            let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
-                return Ok(0);
-            };
-            collect_table_keys(&table)?
-        };
-        let missing: Vec<String> = paths
-            .into_iter()
-            .filter(|path_str| is_definitively_missing(Path::new(path_str)))
-            .collect();
-        if missing.is_empty() {
-            return Ok(0);
-        }
-
-        let database = self.database.writable()?;
-        let write_txn = database
-            .begin_write()
-            .context("Failed to begin remove_missing_file_hashes transaction")?;
-        let mut removed = 0;
-        {
-            let mut table = write_txn
-                .open_table(FILE_HASHES_TABLE)
-                .context("Failed to open file_hashes table")?;
-            for path_str in &missing {
-                if table
-                    .remove(path_str.as_str())
-                    .context("Failed to delete missing hash entry")?
-                    .is_some()
-                {
-                    removed += 1;
-                }
-            }
-        }
-        write_txn
-            .commit()
-            .context("Failed to commit remove_missing_file_hashes")?;
-        Ok(removed)
     }
 
     /// Return the total number of entries in `scanned_files`.

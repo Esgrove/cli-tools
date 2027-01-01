@@ -19,13 +19,14 @@ cli-tools-common = { workspace = true }
 cli-tools-db = { workspace = true, optional = true, default-features = false }
 colored = { workspace = true }
 postcard = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
 regex = { workspace = true }
 serde = { workspace = true, optional = true }
 walkdir = { workspace = true }
 
 [features]
-scan-cache = ["dep:cli-tools-db", "dep:postcard", "dep:redb", "dep:serde"]
+scan-cache = ["dep:cli-tools-db", "dep:postcard", "dep:rayon", "dep:redb", "dep:serde"]
 
 [dev-dependencies]
 criterion = { workspace = true }

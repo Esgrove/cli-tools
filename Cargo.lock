@@ -1628,6 +1628,7 @@ dependencies = [
  "criterion",
  "postcard",
  "proptest",
+ "rayon",
  "redb",
  "regex",
  "serde",

@@ -2,13 +2,17 @@
 //!
 //! Keeps `scanned_files`, `file_hashes`, and `pending_files` synchronized across file moves,
 //! directory rebases, and deletions in single atomic `redb` transactions.
+//! Also prunes the entries of files that no longer exist, checking the files of each drive in parallel.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cli_tools_common::PathChange;
+use cli_tools_common::{PathChange, is_definitively_missing, volume_mount_root};
+use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
-use redb::{ReadableTable, ReadableTableMetadata, TableHandle, WriteTransaction};
+use rayon::prelude::*;
+use redb::{ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
 use super::{FILE_HASHES_TABLE, PENDING_FILES_TABLE, SCANNED_FILES_TABLE, ScanCache};
@@ -257,18 +261,108 @@ impl ScanCache {
         write_txn.commit().context("Failed to commit reconcile_path_changes")?;
         Ok(())
     }
+
+    /// Remove entries from `scanned_files` whose files no longer exist on mounted volumes.
+    ///
+    /// The files are checked before the write transaction starts, in parallel for each drive.
+    /// Paths on unmounted drives and paths that fail with permission or IO errors are preserved.
+    ///
+    /// # Errors
+    /// Returns an error if querying or deleting fails.
+    pub fn remove_missing_scanned_files(&mut self) -> Result<usize> {
+        self.remove_missing_entries(SCANNED_FILES_TABLE)
+    }
+
+    /// Remove entries from `file_hashes` whose files no longer exist on mounted volumes.
+    ///
+    /// The files are checked as in [`Self::remove_missing_scanned_files`].
+    ///
+    /// # Errors
+    /// Returns an error if querying or deleting fails.
+    pub fn remove_missing_file_hashes(&mut self) -> Result<usize> {
+        self.remove_missing_entries(FILE_HASHES_TABLE)
+    }
+
+    /// Remove the entries of one table whose files no longer exist on mounted volumes, and return their count.
+    fn remove_missing_entries<V: redb::Value + 'static>(
+        &self,
+        definition: TableDefinition<'_, &str, V>,
+    ) -> Result<usize> {
+        let paths = {
+            let read_txn = self.database.begin_read()?;
+            let Some(table) = store::open_table_if_exists(&read_txn, definition)? else {
+                return Ok(0);
+            };
+            collect_table_keys(&table)?
+        };
+        let missing = find_missing_paths(paths);
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let table_name = definition.name();
+        let database = self.database.writable()?;
+        let write_txn = database
+            .begin_write()
+            .with_context(|| format!("Failed to begin pruning {table_name}"))?;
+        let mut removed = 0;
+        {
+            let mut table = write_txn
+                .open_table(definition)
+                .with_context(|| format!("Failed to open {table_name} table"))?;
+            for path in &missing {
+                if table
+                    .remove(path.as_str())
+                    .with_context(|| format!("Failed to delete missing entry from {table_name}"))?
+                    .is_some()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .with_context(|| format!("Failed to commit pruning {table_name}"))?;
+        Ok(removed)
+    }
 }
 
 /// Collect all string keys from a read-only table.
-pub(super) fn collect_table_keys<V: redb::Value + 'static>(
-    table: &redb::ReadOnlyTable<&str, V>,
-) -> Result<Vec<String>> {
+fn collect_table_keys<V: redb::Value + 'static>(table: &redb::ReadOnlyTable<&str, V>) -> Result<Vec<String>> {
     let mut keys = Vec::with_capacity(usize::try_from(table.len().unwrap_or(0)).unwrap_or(0));
     for entry in table.iter().context("Failed to iterate cache table")? {
         let (key, _value) = entry.context("Failed to read cache entry")?;
         keys.push(key.value().to_string());
     }
     Ok(keys)
+}
+
+/// Return the paths that are confirmed missing on mounted volumes.
+///
+/// Drives are checked in parallel and the files of one drive in order,
+/// so a slow network drive does not hold up the others and no drive gets many requests at once.
+fn find_missing_paths(paths: Vec<String>) -> Vec<String> {
+    group_paths_by_volume(paths)
+        .into_par_iter()
+        .flat_map_iter(|(_volume, paths)| {
+            paths
+                .into_iter()
+                .filter(|path| is_definitively_missing(Path::new(path)))
+        })
+        .collect()
+}
+
+/// Group paths by the drive, share, or mount they are on.
+/// Paths on no separate volume form one group under `None`.
+fn group_paths_by_volume(paths: Vec<String>) -> HashMap<Option<PathBuf>, Vec<String>> {
+    let mut groups: HashMap<Option<PathBuf>, Vec<String>> = HashMap::new();
+    for path in paths {
+        groups
+            .entry(volume_mount_root(Path::new(&path)))
+            .or_default()
+            .push(path);
+    }
+    groups
 }
 
 /// Return whether a table named `table_name` already exists inside `write_txn`.
@@ -589,5 +683,82 @@ mod test_windows_directory_prefixes {
             .unwrap();
 
         assert_eq!(sorted_keys(&cache), [r"Z:\Videos\Showcase\other.mkv"]);
+    }
+}
+
+#[cfg(test)]
+mod test_group_paths_by_volume {
+    use super::*;
+
+    /// Group the paths and return the group sizes in ascending order.
+    fn group_sizes(paths: &[&str]) -> Vec<usize> {
+        let groups = group_paths_by_volume(paths.iter().map(ToString::to_string).collect());
+        let mut sizes: Vec<usize> = groups.values().map(Vec::len).collect();
+        sizes.sort_unstable();
+        sizes
+    }
+
+    #[test]
+    fn no_paths_make_no_groups() {
+        assert!(group_paths_by_volume(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn paths_on_no_separate_volume_form_one_group() {
+        let groups = group_paths_by_volume(vec![
+            "/home/user/a.mkv".to_string(),
+            "/tmp/c.mkv".to_string(),
+            "videos/file.mkv".to_string(),
+        ]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups.get(&None).unwrap().len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn both_cases_of_a_drive_letter_form_one_group() {
+        assert_eq!(group_sizes(&[r"C:\a.mkv", r"c:\b.mkv"]), [2]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn each_drive_forms_its_own_group() {
+        let groups = group_paths_by_volume(
+            [r"C:\a.mkv", r"D:\b.mkv", r"C:\c.mkv", r"D:\d.mkv", r"E:\e.mkv"]
+                .map(str::to_string)
+                .to_vec(),
+        );
+        assert_eq!(groups.len(), 3);
+        let group = |root: &str| groups.get(&Some(PathBuf::from(root))).unwrap().as_slice();
+        assert_eq!(group(r"C:\"), [r"C:\a.mkv", r"C:\c.mkv"]);
+        assert_eq!(group(r"D:\"), [r"D:\b.mkv", r"D:\d.mkv"]);
+        assert_eq!(group(r"E:\"), [r"E:\e.mkv"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_network_share_forms_its_own_group() {
+        assert_eq!(
+            group_sizes(&[r"C:\local.mkv", r"\\server\share\remote.mkv", r"C:\other.mkv"]),
+            [1, 2]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_mount_forms_its_own_group() {
+        assert_eq!(
+            group_sizes(&["/home/user/a.mkv", "/mnt/data/b.mkv", "/mnt/data/c.mkv"]),
+            [1, 2]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn each_mount_forms_its_own_group() {
+        assert_eq!(
+            group_sizes(&["/Users/user/a.mkv", "/Volumes/Data/b.mkv", "/Volumes/Data/c.mkv"]),
+            [1, 2]
+        );
     }
 }

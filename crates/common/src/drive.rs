@@ -376,53 +376,11 @@ pub fn nearest_existing_directory(path: &Path) -> PathBuf {
     current
 }
 
-/// Classify a Windows path string as a UNC share, a drive letter, or another local path.
-///
-/// Verbatim local paths (`\\?\C:\...`) and device paths (`\\.\...`)
-/// are distinguished from UNC network shares (`\\server\share`, `//server/share`, and `\\?\UNC\server\share`).
-fn classify_windows_path_prefix(path_str: &str) -> WindowsPathPrefix {
-    let bytes = path_str.as_bytes();
-    let starts_with_double_sep = bytes.get(..2).is_some_and(|prefix| prefix == br"\\" || prefix == b"//");
-
-    if starts_with_double_sep {
-        let rest = path_str.get(2..).unwrap_or_default();
-        if let Some(after_prefix) = rest
-            .strip_prefix(r"?\")
-            .or_else(|| rest.strip_prefix("?/"))
-            .or_else(|| rest.strip_prefix(r".\"))
-            .or_else(|| rest.strip_prefix("./"))
-        {
-            if after_prefix
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"unc\") || prefix.eq_ignore_ascii_case("unc/"))
-            {
-                return WindowsPathPrefix::Unc;
-            }
-            if let Some(drive) = extract_drive_letter(after_prefix) {
-                return WindowsPathPrefix::DriveLetter(drive);
-            }
-            return WindowsPathPrefix::Other;
-        }
-        return WindowsPathPrefix::Unc;
-    }
-
-    if let Some(drive) = extract_drive_letter(path_str) {
-        return WindowsPathPrefix::DriveLetter(drive);
-    }
-
-    WindowsPathPrefix::Other
-}
-
-/// Extract an ASCII drive letter from a path beginning with `X:`.
-fn extract_drive_letter(text: &str) -> Option<u8> {
-    let bytes = text.as_bytes();
-    let first = *bytes.first()?;
-    let second = *bytes.get(1)?;
-    (first.is_ascii_alphabetic() && second == b':').then_some(first.to_ascii_uppercase())
-}
-
 /// Extract the mount root for removable/network volumes so offline mounts can be detected.
-fn volume_mount_root(path: &Path) -> Option<PathBuf> {
+///
+/// Returns `None` for a path on no separate volume, such as a relative path.
+#[must_use]
+pub fn volume_mount_root(path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let mut components = path.components();
@@ -469,6 +427,51 @@ fn volume_mount_root(path: &Path) -> Option<PathBuf> {
         let _ = path;
         None
     }
+}
+
+/// Classify a Windows path string as a UNC share, a drive letter, or another local path.
+///
+/// Verbatim local paths (`\\?\C:\...`) and device paths (`\\.\...`)
+/// are distinguished from UNC network shares (`\\server\share`, `//server/share`, and `\\?\UNC\server\share`).
+fn classify_windows_path_prefix(path_str: &str) -> WindowsPathPrefix {
+    let bytes = path_str.as_bytes();
+    let starts_with_double_sep = bytes.get(..2).is_some_and(|prefix| prefix == br"\\" || prefix == b"//");
+
+    if starts_with_double_sep {
+        let rest = path_str.get(2..).unwrap_or_default();
+        if let Some(after_prefix) = rest
+            .strip_prefix(r"?\")
+            .or_else(|| rest.strip_prefix("?/"))
+            .or_else(|| rest.strip_prefix(r".\"))
+            .or_else(|| rest.strip_prefix("./"))
+        {
+            if after_prefix
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"unc\") || prefix.eq_ignore_ascii_case("unc/"))
+            {
+                return WindowsPathPrefix::Unc;
+            }
+            if let Some(drive) = extract_drive_letter(after_prefix) {
+                return WindowsPathPrefix::DriveLetter(drive);
+            }
+            return WindowsPathPrefix::Other;
+        }
+        return WindowsPathPrefix::Unc;
+    }
+
+    if let Some(drive) = extract_drive_letter(path_str) {
+        return WindowsPathPrefix::DriveLetter(drive);
+    }
+
+    WindowsPathPrefix::Other
+}
+
+/// Extract an ASCII drive letter from a path beginning with `X:`.
+fn extract_drive_letter(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    let first = *bytes.first()?;
+    let second = *bytes.get(1)?;
+    (first.is_ascii_alphabetic() && second == b':').then_some(first.to_ascii_uppercase())
 }
 
 #[cfg(test)]
@@ -637,6 +640,16 @@ mod test_offline_mounts {
             Some(PathBuf::from(r"\\server\share\"))
         );
         assert_eq!(volume_mount_root(Path::new(r"Media\movie.mkv")), None);
+        assert_eq!(volume_mount_root(Path::new("/home/user/movie.mkv")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_mount_root_is_equal_for_both_cases_of_a_drive_letter() {
+        assert_eq!(
+            volume_mount_root(Path::new(r"d:\media\video.mkv")),
+            volume_mount_root(Path::new(r"D:\media\video.mkv"))
+        );
     }
 
     #[cfg(windows)]
