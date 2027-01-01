@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::{TempTree, fake_tool};
+use cli_tools_common::test_support::{TempTree, fake_tool, isolated_command};
 
 /// Run the CLI with fake tools and no user configuration.
 fn run(tree: &TempTree) -> Output {
@@ -22,17 +22,8 @@ esac
 
 /// A vstats command for the "videos" directory with only the tree's "bin" directory on `PATH`.
 fn isolated_vstats(tree: &TempTree) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vstats"));
-    command
-        .arg(tree.dir("videos"))
-        .env("PATH", tree.dir("bin"))
-        .env("HOME", tree.dir("home"))
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        // Windows resolves the data directory from the known folder API and ignores HOME.
-        .env("CLI_TOOLS_DB", tree.join("home/cli-tools.db"))
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME");
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_vstats"), &tree.dir("home"));
+    command.arg(tree.dir("videos")).env("PATH", tree.dir("bin"));
     command
 }
 
