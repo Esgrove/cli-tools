@@ -95,7 +95,7 @@ impl TempTree {
         path
     }
 
-    /// Create a file named `name` whose absolute path has exactly `length` characters, in a directory below `directory`.
+    /// Create a file named `name` whose absolute path has exactly `length` characters, in directories below `directory`.
     ///
     /// Windows needs another form for a path of about 260 characters, which a test reaches with this.
     pub fn file_with_path_length(&self, directory: &str, name: &str, length: usize, contents: &str) -> PathBuf {
@@ -105,7 +105,12 @@ impl TempTree {
             .checked_sub(used)
             .filter(|padding| *padding > 0)
             .expect("the path should be longer than the directory and the name");
-        let path = self.file_with(&format!("{directory}/{}/{name}", "d".repeat(padding)), contents);
+        // A separator now and then keeps every name within the limit of the file system.
+        let is_separator = |index: usize| index % 100 == 99 && index + 1 < padding;
+        let padding: String = (0..padding)
+            .map(|index| if is_separator(index) { '/' } else { 'd' })
+            .collect();
+        let path = self.file_with(&format!("{directory}/{padding}/{name}"), contents);
         assert_eq!(path.to_string_lossy().chars().count(), length);
         path
     }
@@ -357,6 +362,17 @@ mod test_temp_tree {
         assert_eq!(tree.read("one/two.txt"), "hello");
         assert!(tree.exists("four"));
         assert!(!tree.exists("five"));
+    }
+
+    #[test]
+    fn a_file_gets_a_path_of_the_requested_length() {
+        let tree = TempTree::new();
+        for length in [200, 300, 500] {
+            let path = tree.file_with_path_length("deep/show", "clip.mkv", length, "contents");
+            assert!(path.starts_with(tree.join("deep/show")));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "contents");
+            assert!(path.components().all(|component| component.as_os_str().len() < 100));
+        }
     }
 
     #[cfg(unix)]

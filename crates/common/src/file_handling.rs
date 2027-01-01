@@ -2378,12 +2378,13 @@ mod test_verified_regular_file_disposal {
             let tree = TempTree::new();
             let file = tree.file_with_path_length("show", name, length, "video bytes");
             let identity = RegularFileIdentity::capture(&file).unwrap();
+            let directories = tree.dirs();
 
             dispose_verified_regular_file_with(&file, identity, |staged| fs::remove_file(staged))
                 .unwrap_or_else(|error| panic!("{length}: {error}"));
 
             assert_eq!(tree.files(), Vec::<String>::new(), "{length}");
-            assert_eq!(tree.dirs().len(), 2, "{length}");
+            assert_eq!(tree.dirs(), directories, "{length}");
         }
     }
 
