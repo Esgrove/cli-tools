@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command};
 
 /// Whether `ffmpeg` and `ffprobe` are installed, printing a note when they are not.
 fn media_tools_available() -> bool {
@@ -50,16 +50,9 @@ fn generate_rotated_video(directory: &Path, path: &Path, width: u32, height: u32
 
 /// Run vres on the tree's "videos" directory with the real tools and an isolated config and database.
 fn run_vres(tree: &TempTree, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vres"))
+    isolated_command(env!("CARGO_BIN_EXE_vres"), &tree.dir("home"))
         .args(arguments)
         .arg(tree.join("videos"))
-        .env("HOME", tree.dir("home"))
-        .env("CLI_TOOLS_CONFIG", "")
-        .env("CLI_TOOLS_DB", tree.join("home/cli-tools.db"))
-        .env("FILEFIND_DB", tree.join("home/filefind.db"))
-        .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME")
         .output()
         .expect("vres should start and exit")
 }

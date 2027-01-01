@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::{TempTree, fake_tool};
+use cli_tools_common::test_support::{TempTree, fake_tool, isolated_command};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use filefind_common::test_support::IndexFixture;
 
@@ -15,19 +15,8 @@ fn run(tree: &TempTree, input: &Path) -> Output {
 
 /// A vres command for `input` with only the tree's "bin" directory on `PATH` and no user configuration.
 fn isolated_vres(tree: &TempTree, input: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vres"));
-    command
-        .arg(input)
-        .env("PATH", tree.dir("bin"))
-        .env("HOME", tree.dir("home"))
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        // Windows resolves the data directory from the known folder API and ignores HOME.
-        .env("CLI_TOOLS_DB", tree.join("home/cli-tools.db"))
-        .env("FILEFIND_DB", tree.join("home/filefind.db"))
-        .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME");
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_vres"), &tree.dir("home"));
+    command.arg(input).env("PATH", tree.dir("bin"));
     command
 }
 
@@ -99,7 +88,7 @@ fn a_file_skipped_for_a_taken_target_name_counts_as_a_failure() {
     let tree = TempTree::with_entries(&["videos/clip.1920x1080.mp4", "videos/clip.mp4"]);
     tree.dir("home");
     // Another tool holds the first file, so the second one is all the work the run could do.
-    let store = ActiveLockStore::open_at(tree.join("home/cli-tools.db"), "other").unwrap();
+    let store = ActiveLockStore::open_at(tree.join("home/cli-tools.redb"), "other").unwrap();
     let AcquireOutcome::Acquired(_guard) = store
         .try_acquire(&[tree.join("videos/clip.1920x1080.mp4")], "test")
         .unwrap()
@@ -198,7 +187,7 @@ fn cached_stale_uncached_and_unreadable_files_keep_their_order_and_cache_use() {
 fn renames_move_the_entries_of_an_existing_filefind_index() {
     let tree = TempTree::with_entries(&["videos/movie.mp4", "videos/other.mp4", "home/"]);
     let index = IndexFixture::create(
-        &tree.join("home/filefind.db"),
+        &tree.join("home/filefind.redb"),
         &tree.join("videos"),
         &[tree.join("videos/movie.mp4")],
     );
