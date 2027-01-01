@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use cli_tools_common::current_process_is_workspace_test;
 use redb::{
     Builder, ConcurrencyMode, Database, DatabaseError, Key, MultimapTableDefinition, MultimapTableHandle,
     ReadOnlyDatabase, ReadOnlyMultimapTable, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
@@ -487,64 +488,6 @@ fn resolve_optional_database_path(
     cli_tools_common::data_file_path(DATABASE_FILENAME).map(OptionalDatabasePath::Path)
 }
 
-/// Return whether the current process is running inside a Cargo or nextest test in this workspace.
-fn current_process_is_workspace_test() -> bool {
-    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-    let target_tmpdir = env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from);
-    let nextest_active = env::var_os("NEXTEST").is_some();
-    let current_exe = env::current_exe().ok();
-    is_workspace_test_context(
-        manifest_dir.as_deref(),
-        target_tmpdir.as_deref(),
-        nextest_active,
-        current_exe.as_deref(),
-    )
-}
-
-/// Return whether `directory` lies inside this Cargo workspace, two levels above `crates/db`.
-fn is_inside_workspace(directory: &Path) -> bool {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|workspace_root| directory.starts_with(workspace_root))
-}
-
-/// Return whether the supplied process metadata identifies a workspace test runner or child process.
-///
-/// Cargo sets `CARGO_MANIFEST_DIR` for both `cargo test` and `cargo run`,
-/// so `cargo run` is excluded by requiring `CARGO_TARGET_TMPDIR`, `NEXTEST`,
-/// or a hashed Cargo test executable path.
-fn is_workspace_test_context(
-    manifest_dir: Option<&Path>,
-    target_tmpdir: Option<&Path>,
-    nextest_active: bool,
-    current_exe: Option<&Path>,
-) -> bool {
-    if !manifest_dir.is_some_and(is_inside_workspace) {
-        return false;
-    }
-    if target_tmpdir.is_some() || nextest_active {
-        return true;
-    }
-    current_exe.is_some_and(exe_is_cargo_test_binary)
-}
-
-/// Return whether an executable path looks like a Cargo test binary (`<name>-<16 hex chars>` in `deps` or `build`).
-fn exe_is_cargo_test_binary(exe_path: &Path) -> bool {
-    let Some(stem) = exe_path.file_stem().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    let has_cargo_hash = stem
-        .rsplit_once('-')
-        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    if !has_cargo_hash {
-        return false;
-    }
-    exe_path
-        .components()
-        .any(|component| matches!(component.as_os_str().to_str(), Some("deps" | "build")))
-}
-
 /// Open or create the database file, waiting for its locks without blocking the file.
 #[cfg(windows)]
 fn create_database(builder: &Builder, path: &Path) -> Result<Database, DatabaseError> {
@@ -692,53 +635,6 @@ mod test_store_path_isolation {
             resolve_optional_database_path(Some(custom.as_os_str()), true).unwrap(),
             OptionalDatabasePath::Path(custom.to_path_buf())
         );
-    }
-
-    #[test]
-    fn workspace_test_detection_distinguishes_tests_from_cargo_run() {
-        let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let cargo_run_exe = Path::new("/tmp/target/debug/vstats");
-        let deps_test_exe = Path::new("/tmp/target/debug/deps/cli_tools_db-0123456789abcdef");
-        let build_test_exe = Path::new("/tmp/target/debug/build/cli-tools-db/out/cli_tools_db-0123456789abcdef");
-        let external_manifest = Path::new("/tmp/external-crate");
-
-        assert!(!is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            false,
-            Some(cargo_run_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            false,
-            Some(deps_test_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            false,
-            Some(build_test_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            Some(Path::new("/tmp/target/tmp")),
-            false,
-            Some(cargo_run_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            true,
-            Some(cargo_run_exe),
-        ));
-        assert!(!is_workspace_test_context(
-            Some(external_manifest),
-            Some(Path::new("/tmp/target/tmp")),
-            true,
-            Some(deps_test_exe),
-        ));
-        assert!(current_process_is_workspace_test());
     }
 }
 
