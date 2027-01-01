@@ -29,7 +29,6 @@ cli = [
     "cli-tools-common/config",
     "cli-tools-common/diff",
     "dep:clap",
-    "dep:clap_complete",
     "dep:cli-tools-version",
     "dep:colored",
     "dep:console",
@@ -50,7 +49,6 @@ toml_edit = { workspace = true }
 walkdir = { workspace = true }
 
 clap = { workspace = true, optional = true }
-clap_complete = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 console = { workspace = true, optional = true }
 indicatif = { workspace = true, optional = true }

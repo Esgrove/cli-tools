@@ -26,7 +26,6 @@ cli = [
     "cli-tools-common/diff",
     "scan-cache",
     "dep:clap",
-    "dep:clap_complete",
     "dep:cli-tools-db",
     "dep:cli-tools-version",
     "dep:cli-tools-web",
@@ -53,7 +52,6 @@ rayon = { workspace = true }
 regex = { workspace = true }
 
 clap = { workspace = true, optional = true }
-clap_complete = { workspace = true, optional = true }
 cli-tools-db = { workspace = true, optional = true }
 cli-tools-version = { workspace = true, optional = true }
 cli-tools-web = { workspace = true, optional = true }

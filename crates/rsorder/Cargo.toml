@@ -24,7 +24,6 @@ cli = [
     "cli-tools-common/completion",
     "cli-tools-common/config",
     "dep:clap",
-    "dep:clap_complete",
     "dep:cli-tools-version",
     "dep:colored",
     "dep:ignore",
@@ -40,7 +39,6 @@ quote = { workspace = true }
 syn = { workspace = true }
 
 clap = { workspace = true, optional = true }
-clap_complete = { workspace = true, optional = true }
 cli-tools-version = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 ignore = { workspace = true, optional = true }

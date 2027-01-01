@@ -1470,7 +1470,6 @@ version = "17.4.0"
 dependencies = [
  "anyhow",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-version",
 ]
@@ -1508,7 +1507,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-db",
  "cli-tools-media",
@@ -1538,7 +1536,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-db",
  "cli-tools-version",
@@ -1668,7 +1665,6 @@ version = "17.4.0"
 dependencies = [
  "anyhow",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-version",
  "colored",
@@ -1691,7 +1687,6 @@ version = "17.4.0"
 dependencies = [
  "anyhow",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-version",
  "colored",

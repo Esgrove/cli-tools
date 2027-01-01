@@ -23,7 +23,6 @@ default = ["cli"]
 cli = [
     "cli-tools-common/completion",
     "dep:clap",
-    "dep:clap_complete",
     "dep:cli-tools-version",
     "dep:colored",
     "dep:ctrlc",
@@ -46,7 +45,6 @@ toml_edit = { workspace = true }
 walkdir = { workspace = true }
 
 clap = { workspace = true, optional = true }
-clap_complete = { workspace = true, optional = true }
 cli-tools-version = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 ctrlc = { workspace = true, optional = true }
