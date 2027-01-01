@@ -675,7 +675,7 @@ fn stay_awake<'a>(environment: &JobEnvironment<'a>) -> Option<StayAwake<'a>> {
 mod test_run_job {
     use std::fs;
     #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -686,9 +686,12 @@ mod test_run_job {
     use cli_tools_common::test_support::TempTree;
     #[cfg(windows)]
     use cli_tools_common::test_support::hide;
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     use super::*;
     use crate::conflict::SkipConflicts;
+    use crate::job::JobSource;
     use crate::options::{ConflictPolicy, TransferOptions};
     use crate::test_support::{HookedBackend, WakeLog};
     use crate::transfer::SystemBackend;
@@ -918,6 +921,12 @@ mod test_run_job {
         let second = Setup::new(|_| Ok(()));
         assert_eq!(second.run(&retry).state, JobState::Finished);
         assert_eq!(tree.files(), targets);
+        assert!(!tree.exists("from"));
+        let changes = second.recorder.changes.lock().unwrap().clone();
+        for directory in ["from/1/deep", "from/1", "from"] {
+            let change = PathChange::removed_directory(tree.join(directory));
+            assert!(changes.contains(&change), "{directory}");
+        }
     }
 
     #[test]
@@ -1032,6 +1041,14 @@ mod test_run_job {
         assert_eq!(tree.files(), targets);
     }
 
+    /// Give a directory the read-only attribute, which Windows checks when it is removed.
+    #[cfg(windows)]
+    fn set_read_only(directory: &Path) {
+        let mut permissions = fs::metadata(directory).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(directory, permissions).unwrap();
+    }
+
     /// Give a directory the modification time of this many days after the start of 1970.
     fn set_days(directory: &Path, days: u64) {
         let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(days * 24 * 60 * 60);
@@ -1074,9 +1091,7 @@ mod test_run_job {
         for operation in [Operation::Copy, Operation::Move] {
             let (tree, targets) = tree_with_files();
             hide(&tree.join("from/0"));
-            let mut permissions = fs::metadata(tree.join("from/1")).unwrap().permissions();
-            permissions.set_readonly(true);
-            fs::set_permissions(tree.join("from/1"), permissions).unwrap();
+            set_read_only(&tree.join("from/1"));
             let attributes = |directory: &str| fs::metadata(tree.join(directory)).unwrap().file_attributes();
             let expected = ["from", "from/0", "from/1", "from/2"].map(attributes);
 
@@ -1160,6 +1175,90 @@ mod test_run_job {
         assert_eq!(second.run(&job).state, JobState::Finished);
         assert_eq!(tree.files(), targets);
         assert_dates();
+    }
+
+    #[test]
+    fn a_retried_file_leaves_folders_that_hold_something_else() {
+        let (tree, _) = tree_with_files();
+        let setup = Setup::new(|path| {
+            if path.ends_with("06.bin") || path.ends_with("09.bin") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+        let job = job(&tree, Operation::Move);
+        let summary = setup.run(&job);
+        assert_eq!(summary.problems.len(), 2);
+        // Both files are in the same directory, and only one of them is tried again.
+        let retried: Vec<_> = summary
+            .problems
+            .into_iter()
+            .filter(|result| result.source.ends_with("06.bin"))
+            .collect();
+
+        let second = Setup::new(|_| Ok(()));
+        second.run(&job.retry_failed(&retried).unwrap());
+
+        assert!(tree.exists("to/from/0/deep/06.bin"));
+        assert!(tree.exists("from/0/deep/09.bin"));
+        assert!(second.recorder.warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_retried_file_leaves_folders_that_are_not_part_of_the_job() {
+        let tree = TempTree::with_entries(&["other/file.txt", "to/"]);
+        let job = TransferJob {
+            sources: vec![JobSource {
+                path: tree.join("other/file.txt"),
+                relative_target: Path::new("from").join("file.txt"),
+            }],
+            ..job(&tree, Operation::Move)
+        };
+        assert_eq!(Setup::new(|_| Ok(())).run(&job).state, JobState::Finished);
+        assert!(tree.exists("to/from/file.txt"));
+        assert!(tree.exists("other"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_folders_are_removed_by_a_move() {
+        let (tree, targets) = tree_with_files();
+        for directory in ["from", "from/0", "from/1/deep"] {
+            set_read_only(&tree.join(directory));
+        }
+        let setup = Setup::new(|_| Ok(()));
+        assert_eq!(setup.run(&job(&tree, Operation::Move)).state, JobState::Finished);
+        assert_eq!(tree.files(), targets);
+        assert!(!tree.exists("from"));
+        assert!(setup.recorder.warnings.lock().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_folder_that_is_in_use_stays_as_it_was_with_a_warning() {
+        let (tree, targets) = tree_with_files();
+        tree.dir("from/empty");
+        let directory = tree.join("from").join("empty");
+        set_read_only(&directory);
+        // Listing the directory is allowed, and removing it is not.
+        let in_use = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&directory)
+            .unwrap();
+        let setup = Setup::new(|_| Ok(()));
+
+        assert_eq!(setup.run(&job(&tree, Operation::Move)).state, JobState::Finished);
+
+        drop(in_use);
+        assert_eq!(tree.files(), targets);
+        assert!(!tree.exists("from/0") && directory.is_dir());
+        assert!(fs::metadata(&directory).unwrap().permissions().readonly());
+        let warnings = setup.recorder.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&directory.display().to_string()), "{warnings:?}");
     }
 
     #[test]
