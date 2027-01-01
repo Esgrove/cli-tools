@@ -4,18 +4,21 @@
 //! then fall back to chunked copy-verify-delete for cross-device moves.
 //! Each step and the copied bytes are reported to a `MoveObserver`, so callers decide what to show.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use cli_tools_common::{RegularFileIdentity, TargetReservations, path_to_filename_string, unique_sibling_path};
-use cli_tools_media::file_hash::hash_file;
+use anyhow::Context;
 
-/// Size of chunks used when copying files across devices.
-const COPY_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+use cli_tools_common::{
+    CopyOptions, OverwritePolicy, StagedCopy, TargetReservations, path_to_filename_string, remove_copied_source,
+    stage_file_copy_observed, unique_sibling_path,
+};
+use cli_tools_media::file_hash::hash_file;
 
 /// Summary of a batch move operation.
 #[derive(Debug, Default)]
@@ -41,13 +44,13 @@ pub trait MoveObserver {
     fn on_progress(&mut self, _bytes: u64) {}
 }
 
-/// Hash and opened source identity captured while copying a regular file across devices.
+/// Unpublished copy of a regular file, with the hash of the source that was read for it.
 #[derive(Debug)]
 struct CopiedFile {
-    /// BLAKE3 hash of the bytes copied from the opened source handle.
+    /// The copy in a temporary sibling of the destination.
+    staged: StagedCopy,
+    /// BLAKE3 hash of the bytes read from the source.
     hash: blake3::Hash,
-    /// Verified regular-file identity of the opened source handle.
-    source_identity: RegularFileIdentity,
 }
 
 /// One step of moving a batch of files into a directory.
@@ -190,11 +193,7 @@ pub fn preview_file_moves_with_reservations(
 ///
 /// Windows tells file links and directory links apart,
 /// so the new link keeps the kind of the source link and a directory link is removed as a directory.
-pub(crate) fn move_symlink_via_temp(
-    source: &Path,
-    destination: &Path,
-    policy: cli_tools_common::OverwritePolicy,
-) -> anyhow::Result<()> {
+pub(crate) fn move_symlink_via_temp(source: &Path, destination: &Path, policy: OverwritePolicy) -> anyhow::Result<()> {
     let link_target = fs::read_link(source)?;
     let is_directory_link = is_directory_symlink(source);
     let temporary = unique_sibling_path(destination, "dirmove-tmp");
@@ -338,9 +337,9 @@ fn move_single_file(
 ) -> anyhow::Result<()> {
     // This returns an error for cross-drive moves, which then fall back to the custom copy path.
     let policy = if overwrite {
-        cli_tools_common::OverwritePolicy::Overwrite
+        OverwritePolicy::Overwrite
     } else {
-        cli_tools_common::OverwritePolicy::Error
+        OverwritePolicy::Error
     };
     match cli_tools_common::safe_rename(source, destination, policy) {
         Ok(_) => {
@@ -396,38 +395,30 @@ fn move_single_file_by_copy(
     source: &Path,
     destination: &Path,
     expected_size: u64,
-    policy: cli_tools_common::OverwritePolicy,
+    policy: OverwritePolicy,
     observer: &mut impl MoveObserver,
 ) -> anyhow::Result<()> {
-    // Copy to a temporary name first so an existing destination is only replaced by a verified copy.
-    let temporary = unique_sibling_path(destination, "dirmove-tmp");
-    let copied = copy_file_with_progress(source, &temporary, expected_size, observer)?;
+    // The staged copy removes its temporary file when it is dropped by an early return.
+    let copied = copy_file_with_progress(source, destination, policy, observer)?;
     observer.on_event(MoveEvent::Copied);
 
-    if let Err(error) = verify_copied_file(source, &temporary, expected_size, &copied.hash) {
-        let _ = remove_failed_destination(&temporary);
-        return Err(error);
-    }
+    verify_copied_file(source, copied.staged.path(), expected_size, &copied.hash)?;
     observer.on_event(MoveEvent::HashVerified(&copied.hash));
-    if let Err(error) = cli_tools_common::safe_rename(&temporary, destination, policy) {
-        let _ = remove_failed_destination(&temporary);
-        return Err(anyhow::Error::new(error).context(format!(
+
+    let source_identity = copied.staged.source_identity();
+    copied.staged.publish(policy).with_context(|| {
+        format!(
             "Failed to move verified copy into place at {}. Original file preserved.",
             destination.display()
-        )));
-    }
-
-    cli_tools_common::dispose_verified_regular_file_with(source, copied.source_identity, |staged| {
-        fs::remove_file(staged)
-    })
-    .map_err(|error| {
-        anyhow::Error::new(error).context(format!(
-            "File copied successfully but did not delete original: {}. Original file preserved.",
-            source.display()
-        ))
+        )
     })?;
 
-    Ok(())
+    remove_copied_source(source, source_identity).with_context(|| {
+        format!(
+            "File copied successfully but did not delete original: {}. Original file preserved.",
+            source.display()
+        )
+    })
 }
 
 /// Check if `path` is a symbolic link that Windows created as a directory link.
@@ -470,144 +461,60 @@ fn remove_symlink(path: &Path, is_directory_link: bool) -> io::Result<()> {
     }
 }
 
-/// Copy a file in chunks while reporting the copied bytes.
+/// Copy a file next to `destination` while reporting the copied bytes, and hash the source in the same read.
 fn copy_file_with_progress(
     source: &Path,
     destination: &Path,
-    expected_size: u64,
+    policy: OverwritePolicy,
     observer: &mut impl MoveObserver,
 ) -> anyhow::Result<CopiedFile> {
-    match copy_file_inner(source, destination, expected_size, observer) {
-        Ok(copied) => Ok(copied),
-        Err(copy_error) => {
-            if let Err(cleanup_error) = remove_failed_destination(destination) {
-                anyhow::bail!(
-                    "{copy_error:#}. Also failed to remove partial destination {}: {cleanup_error:#}. Original file preserved.",
-                    destination.display()
-                );
-            }
-            Err(copy_error)
-        }
-    }
-}
-
-/// Inner copy loop. File handles are dropped before cleanup can run.
-fn copy_file_inner(
-    source: &Path,
-    destination: &Path,
-    expected_size: u64,
-    observer: &mut impl MoveObserver,
-) -> anyhow::Result<CopiedFile> {
-    let mut source_file = File::open(source)?;
-    let source_identity = RegularFileIdentity::from_open_file(&source_file)?;
-    let mut destination_file = File::create(destination)?;
     let mut source_hasher = blake3::Hasher::new();
-    let mut buffer = vec![0; COPY_BUFFER_SIZE];
-    let mut bytes_copied = 0;
-
-    loop {
-        let bytes_read = source_file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        let Some(chunk) = buffer.get(..bytes_read) else {
-            anyhow::bail!(
-                "Read returned {bytes_read} bytes for a {}-byte copy buffer",
-                buffer.len()
-            );
-        };
+    let mut hash_chunk = |chunk: &[u8]| {
         source_hasher.update(chunk);
-        destination_file.write_all(chunk)?;
-        bytes_copied += bytes_read as u64;
-        observer.on_progress(bytes_read as u64);
-    }
-
-    destination_file.flush()?;
-
-    if RegularFileIdentity::from_open_file(&source_file)? != source_identity {
-        anyhow::bail!(
-            "Source file {} changed while copying. Original file preserved.",
-            source.display()
-        );
-    }
-
-    // A moved file keeps its modification time and permissions, as a rename on the same device would.
-    let source_metadata = source_file.metadata()?;
-    destination_file.set_modified(source_metadata.modified()?)?;
-    drop(destination_file);
-    fs::set_permissions(destination, source_metadata.permissions())?;
-
-    if bytes_copied != expected_size {
-        anyhow::bail!(
-            "Incomplete copy for {}: expected {} bytes, copied {} bytes. Original file preserved.",
-            source.display(),
-            expected_size,
-            bytes_copied
-        );
-    }
+    };
+    let observer = RefCell::new(observer);
+    let report_progress = |bytes| {
+        observer.borrow_mut().on_progress(bytes);
+        true
+    };
+    let staged = stage_file_copy_observed(
+        source,
+        destination,
+        CopyOptions::new(policy).with_move(true),
+        &mut hash_chunk,
+        &report_progress,
+    )
+    .with_context(|| format!("Failed to copy {}. Original file preserved.", source.display()))?;
 
     Ok(CopiedFile {
+        staged,
         hash: source_hasher.finalize(),
-        source_identity,
     })
 }
 
 /// Verify that a copied file has the expected size and BLAKE3 hash.
 fn verify_copied_file(
     source: &Path,
-    destination: &Path,
+    copy: &Path,
     expected_size: u64,
     expected_hash: &blake3::Hash,
 ) -> anyhow::Result<()> {
-    let copied_size = fs::metadata(destination)?.len();
-    if copied_size != expected_size {
-        if let Err(cleanup_error) = remove_failed_destination(destination) {
-            anyhow::bail!(
-                "Size verification failed for {}: expected {} bytes, got {} bytes. Also failed to remove invalid destination {}: {cleanup_error:#}. Original file preserved.",
-                source.display(),
-                expected_size,
-                copied_size,
-                destination.display()
-            );
-        }
-        anyhow::bail!(
-            "Size verification failed for {}: expected {} bytes, got {} bytes. Original file preserved.",
-            source.display(),
-            expected_size,
-            copied_size
-        );
-    }
+    let copied_size = fs::metadata(copy)?.len();
+    anyhow::ensure!(
+        copied_size == expected_size,
+        "Size verification failed for {}: expected {expected_size} bytes, got {copied_size} bytes. Original file preserved.",
+        source.display()
+    );
 
-    let copied_hash = hash_file(destination)?;
-    if copied_hash != *expected_hash {
-        if let Err(cleanup_error) = remove_failed_destination(destination) {
-            anyhow::bail!(
-                "Hash verification failed for {} -> {}. Expected BLAKE3 {}, got {}. Also failed to remove invalid destination: {cleanup_error:#}. Original file preserved.",
-                source.display(),
-                destination.display(),
-                expected_hash,
-                copied_hash
-            );
-        }
-        anyhow::bail!(
-            "Hash verification failed for {} -> {}. Expected BLAKE3 {}, got {}. Original file preserved.",
-            source.display(),
-            destination.display(),
-            expected_hash,
-            copied_hash
-        );
-    }
+    let copied_hash = hash_file(copy)?;
+    anyhow::ensure!(
+        copied_hash == *expected_hash,
+        "Hash verification failed for {} -> {}. Expected BLAKE3 {expected_hash}, got {copied_hash}. Original file preserved.",
+        source.display(),
+        copy.display()
+    );
 
     Ok(())
-}
-
-/// Remove a destination file after a failed copy or verification step.
-fn remove_failed_destination(destination: &Path) -> anyhow::Result<()> {
-    match fs::remove_file(destination) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => anyhow::bail!("{}: {error}", destination.display()),
-    }
 }
 
 /// Collect the size of each file that has readable metadata.
@@ -665,124 +572,154 @@ mod test_observer {
 
 #[cfg(test)]
 mod test_copy_verification {
+    use std::fs::File;
+
+    use cli_tools_common::test_support::TempTree;
+
     use super::test_observer::ByteCounter;
     use super::*;
 
-    #[test]
-    fn copy_file_with_progress_preserves_contents() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let source = tmp.path().join("source.bin");
-        let destination = tmp.path().join("destination.bin");
-        let contents = vec![42; COPY_BUFFER_SIZE + 13];
-        fs::write(&source, &contents)?;
-        let mut progress = ByteCounter::default();
-
-        copy_file_with_progress(&source, &destination, contents.len() as u64, &mut progress)?;
-
-        assert_eq!(fs::read(destination)?, contents);
-        assert!(source.exists());
-        Ok(())
+    /// Copy `source` next to `destination` without reporting progress.
+    fn copy(source: &Path, destination: &Path) -> anyhow::Result<CopiedFile> {
+        copy_file_with_progress(source, destination, OverwritePolicy::Error, &mut ())
     }
 
     #[test]
-    fn copy_file_with_progress_keeps_modification_time_and_permissions() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let source = tmp.path().join("source.bin");
-        let destination = tmp.path().join("destination.bin");
-        fs::write(&source, b"contents")?;
+    fn copy_file_with_progress_preserves_contents() {
+        let contents = vec![42; 4 * 1024 * 1024 + 13];
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", &contents);
+        let size = contents.len() as u64;
+        let mut progress = ByteCounter::default();
+
+        let copied = copy_file_with_progress(
+            &source,
+            &tree.join("destination.bin"),
+            OverwritePolicy::Error,
+            &mut progress,
+        )
+        .unwrap();
+
+        assert!(
+            fs::read(copied.staged.path()).unwrap() == contents,
+            "the copy should match"
+        );
+        assert_eq!(copied.hash, blake3::hash(&contents));
+        assert_eq!(progress.bytes, size);
+        assert!(source.exists());
+    }
+
+    #[test]
+    fn copy_file_with_progress_keeps_modification_time_and_permissions() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "contents");
         let old_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        File::options().write(true).open(&source)?.set_modified(old_time)?;
-        let mut permissions = fs::metadata(&source)?.permissions();
+        File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let mut permissions = fs::metadata(&source).unwrap().permissions();
         permissions.set_readonly(true);
-        fs::set_permissions(&source, permissions)?;
+        fs::set_permissions(&source, permissions).unwrap();
 
-        copy_file_with_progress(&source, &destination, 8, &mut ByteCounter::default())?;
+        let copied = copy(&source, &tree.join("destination.bin")).unwrap();
 
-        let copied = fs::metadata(&destination)?;
-        assert_eq!(copied.modified()?, old_time);
-        assert!(copied.permissions().readonly());
-        Ok(())
+        let metadata = fs::metadata(copied.staged.path()).unwrap();
+        assert_eq!(metadata.modified().unwrap(), old_time);
+        assert!(metadata.permissions().readonly());
     }
 
     #[test]
-    fn verify_copied_file_rejects_hash_mismatch() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let source = tmp.path().join("source.bin");
-        let destination = tmp.path().join("destination.bin");
-        fs::write(&source, b"source")?;
-        fs::write(&destination, b"target")?;
+    fn an_empty_file_is_moved_by_copy() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "");
 
-        let result = verify_copied_file(&source, &destination, 6, &blake3::hash(b"source"));
+        move_single_file_by_copy(
+            &source,
+            &tree.join("destination.bin"),
+            0,
+            OverwritePolicy::Error,
+            &mut (),
+        )
+        .unwrap();
 
-        assert!(result.is_err());
-        assert!(source.exists());
-        assert!(!destination.exists());
-        Ok(())
+        assert_eq!(tree.snapshot(), ["destination.bin"]);
     }
 
     #[test]
-    fn copy_file_with_progress_removes_incomplete_destination() -> anyhow::Result<()> {
-        let temp_directory = tempfile::TempDir::new()?;
-        let source = temp_directory.path().join("source.bin");
-        let destination = temp_directory.path().join("destination.bin");
-        fs::write(&source, b"source")?;
-        let mut progress = ByteCounter::default();
+    fn verify_copied_file_rejects_hash_mismatch() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "source");
+        let copied = copy(&source, &tree.join("destination.bin")).unwrap();
+        fs::write(copied.staged.path(), "target").unwrap();
 
-        let result = copy_file_with_progress(&source, &destination, 10, &mut progress);
+        let error = verify_copied_file(&source, copied.staged.path(), 6, &copied.hash).unwrap_err();
 
-        assert!(result.is_err());
-        assert!(source.exists());
-        assert!(!destination.exists());
-        Ok(())
+        assert!(error.to_string().contains("Hash verification failed"), "{error}");
+        drop(copied);
+        assert_eq!(tree.snapshot(), ["source.bin: source"]);
     }
 
     #[test]
-    fn verify_copied_file_rejects_size_mismatch() -> anyhow::Result<()> {
-        let temp_directory = tempfile::TempDir::new()?;
-        let source = temp_directory.path().join("source.bin");
-        let destination = temp_directory.path().join("destination.bin");
-        fs::write(&source, b"source")?;
-        fs::write(&destination, b"short")?;
+    fn an_incomplete_copy_is_removed() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "source");
 
-        let result = verify_copied_file(&source, &destination, 6, &blake3::hash(b"source"));
+        let error = move_single_file_by_copy(
+            &source,
+            &tree.join("destination.bin"),
+            10,
+            OverwritePolicy::Error,
+            &mut (),
+        )
+        .unwrap_err();
 
-        assert!(result.is_err());
-        assert!(source.exists());
-        assert!(!destination.exists());
-        Ok(())
+        assert!(error.to_string().contains("expected 10 bytes, got 6 bytes"), "{error}");
+        assert_eq!(tree.snapshot(), ["source.bin: source"]);
     }
 
     #[test]
-    fn verify_copied_file_accepts_matching_contents() -> anyhow::Result<()> {
-        let temp_directory = tempfile::TempDir::new()?;
-        let source = temp_directory.path().join("source.bin");
-        let destination = temp_directory.path().join("destination.bin");
-        fs::write(&source, b"matching")?;
-        fs::write(&destination, b"matching")?;
+    fn verify_copied_file_rejects_size_mismatch() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "source");
+        let copied = copy(&source, &tree.join("destination.bin")).unwrap();
+        fs::write(copied.staged.path(), "short").unwrap();
 
-        verify_copied_file(&source, &destination, 8, &blake3::hash(b"matching"))?;
+        let error = verify_copied_file(&source, copied.staged.path(), 6, &copied.hash).unwrap_err();
 
-        assert!(source.exists());
-        assert!(destination.exists());
-        Ok(())
+        assert!(error.to_string().contains("Size verification failed"), "{error}");
+        drop(copied);
+        assert_eq!(tree.snapshot(), ["source.bin: source"]);
     }
 
     #[test]
-    fn copy_failure_reports_destination_cleanup_failure() -> anyhow::Result<()> {
-        let temp_directory = tempfile::TempDir::new()?;
-        let source = temp_directory.path().join("source.bin");
-        let destination = temp_directory.path().join("destination");
-        fs::write(&source, b"source")?;
-        fs::create_dir(&destination)?;
-        let mut progress = ByteCounter::default();
+    fn verify_copied_file_accepts_matching_contents() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "matching");
+        let copied = tree.file_with("destination.bin", "matching");
 
-        let error = copy_file_with_progress(&source, &destination, 6, &mut progress)
-            .expect_err("directory destination should fail creation and cleanup");
+        verify_copied_file(&source, &copied, 8, &blake3::hash(b"matching")).unwrap();
 
-        assert!(error.to_string().contains("Also failed to remove partial destination"));
-        assert!(source.exists());
-        assert!(destination.is_dir());
-        Ok(())
+        assert_eq!(tree.files(), ["destination.bin", "source.bin"]);
+    }
+
+    #[test]
+    fn a_directory_at_the_destination_keeps_the_source() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.bin", "source");
+        let destination = tree.dir("destination");
+
+        for policy in [OverwritePolicy::Error, OverwritePolicy::Overwrite] {
+            let error = move_single_file_by_copy(&source, &destination, 6, policy, &mut ()).unwrap_err();
+
+            assert!(
+                error.to_string().contains("Failed to move verified copy into place"),
+                "{error}"
+            );
+            assert_eq!(tree.snapshot(), ["destination/", "source.bin: source"]);
+        }
     }
 }
 
@@ -820,12 +757,6 @@ mod test_move_helpers {
         assert!(error.to_string().contains("source is gone"));
         assert!(destination.exists());
         Ok(())
-    }
-
-    #[test]
-    fn remove_failed_destination_accepts_missing_path() -> anyhow::Result<()> {
-        let temp_directory = tempfile::TempDir::new()?;
-        remove_failed_destination(&temp_directory.path().join("missing.bin"))
     }
 
     #[test]
@@ -1522,7 +1453,7 @@ mod test_mover_mutation_gaps {
             &source,
             &destination,
             original.len() as u64,
-            cli_tools_common::OverwritePolicy::Error,
+            OverwritePolicy::Error,
             &mut observer,
         )
         .expect_err("copy fallback must not delete a source replaced during copying");
@@ -1530,5 +1461,83 @@ mod test_mover_mutation_gaps {
         assert!(error.to_string().contains("did not delete original"), "{error:#}");
         assert_eq!(fs::read(&source).unwrap(), b"newer replacement");
         assert_eq!(fs::read(&destination).unwrap(), original);
+    }
+}
+
+#[cfg(test)]
+mod test_copied_file_metadata {
+    #[cfg(windows)]
+    use std::os::windows::fs::{FileTimesExt, MetadataExt};
+    #[cfg(windows)]
+    use std::time::{Duration, SystemTime};
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::test_observer::EventRecorder;
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_times_the_streams_and_the_attributes() {
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        let tree = TempTree::new();
+        let source = tree.file_with("source/show/episode.mkv", "content");
+        let destination = tree.dir("target/show").join("episode.mkv");
+        fs::write(format!("{}:Zone.Identifier", source.display()), "[ZoneTransfer]").unwrap();
+        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created).set_modified(modified))
+            .unwrap();
+        let status = std::process::Command::new("attrib")
+            .args(["+h", "+s"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        move_single_file_by_copy(&source, &destination, 7, OverwritePolicy::Error, &mut ()).unwrap();
+
+        assert!(!source.exists());
+        let metadata = fs::metadata(&destination).unwrap();
+        assert_eq!(metadata.modified().unwrap(), modified);
+        assert_eq!(metadata.created().unwrap(), created);
+        assert_eq!(metadata.file_attributes() & (HIDDEN | SYSTEM), HIDDEN | SYSTEM);
+        let stream = fs::read_to_string(format!("{}:Zone.Identifier", destination.display())).unwrap();
+        assert_eq!(stream, "[ZoneTransfer]");
+    }
+
+    #[test]
+    fn a_destination_link_to_the_source_is_replaced_by_the_file() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/file.txt", "content");
+        tree.dir("target");
+        if tree.try_symlink("source/file.txt", "target/link.txt").is_none() {
+            return;
+        }
+        let destination = tree.join("target/link.txt");
+
+        move_single_file_by_copy(&source, &destination, 7, OverwritePolicy::Overwrite, &mut ()).unwrap();
+
+        assert!(!source.exists());
+        assert!(fs::symlink_metadata(&destination).unwrap().is_file());
+        assert_eq!(tree.read("target/link.txt"), "content");
+    }
+
+    #[test]
+    fn reports_the_copy_and_its_verification() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source/file.txt", "content");
+        let destination = tree.dir("target").join("file.txt");
+        let mut recorder = EventRecorder::default();
+
+        move_single_file_by_copy(&source, &destination, 7, OverwritePolicy::Error, &mut recorder).unwrap();
+
+        assert_eq!(recorder.events, ["Copied", "HashVerified"]);
+        assert_eq!(tree.snapshot(), ["source/", "target/", "target/file.txt: content"]);
     }
 }
