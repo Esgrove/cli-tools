@@ -29,7 +29,9 @@ pub mod simd;
 pub mod test_support;
 pub mod utils;
 
-pub use batch_rename::{BatchRenameEntry, BatchRenameError, BatchRenameOutcome, BatchRenameStatus, BatchRenamer};
+pub use batch_rename::{
+    BatchRenameEntry, BatchRenameError, BatchRenameOutcome, BatchRenameStatus, BatchRenamer, StrandedFile,
+};
 #[cfg(feature = "completion")]
 pub use completion::{CompletionArgs, generate_shell_completion};
 #[cfg(feature = "config")]
