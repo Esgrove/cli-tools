@@ -2,17 +2,11 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, NO_ERROR};
-#[cfg(windows)]
-use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 #[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -33,6 +27,8 @@ pub mod types;
 #[cfg(feature = "walk")]
 pub mod walk;
 pub mod web_query;
+
+pub use cli_tools_common::is_unc_path;
 
 pub use config::{
     CONFIG_PATH, CONFIG_PATH_ENV, DATABASE_PATH_ENV, LogLevel, PathMapping, UserConfig as Config, WebConfig,
@@ -127,29 +123,11 @@ pub fn classify_path(path: &Path) -> PathType {
     }
 }
 
-/// Check if a path is a UNC path (e.g., `\\server\share`).
-///
-/// UNC paths start with `\\` and don't have a drive letter.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::Path;
-/// use filefind_common::is_unc_path;
-///
-/// assert!(is_unc_path(Path::new(r"\\server\share\folder")));
-/// assert!(!is_unc_path(Path::new(r"C:\Users")));
-/// ```
-#[must_use]
-pub fn is_unc_path(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-    path_str.starts_with(r"\\")
-}
-
 /// Check if a path is on a mapped network drive (e.g., `Z:\`).
 ///
-/// This detects drive letters that are mapped to network locations,
-/// but NOT UNC paths.
+/// This detects drive letters that are mapped to network locations, but NOT UNC paths.
+/// A relative path counts as being on the drive of the current directory.
+/// Other platforms have no mapped drives, so the result is always `false` there.
 ///
 /// # Examples
 ///
@@ -163,55 +141,9 @@ pub fn is_unc_path(path: &Path) -> bool {
 /// // Local drives like C: typically return false
 /// // (returns true only if the drive letter is mapped to a network location)
 /// ```
-#[cfg(windows)]
 #[must_use]
 pub fn is_mapped_network_drive(path: &Path) -> bool {
-    const DRIVE_REMOTE: u32 = 4;
-
-    // UNC paths are not mapped drives
-    if is_unc_path(path) {
-        return false;
-    }
-
-    // Check drive type for mapped network drives
-    if let Some(prefix) = path.components().next() {
-        let prefix_str = prefix.as_os_str();
-        // Create a root path like "X:\"
-        let mut root: Vec<u16> = prefix_str.encode_wide().collect();
-        if root.get(1) == Some(&u16::from(b':')) {
-            root.push(u16::from(b'\\'));
-            // Null terminator for the Windows API string.
-            root.push(0);
-
-            // SAFETY: GetDriveTypeW is a safe Windows API call
-            // that only reads the null-terminated string to determine drive type
-            #[expect(unsafe_code, reason = "querying the drive type through the Win32 API")]
-            let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
-            return drive_type == DRIVE_REMOTE;
-        }
-    }
-
-    false
-}
-
-/// Check if a path is on a mapped network drive (non-Windows stub).
-///
-/// Always returns `false` on non-Windows platforms.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::Path;
-/// use filefind_common::is_mapped_network_drive;
-///
-/// // Non-Windows always returns false
-/// assert!(!is_mapped_network_drive(Path::new(r"Z:\")));
-/// assert!(!is_mapped_network_drive(Path::new(r"\\server\share")));
-/// ```
-#[cfg(not(windows))]
-#[must_use]
-pub const fn is_mapped_network_drive(_path: &Path) -> bool {
-    false
+    !is_unc_path(path) && cli_tools_common::is_network_path(path)
 }
 
 /// Check if a path is a drive root (e.g., "C:\", "D:", "E:\").
@@ -336,7 +268,7 @@ pub fn normalize_drive_root(path: &Path) -> PathBuf {
 /// ```
 #[must_use]
 pub fn is_network_path(path: &Path) -> bool {
-    is_unc_path(path) || is_mapped_network_drive(path)
+    is_unc_path(path) || cli_tools_common::is_network_path(path)
 }
 
 /// Extract a lowercase volume prefix from a path for same-volume comparison.
@@ -396,26 +328,7 @@ pub fn get_volume_prefix(path: &str) -> Option<String> {
 #[cfg(windows)]
 #[must_use]
 pub fn get_unc_for_drive(drive_letter: char) -> Option<String> {
-    let drive_letter = drive_letter.to_ascii_uppercase();
-    let local_name: Vec<u16> = format!("{drive_letter}:")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // Start with a reasonable buffer size
-    let mut buffer: Vec<u16> = vec![0u16; 512];
-    let mut buffer_len = u32::try_from(buffer.len()).unwrap_or(512);
-
-    // SAFETY: `WNetGetConnectionW` is a safe Windows API call
-    // that reads the null-terminated local name string and writes the remote name into the buffer.
-    #[expect(unsafe_code, reason = "resolving a mapped network drive through the Win32 API")]
-    let result = unsafe { WNetGetConnectionW(local_name.as_ptr(), buffer.as_mut_ptr(), &raw mut buffer_len) };
-
-    if result != NO_ERROR {
-        return None;
-    }
-
-    utf16_until_nul(&buffer)
+    cli_tools_common::mapped_share(&format!("{}:", drive_letter.to_ascii_uppercase()))
 }
 
 /// Get the UNC path for a mapped network drive letter (non-Windows stub).
@@ -912,6 +825,24 @@ mod tests {
     fn test_project_name_constant() {
         assert_eq!(PROJECT_NAME, "filefind");
         assert_ne!(PROJECT_NAME, "");
+    }
+
+    #[test]
+    fn test_verbatim_local_paths_are_not_network_paths() {
+        for path in [r"\\?\C:\", r"\\?\C:\Users", r"\\.\C:\"] {
+            assert!(!is_unc_path(Path::new(path)), "{path}");
+            assert!(!is_network_path(Path::new(path)), "{path}");
+            assert_eq!(classify_path(Path::new(path)), PathType::LocalDirectory, "{path}");
+        }
+        assert!(is_unc_path(Path::new(r"\\?\UNC\server\share")));
+    }
+
+    /// Two leading slashes start a share on Windows and are an ordinary absolute path elsewhere.
+    #[test]
+    fn test_forward_slash_shares_are_network_paths_on_windows() {
+        let path = Path::new("//server/share/folder");
+        assert_eq!(is_unc_path(path), cfg!(windows));
+        assert_eq!(is_network_path(path), cfg!(windows));
     }
 
     #[test]
