@@ -1025,6 +1025,7 @@ const fn is_problem(result: &FileResult) -> bool {
 #[cfg(test)]
 mod test_job_queue {
     use std::num::NonZeroUsize;
+    use std::path::Path;
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -1034,6 +1035,7 @@ mod test_job_queue {
 
     use super::*;
     use crate::drives::DriveType;
+    use crate::job::JobSource;
     use crate::options::ConflictPolicy;
     use crate::test_support::{Gate, HookedBackend};
 
@@ -1050,18 +1052,29 @@ mod test_job_queue {
     impl Setup {
         /// Create a queue whose copies wait for the gate.
         fn new() -> Self {
+            Self::on(Self::sources())
+        }
+
+        /// Three folders with three files each.
+        fn sources() -> TempTree {
             let tree = TempTree::new();
             for job in ["a", "b", "c"] {
                 for file in ["1", "2", "3"] {
                     tree.file_with(&format!("{job}/{file}.txt"), format!("{job}{file}"));
                 }
             }
-            Self::on(tree)
+            tree
         }
 
         /// Create a queue on the files and the journal of an earlier one.
         fn on(tree: TempTree) -> Self {
+            Self::holding(tree, |_| true)
+        }
+
+        /// Create a queue in which the copies of some sources wait for the gate.
+        fn holding(tree: TempTree, is_held: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
             let gate = Arc::new(Gate::default());
+            let hook_gate = Arc::clone(&gate);
             let (sender, changes) = mpsc::channel();
             // The drive of the tests allows several jobs, so only the limit of the queue holds one back.
             let drives = physical_drive(tree.path()).unwrap().names;
@@ -1072,7 +1085,12 @@ mod test_job_queue {
                     threads: NonZeroUsize::new(1),
                     ..FilemoveConfig::default()
                 },
-                backend: Arc::new(HookedBackend::behind_gate(&gate)),
+                backend: Arc::new(HookedBackend::new(move |source| {
+                    if is_held(source) {
+                        hook_gate.pass();
+                    }
+                    Ok(())
+                })),
                 // Locks and the journal are in one database, as in the real queue.
                 locks: JobLocks::new(Some(
                     ActiveLockStore::open_at(tree.join("journal.redb"), "test").unwrap(),
@@ -1395,6 +1413,44 @@ mod test_job_queue {
         assert_eq!(setup.submit("c"), JobId(3));
         setup.queue.stop(StopMode::Cancel);
         setup.gate.open();
+    }
+
+    #[test]
+    fn a_move_of_several_folders_continues_without_failures() {
+        for is_restarted in [true, false] {
+            let setup = Setup::holding(Setup::sources(), |source| source.ends_with("b/1.txt"));
+            let job = TransferJob {
+                operation: Operation::Move,
+                ..setup.job("a")
+            };
+            let job = TransferJob {
+                sources: ["a", "b"]
+                    .into_iter()
+                    .filter_map(|source| JobSource::new(setup.tree.join(source)))
+                    .collect(),
+                ..job
+            };
+            let id = setup.queue.submit(job).unwrap();
+            setup.wait_for("at the second folder", |jobs| jobs[0].progress.files_done == 3);
+
+            let setup = if is_restarted {
+                setup.queue.stop(StopMode::Drain);
+                setup.gate.open();
+                setup.restart()
+            } else {
+                setup.queue.command(id, JobCommand::Cancel).unwrap();
+                setup.gate.open();
+                setup.wait_for_state(id, JobState::Cancelled);
+                setup.queue.command(id, JobCommand::Resume).unwrap();
+                setup
+            };
+            setup.gate.open();
+            setup.wait_for_state(id, JobState::Finished);
+
+            assert_eq!(setup.queue.problem_files(id).unwrap(), [], "{is_restarted}");
+            assert_eq!(setup.copied().len(), 6, "{is_restarted}");
+            assert!(!setup.tree.exists("a") && !setup.tree.exists("b"), "{is_restarted}");
+        }
     }
 
     #[test]

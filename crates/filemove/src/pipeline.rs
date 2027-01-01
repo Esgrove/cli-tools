@@ -630,12 +630,12 @@ pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary
         scope.spawn(|| run.verify_large_files(unverified));
         run.plan(&mut planner)
     });
-    run.remove_emptied(&emptied);
 
     let snapshot = environment.progress.snapshot();
     let files_left = snapshot.files_total.saturating_sub(snapshot.files_done);
-    let error = run.fatal.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let is_complete = files_left == 0 && snapshot.is_planned;
+    let error = run.fatal.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let is_complete = files_left == 0 && snapshot.is_planned && error.is_none();
+    run.remove_emptied(&emptied, is_complete);
     let state = match environment.control.stop_mode() {
         _ if error.is_some() => JobState::Failed,
         Some(StopMode::Cancel) if !is_complete => JobState::Cancelled,
@@ -1056,6 +1056,71 @@ mod test_run_job {
                 .map(|file| file.size)
                 .sum();
             assert_eq!(snapshot.bytes_done, done);
+        }
+    }
+
+    #[test]
+    fn a_move_that_stopped_between_two_folders_continues_without_failures() {
+        /// Why the first run ends early.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum End {
+            Drained,
+            Cancelled,
+            DriveFull,
+        }
+
+        for end in [End::Drained, End::Cancelled, End::DriveFull] {
+            let tree = TempTree::with_entries(&["a/sub/1.txt", "a/empty/", "b/1.txt", "b/2.txt"]);
+            let (reached, second_folder) = sync_channel(0);
+            let (stopped, go_on) = sync_channel(0);
+            let go_on = Mutex::new(go_on);
+            let mut setup = Setup::new(move |source| {
+                if !source.ends_with("b/1.txt") {
+                    return Ok(());
+                }
+                reached.send(()).unwrap();
+                go_on.lock().unwrap().recv().unwrap();
+                if end == End::DriveFull {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            });
+            setup.settings.threads = NonZeroUsize::MIN;
+            let sources = [tree.join("a"), tree.join("b")];
+            let job = TransferJob::new(Operation::Move, sources, &tree.join("to"), TransferOptions::default()).unwrap();
+
+            let first = thread::scope(|scope| {
+                let running = scope.spawn(|| setup.run(&job));
+                second_folder.recv().unwrap();
+                match end {
+                    End::Drained => setup.control.drain(),
+                    End::Cancelled => setup.control.cancel(),
+                    End::DriveFull => {}
+                }
+                stopped.send(()).unwrap();
+                running.join().unwrap()
+            });
+            assert_ne!(first.state, JobState::Finished, "{end:?}");
+            assert!(first.files_left > 0, "{end:?}");
+            // The next run finds the folder of the files that are done, although nothing is left in it.
+            assert!(tree.exists("a"), "{end:?}");
+
+            let finished = setup.recorder.finished.lock().unwrap().clone();
+            let mut second = Setup::new(|_| Ok(()));
+            second.earlier = Some(
+                finished
+                    .into_iter()
+                    .filter(|result| !matches!(result.outcome, FileOutcome::Failed(_)))
+                    .map(|result| result.source)
+                    .collect(),
+            );
+            let summary = second.run(&job);
+
+            assert_eq!(summary.state, JobState::Finished, "{end:?}");
+            assert_eq!(summary.problems, [], "{end:?}");
+            assert_eq!(tree.files(), ["to/a/sub/1.txt", "to/b/1.txt", "to/b/2.txt"], "{end:?}");
+            assert_eq!(tree.dirs(), ["to", "to/a", "to/a/empty", "to/a/sub", "to/b"], "{end:?}");
         }
     }
 

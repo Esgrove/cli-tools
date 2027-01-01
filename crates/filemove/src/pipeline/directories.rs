@@ -60,8 +60,13 @@ impl Run<'_> {
     }
 
     /// Remove the source directories that a move left empty, the deepest first.
-    pub(super) fn remove_emptied(&self, directories: &[PathBuf]) {
-        for directory in directories.iter().rev() {
+    ///
+    /// A job that stopped early keeps the ones it was given, since its next run starts from them
+    /// and would report a missing one as a failure.
+    pub(super) fn remove_emptied(&self, directories: &[PathBuf], is_complete: bool) {
+        let is_kept =
+            |directory: &PathBuf| !is_complete && self.job.sources.iter().any(|source| source.path == *directory);
+        for directory in directories.iter().rev().filter(|directory| !is_kept(directory)) {
             // A directory that still holds a file that failed or was skipped stays.
             if fs::remove_dir(directory).is_ok() {
                 let change = PathChange::removed_directory(directory);
