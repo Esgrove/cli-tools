@@ -197,9 +197,11 @@ static REGEX_FILENAME_SUBSTITUTES: LazyLock<[(Regex, &str); 2]> = LazyLock::new(
 static RE_FEAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bfeat\. .*?( -|\(|\)|$)").expect("Failed to compile feat regex"));
 
-// Matches the spellings of "featuring" that the name rules standardize to "feat."
-static RE_FEAT_WORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:feat|ft|featuring)\b|\bw/").expect("Failed to compile feat word regex"));
+// Matches the spellings of "featuring" that the name rules standardize to "feat.",
+// where a null character stands for the slash that the common rules replace it with
+static RE_FEAT_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:feat|ft|featuring)\b|\bw[/\x00]").expect("Failed to compile feat word regex")
+});
 
 // Matches text after a closing parenthesis until the next opening parenthesis
 static RE_TEXT_AFTER_PARENTHESES: LazyLock<Regex> =
@@ -1709,6 +1711,12 @@ mod test_stable_formatting {
             ("Artist) feat. Guest &, Remix", ""),
         );
         assert_stable_tags("Artist feat. Guest", "feat. Other", ("Artist feat. Guest & Other", ""));
+    }
+
+    #[test]
+    fn leaves_the_title_empty_when_null_characters_separate_its_featured_artists() {
+        assert_stable_tags("Artist", "\u{fffd}w\0Guest", ("Artist feat. Guest", ""));
+        assert_stable_tags("", "\u{fffd} w\0\0", ("feat. /", ""));
     }
 
     #[test]
