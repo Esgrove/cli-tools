@@ -165,6 +165,17 @@ impl StagedCopy {
     /// Returns an error if the rename fails, or the target exists and the policy refuses to replace it.
     /// The temporary file is removed then.
     pub fn publish(mut self, policy: OverwritePolicy) -> io::Result<CopyOutcome> {
+        self.try_publish(policy)
+    }
+
+    /// Rename the copy to its target like [`Self::publish`], and keep the copy when that fails.
+    ///
+    /// A new file is often open in another program for a moment, such as a virus scanner,
+    /// so a caller can wait and call this again instead of copying the file once more.
+    ///
+    /// # Errors
+    /// Returns an error if the rename fails, or the target exists and the policy refuses to replace it.
+    pub fn try_publish(&mut self, policy: OverwritePolicy) -> io::Result<CopyOutcome> {
         let Some(temporary_path) = &self.temporary_path else {
             return Ok(CopyOutcome::Copied(self.bytes));
         };
@@ -175,6 +186,14 @@ impl StagedCopy {
                 Ok(CopyOutcome::Copied(self.bytes))
             }
         }
+    }
+
+    /// Remove a copy that was not published, and return the path of its temporary file when that stays behind.
+    #[must_use]
+    pub fn discard(mut self) -> Option<PathBuf> {
+        let temporary_path = self.temporary_path.take()?;
+        remove_staging_path(&temporary_path);
+        fs::symlink_metadata(&temporary_path).is_ok().then_some(temporary_path)
     }
 }
 
@@ -685,6 +704,9 @@ mod test_copy_file_with_progress {
 
 #[cfg(test)]
 mod test_staged_copy {
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
     use crate::test_support::TempTree;
 
@@ -726,6 +748,57 @@ mod test_staged_copy {
             assert_eq!(tree.read("target.txt"), expected);
             assert_eq!(tree.files(), ["source.txt", "target.txt"]);
         }
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_published_can_be_published_again() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "content");
+        let target = tree.file_with("target.txt", "other");
+        let mut staged = stage_file_copy(&source, &target, OPTIONS, None).unwrap();
+
+        staged.try_publish(OverwritePolicy::Error).unwrap_err();
+        assert_eq!(
+            staged.try_publish(OverwritePolicy::Skip).unwrap(),
+            CopyOutcome::SkippedExisting
+        );
+        assert_eq!(fs::read(staged.path()).unwrap(), b"content");
+        assert_eq!(tree.read("target.txt"), "other");
+
+        fs::remove_file(&target).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                staged.try_publish(OverwritePolicy::Error).unwrap(),
+                CopyOutcome::Copied(7)
+            );
+        }
+        assert_eq!(staged.discard(), None);
+        assert_eq!(tree.snapshot(), ["source.txt: content", "target.txt: content"]);
+    }
+
+    #[test]
+    fn a_discarded_copy_is_removed() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "content");
+        let staged = stage_file_copy(&source, &tree.join("target.txt"), OPTIONS, None).unwrap();
+        assert_eq!(staged.discard(), None);
+        assert_eq!(tree.files(), ["source.txt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_another_program_has_open_is_named_when_it_is_discarded() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "content");
+        let staged = stage_file_copy(&source, &tree.join("target.txt"), OPTIONS, None).unwrap();
+        // Without sharing, no other program may delete the file.
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(staged.path())
+            .unwrap();
+        assert_eq!(staged.discard(), Some(tree.join("target.txt.copy-tmp")));
+        drop(opened);
     }
 
     #[test]
