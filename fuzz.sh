@@ -72,6 +72,28 @@ if ! fuzzing_available; then
     exit 0
 fi
 
+# Put the AddressSanitizer library of Visual Studio on PATH, which the targets load when they start on Windows.
+add_sanitizer_to_path() {
+    local library="clang_rt.asan_dynamic-x86_64.dll"
+    local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    if [ "$BASH_PLATFORM" != "windows" ] || [ -n "$(command -v "$library")" ]; then
+        return
+    fi
+    local found=""
+    if [ -x "$vswhere" ]; then
+        # The newest toolset comes last, and the linker uses that one too.
+        found=$("$vswhere" -latest -products '*' -find "VC\\Tools\\MSVC\\*\\bin\\Hostx64\\x64\\$library" | tr -d '\r' | sort -V | tail -n 1)
+    fi
+    if [ -z "$found" ]; then
+        print_error_and_exit "Fuzzing needs $library: add the C++ AddressSanitizer component in the Visual Studio Installer"
+    fi
+    # At the end, so that no tool of Visual Studio hides another one.
+    PATH="$PATH:$(dirname "$(cygpath -u "$found")")"
+    export PATH
+}
+
+add_sanitizer_to_path
+
 cd "$REPO_ROOT/fuzz"
 targets=$(cargo +nightly fuzz list)
 for target in $targets; do
@@ -82,9 +104,10 @@ for target in $targets; do
     if [ "$target" = "slb_format" ]; then
         seeds+=("$REPO_ROOT/crates/slb/tests/fixtures")
     fi
-    if ! cargo +nightly fuzz run "$target" "$corpus" "${seeds[@]}" -- -max_total_time="$FUZZ_SECONDS"; then
+    # See build.rs for the flag.
+    if ! cargo +nightly fuzz run --no-include-main-msvc "$target" "$corpus" "${seeds[@]}" -- -max_total_time="$FUZZ_SECONDS"; then
         print_red "Fuzz target $target failed, crash inputs are in $REPO_ROOT/fuzz/artifacts/$target"
-        print_red "Reproduce with: cd fuzz && cargo +nightly fuzz run $target artifacts/$target/<file>"
+        print_red "Reproduce with: cd fuzz && cargo +nightly fuzz run --no-include-main-msvc $target artifacts/$target/<file>"
         exit 1
     fi
 done

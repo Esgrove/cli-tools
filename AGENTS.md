@@ -145,7 +145,7 @@ PROPTEST_CASES=20000 cargo test --workspace property
 ./miri.sh
 
 # Fuzz one target with the nightly toolchain
-cd fuzz && cargo +nightly fuzz run slb_format -- -max_total_time=300
+cd fuzz && cargo +nightly fuzz run --no-include-main-msvc slb_format -- -max_total_time=300
 
 # Run mutation testing on uncommitted changes relative to HEAD, or on a named target preset
 ./mutants.sh --diff

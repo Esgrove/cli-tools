@@ -27,13 +27,18 @@ cargo install --locked cargo-fuzz
 
 cd fuzz
 cargo +nightly fuzz list
-cargo +nightly fuzz run slb_format corpus/slb_format ../crates/slb/tests/fixtures -- -max_total_time=300
-cargo +nightly fuzz run common_simd -- -max_total_time=60
+cargo +nightly fuzz run --no-include-main-msvc slb_format corpus/slb_format ../crates/slb/tests/fixtures -- -max_total_time=300
+cargo +nightly fuzz run --no-include-main-msvc common_simd -- -max_total_time=60
 ```
+
+`--no-include-main-msvc` only matters on Windows.
+Without it cargo-fuzz looks for a `main` function in every DLL of the dependencies, and `titlecase` fails to link.
+`build.rs` adds the entry point to the targets instead.
+The targets also need the AddressSanitizer library of Visual Studio on `PATH` there, which `./fuzz.sh` finds by itself.
 
 `./test.sh` at the repo root runs every target for 30 seconds after the tests, see `./test.sh -h`.
 
 A crash is saved under `artifacts/<target>/`.
-Replay it with `cargo +nightly fuzz run <target> artifacts/<target>/<file>`,
+Replay it with `cargo +nightly fuzz run --no-include-main-msvc <target> artifacts/<target>/<file>`,
 then turn the input into a unit test in the owning crate and fix it there.
 The `corpus`, `artifacts`, and `coverage` directories are not committed.
