@@ -23,14 +23,12 @@ fearless_simd_macros = { workspace = true }
 fearless_simd = { workspace = true }
 dunce = { workspace = true }
 jiff = { workspace = true }
-num_cpus = { workspace = true, optional = true }
 regex = { workspace = true }
 serde = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 trash = { workspace = true }
 unicode-normalization = { workspace = true }
 walkdir = { workspace = true }
-tokio = { workspace = true, features = ["fs", "sync"], optional = true }
 tempfile = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -47,7 +45,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
-async = ["dep:num_cpus", "dep:tokio"]
 completion = ["dep:clap", "dep:clap_complete"]
 config = ["dep:serde", "dep:toml"]
 diff = ["dep:difference"]
@@ -62,7 +59,6 @@ transfer = []
 [dev-dependencies]
 fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 proptest = { workspace = true }
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
 toml = { workspace = true }
 tempfile = { workspace = true }
 criterion = { workspace = true }

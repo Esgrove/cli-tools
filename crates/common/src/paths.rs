@@ -112,15 +112,6 @@ pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
     name_bytes.first() == Some(&b'.')
 }
 
-/// Check if entry is a hidden file or directory (starts with '.')
-#[cfg(feature = "async")]
-#[must_use]
-pub fn is_hidden_tokio(entry: &tokio::fs::DirEntry) -> bool {
-    let name = entry.file_name();
-    let name_bytes = name.as_encoded_bytes();
-    name_bytes.first() == Some(&b'.')
-}
-
 /// Check if a path is a hidden file or directory (name starts with '.')
 #[must_use]
 pub fn is_hidden_path(path: &Path) -> bool {
@@ -136,19 +127,6 @@ pub fn is_system_directory(entry: &walkdir::DirEntry) -> bool {
         return false;
     }
     let name = entry.file_name().to_string_lossy();
-    SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
-}
-
-/// Check if entry is a system directory that should be skipped.
-/// Returns true for OS-specific directories like `$RECYCLE.BIN`, `.Spotlight-V100`, or `lost+found`.
-#[cfg(feature = "async")]
-#[must_use]
-pub fn is_system_directory_tokio(entry: &tokio::fs::DirEntry) -> bool {
-    if !entry.path().is_dir() {
-        return false;
-    }
-    let file_name = entry.file_name();
-    let name = file_name.to_string_lossy();
     SYSTEM_DIRECTORIES.iter().any(|dir| name.eq_ignore_ascii_case(dir))
 }
 

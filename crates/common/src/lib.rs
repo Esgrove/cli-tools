@@ -68,8 +68,6 @@ pub use paths::{
     should_skip_entry, should_skip_path, split_file_name, trash_or_delete, trash_or_delete_file, with_verbatim_prefix,
     without_verbatim_prefix,
 };
-#[cfg(feature = "async")]
-pub use paths::{is_hidden_tokio, is_system_directory_tokio};
 #[cfg(windows)]
 pub use physical_drive::mapped_share;
 pub use physical_drive::{DriveId, PhysicalDrive, normalize_drive_name, physical_drive};
@@ -92,13 +90,9 @@ pub use utils::{
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "async")]
-use std::sync::Arc;
 use std::sync::LazyLock;
 
 use regex::Regex;
-#[cfg(feature = "async")]
-use tokio::sync::Semaphore;
 
 /// Shared regex to match video resolutions like 1080p, 2160p, or 1920x1080.
 pub static RE_RESOLUTION: LazyLock<Regex> =
@@ -169,16 +163,6 @@ pub fn get_user_confirmation(message: &str, default: bool) -> std::io::Result<bo
     print!("{message} {hint} ");
     io::stdout().flush()?;
     read_confirmation(io::stdin().lock(), default)
-}
-
-/// Create a semaphore for I/O-bound work.
-///
-/// Uses `num_cpus * 2` permits, which allows enough concurrency for I/O-bound tasks
-/// (like running ffprobe) without overwhelming the system.
-#[cfg(feature = "async")]
-#[must_use]
-pub fn create_semaphore_for_io_bound() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(num_cpus::get_physical() * 2))
 }
 
 /// Read one answer from the reader and decide what it means.
@@ -1484,48 +1468,6 @@ mod additional_shared_helper_tests {
     fn formats_valid_and_out_of_range_timestamps() {
         assert_ne!(format_timestamp(0), "unknown");
         assert_eq!(format_timestamp(i64::MAX), "unknown");
-    }
-
-    #[cfg(feature = "async")]
-    #[test]
-    fn io_semaphore_uses_twice_the_physical_cpu_count() {
-        let semaphore = create_semaphore_for_io_bound();
-        assert_eq!(semaphore.available_permits(), num_cpus::get_physical() * 2);
-    }
-}
-
-#[cfg(all(test, feature = "async"))]
-mod tokio_directory_entry_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn identifies_hidden_visible_system_and_normal_entries() -> anyhow::Result<()> {
-        let temp_directory = tempfile::TempDir::new()?;
-        tokio::fs::write(temp_directory.path().join(".hidden"), b"hidden").await?;
-        tokio::fs::write(temp_directory.path().join("visible.txt"), b"visible").await?;
-        tokio::fs::create_dir(temp_directory.path().join("lost+found")).await?;
-        tokio::fs::create_dir(temp_directory.path().join("ordinary")).await?;
-        let mut entries = tokio::fs::read_dir(temp_directory.path()).await?;
-        let mut hidden_found = false;
-        let mut visible_found = false;
-        let mut system_found = false;
-        let mut ordinary_found = false;
-
-        while let Some(entry) = entries.next_entry().await? {
-            match entry.file_name().to_string_lossy().as_ref() {
-                ".hidden" => hidden_found = is_hidden_tokio(&entry),
-                "visible.txt" => visible_found = !is_hidden_tokio(&entry),
-                "lost+found" => system_found = is_system_directory_tokio(&entry),
-                "ordinary" => ordinary_found = !is_system_directory_tokio(&entry),
-                _ => {}
-            }
-        }
-
-        assert!(hidden_found);
-        assert!(visible_found);
-        assert!(system_found);
-        assert!(ordinary_found);
-        Ok(())
     }
 }
 

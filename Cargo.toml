@@ -60,7 +60,6 @@ itertools = "0.16.0"
 libc = "0.2"
 lofty = { git = "https://github.com/Esgrove/lofty-rs", branch = "esgrove" }
 notify = "9.0.1"
-num_cpus = "1.17.0"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
