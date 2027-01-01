@@ -6,13 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::builder::styling::Style;
 use clap::{Arg, ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use cli_tools_common::{CompletionArgs, parse_size, path_to_slash_string};
+use cli_tools_common::{ColorEnv, CompletionArgs, parse_size, path_to_slash_string};
 use serde::Deserialize;
 
 use crate::clean::{CliCleanOverrides, UserCleanConfig};
@@ -197,25 +196,6 @@ pub struct UserConfig {
     pub clean: UserCleanConfig,
 }
 
-/// Snapshot of environment variables and stream TTY states used for UI auto-detection.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct EnvSnapshot {
-    /// Value of `CI`, if set.
-    pub ci: Option<String>,
-    /// Value of `NO_COLOR`, if set.
-    pub no_color: Option<String>,
-    /// Value of `CLICOLOR_FORCE`, if set.
-    pub clicolor_force: Option<String>,
-    /// Value of `GITHUB_ACTIONS`, if set.
-    pub github_actions: Option<String>,
-    /// Value of `TERM`, if set.
-    pub term: Option<String>,
-    /// Whether standard output is an interactive terminal.
-    pub stdout_is_tty: bool,
-    /// Whether standard error is an interactive terminal.
-    pub stderr_is_tty: bool,
-}
-
 /// Concrete output mode, color setting, and CI annotation policy resolved from options and environment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedUiEnvironment {
@@ -277,7 +257,7 @@ pub enum ResolvedOutputMode {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorMode {
-    /// Respect `NO_COLOR`, `CLICOLOR_FORCE`, `GITHUB_ACTIONS`, `TERM`, and TTY detection.
+    /// Respect `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `GITHUB_ACTIONS`, `TERM`, and TTY detection.
     #[default]
     Auto,
     /// Always emit ANSI color sequences.
@@ -404,7 +384,7 @@ impl ParsedCli {
 impl RunOptions {
     /// Resolve the concrete UI mode, color policy, and CI integration for `env`.
     #[must_use]
-    pub fn resolve_ui(&self, env: &EnvSnapshot) -> ResolvedUiEnvironment {
+    pub fn resolve_ui(&self, env: &ColorEnv) -> ResolvedUiEnvironment {
         let mode = self.output.resolve(env);
         let colors_enabled = self.color.resolve(mode, env);
         let github_actions = mode == ResolvedOutputMode::Ci && env.is_github_actions();
@@ -455,58 +435,10 @@ impl UserConfig {
     }
 }
 
-impl EnvSnapshot {
-    /// Capture environment variables and terminal status from the current process.
-    #[must_use]
-    pub fn from_process() -> Self {
-        Self {
-            ci: std::env::var("CI").ok(),
-            no_color: std::env::var("NO_COLOR").ok(),
-            clicolor_force: std::env::var("CLICOLOR_FORCE").ok(),
-            github_actions: std::env::var("GITHUB_ACTIONS").ok(),
-            term: std::env::var("TERM").ok(),
-            stdout_is_tty: io::stdout().is_terminal(),
-            stderr_is_tty: io::stderr().is_terminal(),
-        }
-    }
-
-    /// Whether the `CI` variable is set to a truthy value.
-    #[must_use]
-    pub fn is_ci(&self) -> bool {
-        self.ci
-            .as_deref()
-            .is_some_and(|val| !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false"))
-    }
-
-    /// Return whether `NO_COLOR` is set to a non-empty value.
-    fn has_no_color(&self) -> bool {
-        self.no_color.as_deref().is_some_and(|val| !val.is_empty())
-    }
-
-    /// Return whether `CLICOLOR_FORCE` enables forced ANSI color output.
-    fn has_force_color(&self) -> bool {
-        self.clicolor_force
-            .as_deref()
-            .is_some_and(|val| !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false"))
-    }
-
-    /// Return whether `GITHUB_ACTIONS` is set to `"true"`.
-    fn is_github_actions(&self) -> bool {
-        self.github_actions
-            .as_deref()
-            .is_some_and(|val| val.eq_ignore_ascii_case("true"))
-    }
-
-    /// Return whether `TERM` is `"dumb"`.
-    fn is_dumb_term(&self) -> bool {
-        self.term.as_deref().is_some_and(|val| val.eq_ignore_ascii_case("dumb"))
-    }
-}
-
 impl OutputMode {
     /// Resolve `Auto` into a concrete [`ResolvedOutputMode`] using `env`.
     #[must_use]
-    pub fn resolve(self, env: &EnvSnapshot) -> ResolvedOutputMode {
+    pub fn resolve(self, env: &ColorEnv) -> ResolvedOutputMode {
         match self {
             Self::Rich => ResolvedOutputMode::Rich,
             Self::Ci => ResolvedOutputMode::Ci,
@@ -527,23 +459,19 @@ impl OutputMode {
 impl ColorMode {
     /// Resolve `Auto` into whether ANSI colors should be emitted for `mode` and `env`.
     #[must_use]
-    pub fn resolve(self, mode: ResolvedOutputMode, env: &EnvSnapshot) -> bool {
+    pub fn resolve(self, mode: ResolvedOutputMode, env: &ColorEnv) -> bool {
         match self {
             Self::Always => true,
             Self::Never => false,
             Self::Auto => {
-                if env.has_no_color() {
-                    false
-                } else if env.has_force_color() {
-                    true
-                } else if env.is_dumb_term() {
-                    false
-                } else {
-                    match mode {
-                        ResolvedOutputMode::Rich => env.stderr_is_tty || env.stdout_is_tty,
-                        ResolvedOutputMode::Ci => env.is_github_actions() || env.stdout_is_tty,
-                        ResolvedOutputMode::Plain => env.stdout_is_tty,
+                // Only the CI renderer colors its output for GitHub Actions without a terminal.
+                match mode {
+                    ResolvedOutputMode::Ci => env.colors_enabled(env.stdout_is_tty),
+                    ResolvedOutputMode::Rich | ResolvedOutputMode::Plain => ColorEnv {
+                        github_actions: None,
+                        ..env.clone()
                     }
+                    .colors_enabled(env.stdout_is_tty || (mode == ResolvedOutputMode::Rich && env.stderr_is_tty)),
                 }
             }
         }
@@ -1133,69 +1061,89 @@ mod test_ui_resolution {
 
     #[test]
     fn auto_output_prefers_ci_then_rich_then_plain() {
-        let ci = EnvSnapshot {
+        let ci = ColorEnv {
             ci: Some("true".to_owned()),
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         };
         assert_eq!(OutputMode::Auto.resolve(&ci), ResolvedOutputMode::Ci);
-        let tty = EnvSnapshot {
+        let tty = ColorEnv {
             stdout_is_tty: true,
             stderr_is_tty: true,
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         };
         assert_eq!(OutputMode::Auto.resolve(&tty), ResolvedOutputMode::Rich);
-        let dumb = EnvSnapshot {
+        let dumb = ColorEnv {
             term: Some("dumb".to_owned()),
             ..tty
         };
         assert_eq!(OutputMode::Auto.resolve(&dumb), ResolvedOutputMode::Plain);
         assert_eq!(
-            OutputMode::Auto.resolve(&EnvSnapshot::default()),
+            OutputMode::Auto.resolve(&ColorEnv::default()),
             ResolvedOutputMode::Plain
         );
     }
 
     #[test]
     fn auto_color_honors_no_color_and_force() {
-        let tty = EnvSnapshot {
+        let tty = ColorEnv {
             stdout_is_tty: true,
             stderr_is_tty: true,
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         };
         assert!(ColorMode::Auto.resolve(ResolvedOutputMode::Rich, &tty));
-        let no_color = EnvSnapshot {
+        let no_color = ColorEnv {
             no_color: Some("1".to_owned()),
             ..tty
         };
         assert!(!ColorMode::Auto.resolve(ResolvedOutputMode::Rich, &no_color));
-        let forced = EnvSnapshot {
+        let forced = ColorEnv {
             clicolor_force: Some("1".to_owned()),
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         };
         assert!(ColorMode::Auto.resolve(ResolvedOutputMode::Plain, &forced));
-        let github = EnvSnapshot {
+        let turned_off = ColorEnv {
+            clicolor: Some("0".to_owned()),
             github_actions: Some("true".to_owned()),
-            ..EnvSnapshot::default()
+            ..tty_snapshot()
+        };
+        for mode in [
+            ResolvedOutputMode::Rich,
+            ResolvedOutputMode::Ci,
+            ResolvedOutputMode::Plain,
+        ] {
+            assert!(!ColorMode::Auto.resolve(mode, &turned_off), "{mode:?}");
+            assert!(ColorMode::Always.resolve(mode, &turned_off), "{mode:?}");
+            let forced_again = ColorEnv {
+                clicolor_force: Some("1".to_owned()),
+                ..turned_off.clone()
+            };
+            assert!(ColorMode::Auto.resolve(mode, &forced_again), "{mode:?}");
+        }
+        let github = ColorEnv {
+            github_actions: Some("true".to_owned()),
+            ..ColorEnv::default()
         };
         assert!(ColorMode::Auto.resolve(ResolvedOutputMode::Ci, &github));
-        assert!(ColorMode::Always.resolve(ResolvedOutputMode::Plain, &EnvSnapshot::default()));
+        assert!(!ColorMode::Auto.resolve(ResolvedOutputMode::Plain, &github));
+        assert!(!ColorMode::Auto.resolve(ResolvedOutputMode::Rich, &github));
+        assert!(ColorMode::Always.resolve(ResolvedOutputMode::Plain, &ColorEnv::default()));
         assert!(!ColorMode::Never.resolve(ResolvedOutputMode::Rich, &tty_snapshot()));
     }
 
-    fn tty_snapshot() -> EnvSnapshot {
-        EnvSnapshot {
+    fn tty_snapshot() -> ColorEnv {
+        ColorEnv {
             stdout_is_tty: true,
             stderr_is_tty: true,
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         }
     }
 
     #[test]
     fn github_annotations_only_in_ci_mode() {
-        let github = EnvSnapshot {
+        let github = ColorEnv {
             ci: Some("true".to_owned()),
             github_actions: Some("true".to_owned()),
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         };
         let options = RunOptions::default();
         assert!(options.resolve_ui(&github).github_actions);

@@ -70,8 +70,7 @@ pub use crate::process::{CommandOutput, CommandSpec, command_exists, find_comman
 pub use crate::scheduler::{TaskActionResult, TaskContext};
 
 use crate::cli::{
-    CleanArgs, ColorMode, EnvSnapshot, OutputMode, ResolvedOutputMode, UserConfig, XtaskCommand, find_config_argument,
-    parse_args,
+    CleanArgs, ColorMode, OutputMode, ResolvedOutputMode, UserConfig, XtaskCommand, find_config_argument, parse_args,
 };
 use crate::preset::ProjectTasks;
 use crate::ui::StylePalette;
@@ -309,7 +308,7 @@ fn run_clean_subcommand(
     current_dir: &Path,
 ) -> Result<ExitCode> {
     let user_config = UserConfig::load()?;
-    let env = EnvSnapshot::from_process();
+    let env = ColorEnv::from_process();
     let output_mode = output_override.or(user_config.output).unwrap_or_default().resolve(&env);
     let color_mode = color_override.or(user_config.color).unwrap_or_default();
     let colors_enabled = color_mode.resolve(output_mode, &env);

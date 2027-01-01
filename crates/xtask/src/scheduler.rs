@@ -838,8 +838,10 @@ mod test_scheduler {
     #[test]
     fn failure_blocks_dependents_and_streams_notes_to_reporter() {
         let dir = std::env::temp_dir().join(format!("cli-tools-xtask-test-failure-prop-{}", std::process::id()));
-        let cfg =
-            crate::ui::UiConfig::from_options(&crate::cli::RunOptions::default(), &crate::cli::EnvSnapshot::default());
+        let cfg = crate::ui::UiConfig::from_options(
+            &crate::cli::RunOptions::default(),
+            &cli_tools_common::ColorEnv::default(),
+        );
         let (reporter, output_buf) = Reporter::line_to_buffer(cfg);
         let ctx = TaskContext {
             repo_root: dir.clone(),

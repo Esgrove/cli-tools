@@ -92,7 +92,7 @@ Note:   Rust coverage: target/llvm-cov/html/index.html
 The output adapts to the terminal.
 `--output auto` uses the interactive progress view on a terminal, a CI log stream when `CI` is set,
 and plain timestamped lines otherwise.
-`--color auto` honors `NO_COLOR`, `CLICOLOR_FORCE`, `GITHUB_ACTIONS`, and `TERM=dumb`.
+`--color auto` honors `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, `GITHUB_ACTIONS`, and `TERM=dumb`.
 In CI mode on GitHub Actions, failures are also emitted as `::error` annotations and grouped log sections.
 The interactive view shows the latest output lines of each running task.
 By default a single running task shows 8 lines, two tasks show 5 lines each, and three show 3 lines each.

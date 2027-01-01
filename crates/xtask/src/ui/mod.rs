@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cli_tools_common::{format_duration_seconds, path_to_slash_string};
+use cli_tools_common::{ColorEnv, format_duration_seconds, path_to_slash_string};
 use console::{Style, Term, truncate_str};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState};
 
@@ -24,7 +24,7 @@ use self::interactive::{
     CleanLineTerm, InteractiveState, build_overall_progress_style, build_task_spinner_style, compute_effective_tail,
 };
 
-use crate::cli::{EnvSnapshot, ResolvedOutputMode, RunOptions};
+use crate::cli::{ResolvedOutputMode, RunOptions};
 use crate::process::{read_log_tail, sanitize_log_line};
 use crate::scheduler::{TaskOutcome, TaskReport};
 
@@ -138,7 +138,7 @@ enum LineTarget {
 impl UiConfig {
     /// Build a [`UiConfig`] from resolved run options and an environment snapshot.
     #[must_use]
-    pub fn from_options(options: &RunOptions, env: &EnvSnapshot) -> Self {
+    pub fn from_options(options: &RunOptions, env: &ColorEnv) -> Self {
         let resolved = options.resolve_ui(env);
         Self {
             mode: resolved.mode,
@@ -866,7 +866,7 @@ mod test_ui_config {
 
     #[test]
     fn ui_config_scales_ring_buffer_capacity_with_tail_lines() {
-        let default_cfg = UiConfig::from_options(&RunOptions::default(), &EnvSnapshot::default());
+        let default_cfg = UiConfig::from_options(&RunOptions::default(), &ColorEnv::default());
         assert_eq!(default_cfg.mode, ResolvedOutputMode::Plain);
         assert!(!default_cfg.colors_enabled);
         assert!(!default_cfg.github_actions);
@@ -877,10 +877,10 @@ mod test_ui_config {
             tail_lines: Some(12),
             ..RunOptions::default()
         };
-        let gha_env = EnvSnapshot {
+        let gha_env = ColorEnv {
             ci: Some("true".to_owned()),
             github_actions: Some("true".to_owned()),
-            ..EnvSnapshot::default()
+            ..ColorEnv::default()
         };
         let tall_cfg = UiConfig::from_options(&tall_opts, &gha_env);
         assert_eq!(tall_cfg.ring_buffer_capacity(), 12);
@@ -979,7 +979,7 @@ mod test_reporter_constructors {
         silent.on_plan(1, 1, "all");
         silent.on_dry_run("cargo-fmt", "cargo fmt --all --check");
 
-        let plain_cfg = UiConfig::from_options(&RunOptions::default(), &EnvSnapshot::default());
+        let plain_cfg = UiConfig::from_options(&RunOptions::default(), &ColorEnv::default());
         let reporter = Reporter::from_config(plain_cfg);
         assert!(!reporter.is_ci_heartbeat_enabled());
     }

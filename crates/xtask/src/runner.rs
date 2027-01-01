@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+use cli_tools_common::ColorEnv;
 use jiff::Timestamp;
 
 use crate::builtin::Builtin;
-use crate::cli::{EnvSnapshot, RunOptions};
+use crate::cli::RunOptions;
 use crate::condition::Condition;
 use crate::config::{CommandStepConfig, EnvProfile, RequiredCommandConfig, TaskConfig, TaskFile};
 use crate::flag_usage::flags_used_by;
@@ -149,7 +150,7 @@ pub fn run(
     builtins: &BTreeMap<String, Arc<dyn Builtin>>,
     variables: BTreeMap<String, Vec<String>>,
 ) -> Result<bool> {
-    let env = EnvSnapshot::from_process();
+    let env = ColorEnv::from_process();
     let ui_config = UiConfig::from_options(options, &env);
     let palette = StylePalette::new(ui_config.colors_enabled);
     note_unused_flags(task_file, options, &palette)?;
