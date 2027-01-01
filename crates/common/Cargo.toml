@@ -42,6 +42,8 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [features]

@@ -1,10 +1,12 @@
-//! Opening paths in the desktop's default application and showing them in the file manager.
+//! Opening paths and URLs in the desktop's default application and showing paths in the file manager.
 //!
 //! The commands are Explorer on Windows, `open` on macOS, and `xdg-open` elsewhere.
+//! On Windows the shell opens a URL itself, without a command.
 //! They start detached from the terminal with no standard streams,
 //! so an interactive terminal view and the test harness stay clean,
 //! and a background thread waits for each one so no finished process is left behind.
 
+use std::ffi::OsStr;
 #[cfg(windows)]
 use std::ffi::OsString;
 use std::io;
@@ -13,12 +15,45 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[cfg(windows)]
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+#[cfg(windows)]
+use crate::utils::null_terminated;
+
+/// Highest value `ShellExecuteW` returns for a failure.
+#[cfg(windows)]
+const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
+
 /// Open `path` with its default application.
 ///
 /// # Errors
 /// Returns an error if the opener command cannot be started.
 pub fn open_path(path: &Path) -> io::Result<()> {
-    spawn_detached(open_command(path))
+    spawn_detached(open_command(path.as_os_str()))
+}
+
+/// Open `url` in the default browser.
+///
+/// # Errors
+/// Returns an error if the opener command cannot be started.
+#[cfg(not(windows))]
+pub fn open_url(url: &str) -> io::Result<()> {
+    spawn_detached(open_command(OsStr::new(url)))
+}
+
+/// Open `url` in the default browser.
+///
+/// The shell takes the URL as it is.
+/// The `start` command of `cmd` would end the URL at "&" and flash a console window in a program without one.
+///
+/// # Errors
+/// Returns an error if the shell finds no program for the URL or cannot start it.
+#[cfg(windows)]
+pub fn open_url(url: &str) -> io::Result<()> {
+    open_url_with(url, shell_open)
 }
 
 /// Show `path` selected in the file manager, or its folder where the file manager cannot select it.
@@ -29,8 +64,8 @@ pub fn reveal_path(path: &Path) -> io::Result<()> {
     spawn_detached(reveal_command(path))
 }
 
-/// The command that opens `path` with its default application.
-fn open_command(path: &Path) -> Command {
+/// The command that opens `target`, a path or a URL, with its default application.
+fn open_command(target: &OsStr) -> Command {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -39,7 +74,7 @@ fn open_command(path: &Path) -> Command {
         "xdg-open"
     };
     let mut command = Command::new(program);
-    command.arg(path);
+    command.arg(target);
     command
 }
 
@@ -86,6 +121,35 @@ fn explorer_select_argument(path: &Path) -> OsString {
     argument
 }
 
+/// Pass `url` to `open`, which returns the result code of the shell, and report a failure code as an error.
+#[cfg(windows)]
+fn open_url_with(url: &str, open: impl FnOnce(&[u16]) -> usize) -> io::Result<()> {
+    let code = open(&null_terminated(url.encode_utf16()));
+    if code <= SHELL_EXECUTE_ERROR_LIMIT {
+        return Err(io::Error::other(format!("ShellExecuteW failed with code {code}")));
+    }
+    Ok(())
+}
+
+/// Open the null-terminated `target` with its default application and return the result code of the shell.
+#[cfg(windows)]
+fn shell_open(target: &[u16]) -> usize {
+    let verb = null_terminated("open".encode_utf16());
+    // SAFETY: Both strings are null-terminated UTF-16 buffers that outlive the call, and the unused ones are null.
+    #[expect(unsafe_code, reason = "opening a URL through the Win32 shell API")]
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as usize
+}
+
 /// Start `command` without standard streams and reap it on a background thread.
 fn spawn_detached(mut command: Command) -> io::Result<()> {
     let mut child = command
@@ -99,7 +163,6 @@ fn spawn_detached(mut command: Command) -> io::Result<()> {
 
 #[cfg(test)]
 mod test_desktop_commands {
-    use std::ffi::OsStr;
     use std::path::PathBuf;
 
     use super::*;
@@ -117,7 +180,7 @@ mod test_desktop_commands {
     #[test]
     fn opening_passes_the_path_as_one_argument() {
         let path = PathBuf::from("folder with spaces").join("movie & more.mp4");
-        let command = open_command(&path);
+        let command = open_command(path.as_os_str());
         assert_eq!(arguments(&command), [path.as_os_str()]);
         let expected = if cfg!(windows) {
             "explorer"
@@ -127,6 +190,33 @@ mod test_desktop_commands {
             "xdg-open"
         };
         assert_eq!(command.get_program(), expected);
+    }
+
+    #[test]
+    fn a_url_with_an_ampersand_is_one_argument() {
+        let url = "http://127.0.0.1:7878/search?query=movie&page=2";
+        assert_eq!(arguments(&open_command(OsStr::new(url))), [OsStr::new(url)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_url_with_an_ampersand_reaches_the_shell_whole() {
+        let url = "http://127.0.0.1:7878/search?query=movie&page=2";
+        let mut target = Vec::new();
+        open_url_with(url, |text| {
+            target = text.to_vec();
+            SHELL_EXECUTE_ERROR_LIMIT + 1
+        })
+        .unwrap();
+        assert_eq!(target.pop(), Some(0));
+        assert_eq!(String::from_utf16(&target).unwrap(), url);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failure_code_of_the_shell_is_an_error() {
+        let error = open_url_with("http://127.0.0.1", |_| SHELL_EXECUTE_ERROR_LIMIT).unwrap_err();
+        assert!(error.to_string().contains("code 32"), "{error}");
     }
 
     #[cfg(windows)]

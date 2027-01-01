@@ -302,7 +302,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `batch_rename.rs` - Planning and renaming a batch of files with chains, swaps, and a rollback
     - `drive.rs` - Network drive detection, free disk space queries, and offline mount checks
     - `physical_drive.rs` - The physical disks or the share behind a path, and their bus and seek penalty
-    - `desktop.rs` - Opening a path with its default application and revealing it in the file manager
+    - `desktop.rs` - Opening a path or a URL with its default application, and revealing a path in the file manager
     - `utils.rs` - Shared path and text helpers (path to display string, relative paths, glob to regex),
       and finding and detaching programs
     - `file_handling.rs` - Same file detection, collision aware and case only renames,

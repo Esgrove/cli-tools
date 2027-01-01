@@ -37,7 +37,7 @@ pub use batch_rename::{
 pub use completion::{CompletionArgs, generate_shell_completion};
 #[cfg(feature = "config")]
 pub use config::{load_user_config_section, load_user_config_section_at, parse_user_config_section};
-pub use desktop::{open_path, reveal_path};
+pub use desktop::{open_path, open_url, reveal_path};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
 pub use drive::{
