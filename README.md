@@ -429,6 +429,13 @@ Without the window, or with `--no-gui`, the transfer runs in the terminal.
 There the first Ctrl+C stops after the files in flight,
 the second stops in the middle of them, and the third quits at once.
 
+A new folder gets the dates and attributes of its source, and a folder that existed keeps its own attributes.
+A move removes every source folder that it leaves empty.
+One that was stopped keeps the folders that it was given until it continues and completes.
+Links to folders, such as junctions, are not copied and fail with a reason,
+but a move on the same drive renames them.
+The computer does not go to sleep by itself during a transfer, except while it is paused.
+
 `filemove drives` lists every drive as `nvme`, `ssd`, or `hdd`,
 and tells whether the type was configured, detected, or is the default for a drive that cannot be detected,
 such as a network share.
@@ -440,6 +447,8 @@ Set the types and limits in the `[filemove]` section of the config file, or in t
 `filemove-gui` shows the queue with a row per transfer: its speed over time, the time left, and the current file.
 Transfers can be paused, stopped, reordered, and tried again, and a row opens into the list of its files.
 The queue is stored, so transfers that were interrupted continue at the next start.
+Stopping or removing one of those instead deletes its partial copies.
+A copy whose source is gone is kept and named in the row.
 See [`crates/filemove-gui`](./crates/filemove-gui) for its keys.
 
 ### Filemove in Explorer

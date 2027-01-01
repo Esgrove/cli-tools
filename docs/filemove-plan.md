@@ -144,6 +144,9 @@ It has no feature gate, since `safe_rename` itself uses it.
 
 - Add `verified_move.rs` with `CopyCheck`, `HashedCopy`, `MoveFileOptions`, and `move_file`.
 - Port `update_hash` and `copy_matches` from `filemove/src/transfer.rs` as the implementation.
+- Keep the long paths: every Windows call gets its path from `null_terminated_path` in `utils.rs`.
+- Publish through `StagedCopy::try_publish`, which leaves the copy in place after an error,
+  so a caller can try again while another program has the file open.
 - Tests: each `CopyCheck` with a good copy, a copy that was corrupted before the comparison,
   a source that changed during the copy and one replaced after it, a stopped copy, each `OverwritePolicy`,
   a target directory, a symbolic link to a file, to a directory, and to nothing,
@@ -165,6 +168,8 @@ It has no feature gate, since `safe_rename` itself uses it.
 - `TransferBackend::stage` and `read_back` stay, because the tests inject faults there.
   `start_file` and `finish_file` use `HashedCopy`, and the private hash helpers go away.
 - `start_file` renames through `rename_file`.
+- `finish_file` keeps retrying the publish with a lock check before each attempt.
+  The tests in `test_publishing_a_copy_in_use` and the ones with long paths have to pass unchanged.
 - `finish_interrupted_file` keeps its own comparison, since it has two files and no copy.
 - Bench: `cargo bench --bench transfer` before and after. A slowdown above the noise blocks the task.
 

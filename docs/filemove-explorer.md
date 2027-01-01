@@ -40,6 +40,7 @@ They show in the classic context menu, not in the short one of Windows 11.
 ## Limits
 
 - The undo list of Explorer does not know what filemove did.
+- A move that was stopped leaves its empty source folders until it is continued.
 - A link to a folder, such as a junction, is not copied. It fails with a reason, and the folder that it points to stays.
   A move on the same drive renames the link.
 - A target that needs administrator rights fails with access denied.
