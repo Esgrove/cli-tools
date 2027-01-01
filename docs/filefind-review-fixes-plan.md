@@ -298,7 +298,7 @@ while journal deletes and renames look in the volume of the drive,
 so deleted files stay indexed and renamed files leave a second row.
 Two reviewers reported this independently, and no test has two volumes at one mount point.
 
-- [ ] **3.1** `filefind-common: read and write the journal bookmark of one volume`
+- [x] **3.1** `filefind-common: read and write the journal bookmark of one volume`
 
   Tests in `database.rs` with two volumes at "E:", one of them with the mount point spelled `E:\`:
 

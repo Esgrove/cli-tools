@@ -60,6 +60,10 @@ enum IndexDelta {
         scope: IndexScope,
     },
     VolumeUsn {
+        volume_id: i64,
+        usn: i64,
+    },
+    DriveUsn {
         drive_letter: char,
         usn: i64,
     },
@@ -235,6 +239,18 @@ impl IndexWriteBatch {
         Ok(outcome)
     }
 
+    /// Update the last USN value of one volume, returning whether the volume exists.
+    ///
+    /// # Errors
+    /// Returns an error if the index cannot be updated.
+    pub fn update_volume_usn(&mut self, volume_id: i64, usn: i64) -> Result<bool> {
+        let updated = self.session.update_volume_usn(volume_id, usn)?;
+        if updated {
+            self.deltas.push(IndexDelta::VolumeUsn { volume_id, usn });
+        }
+        Ok(updated)
+    }
+
     /// Update the last USN value of the volumes mounted at `drive_letter`,
     /// returning whether at least one volume was updated.
     ///
@@ -243,7 +259,7 @@ impl IndexWriteBatch {
     pub fn update_volume_usn_by_drive(&mut self, drive_letter: char, usn: i64) -> Result<bool> {
         let updated = self.session.update_volume_usn_by_drive(drive_letter, usn)?;
         if updated {
-            self.deltas.push(IndexDelta::VolumeUsn { drive_letter, usn });
+            self.deltas.push(IndexDelta::DriveUsn { drive_letter, usn });
         }
         Ok(updated)
     }
@@ -298,7 +314,10 @@ impl IndexDelta {
             } => {
                 index.reconcile_moved_directory_in_scope(old_path, new_path, new_name, scope);
             }
-            Self::VolumeUsn { drive_letter, usn } => {
+            Self::VolumeUsn { volume_id, usn } => {
+                index.update_volume_usn(*volume_id, *usn);
+            }
+            Self::DriveUsn { drive_letter, usn } => {
                 index.update_volume_usn_by_drive(*drive_letter, *usn);
             }
         }

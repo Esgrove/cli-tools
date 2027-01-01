@@ -267,6 +267,17 @@ impl MemoryIndex {
         self.bump_generation();
     }
 
+    /// Update the last USN checkpoint and scan timestamp of one volume, returning whether it is indexed.
+    pub fn update_volume_usn(&mut self, volume_id: i64, usn: i64) -> bool {
+        let Some(volume) = self.volumes.get_mut(&volume_id) else {
+            return false;
+        };
+        volume.last_usn = Some(usn);
+        volume.last_scan_time = Some(SystemTime::now());
+        self.bump_generation();
+        true
+    }
+
     /// Update the last USN checkpoint and scan timestamp for any volume matching `drive_letter`.
     ///
     /// Returns whether at least one matching volume was updated.

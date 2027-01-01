@@ -15,8 +15,8 @@ use redb::{Database as RedbDatabase, ReadableMultimapTable, ReadableTable, Table
 
 use super::schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
-    PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, StoredVolume,
-    VOLUMES_TABLE, bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
+    PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, VOLUMES_TABLE,
+    bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
     unique_stored_path_ignoring_case,
 };
 use super::{
@@ -405,6 +405,30 @@ impl DatabaseWriteSession {
         Ok(to_delete.len())
     }
 
+    /// Update the last USN value and scan time of one volume, returning whether the volume exists.
+    ///
+    /// # Errors
+    /// Returns an error if the volumes table cannot be updated.
+    pub(crate) fn update_volume_usn(&mut self, volume_id: i64, usn: i64) -> Result<bool> {
+        let now = SystemTime::now();
+        {
+            let mut volumes_table = self.transaction.open_table(VOLUMES_TABLE)?;
+            let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
+            let Some(mut stored) = existing else {
+                return Ok(false);
+            };
+            stored.last_usn = Some(usn);
+            stored.last_scan_time = Some(system_time_to_unix_seconds(now));
+            volumes_table.insert(volume_id, stored)?;
+        }
+        if let Some(cached) = self.volumes.iter_mut().find(|volume| volume.id == Some(volume_id)) {
+            cached.last_usn = Some(usn);
+            cached.last_scan_time = Some(now);
+        }
+        self.mutated.set(true);
+        Ok(true)
+    }
+
     /// Update the last USN value and scan time of the volumes mounted at `drive_letter`.
     ///
     /// Returns whether at least one matching volume row was updated.
@@ -414,33 +438,16 @@ impl DatabaseWriteSession {
     pub(crate) fn update_volume_usn_by_drive(&mut self, drive_letter: char, usn: i64) -> Result<bool> {
         let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
         let mount_point_with_slash = format!("{mount_point}\\");
-        let now = SystemTime::now();
-        let now_unix = system_time_to_unix_seconds(now);
-
-        let mut volumes_table = self.transaction.open_table(VOLUMES_TABLE)?;
-        let mut matching: Vec<(i64, StoredVolume)> = Vec::new();
-        for row in volumes_table.iter()? {
-            let (id_guard, volume_guard) = row?;
-            let stored = volume_guard.value();
-            if stored.mount_point == mount_point || stored.mount_point == mount_point_with_slash {
-                matching.push((id_guard.value(), stored));
-            }
+        let matching: Vec<i64> = self
+            .volumes
+            .iter()
+            .filter(|volume| volume.mount_point == mount_point || volume.mount_point == mount_point_with_slash)
+            .filter_map(|volume| volume.id)
+            .collect();
+        for volume_id in &matching {
+            self.update_volume_usn(*volume_id, usn)?;
         }
-        if matching.is_empty() {
-            return Ok(false);
-        }
-        for (volume_id, mut stored) in matching {
-            stored.last_usn = Some(usn);
-            stored.last_scan_time = Some(now_unix);
-            volumes_table.insert(volume_id, stored)?;
-            if let Some(cached) = self.volumes.iter_mut().find(|volume| volume.id == Some(volume_id)) {
-                cached.last_usn = Some(usn);
-                cached.last_scan_time = Some(now);
-            }
-        }
-        drop(volumes_table);
-        self.mutated.set(true);
-        Ok(true)
+        Ok(!matching.is_empty())
     }
 
     /// Delete the entry stored at exact `path`, returning whether a row was removed.

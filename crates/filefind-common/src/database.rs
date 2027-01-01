@@ -7,10 +7,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use cli_tools_common::system_time_to_unix_seconds;
 use cli_tools_db::store;
 use redb::{Database as RedbDatabase, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata};
 use tracing::debug;
@@ -1137,34 +1135,9 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn update_volume_usn(&self, volume_id: i64, usn: i64) -> Result<()> {
-        let write_transaction = self
-            .database
-            .begin_write()
-            .context("Failed to begin volume USN update")?;
-        let updated = {
-            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
-            let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
-            if let Some(mut stored) = existing {
-                stored.last_usn = Some(usn);
-                stored.last_scan_time = Some(system_time_to_unix_seconds(SystemTime::now()));
-                volumes_table.insert(volume_id, stored)?;
-                true
-            } else {
-                false
-            }
-        };
-        let committed_revision = if updated {
-            Some(bump_index_revision_in_write(&write_transaction)?)
-        } else {
-            None
-        };
-        write_transaction
-            .commit()
-            .context("Failed to commit volume USN update")?;
-        if let Some(revision) = committed_revision {
-            record_committed_revision(self.instance_id, revision);
-        }
-        Ok(())
+        let mut session = self.begin_write_session()?;
+        session.update_volume_usn(volume_id, usn)?;
+        session.commit()
     }
 
     /// Update the last USN value for a volume by drive letter.
@@ -1178,6 +1151,19 @@ impl Database {
         let updated = session.update_volume_usn_by_drive(drive_letter, usn)?;
         session.commit()?;
         Ok(updated)
+    }
+
+    /// Get the last USN value of one volume, or `None` when it has no bookmark or does not exist.
+    ///
+    /// Several volumes can share a mount point, for example two disks that take turns on one drive letter,
+    /// so a caller that knows the mounted volume reads its bookmark by id.
+    ///
+    /// # Errors
+    /// Returns an error if the database operation fails.
+    pub fn get_volume_usn(&self, volume_id: i64) -> Result<Option<i64>> {
+        let read_transaction = self.database.begin_read().context("Failed to begin volume USN query")?;
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        Ok(volumes_table.get(volume_id)?.and_then(|guard| guard.value().last_usn))
     }
 
     /// Get the last USN value for a volume by drive letter.
@@ -1674,6 +1660,10 @@ fn delete_volume_files_in_write(write_transaction: &redb::WriteTransaction, volu
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use cli_tools_common::system_time_to_unix_seconds;
+
     use super::*;
 
     /// Helper to create a test volume.
@@ -5767,5 +5757,87 @@ mod test_durable_index_revision {
         assert_eq!(db_one.index_revision().unwrap(), baseline_rev);
 
         drop(db_two);
+    }
+}
+
+#[cfg(test)]
+mod test_volumes_at_one_mount_point {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::memory_index::MemoryIndex;
+
+    /// The bookmark and the scan time of a volume.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Bookmark {
+        usn: Option<i64>,
+        scan_time: Option<SystemTime>,
+    }
+
+    fn ntfs_volume(serial: &str, mount_point: &str, last_usn: i64) -> IndexedVolume {
+        let mut volume = IndexedVolume::new(serial.into(), mount_point.into(), VolumeType::Ntfs);
+        volume.last_usn = Some(last_usn);
+        volume.last_scan_time = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000));
+        volume
+    }
+
+    fn bookmark(volumes: &[IndexedVolume], volume_id: i64) -> Bookmark {
+        let volume = volumes.iter().find(|volume| volume.id == Some(volume_id)).unwrap();
+        Bookmark {
+            usn: volume.last_usn,
+            scan_time: volume.last_scan_time,
+        }
+    }
+
+    #[test]
+    fn each_volume_has_its_own_bookmark() {
+        let database = Database::open_in_memory().unwrap();
+        let first = database.upsert_volume(&ntfs_volume("FIRST", "E:", 100)).unwrap();
+        let second = database.upsert_volume(&ntfs_volume("SECOND", "E:\\", 200)).unwrap();
+
+        assert_eq!(database.get_volume_usn(first).unwrap(), Some(100));
+        assert_eq!(database.get_volume_usn(second).unwrap(), Some(200));
+        assert_eq!(database.get_volume_usn(99).unwrap(), None);
+    }
+
+    #[test]
+    fn bookmark_update_changes_only_its_volume() {
+        for updates_first in [true, false] {
+            let database = Database::open_in_memory().unwrap();
+            let first = database.upsert_volume(&ntfs_volume("FIRST", "E:", 100)).unwrap();
+            let second = database.upsert_volume(&ntfs_volume("SECOND", "E:\\", 200)).unwrap();
+            let (updated, other) = if updates_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let other_before = bookmark(&database.get_all_volumes().unwrap(), other);
+
+            database.update_volume_usn(updated, 300).unwrap();
+
+            let volumes = database.get_all_volumes().unwrap();
+            assert_eq!(bookmark(&volumes, updated).usn, Some(300));
+            assert_ne!(bookmark(&volumes, updated).scan_time, other_before.scan_time);
+            assert_eq!(bookmark(&volumes, other), other_before);
+        }
+    }
+
+    #[test]
+    fn batched_bookmark_update_changes_only_its_volume() {
+        let database = Database::open_in_memory().unwrap();
+        let first = database.upsert_volume(&ntfs_volume("FIRST", "E:", 100)).unwrap();
+        let second = database.upsert_volume(&ntfs_volume("SECOND", "E:\\", 200)).unwrap();
+        let mut memory = MemoryIndex::load_from_database(&database).unwrap();
+        let first_before = bookmark(&database.get_all_volumes().unwrap(), first);
+
+        let mut batch = database.begin_write_batch().unwrap();
+        assert!(batch.update_volume_usn(second, 300).unwrap());
+        assert!(!batch.update_volume_usn(99, 300).unwrap());
+        batch.commit().unwrap().apply_to(&mut memory);
+
+        for volumes in [database.get_all_volumes().unwrap(), memory.get_all_volumes()] {
+            assert_eq!(bookmark(&volumes, second).usn, Some(300));
+            assert_eq!(bookmark(&volumes, first), first_before);
+        }
     }
 }
