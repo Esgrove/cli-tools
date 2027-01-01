@@ -58,7 +58,6 @@ rayon = { workspace = true }
 redb = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
-tempfile = { workspace = true }
 titlecase = { workspace = true }
 toml = { workspace = true }
 unicode-normalization = { workspace = true }
@@ -71,6 +70,7 @@ cli-tools-common = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
 filefind-common = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
+tempfile = { workspace = true }
 
 [[test]]
 name = "trackrename_cli_tests"

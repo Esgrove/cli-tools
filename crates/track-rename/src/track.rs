@@ -30,8 +30,8 @@ pub static DJ_MUSIC_PATH: LazyLock<PathBuf> = LazyLock::new(|| ["Dropbox", "DJ M
 // Other audio file extensions that should trigger a warning message,
 const OTHER_FILE_EXTENSIONS: [&str; 1] = ["wav"];
 
-/// Start of the name of the temporary file that a conversion writes to.
-const CONVERSION_PREFIX: &str = ".track-rename-";
+/// Start of the name of the temporary files that a conversion and a tag write use.
+pub(super) const STAGED_PREFIX: &str = ".track-rename-";
 
 /// Represents one audio file.
 #[derive(Debug, Default, Clone)]
@@ -313,7 +313,7 @@ impl Track {
         }
 
         let parent = output_path.parent().context("Track has no parent directory")?;
-        let staged = StagedFile::create_in(parent, CONVERSION_PREFIX, ".aif")
+        let staged = StagedFile::create_in(parent, STAGED_PREFIX, ".aif")
             .with_context(|| format!("Failed to create a temporary file for {output_path_string}"))?;
 
         // The staged file already exists, so ffmpeg has to be told to overwrite it. Keep all metadata.
@@ -834,7 +834,7 @@ mod test_replace_with_converted {
     /// Stage a converted file with `content` for the MP3 at `Music/song.mp3`, which is created too.
     fn stage(tree: &TempTree, content: &str) -> (Track, StagedFile) {
         let track = Track::new(&tree.file_with("Music/song.mp3", "mp3")).expect("the track should open");
-        let staged = StagedFile::create_in(&tree.join("Music"), CONVERSION_PREFIX, ".aif").expect("staged file");
+        let staged = StagedFile::create_in(&tree.join("Music"), STAGED_PREFIX, ".aif").expect("staged file");
         fs::write(staged.path(), content).expect("the staged file should be written");
         (track, staged)
     }

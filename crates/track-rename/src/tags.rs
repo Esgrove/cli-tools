@@ -11,7 +11,7 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::Context;
-use cli_tools_common::print_yellow;
+use cli_tools_common::{OverwritePolicy, StagedFile, print_yellow};
 use colored::Colorize;
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::AudioFile;
@@ -25,13 +25,12 @@ use lofty::ogg::tag::VorbisComments;
 use lofty::picture::Picture;
 use lofty::prelude::{Accessor, TagExt};
 use lofty::tag::items::Timestamp;
-use tempfile::Builder;
 
 use crate::file_format::FileFormat;
 use crate::id3_frames::{self, FrameOutcome, UnreadableFrame};
 use crate::id3_write;
 use crate::output::{print_diff, print_stacked_diff};
-use crate::track::Track;
+use crate::track::{STAGED_PREFIX, Track};
 use crate::utils::into_nfc;
 
 /// `ID3v2` frames removed when tags are written: lyrics, which DJ software does not use.
@@ -580,18 +579,15 @@ fn non_blank(value: Option<Cow<'_, str>>) -> Option<Cow<'_, str>> {
 }
 
 /// Keep the original audio untouched until the staged write succeeds.
+///
+/// The staged file keeps the extension of the track, which the tag writers use to tell the format.
 fn write_staged(track: &Track, write: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let parent = track.path.parent().context("Track has no parent directory")?;
-    let suffix = format!(".{}", track.extension);
-    let staged_path = Builder::new()
-        .prefix(".track-rename-")
-        .suffix(&suffix)
-        .tempfile_in(parent)?
-        .into_temp_path();
-    std::fs::copy(&track.path, &staged_path)?;
+    let staged = StagedFile::create_in(parent, STAGED_PREFIX, &format!(".{}", track.extension))?;
+    std::fs::copy(&track.path, staged.path())?;
 
-    write(&staged_path)?;
-    staged_path.persist(&track.path).map_err(|error| error.error)?;
+    write(staged.path())?;
+    staged.publish(&track.path, OverwritePolicy::Overwrite)?;
     Ok(())
 }
 
@@ -976,6 +972,13 @@ mod test_parse_tag_data {
 
 #[cfg(test)]
 mod test_read_tags {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use cli_tools_common::test_support::TempTree;
+    use tempfile::Builder;
+
     use super::*;
 
     /// Return the path to a fixture file in the given fixture directory.
@@ -1018,6 +1021,46 @@ mod test_read_tags {
 
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).expect("Failed to read original audio"), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_write_keeps_streams_and_leaves_no_temporary_file() {
+        let tree = TempTree::new();
+        let source = fixture_path("basic_tags", "Basic Tags - Song - 16-44.mp3");
+        let path = tree.file("track.mp3");
+        std::fs::copy(source, &path).expect("Failed to copy fixture");
+        let stream = PathBuf::from(format!("{}:note", path.display()));
+        std::fs::write(&stream, "keep me").expect("Failed to write stream");
+        let track = Track::try_from_path(&path).expect("Failed to create track");
+
+        write_staged(&track, |staged_path| Ok(std::fs::write(staged_path, "new audio")?)).expect("Staged write");
+
+        assert_eq!(
+            std::fs::read_to_string(&stream).expect("Failed to read stream"),
+            "keep me"
+        );
+        assert_eq!(tree.snapshot(), ["track.mp3: new audio"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_write_keeps_permissions_and_leaves_no_temporary_file() {
+        let tree = TempTree::new();
+        let source = fixture_path("basic_tags", "Basic Tags - Song - 16-44.mp3");
+        let path = tree.file("track.mp3");
+        std::fs::copy(source, &path).expect("Failed to copy fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("Failed to set permissions");
+        let track = Track::try_from_path(&path).expect("Failed to create track");
+
+        write_staged(&track, |staged_path| Ok(std::fs::write(staged_path, "new audio")?)).expect("Staged write");
+
+        let mode = std::fs::metadata(&path)
+            .expect("Failed to read metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(tree.snapshot(), ["track.mp3: new audio"]);
     }
 
     #[test]
