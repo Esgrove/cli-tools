@@ -5,7 +5,7 @@ mod test_server;
 
 use std::process::Output;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command};
 use cli_tools_qtorrent::torrent::{Info, Torrent};
 use filefind_common::test_support::IndexFixture;
 use serde_bytes::ByteBuf;
@@ -15,19 +15,13 @@ use tokio::process::Command;
 /// Run the CLI against the test server with no real user configuration, proxy, pending setup state,
 /// or host filefind index.
 async fn run(tree: &TempTree, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_qtorrent"))
+    Command::from(isolated_command(env!("CARGO_BIN_EXE_qtorrent"), &tree.dir("home")))
         .arg(tree.dir("torrents"))
         .args(arguments)
-        .env("HOME", tree.dir("home"))
         .env("USERPROFILE", tree.join("home"))
-        .env("FILEFIND_DB", tree.join("home/filefind.db"))
-        .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))
         .env("QTORRENT_PENDING_STATE", tree.join("home/qtorrent-pending.json"))
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .env("CLI_TOOLS_CONFIG", "")
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME")
         .output()
         .await
         .expect("qtorrent should start and exit")
@@ -128,7 +122,7 @@ async fn archiving_added_torrents_updates_an_existing_filefind_index_with_collis
     tree.file_with("torrents/downloaded/Movie.torrent", "other torrent bytes");
 
     let index = IndexFixture::create(
-        &tree.join("home/filefind.db"),
+        &tree.join("home/filefind.redb"),
         tree.path(),
         &[
             tree.join("torrents/Movie.torrent"),
@@ -182,14 +176,14 @@ async fn dryrun_and_missing_index_do_not_modify_or_create_the_filefind_index() {
     .await;
     let output = run_connected(&tree, port).await;
     assert!(output.status.success(), "{output:?}");
-    assert!(!tree.exists("home/filefind.db"));
+    assert!(!tree.exists("home/filefind.redb"));
 
     // With an existing index, dry-run must leave it untouched.
     let tree_dry = TempTree::new();
     write_torrent(&tree_dry, "Preview");
     tree_dry.dir("torrents/downloaded");
     let index = IndexFixture::create(
-        &tree_dry.join("home/filefind.db"),
+        &tree_dry.join("home/filefind.redb"),
         tree_dry.path(),
         &[tree_dry.join("torrents/Preview.torrent")],
     );
