@@ -3,8 +3,9 @@
 //! The entries in the context menu of Explorer and its shell extension start this program for every operation.
 //! The first process owns the queue and opens the window. Every other one hands its request over and ends.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{fs, io, thread};
 
 use anyhow::{Context as _, Result};
 use clap::Subcommand;
@@ -16,6 +17,12 @@ use cli_tools_filemove::{JobQueue, Operation, QueueClient, QueueHost, TransferJo
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
 #[cfg(windows)]
 use windows::core::{HSTRING, w};
+
+/// Longest time a launch tries to take over the queue of a process that is ending.
+const TAKE_OVER_WAIT: Duration = Duration::from_secs(5);
+
+/// Delay between two attempts to take it over.
+const TAKE_OVER_INTERVAL: Duration = Duration::from_millis(20);
 
 /// A list of files with their target.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
@@ -107,18 +114,28 @@ impl LaunchRequest {
 
     /// Become the owner of the queue at `path`, or hand the request to the process that owns it and return `None`.
     pub fn claim_queue(&self, path: &Path) -> Result<Option<QueueHost>> {
-        QueueHost::bind(path).map(Some).or_else(|error| {
-            // The pipe also exists when its owner does not answer, which the error of the client describes.
-            let client = QueueClient::new(path.to_path_buf());
-            let answered = match (&self.job, &self.window) {
-                (Some(job), _) => client.submit(job.clone())?.map(drop),
-                (None, Some(window)) => client.ask_window(window.clone())?,
-                (None, None) => Some(()),
+        let client = QueueClient::new(path.to_path_buf());
+        let start = Instant::now();
+        loop {
+            let refused = match QueueHost::bind(path) {
+                Ok(host) => return Ok(Some(host)),
+                Err(error) => error,
             };
-            answered.context(error)?;
-            self.finish();
-            Ok(None)
-        })
+            // The pipe also exists when its owner does not answer, which the error of the client describes.
+            match self.hand_over(&client) {
+                Ok(Some(())) => {
+                    self.finish();
+                    return Ok(None);
+                }
+                // The owner ended after it refused the pipe, so this process can have it in a moment.
+                Ok(None) if start.elapsed() < TAKE_OVER_WAIT => {}
+                Ok(None) => return Err(refused),
+                // It ended before it answered. A transfer may be stored by then, and must not be added twice.
+                Err(error) if self.job.is_none() && is_disconnected(&error) && start.elapsed() < TAKE_OVER_WAIT => {}
+                Err(error) => return Err(error),
+            }
+            thread::sleep(TAKE_OVER_INTERVAL);
+        }
     }
 
     /// Carry out the request in the process that owns the queue, and return what its window shows.
@@ -128,6 +145,15 @@ impl LaunchRequest {
         }
         self.finish();
         Ok(self.window)
+    }
+
+    /// Send the request to the process that owns the queue, or return `None` when there is none.
+    fn hand_over(&self, client: &QueueClient) -> Result<Option<()>> {
+        match (&self.job, &self.window) {
+            (Some(job), _) => Ok(client.submit(job.clone())?.map(drop)),
+            (None, Some(window)) => client.ask_window(window.clone()),
+            (None, None) => Ok(Some(())),
+        }
     }
 
     /// Forget the files that were cut, so they are not pasted twice.
@@ -157,6 +183,16 @@ pub fn show_error(error: &anyhow::Error) {
     }
 }
 
+/// Whether the other process closed the connection.
+fn is_disconnected(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        )
+    })
+}
+
 /// Create a job with the settings of the user.
 fn new_job(operation: Operation, sources: Vec<PathBuf>, target: &Path) -> Result<TransferJob> {
     let config = FilemoveConfig::load().context("Failed to read the settings")?;
@@ -165,8 +201,7 @@ fn new_job(operation: Operation, sources: Vec<PathBuf>, target: &Path) -> Result
 
 #[cfg(test)]
 mod test_launch {
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::sync::{Arc, Barrier, mpsc};
 
     use cli_tools_common::test_support::TempTree;
     use cli_tools_filemove::{IndexSync, JobLocks, QueueSetup, SystemBackend};
@@ -191,19 +226,103 @@ mod test_launch {
         }
     }
 
-    #[test]
-    fn a_second_process_hands_its_request_over() {
-        let tree = TempTree::new();
-        let path = queue_path(&tree);
-        let host = select(&["one"]).claim_queue(&path).unwrap().unwrap();
-        let queue = JobQueue::new(QueueSetup {
+    /// A queue without a journal.
+    fn queue() -> JobQueue {
+        JobQueue::new(QueueSetup {
             config: FilemoveConfig::default(),
             backend: Arc::new(SystemBackend::default()),
             locks: JobLocks::new(None),
             journal: None,
             index: IndexSync::new(Duration::ZERO, |_| {}),
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Launch the program for every name at the same time, as Explorer does for the selected files.
+    ///
+    /// Returns the host of the launch that owns the queue, if one does, and its name.
+    /// `start` gets them as soon as they are known, while the other launches wait for an answer.
+    fn launch_at_once(path: &Path, names: &[String], start: impl FnOnce(Option<(QueueHost, String)>)) {
+        let barrier = Barrier::new(names.len());
+        let (sender, hosts) = mpsc::channel();
+        thread::scope(|scope| {
+            for name in names {
+                let (barrier, sender) = (&barrier, sender.clone());
+                scope.spawn(move || {
+                    let request = select(&[name]);
+                    barrier.wait();
+                    if let Some(host) = request.claim_queue(path).expect("no launch is lost") {
+                        sender.send((host, name.clone())).unwrap();
+                    }
+                });
+            }
+            drop(sender);
+            start(hosts.recv().ok());
+            assert!(hosts.recv().is_err(), "only one launch owns the queue");
+        });
+    }
+
+    /// The files of all requests so far, sorted.
+    fn selected(requests: &mpsc::Receiver<WindowRequest>) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = requests
+            .try_iter()
+            .flat_map(|request| match request {
+                WindowRequest::Select(paths) => paths,
+                WindowRequest::Show => Vec::new(),
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn a_hundred_launches_at_once_all_arrive() {
+        let tree = TempTree::new();
+        let path = queue_path(&tree);
+        let names: Vec<String> = (0..100).map(|number| format!("{number:03}.txt")).collect();
+        let absolute = |names: &[String]| -> Vec<PathBuf> {
+            names.iter().map(|name| std::path::absolute(name).unwrap()).collect()
+        };
+        let (sender, requests) = mpsc::channel();
+        let (mut server, mut owner) = (None, String::new());
+
+        // The first process needs a while to open its database, and answers nobody until then.
+        launch_at_once(&path, &names, |host| {
+            let (host, name) = host.expect("one launch owns the queue");
+            owner = name;
+            thread::sleep(Duration::from_secs(3));
+            server = Some(host.serve(queue(), move |request| sender.send(request).unwrap()));
+        });
+        let others: Vec<String> = names.iter().filter(|name| **name != owner).cloned().collect();
+        assert_eq!(selected(&requests), absolute(&others));
+
+        // The window is open now, and the user selects the files again.
+        launch_at_once(&path, &names, |host| assert!(host.is_none()));
+        assert_eq!(selected(&requests), absolute(&names));
+        drop(server);
+    }
+
+    #[test]
+    fn a_launch_while_the_window_closes_takes_over_the_queue() {
+        let tree = TempTree::new();
+        let path = queue_path(&tree);
+        for _ in 0..50 {
+            let host = select(&["one"]).claim_queue(&path).unwrap().unwrap();
+            let server = host.serve(queue(), |_| {});
+            thread::scope(|scope| {
+                let launch = scope.spawn(|| select(&["two"]).claim_queue(&path).map(drop));
+                drop(server);
+                launch.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn a_second_process_hands_its_request_over() {
+        let tree = TempTree::new();
+        let path = queue_path(&tree);
+        let host = select(&["one"]).claim_queue(&path).unwrap().unwrap();
+        let queue = queue();
         let (sender, requests) = mpsc::channel();
         let _server = host.serve(queue.clone(), move |request| sender.send(request).unwrap());
 

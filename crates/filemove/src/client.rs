@@ -13,7 +13,9 @@ use crate::protocol::{QueueRequest, QueueResponse, WindowRequest};
 use crate::queue::{JobCommand, JobStatus};
 
 /// Longest wait for the pipe while other clients use it.
-const CONNECT_WAIT: Duration = Duration::from_secs(2);
+///
+/// Explorer starts one process per selected file, and the first one answers nobody until its database is open.
+const CONNECT_WAIT: Duration = Duration::from_secs(15);
 
 /// Longest wait for an answer. A new job is answered once the queue has stored it.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
