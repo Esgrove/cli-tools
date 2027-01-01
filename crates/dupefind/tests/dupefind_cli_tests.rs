@@ -8,37 +8,21 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command};
 use filefind_common::test_support::IndexFixture;
 
 /// Run the `dupefind` binary with the given arguments and no filefind index.
 fn dupefind(arguments: &[&str]) -> Output {
-    let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dupefind-cli-tests");
-    dupefind_with_environment(
-        arguments,
-        &[
-            ("FILEFIND_DB", missing.join("missing-filefind.redb").into_os_string()),
-            (
-                "FILEFIND_CONFIG",
-                missing.join("missing-filefind.toml").into_os_string(),
-            ),
-        ],
-    )
+    dupefind_with_environment(arguments, &[])
 }
 
 /// Run the `dupefind` binary with the given arguments and extra environment variables.
 fn dupefind_with_environment(arguments: &[&str], environment: &[(&str, OsString)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dupefind"))
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dupefind-cli-tests");
+    isolated_command(env!("CARGO_BIN_EXE_dupefind"), &home)
         .args(arguments)
-        // Keep the scan cache and active locks out of the user database.
-        .env(
-            "CLI_TOOLS_DB",
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join("dupefind-cli-tests/cli-tools.redb"),
-        )
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
         .envs(environment.iter().map(|(key, value)| (*key, value)))
         .output()
         .expect("dupefind should run")
@@ -214,7 +198,7 @@ fn moving_duplicates_moves_their_entries_in_an_existing_filefind_index() {
     let keeper = tree.file_with("shows/Some.Show.1080p.mp4", "keeper");
     let copy = tree.file_with("archive/Some.Show.mp4", "copy");
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[keeper, copy]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &[keeper, copy]);
     let root = tree.path().to_string_lossy().into_owned();
 
     let output = dupefind_with_environment(&[&root, "--recurse", "--move"], &index.environment());
@@ -249,7 +233,7 @@ fn the_index_mode_finds_duplicates_only_among_indexed_files() {
     let first = resolved_root.join("shows").join("Some.Show.mp4");
     let second = resolved_root.join("archive").join("deep").join("Some.Show.mkv");
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), &resolved_root, &[first, second]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), &resolved_root, &[first, second]);
     let root = tree.path().to_string_lossy().into_owned();
 
     let output = dupefind_with_environment(&[&root, "-I", "-r", "-p"], &index.environment());
@@ -266,7 +250,7 @@ fn the_index_mode_drops_files_that_were_deleted_after_indexing() {
     let first = tree.file_with("a/Some.Show.mp4", "one");
     let second = tree.file_with("b/Some.Show.mp4", "two");
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[first, second.clone()]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &[first, second.clone()]);
     std::fs::remove_file(&second).unwrap();
     let root = tree.path().to_string_lossy().into_owned();
 
@@ -285,7 +269,7 @@ fn the_index_mode_walks_a_root_outside_the_index() {
     outside.file_with("a/Some.Show.mp4", "one");
     outside.file_with("b/Some.Show.mkv", "two");
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), indexed.path(), &[indexed_file]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), indexed.path(), &[indexed_file]);
     let root = outside.path().to_string_lossy().into_owned();
 
     let output = dupefind_with_environment(&[&root, "-I", "-r", "-p"], &index.environment());
@@ -305,7 +289,7 @@ fn the_index_mode_walks_a_directory_the_daemon_excludes() {
     tree.file_with("library/Duplicates/Old.Clip.720p.mkv", "four");
     let resolved_root = cli_tools_common::resolve_required_input_path(&tree.join("library")).unwrap();
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), &resolved_root, &[]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), &resolved_root, &[]);
     let excluded = ["skipped", "Duplicates"]
         .map(|name| format!("{:?}", resolved_root.join(name).to_string_lossy()))
         .join(", ");
