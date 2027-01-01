@@ -10,25 +10,8 @@ use filefind_common::{
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ApiError;
-use crate::source::{DaemonStatusSnapshot, DataSourceKind, VolumeOverviewRow};
+use crate::source::{DaemonStatusSnapshot, VolumeOverviewRow};
 use crate::state::AppState;
-
-/// Structured health and capability payload returned by `GET /api/health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebHealthResponse {
-    /// Service marker identifying `filefind-web`.
-    pub service: String,
-    /// Health status string (`"ok"`).
-    pub status: String,
-    /// Active backend data source mode.
-    pub source: DataSourceKind,
-    /// Monotonic index generation currently served.
-    pub generation: u64,
-    /// Whether file move and trash mutations are enabled.
-    pub allow_mutations: bool,
-    /// Canonical database identity string, when known.
-    pub database_id: Option<String>,
-}
 
 /// Askama template for the main web UI shell (`GET /`).
 #[derive(Template)]

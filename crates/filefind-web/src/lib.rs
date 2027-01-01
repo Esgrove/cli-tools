@@ -12,39 +12,33 @@ pub mod source;
 pub mod state;
 
 use std::future::IntoFuture;
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use filefind_common::web_health::format_socket_target;
 use filefind_common::{PathMapping, WebConfig};
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
+pub use filefind_common::web_health::{
+    DataSourceKind, ReuseDecision, ServerProbe, WEB_SERVICE_NAME, WebHealthResponse, check_existing_server,
+    evaluate_server_reuse, format_host_port_url, probe_existing_server,
+};
+
 pub use crate::actions::{FileActionItemResult, FileActionReport, IndexSyncStatus};
 pub use crate::errors::ApiError;
-pub use crate::routes::{WEB_SERVICE_NAME, WebHealthResponse, build_router};
+pub use crate::routes::build_router;
 pub use crate::source::{
-    DaemonControl, DaemonStatusSnapshot, DataSourceKind, InProcessSource, IpcSource, ReconcileOutcome,
-    VolumeOverviewRow, WebDataSource,
+    DaemonControl, DaemonStatusSnapshot, InProcessSource, IpcSource, ReconcileOutcome, VolumeOverviewRow, WebDataSource,
 };
 pub use crate::state::{AppState, CSRF_HEADER_NAME, TrustedAuthority};
 
 /// Maximum time to wait for in-flight HTTP requests to drain after a shutdown signal.
 pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Timeout used when probing whether a `filefind-web` server is already listening.
-const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-/// Maximum number of bytes read from a health probe HTTP response.
-const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
-/// Windows process creation flag that starts a console program without a console window.
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Configuration options for starting the `filefind-web` HTTP server.
 #[derive(Debug, Clone)]
@@ -71,32 +65,6 @@ pub struct RunningWebServer {
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Background Tokio task running `axum::serve`.
     join_handle: Option<JoinHandle<Result<()>>>,
-}
-
-/// Outcome of probing `http://<host>:<port>/api/health`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerProbe {
-    /// No listener accepted a TCP connection on the target address.
-    NotRunning,
-    /// A `filefind-web` dashboard returned structured health metadata.
-    FilefindWeb(WebHealthResponse),
-    /// Another process is bound to the port and is not a compatible `filefind-web` endpoint.
-    OtherListener,
-}
-
-/// Reuse decision for launching or attaching to a `filefind-web` dashboard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReuseDecision {
-    /// No server is bound.
-    /// Start a new `filefind-web` listener.
-    StartNew,
-    /// An already running `filefind-web` server satisfies all policy and identity requirements.
-    ReuseExisting(WebHealthResponse),
-    /// The target port is occupied by an incompatible dashboard or unrelated listener.
-    Incompatible {
-        /// Human-readable reason explaining why reuse was refused.
-        reason: String,
-    },
 }
 
 impl Default for WebServerOptions {
@@ -289,115 +257,6 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()> + Send 
     })
 }
 
-/// Probe `http://<host>:<port>/api/health` and parse structured `filefind-web` capabilities.
-#[must_use]
-pub fn probe_existing_server(host: &str, port: u16) -> ServerProbe {
-    if port == 0 {
-        return ServerProbe::NotRunning;
-    }
-    let connect_host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let Ok(addrs) = (connect_host, port).to_socket_addrs() else {
-        return ServerProbe::NotRunning;
-    };
-
-    let mut connected_stream = None;
-    for addr in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&addr, HEALTH_PROBE_TIMEOUT) {
-            connected_stream = Some(stream);
-            break;
-        }
-    }
-    let Some(mut stream) = connected_stream else {
-        return ServerProbe::NotRunning;
-    };
-
-    let _ = stream.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HEALTH_PROBE_TIMEOUT));
-    let host_header = format_socket_target(host, port);
-    let request = format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return ServerProbe::OtherListener;
-    }
-
-    let mut buffer = [0u8; 2048];
-    let mut received = Vec::new();
-    while received.len() < MAX_HEALTH_RESPONSE_BYTES {
-        match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(bytes_read) => {
-                let remaining = MAX_HEALTH_RESPONSE_BYTES.saturating_sub(received.len());
-                let take = bytes_read.min(remaining);
-                if let Some(chunk) = buffer.get(..take) {
-                    received.extend_from_slice(chunk);
-                }
-            }
-        }
-    }
-
-    parse_health_http_response(&received).map_or(ServerProbe::OtherListener, ServerProbe::FilefindWeb)
-}
-
-/// Evaluate whether an existing listener on `url` can be safely reused for the caller's policy.
-#[must_use]
-pub fn evaluate_server_reuse(
-    probe: ServerProbe,
-    expected_database_id: &str,
-    desired_allow_mutations: bool,
-    daemon_is_live: bool,
-    url: &str,
-) -> ReuseDecision {
-    match probe {
-        ServerProbe::NotRunning => ReuseDecision::StartNew,
-        ServerProbe::OtherListener => ReuseDecision::Incompatible {
-            reason: format!(
-                "Another listener is already bound at {url} and is not a filefind-web dashboard; \
-                 stop it or pass a different --port (or --port 0)"
-            ),
-        },
-        ServerProbe::FilefindWeb(health) => {
-            if health.database_id.as_deref() != Some(expected_database_id) {
-                return ReuseDecision::Incompatible {
-                    reason: format!(
-                        "The filefind-web server at {url} serves a different index database; \
-                         pass a different --port (or --port 0)"
-                    ),
-                };
-            }
-            if !desired_allow_mutations && health.allow_mutations {
-                return ReuseDecision::Incompatible {
-                    reason: format!(
-                        "Refusing to attach a read-only request to the write-enabled filefind-web server at {url}; \
-                         pass a different --port (or --port 0)"
-                    ),
-                };
-            }
-            if desired_allow_mutations && !health.allow_mutations {
-                return ReuseDecision::Incompatible {
-                    reason: format!(
-                        "The filefind-web server at {url} is read-only (mutations disabled); \
-                         pass --read-only to attach or use a different --port (or --port 0)"
-                    ),
-                };
-            }
-            if daemon_is_live && health.source == DataSourceKind::OfflineDatabase {
-                return ReuseDecision::Incompatible {
-                    reason: format!(
-                        "The filefind-web server at {url} is serving an offline database snapshot while filefindd is live; \
-                         stop it or pass a different --port (or --port 0)"
-                    ),
-                };
-            }
-            ReuseDecision::ReuseExisting(health)
-        }
-    }
-}
-
-/// Probe `http://<host>:<port>/api/health` to check whether a `filefind-web` instance is already running.
-#[must_use]
-pub fn check_existing_server(host: &str, port: u16) -> bool {
-    matches!(probe_existing_server(host, port), ServerProbe::FilefindWeb(_))
-}
-
 /// Return whether an error chain contains an `io::ErrorKind::AddrInUse` bind failure.
 #[must_use]
 pub fn is_addr_in_use(error: &anyhow::Error) -> bool {
@@ -406,60 +265,6 @@ pub fn is_addr_in_use(error: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse)
     })
-}
-
-/// Format the clickable HTTP URL for a host/port pair.
-#[must_use]
-pub fn format_host_port_url(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("http://[{host}]:{port}")
-    } else {
-        format!("http://{host}:{port}")
-    }
-}
-
-/// Open `url` in the system's default web browser without inheriting stdio.
-///
-/// # Errors
-/// Returns an error if spawning the OS browser launcher fails.
-pub fn open_in_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to launch browser for {url}"))?;
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Without the flag a caller that has no console, such as the detached daemon, flashes a console window.
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to launch browser for {url}"))?;
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to launch browser for {url}"))?;
-        Ok(())
-    }
 }
 
 /// Serve `router` on `listener` until `shutdown` resolves, cancelling SSE streams and bounding connection drain.
@@ -500,22 +305,6 @@ where
     };
 
     server_result.context("filefind-web HTTP server exited with an error")
-}
-
-/// Parse an HTTP/1.x `200 OK` response body from `GET /api/health` into [`WebHealthResponse`].
-fn parse_health_http_response(raw_response: &[u8]) -> Option<WebHealthResponse> {
-    let text = std::str::from_utf8(raw_response).ok()?;
-    let (headers, body) = text.split_once("\r\n\r\n")?;
-    let status_line = headers.lines().next()?;
-    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
-        return None;
-    }
-    let health: WebHealthResponse = serde_json::from_str(body.trim()).ok()?;
-    if health.service == WEB_SERVICE_NAME && health.status == "ok" {
-        Some(health)
-    } else {
-        None
-    }
 }
 
 /// Validate host binding policy and bind a TCP listener.
@@ -560,17 +349,8 @@ fn format_server_url(addr: SocketAddr) -> String {
     }
 }
 
-/// Format host and port for `TcpListener::bind`.
-fn format_socket_target(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 #[cfg(test)]
-mod test_health_and_bind_helpers {
+mod test_bind_helpers {
     use super::*;
 
     #[test]
@@ -582,55 +362,6 @@ mod test_health_and_bind_helpers {
         let denied = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
             .context("bind failed");
         assert!(!is_addr_in_use(&denied));
-    }
-
-    #[test]
-    fn parse_health_http_response_validates_status_service_and_framing() {
-        let valid_body = serde_json::to_string(&WebHealthResponse {
-            service: WEB_SERVICE_NAME.to_string(),
-            status: "ok".to_string(),
-            source: DataSourceKind::EmbeddedDaemon,
-            generation: 7,
-            allow_mutations: true,
-            database_id: Some("/tmp/test.redb".to_string()),
-        })
-        .unwrap();
-        let valid_v11 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{valid_body}");
-        let parsed_v11 = parse_health_http_response(valid_v11.as_bytes()).expect("valid HTTP/1.1 health");
-        assert_eq!(parsed_v11.generation, 7);
-        assert!(parsed_v11.allow_mutations);
-
-        let valid_v10 = format!("HTTP/1.0 200 OK\r\n\r\n{valid_body}");
-        assert!(parse_health_http_response(valid_v10.as_bytes()).is_some());
-
-        let non_200 = format!("HTTP/1.1 500 Internal Server Error\r\n\r\n{valid_body}");
-        assert!(parse_health_http_response(non_200.as_bytes()).is_none());
-
-        let wrong_service_body = serde_json::to_string(&WebHealthResponse {
-            service: "other-app".to_string(),
-            status: "ok".to_string(),
-            source: DataSourceKind::EmbeddedDaemon,
-            generation: 7,
-            allow_mutations: false,
-            database_id: None,
-        })
-        .unwrap();
-        let wrong_service = format!("HTTP/1.1 200 OK\r\n\r\n{wrong_service_body}");
-        assert!(parse_health_http_response(wrong_service.as_bytes()).is_none());
-
-        let wrong_status_body = serde_json::to_string(&WebHealthResponse {
-            service: WEB_SERVICE_NAME.to_string(),
-            status: "degraded".to_string(),
-            source: DataSourceKind::EmbeddedDaemon,
-            generation: 7,
-            allow_mutations: false,
-            database_id: None,
-        })
-        .unwrap();
-        let wrong_status = format!("HTTP/1.1 200 OK\r\n\r\n{wrong_status_body}");
-        assert!(parse_health_http_response(wrong_status.as_bytes()).is_none());
-
-        assert!(parse_health_http_response(b"not an http response").is_none());
     }
 
     #[test]

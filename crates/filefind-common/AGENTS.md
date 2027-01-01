@@ -50,6 +50,8 @@ The other filefind crates have their own `AGENTS.md`:
 - `types.rs` - File entries, volumes, and file change events
 - `walk.rs` - Parallel directory walker behind the `walk` feature, with a replaceable `DirectoryReader`,
   and `fill_file_sizes`, which reads the sizes of listed entries on its own thread pool
+- `web_health.rs` - The `/api/health` probe of a running web dashboard and the rules for reusing it,
+  behind the `web-health` feature, shared by the CLI, daemon, tray, and `filefind-web`
 
 ## Database
 

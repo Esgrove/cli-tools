@@ -7,12 +7,13 @@ use std::convert::Infallible;
 use axum::Json;
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use filefind_common::web_health::DataSourceKind;
 use futures::stream::{self, Stream};
 use tokio::sync::mpsc;
 
 use super::dto::ActionMessageResponse;
 use crate::errors::ApiError;
-use crate::source::{DaemonAction, DaemonStatusSnapshot, DataSourceKind};
+use crate::source::{DaemonAction, DaemonStatusSnapshot};
 use crate::state::{AppState, CsrfGuard};
 
 /// Comparison signature determining whether a new SSE `status` event should be emitted.

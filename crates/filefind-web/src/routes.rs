@@ -16,6 +16,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cli_tools_web::{THEME_CSS, theme_bootstrap_script};
+use filefind_common::web_health::{WEB_SERVICE_NAME, WebHealthResponse};
 use filefind_common::{
     DirectoryListQuery, WebSortDirection, WebSortField, classify_extension, extract_extension_lower,
 };
@@ -28,7 +29,6 @@ use self::daemon::{
     daemon_events_handler, daemon_pause_handler, daemon_prune_handler, daemon_rescan_handler, daemon_resume_handler,
     daemon_status_handler,
 };
-pub use self::dto::WebHealthResponse;
 use self::dto::{
     ActionMessageResponse, DistributionsMetricsResponse, ExplorerQueryParams, ExplorerResponse,
     FiletypesMetricsResponse, IndexTemplate, MetricsQueryParams, MoveRequest, OverviewResponse, RevealRequest,
@@ -40,8 +40,6 @@ use crate::charts::{render_category_donut_svg, render_histogram_svg, render_top_
 use crate::errors::{ApiError, JsonBody, QueryParams};
 use crate::state::{AppState, CsrfGuard, MutationGuard};
 
-/// Service marker returned by `GET /api/health` to distinguish `filefind-web` from unrelated listeners.
-pub const WEB_SERVICE_NAME: &str = "filefind-web";
 /// Header name used to correlate requests across logs and responses.
 pub static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 /// Per-request timeout applied to standard read and control endpoints (excludes SSE and bulk file mutations).

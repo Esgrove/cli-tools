@@ -26,6 +26,8 @@ pub mod test_support;
 pub mod types;
 #[cfg(feature = "walk")]
 pub mod walk;
+#[cfg(feature = "web-health")]
+pub mod web_health;
 pub mod web_query;
 
 pub use cli_tools_common::is_unc_path;

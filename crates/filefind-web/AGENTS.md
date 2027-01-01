@@ -6,7 +6,7 @@ Local HTTP/SSE dashboard library embedded in `filefindd` and hosted standalone b
 
 - `src/lib.rs` - Public server configuration,
   startup and bounded graceful shutdown handles (`SHUTDOWN_DRAIN_TIMEOUT` and `shutdown_signal`),
-  browser opener, and structured `/api/health` probing and reuse policy enforcement.
+  and the re-exported `/api/health` probing and reuse policy of `filefind_common::web_health`.
 - `src/errors.rs` - Typed `ApiError` responses (`{ "error", "code" }`) with internal error redaction,
   plus `JsonBody<T>` and `QueryParams<T>` extractors mapping Axum rejections to JSON.
 - `src/source.rs` - `WebDataSource` abstraction (`InProcessSource` and `IpcSource`),

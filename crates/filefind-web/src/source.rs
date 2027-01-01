@@ -11,12 +11,13 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, unix_now_seconds};
+use filefind_common::web_health::DataSourceKind;
 use filefind_common::{
     AnalyticsQuery, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery, DirectoryListing, DirectoryRollup,
     IPC_QUERY_TIMEOUT, IndexAnalytics, IndexScope, IndexUpdater, IpcClient, MemoryIndex, VolumeStats, WebSearchFilter,
     WebSearchPage, drain_pending, enqueue, pending_count,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Control hook exposed by `filefindd` when hosting `filefind-web` in-process.
 pub trait DaemonControl: Send + Sync {
@@ -151,18 +152,6 @@ struct CachedAnalyticsEntry {
     rollup: Option<Arc<DirectoryRollup>>,
     /// Computed single-pass index analytics snapshot.
     analytics: Arc<IndexAnalytics>,
-}
-
-/// Backend data source operating mode reported to the frontend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataSourceKind {
-    /// Embedded inside `filefindd`, sharing `Arc<RwLock<MemoryIndex>>` with zero extra RAM.
-    EmbeddedDaemon,
-    /// Standalone web server querying a running `filefindd` over postcard IPC.
-    DaemonIpc,
-    /// Standalone web server reading `filefind.redb` directly while the daemon is stopped.
-    OfflineDatabase,
 }
 
 /// Daemon control actions triggered from the web UI.

@@ -28,12 +28,14 @@ All optional adapters are off by default so index-only consumers avoid extra dep
 - `ipc`: Enables `postcard` serialization and the daemon IPC protocol and client
 - `logging`: Enables `tracing_subscriber::filter::LevelFilter` conversions on `LogLevel`
 - `test-support`: Enables `IndexFixture` for integration tests
+- `web-health`: Enables `web_health` with the health check and the reuse rules of a running web dashboard
 
 ## Crates using `filefind-common`
 
 - [`filefind-cli`](../filefind-cli): Command-line search interface (`features = ["clap", "ipc"]`)
 - [`filefind-daemon`](../filefind-daemon): Background indexing service (`features = ["clap", "ipc", "logging"]`)
-- [`filefind-tray`](../filefind-tray): System tray and macOS menu bar application (`features = ["clap", "ipc", "logging"]`)
+- [`filefind-tray`](../filefind-tray): System tray and macOS menu bar application
+  (`features = ["clap", "ipc", "logging", "web-health"]`)
 - External cli-tools binaries
   (`dirmove`, `dots`, `dupefind`, `flipdate`, `qtorrent`, `rxrename`, `trackrename`, `vconvert`, `vres`):
   Default minimal features

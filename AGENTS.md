@@ -570,6 +570,8 @@ A binary only crate keeps its binary in `src/main.rs`.
   - `types.rs` - File entries, volumes, and file change events
   - `walk.rs` - Parallel directory walker for roots without a readable MFT,
     and the parallel file size reader of MFT scans, behind the `walk` feature
+  - `web_health.rs` - Probing a running web dashboard and deciding whether it can be reused,
+    behind the `web-health` feature
     - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, move matching files,
       and launch the local web dashboard (`filefind web`)
     - `crates/filefind-daemon/` → `filefindd` - Background indexer using NTFS MFT reads, the USN journal,

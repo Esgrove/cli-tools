@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use cli_tools_common::{print_cyan, print_green, print_yellow};
+use cli_tools_common::{open_url, print_cyan, print_green, print_yellow};
 use filefind_common::config::UserConfig;
 use filefind_common::{
     CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IndexScope, IpcClient, database_identity,
 };
 use filefind_web::{
     InProcessSource, IpcSource, ReuseDecision, WebDataSource, WebServerOptions, evaluate_server_reuse,
-    format_host_port_url, open_in_browser, probe_existing_server, run_web_server, shutdown_signal,
+    format_host_port_url, probe_existing_server, run_web_server, shutdown_signal,
 };
 
 /// Environment variable overriding the IPC socket or named pipe path.
@@ -65,13 +65,13 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
             ReuseDecision::ReuseExisting(_) => {
                 print_green!("Filefind web dashboard is already running at {url}");
                 if !args.no_open
-                    && let Err(error) = open_in_browser(&url)
+                    && let Err(error) = open_url(&url)
                 {
                     print_yellow!("Could not open browser automatically: {error}");
                 }
                 return Ok(());
             }
-            ReuseDecision::Incompatible { reason } => bail!("{reason}"),
+            ReuseDecision::Incompatible { reason, advice } => bail!("{reason}; {advice}"),
             ReuseDecision::StartNew => {}
         }
     }
@@ -100,7 +100,7 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
                     print_cyan!("Read-only mode active: file move and trash endpoints are disabled");
                 }
                 print_cyan!("Press Ctrl+C to stop");
-                if !no_open && let Err(error) = open_in_browser(url) {
+                if !no_open && let Err(error) = open_url(url) {
                     print_yellow!("Could not open browser automatically: {error}");
                 }
             },

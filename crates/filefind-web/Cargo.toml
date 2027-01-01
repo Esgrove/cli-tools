@@ -20,7 +20,7 @@ blake3 = { workspace = true }
 cli-tools-common = { workspace = true }
 cli-tools-db = { workspace = true, default-features = false }
 cli-tools-web = { workspace = true }
-filefind-common = { workspace = true, default-features = false, features = ["ipc"] }
+filefind-common = { workspace = true, default-features = false, features = ["ipc", "web-health"] }
 futures = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
