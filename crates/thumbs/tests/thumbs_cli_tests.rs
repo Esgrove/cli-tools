@@ -4,9 +4,9 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use cli_tools_common::test_support::{TempTree, fake_tool};
+use cli_tools_common::test_support::{TempTree, fake_tool, isolated_command};
 
 /// Run the CLI with fake tools and no user configuration.
 fn run(tree: &TempTree, arguments: &[&str]) -> Output {
@@ -37,15 +37,10 @@ case $input in
 esac
 "#,
     );
-    Command::new(env!("CARGO_BIN_EXE_thumbs"))
+    isolated_command(env!("CARGO_BIN_EXE_thumbs"), &tree.dir("home"))
         .arg(tree.dir("videos"))
         .args(arguments)
         .env("PATH", bin)
-        .env("HOME", tree.dir("home"))
-        .env("CLI_TOOLS_DB", tree.join("cli-tools.db"))
-        .env("CLI_TOOLS_CONFIG", "")
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME")
         .output()
         .expect("thumbs should start and exit")
 }
@@ -93,14 +88,9 @@ fn a_missing_ffmpeg_stops_the_run_with_one_error() {
     let tree = TempTree::with_entries(&["videos/good.mp4"]);
     fake_tool(&tree.dir("bin"), "ffprobe", "#!/bin/sh\nexit 0\n");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_thumbs"))
+    let output = isolated_command(env!("CARGO_BIN_EXE_thumbs"), &tree.dir("home"))
         .arg(tree.dir("videos"))
         .env("PATH", tree.dir("bin"))
-        .env("HOME", tree.dir("home"))
-        .env("CLI_TOOLS_DB", tree.join("cli-tools.db"))
-        .env("CLI_TOOLS_CONFIG", "")
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_CONFIG_HOME")
         .output()
         .expect("thumbs should start and exit");
 
