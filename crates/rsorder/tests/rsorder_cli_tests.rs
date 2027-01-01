@@ -88,6 +88,22 @@ mod test_check_mode {
     }
 
     #[test]
+    fn an_excluded_name_above_a_root_outside_the_working_directory_hides_nothing() {
+        let tree = TempTree::new();
+        let working_directory = tree.dir("work");
+        let root = tree.dir("target/project");
+        let file = tree.file_with("target/project/src/lib.rs", MISPLACED);
+        tree.file_with("target/project/target/generated.rs", MISPLACED);
+
+        for path in [&root, &file] {
+            let output = run(&working_directory, &[&path.to_string_lossy()]);
+            let text = stdout(&output);
+            assert_eq!(output.status.code(), Some(1), "{text}{}", stderr(&output));
+            assert!(text.contains("Checked 1 file, found 1 violation in 1 file"), "{text}");
+        }
+    }
+
+    #[test]
     fn walks_nested_directories_and_skips_target_and_hidden_ones() {
         let tree = TempTree::new();
         tree.file_with("crates/tool/src/deep/nested/mod.rs", MISPLACED);

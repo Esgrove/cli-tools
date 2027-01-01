@@ -228,19 +228,19 @@ fn collect_files(config: &Config) -> Result<Vec<PathBuf>> {
     let current_directory = env::current_dir().unwrap_or_default();
     let mut files = Vec::new();
     for root in roots {
+        let base_directory = exclude_base(&root, &current_directory).to_path_buf();
         if root.is_file() {
             if !is_rust_file(&root) {
                 print_yellow!(
                     "Skipping a file that is not Rust: {}",
                     cli_tools_common::path_to_string_relative(&root)
                 );
-            } else if !is_excluded(&root, &current_directory, &config.exclude) {
+            } else if !is_excluded(&root, &base_directory, &config.exclude) {
                 files.push(root);
             }
             continue;
         }
         let excludes = config.exclude.clone();
-        let filter_directory = current_directory.clone();
         let walker = WalkBuilder::new(&root)
             .standard_filters(false)
             .git_ignore(config.use_gitignore)
@@ -251,7 +251,7 @@ fn collect_files(config: &Config) -> Result<Vec<PathBuf>> {
             .filter_entry(move |entry| {
                 entry.depth() == 0
                     || !(cli_tools_common::should_skip_path(entry.path())
-                        || is_excluded(entry.path(), &filter_directory, &excludes))
+                        || is_excluded(entry.path(), &base_directory, &excludes))
             })
             .build();
         files.extend(
@@ -272,12 +272,25 @@ fn is_rust_file(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "rs")
 }
 
-/// Return whether any exclude pattern matches consecutive components of the path.
+/// Return the directory that exclude patterns are matched below for one input path.
 ///
-/// The path is taken relative to the current directory when it is inside it,
+/// This is the current directory for a path inside it,
 /// so a pattern such as "crates/slb/tests/fixtures" matches from the repository root.
-fn is_excluded(path: &Path, current_directory: &Path, patterns: &[String]) -> bool {
-    let relative = path.strip_prefix(current_directory).unwrap_or(path);
+/// For any other path it is the given directory itself, or the directory of a given file,
+/// so the names of the directories above it never exclude anything.
+fn exclude_base<'a>(root: &'a Path, current_directory: &'a Path) -> &'a Path {
+    if root.starts_with(current_directory) {
+        current_directory
+    } else if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
+}
+
+/// Return whether any exclude pattern matches consecutive components of the path below the base directory.
+fn is_excluded(path: &Path, base_directory: &Path, patterns: &[String]) -> bool {
+    let relative = path.strip_prefix(base_directory).unwrap_or(path);
     let components: Vec<&str> = relative
         .components()
         .filter_map(|component| match component {
@@ -325,7 +338,7 @@ mod test_is_excluded {
     }
 
     #[test]
-    fn the_part_above_the_current_directory_is_ignored() {
+    fn the_part_above_the_base_directory_is_ignored() {
         let patterns = vec!["repo".to_string()];
         assert!(!is_excluded(
             Path::new("/repo/src/lib.rs"),
