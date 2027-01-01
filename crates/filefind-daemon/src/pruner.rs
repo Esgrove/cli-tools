@@ -15,6 +15,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use cli_tools_common::mount_root_is_available;
+use filefind_common::scope::is_path_within_root;
 use filefind_common::types::IndexedVolume;
 use filefind_common::{Database, FileSummary, extract_drive_letter_from_str};
 use rayon::prelude::*;
@@ -312,7 +313,7 @@ fn filter_online_volume_entries(
     for entry in &entries {
         if !volumes_with_root_entries.contains(&entry.volume_id)
             && let Some(volume) = volumes.get(&entry.volume_id)
-            && path_is_within_mount(&entry.full_path, &volume.mount_point)
+            && is_path_within_root(&entry.full_path, &volume.mount_point)
         {
             volumes_with_root_entries.insert(entry.volume_id);
         }
@@ -337,28 +338,6 @@ fn filter_online_volume_entries(
         .into_iter()
         .filter(|entry| !offline_volumes.contains(&entry.volume_id))
         .collect())
-}
-
-/// Return whether `path` is `mount_point` or a descendant of it.
-fn path_is_within_mount(path: &str, mount_point: &str) -> bool {
-    if mount_point.is_empty() {
-        return false;
-    }
-    if cfg!(windows) || mount_point.starts_with(r"\\") || extract_drive_letter_from_str(mount_point).is_some() {
-        let normalized_path = path.replace('/', "\\").to_lowercase();
-        let normalized_mount = mount_point.replace('/', "\\").to_lowercase();
-        let trimmed = normalized_mount.trim_end_matches('\\');
-        return normalized_path == trimmed
-            || normalized_path
-                .strip_prefix(trimmed)
-                .is_some_and(|rest| rest.starts_with('\\'));
-    }
-
-    let trimmed = mount_point.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return path.starts_with('/');
-    }
-    path == trimmed || path.strip_prefix(trimmed).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Check entries for a single volume and return paths to delete.
