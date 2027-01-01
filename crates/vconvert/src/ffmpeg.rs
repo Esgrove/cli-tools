@@ -15,7 +15,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cli_tools_media::video_info::FFPROBE_VIDEO_ENTRIES;
+use cli_tools_media::video_info::{FFPROBE_VIDEO_ENTRIES, ffmpeg_input_path};
 
 use crate::options::{
     HardwareEncoder, MOVIE_AUDIO_LANGUAGES, MOVIE_SUBTITLE_LANGUAGES, ResolvedEncoder, TARGET_EXTENSION,
@@ -77,6 +77,14 @@ pub(crate) struct MovieStreamState {
     pub(crate) processing_required: bool,
     /// Whether movie-mode stream mapping retains at least one embedded subtitle track.
     pub(crate) has_retained_subtitles: bool,
+}
+
+/// Output of a successful ffprobe run.
+struct ProbeOutput {
+    /// Requested values as text.
+    stdout: String,
+    /// Warnings about the file, usually empty.
+    stderr: String,
 }
 
 /// Unique language tags of the audio and subtitle streams of one file.
@@ -435,30 +443,19 @@ pub fn cleanup_registered_resources() {
 /// # Errors
 /// Returns an error if ffprobe cannot be run or its output has no usable video stream.
 pub fn probe_video_info(path: &Path) -> Result<VideoInfo> {
-    let input_path = ffmpeg_input_path(path);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let output = run_ffprobe(
+        path,
+        "reading video information",
+        &[
             "-select_streams",
             "V:0",
             "-show_entries",
             FFPROBE_VIDEO_ENTRIES,
             "-output_format",
             "default=nokey=0:noprint_wrappers=1",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        anyhow::bail!("ffprobe failed: {}", stderr.trim());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    VideoInfo::from_ffprobe_output(&stdout, &stderr, path)
+        ],
+    )?;
+    VideoInfo::from_ffprobe_output(&output.stdout, &output.stderr, path)
 }
 
 /// Probe the primary video stream (`V:0`) duration in seconds, never falling back to container duration.
@@ -470,59 +467,35 @@ pub fn probe_video_info(path: &Path) -> Result<VideoInfo> {
 /// # Errors
 /// Returns an error if `ffprobe` fails or no finite positive primary video duration can be established.
 pub(crate) fn probe_video_stream_duration(path: &Path) -> Result<f64> {
-    let input_path = ffmpeg_input_path(path);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let output = run_ffprobe(
+        path,
+        "probing video stream duration",
+        &[
             "-select_streams",
             "V:0",
             "-show_entries",
             "stream=duration:stream_tags=DURATION,DURATION-eng",
             "-output_format",
             "default=nokey=0:noprint_wrappers=1",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe for primary video duration")?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        anyhow::bail!("ffprobe failed while probing video stream duration: {}", stderr.trim());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(duration) = parse_stream_duration_output(&stdout) {
+        ],
+    )?;
+    if let Some(duration) = parse_stream_duration_output(&output.stdout) {
         return Ok(duration);
     }
 
-    let packet_output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let packets = run_ffprobe(
+        path,
+        "probing video packet timing",
+        &[
             "-select_streams",
             "V:0",
             "-show_entries",
             "packet=pts_time,dts_time,duration_time",
             "-output_format",
             "compact=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe for video packet timing")?;
-
-    let packet_stderr = String::from_utf8_lossy(&packet_output.stderr);
-    if !packet_output.status.success() {
-        anyhow::bail!(
-            "ffprobe failed while probing video packet timing: {}",
-            packet_stderr.trim()
-        );
-    }
-
-    let packet_stdout = String::from_utf8_lossy(&packet_output.stdout);
-    parse_packet_timeline_duration(&packet_stdout)
+        ],
+    )?;
+    parse_packet_timeline_duration(&packets.stdout)
         .ok_or_else(|| anyhow::anyhow!("Could not verify primary video stream duration for {}", path.display()))
 }
 
@@ -667,29 +640,19 @@ pub(crate) fn validate_audio_preserved(input: &Path, output: &Path) -> Result<()
 
 /// Probe how many streams of one ffmpeg stream type exist in a file.
 pub(crate) fn probe_stream_count(input: &Path, stream_type: &str) -> Result<usize> {
-    let input_path = ffmpeg_input_path(input);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let output = run_ffprobe(
+        input,
+        &format!("counting {stream_type} streams"),
+        &[
             "-select_streams",
             stream_type,
             "-show_entries",
             "stream=index",
             "-of",
             "csv=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        anyhow::bail!("ffprobe failed while counting {stream_type} streams: {}", stderr.trim());
-    }
-
-    Ok(count_stream_lines(&String::from_utf8_lossy(&output.stdout)))
+        ],
+    )?;
+    Ok(count_stream_lines(&output.stdout))
 }
 
 /// Verify the output contains the expected retained embedded subtitles and every muxed sidecar.
@@ -745,40 +708,43 @@ fn safe_ffmpeg_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Normalize a local file path for passing to `ffprobe` as an input argument.
-#[must_use]
-fn ffmpeg_input_path(path: &Path) -> PathBuf {
-    cli_tools_media::video_info::ffmpeg_input_path(path)
+/// Run ffprobe with `arguments` on a file and return its output.
+///
+/// `task` says what the run is for in the error messages, such as "probing subtitle streams".
+fn run_ffprobe(input: &Path, task: &str, arguments: &[&str]) -> Result<ProbeOutput> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(arguments)
+        .arg("-i")
+        .arg(ffmpeg_input_path(input))
+        .output()
+        .with_context(|| format!("Failed to execute ffprobe for {task}"))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        anyhow::bail!("ffprobe failed while {task}: {}", stderr.trim());
+    }
+    Ok(ProbeOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr,
+    })
 }
 
 /// Probe stream language counts and exact raw spellings for one ffmpeg stream type.
 fn probe_probed_stream_languages(input: &Path, stream_type: &str) -> Result<ProbedStreamLanguages> {
-    let input_path = ffmpeg_input_path(input);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let output = run_ffprobe(
+        input,
+        &format!("probing {stream_type} stream languages"),
+        &[
             "-select_streams",
             stream_type,
             "-show_entries",
             "stream=index:stream_tags=language",
             "-of",
             "csv=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        anyhow::bail!(
-            "ffprobe failed while probing {stream_type} stream languages: {}",
-            stderr.trim()
-        );
-    }
-
-    Ok(parse_probed_stream_languages(&String::from_utf8_lossy(&output.stdout)))
+        ],
+    )?;
+    Ok(parse_probed_stream_languages(&output.stdout))
 }
 
 /// Count each language separately, including multiple tracks with the same tag.
@@ -788,29 +754,19 @@ fn probe_stream_language_counts(input: &Path, stream_type: &str) -> Result<BTree
 
 /// Probe embedded subtitle codecs and language tags in input stream order.
 fn probe_probed_subtitle_streams(input: &Path) -> Result<ProbedSubtitleStreams> {
-    let input_path = ffmpeg_input_path(input);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let output = run_ffprobe(
+        input,
+        "probing subtitle streams",
+        &[
             "-select_streams",
             "s",
             "-show_entries",
             "stream=index,codec_name:stream_tags=language",
             "-of",
             "csv=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        anyhow::bail!("ffprobe failed while probing subtitle streams: {}", stderr.trim());
-    }
-
-    Ok(parse_probed_subtitle_streams(&String::from_utf8_lossy(&output.stdout)))
+        ],
+    )?;
+    Ok(parse_probed_subtitle_streams(&output.stdout))
 }
 
 /// Parse `index,codec_name,language` lines from ffprobe into ordered subtitle streams and grouped languages.
@@ -871,30 +827,17 @@ fn parse_stream_language_counts(stdout: &str) -> BTreeMap<String, usize> {
 
 /// Probe the audio and subtitle stream languages with one ffprobe run.
 fn probe_movie_stream_languages(input: &Path) -> Result<MovieStreamLanguages> {
-    let input_path = ffmpeg_input_path(input);
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let output = run_ffprobe(
+        input,
+        "probing audio and subtitle stream languages",
+        &[
             "-show_entries",
             "stream=index,codec_type:stream_tags=language",
             "-of",
             "csv=p=0",
-            "-i",
-        ])
-        .arg(&input_path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "ffprobe failed while probing audio and subtitle stream languages: {}",
-            stderr.trim()
-        );
-    }
-
-    Ok(parse_movie_stream_languages(&String::from_utf8_lossy(&output.stdout)))
+        ],
+    )?;
+    Ok(parse_movie_stream_languages(&output.stdout))
 }
 
 /// Parse `index,codec_type,language` lines from ffprobe into the audio and subtitle languages.
