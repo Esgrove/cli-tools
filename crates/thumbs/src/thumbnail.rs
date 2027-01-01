@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use cli_tools_common::{OverwritePolicy, StagedFile, print_error, print_yellow};
 use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
-use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
+use cli_tools_media::scan_cache::probe::{ProbeCandidate, ProbedVideo, store_probed_videos};
 use cli_tools_media::scan_cache::{CachedVideoInfo, ScanCache};
 use cli_tools_media::video_info::{VideoInfo, VideoStats, ffmpeg_input_path};
 use colored::Colorize;
@@ -67,16 +67,6 @@ struct ThumbnailJobResult {
     progress_prefix: String,
     /// Outcome or failure error of generating the thumbnail.
     outcome: Result<ThumbnailOutcome>,
-}
-
-/// Freshly probed video metadata waiting to be persisted in the shared scan cache.
-struct ProbedCacheEntry {
-    /// Video file path.
-    path: PathBuf,
-    /// Probed video metadata.
-    info: VideoInfo,
-    /// File fingerprint captured at probe time.
-    fingerprint: FileFingerprint,
 }
 
 /// Parameters for creating a thumbnail.
@@ -186,7 +176,7 @@ impl ThumbnailCreator {
             })
             .collect();
 
-        let newly_probed: Mutex<Vec<ProbedCacheEntry>> = Mutex::new(Vec::new());
+        let newly_probed: Mutex<Vec<ProbedVideo>> = Mutex::new(Vec::new());
         let process_item = |job: ThumbnailJob<'_>| {
             if abort_flag.load(Ordering::SeqCst) {
                 return None;
@@ -219,13 +209,8 @@ impl ThumbnailCreator {
 
         if let Some(ref mut scan_cache) = cache
             && let Ok(probed) = newly_probed.into_inner()
-            && !probed.is_empty()
         {
-            let batch: Vec<(&Path, &VideoInfo, FileFingerprint)> = probed
-                .iter()
-                .map(|entry| (entry.path.as_path(), &entry.info, entry.fingerprint))
-                .collect();
-            let _ = scan_cache.batch_upsert_with_fingerprints(&batch);
+            let _ = store_probed_videos(scan_cache, &probed);
         }
 
         self.report_run_summary(results)
@@ -334,7 +319,7 @@ impl ThumbnailCreator {
         video_path: &Path,
         output_path: &Path,
         cached_entries: &HashMap<String, CachedVideoInfo>,
-        newly_probed: &Mutex<Vec<ProbedCacheEntry>>,
+        newly_probed: &Mutex<Vec<ProbedVideo>>,
         lock_store: Option<&ActiveLockStore>,
         progress_prefix: &str,
     ) -> Result<ThumbnailOutcome> {
@@ -370,22 +355,17 @@ impl ThumbnailCreator {
                 .bold()
         );
 
-        let fingerprint = fingerprint_file(video_path).ok();
-        let video_info = if let (Some(path_str), Some(fingerprint)) = (video_path.to_str(), fingerprint)
-            && let Some(cached) = cached_entries.get(path_str)
-            && cached.is_current(&fingerprint)
-        {
+        let candidate = ProbeCandidate::new(video_path.to_path_buf());
+        let video_info = if let Some(cached) = candidate.find_cached(cached_entries) {
             cached.to_video_info()
         } else {
-            let info = VideoInfo::from_path(video_path)?;
-            if let Some(fingerprint) = fingerprint
-                && let Ok(mut pending) = newly_probed.lock()
-            {
-                pending.push(ProbedCacheEntry {
-                    path: video_path.to_path_buf(),
-                    info: info.clone(),
-                    fingerprint,
-                });
+            let probed = candidate.probe(VideoInfo::from_path);
+            let info = match &probed.result {
+                Ok(info) => info.clone(),
+                Err(error) => anyhow::bail!("{error:#}"),
+            };
+            if let Ok(mut pending) = newly_probed.lock() {
+                pending.push(probed);
             }
             info
         };
