@@ -947,3 +947,850 @@ mod test_into_nfc {
         assert_eq!(into_nfc(String::new()), "");
     }
 }
+
+#[cfg(test)]
+mod resolve_path_tests {
+    use super::*;
+    use std::fs::File;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_input_path_valid() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let resolved = resolve_input_path(Some(path));
+        assert!(resolved.is_ok());
+    }
+
+    #[test]
+    fn resolve_input_path_nonexistent() {
+        let path = Path::new("nonexistent");
+        let resolved = resolve_input_path(Some(path));
+        assert!(resolved.is_err());
+    }
+
+    #[test]
+    fn resolve_input_path_empty() {
+        let path = Path::new("  \n");
+        let resolved = resolve_input_path(Some(path));
+        assert!(resolved.is_ok());
+        assert_eq!(resolved.unwrap(), env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn resolve_input_path_default() {
+        let resolved = resolve_input_path(None);
+        assert!(resolved.is_ok());
+        assert_eq!(resolved.unwrap(), env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn resolve_required_input_path_valid() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let resolved = resolve_required_input_path(path);
+        assert!(resolved.is_ok());
+    }
+
+    #[test]
+    fn resolve_required_input_path_nonexistent() {
+        let path = Path::new("nonexistent");
+        let resolved = resolve_required_input_path(path);
+        assert!(resolved.is_err());
+    }
+
+    #[test]
+    fn resolve_required_input_path_empty() {
+        let path = Path::new("");
+        let resolved = resolve_required_input_path(path);
+        assert!(resolved.is_err());
+        assert!(resolved.unwrap_err().to_string().contains("cannot be empty"));
+    }
+
+    #[test]
+    fn resolve_required_input_path_whitespace() {
+        let path = Path::new("  \n");
+        let resolved = resolve_required_input_path(path);
+        assert!(resolved.is_err());
+        assert!(resolved.unwrap_err().to_string().contains("cannot be empty"));
+    }
+
+    #[test]
+    fn resolve_output_path_with_file() {
+        let input_dir = tempdir().unwrap();
+        let output_dir = tempdir().unwrap();
+        let output_string = output_dir.path().to_str().unwrap().to_string();
+
+        let input_file = input_dir.path().join("input.txt");
+        File::create(&input_file).unwrap();
+
+        let output_path = resolve_output_path(Some(output_string.as_str()), &input_file);
+        assert!(output_path.is_ok());
+        assert_eq!(output_path.unwrap(), dunce::simplified(output_dir.path()));
+    }
+
+    #[test]
+    fn resolve_output_path_default() {
+        let dir = tempdir().unwrap();
+        let output_path = resolve_output_path(None, dir.path());
+        assert!(output_path.is_ok());
+        assert_eq!(output_path.unwrap(), dunce::simplified(dir.path()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod test_resolve_non_utf8_path {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn missing_non_utf8_path_is_an_error_not_the_current_directory() {
+        let path = Path::new(OsStr::from_bytes(b"/nonexistent-cli-tools-test/\xff\xfe"));
+
+        let resolved = resolve_input_path(Some(path));
+
+        assert!(resolved.is_err(), "resolved to {resolved:?}");
+    }
+
+    #[test]
+    fn missing_non_utf8_required_path_reports_missing_path() {
+        let path = Path::new(OsStr::from_bytes(b"/nonexistent-cli-tools-test/\xff\xfe"));
+
+        let error = resolve_required_input_path(path).expect_err("should fail");
+
+        assert!(error.to_string().contains("does not exist"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod system_directory_tests {
+    use super::*;
+    use std::fs::File;
+    use tempfile::tempdir;
+    use walkdir::WalkDir;
+
+    #[test]
+    #[cfg(unix)]
+    fn is_system_directory_path_recycle_bin_unix() {
+        let path = Path::new("/mnt/d/$RECYCLE.BIN");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_system_directory_path_recycle_bin_case_insensitive_unix() {
+        let path = Path::new("/mnt/e/$Recycle.Bin");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_system_directory_path_system_volume_information_unix() {
+        let path = Path::new("/mnt/c/System Volume Information");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_system_directory_path_normal_directory_unix() {
+        let path = Path::new("/home/user/Documents");
+        assert!(!is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_system_directory_path_similar_name_unix() {
+        // Without the $ prefix, this should NOT match $RECYCLE.BIN
+        let path = Path::new("/mnt/c/RECYCLE.BIN");
+        assert!(!is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_system_directory_path_recycle_bin_windows() {
+        let path = Path::new("D:\\$RECYCLE.BIN");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_system_directory_path_recycle_bin_case_insensitive_windows() {
+        let path = Path::new("E:\\$Recycle.Bin");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_system_directory_path_system_volume_information_windows() {
+        let path = Path::new("C:\\System Volume Information");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_system_directory_path_normal_directory_windows() {
+        let path = Path::new("C:\\Users\\Documents");
+        assert!(!is_system_directory_path(path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_system_directory_path_similar_name_windows() {
+        // Without the $ prefix, this should NOT match $RECYCLE.BIN
+        let path = Path::new("C:\\RECYCLE.BIN");
+        assert!(!is_system_directory_path(path));
+    }
+
+    #[test]
+    fn is_system_directory_walkdir() {
+        let dir = tempdir().unwrap();
+        let recycle_bin = dir.path().join("$RECYCLE.BIN");
+        std::fs::create_dir(&recycle_bin).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "$RECYCLE.BIN" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn should_skip_entry_system_dir() {
+        let dir = tempdir().unwrap();
+        let recycle_bin = dir.path().join("$RECYCLE.BIN");
+        std::fs::create_dir(&recycle_bin).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "$RECYCLE.BIN" {
+                assert!(should_skip_entry(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn should_skip_entry_hidden_file() {
+        let dir = tempdir().unwrap();
+        let hidden = dir.path().join(".hidden");
+        File::create(&hidden).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == ".hidden" {
+                assert!(should_skip_entry(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn should_skip_entry_normal_file() {
+        let dir = tempdir().unwrap();
+        let normal = dir.path().join("normal.txt");
+        File::create(&normal).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "normal.txt" {
+                assert!(!should_skip_entry(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn should_skip_entry_keeps_hidden_walk_root() {
+        let dir = tempdir().expect("Failed to create temp dir");
+        let hidden_root = dir.path().join(".hidden_root");
+        let hidden_child = hidden_root.join(".hidden_child");
+        std::fs::create_dir_all(&hidden_child).expect("Failed to create hidden directories");
+        File::create(hidden_root.join("visible.txt")).expect("Failed to create file");
+
+        let visited: Vec<PathBuf> = WalkDir::new(&hidden_root)
+            .into_iter()
+            .filter_entry(|entry| !should_skip_entry(entry))
+            .map(|entry| entry.expect("Failed to read entry").into_path())
+            .collect();
+
+        assert!(visited.contains(&hidden_root));
+        assert!(visited.contains(&hidden_root.join("visible.txt")));
+        assert!(!visited.contains(&hidden_child));
+    }
+
+    #[test]
+    fn is_system_directory_macos_spotlight() {
+        let dir = tempdir().unwrap();
+        let spotlight = dir.path().join(".Spotlight-V100");
+        std::fs::create_dir(&spotlight).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == ".Spotlight-V100" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_macos_trashes() {
+        let dir = tempdir().unwrap();
+        let trashes = dir.path().join(".Trashes");
+        std::fs::create_dir(&trashes).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == ".Trashes" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_linux_lost_found() {
+        let dir = tempdir().unwrap();
+        let lost_found = dir.path().join("lost+found");
+        std::fs::create_dir(&lost_found).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "lost+found" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_serato() {
+        let dir = tempdir().unwrap();
+        let serato = dir.path().join("_Serato_");
+        std::fs::create_dir(&serato).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "_Serato_" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_path_serato() {
+        let path = Path::new("/music/_Serato_");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    fn should_skip_entry_serato() {
+        let dir = tempdir().unwrap();
+        let serato = dir.path().join("_Serato_");
+        std::fs::create_dir(&serato).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "_Serato_" {
+                assert!(should_skip_entry(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_nas_recycle() {
+        let dir = tempdir().unwrap();
+        let recycle = dir.path().join("#recycle");
+        std::fs::create_dir(&recycle).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "#recycle" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_nas_recycle_mixed_case() {
+        let dir = tempdir().unwrap();
+        let recycle = dir.path().join("#Recycle");
+        std::fs::create_dir(&recycle).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "#Recycle" {
+                assert!(is_system_directory(&entry));
+            }
+        }
+    }
+
+    #[test]
+    fn is_system_directory_path_nas_recycle() {
+        let path = Path::new("/volume1/share/#recycle");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    fn is_system_directory_path_nas_recycle_mixed_case() {
+        let path = Path::new("/volume1/share/#Recycle");
+        assert!(is_system_directory_path(path));
+    }
+
+    #[test]
+    fn should_skip_entry_nas_recycle() {
+        let dir = tempdir().unwrap();
+        let recycle = dir.path().join("#recycle");
+        std::fs::create_dir(&recycle).unwrap();
+
+        for entry in WalkDir::new(dir.path()).min_depth(1) {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == "#recycle" {
+                assert!(should_skip_entry(&entry));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_utility_tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    use std::fs::File;
+    use tempfile::tempdir;
+
+    #[test]
+    fn append_extension_to_path_basic() {
+        let path = Path::new("file.txt");
+        let result = append_extension_to_path(path, "bak");
+        assert_eq!(result, PathBuf::from("file.txt.bak"));
+    }
+
+    #[test]
+    fn append_extension_to_path_no_extension() {
+        let path = Path::new("README");
+        let result = append_extension_to_path(path, "md");
+        assert_eq!(result, PathBuf::from("README.md"));
+    }
+
+    #[test]
+    fn append_extension_to_path_with_directory() {
+        let path = Path::new("dir/subdir/file.txt");
+        let result = append_extension_to_path(path, "backup");
+        assert_eq!(result, PathBuf::from("dir/subdir/file.txt.backup"));
+    }
+
+    #[test]
+    fn insert_suffix_before_extension_basic() {
+        let path = Path::new("video.mp4");
+        let result = insert_suffix_before_extension(path, ".x265");
+        assert_eq!(result, PathBuf::from("video.x265.mp4"));
+    }
+
+    #[test]
+    fn insert_suffix_before_extension_no_extension() {
+        let path = Path::new("README");
+        let result = insert_suffix_before_extension(path, ".backup");
+        assert_eq!(result, PathBuf::from("README.backup"));
+    }
+
+    #[test]
+    fn insert_suffix_before_extension_with_directory() {
+        let path = Path::new("subdir/video.mp4");
+        let result = insert_suffix_before_extension(path, ".converted");
+        assert_eq!(result, PathBuf::from("subdir/video.converted.mp4"));
+    }
+
+    #[test]
+    fn insert_suffix_before_extension_multiple_dots() {
+        let path = Path::new("video.1080p.mp4");
+        let result = insert_suffix_before_extension(path, ".x265");
+        assert_eq!(result, PathBuf::from("video.1080p.x265.mp4"));
+    }
+
+    #[test]
+    fn get_unique_path_no_conflict() {
+        let dir = tempdir().unwrap();
+        let result = get_unique_path(dir.path(), "test.txt", "test", "txt");
+        assert_eq!(result, dir.path().join("test.txt"));
+    }
+
+    #[test]
+    fn get_unique_path_with_conflict() {
+        let dir = tempdir().unwrap();
+        File::create(dir.path().join("test.txt")).unwrap();
+
+        let result = get_unique_path(dir.path(), "test.txt", "test", "txt");
+        assert_eq!(result, dir.path().join("test.1.txt"));
+    }
+
+    #[test]
+    fn get_unique_path_multiple_conflicts() {
+        let dir = tempdir().unwrap();
+        File::create(dir.path().join("test.txt")).unwrap();
+        File::create(dir.path().join("test.1.txt")).unwrap();
+        File::create(dir.path().join("test.2.txt")).unwrap();
+
+        let result = get_unique_path(dir.path(), "test.txt", "test", "txt");
+        assert_eq!(result, dir.path().join("test.3.txt"));
+    }
+
+    #[test]
+    fn get_unique_path_no_extension() {
+        let dir = tempdir().unwrap();
+        File::create(dir.path().join("README")).unwrap();
+
+        let result = get_unique_path(dir.path(), "README", "README", "");
+        assert_eq!(result, dir.path().join("README.1"));
+    }
+
+    #[test]
+    fn get_normalized_file_name_and_extension_basic() {
+        let path = Path::new("test/file.txt");
+        let (stem, ext) = get_normalized_file_name_and_extension(path).unwrap();
+        assert_eq!(stem, "file");
+        assert_eq!(ext, "txt");
+    }
+
+    #[test]
+    fn text_with_spaces_after_a_dot_is_not_an_extension() {
+        for (name, stem, extension) in [
+            ("Dr. Strangelove 1964", "Dr. Strangelove 1964", ""),
+            ("Vol. 2 notes", "Vol. 2 notes", ""),
+            ("Dr. Strangelove 1964.mkv", "Dr. Strangelove 1964", "mkv"),
+            ("archive.tar.gz", "archive.tar", "gz"),
+            (".gitignore", ".gitignore", ""),
+            ("name.", "name", ""),
+        ] {
+            let parts = split_file_name(Path::new(name)).unwrap();
+            assert_eq!(parts.stem, OsStr::new(stem));
+            assert_eq!(parts.extension.unwrap_or_default(), OsStr::new(extension));
+            assert_eq!(
+                get_normalized_file_name_and_extension(Path::new(name)).unwrap(),
+                (stem.to_string(), extension.to_string())
+            );
+        }
+        assert!(split_file_name(Path::new("..")).is_none());
+    }
+
+    #[test]
+    fn get_normalized_file_name_and_extension_no_extension() {
+        let path = Path::new("README");
+        let (stem, ext) = get_normalized_file_name_and_extension(path).unwrap();
+        assert_eq!(stem, "README");
+        assert_eq!(ext, "");
+    }
+
+    #[test]
+    fn get_normalized_dir_name_basic() {
+        let path = Path::new("parent/subdir");
+        let name = get_normalized_dir_name(path).unwrap();
+        assert_eq!(name, "subdir");
+    }
+}
+
+#[cfg(test)]
+mod directory_utility_tests {
+    use super::*;
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    #[test]
+    fn is_directory_empty_true() {
+        let dir = tempdir().unwrap();
+        assert!(is_directory_empty(dir.path()));
+    }
+
+    #[test]
+    fn is_directory_empty_with_file() {
+        let dir = tempdir().unwrap();
+        File::create(dir.path().join("file.txt")).unwrap();
+        assert!(!is_directory_empty(dir.path()));
+    }
+
+    #[test]
+    fn is_directory_empty_with_subdir() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        assert!(!is_directory_empty(dir.path()));
+    }
+
+    #[test]
+    fn is_directory_empty_false_for_missing_path_and_regular_file() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let file_path = dir.path().join("file.txt");
+        File::create(&file_path).unwrap();
+
+        assert!(!is_directory_empty(&missing));
+        assert!(!is_directory_empty(&file_path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_directory_empty_false_for_unreadable_non_empty_directory() {
+        let dir = tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        File::create(locked.join("secret.txt")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let empty = is_directory_empty(&locked);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!empty);
+    }
+}
+
+#[cfg(test)]
+mod hidden_file_tests {
+    use super::*;
+    use std::fs::File;
+    use tempfile::tempdir;
+    use walkdir::WalkDir;
+
+    #[test]
+    fn is_hidden_file() {
+        let dir = tempdir().unwrap();
+        let hidden_file_path = dir.path().join(".hidden");
+        File::create(hidden_file_path).unwrap();
+
+        let entry = WalkDir::new(dir.path())
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().eq(".hidden"))
+            .unwrap();
+
+        assert!(is_hidden(&entry));
+    }
+
+    #[test]
+    fn is_not_hidden_file() {
+        let dir = tempdir().unwrap();
+        let normal_file_path = dir.path().join("visible");
+        File::create(normal_file_path).unwrap();
+
+        let entry = WalkDir::new(dir.path())
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().eq("visible"))
+            .unwrap();
+
+        assert!(!is_hidden(&entry));
+    }
+
+    #[test]
+    fn is_hidden_directory() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".hidden_dir")).unwrap();
+
+        let entry = WalkDir::new(dir.path())
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().eq(".hidden_dir"))
+            .unwrap();
+
+        assert!(is_hidden(&entry));
+    }
+}
+
+#[cfg(test)]
+mod trash_or_delete_tests {
+    use super::*;
+    use std::fs::File;
+    use tempfile::tempdir;
+
+    #[test]
+    fn deletes_local_file() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("test_file.txt");
+        File::create(&file_path).unwrap();
+
+        assert!(file_path.exists());
+        let mut trashed = Vec::new();
+        trash_or_delete_with(&file_path, |path| {
+            trashed.push(path.to_path_buf());
+            std::fs::remove_file(path)
+        })
+        .unwrap();
+        assert_eq!(trashed.as_slice(), std::slice::from_ref(&file_path));
+        assert!(!file_path.exists());
+        let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "trashing a file must not leave extra files in the parent directory: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn deletes_local_directory_without_parent_side_effects() {
+        let dir = tempdir().unwrap();
+        let subdir = dir.path().join(".unwanted");
+        std::fs::create_dir(&subdir).unwrap();
+        File::create(subdir.join("junk.txt")).unwrap();
+
+        let mut trashed = Vec::new();
+        trash_or_delete_with(&subdir, |path| {
+            trashed.push(path.to_path_buf());
+            std::fs::remove_dir_all(path)
+        })
+        .unwrap();
+        assert_eq!(trashed.as_slice(), std::slice::from_ref(&subdir));
+        assert!(!subdir.exists());
+        let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "trashing a directory must not leave extra files in the parent directory: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn returns_error_for_nonexistent_file() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("nonexistent.txt");
+
+        let result = trash_or_delete(&file_path);
+        assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod additional_path_utility_tests {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn get_unique_path_returns_original_when_no_conflict() {
+        let dir = tempdir().unwrap();
+        let result = get_unique_path(dir.path(), "newfile.txt", "newfile", "txt");
+        assert_eq!(result, dir.path().join("newfile.txt"));
+    }
+
+    #[test]
+    fn get_unique_path_increments_counter() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), "content").unwrap();
+
+        let result = get_unique_path(dir.path(), "file.txt", "file", "txt");
+        assert_eq!(result, dir.path().join("file.1.txt"));
+    }
+
+    #[test]
+    fn get_unique_path_increments_multiple_times() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), "content").unwrap();
+        std::fs::write(dir.path().join("file.1.txt"), "content").unwrap();
+        std::fs::write(dir.path().join("file.2.txt"), "content").unwrap();
+
+        let result = get_unique_path(dir.path(), "file.txt", "file", "txt");
+        assert_eq!(result, dir.path().join("file.3.txt"));
+    }
+
+    #[test]
+    fn get_unique_path_does_not_collide_with_dangling_symlink() {
+        let dir = tempdir().unwrap();
+        let dangling = dir.path().join("report.pdf");
+        if !crate::test_support::create_symlink(&dir.path().join("missing.pdf"), &dangling) {
+            return;
+        }
+
+        let result = get_unique_path(dir.path(), "report.pdf", "report", "pdf");
+        assert_eq!(result, dir.path().join("report.1.pdf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn insert_suffix_before_extension_preserves_non_utf8_bytes() {
+        let path = Path::new(OsStr::from_bytes(b"dir/movie\xff.mp4"));
+        let result = insert_suffix_before_extension(path, ".x265");
+        assert_eq!(result.as_os_str().as_bytes(), b"dir/movie\xff.x265.mp4");
+    }
+
+    #[test]
+    fn get_unique_path_handles_no_extension() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "content").unwrap();
+
+        let result = get_unique_path(dir.path(), "file", "file", "");
+        assert_eq!(result, dir.path().join("file.1"));
+    }
+
+    #[test]
+    fn append_extension_preserves_directory() {
+        let path = Path::new("/dir/subdir/file.txt");
+        let result = append_extension_to_path(path, "bak");
+        assert_eq!(result, PathBuf::from("/dir/subdir/file.txt.bak"));
+    }
+
+    #[test]
+    fn insert_suffix_preserves_directory() {
+        let path = Path::new("/dir/subdir/file.txt");
+        let result = insert_suffix_before_extension(path, ".backup");
+        assert_eq!(result, PathBuf::from("/dir/subdir/file.backup.txt"));
+    }
+}
+
+#[cfg(test)]
+mod test_path_helper_edge_cases {
+    use std::fs::File;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn resolve_output_path_defaults_to_input_file_parent() -> anyhow::Result<()> {
+        let temp_directory = tempfile::TempDir::new()?;
+        let input_file = temp_directory.path().join("input.txt");
+        std::fs::write(&input_file, b"input")?;
+
+        let output = resolve_output_path(None, &input_file)?;
+        let whitespace_output = resolve_output_path(Some("  \n"), &input_file)?;
+
+        assert_eq!(output, dunce::simplified(temp_directory.path()));
+        assert_eq!(whitespace_output, output);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_input_path_preserves_existing_path_with_surrounding_spaces() {
+        let dir = tempdir().unwrap();
+        let spaced = dir.path().join(" padded.txt ");
+        File::create(&spaced).unwrap();
+
+        let resolved = resolve_input_path(Some(&spaced)).expect("existing spaced file should resolve");
+        assert_eq!(resolved, dunce::canonicalize(&spaced).unwrap());
+    }
+
+    #[test]
+    fn is_hidden_path_and_should_skip_path_check_hidden_and_system_entries() {
+        assert!(is_hidden_path(Path::new("/data/.git")));
+        assert!(is_hidden_path(Path::new(".hidden")));
+        assert!(!is_hidden_path(Path::new("/data/visible.txt")));
+        assert!(!is_hidden_path(Path::new(".")));
+        assert!(!is_hidden_path(Path::new("..")));
+
+        assert!(should_skip_path(Path::new("/data/.hidden")));
+        assert!(should_skip_path(Path::new("/data/#recycle")));
+        assert!(!should_skip_path(Path::new("/data/normal")));
+    }
+
+    #[test]
+    fn resolve_input_path_str_helpers_resolve_existing_paths() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, "x").unwrap();
+        let path_str = file.to_string_lossy().into_owned();
+
+        let resolved = resolve_input_path_str(Some(&path_str)).unwrap();
+        let required = resolve_required_input_path_str(&path_str).unwrap();
+        let canonical = dunce::canonicalize(&file).unwrap();
+        assert_eq!(resolved, canonical);
+        assert_eq!(required, canonical);
+    }
+}

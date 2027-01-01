@@ -2668,3 +2668,49 @@ mod test_rename_without_replacing {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }
+
+#[cfg(test)]
+mod test_paths_refer_to_same_file {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn paths_refer_to_same_file_for_same_path() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        std::fs::write(&path, "content").unwrap();
+
+        assert!(paths_refer_to_same_file(&path, &path));
+    }
+
+    #[test]
+    fn paths_refer_to_same_file_for_equivalent_paths() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        std::fs::write(&path, "content").unwrap();
+        let equivalent = dir.path().join(".").join("test.txt");
+
+        assert!(paths_refer_to_same_file(&path, &equivalent));
+    }
+
+    #[test]
+    fn paths_refer_to_same_file_returns_false_for_different_paths() {
+        let dir = tempdir().unwrap();
+        let left = dir.path().join("left.txt");
+        let right = dir.path().join("right.txt");
+        std::fs::write(&left, "left").unwrap();
+        std::fs::write(&right, "right").unwrap();
+
+        assert!(!paths_refer_to_same_file(&left, &right));
+    }
+
+    #[test]
+    fn missing_paths_do_not_refer_to_same_file() {
+        let temp_directory = tempfile::TempDir::new().expect("should create temp directory");
+        let missing_left = temp_directory.path().join("missing-left");
+        let missing_right = temp_directory.path().join("missing-right");
+
+        assert!(!paths_refer_to_same_file(&missing_left, &missing_right));
+    }
+}

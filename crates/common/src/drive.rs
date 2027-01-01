@@ -676,3 +676,27 @@ mod test_offline_mounts {
         assert!(is_definitively_missing(&missing));
     }
 }
+
+#[cfg(test)]
+mod test_available_disk_space {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn available_disk_space_returns_positive_bytes_on_unix_and_windows() {
+        let dir = tempdir().unwrap();
+        let space = available_disk_space(dir.path());
+        assert!(
+            space.is_some_and(|bytes| bytes > 0),
+            "expected disk space, got {space:?}"
+        );
+
+        let nested_missing = dir.path().join("missing_parent").join("file.mp4");
+        let nested_space = available_disk_space(&nested_missing);
+        assert!(
+            nested_space.is_some_and(|bytes| bytes > 0),
+            "expected disk space via existing ancestor, got {nested_space:?}"
+        );
+    }
+}
