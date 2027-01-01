@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command};
 use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::{
@@ -89,17 +89,12 @@ impl Sandbox {
 
     /// Build a command that knows nothing of the user.
     fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_filemove"));
+        let mut command = isolated_command(env!("CARGO_BIN_EXE_filemove"), &self.tree.join("home"));
         command
             .args(arguments)
             .current_dir(self.path(""))
-            .env("CLI_TOOLS_CONFIG", "")
-            .env("CLI_TOOLS_DB", self.database())
-            .env("FILEFIND_DB", self.tree.join("home/filefind.redb"))
-            .env("FILEFIND_CONFIG", self.tree.join("home/filefind.toml"))
             .env("FILEMOVE_IPC_PATH", self.queue_path())
-            .env("FILEMOVE_GUI", "")
-            .env("NO_COLOR", "1");
+            .env("FILEMOVE_GUI", "");
         command
     }
 
