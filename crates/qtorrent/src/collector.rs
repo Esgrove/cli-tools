@@ -5,9 +5,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::slice;
 
 use anyhow::{Context, Result};
-use regex::Regex;
+use cli_tools_common::NameFilter;
 use walkdir::WalkDir;
 
 /// Finds the torrent files to process from the input paths.
@@ -17,10 +18,8 @@ pub struct TorrentPathCollector {
     pub input_paths: Vec<PathBuf>,
     /// Recurse into subdirectories when searching for torrent files.
     pub recurse: bool,
-    /// Torrent file name patterns to include, any match selects the file.
-    include_patterns: Vec<Regex>,
-    /// Torrent file name patterns to exclude.
-    exclude_patterns: Vec<Regex>,
+    /// Torrent file name patterns to include and exclude.
+    name_filter: NameFilter,
     /// The first malformed filter, if any.
     invalid_pattern: Option<String>,
 }
@@ -30,24 +29,25 @@ impl TorrentPathCollector {
     ///
     /// The globs match case-insensitively,
     /// and a pattern without glob characters matches as a substring.
+    /// Blank patterns are ignored.
     /// Malformed filters are reported by `collect`.
     #[must_use]
     pub fn new(input_paths: Vec<PathBuf>, recurse: bool, include: &[String], exclude: &[String]) -> Self {
-        let mut collector = Self {
+        let (name_filter, invalid_pattern) = match NameFilter::new(include, exclude) {
+            Ok(name_filter) => (name_filter, None),
+            Err(error) => {
+                let invalid_pattern = find_invalid_pattern(include, "include")
+                    .or_else(|| find_invalid_pattern(exclude, "exclude"))
+                    .unwrap_or_else(|| error.to_string());
+                (NameFilter::default(), Some(invalid_pattern))
+            }
+        };
+        Self {
             input_paths,
             recurse,
-            ..Self::default()
-        };
-        match compile_name_patterns(include, "include")
-            .and_then(|include| compile_name_patterns(exclude, "exclude").map(|exclude| (include, exclude)))
-        {
-            Ok((include, exclude)) => {
-                collector.include_patterns = include;
-                collector.exclude_patterns = exclude;
-            }
-            Err(error) => collector.invalid_pattern = Some(error),
+            name_filter,
+            invalid_pattern,
         }
-        collector
     }
 
     /// Collect torrent file paths from the input paths.
@@ -91,16 +91,7 @@ impl TorrentPathCollector {
     /// Check whether the file name passes the include and exclude patterns.
     #[must_use]
     pub fn matches_name_filters(&self, path: &Path) -> bool {
-        if self.invalid_pattern.is_some() {
-            return false;
-        }
-
-        let file_name = path
-            .file_name()
-            .map_or_default(|name| name.to_string_lossy().to_lowercase());
-        let included = self.include_patterns.is_empty()
-            || self.include_patterns.iter().any(|pattern| pattern.is_match(&file_name));
-        included && !self.exclude_patterns.iter().any(|pattern| pattern.is_match(&file_name))
+        self.invalid_pattern.is_none() && self.name_filter.matches_path(path)
     }
 }
 
@@ -153,21 +144,12 @@ fn is_torrent_file(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
 }
 
-/// Compile case-insensitive file name globs.
-/// A pattern without glob characters matches as a substring.
-fn compile_name_patterns(patterns: &[String], kind: &str) -> Result<Vec<Regex>, String> {
+/// Describe the first malformed glob in `patterns`, where `kind` names the filter it belongs to.
+fn find_invalid_pattern(patterns: &[String], kind: &str) -> Option<String> {
     patterns
         .iter()
-        .map(|pattern| {
-            let lowercase = pattern.to_lowercase();
-            let glob = if lowercase.contains(['*', '?', '[', '{']) {
-                lowercase
-            } else {
-                format!("*{lowercase}*")
-            };
-            cli_tools_common::glob_to_regex(&glob).ok_or_else(|| format!("Invalid {kind} glob: {pattern:?}"))
-        })
-        .collect()
+        .find(|pattern| NameFilter::new(slice::from_ref(pattern), &[]).is_err())
+        .map(|pattern| format!("Invalid {kind} glob: {pattern:?}"))
 }
 
 #[cfg(test)]
@@ -189,6 +171,26 @@ mod test_torrent_path_collector {
         assert!(collector.matches_name_filters(Path::new("The.Movie.2024.torrent")));
         assert!(!collector.matches_name_filters(Path::new("Other.torrent")));
         assert!(!collector.matches_name_filters(Path::new("Show.Sample.torrent")));
+    }
+
+    #[test]
+    fn blank_filters_are_ignored() {
+        for blank in ["", "  "] {
+            let filters = [blank.to_string()];
+            let excluding = TorrentPathCollector::new(Vec::new(), false, &[], &filters);
+            assert!(excluding.matches_name_filters(Path::new("Show.torrent")), "{blank:?}");
+
+            let including = TorrentPathCollector::new(Vec::new(), false, &[blank.to_string(), "show".to_string()], &[]);
+            assert!(including.matches_name_filters(Path::new("Show.torrent")), "{blank:?}");
+            assert!(!including.matches_name_filters(Path::new("Movie.torrent")), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_exclude_is_reported_with_its_kind_and_pattern() {
+        let invalid = TorrentPathCollector::new(Vec::new(), false, &[], &["ok".to_owned(), "[abc".to_owned()]);
+        let error = invalid.collect().expect_err("an invalid exclude must be reported");
+        assert_eq!(error.to_string(), "Invalid exclude glob: \"[abc\"");
     }
 
     #[test]

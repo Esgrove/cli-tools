@@ -202,14 +202,11 @@ impl Config {
 
         let offline = args.offline || user_config.offline;
 
-        let skip_extensions: Vec<String> = if args.skip_extensions.is_empty() {
+        let skip_extensions = cli_tools_common::normalize_extensions(if args.skip_extensions.is_empty() {
             user_config.skip_extensions
         } else {
             args.skip_extensions
-        }
-        .into_iter()
-        .map(|extension| extension.to_lowercase().trim_start_matches('.').to_string())
-        .collect();
+        });
 
         let skip_directories: Vec<String> = if args.skip_directories.is_empty() {
             user_config.skip_directories
@@ -552,6 +549,19 @@ min_image_size_kb = 500
             .filter(|f| config.file_filter.should_exclude(f).is_some())
             .count();
         assert_eq!(excluded_count, 3);
+    }
+
+    #[test]
+    fn skip_extensions_ignore_surrounding_spaces_leading_dots_and_blanks() {
+        let config = make_config_with_filters(&[" .nfo ", "TXT", "", "txt"], None, true, None, Some(0));
+
+        assert_eq!(config.file_filter.skip_extensions, ["nfo", "txt"]);
+        assert!(
+            config
+                .file_filter
+                .should_exclude(&make_image_file_info("movie/info.nfo", 512))
+                .is_some()
+        );
     }
 
     #[test]
