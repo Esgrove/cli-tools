@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, assert_success, stderr, stdout};
 
 /// Fixture directory relative to the crate directory.
 const FIXTURES: &str = "tests/files";
@@ -34,26 +34,6 @@ fn copy_fixture(tree: &TempTree, fixture_directory: &str, base_name: &str, exten
         .join(fixture_directory)
         .join(format!("{base_name}.{extension}"));
     fs::copy(source, tree.file(relative)).expect("the fixture should be copied");
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Standard error as text.
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-/// Assert that the process exited successfully, showing its output otherwise.
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "trackprint should succeed\nstdout:\n{}\nstderr:\n{}",
-        stdout(output),
-        stderr(output)
-    );
 }
 
 #[test]

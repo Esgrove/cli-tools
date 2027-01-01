@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, assert_success, isolated_command, stderr, stdout};
 use filefind_common::test_support::IndexFixture;
 
 /// Fixture with artist and title tags, relative to the crate directory.
@@ -42,22 +42,11 @@ const UNTAGGED_FIXTURE: &str = "tests/files/no_tags/No Tags - Song - 16-44.mp3";
 
 /// Build a binary invocation that reads no config and keeps its databases under `home`.
 fn trackrename_command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trackrename"));
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_trackrename"), home);
     command
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("XDG_CONFIG_HOME")
-        .env("HOME", home)
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        // Windows resolves the data directory from the known folder API and ignores HOME.
         .env("CLI_TOOLS_DB", state_database_path(home))
-        .env("FILEFIND_DB", home.join("filefind.db"))
-        .env("FILEFIND_CONFIG", home.join("filefind.toml"))
         // Windows resolves the Serato directory without HOME, so tests would write the user's Duplicates crate.
-        .env("CLI_TOOLS_SERATO_SUBCRATES", subcrates_directory(home))
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null());
+        .env("CLI_TOOLS_SERATO_SUBCRATES", subcrates_directory(home));
     command
 }
 
@@ -93,28 +82,13 @@ fn copy_fixture(tree: &TempTree, relative: &str) {
     fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE), destination).expect("the fixture should be copied");
 }
 
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Assert that the process exited successfully, showing its output otherwise.
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "trackrename should succeed\nstdout:\n{}\nstderr:\n{}",
-        stdout(output),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[test]
 fn renames_move_the_entries_of_an_existing_filefind_index() {
     let tree = music_tree();
     tree.file_with("Music/notes.txt", "unrelated");
     let home = TempTree::new();
     let indexed = ["Music", UNFORMATTED_NAME, "Music/notes.txt"].map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
 
@@ -134,7 +108,10 @@ fn renames_without_an_index_create_no_index() {
 
     assert_success(&output);
     assert!(tree.exists(FORMATTED_NAME));
-    assert!(!home.join("filefind.db").exists(), "the run should not create an index");
+    assert!(
+        !home.join("filefind.redb").exists(),
+        "the run should not create an index"
+    );
 }
 
 #[test]
@@ -142,7 +119,7 @@ fn print_only_renames_nothing_and_queues_nothing() {
     let tree = music_tree();
     let home = TempTree::new();
     let indexed = ["Music", UNFORMATTED_NAME].map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let output = run_trackrename(home.path(), &["--rename", "--print"], &tree.join("Music"));
 
@@ -159,7 +136,7 @@ fn existing_target_is_kept_without_overwrite() {
     let home = TempTree::new();
     copy_fixture(&tree, FORMATTED_NAME);
     let indexed = ["Music", UNFORMATTED_NAME, FORMATTED_NAME].map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let output = run_trackrename(home.path(), &ARGUMENTS, &tree.join("Music"));
 
@@ -177,7 +154,7 @@ fn overwrite_replaces_the_existing_target_in_the_index() {
     let home = TempTree::new();
     tree.file_with(FORMATTED_NAME, "existing");
     let indexed = ["Music", UNFORMATTED_NAME, FORMATTED_NAME].map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
 
     let mut arguments = ARGUMENTS.to_vec();
     arguments.push("--overwrite");
@@ -243,11 +220,6 @@ fn run_trackrename_with(
         command.env(name, value);
     }
     command.output().expect("the trackrename binary should run")
-}
-
-/// Standard error as text.
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 /// Artist and title tags read back from the file.
@@ -578,7 +550,7 @@ fn successful_conversion_replaces_the_mp3_with_the_aif_file() {
     cli_tools_common::test_support::fake_tool(&tools, "ffmpeg", &script);
     write_unreadable_mp3(&tree, "Music/broken.mp3");
     let indexed = ["Music", "Music/broken.mp3"].map(|relative| tree.join(relative));
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &indexed);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &indexed);
     // The script runs `cp`, so the inherited path follows the tool directory that holds the fake ffmpeg.
     let path = std::env::join_paths(
         std::iter::once(tools.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),

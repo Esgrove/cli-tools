@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, assert_success, stderr, stdout};
 use track_rename::serato::serato_crate::SeratoCrate;
 
 /// Serato crate fixture relative to the crate directory.
@@ -30,26 +30,6 @@ fn run_crateprint(arguments: &[&str], path: &Path) -> Output {
 /// Path of the crate fixture.
 fn crate_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(CRATE_FIXTURE)
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Standard error as text.
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-/// Assert that the process exited successfully, showing its output otherwise.
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "crateprint should succeed\nstdout:\n{}\nstderr:\n{}",
-        stdout(output),
-        stderr(output)
-    );
 }
 
 #[test]
