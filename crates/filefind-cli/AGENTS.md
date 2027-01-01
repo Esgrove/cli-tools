@@ -12,7 +12,9 @@ and the root `AGENTS.md` for the general workspace rules.
 - `content_hash.rs` - BLAKE3 content confirmation of same-size duplicates for `duplicates --hash`,
   through the dupefind library and its shared hash cache
 - `hyperlink.rs` - OSC 8 terminal hyperlinks for result paths
-- `mover.rs` - Move planning, progress, database reconciliation, and abort handling
+- `mover.rs` - Running a batch of moves with progress, database reconciliation, and abort handling
+- `mover/planning.rs` - Filtering the files to move, destination path forms, and the disk space check
+- `mover/rollback.rs` - Backup of a replaced destination, and undoing a move whose index update failed
 - `mover/transfer.rs` - File system rename, copy, and verification
 - `query.rs` - `QueryBackend` dispatching read queries to `filefindd` over IPC with direct `filefind.redb` fallback
 - `utils.rs` - Match highlighting, path accessibility checks, and directory sizes
