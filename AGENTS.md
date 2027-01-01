@@ -297,7 +297,9 @@ and the binary in `src/bin/<name>/main.rs`.
 A binary only crate keeps its binary in `src/main.rs`.
 
 - `crates/common/` → `cli-tools-common` - Shared helpers used by every tool:
-    - `lib.rs` - Path resolution, formatting, hidden and system directory checks, user config path, and the re-exports
+    - `lib.rs` - The shared regular expressions and the re-exports
+    - `config_path.rs` - The user config file path, and detecting a test run of this workspace
+    - `prompt.rs` - Yes or no questions on the terminal
     - `print.rs` - Coloured print functions and their macros like `print_error!`
     - `batch_rename.rs` - Planning and renaming a batch of files with chains, swaps, and a rollback
     - `drive.rs` - Network drive detection, free disk space queries, and offline mount checks

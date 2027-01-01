@@ -11,6 +11,7 @@ pub mod batch_rename;
 pub mod completion;
 #[cfg(feature = "config")]
 pub mod config;
+mod config_path;
 pub mod date;
 mod desktop;
 #[cfg(feature = "diff")]
@@ -24,6 +25,7 @@ mod name_normalization;
 mod paths;
 mod physical_drive;
 mod print;
+mod prompt;
 pub mod simd;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -37,6 +39,7 @@ pub use batch_rename::{
 pub use completion::{CompletionArgs, generate_shell_completion};
 #[cfg(feature = "config")]
 pub use config::{load_user_config_section, load_user_config_section_at, parse_user_config_section};
+pub use config_path::{CONFIG_PATH_ENV, config_path, current_process_is_workspace_test};
 pub use desktop::{open_path, open_url, reveal_path};
 #[cfg(feature = "diff")]
 pub use diff::{color_diff, diff_lines, show_diff};
@@ -76,6 +79,7 @@ pub use print::{
     print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_note, print_red_bold,
     print_warning, print_yellow, print_yellow_bold,
 };
+pub use prompt::get_user_confirmation;
 pub use unix_time::{system_time_to_unix_nanos, system_time_to_unix_seconds, unix_now_seconds};
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, detach_process,
@@ -87,8 +91,9 @@ pub use utils::{
     strip_ansi_codes, unique_in_order, windows_file_name_problem,
 };
 
+#[cfg(test)]
 use std::env;
-use std::io::{self, Write};
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -101,140 +106,6 @@ pub static RE_RESOLUTION: LazyLock<Regex> =
 /// Shared regex to match repeated filename separators.
 pub static RE_REPEATED_SEPARATORS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[.\-_\s]{2,}").expect("Invalid repeated separators regex"));
-
-/// Environment variable that overrides the user config file path.
-///
-/// An empty value disables reading a user config file altogether.
-pub const CONFIG_PATH_ENV: &str = "CLI_TOOLS_CONFIG";
-
-/// Base name of the shared user config file.
-const PROJECT_NAME: &str = "cli-tools";
-
-/// Return the path to the user config file.
-///
-/// Checks `CLI_TOOLS_CONFIG` first so tests and callers can point to a custom config file,
-/// or disable config loading by setting it to an empty string.
-/// During workspace tests, returns the sample fixture at `crates/common/tests/fixtures/sample_config.toml`.
-/// Otherwise, returns `$HOME/.config/cli-tools.toml`.
-///
-/// Returns `None` if config loading is explicitly disabled or the home directory cannot be determined.
-#[must_use]
-pub fn config_path() -> Option<PathBuf> {
-    if let Some(override_path) = env::var_os(CONFIG_PATH_ENV) {
-        return (!override_path.is_empty()).then(|| PathBuf::from(override_path));
-    }
-
-    if cfg!(test) || current_process_is_workspace_test() {
-        return Some(sample_config_fixture_path());
-    }
-
-    let home_dir = dirs::home_dir()?;
-    Some(home_dir.join(".config").join(format!("{PROJECT_NAME}.toml")))
-}
-
-/// Return whether the current process is running inside a Cargo or nextest test in this workspace.
-///
-/// Programs that a test starts count too, since they inherit its environment.
-/// Shared resources use this to keep the tests away from the files of the user.
-#[must_use]
-pub fn current_process_is_workspace_test() -> bool {
-    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-    let target_tmpdir = env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from);
-    let nextest_active = env::var_os("NEXTEST").is_some();
-    let current_exe = env::current_exe().ok();
-    is_workspace_test_context(
-        manifest_dir.as_deref(),
-        target_tmpdir.as_deref(),
-        nextest_active,
-        current_exe.as_deref(),
-    )
-}
-
-/// Prompt the user for confirmation with a yes or no question.
-///
-/// Returns `true` if the user answers "y" or "yes".
-/// Returns `false` if the user answers anything else or if stdin reaches EOF.
-/// The default value is used when the user presses Enter without input.
-///
-/// # Errors
-/// Returns an error if reading from stdin fails.
-pub fn get_user_confirmation(message: &str, default: bool) -> std::io::Result<bool> {
-    let hint = if default { "[Y/n]" } else { "[y/N]" };
-    print!("{message} {hint} ");
-    io::stdout().flush()?;
-    read_confirmation(io::stdin().lock(), default)
-}
-
-/// Read one answer from the reader and decide what it means.
-///
-/// End of input returns `false` so closed stdin never auto-confirms a prompt.
-/// An empty line takes the default, "y" and "yes" are yes, and anything else is no.
-/// Taking the reader as an argument keeps the decision testable.
-fn read_confirmation(mut reader: impl io::BufRead, default: bool) -> std::io::Result<bool> {
-    let mut input = String::new();
-    if reader.read_line(&mut input)? == 0 {
-        return Ok(false);
-    }
-
-    let trimmed = input.trim().to_lowercase();
-    if trimmed.is_empty() {
-        Ok(default)
-    } else {
-        Ok(trimmed == "y" || trimmed == "yes")
-    }
-}
-
-/// Path to the sample config fixture used as the user config during tests.
-fn sample_config_fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("sample_config.toml")
-}
-
-/// Whether the directory is inside this cargo workspace, two levels above this crate's manifest directory.
-fn is_inside_workspace(directory: &Path) -> bool {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|workspace_root| directory.starts_with(workspace_root))
-}
-
-/// Return whether the supplied process metadata identifies a workspace test runner or child process.
-///
-/// Cargo sets `CARGO_MANIFEST_DIR` for both `cargo test` and `cargo run`,
-/// so `cargo run` is excluded by also requiring `CARGO_TARGET_TMPDIR` (which Cargo sets for integration tests),
-/// `NEXTEST`, or a hashed Cargo test executable path.
-fn is_workspace_test_context(
-    manifest_dir: Option<&Path>,
-    target_tmpdir: Option<&Path>,
-    nextest_active: bool,
-    current_exe: Option<&Path>,
-) -> bool {
-    if !manifest_dir.is_some_and(is_inside_workspace) {
-        return false;
-    }
-    if target_tmpdir.is_some() || nextest_active {
-        return true;
-    }
-    current_exe.is_some_and(exe_is_cargo_test_binary)
-}
-
-/// Return whether an executable path looks like a Cargo test binary (`<name>-<16 hex chars>` in `deps` or `build`).
-fn exe_is_cargo_test_binary(exe_path: &Path) -> bool {
-    let Some(stem) = exe_path.file_stem().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    let has_cargo_hash = stem
-        .rsplit_once('-')
-        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    if !has_cargo_hash {
-        return false;
-    }
-    exe_path
-        .components()
-        .any(|component| matches!(component.as_os_str().to_str(), Some("deps" | "build")))
-}
 
 #[cfg(test)]
 mod resolve_path_tests {
@@ -1472,44 +1343,6 @@ mod additional_shared_helper_tests {
 }
 
 #[cfg(test)]
-mod test_read_confirmation {
-    use super::*;
-
-    #[test]
-    fn an_empty_answer_takes_the_default() {
-        assert!(read_confirmation(&b"\n"[..], true).expect("should read"));
-        assert!(!read_confirmation(&b"\n"[..], false).expect("should read"));
-        assert!(read_confirmation(&b"   \n"[..], true).expect("should read"));
-    }
-
-    #[test]
-    fn yes_answers_are_accepted_in_any_case() {
-        for answer in ["y\n", "Y\n", "yes\n", "YES\n", " Yes \n"] {
-            assert!(
-                read_confirmation(answer.as_bytes(), false).expect("should read"),
-                "{answer:?} should mean yes"
-            );
-        }
-    }
-
-    #[test]
-    fn anything_else_means_no_even_when_the_default_is_yes() {
-        for answer in ["n\n", "no\n", "nope\n", "maybe\n", "1\n"] {
-            assert!(
-                !read_confirmation(answer.as_bytes(), true).expect("should read"),
-                "{answer:?} should mean no"
-            );
-        }
-    }
-
-    #[test]
-    fn a_closed_input_returns_false_regardless_of_default() {
-        assert!(!read_confirmation(&b""[..], true).expect("should read"));
-        assert!(!read_confirmation(&b""[..], false).expect("should read"));
-    }
-}
-
-#[cfg(test)]
 mod test_core_bugfixes {
     use super::*;
     use std::fs::File;
@@ -1547,53 +1380,6 @@ mod test_core_bugfixes {
 
         let resolved = resolve_input_path(Some(&spaced)).expect("existing spaced file should resolve");
         assert_eq!(resolved, dunce::canonicalize(&spaced).unwrap());
-    }
-
-    #[test]
-    fn workspace_test_context_excludes_cargo_run_binaries() {
-        let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let cargo_run_exe = Path::new("/tmp/target/debug/vstats");
-        let deps_test_exe = Path::new("/tmp/target/debug/deps/cli_tools_db-0123456789abcdef");
-        let build_test_exe = Path::new("/tmp/target/debug/build/cli-tools-db/out/cli_tools_db-0123456789abcdef");
-        let external_manifest = Path::new("/tmp/external-crate");
-
-        assert!(!is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            false,
-            Some(cargo_run_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            false,
-            Some(deps_test_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            false,
-            Some(build_test_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            Some(Path::new("/tmp/target/tmp")),
-            false,
-            Some(cargo_run_exe),
-        ));
-        assert!(is_workspace_test_context(
-            Some(workspace_manifest),
-            None,
-            true,
-            Some(cargo_run_exe),
-        ));
-        assert!(!is_workspace_test_context(
-            Some(external_manifest),
-            Some(Path::new("/tmp/target/tmp")),
-            true,
-            Some(deps_test_exe),
-        ));
-        assert!(current_process_is_workspace_test());
     }
 }
 
