@@ -5,12 +5,102 @@
 //! - `[0..8]`: An 8-byte header (next file reference or next USN, little-endian)
 //! - `[8..]`:  Packed `USN_RECORD_V2`/`USN_RECORD_V3` records, each starting with its `u32` record length
 //!
+//! [`UsnRecord`] holds the fields that both kinds of records share.
 //! All readers return `None` instead of panicking when the requested bytes are out of bounds.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 /// Size of the buffer header preceding the first record.
 const HEADER_SIZE: usize = 8;
+/// Attribute flag of a directory.
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+/// Smallest size of a `USN_RECORD_V2`, without its file name.
+const MIN_V2_RECORD_SIZE: usize = 60;
+/// Smallest size of a `USN_RECORD_V3`, without its file name.
+const MIN_V3_RECORD_SIZE: usize = 76;
+/// Bits of a file reference that hold the record number, below the sequence number.
+const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Fields of one `USN_RECORD_V2` or `USN_RECORD_V3`.
+///
+/// The records of an MFT enumeration have the same layout as those of the change journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsnRecord {
+    /// MFT record number of the file.
+    pub file_reference: u64,
+    /// MFT record number of the parent directory.
+    pub parent_reference: u64,
+    /// Position of the record in the change journal.
+    pub usn: i64,
+    /// Reason flags of the change, zero in an MFT enumeration.
+    pub reason: u32,
+    /// File attributes.
+    pub attributes: u32,
+    /// File name without its directory.
+    pub name: String,
+}
+
+/// Offsets of the record fields that follow the file references, whose size depends on the version.
+struct RecordLayout {
+    parent_reference: usize,
+    usn: usize,
+    reason: usize,
+    attributes: usize,
+    name_length: usize,
+    name_offset: usize,
+}
+
+impl UsnRecord {
+    /// Parse one record, or return `None` when it is too short or has an unknown version.
+    ///
+    /// Only the lower 64 bits of the 128-bit file references of version 3 are used, which hold the NTFS reference.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let (layout, min_size) = match read_u16_le(data, 4)? {
+            2 => (RecordLayout::V2, MIN_V2_RECORD_SIZE),
+            3 => (RecordLayout::V3, MIN_V3_RECORD_SIZE),
+            _ => return None,
+        };
+        if data.len() < min_size {
+            return None;
+        }
+        let name_length = usize::from(read_u16_le(data, layout.name_length)?);
+        let name_offset = usize::from(read_u16_le(data, layout.name_offset)?);
+        Some(Self {
+            file_reference: read_u64_le(data, 8)? & RECORD_NUMBER_MASK,
+            parent_reference: read_u64_le(data, layout.parent_reference)? & RECORD_NUMBER_MASK,
+            usn: read_i64_le(data, layout.usn)?,
+            reason: read_u32_le(data, layout.reason)?,
+            attributes: read_u32_le(data, layout.attributes)?,
+            name: read_utf16_le_string(data, name_offset, name_length)?,
+        })
+    }
+
+    /// Return whether the record is of a directory.
+    pub const fn is_directory(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+}
+
+impl RecordLayout {
+    /// Layout of `USN_RECORD_V2` with 64-bit file references.
+    const V2: Self = Self {
+        parent_reference: 16,
+        usn: 24,
+        reason: 40,
+        attributes: 52,
+        name_length: 56,
+        name_offset: 58,
+    };
+    /// Layout of `USN_RECORD_V3` with 128-bit file references.
+    const V3: Self = Self {
+        parent_reference: 24,
+        usn: 40,
+        reason: 56,
+        attributes: 68,
+        name_length: 72,
+        name_offset: 74,
+    };
+}
 
 /// Read the 8-byte little-endian buffer header.
 ///

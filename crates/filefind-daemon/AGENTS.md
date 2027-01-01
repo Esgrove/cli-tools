@@ -16,7 +16,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - `pruner.rs` - Database pruning for stale entries
 - `scanner.rs` - File scanning with MFT reads and directory walking
 - `usn.rs` - USN journal monitoring
-- `usn_buffer.rs` - Bounds checked readers for raw USN record buffers, shared by MFT and USN parsing
+- `usn_buffer.rs` - The `UsnRecord` parser and bounds checked readers for raw USN record buffers,
+  shared by MFT and USN parsing
 - `watcher.rs` - File system watcher for non-NTFS drives
 - `watcher/dead_watches.rs` - Watches that the operating system ended, until their paths are registered again
 - `watcher/pending_events.rs` - Debouncing watcher events and pairing the two halves of a rename

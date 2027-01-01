@@ -41,7 +41,9 @@ use windows::core::PCWSTR;
 #[cfg(windows)]
 use filefind_common::types::VolumeType;
 
-use crate::usn_buffer;
+#[cfg(test)]
+use crate::usn_buffer::FILE_ATTRIBUTE_DIRECTORY;
+use crate::usn_buffer::{self, UsnRecord};
 
 /// Win32 error code `FSCTL_ENUM_USN_DATA` returns after the last MFT entry.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -50,10 +52,6 @@ const ERROR_HANDLE_EOF: u32 = 38;
 /// Size of the buffer for reading MFT records.
 #[cfg_attr(not(windows), allow(dead_code))]
 const MFT_BUFFER_SIZE: usize = 64 * 1024;
-
-/// File attribute flag for directories.
-#[cfg_attr(not(windows), allow(dead_code))]
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// File attribute flag for hidden files.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -592,74 +590,18 @@ impl MftScanner {
         (entries, next_ref)
     }
 
-    /// Parse a USN record from raw bytes.
+    /// Parse the MFT entry of a raw USN record.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn parse_usn_record(data: &[u8]) -> Option<MftEntry> {
-        if data.len() < 60 {
-            return None;
-        }
-
-        // Check record version (offset 4-5)
-        let major_version = usn_buffer::read_u16_le(data, 4)?;
-
-        match major_version {
-            2 => Self::parse_usn_record_v2(data),
-            3 => Self::parse_usn_record_v3(data),
-            _ => None,
-        }
-    }
-
-    /// Parse a `USN_RECORD_V2` structure.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn parse_usn_record_v2(data: &[u8]) -> Option<MftEntry> {
-        if data.len() < 60 {
-            return None;
-        }
-
-        let file_reference = usn_buffer::read_u64_le(data, 8)? & 0x0000_FFFF_FFFF_FFFF;
-        let parent_reference = usn_buffer::read_u64_le(data, 16)? & 0x0000_FFFF_FFFF_FFFF;
-        let file_attributes = usn_buffer::read_u32_le(data, 52)?;
-        let file_name_length = usn_buffer::read_u16_le(data, 56)? as usize;
-        let file_name_offset = usn_buffer::read_u16_le(data, 58)? as usize;
-        let name = usn_buffer::read_utf16_le_string(data, file_name_offset, file_name_length)?;
-
-        let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
+        let record = UsnRecord::parse(data)?;
         Some(MftEntry {
-            file_reference,
-            parent_reference,
-            name,
-            attributes: file_attributes,
+            file_reference: record.file_reference,
+            parent_reference: record.parent_reference,
+            attributes: record.attributes,
             // Size is not available in the USN record.
             size: 0,
-            is_directory,
-        })
-    }
-
-    /// Parse a `USN_RECORD_V3` structure.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn parse_usn_record_v3(data: &[u8]) -> Option<MftEntry> {
-        if data.len() < 76 {
-            return None;
-        }
-
-        // V3 uses 128-bit file references, but we only use the lower 64 bits
-        let file_reference = usn_buffer::read_u64_le(data, 8)? & 0x0000_FFFF_FFFF_FFFF;
-        let parent_reference = usn_buffer::read_u64_le(data, 24)? & 0x0000_FFFF_FFFF_FFFF;
-        let file_attributes = usn_buffer::read_u32_le(data, 68)?;
-        let file_name_length = usn_buffer::read_u16_le(data, 72)? as usize;
-        let file_name_offset = usn_buffer::read_u16_le(data, 74)? as usize;
-        let name = usn_buffer::read_utf16_le_string(data, file_name_offset, file_name_length)?;
-
-        let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-        Some(MftEntry {
-            file_reference,
-            parent_reference,
-            name,
-            attributes: file_attributes,
-            size: 0,
-            is_directory,
+            is_directory: record.is_directory(),
+            name: record.name,
         })
     }
 

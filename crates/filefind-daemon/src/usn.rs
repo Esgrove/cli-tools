@@ -37,7 +37,9 @@ use windows::Win32::System::Ioctl::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
-use crate::usn_buffer;
+#[cfg(test)]
+use crate::usn_buffer::FILE_ATTRIBUTE_DIRECTORY;
+use crate::usn_buffer::{self, UsnRecord};
 
 /// Reason flags for file changes.
 #[expect(dead_code, reason = "constants for USN reason flag parsing")]
@@ -72,10 +74,6 @@ const USN_BUFFER_SIZE: usize = 64 * 1024;
 /// Most journal reads in one poll, about 35 000 records, so a large copy is followed over several polls.
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_READS_PER_POLL: usize = 64;
-
-/// File attribute flag for directories.
-#[cfg_attr(not(windows), allow(dead_code))]
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// USN Journal monitor for tracking file system changes.
 pub struct UsnMonitor {
@@ -514,78 +512,18 @@ impl UsnMonitor {
         })
     }
 
-    /// Parse a USN record from raw bytes.
+    /// Parse the change of a raw USN record.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn parse_usn_record(data: &[u8]) -> Option<UsnChange> {
-        if data.len() < 60 {
-            return None;
-        }
-
-        // Check record version
-        let major_version = usn_buffer::read_u16_le(data, 4)?;
-
-        match major_version {
-            2 => Self::parse_usn_record_v2(data),
-            3 => Self::parse_usn_record_v3(data),
-            _ => None,
-        }
-    }
-
-    /// Parse a `USN_RECORD_V2` structure.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn parse_usn_record_v2(data: &[u8]) -> Option<UsnChange> {
-        if data.len() < 60 {
-            return None;
-        }
-
-        let file_reference = usn_buffer::read_u64_le(data, 8)? & 0x0000_FFFF_FFFF_FFFF;
-        let parent_reference = usn_buffer::read_u64_le(data, 16)? & 0x0000_FFFF_FFFF_FFFF;
-        let usn = usn_buffer::read_i64_le(data, 24)?;
-        let reason = usn_buffer::read_u32_le(data, 40)?;
-        let file_attributes = usn_buffer::read_u32_le(data, 52)?;
-        let file_name_length = usn_buffer::read_u16_le(data, 56)? as usize;
-        let file_name_offset = usn_buffer::read_u16_le(data, 58)? as usize;
-        let name = usn_buffer::read_utf16_le_string(data, file_name_offset, file_name_length)?;
-
-        let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
+        let record = UsnRecord::parse(data)?;
         Some(UsnChange {
-            usn,
-            file_reference,
-            parent_reference,
-            name,
-            reason,
-            attributes: file_attributes,
-            is_directory,
-        })
-    }
-
-    /// Parse a `USN_RECORD_V3` structure.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn parse_usn_record_v3(data: &[u8]) -> Option<UsnChange> {
-        if data.len() < 76 {
-            return None;
-        }
-
-        let file_reference = usn_buffer::read_u64_le(data, 8)? & 0x0000_FFFF_FFFF_FFFF;
-        let parent_reference = usn_buffer::read_u64_le(data, 24)? & 0x0000_FFFF_FFFF_FFFF;
-        let usn = usn_buffer::read_i64_le(data, 40)?;
-        let reason = usn_buffer::read_u32_le(data, 56)?;
-        let file_attributes = usn_buffer::read_u32_le(data, 68)?;
-        let file_name_length = usn_buffer::read_u16_le(data, 72)? as usize;
-        let file_name_offset = usn_buffer::read_u16_le(data, 74)? as usize;
-        let name = usn_buffer::read_utf16_le_string(data, file_name_offset, file_name_length)?;
-
-        let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-        Some(UsnChange {
-            usn,
-            file_reference,
-            parent_reference,
-            name,
-            reason,
-            attributes: file_attributes,
-            is_directory,
+            usn: record.usn,
+            file_reference: record.file_reference,
+            parent_reference: record.parent_reference,
+            reason: record.reason,
+            attributes: record.attributes,
+            is_directory: record.is_directory(),
+            name: record.name,
         })
     }
 }
