@@ -4,23 +4,17 @@
 //! so tests never touch user configuration or the user's `cli-tools.redb`.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command};
 
 /// Build a `visaparse` command isolated to `tree` for config and database state.
 fn run_visaparse(tree: &TempTree, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_visaparse"))
+    isolated_command(env!("CARGO_BIN_EXE_visaparse"), &tree.join("home"))
         .args(args)
         .current_dir(tree.path())
-        .env_remove("CARGO_MANIFEST_DIR")
         .env("HOME", tree.path())
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        // Isolate cli-tools.redb so tests never touch the user's database.
-        .env("CLI_TOOLS_DB", tree.join("home/cli-tools.redb"))
         .env("USERPROFILE", tree.path())
-        .env("NO_COLOR", "1")
         .output()
         .expect("visaparse binary should run")
 }
