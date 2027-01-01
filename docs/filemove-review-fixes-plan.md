@@ -5,11 +5,15 @@ The review read the non-test code of `crates/filemove` and the parts of `common`
 It ran no tests, so every finding is traced and none is reproduced.
 The work is meant to run on macOS, since the first finding only shows on Unix.
 
+A second review the same day read the code of the window in `crates/filemove-gui` for its use.
+It did not see the window running, so its layout claims are estimates. Task 4 holds what it found.
+
 ## Goal
 
 - Each finding is reproduced by a test that fails before its fix, or dropped with the reason written down.
 - No fix changes behavior outside its finding.
 - No source file is ever removed or replaced by a fix. All three findings leave the sources alone today.
+- Each window task changes one thing that a user sees, with a window test that shows it.
 
 ## How to read the tasks
 
@@ -32,6 +36,14 @@ The work is meant to run on macOS, since the first finding only shows on Unix.
   cargo nextest run --workspace -E 'package(cli-tools-filemove)'
   slb crates/filemove docs/filemove-review-fixes-plan.md
   cargo run --bin rsorder -- crates/filemove
+  ```
+
+- A task of the window runs the same checks on its own crate, after reading `crates/filemove-gui/AGENTS.md`:
+
+  ```shell
+  cargo nextest run --workspace -E 'package(cli-tools-filemove-gui)'
+  slb crates/filemove-gui
+  cargo run --bin rsorder -- crates/filemove-gui
   ```
 
 - Run the pre-commit hooks with `prek` for each commit.
@@ -175,9 +187,134 @@ which holds for the cleanup threads of stopped and removed jobs and not for the 
 
   Update the module text of `queue/cleanup.rs` so it says what protects the copies of running jobs.
 
-### 4. Full verification
+### 4. The window
 
-- [ ] **4.1** Run the full checks of `.agents/commands/all-checks.md` on macOS and fix what they find:
+Every task here is in `crates/filemove-gui` unless it says otherwise.
+The window tests are in `window_tests.rs` and drive a real queue through `Fixture` in `test_helpers.rs`.
+New controls get their ids in `control_ids.rs`.
+The UI thread never touches the file system, so anything that reads a drive or starts a program runs in the background.
+Update `crates/filemove-gui/README.md` in the task that changes keys or adds a way to give the window files.
+
+#### First: what can mislead
+
+- [ ] **4.1** `filemove-gui: ask about all files for one question only`
+
+  `AppView::apply_to_all` is one flag for the whole window and is never reset
+  (`conflict_panel.rs` lines 33 to 36 and 58 to 62).
+  After it is ticked for one job, the next question of any job opens with it ticked,
+  and one click on "Replace" then replaces every file of that job whose target exists.
+
+  Keep the flag per job, for example in a map by `JobId`, and drop the entry when the question is answered
+  and when the job leaves the list.
+  Test first: two jobs that each ask. Tick the box and answer for the first.
+  The box of the second is not ticked, and its answer has `apply_to_all` false.
+
+- [ ] **4.2** `filemove-gui: show the whole state of a file`
+
+  The State column of the file table is 200 pixels wide and its cells truncate without a tooltip
+  (`file_table.rs`, `COLUMNS` and `render_td`), so the reason of a failed or skipped file cannot be read.
+
+  Give every text cell a tooltip with its whole text.
+  Add a button next to "Only failed and skipped files" that copies the problem files to the clipboard,
+  one line per file with source, state, and reason, read from `JobQueue::problem_files`.
+  Test: a job with a failing file. The tooltip text of its state cell is the whole reason,
+  and the copied text names the source and the reason.
+
+- [ ] **4.3** `filemove-gui: tell files with the same name apart`
+
+  The File column shows only the file name, and the Target column truncates the end of an absolute path.
+  Files with one name in different directories look the same.
+
+  Show the source relative to the source of the job that holds it, and the target relative to the target of the job.
+  A file that is a source itself keeps its name.
+  Put the relative path logic in a function without drawing,
+  next to the formatters in `job_row.rs` or in `file_table.rs`,
+  with unit tests for a nested file, a file that is a source, and a retried job whose relative target is deep.
+
+#### Then: what is missing
+
+- [ ] **4.4** `filemove-gui: take dropped and pasted files`
+
+  The window takes files only from Explorer through `WindowRequest::Select`.
+  Accept files dropped on the window.
+  On Windows also accept a paste with Ctrl+V.
+  Read it with `cli_tools_filemove::clipboard::ClipboardFiles` on a background thread.
+  Both add to `AppView::selection` through `AppView::select`.
+  A paste of cut files does not clear the clipboard until the job is submitted as a move.
+  The empty list says how to add files instead of only "No transfers".
+  Test: a drop event with two paths fills the selection, and the empty list shows the hint.
+
+- [ ] **4.5** `filemove-gui: call for attention when a job asks or fails`
+
+  The close button minimizes by default, and a question or a failure then only changes the color of the taskbar button.
+  Flash the taskbar button in `taskbar.rs` when a job starts to ask, fails, or finishes with failed files
+  while the window is not active. Other systems do nothing, as the progress does today.
+  Decide what to flash for from `OverallProgress` or the rows in a function without a window, and unit test that:
+  one flash per new question or failure, and none for a state that was already shown.
+
+- [ ] **4.6** `filemove-gui: add commands for all jobs`
+
+  The main menu holds only Settings and Quit.
+  Add "Pause all", "Continue all", and "Remove finished",
+  each as a loop of the existing `JobCommand`s over the rows that allow it.
+  "Remove finished" takes finished jobs only, and leaves cancelled and failed ones.
+  Test each entry on a fixture with jobs in several states.
+
+- [ ] **4.7** `filemove-gui: open the target folder and show a file`
+
+  Add "Open the target folder" to the menu of a row, and "Show in the file manager" for the source
+  and the target to a menu of the file table rows.
+  Use the helpers of `cli_tools_common::desktop`, called from a background task.
+  Go through a seam like `closing::WindowActions`, so tests record the path instead of opening anything.
+
+- [ ] **4.8** `filemove-gui: choose verification and conflicts for a job`
+
+  `render_options` in `job_controls.rs` shows verification as a checkbox over three modes:
+  a job that compares sizes shows as ticked, and ticking it again changes it to the hash.
+  The conflict policy of a job cannot be changed in its row, although `JobCommand::SetOptions` takes it.
+
+  Replace the checkbox with a small menu of the three modes, and add one for the conflict policy,
+  with the labels that `settings_window.rs` uses. Share the label tables instead of copying them.
+  Give "Unattended" the explanation that the settings window has, as a tooltip.
+  Test: choosing "Compare the size" sends that mode, and the shown choice follows the job.
+
+#### Last: smaller points
+
+One commit each, in any order.
+
+- [ ] **4.9** `filemove-gui: keep the end of long paths`
+
+  The sources and the target of a row truncate at the end, which cuts the name first.
+  Truncate at the start or in the middle instead.
+  The minimum window width of 560 pixels leaves about 30 pixels for the paths by the fixed widths in `job_list.rs`.
+  Check that with the `snapshot` feature at the minimum size, and raise the minimum or let the numbers shrink.
+
+- [ ] **4.10** `filemove-gui: label the time left, and add keys for a row`
+
+  Write the time as "3:12 left" in `JobRow::rate_text`.
+  A focused row takes Space for pause and continue, and Delete for removing a job that ended.
+
+- [ ] **4.11** `filemove-gui: keep the error line readable`
+
+  The line at the bottom does not truncate, cannot be dismissed, and is cleared by the next command.
+  Truncate it with a tooltip, add a button that dismisses it,
+  and let a command that succeeds keep the error of an earlier one.
+
+- [ ] **4.12** `filemove-gui: ask before removing a job that can continue`
+
+  "Remove from the list" on a cancelled or failed job takes away the way to continue it.
+  Ask first when the job has files left, with the alert dialog that quitting uses.
+
+- [ ] **4.13** `filemove: tell warnings of a job from its errors`
+
+  `JobStatus::message` holds low space and the dates of folders as well as failures,
+  and the row draws all of them in the danger color.
+  Add the kind of the message to `JobStatus` in `crates/filemove`, and draw a warning in the warning color.
+  This changes a type of the queue protocol, so raise `PROTOCOL_VERSION` in `protocol.rs` in the same commit.
+
+### 5. Full verification
+
+- [ ] **5.1** Run the full checks of `.agents/commands/all-checks.md` on macOS and fix what they find:
 
   ```shell
   cargo clippy --fix --allow-dirty --workspace
@@ -192,26 +329,50 @@ which holds for the cleanup threads of stopped and removed jobs and not for the 
   since tasks 2 and 3 change code that the Windows tests cover and task 1 has Windows branches.
   `clippy --fix` on one platform can strip imports that only the other one uses, so check the diff after it.
 
+  The window has Windows only parts, the taskbar button and the clipboard, so tasks 4.4 and 4.5 are checked on Windows.
+  Check the layout once with the `snapshot` feature as `crates/filemove-gui/AGENTS.md` describes,
+  and run `cargo clippy -p cli-tools-filemove-gui --features snapshot --all-targets -- -Dwarnings`.
+
 ## Order of work
 
 Task 1 first, since it is the only normal defect and needs macOS.
 Tasks 2 and 3 are independent of it and of each other. Both touch `Shared::run`, so do them one after the other.
+Task 4 is independent of tasks 1 to 3. Inside it, 4.1 to 4.3 come first, then 4.4 to 4.8, then the rest.
+Task 4.13 is the only window task that changes `crates/filemove`.
+
+## Decisions
+
+Both were checked against `crates/db/src/locks.rs` and `queue/cleanup.rs` on 2027-01-02.
+
+- **Keep-both names stay without a lock of their own.**
+  A file that gets a numbered name because its target exists holds the lock on its planned target while it is transferred.
+  Task 3.2 asks about every interrupted target that an entry fits,
+  so a staged `clip (2).mkv` is seen as in use through the lock on `clip.mkv`.
+  Only a duplicate inside one job is open, since its planned target belongs to the first file.
+  It then takes a second job that continues after a crash with the same name in the same directory at the same moment,
+  and the result is one failed file that keeps its source.
+  Locking the chosen name costs one committed transaction and one heartbeat thread per file,
+  which is what the batches exist to avoid.
+  If the case ever shows up, lock the chosen name for duplicates only,
+  with a second guard carried through `Destination` and `StagedFile` and checked in `check_held`.
+- **The cleanup asks the locks, and is not serialized.**
+  `PendingCleanup` only delays runs that are about to start, through `wait_for_cleanups`.
+  It does nothing about a job that already runs, which is the case of the finding.
+  Making the continued job wait for every running job on its drives would give up parallel jobs after a crash.
+  Cleaning up everything when the queue starts would lose the cleanup of a share that is offline then,
+  and neither covers a `--no-gui` run in another process.
+  Task 3.2 stands as written.
 
 ## Open decisions
 
-- **Keep-both names are not locked.**
-  `JobLocks::acquire` locks the planned target, and a duplicate gets its numbered name later without a lock.
-  Task 3.2 therefore cannot see a staged copy of `clip (2).mkv` as in use through the lock of that name.
-  It is covered only when the entry also fits an interrupted target that is locked.
-  Locking the chosen name in `keep_both` would close this. It is left out here because it changes the lock protocol.
-- **Serializing instead of asking the locks.**
-  Task 3 could instead make the cleanup of a starting run exclusive with every other run on the same drives,
-  as `PendingCleanup` does for the cleanup threads.
-  That would not cover a `--no-gui` run in another process, so the lock check is preferred.
+- **Taking back a quit.**
+  After "Finish and quit" the window offers only "Quit now", since `JobQueue::stop` cannot be undone.
+  A way back needs a queue that can start jobs again after a drain. It is not planned here.
 
 ## Out of scope
 
-- `crates/filemove-gui` and `crates/filemove-shell`, which the review did not cover.
+- `crates/filemove-shell`, which no review covered.
+- Seeing the window run. Task 4 is based on its code, and 4.9 names the one claim that needs a look.
 - `drives.rs`, `explorer.rs`, and `test_support.rs` of filemove, which the review did not read.
 - The files that a drained batch leaves as started in the journal. They cost a directory scan at the next start
   and change nothing.
