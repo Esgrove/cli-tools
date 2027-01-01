@@ -10,6 +10,9 @@ use colored::Colorize;
 
 pub use crate::resolution::Resolution;
 
+/// The ffprobe `-show_entries` value for every field that [`VideoInfo::parse_ffprobe_output`] reads.
+pub const FFPROBE_VIDEO_ENTRIES: &str = "stream=codec_name,bit_rate,width,height,r_frame_rate,avg_frame_rate,pix_fmt,bits_per_raw_sample:stream_tags=BPS,BPS-eng,rotate:stream_side_data=rotation:format=bit_rate,duration,size";
+
 /// Video file information gathered from filesystem metadata and ffprobe.
 #[derive(Debug, Clone, Default)]
 pub struct VideoInfo {
@@ -67,7 +70,7 @@ impl VideoInfo {
                 "-select_streams",
                 "V:0",
                 "-show_entries",
-                "stream=codec_name,bit_rate,width,height,r_frame_rate,avg_frame_rate,pix_fmt,bits_per_raw_sample:stream_tags=BPS,BPS-eng,rotate:stream_side_data=rotation:format=bit_rate,duration,size",
+                FFPROBE_VIDEO_ENTRIES,
                 "-of",
                 "default=nokey=0:noprint_wrappers=1",
                 "-i",
@@ -99,6 +102,7 @@ impl VideoInfo {
     /// Parse ffprobe `key=value` output into a [`VideoInfo`].
     ///
     /// Fields that are missing or unparseable in the output are `None`.
+    /// The values of the first stream are used when the output lists several, such as a video and its cover art.
     /// When both `bits_per_raw_sample` and `pix_fmt` are present,
     /// `bits_per_raw_sample` always takes precedence regardless of line order.
     /// Positive sub-kilobit bitrates (`1..=999` bps) fall back to `Some(1)` only when no `>= 1000` bps tag appears.
@@ -119,7 +123,7 @@ impl VideoInfo {
             if let Some((key, value)) = line.split_once('=') {
                 match key {
                     "codec_name" => {
-                        if !value.is_empty() {
+                        if codec.is_none() && !value.is_empty() {
                             codec = Some(value.to_lowercase());
                         }
                     }
@@ -473,7 +477,7 @@ pub fn ffmpeg_input_path(path: &Path) -> std::path::PathBuf {
 
 /// Parse the displayed resolution from ffprobe `key=value` output.
 ///
-/// Keys may come in any order, and a later value replaces an earlier one.
+/// Keys may come in any order, and the first valid width and height are used.
 /// A video stored sideways with a quarter turn rotation, such as a portrait phone video,
 /// is displayed with its width and height swapped, so they are swapped here too.
 /// The rotation comes from the display matrix side data as `rotation`,
@@ -584,8 +588,8 @@ fn parse_resolution_and_rotation(output: &str) -> (Option<Resolution>, Option<i3
             continue;
         };
         match key {
-            "width" => width = value.parse().ok(),
-            "height" => height = value.parse().ok(),
+            "width" => width = width.or_else(|| value.parse().ok()),
+            "height" => height = height.or_else(|| value.parse().ok()),
             "rotation" | "TAG:rotate" => rotation = value.parse().ok(),
             _ => {}
         }
@@ -1107,13 +1111,13 @@ mod test_parse_ffprobe_output {
     }
 
     #[test]
-    fn later_scalar_values_replace_earlier_values() {
+    fn the_first_stream_and_the_last_duration_are_used() {
         let output = "codec_name=h264\ncodec_name=hevc\nduration=10\nduration=20\nwidth=1280\nwidth=1920\nheight=720\nheight=1080\n";
         let info = VideoInfo::parse_ffprobe_output(output);
 
-        assert_eq!(info.codec.as_deref(), Some("hevc"));
+        assert_eq!(info.codec.as_deref(), Some("h264"));
         assert_eq!(info.duration, Some(20.0));
-        assert_eq!(info.resolution, Some(Resolution::new(1920, 1080)));
+        assert_eq!(info.resolution, Some(Resolution::new(1280, 720)));
     }
 
     #[test]

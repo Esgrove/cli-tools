@@ -15,6 +15,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use cli_tools_media::video_info::FFPROBE_VIDEO_ENTRIES;
 
 use crate::options::{
     HardwareEncoder, MOVIE_AUDIO_LANGUAGES, MOVIE_SUBTITLE_LANGUAGES, ResolvedEncoder, TARGET_EXTENSION,
@@ -442,7 +443,7 @@ pub fn probe_video_info(path: &Path) -> Result<VideoInfo> {
             "-select_streams",
             "V:0",
             "-show_entries",
-            "stream=codec_name,bit_rate,width,height,r_frame_rate,avg_frame_rate,pix_fmt,bits_per_raw_sample:stream_tags=BPS,BPS-eng,rotate:stream_side_data=rotation:format=bit_rate,size,duration",
+            FFPROBE_VIDEO_ENTRIES,
             "-output_format",
             "default=nokey=0:noprint_wrappers=1",
             "-i",

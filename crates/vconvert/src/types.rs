@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use cli_tools_media::Resolution;
 use cli_tools_media::file_hash::FileFingerprint;
 use cli_tools_media::scan_cache::CachedVideoInfo;
@@ -237,165 +238,33 @@ impl From<&CachedVideoInfo> for VideoInfo {
 
 impl VideoInfo {
     /// Parse `VideoInfo` from ffprobe output.
-    #[expect(clippy::too_many_lines, reason = "parsing reads every ffprobe field in one pass")]
+    ///
+    /// Unlike the shared parser, this rejects output that lacks a value which a conversion needs.
+    /// Width and height describe the displayed picture, as in the shared scan cache,
+    /// so a video stored sideways reports its coded height as the width.
     pub(crate) fn from_ffprobe_output(stdout: &str, stderr: &str, path: &Path) -> anyhow::Result<Self> {
-        let mut codec = String::new();
-        let mut bitrate_kbps: Option<u64> = None;
-        let mut size_bytes: Option<u64> = None;
-        let mut duration: Option<f64> = None;
-        let mut width: Option<u32> = None;
-        let mut height: Option<u32> = None;
-        let mut rotation: Option<f64> = None;
-        let mut frames_per_second: Option<f64> = None;
-        let mut average_frames_per_second: Option<f64> = None;
-        let mut bits_per_raw_sample: Option<u8> = None;
-        let mut pix_fmt_bit_depth: Option<u8> = None;
-
-        // Parse key=value pairs from output
-        // Example output:
-        // ```
-        //  codec_name=h264
-        //  bit_rate=7345573
-        //  duration=2425.237007
-        //  size=2292495805
-        //  bit_rate=7562133
-        //  r_frame_rate=30/1
-        // ```
-        for line in stdout.lines() {
-            let line = line.trim();
-            if let Some((key, value)) = line.split_once('=') {
-                match key {
-                    "codec_name" => {
-                        if codec.is_empty() {
-                            codec = value.to_lowercase();
-                        }
-                    }
-                    "bit_rate" | "BPS" | "BPS-eng" | "TAG:BPS" | "TAG:BPS-eng" => {
-                        if bitrate_kbps.is_none()
-                            && let Ok(bps) = value.parse::<u64>()
-                            && bps > 0
-                        {
-                            bitrate_kbps = Some(bps / 1000);
-                        }
-                    }
-                    "size" => {
-                        if let Ok(size) = value.parse::<u64>() {
-                            size_bytes = Some(size);
-                        }
-                    }
-                    "duration" => {
-                        if let Ok(seconds) = value.parse::<f64>()
-                            && seconds.is_finite()
-                            && seconds > 0.0
-                        {
-                            duration = Some(seconds);
-                        }
-                    }
-                    "width" => {
-                        if width.is_none()
-                            && let Ok(w) = value.parse::<u32>()
-                        {
-                            width = Some(w);
-                        }
-                    }
-                    "height" => {
-                        if height.is_none()
-                            && let Ok(h) = value.parse::<u32>()
-                        {
-                            height = Some(h);
-                        }
-                    }
-                    "rotation" | "TAG:rotate" => {
-                        if rotation.is_none()
-                            && let Ok(degrees) = value.parse::<f64>()
-                        {
-                            rotation = Some(degrees);
-                        }
-                    }
-                    "bits_per_raw_sample" => {
-                        if bits_per_raw_sample.is_none()
-                            && let Ok(depth) = value.parse::<u8>()
-                            && depth > 0
-                        {
-                            bits_per_raw_sample = Some(depth);
-                        }
-                    }
-                    "pix_fmt" => {
-                        if pix_fmt_bit_depth.is_none() {
-                            pix_fmt_bit_depth = cli_tools_media::video_info::bit_depth_from_pixel_format(value);
-                        }
-                    }
-                    "r_frame_rate" | "avg_frame_rate" => {
-                        let candidate = if key == "r_frame_rate" {
-                            &mut frames_per_second
-                        } else {
-                            &mut average_frames_per_second
-                        };
-                        if candidate.is_none()
-                            && let Some((numerator, denominator)) = value.split_once('/')
-                            && let (Ok(numerator), Ok(denominator)) =
-                                (numerator.parse::<f64>(), denominator.parse::<f64>())
-                            && denominator > 0.0
-                        {
-                            let fps = numerator / denominator;
-                            if (1.0..=240.0).contains(&fps) {
-                                *candidate = Some(fps);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Validate required fields
-        if codec.is_empty() {
-            anyhow::bail!("failed to detect video codec");
-        }
-        let Some(bitrate_kbps) = bitrate_kbps else {
-            anyhow::bail!("failed to detect bitrate");
-        };
-        let Some(duration) = duration else {
-            anyhow::bail!("failed to detect duration");
-        };
-        let Some(width) = width else {
-            anyhow::bail!("failed to detect video width");
-        };
-        let Some(height) = height else {
-            anyhow::bail!("failed to detect video height");
-        };
-        // Width and height describe the displayed picture, as in the shared scan cache,
-        // so a video stored sideways reports its coded height as the width.
-        let (width, height) = if rotation.is_some_and(cli_tools_media::video_info::is_quarter_turn) {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        let Some(frames_per_second) = frames_per_second.or(average_frames_per_second) else {
-            anyhow::bail!("failed to detect framerate");
-        };
-
-        let bit_depth = bits_per_raw_sample.or(pix_fmt_bit_depth).unwrap_or(8);
-
-        let warning = if stderr.is_empty() {
-            None
-        } else {
-            Some(stderr.trim().to_string())
-        };
+        let info = SharedVideoInfo::parse_ffprobe_output(stdout);
+        let codec = info.codec.context("failed to detect video codec")?;
+        let bitrate_kbps = info.bitrate_kbps.context("failed to detect bitrate")?;
+        let duration = info.duration.context("failed to detect duration")?;
+        let resolution = info.resolution.context("failed to detect video resolution")?;
+        let frames_per_second = info.frames_per_second.context("failed to detect framerate")?;
 
         // Fall back to file metadata for size if not in ffprobe output
-        let size_bytes = size_bytes.unwrap_or_else(|| fs::metadata(path).map_or(0, |metadata| metadata.len()));
+        let size_bytes = info
+            .size_bytes
+            .unwrap_or_else(|| fs::metadata(path).map_or(0, |metadata| metadata.len()));
 
         Ok(Self {
             codec,
             bitrate_kbps,
             size_bytes,
             duration,
-            width,
-            height,
+            width: resolution.width,
+            height: resolution.height,
             frames_per_second,
-            bit_depth,
-            warning,
+            bit_depth: info.bit_depth.unwrap_or(8),
+            warning: (!stderr.is_empty()).then(|| stderr.trim().to_string()),
         })
     }
 
@@ -1359,6 +1228,22 @@ mod video_info_tests {
         let result = VideoInfo::from_ffprobe_output(output, "", Path::new("test.mp4"));
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("duration"));
+    }
+
+    #[test]
+    fn from_ffprobe_output_skips_a_placeholder_bitrate_tag() {
+        let output = format!("BPS=128\n{}", sample_ffprobe_output());
+        let info = VideoInfo::from_ffprobe_output(&output, "", Path::new("test.mkv")).unwrap();
+        assert_eq!(info.bitrate_kbps, 7345);
+    }
+
+    #[test]
+    fn from_ffprobe_output_fails_without_width_or_height() {
+        for missing in ["width=1920\n", "height=1080\n"] {
+            let output = sample_ffprobe_output().replace(missing, "");
+            let result = VideoInfo::from_ffprobe_output(&output, "", Path::new("test.mp4"));
+            assert!(result.unwrap_err().to_string().contains("resolution"));
+        }
     }
 
     #[test]
