@@ -8,7 +8,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use cli_tools_common::{
-    MoveResult, OverwritePolicy, PathChange, has_name_windows_trims, safe_move_file, with_verbatim_prefix,
+    MoveResult, OverwritePolicy, PathChange, has_name_windows_trims, move_to_trash, safe_move_file,
+    with_verbatim_prefix,
 };
 use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, LockRefusal, lock_or_skip};
 use filefind_common::normalize_drive_root;
@@ -102,7 +103,7 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
         if path_is_verbatim(path) {
             bail!("The trash cannot take a name that ends in a space or a dot");
         }
-        trash::delete(path).map_err(|error| anyhow::anyhow!("{error}"))
+        Ok(move_to_trash(path)?)
     })
 }
 

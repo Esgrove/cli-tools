@@ -29,7 +29,6 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sig
 tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["timeout", "trace"] }
 tracing = { workspace = true }
-trash = { workspace = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
