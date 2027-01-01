@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{format_number, print_cyan, print_error, print_green, print_yellow};
+use cli_tools_common::{format_number, get_user_confirmation, print_cyan, print_error, print_green, print_yellow};
 use colored::Colorize;
 use filefind_common::{Config, DaemonStateInfo, Database, IndexedVolume, IpcClient};
 use tracing::{error, info};
@@ -373,11 +373,7 @@ fn remove_volume_with_running_check(
             volume.mount_point.bold(),
             database_path.display()
         );
-        print!("Are you sure? [y/N] ");
-        std::io::Write::flush(&mut std::io::stdout())?;
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
-        if !input.trim().eq_ignore_ascii_case("y") {
+        if !get_user_confirmation("Are you sure?", false)? {
             println!("Aborted");
             return Ok(());
         }

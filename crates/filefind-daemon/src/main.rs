@@ -29,7 +29,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[cfg(windows)]
 use windows::Win32::System::Console::FreeConsole;
 
-use cli_tools_common::{format_number, print_cyan, print_green};
+use cli_tools_common::{format_number, get_user_confirmation, print_cyan, print_green};
 use filefind_common::{Config, IpcClient, LogLevel, get_log_directory};
 
 /// Background file indexing daemon for filefind
@@ -293,13 +293,7 @@ fn reset_database_with_running_check(database_path: &Path, force: bool, daemon_r
         }
 
         println!("This will reset the database at: {}", database_path.display());
-        print!("Are you sure? [y/N] ");
-        std::io::Write::flush(&mut std::io::stdout())?;
-
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
-
-        if !input.trim().eq_ignore_ascii_case("y") {
+        if !get_user_confirmation("Are you sure?", false)? {
             println!("Aborted");
             return Ok(());
         }
