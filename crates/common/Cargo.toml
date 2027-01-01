@@ -54,7 +54,11 @@ ipc = [
     "windows-sys/Win32_System_Pipes",
 ]
 test-support = ["dep:tempfile"]
-transfer = []
+transfer = [
+    "windows-sys/Win32_System_Power",
+    "windows-sys/Win32_System_SystemServices",
+    "windows-sys/Win32_System_Threading",
+]
 
 [dev-dependencies]
 fearless_simd = { workspace = true, features = ["force_support_fallback"] }

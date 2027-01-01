@@ -329,7 +329,8 @@ A binary only crate keeps its binary in `src/main.rs`.
       connecting with a timeout in `ipc/client.rs`,
       and an exclusive listener on a named pipe or a Unix socket in `ipc/server.rs`
     - The `transfer` feature adds `file_handling/pipelined_copy.rs`,
-      which copies large files with overlapping reads and writes past the file cache
+      which copies large files with overlapping reads and writes past the file cache,
+      and `power.rs`, which keeps the computer awake during a long job
     - The `test-support` feature adds `test_support.rs` with `TempTree`,
       which builds nested temporary trees and snapshots them for tests,
       `isolated_command`, which runs a tool apart from the user's config and databases,

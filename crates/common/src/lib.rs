@@ -24,6 +24,8 @@ pub mod ipc;
 mod name_normalization;
 mod paths;
 mod physical_drive;
+#[cfg(feature = "transfer")]
+mod power;
 mod print;
 mod prompt;
 pub mod simd;
@@ -77,6 +79,8 @@ pub use paths::{
 #[cfg(windows)]
 pub use physical_drive::mapped_share;
 pub use physical_drive::{DriveId, PhysicalDrive, normalize_drive_name, physical_drive};
+#[cfg(feature = "transfer")]
+pub use power::PowerRequest;
 pub use print::{
     ColorEnv, ColorStyle, colors_enabled_for_stderr, colors_enabled_for_stdout, init_colors, print_bold, print_cyan,
     print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_note, print_red_bold,
