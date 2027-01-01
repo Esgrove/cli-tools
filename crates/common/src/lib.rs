@@ -64,12 +64,15 @@ pub use formatting::{
 pub use name_normalization::{CODEC_PATTERNS, normalize_stem, normalize_stem_cow, strip_ignored_prefixes};
 pub use paths::{
     FileNameParts, append_extension_to_path, get_normalized_dir_name, get_normalized_file_name_and_extension,
-    get_unique_path, get_unique_path_with_reservations, get_unique_path_with_reservations_from, has_name_windows_trims,
+    get_relative_path_from_current_working_directory, get_relative_path_or_filename, get_unique_path,
+    get_unique_path_with_reservations, get_unique_path_with_reservations_from, has_name_windows_trims,
     insert_suffix_before_extension, into_nfc, is_directory_empty, is_hidden, is_hidden_path, is_system_directory,
-    is_system_directory_path, move_to_trash, resolve_input_path, resolve_input_path_preserving_symlink,
-    resolve_input_path_str, resolve_output_path, resolve_required_input_path, resolve_required_input_path_str,
-    should_skip_entry, should_skip_path, split_file_name, trash_or_delete, trash_or_delete_file, with_verbatim_prefix,
-    without_verbatim_prefix,
+    is_system_directory_path, lowercase_extension, move_to_trash, nearest_containing_root, os_str_to_string,
+    path_to_file_extension_string, path_to_file_stem_string, path_to_filename_string, path_to_slash_string,
+    path_to_string, path_to_string_relative, path_to_string_relative_to, relative_path_within, resolve_input_path,
+    resolve_input_path_preserving_symlink, resolve_input_path_str, resolve_input_paths, resolve_output_path,
+    resolve_required_input_path, resolve_required_input_path_str, should_skip_entry, should_skip_path, split_file_name,
+    trash_or_delete, trash_or_delete_file, with_verbatim_prefix, without_verbatim_prefix,
 };
 #[cfg(windows)]
 pub use physical_drive::mapped_share;
@@ -83,12 +86,9 @@ pub use prompt::get_user_confirmation;
 pub use unix_time::{system_time_to_unix_nanos, system_time_to_unix_seconds, unix_now_seconds};
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, detach_process,
-    file_name_problem, find_command, find_command_in, get_relative_path_from_current_working_directory,
-    get_relative_path_or_filename, glob_to_regex, leading_whitespace, lowercase_extension, nearest_containing_root,
-    normalize_extensions, original_end_for_lowercase_prefix, os_str_to_string, path_to_file_extension_string,
-    path_to_file_stem_string, path_to_filename_string, path_to_slash_string, path_to_string, path_to_string_relative,
-    path_to_string_relative_to, relative_path_within, resolve_input_paths, starts_with_ignore_case, strings_from,
-    strip_ansi_codes, unique_in_order, windows_file_name_problem,
+    file_name_problem, find_command, find_command_in, glob_to_regex, leading_whitespace, normalize_extensions,
+    original_end_for_lowercase_prefix, starts_with_ignore_case, strings_from, strip_ansi_codes, unique_in_order,
+    windows_file_name_problem,
 };
 
 use std::sync::LazyLock;

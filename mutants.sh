@@ -166,6 +166,7 @@ run_target() {
                 -f crates/common/src/date.rs
                 -f crates/common/src/simd.rs
                 -f crates/common/src/utils.rs
+                -f crates/common/src/paths.rs
                 -f crates/common/src/batch_rename.rs
             )
             ;;

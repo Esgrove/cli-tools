@@ -1,10 +1,9 @@
-//! Path and text helpers shared by the `cli-tools` binaries.
+//! Small helpers shared by the `cli-tools` binaries.
 //!
-//! Holds the conversions from paths to display strings with invalid Unicode handling,
-//! the helpers that shorten a path for printing by making it relative to a root,
-//! the small text helpers several tools need,
+//! Holds the text helpers several tools need,
 //! such as reading the leading whitespace of a line and translating a glob into a regular expression,
-//! and the lookup of executables on `PATH`.
+//! the name filter and the directory walk of the tools that collect files,
+//! the checks of file names, and the lookup of executables on `PATH`.
 
 use std::collections::HashSet;
 use std::env;
@@ -21,6 +20,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use walkdir::WalkDir;
+
+use crate::path_to_filename_string;
 
 /// Longest file name in UTF-8 bytes that APFS and ext4 accept, which also fits the 255 UTF-16 units of NTFS.
 const MAXIMUM_FILE_NAME_BYTES: usize = 255;
@@ -130,122 +131,6 @@ impl WalkOptions {
     }
 }
 
-/// Convert `OsStr` to String with invalid Unicode handling.
-pub fn os_str_to_string(name: &OsStr) -> String {
-    name.to_str().map_or_else(
-        || name.to_string_lossy().replace('\u{FFFD}', ""),
-        std::string::ToString::to_string,
-    )
-}
-
-/// Convert given path to string with invalid Unicode handling.
-pub fn path_to_string(path: &Path) -> String {
-    path.to_str().map_or_else(
-        || path.to_string_lossy().to_string().replace('\u{FFFD}', ""),
-        std::string::ToString::to_string,
-    )
-}
-
-/// Convert given path to a string with forward slash separators for display.
-///
-/// Windows accepts forward slashes, so the result works in Git Bash, `PowerShell`, and cmd alike,
-/// and paths joined from parts with different separators print consistently.
-/// Other platforms return the path unchanged, since a backslash is a valid file name character there.
-#[must_use]
-pub fn path_to_slash_string(path: &Path) -> String {
-    let text = path_to_string(path);
-    if cfg!(windows) { text.replace('\\', "/") } else { text }
-}
-
-/// Convert given path to filename string with invalid Unicode handling.
-#[must_use]
-pub fn path_to_filename_string(path: &Path) -> String {
-    os_str_to_string(path.file_name().unwrap_or_default())
-}
-
-/// Convert given path to file stem string with invalid Unicode handling.
-#[must_use]
-pub fn path_to_file_stem_string(path: &Path) -> String {
-    os_str_to_string(path.file_stem().unwrap_or_default())
-}
-
-/// Convert given path to file extension lowercase string with invalid Unicode handling.
-#[must_use]
-pub fn path_to_file_extension_string(path: &Path) -> String {
-    os_str_to_string(path.extension().unwrap_or_default()).to_lowercase()
-}
-
-/// Get the file extension from a string path and return it in lowercase.
-#[must_use]
-pub fn lowercase_extension(path: &str) -> Option<String> {
-    Path::new(path)
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-}
-
-/// Get relative path and convert to string with invalid unicode handling.
-#[must_use]
-pub fn path_to_string_relative(path: &Path) -> String {
-    path_to_string(&get_relative_path_from_current_working_directory(path))
-}
-
-/// Path relative to the given working directory for display.
-///
-/// Taking the directory as an argument keeps a run from asking the system for it once per file,
-/// which is what [`path_to_string_relative`] does.
-#[must_use]
-pub fn path_to_string_relative_to(path: &Path, working_directory: Option<&Path>) -> String {
-    path_to_string(
-        working_directory
-            .and_then(|directory| path.strip_prefix(directory).ok())
-            .unwrap_or(path),
-    )
-}
-
-/// Gets the relative path or filename from a full path based on a root directory.
-///
-/// If the full path is within the root directory, the function returns the relative path.
-/// Otherwise, it returns just the filename. If the filename cannot be determined, the full path is returned.
-///
-/// ```rust
-/// use std::path::Path;
-/// use cli_tools_common::get_relative_path_or_filename;
-///
-/// let root = Path::new("/root/dir");
-/// let full_path = root.join("subdir/file.txt");
-/// let relative_path = get_relative_path_or_filename(&full_path, root);
-/// assert_eq!(relative_path, "subdir/file.txt");
-///
-/// let outside_path = Path::new("/root/dir/another.txt");
-/// let relative_or_filename = get_relative_path_or_filename(&outside_path, root);
-/// assert_eq!(relative_or_filename, "another.txt");
-/// ```
-#[must_use]
-pub fn get_relative_path_or_filename(full_path: &Path, root: &Path) -> String {
-    if full_path == root {
-        return os_str_to_string(full_path.file_name().unwrap_or_default());
-    }
-    full_path.strip_prefix(root).map_or_else(
-        |_| {
-            full_path.file_name().map_or_else(
-                || full_path.display().to_string(),
-                |name| name.to_string_lossy().to_string(),
-            )
-        },
-        |relative_path| relative_path.display().to_string(),
-    )
-}
-
-/// Convert the given path to be relative to the current working directory.
-/// Returns the original path if the relative path cannot be created.
-#[must_use]
-pub fn get_relative_path_from_current_working_directory(path: &Path) -> PathBuf {
-    env::current_dir().map_or_else(
-        |_| path.to_path_buf(),
-        |current_dir| path.strip_prefix(&current_dir).unwrap_or(path).to_path_buf(),
-    )
-}
-
 /// Leading whitespace of a line.
 #[must_use]
 pub fn leading_whitespace(line: &str) -> &str {
@@ -332,35 +217,6 @@ pub fn windows_file_name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Return `path` relative to `root`, using filesystem identity when the textual prefixes differ.
-///
-/// The root itself gives an empty path, and a path outside the root gives `None`.
-#[must_use]
-pub fn relative_path_within(path: &Path, root: &Path) -> Option<PathBuf> {
-    if crate::paths_refer_to_same_file(path, root) {
-        return Some(PathBuf::new());
-    }
-
-    if let Ok(relative_path) = path.strip_prefix(root) {
-        return Some(relative_path.to_path_buf());
-    }
-
-    path.ancestors()
-        .find(|ancestor| crate::paths_refer_to_same_file(ancestor, root))
-        .and_then(|matching_root| path.strip_prefix(matching_root).ok())
-        .map(Path::to_path_buf)
-}
-
-/// Return the root that most closely contains `path` textually, preferring the deepest matching root.
-#[must_use]
-pub fn nearest_containing_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
-    roots
-        .iter()
-        .filter_map(|root| path.strip_prefix(root).ok().map(|relative| (root.as_path(), relative)))
-        .min_by_key(|(_, relative)| relative.components().count())
-        .map(|(root, _)| root)
-}
-
 /// Convert an editorconfig glob into an anchored regular expression.
 #[must_use]
 pub fn glob_to_regex(glob: &str) -> Option<Regex> {
@@ -432,28 +288,6 @@ pub fn count_files(directory: &Path) -> usize {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
         .count()
-}
-
-/// Resolve a list of CLI input paths to canonical absolute paths, deduplicated in order.
-///
-/// When `paths` is empty, resolves the current working directory.
-/// When `paths` is non-empty, every entry must be non-empty and exist on disk.
-///
-/// # Errors
-/// Returns an error if any path is empty, missing, or inaccessible.
-pub fn resolve_input_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    if paths.is_empty() {
-        return Ok(vec![crate::resolve_input_path(None)?]);
-    }
-    let mut resolved = Vec::with_capacity(paths.len());
-    let mut seen = HashSet::with_capacity(paths.len());
-    for path in paths {
-        let canonical = crate::resolve_required_input_path(path)?;
-        if seen.insert(canonical.clone()) {
-            resolved.push(canonical);
-        }
-    }
-    Ok(resolved)
 }
 
 /// Normalize file extensions by trimming whitespace, stripping leading dots, lowercasing, and deduplicating.
@@ -810,20 +644,6 @@ mod test_unification_helpers {
     }
 
     #[test]
-    fn resolve_input_paths_deduplicates_preserving_order() {
-        let dir = TempDir::new().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
-
-        let resolved = resolve_input_paths(&[b.clone(), a.clone(), b]).unwrap();
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0], dunce::canonicalize(dir.path().join("b")).unwrap());
-        assert_eq!(resolved[1], dunce::canonicalize(&a).unwrap());
-    }
-
-    #[test]
     fn collect_entries_skips_hidden_and_symlinks() {
         let dir = TempDir::new().unwrap();
         let visible = dir.path().join("movie.mp4");
@@ -985,166 +805,6 @@ mod test_glob_escapes_and_boundaries {
         assert!(!caret_hyphen_dot.is_match("."));
         assert!(!caret_hyphen_dot.is_match("/"));
         assert!(caret_hyphen_dot.is_match("a"));
-    }
-}
-
-#[cfg(test)]
-mod test_path_strings {
-    use super::*;
-
-    #[test]
-    fn path_to_string_basic() {
-        let path = Path::new("test/path/file.txt");
-        assert_eq!(path_to_string(path), "test/path/file.txt");
-    }
-
-    #[test]
-    fn path_to_slash_string_keeps_forward_slashes() {
-        let path = Path::new("target/xtask-logs").join("run").join("task.log");
-        assert_eq!(path_to_slash_string(&path), "target/xtask-logs/run/task.log");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn path_to_slash_string_replaces_backslashes_on_windows() {
-        let path = Path::new(r"C:\Users\name\project\xtask.toml");
-        assert_eq!(path_to_slash_string(path), "C:/Users/name/project/xtask.toml");
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn path_to_slash_string_keeps_backslashes_in_unix_file_names() {
-        let path = Path::new(r"dir/name\with\backslashes");
-        assert_eq!(path_to_slash_string(path), r"dir/name\with\backslashes");
-    }
-
-    #[test]
-    fn path_to_filename_string_basic() {
-        let path = Path::new("test/path/file.txt");
-        assert_eq!(path_to_filename_string(path), "file.txt");
-    }
-
-    #[test]
-    fn path_to_file_stem_string_basic() {
-        let path = Path::new("test/path/file.txt");
-        assert_eq!(path_to_file_stem_string(path), "file");
-    }
-
-    #[test]
-    fn path_to_file_extension_string_basic() {
-        let path = Path::new("test/path/file.TXT");
-        assert_eq!(path_to_file_extension_string(path), "txt");
-    }
-
-    #[test]
-    fn path_to_file_extension_string_no_extension() {
-        let path = Path::new("README");
-        assert_eq!(path_to_file_extension_string(path), "");
-    }
-
-    #[test]
-    fn lowercase_extension_basic() {
-        assert_eq!(lowercase_extension("test/path/file.TXT"), Some("txt".to_string()));
-    }
-
-    #[test]
-    fn lowercase_extension_no_extension() {
-        assert_eq!(lowercase_extension("README"), None);
-    }
-
-    #[test]
-    fn os_str_to_string_basic() {
-        let os_str = OsStr::new("test.txt");
-        assert_eq!(os_str_to_string(os_str), "test.txt");
-    }
-}
-
-#[cfg(test)]
-mod test_relative_paths {
-    use super::*;
-
-    #[test]
-    fn get_relative_path_or_filename_within_root() {
-        let root = Path::new("/root/dir");
-        let full_path = root.join("subdir/file.txt");
-        let result = get_relative_path_or_filename(&full_path, root);
-        assert_eq!(result, "subdir/file.txt");
-    }
-
-    #[test]
-    fn get_relative_path_or_filename_same_as_root() {
-        let root = Path::new("/root/dir");
-        let result = get_relative_path_or_filename(root, root);
-        assert_eq!(result, "dir");
-    }
-
-    #[test]
-    fn get_relative_path_or_filename_outside_root() {
-        let root = Path::new("/some/root");
-        let path = Path::new("/different/path/file.txt");
-        let result = get_relative_path_or_filename(path, root);
-        assert_eq!(result, "file.txt");
-    }
-
-    #[test]
-    fn get_relative_path_or_filename_no_filename() {
-        let root = Path::new("/some/root");
-        let path = Path::new("/");
-        let result = get_relative_path_or_filename(path, root);
-        // Should return the full path display when no filename
-        assert_ne!(result, "");
-    }
-
-    #[test]
-    fn get_relative_path_from_cwd_returns_path() {
-        let path = Path::new("some/relative/path.txt");
-        let result = get_relative_path_from_current_working_directory(path);
-        // Should return the same path since it's already relative
-        assert_eq!(result, path);
-    }
-
-    #[test]
-    fn path_to_string_relative_converts() {
-        let path = Path::new("test/file.txt");
-        let result = path_to_string_relative(path);
-        assert!(result.contains("file.txt"));
-    }
-
-    #[test]
-    fn relative_path_strips_current_working_directory() -> anyhow::Result<()> {
-        let current_directory = env::current_dir()?;
-        let absolute_path = current_directory.join("nested").join("file.txt");
-
-        assert_eq!(
-            get_relative_path_from_current_working_directory(&absolute_path),
-            PathBuf::from("nested").join("file.txt")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_path_in_the_given_working_directory_is_shown_relative() {
-        let directory = Path::new("/root/dir");
-        let path = directory.join("src").join("lib.rs");
-        assert_eq!(
-            path_to_string_relative_to(&path, Some(directory)),
-            format!("src{}lib.rs", std::path::MAIN_SEPARATOR)
-        );
-    }
-
-    #[test]
-    fn a_path_outside_the_given_working_directory_is_shown_as_it_is() {
-        let path = Path::new("/elsewhere/outside.rs");
-        assert_eq!(
-            path_to_string_relative_to(path, Some(Path::new("/root/dir"))),
-            path_to_string(path)
-        );
-    }
-
-    #[test]
-    fn without_a_working_directory_the_path_is_shown_as_it_is() {
-        let path = Path::new("/root/dir/src/lib.rs");
-        assert_eq!(path_to_string_relative_to(path, None), path_to_string(path));
     }
 }
 
@@ -1436,56 +1096,6 @@ mod test_unique_in_order {
     #[test]
     fn empty_input_gives_empty_output() {
         assert_eq!(unique_in_order(Vec::new()), Vec::<String>::new());
-    }
-}
-
-#[cfg(test)]
-mod test_root_relative_paths {
-    use super::*;
-
-    #[test]
-    fn relative_path_within_strips_the_root() {
-        let path = Path::new("/media/root/shows/file.mp4");
-        assert_eq!(
-            relative_path_within(path, Path::new("/media/root")),
-            Some(PathBuf::from("shows/file.mp4"))
-        );
-    }
-
-    #[test]
-    fn relative_path_within_gives_none_outside_the_root() {
-        assert_eq!(
-            relative_path_within(Path::new("/other/file.mp4"), Path::new("/media/root")),
-            None
-        );
-    }
-
-    #[test]
-    fn relative_path_within_follows_a_symlinked_root() {
-        let temp = tempfile::tempdir().expect("should create temp dir");
-        let real_root = temp.path().join("real");
-        std::fs::create_dir_all(real_root.join("nested")).expect("should create directories");
-        let canonical_root = real_root.canonicalize().expect("should canonicalize");
-
-        assert_eq!(
-            relative_path_within(&canonical_root.join("nested"), &real_root),
-            Some(PathBuf::from("nested"))
-        );
-        assert_eq!(relative_path_within(&real_root, &real_root), Some(PathBuf::new()));
-    }
-
-    #[test]
-    fn nearest_containing_root_prefers_the_deepest_root() {
-        let roots = [PathBuf::from("/media"), PathBuf::from("/media/shows")];
-        assert_eq!(
-            nearest_containing_root(Path::new("/media/shows/a/file.mp4"), &roots),
-            Some(Path::new("/media/shows"))
-        );
-        assert_eq!(
-            nearest_containing_root(Path::new("/media/movies/file.mp4"), &roots),
-            Some(Path::new("/media"))
-        );
-        assert_eq!(nearest_containing_root(Path::new("/other/file.mp4"), &roots), None);
     }
 }
 
