@@ -104,8 +104,9 @@ impl AlignedBuffer {
 /// `progress` receives the size of every written chunk on the calling thread, and stops the copy by returning false.
 ///
 /// # Errors
-/// Returns `InvalidInput` if the source is not a file, is the target, or changed while it was copied,
-/// [`io::ErrorKind::Interrupted`] if `progress` stopped the copy, or any I/O error from copying.
+/// Returns `InvalidInput` if the source is not a file, is the target of a copy that is not part of a move,
+/// or changed while it was copied, [`io::ErrorKind::Interrupted`] if `progress` stopped the copy,
+/// or any I/O error from copying.
 pub fn stage_file_copy_pipelined(
     source: &Path,
     target: &Path,

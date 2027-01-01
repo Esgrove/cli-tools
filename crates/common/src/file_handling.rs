@@ -50,7 +50,6 @@ use identity::same_entry_metadata_without_following;
 use identity::{
     has_valid_windows_file_id, paths_refer_to_same_file_by_canonical_path, same_windows_file_id, windows_file_reference,
 };
-use staged_copy::stage_moved_file;
 
 pub use copy::{
     copy_dir_recursive, copy_dir_recursive_exclusive, copy_file_with_times, create_unique_sibling_directory,
@@ -66,7 +65,7 @@ pub use pipelined_copy::{ChunkObserver, PipelineOptions, read_file_unbuffered, s
 pub use progress_copy::CopyProgress;
 pub use staged_copy::{
     CopyOptions, CopyOutcome, STAGED_COPY_EXTENSION, StagedCopy, copy_file_with_progress, remove_copied_source,
-    stage_file_copy,
+    stage_file_copy, stage_file_copy_observed,
 };
 pub use staged_file::StagedFile;
 
@@ -342,7 +341,7 @@ pub fn move_file_by_copy(
         return publish_result;
     }
 
-    let staged = stage_moved_file(source, destination, CopyOptions::new(policy), progress)?;
+    let staged = stage_file_copy(source, destination, CopyOptions::new(policy).with_move(true), progress)?;
     if let Some(verify) = verify_copy {
         verify(source, staged.path())?;
     }

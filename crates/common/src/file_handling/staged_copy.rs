@@ -33,6 +33,10 @@ pub struct CopyOptions {
     pub flush: bool,
     /// Copy the alternate data streams on Windows, where the target file system has them.
     pub streams: bool,
+    /// The copy is part of a move, so the source is removed once the copy is published.
+    ///
+    /// The target may be a link to the source then, since publishing the copy replaces that link.
+    pub is_move: bool,
 }
 
 /// A finished copy in a temporary sibling of its target, waiting to be published.
@@ -83,6 +87,14 @@ pub(super) struct CopyFiles<'a> {
     pub(super) source_size: u64,
 }
 
+/// Reader that shows every chunk it reads to a callback.
+struct ObservedReader<'a, R> {
+    /// The reader that the bytes come from.
+    reader: R,
+    /// Callback that sees the bytes of every read in order.
+    observe: &'a mut dyn FnMut(&[u8]),
+}
+
 /// Result of copying or publishing one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
@@ -100,6 +112,7 @@ impl CopyOptions {
             policy,
             flush: false,
             streams: true,
+            is_move: false,
         }
     }
 
@@ -114,6 +127,13 @@ impl CopyOptions {
     #[must_use]
     pub const fn with_streams(mut self, streams: bool) -> Self {
         self.streams = streams;
+        self
+    }
+
+    /// Set whether the copy is part of a move, which may replace a link to the source.
+    #[must_use]
+    pub const fn with_move(mut self, is_move: bool) -> Self {
+        self.is_move = is_move;
         self
     }
 }
@@ -166,6 +186,14 @@ impl Drop for StagedCopy {
     }
 }
 
+impl<R: io::Read> io::Read for ObservedReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        (self.observe)(buffer.get(..count).unwrap_or_default());
+        Ok(count)
+    }
+}
+
 /// Copy one file, keeping its modification time and permissions, and report the copied bytes to `progress`.
 ///
 /// On Windows the copy also keeps the creation time, the hidden, system, and archive attributes,
@@ -197,8 +225,9 @@ pub fn copy_file_with_progress(
 /// On Windows the file it points to is copied, since creating links needs extra privileges there.
 ///
 /// # Errors
-/// Returns `InvalidInput` if the source is not a file, is the target, or changed while it was copied,
-/// [`io::ErrorKind::Interrupted`] if `progress` stopped the copy, or any I/O error from copying.
+/// Returns `InvalidInput` if the source is not a file, is the target of a copy that is not part of a move,
+/// or changed while it was copied, [`io::ErrorKind::Interrupted`] if `progress` stopped the copy,
+/// or any I/O error from copying.
 pub fn stage_file_copy(
     source: &Path,
     target: &Path,
@@ -206,6 +235,28 @@ pub fn stage_file_copy(
     progress: Option<CopyProgress<'_>>,
 ) -> io::Result<StagedCopy> {
     stage_copy_with(source, target, options, |files| write_contents(&files, progress))
+}
+
+/// Copy one file to a temporary sibling of `target` like [`stage_file_copy`], and show its bytes to `observe`.
+///
+/// `observe` sees every chunk of the source in order, so a caller can hash the source without reading it twice.
+///
+/// # Errors
+/// Returns the errors of [`stage_file_copy`].
+pub fn stage_file_copy_observed(
+    source: &Path,
+    target: &Path,
+    options: CopyOptions,
+    observe: &mut dyn FnMut(&[u8]),
+    progress: CopyProgress<'_>,
+) -> io::Result<StagedCopy> {
+    stage_copy_with(source, target, options, |files| {
+        let mut reader = ObservedReader {
+            reader: files.source,
+            observe,
+        };
+        progress_copy::copy_with_progress(&mut reader, &mut { files.target }, progress)
+    })
 }
 
 /// Remove the source of a move once its copy is published.
@@ -223,19 +274,6 @@ pub fn remove_copied_source(source: &Path, identity: Option<RegularFileIdentity>
     )
 }
 
-/// Stage the copy of a regular file that is being moved to `target`.
-///
-/// The target may be a hard link or a symbolic link to the source,
-/// since publishing the copy replaces that link and the source is removed afterwards.
-pub(super) fn stage_moved_file(
-    source: &Path,
-    target: &Path,
-    options: CopyOptions,
-    progress: Option<CopyProgress<'_>>,
-) -> io::Result<StagedCopy> {
-    stage_contents(source, target, options, |files| write_contents(&files, progress))
-}
-
 /// Stage a copy whose bytes are moved by `write`, which returns the number of bytes it wrote.
 ///
 /// Everything around the bytes is shared by the plain and the pipelined copy:
@@ -250,7 +288,7 @@ pub(super) fn stage_copy_with(
     if fs::symlink_metadata(source)?.file_type().is_symlink() {
         return stage_symlink(source, target);
     }
-    if paths_refer_to_same_file(source, target) {
+    if !options.is_move && paths_refer_to_same_file(source, target) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -261,16 +299,6 @@ pub(super) fn stage_copy_with(
         ));
     }
 
-    stage_contents(source, target, options, write)
-}
-
-/// Stage a copy of one file without comparing the source with the target.
-fn stage_contents(
-    source: &Path,
-    target: &Path,
-    options: CopyOptions,
-    write: impl FnOnce(CopyFiles<'_>) -> io::Result<u64>,
-) -> io::Result<StagedCopy> {
     let is_symlink = fs::symlink_metadata(source)?.file_type().is_symlink();
     let source_file = fs::File::open(source)?;
     let identity = RegularFileIdentity::from_open_file(&source_file)?;
@@ -582,6 +610,53 @@ mod test_copy_file_with_progress {
             let stream = fs::read_to_string(format!("{}:Zone.Identifier", target.display()));
             assert_eq!(stream.ok().as_deref(), streams.then_some("[ZoneTransfer]"));
         }
+    }
+
+    #[test]
+    fn an_observer_sees_every_byte_of_the_source_once() {
+        let tree = TempTree::new();
+        let content: Vec<u8> = (0..3 * 1024 * 1024 + 17)
+            .map(|index: u32| index.to_le_bytes()[0])
+            .collect();
+        for (name, content) in [("large.bin", content), ("empty.bin", Vec::new())] {
+            let source = tree.file_with(name, &content);
+            let mut observed = Vec::new();
+            let reported = std::cell::Cell::new(0);
+
+            let staged = stage_file_copy_observed(
+                &source,
+                &tree.join("target.bin"),
+                OVERWRITE,
+                &mut |chunk| observed.extend_from_slice(chunk),
+                &|bytes| {
+                    reported.set(reported.get() + bytes);
+                    true
+                },
+            )
+            .unwrap();
+
+            assert!(observed == content, "{name}");
+            assert!(fs::read(staged.path()).unwrap() == content, "{name}");
+            assert_eq!(staged.bytes(), reported.get());
+            assert_eq!(reported.get(), content.len() as u64);
+        }
+    }
+
+    #[test]
+    fn only_a_move_may_replace_a_link_to_its_source() {
+        let tree = TempTree::new();
+        let source = tree.file_with("source.txt", "content");
+        let link = tree.join("link.txt");
+        fs::hard_link(&source, &link).unwrap();
+
+        let error = stage_file_copy(&source, &link, OVERWRITE, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let staged = stage_file_copy(&source, &link, OVERWRITE.with_move(true), None).unwrap();
+        let identity = staged.source_identity();
+        staged.publish(OverwritePolicy::Overwrite).unwrap();
+        remove_copied_source(&source, identity).unwrap();
+        assert_eq!(tree.snapshot(), ["link.txt: content"]);
     }
 
     #[test]
