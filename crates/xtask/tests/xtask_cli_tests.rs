@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, stderr, stdout};
 use cli_tools_xtask::Platform;
 
 const TASK_FILE: &str = r#"
@@ -187,11 +187,6 @@ fn run_xtask(directory: &Path, args: &[&str]) -> Output {
         .env("HOME", directory)
         .output()
         .expect("xtask should start")
-}
-
-/// Decode `output.stdout` as lossy UTF-8.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 #[test]
@@ -769,11 +764,6 @@ fn help_for_an_unknown_name_fails() {
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Unknown task or group 'deploy'"), "{error}");
-}
-
-/// Decode `output.stderr` as lossy UTF-8.
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]
