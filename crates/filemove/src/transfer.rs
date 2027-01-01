@@ -439,6 +439,7 @@ pub fn start_file(
     // A copy that is read back has to be on the drive, and so has every copy whose source is removed.
     let copy_options = CopyOptions::new(policy)
         .with_flush(verify_hash || context.operation == Operation::Move)
+        .with_move(context.operation == Operation::Move)
         .with_streams(options.streams);
     let staged = repeat(context, progress, || {
         with_parent_directory(&target, || {
@@ -1128,6 +1129,26 @@ mod test_transfer_file {
                 assert_eq!(tree.read("to/clip.mkv"), expected_target, "{policy} {can_rename}");
             }
         }
+    }
+
+    #[test]
+    fn a_move_replaces_a_link_to_its_source() {
+        let tree = TempTree::new();
+        tree.file_with("from/clip.mkv", "content");
+        let Some(target) = tree.try_symlink("from/clip.mkv", "to/clip.mkv") else {
+            return;
+        };
+        let file = planned(&tree, "from/clip.mkv", "to/clip.mkv");
+        let control = JobControl::new(options(VerifyMode::Hash, ConflictPolicy::Overwrite));
+        let progress = RecordedProgress::default();
+        let backend = FaultyBackend::new(Fault::None);
+
+        let done = run_with(&file, Operation::Move, &backend, &control, &progress, false).unwrap();
+
+        assert_eq!(done.result.outcome, FileOutcome::Copied { verified: true });
+        assert!(fs::symlink_metadata(target).unwrap().is_file());
+        assert_eq!(tree.read("to/clip.mkv"), "content");
+        assert_eq!(tree.files(), ["to/clip.mkv"]);
     }
 
     #[test]
