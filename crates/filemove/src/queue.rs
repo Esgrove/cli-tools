@@ -10,6 +10,7 @@
     reason = "the journal has to get the changes in the order the state had them, so they are sent under its lock"
 )]
 
+mod cleanup;
 mod job_files;
 mod journal_writer;
 mod run_observer;
@@ -27,6 +28,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use cleanup::{PendingCleanup, describe_kept};
 pub use job_files::{JobFile, JobFileState};
 use job_files::{JobFiles, is_failure};
 use journal_writer::JournalWriter;
@@ -144,6 +146,8 @@ struct QueueState {
     running: usize,
     /// How the queue was asked to stop, if it was.
     stop: Option<StopMode>,
+    /// What is being cleaned up after a crash, for jobs that do not run.
+    cleanups: Vec<PendingCleanup>,
 }
 
 /// One job.
@@ -248,6 +252,7 @@ impl JobQueue {
                 revision: 0,
                 running: 0,
                 stop: None,
+                cleanups: Vec::new(),
             }),
             changed: Condvar::new(),
         });
@@ -266,7 +271,12 @@ impl JobQueue {
                 state.scheduler.set_held(job.id, job.state == JobState::Paused);
                 waiting.push(job.id);
             }
+            let (id, state_of_job) = (job.id, job.state);
             state.jobs.push(job);
+            if state_of_job == JobState::Cancelled {
+                // The process may have ended before the cleanup did.
+                Shared::clean_up(&shared, &mut state, id);
+            }
         }
         drop(state);
         for id in waiting {
@@ -370,7 +380,7 @@ impl JobQueue {
         match command {
             JobCommand::Pause => self.shared.pause(state, id),
             JobCommand::Resume => self.shared.resume(state, id),
-            JobCommand::Cancel => self.shared.cancel(state, id),
+            JobCommand::Cancel => Shared::cancel(&self.shared, state, id),
             JobCommand::Start => {
                 state.job(id)?;
                 anyhow::ensure!(state.scheduler.force(id), "Job {id} is not waiting");
@@ -381,8 +391,7 @@ impl JobQueue {
             }
             JobCommand::Remove => {
                 anyhow::ensure!(state.job(id)?.state.is_final(), "Job {id} has not ended");
-                state.jobs.retain(|job| job.id != id);
-                self.shared.write_journal(move |journal| journal.remove(id));
+                Shared::remove(&self.shared, state, id);
                 Ok(())
             }
             JobCommand::Reorder(queue_move) => {
@@ -683,6 +692,9 @@ impl Shared {
                     .stop
                     .map_or(Ok(()), |_| Err(anyhow::anyhow!("The queue is stopping")))?;
                 state.requeue(id);
+                for cleanup in state.cleanups.iter_mut().filter(|cleanup| cleanup.id == id) {
+                    cleanup.is_removal = false;
+                }
                 self.store_order(state);
                 self.find_drives(id);
                 JobState::Waiting
@@ -692,22 +704,6 @@ impl Shared {
         };
         state.job(id)?.state = resumed;
         self.write_journal(move |journal| journal.set_state(id, resumed));
-        Ok(())
-    }
-
-    /// Stop a job for good.
-    fn cancel(&self, state: &mut QueueState, id: JobId) -> Result<()> {
-        let job = state.job(id)?;
-        anyhow::ensure!(!job.state.is_final(), "Job {id} has ended");
-        if job.is_active {
-            // The job ends when its thread is done with it.
-            job.is_cancelled = true;
-            job.control.cancel();
-            return Ok(());
-        }
-        job.state = JobState::Cancelled;
-        state.scheduler.remove(id);
-        self.write_journal(move |journal| journal.set_state(id, JobState::Cancelled));
         Ok(())
     }
 
@@ -737,6 +733,23 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Stop a job for good.
+    fn cancel(this: &Arc<Self>, state: &mut QueueState, id: JobId) -> Result<()> {
+        let job = state.job(id)?;
+        anyhow::ensure!(!job.state.is_final(), "Job {id} has ended");
+        if job.is_active {
+            // The job ends when its thread is done with it.
+            job.is_cancelled = true;
+            job.control.cancel();
+            return Ok(());
+        }
+        job.state = JobState::Cancelled;
+        state.scheduler.remove(id);
+        this.write_journal(move |journal| journal.set_state(id, JobState::Cancelled));
+        Self::clean_up(this, state, id);
+        Ok(())
+    }
+
     /// Start every job that may start, and tell everyone who waits that something changed.
     fn start_ready(this: &Arc<Self>, state: &mut QueueState) {
         if state.stop.is_none() {
@@ -754,6 +767,7 @@ impl Shared {
 
     /// Run a job until it ends or stops, and start the jobs that waited for it.
     fn run(this: &Arc<Self>, run: &JobRun) {
+        this.wait_for_cleanups(run);
         let job = Self::settle_names(this, run);
         let kept = clean_up_after_crash(&run.interrupted).kept;
         let settings = this
@@ -784,14 +798,7 @@ impl Shared {
             files_left: 0,
             error: Some("The transfer ended because of a bug".to_string()),
         });
-        let kept = (!kept.is_empty()).then(|| {
-            let paths: Vec<String> = kept.iter().map(|path| path.display().to_string()).collect();
-            format!(
-                "The source of an interrupted file is gone, so its copy was kept: {}",
-                paths.join(", ")
-            )
-        });
-        let message = kept
+        let message = describe_kept(&kept)
             .or(summary.error)
             .or_else(|| recorder.and_then(|recorder| recorder.take_error()));
 
@@ -985,6 +992,7 @@ const fn is_problem(result: &FileResult) -> bool {
 
 #[cfg(test)]
 mod test_job_queue {
+    use std::fs;
     use std::num::NonZeroUsize;
     use std::path::Path;
     use std::sync::mpsc;
@@ -1435,6 +1443,156 @@ mod test_job_queue {
             .filter(|file| file.starts_with("a ("))
             .collect();
         assert_eq!(copies, ["a (2)/1.txt", "a (2)/2.txt", "a (2)/3.txt"]);
+    }
+
+    /// A queue whose only job was in this state when its process crashed.
+    ///
+    /// It was moving `a/2.txt`, whose source was waiting for its removal, and copying `a/3.txt`.
+    /// With `is_lost` it was also copying a file whose source is gone now.
+    fn crashed(state: JobState, is_lost: bool) -> (Setup, JobId) {
+        let setup = Setup::new();
+        let id = setup.submit("a");
+        setup.wait_for_copy(id);
+        // A paused job does not start again by itself.
+        setup.queue.command(id, JobCommand::Pause).unwrap();
+        setup.queue.stop(StopMode::Cancel);
+        setup.gate.open();
+        assert!(setup.queue.wait_until_idle(WAIT));
+        setup.queue.close();
+
+        let tree = &setup.tree;
+        let mut names = vec!["a/2.txt", "a/3.txt"];
+        fs::create_dir(tree.join("a/.2.txt.dispose-tmp")).unwrap();
+        fs::rename(tree.join("a/2.txt"), tree.join("a/.2.txt.dispose-tmp/2.txt")).unwrap();
+        tree.file("to/a/3.txt.copy-tmp");
+        if is_lost {
+            tree.file("to/a/lost.txt.copy-tmp");
+            names.push("a/lost.txt");
+        }
+        let files: Vec<PlannedFile> = names
+            .into_iter()
+            .map(|name| PlannedFile {
+                source: tree.join(name),
+                target: tree.join("to").join(name),
+                size: 1,
+                modified: None,
+                can_rename: false,
+                duplicate: false,
+            })
+            .collect();
+        let journal = Journal::open_at(&tree.join("journal.redb")).unwrap();
+        journal.recorder(id).starting(&files.iter().collect::<Vec<_>>());
+        journal.set_state(id, state).unwrap();
+        drop(journal);
+        let setup = setup.restart();
+        setup.gate.open();
+        (setup, id)
+    }
+
+    /// Wait until the leftovers of [`crashed`] are gone and the source is back.
+    fn wait_for_cleanup(setup: &Setup) {
+        setup.wait_for("cleaned up", |_| {
+            setup.tree.exists("a/2.txt")
+                && !setup.tree.exists("a/.2.txt.dispose-tmp")
+                && !setup.tree.exists("to/a/3.txt.copy-tmp")
+        });
+    }
+
+    #[test]
+    fn stopping_a_crashed_job_cleans_up() {
+        let (setup, id) = crashed(JobState::Paused, true);
+        assert!(setup.tree.exists("to/a/3.txt.copy-tmp"));
+        setup.queue.command(id, JobCommand::Cancel).unwrap();
+        wait_for_cleanup(&setup);
+        setup.wait_for("naming the kept copy", |jobs| {
+            jobs[0]
+                .message
+                .as_ref()
+                .is_some_and(|message| message.contains("lost.txt.copy-tmp"))
+        });
+        assert!(setup.tree.exists("to/a/lost.txt.copy-tmp"));
+        assert_eq!(setup.status(id).state, JobState::Cancelled);
+
+        setup.queue.command(id, JobCommand::Remove).unwrap();
+        assert_eq!(setup.queue.jobs(), []);
+        assert_eq!(setup.restart().queue.jobs(), []);
+    }
+
+    #[test]
+    fn a_crashed_job_is_cleaned_up_before_it_is_removed() {
+        for is_lost in [false, true] {
+            let (setup, id) = crashed(JobState::Failed, is_lost);
+            assert!(setup.tree.exists("to/a/3.txt.copy-tmp"));
+            setup.queue.command(id, JobCommand::Remove).unwrap();
+            wait_for_cleanup(&setup);
+            if is_lost {
+                // The job stays once more, since nothing else can name the copy.
+                setup.wait_for("naming the kept copy", |jobs| {
+                    jobs.first().is_some_and(|job| job.message.is_some())
+                });
+                setup.queue.command(id, JobCommand::Remove).unwrap();
+            }
+            setup.wait_for("removed", <[_]>::is_empty);
+            assert_eq!(setup.restart().queue.jobs(), []);
+        }
+    }
+
+    #[test]
+    fn a_job_that_was_stopped_before_its_cleanup_is_cleaned_up_by_the_next_process() {
+        let (setup, id) = crashed(JobState::Cancelled, false);
+        wait_for_cleanup(&setup);
+        assert_eq!(setup.status(id).state, JobState::Cancelled);
+    }
+
+    #[test]
+    fn a_crashed_job_can_be_stopped_and_continued_at_once() {
+        for is_removed in [false, true] {
+            let (setup, id) = crashed(JobState::Paused, false);
+            setup.queue.command(id, JobCommand::Cancel).unwrap();
+            if is_removed {
+                // Continuing takes the removal back, unless the cleanup was faster.
+                setup.queue.command(id, JobCommand::Remove).unwrap();
+            }
+            if setup.queue.command(id, JobCommand::Resume).is_err() {
+                assert!(is_removed);
+                continue;
+            }
+            setup.wait_for_state(id, JobState::Finished);
+            assert_eq!(setup.copied(), ["to/a/1.txt", "to/a/2.txt", "to/a/3.txt"]);
+            assert_eq!(setup.queue.problem_files(id).unwrap(), []);
+            wait_for_cleanup(&setup);
+        }
+    }
+
+    #[test]
+    fn jobs_on_the_drives_of_a_cleanup_wait_for_it() {
+        let setup = Setup::new();
+        setup.gate.open();
+        // A cleanup of another job that does not end by itself.
+        let other = JobId(99);
+        let pending = PendingCleanup::new(other, [setup.tree.path()]);
+        setup.queue.shared.lock().cleanups.push(pending);
+        let id = setup.submit("a");
+        setup.wait_for_state(id, JobState::Running);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(setup.queue.file_count(id).unwrap(), 0);
+
+        setup.queue.shared.finish_cleanup(other, &[]);
+        setup.wait_for_state(id, JobState::Finished);
+        assert_eq!(setup.copied().len(), 3);
+    }
+
+    #[test]
+    fn jobs_on_other_drives_do_not_wait_for_a_cleanup() {
+        let setup = Setup::new();
+        setup.gate.open();
+        let pending = PendingCleanup::new(JobId(99), [Path::new(r"\\missing-server\share\folder")]);
+        setup.queue.shared.lock().cleanups.push(pending);
+        let id = setup.submit("a");
+        // Every path has the same root on other platforms.
+        if cfg!(windows) {
+            setup.wait_for_state(id, JobState::Finished);
+        }
     }
 
     #[test]

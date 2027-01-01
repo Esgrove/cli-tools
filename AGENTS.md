@@ -435,6 +435,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `journal.rs` - The queue and the file results in `cli-tools.redb`, so jobs continue after a crash
     - `protocol.rs` - The requests that other processes send to the queue, and its answers
     - `queue.rs` - The `JobQueue` of one process, with its commands and the threads that run the jobs
+    - `queue/cleanup.rs` - Cleaning up after a crash when the job is stopped or removed
     - `queue/job_files.rs` - The started files of a job and their states
     - `queue/journal_writer.rs` - The thread that stores the changes of the queue
     - `queue/run_observer.rs` - What the queue does with the events and the questions of a running job
