@@ -16,11 +16,8 @@ use anyhow::{Context, Result};
 use cli_tools_common::PathChange;
 use cli_tools_common::unix_now_seconds;
 use cli_tools_db::store;
-use cli_tools_db::{PostcardValue, StoredValue};
-use redb::{
-    Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
-};
+use cli_tools_db::{DatabaseHandle, PostcardValue, StoredValue};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::Resolution;
@@ -146,14 +143,10 @@ pub struct FileHashRecord {
 
 /// Read/write or read-only handle to the shared `scanned_files` and `file_hashes` tables in `cli-tools.redb`.
 pub struct ScanCache {
-    backend: CacheBackend,
+    /// Open database, read-only when it is only shown.
+    database: DatabaseHandle,
+    /// Path of the database file, or `None` for an in-memory cache.
     db_path: Option<PathBuf>,
-}
-
-/// Backing `redb` handle supporting both read-write and read-only opens.
-enum CacheBackend {
-    ReadWrite(Database),
-    ReadOnly(ReadOnlyDatabase),
 }
 
 impl CachedFileHash {
@@ -289,7 +282,7 @@ impl ScanCache {
         ensure_schema(&database)?;
         ensure_pending_files_schema(&database)?;
         Ok(Self {
-            backend: CacheBackend::ReadWrite(database),
+            database: database.into(),
             db_path: Some(path.to_path_buf()),
         })
     }
@@ -303,7 +296,7 @@ impl ScanCache {
         ensure_schema(&database)?;
         ensure_pending_files_schema(&database)?;
         Ok(Self {
-            backend: CacheBackend::ReadWrite(database),
+            database: database.into(),
             db_path: None,
         })
     }
@@ -326,7 +319,7 @@ impl ScanCache {
             return Ok(None);
         };
         Ok(Some(Self {
-            backend: CacheBackend::ReadOnly(database),
+            database: database.into(),
             db_path: Some(path.to_path_buf()),
         }))
     }
@@ -336,7 +329,7 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn get_all(&self) -> Result<HashMap<String, CachedVideoInfo>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(HashMap::new());
         };
@@ -353,7 +346,7 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the database query fails.
     pub fn get_all_hashes(&self) -> Result<HashMap<String, CachedFileHash>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
             return Ok(HashMap::new());
         };
@@ -385,7 +378,7 @@ impl ScanCache {
         }
 
         let now = unix_now_seconds();
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin file_hashes write transaction")?;
@@ -468,7 +461,7 @@ impl ScanCache {
     /// Returns an error if querying or deleting fails.
     pub fn remove_missing_scanned_files(&mut self) -> Result<usize> {
         let paths = {
-            let read_txn = self.begin_read()?;
+            let read_txn = self.database.begin_read()?;
             let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
                 return Ok(0);
             };
@@ -482,7 +475,7 @@ impl ScanCache {
             return Ok(0);
         }
 
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin remove_missing_scanned_files transaction")?;
@@ -513,7 +506,7 @@ impl ScanCache {
     /// Returns an error if querying or deleting fails.
     pub fn remove_missing_file_hashes(&mut self) -> Result<usize> {
         let paths = {
-            let read_txn = self.begin_read()?;
+            let read_txn = self.database.begin_read()?;
             let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
                 return Ok(0);
             };
@@ -527,7 +520,7 @@ impl ScanCache {
             return Ok(0);
         }
 
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin remove_missing_file_hashes transaction")?;
@@ -557,7 +550,7 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the count query fails.
     pub fn scanned_file_count(&self) -> Result<u64> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(0);
         };
@@ -569,7 +562,7 @@ impl ScanCache {
     /// # Errors
     /// Returns an error if the count query fails.
     pub fn file_hash_count(&self) -> Result<u64> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
             return Ok(0);
         };
@@ -599,30 +592,13 @@ impl ScanCache {
         self.db_path.as_deref()
     }
 
-    /// Return a writable database reference or an error if opened read-only.
-    pub(super) fn require_writable(&self) -> Result<&Database> {
-        match &self.backend {
-            CacheBackend::ReadWrite(database) => Ok(database),
-            CacheBackend::ReadOnly(_) => anyhow::bail!("ScanCache was opened read-only"),
-        }
-    }
-
-    /// Open a read transaction against the underlying database.
-    fn begin_read(&self) -> Result<ReadTransaction> {
-        match &self.backend {
-            CacheBackend::ReadWrite(database) => database.begin_read(),
-            CacheBackend::ReadOnly(database) => database.begin_read(),
-        }
-        .context("Failed to begin read transaction on scan cache")
-    }
-
     /// Write pre-fingerprinted video entries inside one write transaction.
     fn write_scanned_entries(&self, prepared: &[(&Path, &VideoInfo, i64)]) -> Result<usize> {
         if prepared.is_empty() {
             return Ok(0);
         }
         let now = unix_now_seconds();
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin scanned_files write transaction")?;
@@ -1030,7 +1006,7 @@ mod test_scan_cache_bugfixes {
         // Removing when pending_files table does not exist yet must succeed cleanly.
         cache.remove_cached_path(Path::new("/videos/nonexistent.mkv")).unwrap();
 
-        let database = cache.require_writable().unwrap();
+        let database = cache.database.writable().unwrap();
         let write_txn = database.begin_write().unwrap();
         {
             let mut pending = write_txn.open_table(PENDING_FILES_TABLE).unwrap();
@@ -1044,7 +1020,7 @@ mod test_scan_cache_bugfixes {
         assert!(!cache.get_all().unwrap().contains_key("/videos/deleted.mkv"));
         assert!(!cache.get_all_hashes().unwrap().contains_key("/videos/deleted.mkv"));
 
-        let read_txn = cache.begin_read().unwrap();
+        let read_txn = cache.database.begin_read().unwrap();
         let pending = read_txn.open_table(PENDING_FILES_TABLE).unwrap();
         assert!(pending.get("/videos/deleted.mkv").unwrap().is_none());
         assert!(pending.get("/videos/kept.mkv").unwrap().is_some());
@@ -1196,7 +1172,7 @@ mod test_pending_files_reconciliation {
     use super::*;
 
     fn read_pending_paths(cache: &ScanCache) -> Vec<String> {
-        let read_txn = cache.begin_read().expect("begin read");
+        let read_txn = cache.database.begin_read().expect("begin read");
         let table = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)
             .expect("open pending_files")
             .expect("pending_files table should exist");
@@ -1210,7 +1186,7 @@ mod test_pending_files_reconciliation {
     }
 
     fn seed_pending_files(cache: &ScanCache, paths: &[&str]) {
-        let database = cache.require_writable().unwrap();
+        let database = cache.database.writable().unwrap();
         let write_txn = database.begin_write().unwrap();
         {
             let mut pending = write_txn.open_table(PENDING_FILES_TABLE).unwrap();

@@ -23,7 +23,7 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if querying `redb` or parsing a stored date fails.
     pub fn query_items(&self, filter: &DateFilter, rules: &ProcessingRules) -> Result<Vec<VisaItem>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         if let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
             let mut items = Vec::new();
             for entry in table.iter().context("Failed to iterate visa_statement_content")? {
@@ -55,7 +55,7 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if querying `redb` or parsing a stored date fails.
     pub fn query_filtered(&self, filter: &DateFilter, rules: &ProcessingRules) -> Result<FilteredStatementData> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let unfiltered = filter.is_empty();
         let mut items = Vec::new();
         let mut statements = Vec::new();
@@ -103,7 +103,7 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if querying `redb` fails.
     pub fn query_statements(&self, filter: &DateFilter) -> Result<Vec<StatementMetadata>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         if let Some(contents) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
             let sources = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)?;
             let mut result = Vec::new();
@@ -150,7 +150,7 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if querying `redb` fails.
     pub fn source_paths_for_hash(&self, content_hash: &str) -> Result<Vec<PathBuf>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         if let Some(sources) = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)? {
             let mut paths = Vec::new();
             for entry in sources.iter().context("Failed to iterate visa_source_paths")? {
@@ -181,7 +181,7 @@ impl VisaDatabase {
         let canonical_str = canonical.to_string_lossy().into_owned();
         let literal_str = path.to_string_lossy().into_owned();
 
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         if let Some(sources) = store::open_table_if_exists(&read_txn, VISA_SOURCE_PATHS_TABLE)? {
             if let Some(guard) = sources
                 .get(canonical_str.as_str())
@@ -223,7 +223,7 @@ impl VisaDatabase {
     /// # Errors
     /// Returns an error if querying `redb` fails.
     pub fn available_years(&self) -> Result<Vec<i32>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         if let Some(table) = store::open_table_if_exists(&read_txn, VISA_STATEMENT_CONTENT_TABLE)? {
             let mut years = BTreeSet::new();
             for entry in table.iter().context("Failed to iterate visa_statement_content")? {
@@ -256,7 +256,7 @@ impl VisaDatabase {
         let statements = self.query_statements(&DateFilter::default())?;
         let warnings = check_reconciliation(&statements);
 
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let mut item_count: usize = 0;
         let mut years = BTreeSet::new();
         let mut earliest_date: Option<String> = None;

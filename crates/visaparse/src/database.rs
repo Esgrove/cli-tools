@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use cli_tools_common::unix_now_seconds;
 use cli_tools_db::codec::{PostcardValue, StoredValue};
-use cli_tools_db::store;
-use redb::{Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
+use cli_tools_db::{DatabaseHandle, store};
+use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use self::sync::{SourcePresence, probe_source_presence, sync_single_file};
@@ -46,7 +46,8 @@ const VISA_SOURCE_PATHS_TABLE: TableDefinition<&str, PostcardValue<StoredSourceP
 
 /// `redb` handle for `visaparse` tables stored inside `cli-tools.redb`.
 pub struct VisaDatabase {
-    backend: DatabaseBackend,
+    /// Open database, read-only when it is only shown.
+    database: DatabaseHandle,
 }
 
 /// Counts and reconciliation warnings produced by one `sync_files` operation.
@@ -138,12 +139,6 @@ struct StoredVisaItem {
     sum_cents: i64,
 }
 
-/// Underlying `redb` handle for read-write or read-only access.
-enum DatabaseBackend {
-    ReadWrite(Database),
-    ReadOnly(ReadOnlyDatabase),
-}
-
 impl VisaDatabase {
     /// Open (or create) the default unified `cli-tools.redb` and ensure `visaparse` tables exist.
     ///
@@ -162,7 +157,7 @@ impl VisaDatabase {
         let database = store::open_at(path)?;
         ensure_schema(&database)?;
         Ok(Self {
-            backend: DatabaseBackend::ReadWrite(database),
+            database: database.into(),
         })
     }
 
@@ -174,7 +169,7 @@ impl VisaDatabase {
         let database = store::open_in_memory()?;
         ensure_schema(&database)?;
         Ok(Self {
-            backend: DatabaseBackend::ReadWrite(database),
+            database: database.into(),
         })
     }
 
@@ -193,7 +188,7 @@ impl VisaDatabase {
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
         Ok(store::open_read_only_at(path)?.map(|database| Self {
-            backend: DatabaseBackend::ReadOnly(database),
+            database: database.into(),
         }))
     }
 
@@ -216,7 +211,8 @@ impl VisaDatabase {
         let now = unix_now_seconds();
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin visaparse sync write transaction")?;
 
@@ -265,7 +261,8 @@ impl VisaDatabase {
     /// Returns an error if deleting rows fails.
     pub fn clear_all(&mut self) -> Result<usize> {
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin clear_all transaction")?;
         let removed_count = {
@@ -313,7 +310,8 @@ impl VisaDatabase {
         F: FnMut(&Path) -> SourcePresence,
     {
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin prune_missing_statements transaction")?;
         let removed_statements = {
@@ -398,23 +396,6 @@ impl VisaDatabase {
             .commit()
             .context("Failed to commit prune_missing_statements transaction")?;
         Ok(removed_statements)
-    }
-
-    /// Begin a read transaction against the underlying database.
-    fn begin_read(&self) -> Result<ReadTransaction> {
-        match &self.backend {
-            DatabaseBackend::ReadWrite(database) => database.begin_read(),
-            DatabaseBackend::ReadOnly(database) => database.begin_read(),
-        }
-        .context("Failed to begin read transaction on visaparse database")
-    }
-
-    /// Return a writable database reference or an error if opened read-only.
-    fn require_writable(&self) -> Result<&Database> {
-        match &self.backend {
-            DatabaseBackend::ReadWrite(database) => Ok(database),
-            DatabaseBackend::ReadOnly(_) => anyhow::bail!("VisaDatabase was opened read-only"),
-        }
     }
 }
 
@@ -523,6 +504,7 @@ fn migrate_v1_redb_tables(write_txn: &redb::WriteTransaction) -> Result<()> {
 
 #[cfg(test)]
 mod test_visa_database {
+    use redb::ReadableDatabase;
     use std::collections::BTreeMap;
 
     use cli_tools_common::test_support::TempTree;

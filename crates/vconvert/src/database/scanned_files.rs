@@ -36,7 +36,8 @@ impl Database {
         let record = scanned_record_from_video_info(info, now, modified_time_ns);
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin scanned file write transaction")?;
         {
@@ -79,7 +80,8 @@ impl Database {
 
         let now = unix_now_seconds();
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin scanned files batch transaction")?;
         let mut count = 0;
@@ -116,7 +118,8 @@ impl Database {
         }
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin move_cached_path transaction")?;
         {
@@ -181,7 +184,8 @@ impl Database {
             return Ok(());
         };
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin remove_cached_path transaction")?;
         {
@@ -210,7 +214,7 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(None);
         };
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(None);
         };
@@ -229,7 +233,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_all_scanned_files(&self) -> Result<HashMap<String, VideoInfo>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(HashMap::new());
         };
@@ -248,7 +252,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database query fails.
     pub(crate) fn get_all_scanned_files_with_mtime(&self) -> Result<HashMap<String, (VideoInfo, i64)>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(HashMap::new());
         };
@@ -281,7 +285,8 @@ impl Database {
         }
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin remove_missing_scanned_files transaction")?;
         let mut removed = 0usize;
@@ -318,7 +323,8 @@ impl Database {
         }
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin remove_missing_file_hashes transaction")?;
         let mut removed = 0usize;
@@ -348,7 +354,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn scanned_file_count(&self) -> Result<u64> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, SCANNED_FILES_TABLE)? else {
             return Ok(0);
         };
@@ -360,7 +366,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn file_hash_count(&self) -> Result<u64> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, FILE_HASHES_TABLE)? else {
             return Ok(0);
         };
@@ -372,7 +378,7 @@ impl Database {
         &self,
         definition: redb::TableDefinition<'_, &str, V>,
     ) -> Result<Vec<PathBuf>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, definition)? else {
             return Ok(Vec::new());
         };
@@ -614,7 +620,7 @@ mod test_scanned_files_mutation_gaps {
         let missing_one = dir.path().join("gone1.mp4");
         let missing_two = dir.path().join("gone2.mp4");
         {
-            let write_txn = db.require_writable().unwrap().begin_write().unwrap();
+            let write_txn = db.database.writable().unwrap().begin_write().unwrap();
             {
                 let mut hashes = write_txn.open_table(FILE_HASHES_TABLE).unwrap();
                 for path in [&existing, &missing_one, &missing_two] {

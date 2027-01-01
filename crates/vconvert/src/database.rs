@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cli_tools_common::{system_time_to_unix_nanos, unix_now_seconds};
-use cli_tools_db::store;
+use cli_tools_db::{DatabaseHandle, store};
 pub use cli_tools_media::scan_cache::PendingAction;
 #[cfg(test)]
 use cli_tools_media::scan_cache::{PENDING_COMPONENT, PENDING_SCHEMA_VERSION};
@@ -23,7 +23,7 @@ use cli_tools_media::scan_cache::{
     ensure_pending_files_schema, ensure_schema as ensure_media_cache_schema, mount_root_is_available,
 };
 use rayon::prelude::*;
-use redb::{Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable};
+use redb::{Database as RedbDatabase, ReadableTable};
 
 use crate::bitrate_limit::{MinimumBitrate, equivalent_height};
 use crate::options::SortOrder;
@@ -31,7 +31,9 @@ use crate::types::VideoInfo;
 
 /// Database wrapper for pending file and shared scan cache operations on `cli-tools.redb`.
 pub struct Database {
-    backend: DatabaseBackend,
+    /// Open database, read-only when it is only shown.
+    database: DatabaseHandle,
+    /// Path of the database file, or `None` for an in-memory database.
     db_path: Option<PathBuf>,
 }
 
@@ -166,12 +168,6 @@ pub enum PendingDiskState {
     Current(std::fs::Metadata),
 }
 
-/// Underlying `redb` handle for read-write or read-only access.
-enum DatabaseBackend {
-    ReadWrite(RedbDatabase),
-    ReadOnly(ReadOnlyDatabase),
-}
-
 impl Database {
     /// Open or create the unified `cli-tools.redb` database at the default path.
     ///
@@ -189,7 +185,7 @@ impl Database {
     pub fn open_at(path: &Path) -> Result<Self> {
         let database = store::open_at(path)?;
         let instance = Self {
-            backend: DatabaseBackend::ReadWrite(database),
+            database: database.into(),
             db_path: Some(path.to_path_buf()),
         };
         instance.initialize()?;
@@ -203,7 +199,7 @@ impl Database {
     pub fn open_in_memory() -> Result<Self> {
         let database = store::open_in_memory()?;
         let instance = Self {
-            backend: DatabaseBackend::ReadWrite(database),
+            database: database.into(),
             db_path: None,
         };
         instance.initialize()?;
@@ -228,7 +224,7 @@ impl Database {
             return Ok(None);
         };
         Ok(Some(Self {
-            backend: DatabaseBackend::ReadOnly(database),
+            database: database.into(),
             db_path: Some(path.to_path_buf()),
         }))
     }
@@ -281,7 +277,8 @@ impl Database {
         };
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin pending file write transaction")?;
         let row_id = {
@@ -351,7 +348,8 @@ impl Database {
 
         let now = unix_now_seconds();
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin pending files batch transaction")?;
         let mut count = 0;
@@ -390,7 +388,8 @@ impl Database {
         let now = unix_now_seconds();
         let stale_before = now.saturating_sub(lease_ttl_secs);
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin claim_pending_file transaction")?;
         let claimed = {
@@ -436,7 +435,8 @@ impl Database {
             return Ok(());
         };
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin release_pending_claim transaction")?;
         {
@@ -470,7 +470,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the update fails.
     pub fn release_all_pending_claims(&mut self, owner_id: &str) -> Result<usize> {
-        release_claims_in_database(self.require_writable()?, owner_id)
+        release_claims_in_database(self.database.writable()?, owner_id)
     }
 
     /// Get pending files with optional filtering.
@@ -478,7 +478,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_pending_files(&self, filter: &PendingFileFilter) -> Result<Vec<PendingFile>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -524,7 +524,7 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(None);
         };
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(None);
         };
@@ -546,7 +546,8 @@ impl Database {
             return Ok(false);
         };
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin remove_pending_file transaction")?;
         let removed = {
@@ -572,7 +573,8 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn remove_pending_file_by_id(&self, id: i64) -> Result<bool> {
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin remove_pending_file_by_id transaction")?;
         let removed = {
@@ -635,7 +637,8 @@ impl Database {
         }
 
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin remove_stale_pending_files transaction")?;
         let mut counts = StalePendingCounts::default();
@@ -676,7 +679,8 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn clear(&self) -> Result<usize> {
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin clear pending_files transaction")?;
         let removed = {
@@ -709,7 +713,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn get_stats(&self) -> Result<DatabaseStats> {
         let mut stats = DatabaseStats::default();
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(stats);
         };
@@ -734,7 +738,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_extension_stats(&self) -> Result<Vec<ExtensionStats>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -770,7 +774,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     #[cfg(test)]
     pub fn get_extensions(&self) -> Result<Vec<String>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -782,23 +786,6 @@ impl Database {
             extensions.insert(record.extension);
         }
         Ok(extensions.into_iter().collect())
-    }
-
-    /// Begin a read transaction against the underlying database.
-    pub(super) fn begin_read(&self) -> Result<ReadTransaction> {
-        match &self.backend {
-            DatabaseBackend::ReadWrite(database) => database.begin_read(),
-            DatabaseBackend::ReadOnly(database) => database.begin_read(),
-        }
-        .context("Failed to begin read transaction on vconvert database")
-    }
-
-    /// Return a writable database reference or an error if opened read-only.
-    pub(super) fn require_writable(&self) -> Result<&RedbDatabase> {
-        match &self.backend {
-            DatabaseBackend::ReadWrite(database) => Ok(database),
-            DatabaseBackend::ReadOnly(_) => anyhow::bail!("vconvert database was opened read-only"),
-        }
     }
 
     /// Get the `redb` database path for display purposes.
@@ -823,7 +810,7 @@ impl Database {
 
     /// Initialize shared media cache and `pending_files` schemas via versioned migrations.
     fn initialize(&self) -> Result<()> {
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         ensure_media_cache_schema(database)?;
         ensure_pending_files_schema(database)
     }
@@ -1190,7 +1177,7 @@ mod test_database {
     fn initialize_preserves_shared_scan_cache_rows_written_by_dupefind() {
         let database = Database::open_in_memory().expect("open initial");
         {
-            let write_txn = database.require_writable().unwrap().begin_write().unwrap();
+            let write_txn = database.database.writable().unwrap().begin_write().unwrap();
             {
                 let mut table = write_txn
                     .open_table(cli_tools_media::scan_cache::SCANNED_FILES_TABLE)
@@ -2685,7 +2672,7 @@ mod test_schema_updates {
         let database = Database::open_in_memory().expect("Failed to open in-memory database");
         database.initialize().expect("reinitialize should succeed");
         assert_eq!(
-            store::current_component_version(database.require_writable().unwrap(), PENDING_COMPONENT).unwrap(),
+            store::current_component_version(database.database.writable().unwrap(), PENDING_COMPONENT).unwrap(),
             PENDING_SCHEMA_VERSION
         );
     }

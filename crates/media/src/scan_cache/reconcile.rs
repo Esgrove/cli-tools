@@ -40,7 +40,7 @@ impl ScanCache {
             return Ok(());
         }
 
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin move_cached_paths transaction")?;
@@ -125,7 +125,7 @@ impl ScanCache {
             return Ok(());
         }
 
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin remove_cached_paths transaction")?;
@@ -170,7 +170,7 @@ impl ScanCache {
             return Ok(());
         }
 
-        let database = self.require_writable()?;
+        let database = self.database.writable()?;
         let write_txn = database
             .begin_write()
             .context("Failed to begin reconcile_path_changes transaction")?;

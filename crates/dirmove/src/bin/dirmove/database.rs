@@ -5,10 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cli_tools_db::store;
-use redb::{
-    Database as RedbDatabase, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
-};
+use cli_tools_db::{DatabaseHandle, store};
+use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
 
 use cli_tools_dirmove::utils;
 
@@ -22,7 +20,8 @@ const DIRECTORY_NAMES_TABLE: TableDefinition<&str, &str> = TableDefinition::new(
 
 /// Database wrapper for directory name operations.
 pub struct Database {
-    backend: DatabaseBackend,
+    /// Open database, read-only when it is only shown.
+    database: DatabaseHandle,
 }
 
 /// A directory name entry from the database.
@@ -36,12 +35,6 @@ pub struct DirectoryEntry {
     pub normalized_name: String,
     /// Display name with original casing and spacing.
     pub display_name: String,
-}
-
-/// Underlying `redb` handle for read-write or read-only access.
-enum DatabaseBackend {
-    ReadWrite(RedbDatabase),
-    ReadOnly(ReadOnlyDatabase),
 }
 
 impl Database {
@@ -62,7 +55,7 @@ impl Database {
         let database = store::open_at(path)?;
         ensure_schema(&database)?;
         Ok(Self {
-            backend: DatabaseBackend::ReadWrite(database),
+            database: database.into(),
         })
     }
 
@@ -72,7 +65,7 @@ impl Database {
         let database = store::open_in_memory()?;
         ensure_schema(&database)?;
         Ok(Self {
-            backend: DatabaseBackend::ReadWrite(database),
+            database: database.into(),
         })
     }
 
@@ -91,7 +84,7 @@ impl Database {
             return Ok(None);
         };
         Ok(Some(Self {
-            backend: DatabaseBackend::ReadOnly(database),
+            database: database.into(),
         }))
     }
 
@@ -102,7 +95,8 @@ impl Database {
     pub fn upsert(&self, display_name: &str) -> Result<()> {
         let normalized_name = utils::normalize_name(display_name);
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin directory name write transaction")?;
         {
@@ -126,7 +120,8 @@ impl Database {
             return Ok(0);
         }
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin directory name batch write transaction")?;
         let mut count = 0;
@@ -153,7 +148,8 @@ impl Database {
     pub fn insert_if_new(&self, display_name: &str) -> Result<bool> {
         let normalized_name = utils::normalize_name(display_name);
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin directory name insert transaction")?;
         let inserted = {
@@ -184,7 +180,8 @@ impl Database {
     pub fn remove(&self, name: &str) -> Result<bool> {
         let normalized_name = utils::normalize_name(name);
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin directory name delete transaction")?;
         let removed = {
@@ -227,7 +224,8 @@ impl Database {
     /// Returns an error if the delete transaction fails.
     pub fn clear(&self) -> Result<usize> {
         let write_txn = self
-            .require_writable()?
+            .database
+            .writable()?
             .begin_write()
             .context("Failed to begin directory name clear transaction")?;
         let removed = {
@@ -257,7 +255,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the read transaction or table iteration fails.
     pub fn get_all_entries(&self) -> Result<Vec<DirectoryEntry>> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -276,7 +274,7 @@ impl Database {
 
     /// Get the stored display name for a directory name when its normalized form matches exactly.
     pub fn exact_match_display_name(&self, directory_name: &str) -> Option<String> {
-        let read_txn = self.begin_read().ok()?;
+        let read_txn = self.database.begin_read().ok()?;
         let table = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE).ok()??;
         let normalized = utils::normalize_name(directory_name);
         table
@@ -303,28 +301,11 @@ impl Database {
     /// Get the count of directory names in the database.
     #[cfg(test)]
     pub fn count(&self) -> Result<u64> {
-        let read_txn = self.begin_read()?;
+        let read_txn = self.database.begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, DIRECTORY_NAMES_TABLE)? else {
             return Ok(0);
         };
         Ok(table.iter().context("Failed to iterate directory_names")?.count() as u64)
-    }
-
-    /// Begin a read transaction against the underlying database.
-    fn begin_read(&self) -> Result<ReadTransaction> {
-        match &self.backend {
-            DatabaseBackend::ReadWrite(database) => database.begin_read(),
-            DatabaseBackend::ReadOnly(database) => database.begin_read(),
-        }
-        .context("Failed to begin read transaction on directory_names database")
-    }
-
-    /// Return a writable database reference or an error if opened read-only.
-    fn require_writable(&self) -> Result<&RedbDatabase> {
-        match &self.backend {
-            DatabaseBackend::ReadWrite(database) => Ok(database),
-            DatabaseBackend::ReadOnly(_) => anyhow::bail!("Directory database was opened read-only"),
-        }
     }
 }
 

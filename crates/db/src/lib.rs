@@ -6,10 +6,12 @@
 #![cfg_attr(test, allow(clippy::panic_in_result_fn))]
 
 pub mod codec;
+mod handle;
 pub mod locks;
 #[cfg(windows)]
 mod polling_backend;
 pub mod store;
 
 pub use codec::{PostcardValue, StoredValue};
+pub use handle::DatabaseHandle;
 pub use locks::{AcquireOutcome, ActiveLockStore, DEFAULT_LOCK_TTL_SECS, FileLockGuard, LockInfo};

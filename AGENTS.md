@@ -332,6 +332,7 @@ A binary only crate keeps its binary in `src/main.rs`.
 - `crates/db/` → `cli-tools-db` - Shared `redb` database and concurrency primitives:
     - `store.rs` - Unified `cli-tools.redb` opener (`ConcurrencyMode::MultiWriter`),
       per-component schema versions, and `PostcardValue` typed table wrapper
+    - `handle.rs` - `DatabaseHandle`, an open database with read-write or read-only access
     - `polling_backend.rs` - The storage backend of every database on Windows,
       which polls for file locks because a waiting lock request blocks all reads of the same file handle
     - `locks.rs` - Cross-tool `active_locks` lease store with background heartbeats and PID liveness checks,
