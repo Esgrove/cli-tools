@@ -996,6 +996,9 @@ mod test_null_terminated_path {
         let relative = "d".repeat(250);
         let current = env::current_dir().unwrap();
         assert_eq!(passed_on(&relative), format!(r"\\?\{}\{relative}", current.display()));
+        // This one is only long together with the current directory.
+        let relative = "d".repeat(240);
+        assert_eq!(passed_on(&relative), format!(r"\\?\{}\{relative}", current.display()));
         let detour = format!(r"C:\Media\{}\..\clip.mkv", "d".repeat(240));
         assert_eq!(passed_on(&detour), detour);
     }
