@@ -77,7 +77,7 @@ impl SignedAxis {
             let y_pos = (1.0 - ratio).mul_add(self.plot_height, self.pad_top);
             let _ = write!(
                 svg,
-                r#"<line x1="{pad_left:.1}" y1="{y_pos:.1}" x2="{right_x:.1}" y2="{y_pos:.1}" class="chart-grid"/>"#
+                r#"<line x1="{pad_left:.1}" y1="{y_pos:.1}" x2="{right_x:.1}" y2="{y_pos:.1}" class="chart-grid-line"/>"#
             );
             let _ = write!(
                 svg,

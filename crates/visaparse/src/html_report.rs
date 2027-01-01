@@ -589,6 +589,41 @@ mod test_html_report {
     }
 
     #[test]
+    fn every_chart_class_in_the_report_has_a_style() {
+        let rules = ProcessingRules::default();
+        let items: Vec<VisaItem> = (1..=6)
+            .map(|month| {
+                VisaItem::new(
+                    Date::constant(2025, month, 8),
+                    "Osto WOLT OY".to_string(),
+                    "WOLT".to_string(),
+                    i64::from(month) * 1_000,
+                    "Dining & Delivery".to_string(),
+                )
+            })
+            .collect();
+        let stats = compute_statistics(&items, &[], &rules, &[]);
+        let html = render_html_report(&items, &stats, &rules, "Visa Report").unwrap();
+
+        let classes: std::collections::BTreeSet<&str> = html
+            .split("class=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .flat_map(str::split_whitespace)
+            .filter(|class| class.starts_with("chart-"))
+            .collect();
+        assert!(classes.contains("chart-bar"), "{classes:?}");
+
+        let styles = [cli_tools_web::THEME_CSS, REPORT_CSS].concat();
+        for class in classes {
+            let is_styled = styles.split(&format!(".{class}")).skip(1).any(|rest| {
+                !rest.starts_with(|character: char| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+            });
+            assert!(is_styled, "no style for the class {class:?}");
+        }
+    }
+
+    #[test]
     fn auto_escapes_html_and_svg_injection_in_merchant_names_and_titles() {
         let rules = ProcessingRules::default();
         let adversarial = "</script><img src=x onerror=alert(1)>";
