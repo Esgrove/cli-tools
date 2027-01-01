@@ -6,13 +6,7 @@
 mod app;
 mod icons;
 
-#[cfg(not(windows))]
-use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::process::Command;
-#[cfg(not(windows))]
-use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -24,7 +18,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::GetConsoleWindow;
 
-use cli_tools_common::generate_shell_completion;
+use cli_tools_common::{detach_process, generate_shell_completion};
 use filefind_common::{LogLevel, get_log_directory};
 
 /// Command-line arguments for the filefind tray application.
@@ -159,38 +153,15 @@ fn build_background_tray_args(args: &TrayArgs) -> Vec<String> {
 }
 
 /// Spawn the tray app as a detached background process.
-#[cfg(windows)]
-fn spawn_background_tray(args: &TrayArgs) -> Result<()> {
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
-
-    let mut command = Command::new(&exe_path);
-    command.args(build_background_tray_args(args));
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    command.spawn().context("Failed to spawn background tray process")?;
-
-    Ok(())
-}
-
-/// Spawn the tray app as a detached background process (Unix).
 ///
-/// Detaches standard streams so the child's `has_console()` check returns `false`
+/// The child has no console and no standard input, so its `has_console()` check returns `false`
 /// and it starts the native tray loop instead of respawning again.
-#[cfg(not(windows))]
 fn spawn_background_tray(args: &TrayArgs) -> Result<()> {
     let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
 
-    let mut command = Command::new(&exe_path);
-    command
-        .args(build_background_tray_args(args))
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command.spawn().context("Failed to spawn background tray process")?;
+    detach_process(Command::new(&exe_path).args(build_background_tray_args(args)))
+        .spawn()
+        .context("Failed to spawn background tray process")?;
 
     Ok(())
 }
