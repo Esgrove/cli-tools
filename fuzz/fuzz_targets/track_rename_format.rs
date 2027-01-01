@@ -15,8 +15,16 @@ fuzz_target!(|data: &[u8]| {
     let (artist, title) = text.split_once('\n').unwrap_or(("", &text));
 
     let (formatted_artist, formatted_title) = format_tags_for_artist_and_title(artist, title);
-    assert_eq!(formatted_artist.trim(), formatted_artist, "{artist:?} became {formatted_artist:?}");
-    assert_eq!(formatted_title.trim(), formatted_title, "{title:?} became {formatted_title:?}");
+    assert_eq!(
+        formatted_artist.trim(),
+        formatted_artist,
+        "{artist:?} became {formatted_artist:?}"
+    );
+    assert_eq!(
+        formatted_title.trim(),
+        formatted_title,
+        "{title:?} became {formatted_title:?}"
+    );
     assert_eq!(
         format_tags_for_artist_and_title(&formatted_artist, &formatted_title),
         (formatted_artist.clone(), formatted_title.clone()),
