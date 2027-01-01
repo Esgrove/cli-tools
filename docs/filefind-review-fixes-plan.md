@@ -234,7 +234,41 @@ Task 2.3 removes the known record of this kind. This task confirms that no other
   Use an incremental scan for recovery.
   An incremental scan already replaces every entry of a volume whose journal cannot cover the gap,
   and removes stale paths by file reference otherwise, so a clean scan adds only the cost.
-  See "Open decisions" before starting this task.
+  The incremental scan is decided, see "Decisions".
+
+#### 2.7 Every root is scanned while one is offline (P3, by design)
+
+While a configured root is inaccessible, `unavailable_roots_pending` stays set (lines 444 to 448 and 615 to 619),
+and the loop runs `rescan_and_restart_usn(false)` at the short retry interval (lines 458 to 466).
+Each retry scans every accessible root again, every 60 seconds or less, for as long as a share or a drive is away.
+The review did not count this as a defect, since the retry is what brings a root back.
+Scanning only the root that came back is decided, see "Decisions".
+
+- [ ] **2.7** `filefind-daemon: scan only the root that came back`
+
+  Two commits. The first one adds the scan of chosen roots to the scanner,
+  with the summary `filefind-daemon: scan a chosen set of the configured roots`.
+  Tests:
+
+  - A scan of one of two configured roots on the same drive writes the entries of that root,
+    keeps the entries of the other root, also those whose files are gone,
+    and leaves the USN bookmark and the `last_scan_time` of the volume as they were.
+  - A scan of a root that is the only configured path of its volume reconciles the volume as a full scan does.
+  - A chosen root that is not among the configured roots is an error.
+  - On the type extracted in 2.1: while a root stays inaccessible, no scan is requested.
+    When it is accessible again, one scan of that root is requested, and its watch is registered.
+  - A root whose watch is not registered yet gets the same scan of that root alone.
+  - `unavailable_root_does_not_stall_live_updates_on_healthy_root_and_recovers_when_restored`
+    in `unix_daemon_lifecycle_tests.rs` keeps its result.
+
+  Fix: the daemon keeps the roots of `ConfiguredScanOutcome::inaccessible_paths` in place of the flag.
+  At the retry interval it only checks whether each of them is accessible,
+  with the check that `categorize_paths` uses.
+  A root that is back is scanned through a scanner entry that takes the roots to scan.
+  That entry gives a root `ScanCoverage::Subtrees` whenever its volume has configured roots outside the chosen set,
+  so that it neither reconciles the rest of the volume nor moves the bookmark.
+  Start the USN monitor or the watch of the root after its scan, as the full scan does.
+  This task builds on 2.4, which takes the refused watch out of the retry.
 
 ### 3. Volumes stored by serial and looked up by drive letter
 
@@ -936,7 +970,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
 
 ### 14. Local users and elevation
 
-Both items concern other accounts on the same computer. See "Open decisions" before starting them.
+Both items concern other accounts and other programs on the same computer.
 
 - [ ] **14.1** `common: keep interactive users from creating instances of a pipe` (P2 with several users, hypothesis)
 
@@ -950,17 +984,29 @@ Both items concern other accounts on the same computer. See "Open decisions" bef
   Fix: grant the access mask `0x12019b`, which is generic read and write without that right.
   `filemove` and `filemove-gui` use `IpcAccess::Owner` and are not affected. Run their tests anyway.
 
-- [ ] **14.2** `filefind-web: decide what a local process may do through the dashboard` (P2 by design)
+- [ ] **14.2** `filefind-web: describe what a local process can do through the dashboard` (P2 by design)
 
   The CSRF token guards against browsers only.
   Any local process can read it from `GET /` and post a move or a trash without an `Origin` header
   (`state.rs`, lines 245 to 266).
   The embedded dashboard runs in the daemon, which the tray starts with administrator rights,
   so a process without those rights can move indexed files into protected directories.
-  Carry out the decision from "Open decisions".
-  With the recommended one, the tests are:
-  an elevated embedded server refuses trash and move with a message that says why,
-  answers reads, and `filefind web` without elevation still allows both.
+  The risk is accepted for a computer with one user, see "Decisions", so the code stays as it is.
+  A documentation task, so it has no test.
+
+  Describe in the filefind section of the root `README.md`, in `crates/filefind-web/README.md`,
+  and next to `[web] enabled` in the example `filefind.toml`:
+
+  - The token and the `Host` and `Origin` checks protect against websites in a browser,
+    and not against programs that run on the computer.
+  - The dashboard inside the daemon trashes and moves files with the rights of the daemon,
+    which are administrator rights when the tray started it.
+  - On a computer with several users or with programs that are not trusted,
+    leave `[web] enabled` off and use `filefind web`, which runs with the rights of the user who starts it.
+
+  Read `actions.rs` and `source.rs` first and confirm that `filefind web` next to a running daemon does its trash
+  and its moves in its own process. Write what was found in the commit body.
+  Add the same three points to the notes on `state.rs` in `crates/filefind-web/AGENTS.md`.
 
 ### 15. Full verification
 
@@ -994,40 +1040,46 @@ Both items concern other accounts on the same computer. See "Open decisions" bef
 1. Task 1, since it is the only finding that loses files, and it is small.
 2. Task 3 before task 2.6.
    The stale bookmark of task 3 is one cause of the repeated scans, and 3.3 changes the monitor that 2.1 and 2.2 touch.
-   Then 2.1 to 2.5 in order, and 2.6 last, since it bounds what the others leave.
+   Then 2.1 to 2.5 in order, and 2.6 after them, since it bounds what the others leave.
+   2.7 comes last in the group, since it is not a defect and builds on 2.1 and 2.4.
 3. The remaining P2 tasks: 4.1, 4.2, 5.1, 5.2, 5.3, 6.1, 6.2, 7.1, 7.2, 10.1, 10.2, 11.1, and 12.1.
    They are independent of each other, except that 10.1 and 6.2 both touch the destination handling of `IndexUpdater`.
-4. Task 14 once its decisions are made.
+4. Task 14.
 5. The P3 tasks in any order. 9.3 comes after 3.2, and 11.4 before 12.1 when both are open.
 6. Task 15 at the end, and the scoped checks after every task before it.
 
-## Open decisions
+## Decisions
 
-- **Incremental or clean recovery scans.**
+The owner of the repository made these decisions on 2027-01-02, and the tasks above follow them.
+
+- **Recovery scans are incremental.**
   Task 2.6 makes the recovery scan incremental.
   The current code asks for a clean scan, perhaps to drop rows whose delete records were lost.
   An incremental scan handles that for NTFS volumes, by the journal or by replacing the volume,
   and the pruner handles it for the others.
   When a case turns up that only a clean scan repairs, keep the clean scan for the failed drive alone and note it here.
-- **The entries of a disk that shared a drive letter.**
+  Rejected: a clean scan of the failed drive alone, and the clean scan of every root with only a backoff.
+- **The entries of a disk that shared a drive letter are kept.**
   Task 3.2 keeps the entries of the retired volume and marks it offline, as for a disconnected drive.
   Their paths start with a letter that now shows another disk.
-  The alternative is to delete them when the new serial arrives, which loses the index of a disk that comes back.
-- **A config that does not parse.**
-  Task 7.2 makes `filefind` fail, as the daemon does.
-  The alternative is to print the error and go on with the defaults,
+  Rejected: deleting them when the new serial arrives, which loses the index of a disk that comes back.
+- **`filefind` fails on a config that does not parse.**
+  Task 7.2 makes `filefind` exit with the error, as the daemon does,
+  and the tools that queue changes return a warning and queue nothing.
+  Rejected: printing the error and going on with the defaults,
   which can search another database than the one the user set.
-- **Other local users.**
-  Task 14.2 needs a choice between three answers.
-  The recommended one is that a dashboard inside a daemon with administrator rights is read-only
-  unless a new option `[web] allow_elevated_mutations` is set, with the risk described in the example config.
-  The second is to require a same-origin `Origin` or `Sec-Fetch-Site` header on every post,
+- **The risk from other local programs is accepted and documented.**
+  Task 14.2 changes no code and describes the risk,
+  with the advice to leave the embedded dashboard off on a computer with several users.
+  Rejected: a read-only dashboard inside a daemon with administrator rights behind a new option,
+  and a required same-origin `Origin` or `Sec-Fetch-Site` header on every post,
   which stops simple scripts and not a determined process.
-  The third is to accept the risk for a single-user computer and describe it in the README.
-- **A root that is offline.**
-  While a configured root has never been registered, every root is scanned incrementally at the short retry interval.
-  `unix_daemon_lifecycle_tests.rs` (line 412) expects the retry, so the review did not count it as a defect.
-  Scanning only the missing root would be cheaper. It is left out here because it changes the scanner interface.
+  Task 14.1 is independent of this decision and stays.
+- **Only the root that was offline is scanned when it comes back.**
+  Task 2.7 replaces the scan of every root at the short retry interval with a check of the missing roots
+  and a scan of the one that is back.
+  It changes the scanner interface, which is why the review left the retry alone.
+  Rejected: keeping the retry as it is, and only retrying less often.
 
 ## Out of scope
 
