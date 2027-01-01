@@ -30,6 +30,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 cli-tools-common = { workspace = true, features = ["test-support"] }
+cli-tools-db = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

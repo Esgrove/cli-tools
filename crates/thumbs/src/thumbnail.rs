@@ -251,7 +251,7 @@ impl ThumbnailCreator {
                 }
                 Err(error) => {
                     print_error!(
-                        "Failed to create thumbnail for {} {}: {error}",
+                        "Failed to create thumbnail for {} {}: {error:#}",
                         job_result.progress_prefix,
                         job_result.video_file.display()
                     );
@@ -327,6 +327,8 @@ impl ThumbnailCreator {
     }
 
     /// Create a thumbnail for a single video file, staging atomically through a hidden temp file.
+    ///
+    /// Returns an error without creating anything when the lock of the file cannot be checked.
     fn create_thumbnail(
         &self,
         video_path: &Path,
@@ -362,7 +364,7 @@ impl ThumbnailCreator {
                     );
                     return Ok(ThumbnailOutcome::SkippedLocked);
                 }
-                Err(_) => None,
+                Err(error) => return Err(error.context("Active lock could not be acquired")),
             }
         } else {
             None
@@ -1295,6 +1297,34 @@ mod test_thumbnail_run {
             assert_eq!(path, directory.path().join(format!("Screens/{name}.jpg")));
             assert_eq!(isolated_paths, [path]);
         }
+    }
+
+    #[test]
+    fn a_failed_lock_check_creates_no_thumbnail() {
+        let tree = cli_tools_common::test_support::TempTree::new();
+        let video = tree.file_with("videos/clip.mp4", "not a video");
+        let output = tree.join("videos/Screens/clip.jpg");
+        let locks = ActiveLockStore::open_at(tree.join("cli-tools.db"), "thumbs")
+            .expect("lock store")
+            .with_injected_acquire_failure("lock database is unavailable");
+
+        let error = creator(tree.join("videos"))
+            .create_thumbnail(
+                &video,
+                &output,
+                &HashMap::new(),
+                &Mutex::new(Vec::new()),
+                Some(&locks),
+                "1/1",
+            )
+            .err()
+            .expect("a file that could not be locked must be reported");
+
+        assert!(
+            format!("{error:#}").contains("lock database is unavailable"),
+            "{error:#}"
+        );
+        assert!(!output.exists());
     }
 
     #[test]
