@@ -6,40 +6,18 @@
 //! The filefind index variables point at the empty home directory too, so no run touches the user's index.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, assert_success, isolated_command, stdout};
 use filefind_common::test_support::IndexFixture;
 
 /// Run the binary with the given arguments and an empty home directory.
 fn run_dots(home: &Path, arguments: &[&str], root: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dots"))
+    isolated_command(env!("CARGO_BIN_EXE_dots"), home)
         .args(arguments)
         .arg(root)
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env("HOME", home)
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        .env("NO_COLOR", "1")
-        .env("FILEFIND_DB", home.join("filefind.db"))
-        .env("FILEFIND_CONFIG", home.join("filefind.toml"))
         .output()
         .expect("the dots binary should run")
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Assert that the process exited successfully, showing its output otherwise.
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "dots should succeed\nstdout:\n{}\nstderr:\n{}",
-        stdout(output),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 /// Library tree with unformatted names at several depths, a hidden directory, and formatted names.
@@ -248,7 +226,7 @@ fn renames_move_the_entries_of_an_existing_filefind_index() {
     tree.file_with("library/not indexed.txt", "contents");
     let home = TempTree::new();
     let index = IndexFixture::create(
-        &home.join("filefind.db"),
+        &home.join("filefind.redb"),
         tree.path(),
         &[tree.join("library"), file, directory, nested],
     );
@@ -289,7 +267,7 @@ fn renames_without_a_filefind_index_create_no_index() {
 
     assert_success(&output);
     assert!(tree.exists("library/Some.File.Name.txt"));
-    assert!(!home.exists("filefind.db"));
+    assert!(!home.exists("filefind.redb"));
 }
 
 #[test]
@@ -466,7 +444,7 @@ fn explicit_symlink_operand_renames_the_link_and_never_traverses_directory_symli
         return;
     };
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[referent, file_link.clone()]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &[referent, file_link.clone()]);
 
     assert_success(&run_dots(home.path(), &[], &file_link));
 
@@ -516,7 +494,7 @@ fn real_rename_error_exits_nonzero_while_recording_completed_moves_and_keeping_s
     let blocking_dir = tree.dir("Some.Clip.mp4");
     tree.file_with("Some.Clip.mp4/keep.txt", "nested");
     let home = TempTree::new();
-    let index = IndexFixture::create(&home.join("filefind.db"), tree.path(), &[good, blocked, blocking_dir]);
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &[good, blocked, blocking_dir]);
 
     let output = run_dots(home.path(), &["--force"], tree.path());
     assert!(
