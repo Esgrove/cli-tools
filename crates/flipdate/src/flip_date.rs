@@ -2,15 +2,17 @@
 //!
 //! Finds dates in file or directory names and renames them to the `yyyy.mm.dd` format.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use walkdir::WalkDir;
 
 use cli_tools_common::date::Date;
-use cli_tools_common::{OverwritePolicy, PathChange, RenameOutcome, TargetReservations};
+use cli_tools_common::{
+    BatchRenameEntry, BatchRenameStatus, BatchRenamer, OverwritePolicy, PathChange, RenameOutcome, TargetReservations,
+    print_yellow,
+};
 
 pub use crate::config::Config;
 
@@ -21,6 +23,9 @@ pub static FILE_EXTENSIONS: [&str; 24] = [
     "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "heic", // Other
     "txt", "rtf", "csv",
 ];
+
+/// Suffix of the temporary name of a file that another file in the run is renamed to.
+const TEMPORARY_SUFFIX: &str = "flipdate-tmp";
 
 /// A file or directory scheduled to be renamed to its reordered date name.
 #[derive(Debug)]
@@ -87,7 +92,8 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
     // Overwriting only replaces files that existed before the run,
     // never a file that another source in this run was renamed to.
     let mut reservations = TargetReservations::new();
-    let mut planned: Vec<(RenameItem, PathBuf)> = Vec::new();
+    let mut items: Vec<RenameItem> = Vec::new();
+    let mut entries: Vec<BatchRenameEntry> = Vec::new();
     for item in files_to_rename {
         // Recursive runs find files in subdirectories, so the new name stays in the file's own directory.
         let new_path = item.path.with_file_name(&item.new_name);
@@ -95,29 +101,35 @@ pub fn date_flip_files(path: &PathBuf, config: &Config, changes: &mut Vec<PathCh
             continue;
         }
         if !reservations.reserve(&new_path) {
-            eprintln!(
-                "{}",
-                format!(
-                    "Skipping {}, another file in this run is renamed to {}",
-                    item.path.display(),
-                    item.new_name
-                )
-                .yellow()
+            print_yellow!(
+                "Skipping {}, another file in this run is renamed to {}",
+                item.path.display(),
+                item.new_name
             );
             continue;
         }
-        planned.push((item, new_path));
+        entries.push(BatchRenameEntry::new(item.path.clone(), new_path));
+        items.push(item);
     }
 
-    if policy == OverwritePolicy::Skip {
-        skip_blocked_renames(&mut planned);
-    }
-    for (item, _) in &planned {
-        println!("{heading}");
-        cli_tools_common::show_diff(&item.filename, &item.new_name);
+    let renamer = BatchRenamer::new(policy).with_temporary_suffix(TEMPORARY_SUFFIX);
+    let outcomes = renamer.plan(&entries).map_err(|error| anyhow!("{error}"))?;
+    for (item, outcome) in items.iter().zip(&outcomes) {
+        if outcome.status == BatchRenameStatus::SkippedExisting {
+            print_yellow!("File already exists: {}", outcome.target.display());
+        } else {
+            println!("{heading}");
+            cli_tools_common::show_diff(&item.filename, &item.new_name);
+        }
     }
     if !config.dryrun {
-        execute_planned_renames(&planned, policy, changes)?;
+        let accepted: Vec<BatchRenameEntry> = entries
+            .into_iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| outcome.status == BatchRenameStatus::Renamed)
+            .map(|(entry, _)| entry)
+            .collect();
+        rename_files(renamer, &accepted, changes)?;
     }
 
     Ok(())
@@ -204,118 +216,33 @@ pub fn date_flip_directories(path: PathBuf, config: &Config, changes: &mut Vec<P
     Ok(())
 }
 
-/// Remove renames blocked by entries that will remain in place.
-/// Repeat until skipping a rename no longer blocks another rename in the batch.
-fn skip_blocked_renames(planned: &mut Vec<(RenameItem, PathBuf)>) {
-    loop {
-        let active_sources: HashSet<_> = planned.iter().map(|(item, _)| item.path.clone()).collect();
-        planned.retain(|(_, target)| {
-            if std::fs::symlink_metadata(target).is_err()
-                || active_sources.contains(target)
-                || active_sources.iter().any(|source| {
-                    source.parent() == target.parent() && cli_tools_common::paths_refer_to_same_entry(source, target)
-                })
-            {
-                return true;
-            }
-            eprintln!("{}", format!("File already exists: {}", target.display()).yellow());
-            false
-        });
-        if planned.len() == active_sources.len() {
-            break;
-        }
-    }
-}
-
-/// Execute planned file renames without clobbering any pending source in cycles or chains.
+/// Rename the files and append every completed rename to `changes`.
 ///
-/// Stage sources that are also destinations in the batch under unique temporary sibling paths.
-/// On failure, restore pending sources whose original names are free.
-///
-/// Completed renames are appended to `changes` under the original source path.
-fn execute_planned_renames(
-    planned: &[(RenameItem, PathBuf)],
-    policy: OverwritePolicy,
-    changes: &mut Vec<PathChange>,
-) -> Result<()> {
-    let mut active_targets = TargetReservations::new();
-    for (_, target) in planned {
-        active_targets.reserve(target);
-    }
-
-    // Phase 1: Stage any active source whose path is also targeted by another active rename.
-    let mut staged_sources = Vec::with_capacity(planned.len());
-    for (item, _) in planned {
-        if active_targets.contains(&item.path) {
-            let temporary = cli_tools_common::unique_sibling_path(&item.path, "flipdate-tmp");
-            if let Err(error) = cli_tools_common::safe_rename(&item.path, &temporary, OverwritePolicy::Error)
-                .with_context(|| format!("Failed to stage {}", item.path.display()))
-            {
-                return Err(recover_staged_sources(planned, &staged_sources, changes, error));
+/// When the batch fails, the files renamed before the failure are recorded too,
+/// and so is the temporary path of every file that could not go back to its original name.
+fn rename_files(renamer: BatchRenamer, entries: &[BatchRenameEntry], changes: &mut Vec<PathChange>) -> Result<()> {
+    let (outcomes, stranded, error) = match renamer.execute(entries) {
+        Ok(outcomes) => (outcomes, Vec::new(), None),
+        Err(error) => {
+            let message = anyhow!("{error}");
+            (error.completed, error.stranded, Some(message))
+        }
+    };
+    for outcome in &outcomes {
+        match outcome.status {
+            BatchRenameStatus::Renamed => changes.push(PathChange::moved_file(&outcome.source, &outcome.target)),
+            BatchRenameStatus::SkippedExisting => {
+                print_yellow!("File already exists: {}", outcome.target.display());
             }
-            staged_sources.push(Some(temporary));
-        } else {
-            staged_sources.push(None);
+            BatchRenameStatus::Unchanged => {}
         }
     }
-
-    // Phase 2: Move each active item from its original or staged path to its final destination.
-    for ((item, new_path), staged) in planned.iter().zip(&mut staged_sources) {
-        let current_source = staged.as_deref().unwrap_or(&item.path);
-        let outcome = cli_tools_common::safe_rename(current_source, new_path, policy)
-            .with_context(|| format!("Failed to rename {}", item.path.display()));
-        match outcome {
-            Ok(RenameOutcome::SkippedExisting) => {
-                if let Some(temporary) = staged.take()
-                    && let Err(error) = restore_staged_source(&temporary, &item.path)
-                {
-                    changes.push(PathChange::moved_file(&item.path, &temporary));
-                    return Err(recover_staged_sources(planned, &staged_sources, changes, error));
-                }
-                eprintln!("{}", "File already exists".yellow());
-            }
-            Ok(outcome) => {
-                *staged = None;
-                if matches!(outcome, RenameOutcome::Renamed | RenameOutcome::CaseRenamed) {
-                    changes.push(PathChange::moved_file(&item.path, new_path));
-                }
-            }
-            Err(error) => return Err(recover_staged_sources(planned, &staged_sources, changes, error)),
-        }
-    }
-
-    Ok(())
-}
-
-/// Restore pending inputs after a failure without undoing completed renames.
-/// Attach a recovery path to the error and record the staged location in `changes` for every input that cannot be restored.
-fn recover_staged_sources(
-    planned: &[(RenameItem, PathBuf)],
-    staged_sources: &[Option<PathBuf>],
-    changes: &mut Vec<PathChange>,
-    mut error: anyhow::Error,
-) -> anyhow::Error {
-    for ((item, _), staged) in planned.iter().zip(staged_sources) {
-        if let Some(temporary) = staged
-            && let Err(recovery_error) = restore_staged_source(temporary, &item.path)
-        {
-            changes.push(PathChange::moved_file(&item.path, temporary));
-            error = error.context(format!("{recovery_error:#}"));
-        }
-    }
-    error
-}
-
-/// Restore an input without overwriting anything that now occupies its original name.
-fn restore_staged_source(temporary: &Path, original: &Path) -> Result<()> {
-    cli_tools_common::safe_rename(temporary, original, OverwritePolicy::Error).with_context(|| {
-        format!(
-            "Could not restore {} from recovery path {}",
-            original.display(),
-            temporary.display()
-        )
-    })?;
-    Ok(())
+    changes.extend(
+        stranded
+            .iter()
+            .map(|file| PathChange::moved_file(&file.source, &file.temporary_path)),
+    );
+    error.map_or(Ok(()), Err)
 }
 
 /// Get list of files to process
@@ -1146,30 +1073,6 @@ mod test_nested_trees {
         assert!(tree.exists("Clip 2023.12.31.MP4"), "{:?}", tree.snapshot());
     }
 
-    /// Simulate an input disappearing after planning but before staging.
-    #[test]
-    fn a_failed_staging_rename_restores_previously_staged_input() {
-        let tree = TempTree::new();
-        tree.file_with("first.txt", "first input");
-        let before = tree.snapshot();
-        let planned = [("first.txt", "missing.txt"), ("missing.txt", "first.txt")]
-            .into_iter()
-            .map(|(source, target)| {
-                let item = RenameItem {
-                    path: tree.join(source),
-                    filename: source.to_string(),
-                    new_name: target.to_string(),
-                };
-                (item, tree.join(target))
-            })
-            .collect::<Vec<_>>();
-
-        let error = execute_planned_renames(&planned, OverwritePolicy::Overwrite, &mut Vec::new()).unwrap_err();
-
-        assert!(error.to_string().contains("Failed to stage"), "{error:#}");
-        assert_eq!(tree.snapshot(), before);
-    }
-
     #[test]
     fn swap_with_overwrite_preserves_both_files_in_a_rename_cycle() {
         let tree = TempTree::new();
@@ -1239,39 +1142,30 @@ mod test_path_changes {
     #[test]
     fn staged_cycle_renames_report_the_original_paths() {
         let tree = TempTree::new();
-        let first = tree.file_with("a.txt", "a");
-        let second = tree.file_with("b.txt", "b");
-        let planned = vec![
-            (
-                RenameItem {
-                    path: first.clone(),
-                    filename: "a.txt".to_string(),
-                    new_name: "b.txt".to_string(),
-                },
-                second.clone(),
-            ),
-            (
-                RenameItem {
-                    path: second.clone(),
-                    filename: "b.txt".to_string(),
-                    new_name: "a.txt".to_string(),
-                },
-                first.clone(),
-            ),
-        ];
-        let mut changes = Vec::new();
+        let first = tree.file_with("photo 2005.12.23.jpg", "a");
+        let second = tree.file_with("photo 2023.12.05.jpg", "b");
+        for overwrite in [true, false] {
+            let config = Config {
+                overwrite,
+                swap_year: true,
+                ..file_config(false)
+            };
+            let before = [tree.read("photo 2005.12.23.jpg"), tree.read("photo 2023.12.05.jpg")];
+            let mut changes = Vec::new();
 
-        execute_planned_renames(&planned, OverwritePolicy::Overwrite, &mut changes).unwrap();
+            date_flip_files(&tree.path().to_path_buf(), &config, &mut changes).unwrap();
 
-        assert_eq!(tree.read("a.txt"), "b");
-        assert_eq!(tree.read("b.txt"), "a");
-        assert_eq!(
-            changes,
-            vec![
-                PathChange::moved_file(&first, &second),
-                PathChange::moved_file(&second, &first)
-            ]
-        );
+            let [first_content, second_content] = before;
+            assert_eq!(tree.read("photo 2005.12.23.jpg"), second_content);
+            assert_eq!(tree.read("photo 2023.12.05.jpg"), first_content);
+            assert_eq!(
+                changes,
+                vec![
+                    PathChange::moved_file(&first, &second),
+                    PathChange::moved_file(&second, &first)
+                ]
+            );
+        }
     }
 
     #[test]
