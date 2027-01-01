@@ -314,6 +314,7 @@ A binary only crate keeps its binary in `src/main.rs`.
       and cross device moves that report copy progress in `file_handling/progress_copy.rs`,
       staged copies in `file_handling/staged_copy.rs` that a caller verifies before publishing them,
       staged outputs of external programs in `file_handling/staged_file.rs`,
+      the times and attributes of directories in `file_handling/directory_metadata.rs`,
       alternate data streams and Windows attributes in `file_handling/windows_metadata.rs`,
       `PathChange` records of completed moves, removals, and additions, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)

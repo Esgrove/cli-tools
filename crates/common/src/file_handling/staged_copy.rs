@@ -367,6 +367,14 @@ pub(super) fn stage_copy_with(
     Ok(staged)
 }
 
+/// The times of the source that a copy keeps: the modification time, and on Windows also the creation time.
+pub(super) fn copied_times(metadata: &fs::Metadata) -> io::Result<fs::FileTimes> {
+    let times = fs::FileTimes::new().set_modified(metadata.modified()?);
+    #[cfg(windows)]
+    let times = times.set_created(metadata.created()?);
+    Ok(times)
+}
+
 /// Copy the bytes of the open source to the open temporary file, reporting them to `progress` when provided.
 fn write_contents(files: &CopyFiles<'_>, progress: Option<CopyProgress<'_>>) -> io::Result<u64> {
     let (mut source, mut target) = (files.source, files.target);
@@ -375,14 +383,6 @@ fn write_contents(files: &CopyFiles<'_>, progress: Option<CopyProgress<'_>>) -> 
     } else {
         io::copy(&mut source, &mut target)
     }
-}
-
-/// The times of the source that the copy keeps: the modification time, and on Windows also the creation time.
-fn copied_times(metadata: &fs::Metadata) -> io::Result<fs::FileTimes> {
-    let times = fs::FileTimes::new().set_modified(metadata.modified()?);
-    #[cfg(windows)]
-    let times = times.set_created(metadata.created()?);
-    Ok(times)
 }
 
 /// Decide what the policy says about an existing target before any bytes are copied.

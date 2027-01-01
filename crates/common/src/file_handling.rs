@@ -28,6 +28,7 @@ use crate::paths::trash_or_delete_file;
 use crate::utils::null_terminated_path;
 
 mod copy;
+mod directory_metadata;
 mod identity;
 mod path_change;
 #[cfg(feature = "transfer")]
@@ -53,6 +54,7 @@ pub use copy::{
     copy_dir_recursive, copy_dir_recursive_exclusive, copy_file_with_times, create_unique_sibling_directory,
     stage_dir_copy, unique_sibling_path, write_atomically,
 };
+pub use directory_metadata::{copy_directory_metadata, set_directory_times};
 pub use identity::{
     RegularFileIdentity, directory_is_case_sensitive, file_reference, is_case_only_change, paths_refer_to_same_entry,
     paths_refer_to_same_file,

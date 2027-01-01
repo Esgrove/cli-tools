@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use cli_tools_common::available_disk_space;
 
+use self::directories::WalkedDirectories;
 use crate::conflict::{ConflictGate, ConflictResolver};
 use crate::control::{JobControl, StayAwake, StopMode};
 use crate::job::{FileOutcome, FileResult, JobState, Operation, TransferJob};
@@ -183,9 +184,9 @@ impl Default for RunSettings {
 }
 
 impl Run<'_> {
-    /// Walk the sources, hand out their files, and return the source directories that a move leaves empty.
-    fn plan(&self, planner: &mut Planner<'_>) -> Vec<PathBuf> {
-        let mut emptied = Vec::new();
+    /// Walk the sources, hand out their files, and return the directories that need more at the end.
+    fn plan(&self, planner: &mut Planner<'_>) -> WalkedDirectories {
+        let mut walked = WalkedDirectories::default();
         let mut next_number = 0;
         // The workers wait until both queues are closed, also when this thread panics.
         let _queues = ClosesQueues(self);
@@ -203,8 +204,12 @@ impl Run<'_> {
                     }
                 }
                 PlanItem::CreateDirectory(directory) => match self.create_directory(&directory) {
-                    Ok(()) if self.job.operation == Operation::Move => emptied.push(directory.source),
-                    Ok(()) => {}
+                    Ok(dated) => {
+                        walked.dated.extend(dated);
+                        if self.job.operation == Operation::Move {
+                            walked.emptied.push(directory.source);
+                        }
+                    }
                     // The files of the directory fail by themselves, but an empty one leaves no other trace.
                     Err(error) => {
                         let outcome = FileOutcome::Failed(error.to_string());
@@ -229,7 +234,7 @@ impl Run<'_> {
                 }
             }
         }
-        emptied
+        walked
     }
 
     /// Transfer small files until none are left.
@@ -622,7 +627,7 @@ pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary
     };
     let _awake = stay_awake(&environment);
 
-    let emptied = thread::scope(|scope| {
+    let walked = thread::scope(|scope| {
         let (verify, unverified) = sync_channel(1);
         for _ in 0..environment.settings.threads.get() {
             scope.spawn(|| run.work_on_small_files());
@@ -636,7 +641,8 @@ pub fn run_job(job: &TransferJob, environment: JobEnvironment<'_>) -> JobSummary
     let files_left = snapshot.files_total.saturating_sub(snapshot.files_done);
     let error = run.fatal.lock().unwrap_or_else(PoisonError::into_inner).take();
     let is_complete = files_left == 0 && snapshot.is_planned && error.is_none();
-    run.remove_emptied(&emptied, is_complete);
+    run.remove_emptied(&walked.emptied, is_complete);
+    run.apply_dates(walked.dated);
     let state = match environment.control.stop_mode() {
         _ if error.is_some() => JobState::Failed,
         Some(StopMode::Cancel) if !is_complete => JobState::Cancelled,
@@ -668,12 +674,18 @@ fn stay_awake<'a>(environment: &JobEnvironment<'a>) -> Option<StayAwake<'a>> {
 #[cfg(test)]
 mod test_run_job {
     use std::fs;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::time::SystemTime;
 
     use cli_tools_common::PathChange;
+    use cli_tools_common::file_handling::set_directory_times;
     use cli_tools_common::test_support::TempTree;
+    #[cfg(windows)]
+    use cli_tools_common::test_support::hide;
 
     use super::*;
     use crate::conflict::SkipConflicts;
@@ -1018,6 +1030,136 @@ mod test_run_job {
             assert_eq!(running.join().unwrap().state, JobState::Finished);
         });
         assert_eq!(tree.files(), targets);
+    }
+
+    /// Give a directory the modification time of this many days after the start of 1970.
+    fn set_days(directory: &Path, days: u64) {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(days * 24 * 60 * 60);
+        set_directory_times(directory, fs::FileTimes::new().set_modified(modified)).unwrap();
+    }
+
+    /// The days that [`set_days`] gave to a directory.
+    fn days(directory: &Path) -> u64 {
+        let modified = fs::metadata(directory).unwrap().modified().unwrap();
+        modified.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() / (24 * 60 * 60)
+    }
+
+    #[test]
+    fn created_directories_keep_their_dates() {
+        for operation in [Operation::Copy, Operation::Move] {
+            let (tree, _) = tree_with_files();
+            tree.dir("from/empty");
+            let directories = ["from", "from/0", "from/0/deep", "from/1", "from/empty"];
+            for (index, directory) in directories.iter().enumerate() {
+                set_days(&tree.join(directory), 1000 + index as u64);
+            }
+            let setup = Setup::new(|_| Ok(()));
+
+            assert_eq!(setup.run(&job(&tree, operation)).state, JobState::Finished);
+
+            let changes = setup.recorder.changes.lock().unwrap().clone();
+            for (index, directory) in directories.iter().enumerate() {
+                let target = tree.join("to").join(directory);
+                assert_eq!(days(&target), 1000 + index as u64, "{operation} {directory}");
+                // The index learns the date that the directory ends up with.
+                let change = PathChange::created_directory(&target, fs::metadata(&target).unwrap().modified().ok());
+                assert!(changes.contains(&change), "{operation} {directory}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn created_directories_keep_their_attributes() {
+        for operation in [Operation::Copy, Operation::Move] {
+            let (tree, targets) = tree_with_files();
+            hide(&tree.join("from/0"));
+            let mut permissions = fs::metadata(tree.join("from/1")).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(tree.join("from/1"), permissions).unwrap();
+            let attributes = |directory: &str| fs::metadata(tree.join(directory)).unwrap().file_attributes();
+            let expected = ["from", "from/0", "from/1", "from/2"].map(attributes);
+
+            assert_eq!(
+                Setup::new(|_| Ok(())).run(&job(&tree, operation)).state,
+                JobState::Finished
+            );
+
+            assert_eq!(
+                ["to/from", "to/from/0", "to/from/1", "to/from/2"].map(attributes),
+                expected
+            );
+            assert!(targets.iter().all(|target| tree.exists(target)));
+        }
+    }
+
+    #[test]
+    fn a_directory_that_existed_does_not_get_the_date_of_the_source() {
+        let (tree, _) = tree_with_files();
+        tree.dir("to/from/0");
+        for (directory, number) in [("from", 1000), ("from/0", 1001), ("to/from", 2000), ("to/from/0", 2001)] {
+            set_days(&tree.join(directory), number);
+        }
+        Setup::new(|_| Ok(())).run(&job(&tree, Operation::Copy));
+        // New entries arrived in both, which changes their dates as usual.
+        assert!(days(&tree.join("to/from")) > 2001);
+        assert!(days(&tree.join("to/from/0")) > 2001);
+    }
+
+    #[test]
+    fn dates_that_cannot_be_kept_are_one_warning() {
+        let (tree, targets) = tree_with_files();
+        // These sort before every file, so they exist when the first file is copied.
+        tree.dir("from/-first");
+        tree.dir("from/-second");
+        let target = tree.join("to").join("from");
+        let setup = Setup::new(move |_| {
+            for name in ["-first", "-second"] {
+                let _ = fs::remove_dir(target.join(name));
+            }
+            Ok(())
+        });
+
+        let summary = setup.run(&job(&tree, Operation::Copy));
+
+        assert_eq!((summary.state, summary.problems), (JobState::Finished, Vec::new()));
+        assert!(targets.iter().all(|target| tree.exists(target)));
+        let warnings = setup.recorder.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("of 2 folders"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_continued_job_leaves_the_dates_of_its_directories() {
+        let (tree, targets) = tree_with_files();
+        set_days(&tree.join("from/0/deep"), 1001);
+        set_days(&tree.join("from/0"), 1002);
+        set_days(&tree.join("from"), 1003);
+        let job = job(&tree, Operation::Move);
+        let mut first = Setup::new(|source| {
+            if source.ends_with("06.bin") {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        });
+        first.settings.threads = NonZeroUsize::MIN;
+        let assert_dates = || {
+            for (directory, expected) in [("to/from/0/deep", 1001), ("to/from/0", 1002), ("to/from", 1003)] {
+                assert_eq!(days(&tree.join(directory)), expected, "{directory}");
+            }
+        };
+
+        assert_eq!(first.run(&job).state, JobState::Failed);
+        assert!(tree.exists("to/from/0/deep/03.bin") && tree.exists("from/0/deep/06.bin"));
+        assert_dates();
+
+        // The files that left since have changed the dates of the sources.
+        let mut second = Setup::new(|_| Ok(()));
+        second.earlier = Some(HashSet::new());
+        assert_eq!(second.run(&job).state, JobState::Finished);
+        assert_eq!(tree.files(), targets);
+        assert_dates();
     }
 
     #[test]

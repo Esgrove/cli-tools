@@ -327,6 +327,25 @@ pub fn create_junction(target: &Path, link: &Path) {
     );
 }
 
+/// Give a file or a directory the hidden attribute of Windows.
+#[cfg(windows)]
+pub fn hide(path: &Path) {
+    // `attrib` accepts only backslash separators.
+    let path: PathBuf = path.components().collect();
+    let output = Command::new("attrib")
+        .arg("+h")
+        .arg(&path)
+        .output()
+        .expect("attrib should run");
+    // It reports a failure on its output and not with its exit code.
+    assert!(
+        output.status.success() && output.stdout.is_empty(),
+        "{} should be hidden: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 #[cfg(test)]
 mod test_temp_tree {
     use super::*;
