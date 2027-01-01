@@ -329,6 +329,8 @@ A binary only crate keeps its binary in `src/main.rs`.
       which copies large files with overlapping reads and writes past the file cache
     - The `test-support` feature adds `test_support.rs` with `TempTree`,
       which builds nested temporary trees and snapshots them for tests
+      `isolated_command`, which runs a tool apart from the user's config and databases,
+      and `fake_tool` for external programs
 - `crates/db/` → `cli-tools-db` - Shared `redb` database and concurrency primitives:
     - `store.rs` - Unified `cli-tools.redb` opener (`ConcurrencyMode::MultiWriter`),
       per-component schema versions, and `PostcardValue` typed table wrapper
@@ -712,6 +714,9 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   and skip the index in code that runs in process under `cfg(test)`.
   `IndexFixture::indexed_paths` applies the queued changes first,
   and `pending_change_count` shows that a run queued its changes.
+- CLI tests start the binary with `cli_tools_common::test_support::isolated_command`,
+  which sets the variables below to paths in a temporary home directory,
+  and check the run with `assert_success`, `stdout`, and `stderr` from the same module.
 - CLI tests set `CLI_TOOLS_CONFIG` for every binary run, to an empty string or a temporary config file,
   since Windows ignores `HOME` and the binary would otherwise read the user's `cli-tools.toml`.
 - CLI tests of `filemove` set `FILEMOVE_IPC_PATH` to a pipe

@@ -4,6 +4,9 @@
 //! and snapshots the tree as sorted relative paths so a test can assert the whole result in one comparison.
 //! The root has a visible name,
 //! because the default `tempfile` prefix starts with a dot and the walkers skip hidden entries.
+//!
+//! [`isolated_command`] runs the binary of a tool apart from the state of the user,
+//! and [`fake_tool`] puts a fake external program on its `PATH`.
 
 #![allow(
     clippy::missing_panics_doc,
@@ -14,6 +17,7 @@
     reason = "the builders return the created path for convenience, and most callers only need the side effect"
 )]
 
+mod cli;
 mod fake_tool;
 
 #[cfg(unix)]
@@ -28,6 +32,7 @@ use std::process::Command;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
+pub use cli::{assert_success, isolated_command, stderr, stdout};
 pub use fake_tool::{fake_tool, unstartable_tool};
 
 /// Temporary directory tree that is removed when dropped.
