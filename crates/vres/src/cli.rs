@@ -183,6 +183,7 @@ pub fn parse_ffprobe_output(output: &[u8]) -> anyhow::Result<Resolution> {
 /// Rename video files to include their resolution label in the filename.
 ///
 /// Files that already have the correct label or are actively locked by another tool are skipped.
+/// A file whose lock cannot be checked is skipped too and counted as a failure.
 /// Errors during renaming are printed and do not stop processing of remaining files.
 fn add_resolution_labels(
     config: &Config,
@@ -258,7 +259,14 @@ fn add_resolution_labels(
                     );
                     continue;
                 }
-                Err(_) => None,
+                Err(error) => {
+                    counts.failed += 1;
+                    cli_tools_common::print_error!(
+                        "Skipping {} because active lock could not be acquired: {error}",
+                        cli_tools_common::path_to_string_relative(&result.file)
+                    );
+                    continue;
+                }
             }
         } else {
             None
@@ -2061,6 +2069,27 @@ mod test_pending_sources {
 
         assert_eq!(std::fs::read_to_string(&locked).expect("read locked"), "locked");
         assert_eq!(std::fs::read_to_string(&incoming).expect("read incoming"), "incoming");
+    }
+
+    #[test]
+    fn a_failed_lock_check_keeps_the_file_and_counts_as_a_failure() {
+        let tree = TempTree::new();
+        let source = tree.file_with("nested/clip.mp4", "clip");
+        let locks = ActiveLockStore::open_at(tree.join("cli-tools.db"), "vres")
+            .expect("lock store")
+            .with_injected_acquire_failure("lock database is unavailable");
+        let results = vec![FFProbeResult {
+            file: source.clone(),
+            resolution: Resolution::new(1920, 1080),
+            identity: None,
+        }];
+
+        let counts = add_resolution_labels(&overwrite_config(tree.path()), results, None, Some(&locks));
+
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.succeeded, 0);
+        assert_eq!(counts.changes, [] as [PathChange; 0]);
+        assert!(source.exists(), "a file that could not be locked must not be renamed");
     }
 
     #[test]
