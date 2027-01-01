@@ -9,17 +9,17 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use anyhow::anyhow;
 use indicatif::{ProgressBar, ProgressStyle};
-use rayon::prelude::*;
 use unicode_normalization::UnicodeNormalization;
-use walkdir::WalkDir;
 
+#[cfg(test)]
+use cli_tools_common::RegularFileIdentity;
 use cli_tools_common::file_handling::TargetReservations;
-use cli_tools_common::{PathChange, RegularFileIdentity, print_bold, print_green, print_yellow};
+use cli_tools_common::{PathChange, print_bold, print_green, print_yellow};
 use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use cli_tools_media::Resolution;
-use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
 use cli_tools_media::resolution::print_fuzzy_resolution_ranges;
-use cli_tools_media::scan_cache::{CachedVideoInfo, ScanCache};
+use cli_tools_media::scan_cache::ScanCache;
+use cli_tools_media::scan_cache::probe::{ProbeCandidate, find_cached_videos, probe_videos, store_probed_videos};
 use cli_tools_media::video_info::VideoInfo;
 #[cfg(test)]
 use cli_tools_media::video_info::parse_display_resolution;
@@ -39,34 +39,6 @@ struct OperationCounts {
     failed: usize,
     /// Completed renames and deletions, for updating file indexes afterwards.
     changes: Vec<PathChange>,
-}
-
-/// A cache-miss video file queued for ffprobe resolution lookup.
-struct ProbeCandidate {
-    /// Path to the video file.
-    path: PathBuf,
-    /// Fingerprint captured before probing, when available.
-    fingerprint: Option<FileFingerprint>,
-    /// No-follow regular-file identity captured before probing, when available.
-    identity: Option<RegularFileIdentity>,
-}
-
-/// Freshly probed video metadata waiting to be written back to the scan cache.
-struct ProbedCacheEntry {
-    /// Path to the video file.
-    path: PathBuf,
-    /// Probed video metadata.
-    info: VideoInfo,
-    /// Fingerprint captured before probing.
-    fingerprint: FileFingerprint,
-}
-
-/// Result of probing one cache-miss file in parallel.
-struct ProbeAttempt {
-    path: PathBuf,
-    fingerprint: Option<FileFingerprint>,
-    identity: Option<RegularFileIdentity>,
-    result: anyhow::Result<VideoInfo>,
 }
 
 /// Sources of one rename run that have not been vacated yet.
@@ -402,53 +374,16 @@ const fn all_requested_work_failed(
     counted_probe_failures + deletions.failed + renames.failed > 0 && deletions.succeeded + renames.succeeded == 0
 }
 
-/// Return whether `extension` matches a canonical video extension, ignoring ASCII case.
-fn is_supported_extension(extension: &str) -> bool {
-    cli_tools_media::is_video_extension(extension)
-}
-
 /// Gathers video files for processing without following symlinks.
 /// Files that already have a resolution label are gathered too,
 /// so a label that does not match the probed resolution gets fixed.
+///
+/// A file in a directory whose name is not valid Unicode is left out, since its new name could not keep the old one.
 fn gather_video_files(path: &Path, recurse: bool) -> anyhow::Result<Vec<PathBuf>> {
-    if !path.exists() {
-        anyhow::bail!("Path does not exist: {}", path.display());
+    let mut files = cli_tools_media::discover_video_files(path, recurse)?;
+    if path.is_dir() {
+        files.retain(|file| file.file_name().is_some_and(|name| name.to_str().is_some()));
     }
-
-    // A single file given as the input is processed on its own, like the help text says.
-    if path.is_file() {
-        let is_video = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(is_supported_extension);
-        if !is_video {
-            anyhow::bail!("Not a supported video file: {}", path.display());
-        }
-        return Ok(vec![path.to_path_buf()]);
-    }
-
-    let mut files = Vec::new();
-    let walker = if recurse {
-        WalkDir::new(path).follow_links(false)
-    } else {
-        WalkDir::new(path).follow_links(false).max_depth(1)
-    };
-
-    for entry in walker
-        .into_iter()
-        .filter_entry(|entry| !cli_tools_common::should_skip_entry(entry))
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let entry_path = entry.path();
-        if let Some(ext) = entry_path.extension().and_then(|s| s.to_str())
-            && is_supported_extension(ext)
-            && entry_path.file_name().and_then(|name| name.to_str()).is_some()
-        {
-            files.push(entry_path.to_path_buf());
-        }
-    }
-
     Ok(files)
 }
 
@@ -474,66 +409,28 @@ fn get_resolutions_with_prober<F>(
 where
     F: Fn(&Path) -> anyhow::Result<VideoInfo> + Sync,
 {
-    let cached_entries: HashMap<String, CachedVideoInfo> = cache
-        .as_ref()
-        .and_then(|scan_cache| scan_cache.get_all().ok())
-        .unwrap_or_default();
-
-    let mut results = Vec::with_capacity(files.len());
-    let mut cache_misses: Vec<ProbeCandidate> = Vec::new();
-
-    // Fingerprint every file in parallel first, since each fingerprint reads file metadata.
-    // The collected list keeps the input order for the cache lookup below.
-    let fingerprinted: Vec<ProbeCandidate> = files
-        .into_par_iter()
-        .map(|path| ProbeCandidate {
-            fingerprint: fingerprint_file(&path).ok(),
-            identity: RegularFileIdentity::capture(&path).ok(),
-            path,
+    let lookup = find_cached_videos(files, cache.as_deref(), |cached| {
+        let resolution = Resolution::new(cached.width, cached.height);
+        cached.width > 0
+            && cached.height > 0
+            && !destructive_delete_limit.is_some_and(|limit| resolution.is_smaller_than(limit))
+    });
+    // Cache hits never establish a live-probed identity for destructive disposal.
+    let mut results: Vec<FFProbeResult> = lookup
+        .hits
+        .into_iter()
+        .filter_map(|hit| {
+            Some(FFProbeResult {
+                resolution: hit.info.resolution?,
+                file: hit.path,
+                identity: None,
+            })
         })
         .collect();
 
-    for ProbeCandidate {
-        path,
-        fingerprint,
-        identity,
-    } in fingerprinted
-    {
-        if let (Some(path_str), Some(fingerprint)) = (path.to_str(), fingerprint)
-            && let Some(cached) = cached_entries.get(path_str)
-            && cached.is_current(&fingerprint)
-            && cached.width > 0
-            && cached.height > 0
-        {
-            let resolution = Resolution::new(cached.width, cached.height);
-            let needs_live_verification =
-                destructive_delete_limit.is_some_and(|limit| resolution.is_smaller_than(limit));
-            if needs_live_verification {
-                cache_misses.push(ProbeCandidate {
-                    path,
-                    fingerprint: Some(fingerprint),
-                    identity,
-                });
-            } else {
-                // Cache hits never establish a live-probed identity for destructive disposal.
-                results.push(FFProbeResult {
-                    file: path,
-                    resolution,
-                    identity: None,
-                });
-            }
-        } else {
-            cache_misses.push(ProbeCandidate {
-                path,
-                fingerprint,
-                identity,
-            });
-        }
-    }
-
     let mut failed = 0usize;
-    if !cache_misses.is_empty() {
-        let (probed_results, probe_failures) = probe_cache_misses(cache_misses, cache, probe_file)?;
+    if !lookup.misses.is_empty() {
+        let (probed_results, probe_failures) = probe_cache_misses(lookup.misses, cache, probe_file)?;
         results.extend(probed_results);
         failed += probe_failures;
     }
@@ -543,7 +440,7 @@ where
     Ok((results, failed))
 }
 
-/// Probe cache-miss video files in parallel, verifying their regular-file identity across probing.
+/// Probe cache-miss video files in parallel and store the results in the cache.
 fn probe_cache_misses<F>(
     cache_misses: Vec<ProbeCandidate>,
     cache: Option<&mut ScanCache>,
@@ -564,44 +461,25 @@ where
         bar
     };
 
-    let attempts: Vec<ProbeAttempt> = cache_misses
-        .into_par_iter()
-        .map(|candidate| {
-            let result = probe_file(&candidate.path);
-            let post_identity = RegularFileIdentity::capture(&candidate.path).ok();
-            let verified_identity = candidate.identity.filter(|before| post_identity == Some(*before));
-            progress_bar.inc(1);
-            ProbeAttempt {
-                path: candidate.path,
-                fingerprint: candidate.fingerprint,
-                identity: verified_identity,
-                result,
-            }
-        })
-        .collect();
+    let probed_videos = probe_videos(cache_misses, probe_file, || progress_bar.inc(1));
     progress_bar.finish_and_clear();
+    if let Some(scan_cache) = cache {
+        let _ = store_probed_videos(scan_cache, &probed_videos);
+    }
 
     let mut results = Vec::new();
     let mut failed = 0usize;
-    let mut newly_probed: Vec<ProbedCacheEntry> = Vec::new();
-    for attempt in attempts {
-        match attempt.result {
+    for video in probed_videos {
+        match video.result {
             Ok(info) => {
-                if let (Some(fingerprint), Some(_)) = (attempt.fingerprint, attempt.identity) {
-                    newly_probed.push(ProbedCacheEntry {
-                        path: attempt.path.clone(),
-                        info: info.clone(),
-                        fingerprint,
-                    });
-                }
                 if let Some(resolution) = info.resolution {
                     results.push(FFProbeResult {
-                        file: attempt.path,
+                        file: video.path,
                         resolution,
-                        identity: attempt.identity,
+                        identity: video.identity,
                     });
                 } else {
-                    eprintln!("Error: No resolution found for {}", attempt.path.display());
+                    eprintln!("Error: No resolution found for {}", video.path.display());
                     failed += 1;
                 }
             }
@@ -610,16 +488,6 @@ where
                 failed += 1;
             }
         }
-    }
-
-    if let Some(scan_cache) = cache
-        && !newly_probed.is_empty()
-    {
-        let batch: Vec<(&Path, &VideoInfo, FileFingerprint)> = newly_probed
-            .iter()
-            .map(|entry| (entry.path.as_path(), &entry.info, entry.fingerprint))
-            .collect();
-        let _ = scan_cache.batch_upsert_with_fingerprints(&batch);
     }
 
     Ok((results, failed))
