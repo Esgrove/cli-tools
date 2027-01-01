@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cli_tools_common::{
-    OverwritePolicy, PathChange, RenameOutcome, file_name_problem, get_user_confirmation, print_bold, print_error,
-    print_green, print_yellow, windows_file_name_problem, write_atomically,
+    OverwritePolicy, PathChange, RenameOutcome, count_label, file_name_problem, get_user_confirmation, print_bold,
+    print_error, print_green, print_yellow, show_diff, windows_file_name_problem,
 };
 use colored::{ColoredString, Colorize};
 use itertools::Itertools;
@@ -24,7 +24,7 @@ use crate::statistics::Statistics;
 
 use track_rename::file_format::FileFormat;
 use track_rename::genre::GENRE_MAPPINGS;
-use track_rename::output::{print_divider, print_stacked_diff};
+use track_rename::output::print_divider;
 use track_rename::serato;
 use track_rename::serato::SeratoCrate;
 use track_rename::serato::serato_crate;
@@ -224,11 +224,8 @@ impl TrackRenamer {
             if self.tracks_count == 0 {
                 print_green!("No tracks to process");
                 return Ok(());
-            } else if self.tracks_count == 1 {
-                print_bold!("Processing 1 track...");
-            } else {
-                print_bold!("Processing {} tracks...", self.tracks_count);
             }
+            print_bold!("Processing {}...", count_label(self.tracks_count, "track", "tracks"));
         }
 
         let dryrun_header = if self.config.print_only {
@@ -447,7 +444,7 @@ impl TrackRenamer {
                 track.not_processed = true;
                 track.show(self.tracks_count, max_index_width);
                 track.print_zero_size_warning();
-                track.print_divider(self.tracks_count, max_index_width);
+                track.print_divider(max_index_width);
                 true
             }
             FileStatus::Unknown | FileStatus::Present => false,
@@ -571,7 +568,7 @@ impl TrackRenamer {
             TagWriteOutcome::Failed
         };
         if shown {
-            track.print_divider(self.tracks_count, headers.max_index_width);
+            track.print_divider(headers.max_index_width);
         }
         outcome
     }
@@ -601,7 +598,7 @@ impl TrackRenamer {
             track.not_processed = true;
             track.show(self.tracks_count, headers.max_index_width);
             print_error!("Not renaming to \"{formatted_file_name}\", since the name {problem}");
-            track.print_divider(self.tracks_count, headers.max_index_width);
+            track.print_divider(headers.max_index_width);
             return Ok(());
         }
 
@@ -628,11 +625,11 @@ impl TrackRenamer {
 
         track.show(self.tracks_count, headers.max_index_width);
         println!("{}", headers.rename_file);
-        print_stacked_diff(&track.filename(), &formatted_file_name);
+        show_diff(&track.filename(), &formatted_file_name);
         self.stats.to_rename += 1;
         if self.config.print_only || !(self.config.force || confirm()) {
             track.not_processed = true;
-            track.print_divider(self.tracks_count, headers.max_index_width);
+            track.print_divider(headers.max_index_width);
             return Ok(());
         }
 
@@ -655,7 +652,7 @@ impl TrackRenamer {
         match outcome {
             RenameOutcome::Renamed | RenameOutcome::CaseRenamed => {}
             RenameOutcome::Unchanged => {
-                track.print_divider(self.tracks_count, headers.max_index_width);
+                track.print_divider(headers.max_index_width);
                 return Ok(());
             }
             RenameOutcome::SkippedExisting => {
@@ -691,7 +688,7 @@ impl TrackRenamer {
             }
             self.overwritten_paths.push(track.path.clone());
         }
-        track.print_divider(self.tracks_count, headers.max_index_width);
+        track.print_divider(headers.max_index_width);
         Ok(())
     }
 
@@ -705,7 +702,7 @@ impl TrackRenamer {
     ) {
         track.not_processed = true;
         print_error!("Failed to rename file: {original_path_string}\n{error}");
-        track.print_divider(self.tracks_count, headers.max_index_width);
+        track.print_divider(headers.max_index_width);
         self.stats.rename_failed += 1;
     }
 
@@ -721,7 +718,7 @@ impl TrackRenamer {
         println!("{}", "Duplicate:".bright_red().bold());
         println!("Rename:   {original_path_string}");
         println!("Existing: {formatted_path_string}");
-        track.print_divider(self.tracks_count, headers.max_index_width);
+        track.print_divider(headers.max_index_width);
         self.stats.duplicates += 1;
     }
 
@@ -749,7 +746,7 @@ impl TrackRenamer {
         }
         println!("{}", self.stats);
         if self.config.log_failures && !self.failed_files.is_empty() {
-            utils::write_log_for_failed_files(&self.failed_files)?;
+            utils::write_log("track-rename-failed.txt", "failed files", &self.failed_files)?;
         }
         if self.config.verbose {
             self.print_tag_version_counts();
@@ -764,7 +761,11 @@ impl TrackRenamer {
 
             Self::print_top_genres(&genre_list);
             genre_list.sort_unstable();
-            Self::write_genre_log(&genre_list)?;
+            utils::write_log(
+                "genres.txt",
+                "genres",
+                genre_list.iter().map(|(genre, _)| genre.as_str()),
+            )?;
         }
         self.print_all_duplicates();
 
@@ -989,16 +990,6 @@ impl TrackRenamer {
         for (genre, count) in genre_list.iter().take(20) {
             println!("{genre:<max_length$}   {count}");
         }
-    }
-
-    /// Write the sorted genre list to `genres.txt` in the current working directory.
-    fn write_genre_log(genres: &[(&String, &usize)]) -> Result<()> {
-        let filepath = Path::new("genres.txt");
-        let mut contents = genres.iter().map(|(genre, _)| genre.as_str()).join("\n");
-        contents.push('\n');
-        write_atomically(filepath, contents).context("Failed to write the genre log")?;
-        println!("Logged genres to: {}", dunce::canonicalize(filepath)?.display());
-        Ok(())
     }
 
     /// Write updated tags for the current track and report failures.

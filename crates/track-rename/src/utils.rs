@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
+use itertools::Itertools;
 use rayon::prelude::*;
 
 pub use cli_tools_common::{
@@ -132,17 +133,23 @@ pub fn get_tags_from_filename(filename: &str) -> Option<(String, String)> {
     }
 }
 
-/// Write a txt log file for failed tracks to current working directory.
+/// Write one line per item to a log file in the current working directory, and print where it is.
+///
+/// `description` names the items in the printed message, such as "genres".
 ///
 /// # Errors
 ///
 /// Returns an error if the log cannot be written or canonicalized.
-pub fn write_log_for_failed_files(paths: &[String]) -> anyhow::Result<()> {
-    let filepath = Path::new("track-rename-failed.txt");
-    let mut contents = paths.join("\n");
+pub fn write_log<I>(file_name: &str, description: &str, lines: I) -> anyhow::Result<()>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    let filepath = Path::new(file_name);
+    let mut contents = lines.into_iter().map(|line| line.as_ref().to_owned()).join("\n");
     contents.push('\n');
-    write_atomically(filepath, contents).context("Failed to write the failed files log")?;
-    println!("Logged failed files to: {}", dunce::canonicalize(filepath)?.display());
+    write_atomically(filepath, contents).with_context(|| format!("Failed to write the {description} log"))?;
+    println!("Logged {description} to: {}", dunce::canonicalize(filepath)?.display());
     Ok(())
 }
 

@@ -11,13 +11,6 @@ pub fn print_diff(old: &str, new: &str) {
     println!("{old_diff} -> {new_diff}");
 }
 
-/// Print a stacked diff of the changes, with the new value aligned under the old one.
-pub fn print_stacked_diff(old: &str, new: &str) {
-    let (old_diff, new_diff) = color_diff(old, new, true);
-    println!("{old_diff}");
-    println!("{new_diff}");
-}
-
 /// Print a divider line that matches the length of the reference text plus an optional prefix width.
 pub fn print_divider(text: &str, prefix_width: usize) {
     println!("{}", divider(text, prefix_width));

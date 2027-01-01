@@ -11,7 +11,7 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::Context;
-use cli_tools_common::{OverwritePolicy, StagedFile, print_yellow};
+use cli_tools_common::{OverwritePolicy, StagedFile, print_yellow, show_diff};
 use colored::Colorize;
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::AudioFile;
@@ -29,7 +29,7 @@ use lofty::tag::items::Timestamp;
 use crate::file_format::FileFormat;
 use crate::id3_frames::{self, FrameOutcome, UnreadableFrame};
 use crate::id3_write;
-use crate::output::{print_diff, print_stacked_diff};
+use crate::output::print_diff;
 use crate::track::{STAGED_PREFIX, Track};
 use crate::utils::into_nfc;
 
@@ -186,7 +186,7 @@ impl TrackTags {
     /// Prints nothing if there are no changes.
     pub fn show_diff(&self) {
         if self.current_name != self.formatted_name {
-            print_stacked_diff(&self.current_name, &self.formatted_name);
+            show_diff(&self.current_name, &self.formatted_name);
         }
         if self.current_album != self.formatted_album {
             print!("{}: ", "Album".bold());

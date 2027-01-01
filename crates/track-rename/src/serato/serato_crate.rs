@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use cli_tools_common::{os_str_to_string, path_to_string, write_atomically};
+use cli_tools_common::{count_label, os_str_to_string, path_to_string, write_atomically};
 use colored::Colorize;
 
 /// The default version string used by Serato crate files.
@@ -233,10 +233,9 @@ impl fmt::Display for SeratoCrate {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{}: {} track{}",
+            "{}: {}",
             self.name.bold().cyan(),
-            self.tracks.len(),
-            if self.tracks.len() == 1 { "" } else { "s" }
+            count_label(self.tracks.len(), "track", "tracks")
         )
     }
 }

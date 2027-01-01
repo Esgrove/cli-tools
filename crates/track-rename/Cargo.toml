@@ -59,7 +59,6 @@ redb = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 titlecase = { workspace = true }
-toml = { workspace = true }
 unicode-normalization = { workspace = true }
 
 clap = { workspace = true, optional = true }
@@ -71,6 +70,7 @@ criterion = { workspace = true }
 filefind-common = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
+toml = { workspace = true }
 
 [[test]]
 name = "trackrename_cli_tests"

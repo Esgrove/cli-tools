@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use colored::Colorize;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::RenamerArgs;
 
@@ -17,23 +17,39 @@ use track_rename::serato::serato_crate;
 const CONFIG_SECTION: &str = "track_rename";
 
 /// Renamer settings combined from CLI options and user config file.
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Default, Debug)]
 pub struct Config {
+    /// Convert MP3 files that could not be read to AIFF.
     pub convert_failed: bool,
+    /// Print debug information.
     pub debug: bool,
+    /// Names of the tracks to skip.
     pub excluded_tracks: Vec<String>,
+    /// Make the changes without asking for confirmation.
     pub force: bool,
+    /// Collect, print, and log genre statistics.
     pub genre_statistics: bool,
+    /// Log the files that could not be read.
     pub log_failures: bool,
+    /// Process all files instead of skipping the ones unchanged since the last run.
     pub no_state: bool,
+    /// Print the changes without making them.
     pub print_only: bool,
+    /// Rename all files to match their tags.
     pub rename_files: bool,
+    /// Print no running index, directories, or duplicates.
     pub silent: bool,
+    /// Process the files sorted by name instead of by path.
     pub sort_files: bool,
+    /// Write tags without renaming files.
     pub tags_only: bool,
+    /// Run inside a unit test.
     pub test_mode: bool,
+    /// Print more information.
     pub verbose: bool,
+    /// Write the tags of every file, also when they did not change.
     pub write_all_tags: bool,
+    /// Replace an existing file when renaming.
     pub overwrite_existing: bool,
     /// Directory that the Serato crate of duplicates is written to, or `None` to write no crate.
     pub serato_subcrates: Option<PathBuf>,
@@ -111,8 +127,6 @@ impl Config {
 
 impl fmt::Display for Config {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Serialize the struct to a serde_json::Value in place of reflection
-        // to automatically handle each member variable.
         writeln!(formatter, "{}", "Config:".bold())?;
         writeln!(formatter, "  force: {}", colorize_bool(self.force))?;
         writeln!(formatter, "  rename_files: {}", colorize_bool(self.rename_files))?;
@@ -152,30 +166,6 @@ impl UserConfig {
     /// Returns the default config when there is no config file or no such section.
     fn get_user_config() -> anyhow::Result<Self> {
         cli_tools_common::load_user_config_section(CONFIG_SECTION)
-    }
-}
-
-impl fmt::Display for UserConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(formatter, "{}", "UserConfig:".bold())?;
-        writeln!(formatter, "  convert_failed: {}", colorize_bool(self.convert_failed))?;
-        writeln!(
-            formatter,
-            "  genre_statistics: {}",
-            colorize_bool(self.genre_statistics)
-        )?;
-        writeln!(formatter, "  log_failures: {}", colorize_bool(self.log_failures))?;
-        if self.exclude.is_empty() {
-            writeln!(formatter, "  exclude: []")
-        } else {
-            let excluded_files: String = self
-                .exclude
-                .iter()
-                .map(|name| format!("    {}", name.yellow()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            writeln!(formatter, "  exclude:\n{excluded_files}")
-        }
     }
 }
 
@@ -426,63 +416,6 @@ mod test_config {
     }
 
     #[test]
-    fn serialize_and_deserialize_roundtrip() {
-        let original = Config {
-            convert_failed: true,
-            debug: true,
-            excluded_tracks: vec!["song.mp3".to_string()],
-            force: true,
-            genre_statistics: true,
-            log_failures: true,
-            no_state: true,
-            print_only: true,
-            rename_files: true,
-            silent: true,
-            sort_files: true,
-            tags_only: true,
-            test_mode: true,
-            verbose: true,
-            write_all_tags: true,
-            overwrite_existing: true,
-            serato_subcrates: None,
-        };
-
-        let serialized = toml::to_string(&original).expect("Failed to serialize Config to TOML");
-        let deserialized: Config = toml::from_str(&serialized).expect("Failed to deserialize Config from TOML");
-
-        assert_eq!(deserialized.convert_failed, original.convert_failed);
-        assert_eq!(deserialized.debug, original.debug);
-        assert_eq!(deserialized.excluded_tracks, original.excluded_tracks);
-        assert_eq!(deserialized.force, original.force);
-        assert_eq!(deserialized.genre_statistics, original.genre_statistics);
-        assert_eq!(deserialized.log_failures, original.log_failures);
-        assert_eq!(deserialized.no_state, original.no_state);
-        assert_eq!(deserialized.print_only, original.print_only);
-        assert_eq!(deserialized.rename_files, original.rename_files);
-        assert_eq!(deserialized.silent, original.silent);
-        assert_eq!(deserialized.sort_files, original.sort_files);
-        assert_eq!(deserialized.tags_only, original.tags_only);
-        assert_eq!(deserialized.test_mode, original.test_mode);
-        assert_eq!(deserialized.verbose, original.verbose);
-        assert_eq!(deserialized.write_all_tags, original.write_all_tags);
-        assert_eq!(deserialized.overwrite_existing, original.overwrite_existing);
-    }
-
-    #[test]
-    fn serialize_default_config() {
-        let config = Config::default();
-        let serialized = toml::to_string(&config).expect("Failed to serialize default Config");
-        assert!(
-            serialized.contains("convert_failed = false"),
-            "Serialized default should contain 'convert_failed = false'"
-        );
-        assert!(
-            serialized.contains("excluded_tracks = []"),
-            "Serialized default should contain empty excluded_tracks"
-        );
-    }
-
-    #[test]
     fn display_includes_no_state_field() {
         let config = Config {
             no_state: true,
@@ -586,56 +519,6 @@ exclude = []
         );
         assert!(!user_config.log_failures, "log_failures should default to false");
         assert!(!user_config.no_state, "no_state should default to false");
-    }
-
-    #[test]
-    fn displays_header() {
-        let user_config = UserConfig::default();
-        let output = format!("{user_config}");
-        assert!(
-            output.contains("UserConfig"),
-            "Display should contain 'UserConfig' header"
-        );
-    }
-
-    #[test]
-    fn displays_field_names() {
-        let user_config = UserConfig::default();
-        let output = format!("{user_config}");
-        assert!(output.contains("convert_failed"), "Should contain 'convert_failed'");
-        assert!(output.contains("genre_statistics"), "Should contain 'genre_statistics'");
-        assert!(output.contains("log_failures"), "Should contain 'log_failures'");
-    }
-
-    #[test]
-    fn shows_empty_exclude_list() {
-        let user_config = UserConfig::default();
-        let output = format!("{user_config}");
-        assert!(
-            output.contains("exclude: []"),
-            "Display should show empty exclude as '[]', got: {output}"
-        );
-    }
-
-    #[test]
-    fn shows_non_empty_exclude_list() {
-        let toml_content = r#"
-exclude = ["track_a.mp3", "track_b.aif"]
-"#;
-        let user_config: UserConfig = toml::from_str(toml_content).expect("Failed to parse TOML");
-        let output = format!("{user_config}");
-        assert!(
-            output.contains("track_a.mp3"),
-            "Display should contain 'track_a.mp3', got: {output}"
-        );
-        assert!(
-            output.contains("track_b.aif"),
-            "Display should contain 'track_b.aif', got: {output}"
-        );
-        assert!(
-            !output.contains("exclude: []"),
-            "Display should not show '[]' when exclude is non-empty"
-        );
     }
 
     #[test]

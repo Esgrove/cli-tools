@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cli_tools_common::{CompletionArgs, print_error, resolve_required_input_path};
+use cli_tools_common::{CompletionArgs, pluralize, print_error, resolve_required_input_path};
 use colored::Colorize;
 
 use track_rename::serato::serato_crate::{self, SeratoCrate};
@@ -75,9 +75,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         println!(
-            "Found {} crate file{} in {}\n",
+            "Found {} crate {} in {}\n",
             crate_paths.len().to_string().bold(),
-            if crate_paths.len() == 1 { "" } else { "s" },
+            pluralize(crate_paths.len(), "file", "files"),
             dunce::simplified(&input_path).display().to_string().cyan(),
         );
         for path in &crate_paths {

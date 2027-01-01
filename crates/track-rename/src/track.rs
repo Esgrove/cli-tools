@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::file_format::FileFormat;
 use crate::genre::GENRE_MAPPINGS;
+use crate::output::print_divider;
 use crate::tags::{FileTags, TrackTags};
 use crate::utils;
 use crate::utils::{get_file_modified_time, path_to_string, path_to_string_relative};
@@ -284,11 +285,8 @@ impl Track {
     }
 
     /// Print a divider line matching the width of the header printed by `show()`.
-    pub fn print_divider(&self, _total_tracks: usize, max_width: usize) {
-        // Matches the format: "{number:>max_width$}/{total_tracks}: {filename}"
-        let prefix_width = 2 * max_width + 3;
-        let width = prefix_width + self.filename().chars().count();
-        println!("{}", "-".repeat(width));
+    pub fn print_divider(&self, max_width: usize) {
+        print_divider(&self.filename(), header_prefix_width(max_width));
     }
 
     /// Convert mp3 file to aif using ffmpeg.
@@ -500,6 +498,11 @@ impl PartialEq<Track> for &str {
     fn eq(&self, other: &Track) -> bool {
         other.name == *self || other.matches_filename(self)
     }
+}
+
+/// Width of what `Track::show` prints before a file name, the index and the total with their separators.
+const fn header_prefix_width(max_width: usize) -> usize {
+    2 * max_width + 3
 }
 
 #[cfg(test)]
@@ -941,7 +944,7 @@ mod test_track_ordering_and_show {
         // For total_tracks=768, max_width=3: "  1/768: Artist - Title.mp3"
         let max_width = 3;
         // Verify the prefix matches: "  1/768: " = 3 + 1 + 3 + 2 = 9
-        let prefix_width = 2 * max_width + 3;
+        let prefix_width = header_prefix_width(max_width);
         assert_eq!(prefix_width, 9);
         let divider_width = prefix_width + track.filename().chars().count();
         assert_eq!(divider_width, 9 + "Artist - Title.mp3".len());
