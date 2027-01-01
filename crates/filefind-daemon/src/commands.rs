@@ -4,19 +4,15 @@
 //! printing its status, the detected drives, the index statistics, and the indexed volumes,
 //! and removing an indexed volume.
 
-#[cfg(not(windows))]
-use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-#[cfg(not(windows))]
-use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{format_number, get_user_confirmation, print_cyan, print_error, print_green, print_yellow};
+use cli_tools_common::{
+    detach_process, format_number, get_user_confirmation, print_cyan, print_error, print_green, print_yellow,
+};
 use colored::Colorize;
 use filefind_common::{Config, DaemonStateInfo, Database, IndexedVolume, IpcClient};
 use tracing::{error, info};
@@ -410,11 +406,6 @@ fn mount_points_equal(left: &str, right: &str) -> bool {
 /// This function spawns a new instance of the daemon executable with the `-f` (foreground)
 /// flag, but detached from the current console. The spawned process runs independently
 /// and survives after this process exits.
-///
-/// # Platform Support
-///
-/// - **Windows**: Uses `DETACHED_PROCESS` and `CREATE_NO_WINDOW` creation flags
-/// - **Unix**: Uses a new process group with detached standard streams
 fn spawn_background_daemon(rescan: bool, web: bool) -> Result<()> {
     let client = IpcClient::new();
     if client.is_daemon_running() {
@@ -434,25 +425,9 @@ fn spawn_background_daemon(rescan: bool, web: bool) -> Result<()> {
         command.arg("--web");
     }
 
-    // Detach from console and create without a window
-    #[cfg(windows)]
-    {
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    }
-
-    // Detach from the terminal's process group and standard streams
-    #[cfg(not(windows))]
-    command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    let mut child = command.spawn().context("Failed to spawn background daemon process")?;
+    let mut child = detach_process(&mut command)
+        .spawn()
+        .context("Failed to spawn background daemon process")?;
     let pid = child.id();
 
     // Poll briefly so immediate startup failures (such as a bind conflict) surface to the caller.
