@@ -14,6 +14,8 @@ use cli_tools_filemove::clipboard::ClipboardFiles;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::{JobQueue, Operation, QueueClient, QueueHost, TransferJob, WindowRequest};
 #[cfg(windows)]
+use windows::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
 #[cfg(windows)]
 use windows::core::{HSTRING, w};
@@ -114,6 +116,20 @@ impl LaunchRequest {
 
     /// Become the owner of the queue at `path`, or hand the request to the process that owns it and return `None`.
     pub fn claim_queue(&self, path: &Path) -> Result<Option<QueueHost>> {
+        self.claim_queue_within(path, TAKE_OVER_WAIT)
+    }
+
+    /// Carry out the request in the process that owns the queue, and return what its window shows.
+    pub fn run(self, queue: &JobQueue) -> Result<Option<WindowRequest>> {
+        if let Some(job) = self.job.clone() {
+            queue.submit(job)?;
+        }
+        self.finish();
+        Ok(self.window)
+    }
+
+    /// Claim the queue, and try for up to `wait` to take it over from a process that is ending.
+    fn claim_queue_within(&self, path: &Path, wait: Duration) -> Result<Option<QueueHost>> {
         let client = QueueClient::new(path.to_path_buf());
         let start = Instant::now();
         loop {
@@ -128,23 +144,14 @@ impl LaunchRequest {
                     return Ok(None);
                 }
                 // The owner ended after it refused the pipe, so this process can have it in a moment.
-                Ok(None) if start.elapsed() < TAKE_OVER_WAIT => {}
+                Ok(None) if start.elapsed() < wait => {}
                 Ok(None) => return Err(refused),
                 // It ended before it answered. A transfer may be stored by then, and must not be added twice.
-                Err(error) if self.job.is_none() && is_disconnected(&error) && start.elapsed() < TAKE_OVER_WAIT => {}
+                Err(error) if self.job.is_none() && is_disconnected(&error) && start.elapsed() < wait => {}
                 Err(error) => return Err(error),
             }
             thread::sleep(TAKE_OVER_INTERVAL);
         }
-    }
-
-    /// Carry out the request in the process that owns the queue, and return what its window shows.
-    pub fn run(self, queue: &JobQueue) -> Result<Option<WindowRequest>> {
-        if let Some(job) = self.job.clone() {
-            queue.submit(job)?;
-        }
-        self.finish();
-        Ok(self.window)
     }
 
     /// Send the request to the process that owns the queue, or return `None` when there is none.
@@ -186,6 +193,11 @@ pub fn show_error(error: &anyhow::Error) {
 /// Whether the other process closed the connection.
 fn is_disconnected(error: &anyhow::Error) -> bool {
     error.downcast_ref::<io::Error>().is_some_and(|error| {
+        // The server closed this connection and not the whole pipe, which has no error kind of its own.
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED.0.cast_signed()) {
+            return true;
+        }
         matches!(
             error.kind(),
             io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
@@ -201,8 +213,12 @@ fn new_job(operation: Operation, sources: Vec<PathBuf>, target: &Path) -> Result
 
 #[cfg(test)]
 mod test_launch {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
 
+    use cli_tools_common::ipc::{
+        IpcAccess, IpcListener, IpcListenerOptions, IpcStream, read_message, wake_listener, write_message,
+    };
     use cli_tools_common::test_support::TempTree;
     use cli_tools_filemove::{IndexSync, JobLocks, QueueSetup, SystemBackend};
 
@@ -262,6 +278,52 @@ mod test_launch {
         });
     }
 
+    /// A request with a transfer.
+    fn transfer(tree: &TempTree) -> LaunchRequest {
+        let source = tree.file_with("from/one.txt", "one");
+        let options = FilemoveConfig::default().transfer_options();
+        let mut request = select(&["unused"]);
+        request.window = None;
+        request.job = Some(TransferJob::new(Operation::Copy, [source], &tree.join("to"), options).unwrap());
+        request
+    }
+
+    /// Claim the queue of a process that treats each client with `handler` and ends after the third one.
+    ///
+    /// Also returns the number of clients that it had.
+    fn claim_from(
+        request: &LaunchRequest,
+        path: &Path,
+        wait: Duration,
+        handler: impl Fn(&IpcStream) + Send + Sync + 'static,
+    ) -> (Result<Option<QueueHost>>, usize) {
+        let options = IpcListenerOptions {
+            access: IpcAccess::Owner,
+            read_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(10),
+        };
+        let listener = IpcListener::bind(path, options).unwrap();
+        let clients = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let served = (Arc::clone(&clients), Arc::clone(&shutdown));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                listener.serve(&shutdown, drop, move |stream| {
+                    let (clients, shutdown) = &served;
+                    if clients.fetch_add(1, Ordering::SeqCst) == 2 {
+                        shutdown.store(true, Ordering::SeqCst);
+                    }
+                    handler(stream);
+                });
+            });
+            let claimed = request.claim_queue_within(path, wait);
+            if !shutdown.swap(true, Ordering::SeqCst) {
+                wake_listener(path);
+            }
+            (claimed, clients.load(Ordering::SeqCst))
+        })
+    }
+
     /// The files of all requests so far, sorted.
     fn selected(requests: &mpsc::Receiver<WindowRequest>) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = requests
@@ -318,6 +380,52 @@ mod test_launch {
     }
 
     #[test]
+    fn a_launch_takes_over_from_a_process_that_ends_without_an_answer() {
+        let tree = TempTree::new();
+        let (claimed, clients) = claim_from(&select(&["one"]), &queue_path(&tree), TAKE_OVER_WAIT, |_| {});
+        assert!(claimed.unwrap().is_some());
+        assert_eq!(clients, 3);
+    }
+
+    #[test]
+    fn a_launch_gives_up_when_the_wait_is_over() {
+        let tree = TempTree::new();
+        let (claimed, clients) = claim_from(&select(&["one"]), &queue_path(&tree), Duration::ZERO, |_| {});
+        assert!(claimed.is_err());
+        assert_eq!(clients, 1);
+    }
+
+    #[test]
+    fn a_transfer_without_an_answer_is_not_sent_again() {
+        let tree = TempTree::new();
+        let (claimed, clients) = claim_from(&transfer(&tree), &queue_path(&tree), TAKE_OVER_WAIT, |_| {});
+        assert!(claimed.is_err());
+        assert_eq!(clients, 1);
+    }
+
+    #[test]
+    fn an_answer_that_makes_no_sense_is_not_asked_for_again() {
+        let tree = TempTree::new();
+        let (claimed, clients) = claim_from(&select(&["one"]), &queue_path(&tree), TAKE_OVER_WAIT, |mut stream| {
+            read_message(&mut stream).unwrap();
+            write_message(&mut stream, b"nonsense").unwrap();
+        });
+        assert!(claimed.is_err());
+        assert_eq!(clients, 1);
+    }
+
+    /// Windows refuses to create a pipe outside of its directory, and finds none there.
+    #[cfg(windows)]
+    #[test]
+    fn a_queue_that_nobody_owns_or_can_create_is_an_error_after_the_wait() {
+        let tree = TempTree::new();
+        let wait = Duration::from_millis(200);
+        let start = Instant::now();
+        assert!(select(&["one"]).claim_queue_within(&tree.join("queue"), wait).is_err());
+        assert!(start.elapsed() >= wait);
+    }
+
+    #[test]
     fn a_second_process_hands_its_request_over() {
         let tree = TempTree::new();
         let path = queue_path(&tree);
@@ -330,11 +438,7 @@ mod test_launch {
         let absolute = std::path::absolute("two").unwrap();
         assert_eq!(requests.recv().unwrap(), WindowRequest::Select(vec![absolute]));
 
-        let source = tree.file_with("from/one.txt", "one");
-        let mut request = select(&["unused"]);
-        request.window = None;
-        let options = FilemoveConfig::default().transfer_options();
-        request.job = Some(TransferJob::new(Operation::Copy, [source], &tree.join("to"), options).unwrap());
+        let mut request = transfer(&tree);
         assert!(request.claim_queue(&path).unwrap().is_none());
         assert_eq!(queue.jobs().len(), 1);
         assert!(requests.try_recv().is_err());
