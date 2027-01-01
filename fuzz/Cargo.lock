@@ -427,7 +427,6 @@ dependencies = [
  "tempfile",
  "titlecase",
  "toml",
- "trash",
  "unicode-normalization",
 ]
 

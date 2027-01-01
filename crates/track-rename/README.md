@@ -37,6 +37,8 @@ An empty value turns the directory off, so no crate is written.
 `--print` shows the changes without making them:
 it renames, converts, and writes no file and no crate, and only writes the genre and failed files logs it was asked for.
 `--convert` asks before converting an MP3 unless `--force` is given, since the MP3 goes to the trash afterwards.
+On a Windows network drive, which has no trash, the MP3 is deleted instead.
+A conversion that fails leaves no AIFF file behind.
 Completed renames, and the MP3 files that `--convert` replaces with AIFF files,
 are queued for an existing filefind index after each run, like in the other renaming tools.
 

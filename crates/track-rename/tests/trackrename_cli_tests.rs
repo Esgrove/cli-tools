@@ -508,6 +508,38 @@ fn failed_conversion_keeps_the_original_mp3() {
     assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()]);
 }
 
+/// A conversion that stops partway leaves nothing behind that a retry or the next scan would trip over.
+#[test]
+fn conversion_that_fails_partway_removes_its_output_and_can_be_retried() {
+    let tree = TempTree::new();
+    let home = TempTree::new();
+    let tools = home.dir("tools");
+    cli_tools_common::test_support::fake_tool(
+        &tools,
+        "ffmpeg",
+        "#!/bin/sh\nfor last; do :; done\nprintf 'partial' > \"$last\"\necho 'conversion failed' >&2\nexit 1\n",
+    );
+    write_unreadable_mp3(&tree, "Music/broken.mp3");
+
+    for attempt in 1..=2 {
+        let output = run_trackrename_with(
+            home.path(),
+            &["--force", "--convert"],
+            &tree.join("Music"),
+            tree.path(),
+            &[("PATH", tools.as_os_str())],
+        );
+
+        assert_success(&output);
+        assert!(
+            stderr(&output).contains("FFmpeg error: conversion failed"),
+            "attempt {attempt}: {}",
+            stderr(&output)
+        );
+        assert_eq!(tree.files(), vec!["Music/broken.mp3".to_string()], "attempt {attempt}");
+    }
+}
+
 #[test]
 fn conversion_without_an_output_file_keeps_the_original_mp3() {
     let tree = TempTree::new();

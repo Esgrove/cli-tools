@@ -62,7 +62,6 @@ serde = { workspace = true }
 tempfile = { workspace = true }
 titlecase = { workspace = true }
 toml = { workspace = true }
-trash = { workspace = true }
 unicode-normalization = { workspace = true }
 
 clap = { workspace = true, optional = true }

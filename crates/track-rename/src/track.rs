@@ -2,13 +2,15 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
 use anyhow::Context;
-use cli_tools_common::{into_nfc, path_to_file_stem_string, path_to_filename_string};
+use cli_tools_common::{OverwritePolicy, StagedFile, into_nfc, path_to_file_stem_string, path_to_filename_string};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +29,9 @@ pub static DJ_MUSIC_PATH: LazyLock<PathBuf> = LazyLock::new(|| ["Dropbox", "DJ M
 
 // Other audio file extensions that should trigger a warning message,
 const OTHER_FILE_EXTENSIONS: [&str; 1] = ["wav"];
+
+/// Start of the name of the temporary file that a conversion writes to.
+const CONVERSION_PREFIX: &str = ".track-rename-";
 
 /// Represents one audio file.
 #[derive(Debug, Default, Clone)]
@@ -291,10 +296,12 @@ impl Track {
     /// Convert mp3 file to aif using ffmpeg.
     /// Returns an updated Track if conversion was successful.
     ///
+    /// ffmpeg writes to a temporary file next to the MP3, which is removed when the conversion fails.
+    ///
     /// # Errors
     ///
-    /// Returns an error if ffmpeg cannot run or convert the file,
-    /// the output cannot be checked or read, or the original cannot be moved to the trash.
+    /// Returns an error if the AIF file already exists, ffmpeg cannot run or convert the file,
+    /// the output cannot be read or renamed into place, or the original cannot be moved to the trash.
     pub fn convert_mp3_to_aif(&self) -> anyhow::Result<Self> {
         let output_path = self.path.with_extension("aif");
         let output_path_string = path_to_string_relative(&output_path);
@@ -305,12 +312,16 @@ impl Track {
             anyhow::bail!("{}", format!("File already exists: {output_path_string}").red());
         }
 
-        // Never overwrite an existing file and keep all metadata
+        let parent = output_path.parent().context("Track has no parent directory")?;
+        let staged = StagedFile::create_in(parent, CONVERSION_PREFIX, ".aif")
+            .with_context(|| format!("Failed to create a temporary file for {output_path_string}"))?;
+
+        // The staged file already exists, so ffmpeg has to be told to overwrite it. Keep all metadata.
         let output = Command::new("ffmpeg")
             .args([
                 "-v",
                 "error",
-                "-n",
+                "-y",
                 "-i",
                 path_to_string(&self.path).as_str(),
                 "-map_metadata",
@@ -319,7 +330,7 @@ impl Track {
                 "1",
                 "-id3v2_version",
                 "4",
-                path_to_string(&output_path).as_str(),
+                path_to_string(staged.path()).as_str(),
             ])
             .output()?;
 
@@ -330,22 +341,39 @@ impl Track {
             );
         }
 
-        if !output_path
-            .try_exists()
+        self.replace_with_converted(staged, output_path, cli_tools_common::trash_or_delete_file)
+    }
+
+    /// Move the staged AIF file into place and dispose of the MP3 it was converted from.
+    ///
+    /// An existing AIF file is never replaced, and the MP3 is kept unless the AIF file is in place.
+    fn replace_with_converted(
+        &self,
+        staged: StagedFile,
+        output_path: PathBuf,
+        dispose: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let output_path_string = path_to_string_relative(&output_path);
+        let converted_size = fs::metadata(staged.path())
             .with_context(|| format!("Failed to check converted file: {output_path_string}"))?
-        {
+            .len();
+        if converted_size == 0 {
             anyhow::bail!(
                 "{}",
                 format!("Converted file does not exist: {output_path_string}").red()
             );
         }
 
+        let metadata = Self::read_metadata(staged.path())?;
+        staged
+            .publish(&output_path, OverwritePolicy::Error)
+            .with_context(|| format!("Failed to create converted file: {output_path_string}"))?;
+
         println!("Conversion successful: {}", output_path_string.cyan());
 
-        trash::delete(&self.path).context("Failed to move mp3 file to trash".red())?;
+        dispose(&self.path).context("Failed to move mp3 file to trash".red())?;
 
-        let metadata = Self::read_metadata(&output_path)?;
-        let new_track = Self {
+        Ok(Self {
             name: self.name.clone(),
             extension: "aif".to_string(),
             directory: self.directory.clone(),
@@ -358,9 +386,7 @@ impl Track {
             tags_updated: self.tags_updated,
             not_processed: self.not_processed,
             printed: self.printed,
-        };
-
-        Ok(new_track)
+        })
     }
 
     /// Check if the given string matches the full filename (name.extension).
@@ -796,6 +822,64 @@ mod test_track_operations {
         );
         let new_parent = new_path.parent().expect("Failed to get parent of new path");
         assert_eq!(new_parent, track.root, "Expected parent directory to match track root");
+    }
+}
+
+#[cfg(test)]
+mod test_replace_with_converted {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// Stage a converted file with `content` for the MP3 at `Music/song.mp3`, which is created too.
+    fn stage(tree: &TempTree, content: &str) -> (Track, StagedFile) {
+        let track = Track::new(&tree.file_with("Music/song.mp3", "mp3")).expect("the track should open");
+        let staged = StagedFile::create_in(&tree.join("Music"), CONVERSION_PREFIX, ".aif").expect("staged file");
+        fs::write(staged.path(), content).expect("the staged file should be written");
+        (track, staged)
+    }
+
+    #[test]
+    fn replaces_the_mp3_with_the_converted_file() {
+        let tree = TempTree::new();
+        let (track, staged) = stage(&tree, "aif");
+
+        let converted = track
+            .replace_with_converted(staged, tree.join("Music/song.aif"), |path| fs::remove_file(path))
+            .expect("the converted file should be published");
+
+        assert_eq!(converted.path, tree.join("Music/song.aif"));
+        assert_eq!(converted.filename(), "song.aif");
+        assert_eq!(converted.format, FileFormat::Aif);
+        assert_eq!(tree.files(), ["Music/song.aif"]);
+        assert_eq!(tree.read("Music/song.aif"), "aif");
+    }
+
+    #[test]
+    fn an_empty_output_keeps_the_mp3() {
+        let tree = TempTree::new();
+        let (track, staged) = stage(&tree, "");
+
+        let error = track
+            .replace_with_converted(staged, tree.join("Music/song.aif"), |_| panic!("the MP3 must be kept"))
+            .expect_err("an empty file is not a conversion");
+
+        assert!(error.to_string().contains("Converted file does not exist"), "{error}");
+        assert_eq!(tree.files(), ["Music/song.mp3"]);
+    }
+
+    #[test]
+    fn a_file_that_appears_during_the_conversion_is_kept() {
+        let tree = TempTree::new();
+        let (track, staged) = stage(&tree, "converted");
+        tree.file_with("Music/song.aif", "other");
+
+        track
+            .replace_with_converted(staged, tree.join("Music/song.aif"), |_| panic!("the MP3 must be kept"))
+            .expect_err("an existing file is never replaced");
+
+        assert_eq!(tree.files(), ["Music/song.aif", "Music/song.mp3"]);
+        assert_eq!(tree.read("Music/song.aif"), "other");
     }
 }
 
