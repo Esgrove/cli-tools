@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cli_tools_common::{OverwritePolicy, RenameOutcome};
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 
 use super::VideoConvert;
 use crate::database::Database;
@@ -49,21 +49,18 @@ impl VideoConvert<'_> {
                 continue;
             }
 
-            let _guard = if let Some(store) = lock_store {
-                match store.try_acquire(&[file.file.path.clone(), file.output_path.clone()], "rename") {
-                    Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
-                    Ok(AcquireOutcome::AlreadyLocked(holder)) => {
-                        self.observer.file_locked(&file.file.path, &holder.tool, holder.pid);
-                        continue;
-                    }
-                    Err(error) => {
-                        failed_count += 1;
-                        self.observer.rename_failed(&file.file.path, &error);
-                        continue;
-                    }
+            let lock_paths = [file.file.path.clone(), file.output_path.clone()];
+            let _guard = match lock_or_skip(lock_store, &lock_paths, "rename") {
+                Ok(guard) => guard,
+                Err(LockRefusal::Held(holder)) => {
+                    self.observer.file_locked(&file.file.path, &holder.tool, holder.pid);
+                    continue;
                 }
-            } else {
-                None
+                Err(LockRefusal::Failed(error)) => {
+                    failed_count += 1;
+                    self.observer.rename_failed(&file.file.path, &error);
+                    continue;
+                }
             };
 
             let is_stale_label_rename = (!file.info.is_target_codec() && file.file.has_target_codec_label())

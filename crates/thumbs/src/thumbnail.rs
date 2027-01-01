@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use cli_tools_common::{OverwritePolicy, StagedFile, print_error, print_yellow};
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
 use cli_tools_media::scan_cache::{CachedVideoInfo, ScanCache};
 use cli_tools_media::video_info::{VideoInfo, VideoStats, ffmpeg_input_path};
@@ -353,21 +353,14 @@ impl ThumbnailCreator {
             return Ok(ThumbnailOutcome::SkippedExisting);
         }
 
-        let _lock_guard = if let Some(store) = lock_store {
-            match store.try_acquire(&[video_path.to_path_buf(), output_path.to_path_buf()], "thumbnail") {
-                Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
-                Ok(AcquireOutcome::AlreadyLocked(holder)) => {
-                    print_yellow!(
-                        "Skipping locked file (held by {} pid {}): {progress_prefix} {filename}",
-                        holder.tool,
-                        holder.pid,
-                    );
-                    return Ok(ThumbnailOutcome::SkippedLocked);
-                }
-                Err(error) => return Err(error.context("Active lock could not be acquired")),
+        let lock_paths = [video_path.to_path_buf(), output_path.to_path_buf()];
+        let _lock_guard = match lock_or_skip(lock_store, &lock_paths, "thumbnail") {
+            Ok(guard) => guard,
+            Err(LockRefusal::Failed(error)) => return Err(error.context("Active lock could not be acquired")),
+            Err(refusal) => {
+                refusal.print_skipped("file", format_args!("{progress_prefix} {filename}"));
+                return Ok(ThumbnailOutcome::SkippedLocked);
             }
-        } else {
-            None
         };
 
         println!(

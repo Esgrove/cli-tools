@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cli_tools_common::{unix_now_seconds, without_verbatim_prefix};
+use cli_tools_common::{print_error, print_yellow, unix_now_seconds, without_verbatim_prefix};
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -127,17 +127,13 @@ pub enum AcquireOutcome {
     AlreadyLocked(LockInfo),
 }
 
-/// Result of attempting to acquire a cross-tool lock set when locking may be intentionally disabled.
-///
-/// Distinct from `Err(...)`, which indicates that an active lock store failed to complete the transaction.
+/// Why a tool has to skip a file instead of working on it.
 #[derive(Debug)]
-pub enum OptionalAcquireOutcome {
-    /// No lock store was configured, for example in dry-run mode or with `CLI_TOOLS_DB=""`.
-    Disabled,
-    /// All requested paths were locked for this owner.
-    Acquired(FileLockGuard),
-    /// At least one requested path is already held by another live owner.
-    AlreadyLocked(LockInfo),
+pub enum LockRefusal {
+    /// Another live process holds a lock on one of the paths.
+    Held(Box<LockInfo>),
+    /// The lock database failed, so it is unknown whether another process works on the paths.
+    Failed(anyhow::Error),
 }
 
 impl StoredValue for LockInfo {
@@ -575,6 +571,30 @@ impl ActiveLockStore {
     }
 }
 
+impl LockRefusal {
+    /// Print that `item` is skipped, as a warning when another tool holds it and as an error otherwise.
+    ///
+    /// `kind` names what the item is, for example "file".
+    pub fn print_skipped(&self, kind: &str, item: impl fmt::Display) {
+        let message = self.skip_message(kind, item);
+        match self {
+            Self::Held(_) => print_yellow!("{message}"),
+            Self::Failed(_) => print_error!("{message}"),
+        }
+    }
+
+    /// The message that tells why `item` is skipped.
+    fn skip_message(&self, kind: &str, item: impl fmt::Display) -> String {
+        match self {
+            Self::Held(holder) => format!(
+                "Skipping locked {kind} (held by {} pid {}): {item}",
+                holder.tool, holder.pid
+            ),
+            Self::Failed(error) => format!("Skipping {item} because active lock could not be acquired: {error:#}"),
+        }
+    }
+}
+
 /// Ensure the `active_locks` table exists in `database`.
 ///
 /// # Errors
@@ -682,24 +702,25 @@ pub fn normalize_lock_path(path: &Path) -> String {
     normalize_lock_path_with_cwd(path, current_dir.as_deref())
 }
 
-/// Attempt to acquire locks on `paths` when an active lock store is present.
+/// Lock `paths` for `operation`, or tell why the work on them has to be skipped.
 ///
-/// Returns [`OptionalAcquireOutcome::Disabled`] only when `store` is `None`.
-/// Propagates database transaction failures as `Err` so callers never mistake a store error for disabled locking.
+/// Returns `None` when `store` is `None`, which means that locking is disabled, for example in a dry run.
+/// A failure of the lock database is a refusal too, so a tool never works on files it could not lock.
 ///
 /// # Errors
-/// Returns an error if `store` is `Some` and the lock transaction fails.
-pub fn try_acquire_optional(
+/// Returns the refusal when another process holds one of the paths, or the lock transaction fails.
+pub fn lock_or_skip(
     store: Option<&ActiveLockStore>,
     paths: &[PathBuf],
     operation: &str,
-) -> Result<OptionalAcquireOutcome> {
+) -> std::result::Result<Option<FileLockGuard>, LockRefusal> {
     let Some(store) = store else {
-        return Ok(OptionalAcquireOutcome::Disabled);
+        return Ok(None);
     };
-    match store.try_acquire(paths, operation)? {
-        AcquireOutcome::Acquired(guard) => Ok(OptionalAcquireOutcome::Acquired(guard)),
-        AcquireOutcome::AlreadyLocked(holder) => Ok(OptionalAcquireOutcome::AlreadyLocked(holder)),
+    match store.try_acquire(paths, operation) {
+        Ok(AcquireOutcome::Acquired(guard)) => Ok(Some(guard)),
+        Ok(AcquireOutcome::AlreadyLocked(holder)) => Err(LockRefusal::Held(Box::new(holder))),
+        Err(error) => Err(LockRefusal::Failed(error)),
     }
 }
 
@@ -1966,5 +1987,48 @@ mod test_hostname {
             lookup_in(&[("HOSTNAME", ""), ("COMPUTERNAME", "shell-name")])
         };
         assert_eq!(hostname_from(preferred_blank), "shell-name");
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod test_lock_or_skip {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn refuses_held_paths_and_store_failures_while_honoring_disabled_and_acquired() {
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("locks.redb");
+        let source = directory.path().join("Movie.mp4");
+        let paths = [source.clone(), directory.path().join("Duplicates/Movie.mp4")];
+
+        assert!(matches!(lock_or_skip(None, &paths, "move"), Ok(None)));
+
+        let store = ActiveLockStore::open_at(database.clone(), "dupefind").unwrap();
+        assert!(matches!(lock_or_skip(Some(&store), &paths, "move"), Ok(Some(_))));
+
+        let other = ActiveLockStore::open_at(database.clone(), "vconvert").unwrap();
+        let busy = other.try_acquire(std::slice::from_ref(&source), "convert").unwrap();
+        let held = lock_or_skip(Some(&store), &paths, "move").unwrap_err();
+        assert!(matches!(&held, LockRefusal::Held(holder) if holder.tool == "vconvert"));
+        assert_eq!(
+            held.skip_message("file", "Movie.mp4"),
+            format!(
+                "Skipping locked file (held by vconvert pid {}): Movie.mp4",
+                std::process::id()
+            )
+        );
+        drop(busy);
+
+        let failing = ActiveLockStore::open_at(database, "dupefind")
+            .unwrap()
+            .with_injected_acquire_failure("simulated redb write failure");
+        let failed = lock_or_skip(Some(&failing), &paths, "move").unwrap_err();
+        assert!(matches!(failed, LockRefusal::Failed(_)));
+        assert_eq!(
+            failed.skip_message("file", "Movie.mp4"),
+            "Skipping Movie.mp4 because active lock could not be acquired: simulated redb write failure"
+        );
     }
 }

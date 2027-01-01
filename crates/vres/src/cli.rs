@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 
 use cli_tools_common::file_handling::TargetReservations;
 use cli_tools_common::{PathChange, RegularFileIdentity, print_bold, print_green, print_yellow};
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use cli_tools_media::Resolution;
 use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
 use cli_tools_media::resolution::print_fuzzy_resolution_ranges;
@@ -247,29 +247,15 @@ fn add_resolution_labels(
             );
             continue;
         }
-        let _lock_guard = if let Some(store) = lock_store {
-            match store.try_acquire(&[result.file.clone(), new_path.clone()], "rename") {
-                Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
-                Ok(AcquireOutcome::AlreadyLocked(holder)) => {
-                    print_yellow!(
-                        "Skipping locked file (held by {} pid {}): {}",
-                        holder.tool,
-                        holder.pid,
-                        cli_tools_common::path_to_string_relative(&result.file)
-                    );
-                    continue;
-                }
-                Err(error) => {
+        let _lock_guard = match lock_or_skip(lock_store, &[result.file.clone(), new_path.clone()], "rename") {
+            Ok(guard) => guard,
+            Err(refusal) => {
+                if matches!(refusal, LockRefusal::Failed(_)) {
                     counts.failed += 1;
-                    cli_tools_common::print_error!(
-                        "Skipping {} because active lock could not be acquired: {error}",
-                        cli_tools_common::path_to_string_relative(&result.file)
-                    );
-                    continue;
                 }
+                refusal.print_skipped("file", cli_tools_common::path_to_string_relative(&result.file));
+                continue;
             }
-        } else {
-            None
         };
 
         match result.rename(&new_path, config.overwrite, config.dryrun) {
@@ -353,29 +339,15 @@ fn delete_low_resolution_files_with(
         print_bold!("Resolution            Path");
         let mut cache_removals = Vec::new();
         for result in to_delete {
-            let _lock_guard = if let Some(store) = lock_store {
-                match store.try_acquire(std::slice::from_ref(&result.file), "delete") {
-                    Ok(AcquireOutcome::Acquired(guard)) => Some(guard),
-                    Ok(AcquireOutcome::AlreadyLocked(holder)) => {
-                        print_yellow!(
-                            "Skipping locked file (held by {} pid {}): {}",
-                            holder.tool,
-                            holder.pid,
-                            cli_tools_common::path_to_string_relative(&result.file)
-                        );
-                        continue;
-                    }
-                    Err(error) => {
+            let _lock_guard = match lock_or_skip(lock_store, std::slice::from_ref(&result.file), "delete") {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    if matches!(refusal, LockRefusal::Failed(_)) {
                         counts.failed += 1;
-                        cli_tools_common::print_error!(
-                            "Skipping {} because active lock could not be acquired: {error}",
-                            result.file.display()
-                        );
-                        continue;
                     }
+                    refusal.print_skipped("file", cli_tools_common::path_to_string_relative(&result.file));
+                    continue;
                 }
-            } else {
-                None
             };
 
             match result.delete_with(config.dryrun, dispose_file) {

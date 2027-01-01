@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use cli_tools_common::{
     MoveResult, OverwritePolicy, PathChange, has_name_windows_trims, safe_move_file, with_verbatim_prefix,
 };
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore, FileLockGuard};
+use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, LockRefusal, lock_or_skip};
 use filefind_common::normalize_drive_root;
 use serde::Serialize;
 
@@ -419,17 +419,13 @@ fn acquire_lock_guard(
     paths: &[PathBuf],
     operation: &str,
 ) -> std::result::Result<Option<FileLockGuard>, String> {
-    let Some(store) = store else {
-        return Ok(None);
-    };
-    match store.try_acquire(paths, operation) {
-        Ok(AcquireOutcome::Acquired(guard)) => Ok(Some(guard)),
-        Ok(AcquireOutcome::AlreadyLocked(holder)) => Err(format!(
+    lock_or_skip(store, paths, operation).map_err(|refusal| match refusal {
+        LockRefusal::Held(holder) => format!(
             "Locked by {} ({}) with PID {}",
             holder.tool, holder.operation, holder.pid
-        )),
-        Err(error) => Err(format!("Failed to acquire file lock: {error}")),
-    }
+        ),
+        LockRefusal::Failed(error) => format!("Failed to acquire file lock: {error}"),
+    })
 }
 
 /// Launch the OS file manager highlighting `path` without inheriting stdio.

@@ -14,4 +14,6 @@ pub mod store;
 
 pub use codec::{PostcardValue, StoredValue};
 pub use handle::DatabaseHandle;
-pub use locks::{AcquireOutcome, ActiveLockStore, DEFAULT_LOCK_TTL_SECS, FileLockGuard, LockInfo};
+pub use locks::{
+    AcquireOutcome, ActiveLockStore, DEFAULT_LOCK_TTL_SECS, FileLockGuard, LockInfo, LockRefusal, lock_or_skip,
+};

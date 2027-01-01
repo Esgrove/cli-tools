@@ -22,7 +22,7 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use cli_tools_common::{file_reference, format_size, print_error, print_green, print_yellow, try_available_disk_space};
-use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
+use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use filefind_common::IndexScope;
 use filefind_common::database::Database;
 #[cfg(windows)]
@@ -651,31 +651,22 @@ fn execute_candidate_moves(
 
         let candidate_size = candidate_live_size(candidate);
 
-        let _lock_guard = match context
-            .lock_store
-            .map(|store| store.try_acquire(&[source_path.to_path_buf(), dest_path.clone()], "move"))
-        {
-            Some(Ok(AcquireOutcome::Acquired(guard))) => Some(guard),
-            Some(Ok(AcquireOutcome::AlreadyLocked(holder))) => {
-                summary.skipped_files.push(SkippedFile {
-                    path: candidate.display_path.clone(),
-                    reason: SkipReason::LockedByOtherTool(holder.tool),
-                });
+        let lock_paths = [source_path.to_path_buf(), dest_path.clone()];
+        let _lock_guard = match lock_or_skip(context.lock_store, &lock_paths, "move") {
+            Ok(guard) => guard,
+            Err(refusal) => {
+                if let LockRefusal::Held(holder) = refusal {
+                    summary.skipped_files.push(SkippedFile {
+                        path: candidate.display_path.clone(),
+                        reason: SkipReason::LockedByOtherTool(holder.tool),
+                    });
+                } else {
+                    summary.failed += 1;
+                    progress_bar.suspend(|| refusal.print_skipped("file", &candidate.display_path));
+                }
                 progress_bar.inc(candidate_size);
                 continue;
             }
-            Some(Err(error)) => {
-                summary.failed += 1;
-                progress_bar.suspend(|| {
-                    print_error!(
-                        "Skipping {} because active lock could not be acquired: {error}",
-                        candidate.display_path
-                    );
-                });
-                progress_bar.inc(candidate_size);
-                continue;
-            }
-            None => None,
         };
 
         match move_indexed_file(
@@ -1314,6 +1305,7 @@ fn print_summary(summary: &MoveSummary) {
 
 #[cfg(test)]
 mod tests {
+    use cli_tools_db::locks::AcquireOutcome;
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;

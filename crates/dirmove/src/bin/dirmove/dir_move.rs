@@ -16,7 +16,7 @@ use cli_tools_common::{
     PathChange, TargetReservations, count_label, format_text_with_highlight, path_to_filename_string, print_bold,
     print_error, print_yellow,
 };
-use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, OptionalAcquireOutcome, try_acquire_optional};
+use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use cli_tools_dirmove::{
     DirectoryInfo, DirectoryMatcher, DirectoryMerger, FileInfo, FileMatch, PrefixGrouper, Roots, Scanner, Unpacker,
     matcher, merge, mover, utils,
@@ -55,14 +55,6 @@ enum DirectoryMatchOutcome {
     Consumed(Vec<PathBuf>),
     /// Files are still available for lower-priority matches.
     Available,
-}
-
-/// Result of attempting to lock a directory and its contents before unpacking or merging.
-enum DirectoryLockResult {
-    /// Proceed with the operation while holding the optional active lock guard.
-    Proceed(Option<FileLockGuard>),
-    /// Skip the directory because at least one path is locked by another live process.
-    Locked,
 }
 
 impl DirMove {
@@ -255,19 +247,23 @@ impl DirMove {
         let lock_store = self.open_lock_store()?;
         for directory in &candidates.unwanted {
             let paths = collect_directory_lock_paths(directory, None);
-            let DirectoryLockResult::Proceed(_guard) =
-                try_acquire_directory_lock(lock_store.as_ref(), &paths, "unpack", directory)
-            else {
-                continue;
+            let _guard = match lock_or_skip(lock_store.as_ref(), &paths, "unpack") {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    refusal.print_skipped("directory", directory.display());
+                    continue;
+                }
             };
             unpacker.remove_unwanted_directory(directory, &mut self.reporter());
         }
         for directory in &candidates.unpack {
             let paths = collect_unpack_lock_paths(&unpacker, directory);
-            let DirectoryLockResult::Proceed(_guard) =
-                try_acquire_directory_lock(lock_store.as_ref(), &paths, "unpack", directory)
-            else {
-                continue;
+            let _guard = match lock_or_skip(lock_store.as_ref(), &paths, "unpack") {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    refusal.print_skipped("directory", directory.display());
+                    continue;
+                }
             };
             unpacker.unpack_directory_with_reservations(directory, claimed_destinations, &mut self.reporter());
         }
@@ -304,10 +300,12 @@ impl DirMove {
                 }
             }
             let lock_paths = collect_directory_lock_paths(&pair.source, Some(&pair.target));
-            let DirectoryLockResult::Proceed(_guard) =
-                try_acquire_directory_lock(lock_store.as_ref(), &lock_paths, "merge", &pair.source)
-            else {
-                continue;
+            let _guard = match lock_or_skip(lock_store.as_ref(), &lock_paths, "merge") {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    refusal.print_skipped("directory", pair.source.display());
+                    continue;
+                }
             };
             if let Err(error) =
                 merger.merge_with_reservations(&pair.source, &pair.target, claimed_destinations, &mut self.reporter())
@@ -695,10 +693,12 @@ impl DirMove {
                 let mut reporter = self.reporter();
                 for source_directory in source_directories {
                     let lock_paths = collect_directory_lock_paths(source_directory, Some(&target_directory.path));
-                    let DirectoryLockResult::Proceed(_guard) =
-                        try_acquire_directory_lock(lock_store.as_ref(), &lock_paths, "merge", source_directory)
-                    else {
-                        continue;
+                    let _guard = match lock_or_skip(lock_store.as_ref(), &lock_paths, "merge") {
+                        Ok(guard) => guard,
+                        Err(refusal) => {
+                            refusal.print_skipped("directory", source_directory.display());
+                            continue;
+                        }
                     };
                     if let Err(error) = merger.merge_with_reservations(
                         source_directory,
@@ -990,12 +990,7 @@ impl DirMove {
                 .map_err(|error| anyhow::anyhow!("Failed to acquire active locks for file moves: {error:#}"))?;
             for (file, holder) in files.iter().zip(batch.holders) {
                 if let Some(holder) = holder {
-                    print_yellow!(
-                        "Skipping locked file (held by {} pid {}): {}",
-                        holder.tool,
-                        holder.pid,
-                        file.display()
-                    );
+                    LockRefusal::Held(Box::new(holder)).print_skipped("file", file.display());
                     locked_skips.push(file.clone());
                 } else {
                     unlocked_files.push(file.clone());
@@ -1074,35 +1069,6 @@ fn collect_unpack_lock_paths(unpacker: &Unpacker, directory: &Path) -> Vec<PathB
         }
     }
     paths
-}
-
-/// Try to lock `paths` for `operation`, skipping when held by another live process or when the lock store errors.
-fn try_acquire_directory_lock(
-    lock_store: Option<&ActiveLockStore>,
-    paths: &[PathBuf],
-    operation: &str,
-    directory: &Path,
-) -> DirectoryLockResult {
-    match try_acquire_optional(lock_store, paths, operation) {
-        Ok(OptionalAcquireOutcome::Disabled) => DirectoryLockResult::Proceed(None),
-        Ok(OptionalAcquireOutcome::Acquired(guard)) => DirectoryLockResult::Proceed(Some(guard)),
-        Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
-            print_yellow!(
-                "Skipping locked directory (held by {} pid {}): {}",
-                holder.tool,
-                holder.pid,
-                directory.display()
-            );
-            DirectoryLockResult::Locked
-        }
-        Err(error) => {
-            print_error!(
-                "Skipping {} because active lock could not be acquired: {error:#}",
-                directory.display()
-            );
-            DirectoryLockResult::Locked
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1948,40 +1914,5 @@ mod test_dirmove_regressions {
             other => panic!("expected confirmed fallback path, got {other:?}"),
         }
         Ok(())
-    }
-
-    #[test]
-    fn directory_lock_fails_closed_on_store_errors_while_honoring_disabled_and_acquired() {
-        let tree = TempTree::new();
-        let dir = tree.dir("Show Alpha");
-        let file = tree.file_with("Show Alpha/ep1.mkv", "video");
-        let db_path = tree.join("locks.redb");
-
-        assert!(matches!(
-            try_acquire_directory_lock(None, std::slice::from_ref(&file), "merge", &dir),
-            DirectoryLockResult::Proceed(None)
-        ));
-
-        let store = ActiveLockStore::open_at(db_path.clone(), "dirmove").unwrap();
-        assert!(matches!(
-            try_acquire_directory_lock(Some(&store), std::slice::from_ref(&file), "merge", &dir),
-            DirectoryLockResult::Proceed(Some(_))
-        ));
-
-        let other = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
-        let busy = other.try_acquire(std::slice::from_ref(&file), "convert").unwrap();
-        assert!(matches!(
-            try_acquire_directory_lock(Some(&store), std::slice::from_ref(&file), "merge", &dir),
-            DirectoryLockResult::Locked
-        ));
-        drop(busy);
-
-        let failing = ActiveLockStore::open_at(db_path, "dirmove")
-            .unwrap()
-            .with_injected_acquire_failure("simulated redb write failure");
-        assert!(matches!(
-            try_acquire_directory_lock(Some(&failing), std::slice::from_ref(&file), "merge", &dir),
-            DirectoryLockResult::Locked
-        ));
     }
 }

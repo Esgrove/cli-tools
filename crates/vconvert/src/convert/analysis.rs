@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use cli_tools_db::locks::{ActiveLockStore, OptionalAcquireOutcome, try_acquire_optional};
+use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use rayon::iter::Either;
 use rayon::prelude::*;
 
@@ -169,18 +169,17 @@ impl VideoConvert<'_> {
                         let _lock_guard = if self.options.dry_run {
                             None
                         } else {
-                            match try_acquire_optional(
+                            match lock_or_skip(
                                 lock_store,
                                 &[file.path.clone(), target_path.clone()],
                                 "delete-duplicate",
                             ) {
-                                Ok(OptionalAcquireOutcome::Disabled) => None,
-                                Ok(OptionalAcquireOutcome::Acquired(guard)) => Some(guard),
-                                Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
+                                Ok(guard) => guard,
+                                Err(LockRefusal::Held(holder)) => {
                                     self.observer.file_locked(&file.path, &holder.tool, holder.pid);
                                     continue;
                                 }
-                                Err(error) => {
+                                Err(LockRefusal::Failed(error)) => {
                                     let outcome = DuplicateOutcome::DeleteFailed {
                                         error: format!("Failed to acquire active lock: {error:#}"),
                                     };

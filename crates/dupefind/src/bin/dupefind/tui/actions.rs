@@ -8,7 +8,7 @@ use anyhow::Context;
 use itertools::Itertools;
 
 use cli_tools_common::{OverwritePolicy, PathChange, RegularFileIdentity, RenameOutcome, print_yellow};
-use cli_tools_db::locks::{ActiveLockStore, FileLockGuard, OptionalAcquireOutcome, try_acquire_optional};
+use cli_tools_db::locks::{ActiveLockStore, lock_or_skip};
 use cli_tools_dupefind::{DupeFileInfo, DuplicateGroup};
 
 use super::state::DuplicateAction;
@@ -20,14 +20,6 @@ pub(super) struct GroupAction {
     pub(super) group_index: usize,
     /// The action to perform on the group.
     pub(super) action: DuplicateAction,
-}
-
-/// Result of attempting to acquire an active cross-tool lock for a TUI file operation.
-pub(super) enum LockAttempt {
-    /// Proceed with the operation while holding the optional active lock guard.
-    Proceed(Option<FileLockGuard>),
-    /// Skip the operation because another live process holds the lock.
-    Locked,
 }
 
 /// Capture no-follow regular-file identities for every candidate before interactive review begins.
@@ -197,9 +189,12 @@ pub(super) fn apply_single_group_action(
                 }
             }
             let lock_operation = if rename_target.is_some() { "rename" } else { "keep" };
-            let _keep_guard = match acquire_lock(lock_store, &lock_paths, lock_operation, keep_path) {
-                LockAttempt::Proceed(guard) => guard,
-                LockAttempt::Locked => return Ok(()),
+            let _keep_guard = match lock_or_skip(lock_store, &lock_paths, lock_operation) {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    refusal.print_skipped("file", keep_path.display());
+                    return Ok(());
+                }
             };
 
             verify_keeper_identity(keep_path, expected_keep_identity)?;
@@ -281,14 +276,12 @@ pub(super) fn apply_rename_only_action(
     let new_path = build_renamed_path(&file_to_rename.path, new_name, &file_to_rename.extension)?;
 
     if new_path != file_to_rename.path {
-        let _rename_guard = match acquire_lock(
-            lock_store,
-            &[file_to_rename.path.clone(), new_path.clone()],
-            "rename",
-            &file_to_rename.path,
-        ) {
-            LockAttempt::Proceed(guard) => guard,
-            LockAttempt::Locked => return Ok(()),
+        let _rename_guard = match lock_or_skip(lock_store, &[file_to_rename.path.clone(), new_path.clone()], "rename") {
+            Ok(guard) => guard,
+            Err(refusal) => {
+                refusal.print_skipped("file", file_to_rename.path.display());
+                return Ok(());
+            }
         };
         if rename_file(&file_to_rename.path, &new_path)? {
             changes.push(PathChange::moved_file(&file_to_rename.path, &new_path));
@@ -374,9 +367,12 @@ pub(super) fn delete_duplicate(
     scan_cache: Option<&mut cli_tools_media::scan_cache::ScanCache>,
     changes: &mut Vec<PathChange>,
 ) -> bool {
-    let _delete_guard = match acquire_lock(lock_store, &[path.to_path_buf()], "delete", path) {
-        LockAttempt::Proceed(guard) => guard,
-        LockAttempt::Locked => return false,
+    let _delete_guard = match lock_or_skip(lock_store, &[path.to_path_buf()], "delete") {
+        Ok(guard) => guard,
+        Err(refusal) => {
+            refusal.print_skipped("file", path.display());
+            return false;
+        }
     };
     let Some(&expected_identity) = reviewed_identities.get(path) else {
         print_yellow!(
@@ -400,35 +396,6 @@ pub(super) fn delete_duplicate(
         let _ = cache.remove_cached_path(path);
     }
     true
-}
-
-/// Acquire a cross-tool active lock for `paths`, skipping on contention or lock-store errors.
-pub(super) fn acquire_lock(
-    lock_store: Option<&ActiveLockStore>,
-    paths: &[PathBuf],
-    operation: &str,
-    display_path: &Path,
-) -> LockAttempt {
-    match try_acquire_optional(lock_store, paths, operation) {
-        Ok(OptionalAcquireOutcome::Disabled) => LockAttempt::Proceed(None),
-        Ok(OptionalAcquireOutcome::Acquired(guard)) => LockAttempt::Proceed(Some(guard)),
-        Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
-            print_yellow!(
-                "Skipping locked file (held by {} pid {}): {}",
-                holder.tool,
-                holder.pid,
-                display_path.display()
-            );
-            LockAttempt::Locked
-        }
-        Err(error) => {
-            cli_tools_common::print_error!(
-                "Skipping {} because active lock could not be acquired: {error:#}",
-                display_path.display()
-            );
-            LockAttempt::Locked
-        }
-    }
 }
 
 /// Check whether two paths name the same location, resolving case and links.
@@ -1187,25 +1154,6 @@ mod test_identity_guarded_disposal {
         );
         let identities = capture_reviewed_identities(std::slice::from_ref(&group));
         let sorted_files: Vec<&DupeFileInfo> = group.files.iter().sorted_by_key(|file| &file.path).collect();
-
-        assert!(matches!(
-            acquire_lock(None, std::slice::from_ref(&victim), "delete", &victim),
-            LockAttempt::Proceed(None)
-        ));
-
-        let store = ActiveLockStore::open_at(db_path.clone(), "dupefind").unwrap();
-        assert!(matches!(
-            acquire_lock(Some(&store), std::slice::from_ref(&victim), "delete", &victim),
-            LockAttempt::Proceed(Some(_))
-        ));
-
-        let other = ActiveLockStore::open_at(db_path.clone(), "vconvert").unwrap();
-        let busy = other.try_acquire(std::slice::from_ref(&victim), "convert").unwrap();
-        assert!(matches!(
-            acquire_lock(Some(&store), std::slice::from_ref(&victim), "delete", &victim),
-            LockAttempt::Locked
-        ));
-        drop(busy);
 
         let failing = ActiveLockStore::open_at(db_path, "dupefind")
             .unwrap()

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cli_tools_common::TargetReservations;
-use cli_tools_db::locks::{ActiveLockStore, DEFAULT_LOCK_TTL_SECS, OptionalAcquireOutcome, try_acquire_optional};
+use cli_tools_db::locks::{ActiveLockStore, DEFAULT_LOCK_TTL_SECS, LockRefusal, lock_or_skip};
 use rayon::prelude::*;
 
 use crate::classification::database_output_conflict_with_mode;
@@ -361,18 +361,17 @@ impl<'a> VideoConvert<'a> {
             }
 
             // Acquire cross-tool active locks on input and output paths before starting work.
-            let _lock_guard = match try_acquire_optional(
+            let _lock_guard = match lock_or_skip(
                 lock_store,
                 &[file.file.path.clone(), file.output_path.clone()],
                 batch.operation.as_str(),
             ) {
-                Ok(OptionalAcquireOutcome::Disabled) => None,
-                Ok(OptionalAcquireOutcome::Acquired(guard)) => Some(guard),
-                Ok(OptionalAcquireOutcome::AlreadyLocked(holder)) => {
+                Ok(guard) => guard,
+                Err(LockRefusal::Held(holder)) => {
                     self.observer.file_locked(&file.file.path, &holder.tool, holder.pid);
                     continue;
                 }
-                Err(error) => {
+                Err(LockRefusal::Failed(error)) => {
                     let position = FilePosition {
                         index: *processed_count + 1,
                         total: total_limit,
