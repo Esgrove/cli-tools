@@ -23,18 +23,12 @@ use lofty::config::WriteOptions;
 use lofty::id3::v2::{FrameFlags, Id3v2Tag, Id3v2TagFlags};
 use lofty::prelude::TagExt;
 
-/// Length of an `ID3v2` tag header, and of the footer an `ID3v2.4` tag may have.
-const TAG_HEADER_BYTES: usize = 10;
+use crate::id3_frames::{
+    CHUNK_HEADER_BYTES, CHUNK_ID_BYTES, CONTAINER_HEADER_BYTES, TAG_HEADER_BYTES, invalid_data, syncsafe_size,
+};
+
 /// Tag header flag of an `ID3v2.4` footer.
 const FOOTER_FLAG: u8 = 0x10;
-/// Bits of a syncsafe size byte that hold the value.
-const SYNCSAFE_BITS: u32 = 7;
-/// Length of the FORM header: the container id, its size, and the form type.
-const FORM_HEADER_BYTES: usize = 12;
-/// Length of a chunk id and of a form type.
-const CHUNK_ID_BYTES: usize = 4;
-/// Length of a chunk header: the chunk id and its size.
-const CHUNK_HEADER_BYTES: usize = 8;
 /// Chunk id of the `ID3v2` chunk that lofty and Serato write.
 const ID3_CHUNK_ID: &[u8; 4] = b"ID3 ";
 
@@ -112,13 +106,7 @@ fn leading_tag_length(bytes: &[u8]) -> io::Result<usize> {
     if [i, d, three] != *b"ID3" {
         return Ok(0);
     }
-    let size = [size_0, size_1, size_2, size_3];
-    if size.iter().any(|byte| byte & 0x80 != 0) {
-        return Err(invalid_data("Invalid syncsafe ID3 tag size"));
-    }
-    let body = size
-        .iter()
-        .fold(0, |total, byte| (total << SYNCSAFE_BITS) | usize::from(*byte));
+    let body = syncsafe_size([size_0, size_1, size_2, size_3])?;
     let footer = if flags & FOOTER_FLAG == 0 { 0 } else { TAG_HEADER_BYTES };
     Ok(TAG_HEADER_BYTES + body + footer)
 }
@@ -128,7 +116,7 @@ fn leading_tag_length(bytes: &[u8]) -> io::Result<usize> {
 /// The tag is appended as a new last chunk when the file has none, and the FORM size is updated.
 fn replace_aiff_tag(original: &[u8], encoded: &[u8]) -> io::Result<Vec<u8>> {
     let header = original
-        .get(..FORM_HEADER_BYTES)
+        .get(..CONTAINER_HEADER_BYTES)
         .ok_or_else(|| invalid_data("Truncated AIFF header"))?;
     let (container_id, form_type) = header.split_at(CHUNK_ID_BYTES);
     let form_type = form_type.get(CHUNK_ID_BYTES..).unwrap_or_default();
@@ -176,7 +164,7 @@ fn replace_aiff_tag(original: &[u8], encoded: &[u8]) -> io::Result<Vec<u8>> {
 /// and the zero bytes are left out.
 fn chunks(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
     let mut ranges = Vec::new();
-    let mut position = FORM_HEADER_BYTES;
+    let mut position = CONTAINER_HEADER_BYTES;
     while let Some(header) = bytes.get(position..position + CHUNK_HEADER_BYTES) {
         let size_bytes = header
             .get(CHUNK_ID_BYTES..)
@@ -211,11 +199,6 @@ fn push_tag_chunk(written: &mut Vec<u8>, encoded: &[u8]) -> io::Result<()> {
         written.push(0);
     }
     Ok(())
-}
-
-/// Create an invalid data error with the given message.
-fn invalid_data(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]

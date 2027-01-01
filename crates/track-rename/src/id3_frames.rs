@@ -31,8 +31,8 @@ use lofty::iff::wav::WavFile;
 
 use crate::id3_repair;
 
-/// Length of an `ID3v2` tag header.
-const TAG_HEADER_BYTES: usize = 10;
+/// Length of an `ID3v2` tag header, and of the footer an `ID3v2.4` tag may have.
+pub(super) const TAG_HEADER_BYTES: usize = 10;
 /// Largest tag body read, 64 MiB.
 const TAG_MAXIMUM_BYTES: usize = 64 * 1024 * 1024;
 /// Offset of the major version byte in a tag header.
@@ -66,11 +66,11 @@ const SYNCSAFE_BITS: u32 = 7;
 /// Mask of the value bits of a syncsafe size byte.
 const SYNCSAFE_VALUE_MASK: u32 = 0x7f;
 /// Length of the RIFF or FORM header: the container id, its size, and the form type.
-const CONTAINER_HEADER_BYTES: usize = 12;
+pub(super) const CONTAINER_HEADER_BYTES: usize = 12;
 /// Length of a chunk id, a container id, and a form type.
-const CHUNK_ID_BYTES: usize = 4;
+pub(super) const CHUNK_ID_BYTES: usize = 4;
 /// Length of a chunk header: the chunk id and its size.
-const CHUNK_HEADER_BYTES: usize = 8;
+pub(super) const CHUNK_HEADER_BYTES: usize = 8;
 
 /// A frame that lofty could not decode even on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +200,21 @@ pub fn read_id3v2(path: &Path, mpeg: bool) -> io::Result<Option<FrameTag>> {
 /// Returns an error when the tag header or frame sizes cannot be walked.
 pub fn read_id3v2_from_bytes(bytes: &[u8], mpeg: bool) -> io::Result<Option<FrameTag>> {
     read_id3v2_from(&mut Cursor::new(bytes), bytes.len() as u64, mpeg)
+}
+
+/// Decode a four-byte syncsafe integer, rejecting bytes with their high bit set.
+pub(super) fn syncsafe_size(bytes: [u8; SIZE_BYTES]) -> io::Result<usize> {
+    if bytes.iter().any(|byte| u32::from(*byte) > SYNCSAFE_VALUE_MASK) {
+        return Err(invalid_data("Invalid syncsafe size"));
+    }
+    Ok(bytes
+        .iter()
+        .fold(0, |size, byte| (size << SYNCSAFE_BITS) | usize::from(*byte)))
+}
+
+/// Create an invalid data error with the given message.
+pub(super) fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// Locate and decode the tag of a reader holding a whole MP3 or AIFF file of the given length.
@@ -491,16 +506,6 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
         .join(": ")
 }
 
-/// Decode a four-byte syncsafe integer, rejecting bytes with their high bit set.
-fn syncsafe_size(bytes: [u8; SIZE_BYTES]) -> io::Result<usize> {
-    if bytes.iter().any(|byte| u32::from(*byte) > SYNCSAFE_VALUE_MASK) {
-        return Err(invalid_data("Invalid syncsafe size"));
-    }
-    Ok(bytes
-        .iter()
-        .fold(0, |size, byte| (size << SYNCSAFE_BITS) | usize::from(*byte)))
-}
-
 /// Encode a size as four syncsafe bytes, keeping its low 28 bits.
 fn syncsafe_bytes(size: usize) -> [u8; SIZE_BYTES] {
     [3, 2, 1, 0].map(|group| ((size >> (group * SYNCSAFE_BITS)) & SYNCSAFE_VALUE_MASK as usize) as u8)
@@ -509,11 +514,6 @@ fn syncsafe_bytes(size: usize) -> [u8; SIZE_BYTES] {
 /// Return the first four bytes of a slice as an array.
 fn first_four(bytes: &[u8]) -> Option<[u8; SIZE_BYTES]> {
     bytes.get(..SIZE_BYTES).and_then(|four| four.try_into().ok())
-}
-
-/// Create an invalid data error with the given message.
-fn invalid_data(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
