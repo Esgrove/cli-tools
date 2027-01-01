@@ -491,6 +491,12 @@ impl ScanCache {
         })
     }
 
+    /// Return the open database, for tools that keep their own tables in the same file.
+    #[must_use]
+    pub const fn database(&self) -> &DatabaseHandle {
+        &self.database
+    }
+
     /// Return the resolved `redb` database path when opened on disk, or `None` for an in-memory cache.
     #[must_use]
     pub fn db_path(&self) -> Option<&Path> {
@@ -542,7 +548,9 @@ impl ScanCache {
     }
 }
 
-/// Build a [`ScannedFileRecord`] preserving cached frame rate and bit depth when the file is unchanged.
+/// Build a [`ScannedFileRecord`], keeping cached values that `info` lacks when the file is unchanged.
+///
+/// This covers the frame rate, the bit depth, and the coded size with its rotation.
 #[must_use]
 pub fn build_scanned_record(
     existing: Option<&ScannedFileRecord>,
@@ -574,9 +582,28 @@ pub fn build_scanned_record(
     };
 
     let (width, height) = info.resolution.map_or((0u32, 0u32), |res| (res.width, res.height));
-    let (coded_width, coded_height) = info
-        .coded_resolution
-        .map_or((width, height), |res| (res.width, res.height));
+    // The stored coded size and rotation belong together and to the displayed size they were stored with.
+    let stored_coded = existing.filter(|prev| {
+        same_file
+            && info.coded_resolution.is_none()
+            && (prev.width, prev.height) == (width, height)
+            && prev.coded_width > 0
+            && prev.coded_height > 0
+    });
+    let (coded_width, coded_height, rotation) = stored_coded.map_or_else(
+        || {
+            let coded = info.coded_resolution.or(info.resolution);
+            let (coded_width, coded_height) = coded.map_or((0, 0), |res| (res.width, res.height));
+            (coded_width, coded_height, info.rotation.unwrap_or(0))
+        },
+        |prev| {
+            (
+                prev.coded_width,
+                prev.coded_height,
+                info.rotation.unwrap_or(prev.rotation),
+            )
+        },
+    );
 
     ScannedFileRecord {
         size_bytes,
@@ -587,7 +614,7 @@ pub fn build_scanned_record(
         height,
         coded_width,
         coded_height,
-        rotation: info.rotation.unwrap_or(0),
+        rotation,
         frames_per_second,
         bit_depth,
         scanned_time: now,
@@ -809,6 +836,32 @@ mod test_scan_cache_upsert {
             [kept_key]
         );
         cache.remove_cached_paths(&[]).unwrap();
+    }
+
+    #[test]
+    fn a_record_keeps_the_stored_coded_size_only_for_the_same_file_and_displayed_size() {
+        let portrait = VideoInfo {
+            resolution: Some(Resolution::new(1080, 1920)),
+            ..VideoInfo::default()
+        };
+        let stored_info = VideoInfo {
+            coded_resolution: Some(Resolution::new(1920, 1080)),
+            rotation: Some(90),
+            ..portrait.clone()
+        };
+        let stored = build_scanned_record(None, &stored_info, 10, 5, 1);
+        let coded = |info: &VideoInfo, modified_time_ns: i64| {
+            let record = build_scanned_record(Some(&stored), info, 10, modified_time_ns, 2);
+            (record.coded_width, record.coded_height, record.rotation)
+        };
+
+        assert_eq!(coded(&portrait, 5), (1920, 1080, 90));
+        assert_eq!(coded(&portrait, 6), (1080, 1920, 0), "the file changed");
+        let landscape = VideoInfo {
+            resolution: Some(Resolution::new(1280, 720)),
+            ..VideoInfo::default()
+        };
+        assert_eq!(coded(&landscape, 5), (1280, 720, 0), "the displayed size differs");
     }
 
     #[test]
