@@ -469,7 +469,8 @@ async fn explorer_settings_go_to_the_registry(cx: &mut TestAppContext) {
         view.session.settings.explorer = Some(explorer.clone());
     });
     let settings = fixture.open_settings(cx).await;
-    let choose = |cx: &mut TestAppContext, control: &'static str, place: usize| {
+    // A menu opens with its checked item highlighted, so the keys start from the current value.
+    let choose = |cx: &mut TestAppContext, control: &'static str, keys: &[&str]| {
         cx.update_window(settings, |_, window, cx| {
             window.resize(size(px(600.0), px(1200.0)));
             window.render_frame(cx);
@@ -478,20 +479,20 @@ async fn explorer_settings_go_to_the_registry(cx: &mut TestAppContext) {
         .unwrap();
         cx.run_until_parked();
         cx.update_window(settings, |_, window, cx| {
-            for _ in 0..place {
-                window.press("down", cx);
+            for key in keys {
+                window.press(key, cx);
             }
             window.press("enter", cx);
         })
         .unwrap();
         cx.run_until_parked();
     };
-    choose(cx, EXPLORER, 3);
+    choose(cx, EXPLORER, &["down", "down"]);
     assert_eq!(explorer.scope(), ExplorerScope::Full);
     assert_eq!(temporary.bypass_key(), Some(BypassKey::ScrollLock.virtual_key()));
-    choose(cx, BYPASS_KEY, 2);
+    choose(cx, BYPASS_KEY, &["down"]);
     assert_eq!(fixture.queue.config().bypass_key, BypassKey::CapsLock);
     assert_eq!(temporary.bypass_key(), Some(BypassKey::CapsLock.virtual_key()));
-    choose(cx, EXPLORER, 1);
+    choose(cx, EXPLORER, &["up", "up"]);
     assert_eq!(explorer.scope(), ExplorerScope::Off);
 }
