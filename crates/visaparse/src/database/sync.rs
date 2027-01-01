@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use cli_tools_common::mount_root_is_available;
@@ -165,13 +165,6 @@ pub(super) fn normalize_source_path(path: &Path) -> PathBuf {
         |_| path.to_path_buf(),
         |canonical| cli_tools_common::without_verbatim_prefix(&canonical),
     )
-}
-
-/// Return current Unix epoch seconds.
-pub(super) fn current_unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Reconcile `old_hash` after `detached_path` no longer points to it, promoting a survivor or removing content.

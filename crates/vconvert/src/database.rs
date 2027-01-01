@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cli_tools_common::{system_time_to_unix_nanos, unix_now_seconds};
 use cli_tools_db::store;
 pub use cli_tools_media::scan_cache::PendingAction;
 #[cfg(test)]
@@ -267,7 +268,7 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(0);
         };
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let (modified_time, modified_time_ns, disk_size_bytes) = read_file_disk_metadata(path);
         let entry = PreparedPendingEntry {
             path_str,
@@ -348,7 +349,7 @@ impl Database {
             return Ok(0);
         }
 
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let write_txn = self
             .require_writable()?
             .begin_write()
@@ -386,7 +387,7 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(false);
         };
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let stale_before = now.saturating_sub(lease_ttl_secs);
         let write_txn = self
             .require_writable()?
@@ -1154,24 +1155,6 @@ fn read_file_disk_metadata(path: &Path) -> (Option<i64>, i64, Option<u64>) {
         .and_then(|duration| i64::try_from(duration.as_secs()).ok());
     let modified_ns = system_time_to_unix_nanos(modified);
     (modified_secs, modified_ns, disk_size)
-}
-
-/// Current Unix timestamp in seconds.
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-}
-
-/// Convert a [`SystemTime`] to signed nanoseconds relative to the Unix epoch.
-fn system_time_to_unix_nanos(time: SystemTime) -> i64 {
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
-        Err(error) => {
-            let before_epoch = error.duration().as_nanos();
-            i64::try_from(before_epoch).map_or(i64::MIN, |nanos| -nanos)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3374,7 +3357,6 @@ mod test_database_mutation_gaps {
             Database::release_all_pending_claims_in_db(&dir.path().join("missing.db"), owner_one).unwrap(),
             0
         );
-        assert!(unix_now_secs() > 1_700_000_000);
 
         // `PendingFile::is_changed_from` falls back to whole-second `modified_time` when `modified_time_ns == 0`.
         let metadata = std::fs::metadata(&first).unwrap();

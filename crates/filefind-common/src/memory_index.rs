@@ -11,8 +11,9 @@ use std::ops::Bound;
 use std::time::SystemTime;
 
 use anyhow::Result;
+use cli_tools_common::system_time_to_unix_seconds;
 
-use crate::database::schema::{StoredFile, system_time_to_unix, unix_to_system_time};
+use crate::database::schema::{StoredFile, unix_to_system_time};
 use crate::database::{
     Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, SnapshotVisitor,
     VolumeStats,
@@ -708,8 +709,8 @@ impl MemoryIndex {
             full_path: &entry.full_path,
             is_directory: entry.is_directory,
             size: entry.size,
-            created_time: entry.created_time.map(system_time_to_unix),
-            modified_time: entry.modified_time.map(system_time_to_unix),
+            created_time: entry.created_time.map(system_time_to_unix_seconds),
+            modified_time: entry.modified_time.map(system_time_to_unix_seconds),
             mft_reference: entry.mft_reference,
         });
         self.by_path.insert(entry.full_path.as_str().into(), slot);

@@ -13,12 +13,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use cli_tools_common::unix_now_seconds;
 use cli_tools_db::codec::{PostcardValue, StoredValue};
 use cli_tools_db::store;
 use redb::{Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use self::sync::{SourcePresence, current_unix_timestamp, probe_source_presence, sync_single_file};
+use self::sync::{SourcePresence, probe_source_presence, sync_single_file};
 use crate::rules::ProcessingRules;
 use crate::types::ReconciliationWarning;
 
@@ -212,7 +213,7 @@ impl VisaDatabase {
         force_reparse: bool,
     ) -> Result<SyncSummary> {
         let mut summary = SyncSummary::default();
-        let now = current_unix_timestamp();
+        let now = unix_now_seconds();
 
         let write_txn = self
             .require_writable()?

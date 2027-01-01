@@ -18,10 +18,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use cli_tools_common::{PathChange, file_reference};
+use cli_tools_common::{PathChange, file_reference, system_time_to_unix_seconds};
 
 use crate::config::UserConfig;
-use crate::database::schema::system_time_to_unix;
 use crate::database::{Database, DatabaseWriteSession};
 use crate::scope::{IndexScope, path_to_utf8};
 use crate::types::FileEntry;
@@ -530,7 +529,7 @@ impl IndexUpdater {
             }
         }
         if let Some(entry) = previous {
-            let seconds = |time: Option<SystemTime>| time.map(system_time_to_unix);
+            let seconds = |time: Option<SystemTime>| time.map(system_time_to_unix_seconds);
             let is_current = entry.is_directory == created.is_directory
                 && entry.mft_reference == created.mft_reference
                 && (created.is_directory

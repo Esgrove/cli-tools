@@ -314,6 +314,7 @@ A binary only crate keeps its binary in `src/main.rs`.
       `PathChange` records of completed moves, removals, and additions, and the NTFS file reference of a path
     - `diff.rs` - Coloured diff rendering (`color_diff` and `show_diff` for renames, `diff_lines` for files)
     - `date.rs` - Date parsing and formatting utilities
+    - `unix_time.rs` - System times as signed Unix seconds and nanoseconds
     - `name_normalization.rs` - Resolution and codec tag removal and dot prefix stripping,
       the duplicate name keys that dupefind and filefind share
     - `simd.rs` - SIMD byte scanning kernels on `fearless_simd`, precomputed `ByteSet` classes, and `ByteBitmap`

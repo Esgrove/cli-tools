@@ -12,14 +12,12 @@
 //! Every change is idempotent, so a batch the daemon already followed through the USN journal changes nothing.
 //! A removal is skipped when its path exists again by the time the batch is applied.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use anyhow::{Context, Result};
-use cli_tools_common::PathChange;
+use cli_tools_common::{PathChange, system_time_to_unix_seconds, unix_now_seconds};
 
 use crate::config::UserConfig;
 use crate::database::Database;
-use crate::database::schema::{StoredPendingBatch, StoredPendingChange, system_time_to_unix, unix_to_system_time};
+use crate::database::schema::{StoredPendingBatch, StoredPendingChange, unix_to_system_time};
 use crate::index_updates::{IndexUpdateReport, IndexUpdater, RemovalProbe, absolute_path_string};
 
 /// What draining the queue did to the index.
@@ -71,9 +69,7 @@ pub fn enqueue(database: &Database, changes: &[PathChange], simultaneous: bool) 
         return Ok(warnings);
     }
 
-    let created_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX));
+    let created_time = unix_now_seconds();
     let batch = StoredPendingBatch {
         simultaneous,
         created_time,
@@ -155,7 +151,7 @@ fn stored_change_from_path_change(change: &PathChange) -> Result<StoredPendingCh
             path: absolute_path_string(path)?,
             is_directory: *is_directory,
             size: *size,
-            modified_time: modified.map(system_time_to_unix),
+            modified_time: modified.map(system_time_to_unix_seconds),
         },
     })
 }

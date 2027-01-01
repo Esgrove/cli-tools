@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cli_tools_common::PathChange;
 use cli_tools_common::ipc::{IpcAccess, IpcListener, IpcListenerOptions, IpcStream};
+use cli_tools_common::unix_now_seconds;
 use filefind_web::DaemonControl;
 use filefind_web::source::AnalyticsCache;
 use tokio::sync::mpsc;
@@ -719,9 +720,7 @@ impl IpcServer {
         {
             cached_rollup
         } else {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX));
+            let now_unix = unix_now_seconds();
             let computed_rollup = Arc::new(index.compute_directory_rollup(query.volume_id));
             let analytics = Arc::new(index.compute_analytics_with_rollup(query.volume_id, now_unix, &computed_rollup));
             self.state.analytics_cache.insert_in_process(
@@ -752,11 +751,9 @@ impl IpcServer {
         if let Some(cached) = self.state.analytics_cache.get_in_process(volume_id, generation) {
             return cached;
         }
-        let now_unix = requested_now.filter(|timestamp| *timestamp > 0).unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-        });
+        let now_unix = requested_now
+            .filter(|timestamp| *timestamp > 0)
+            .unwrap_or_else(unix_now_seconds);
         let (computed_generation, rollup, analytics) = {
             let index = self
                 .state

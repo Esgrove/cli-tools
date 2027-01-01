@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cli_tools_common::system_time_to_unix_seconds;
 use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
@@ -183,7 +184,7 @@ impl StoredVolume {
             mount_point: volume.mount_point.clone(),
             volume_type: volume.volume_type,
             is_online: volume.is_online,
-            last_scan_time: volume.last_scan_time.map(system_time_to_unix),
+            last_scan_time: volume.last_scan_time.map(system_time_to_unix_seconds),
             last_usn: volume.last_usn,
         }
     }
@@ -217,8 +218,8 @@ impl StoredFile {
             name: entry.name.clone(),
             is_directory: entry.is_directory,
             size: entry.size,
-            created_time: entry.created_time.map(system_time_to_unix),
-            modified_time: entry.modified_time.map(system_time_to_unix),
+            created_time: entry.created_time.map(system_time_to_unix_seconds),
+            modified_time: entry.modified_time.map(system_time_to_unix_seconds),
             mft_reference: entry.mft_reference,
         }
     }
@@ -476,12 +477,6 @@ pub(super) fn bump_index_revision_in_write(write_transaction: &WriteTransaction)
     let next = current.saturating_add(1);
     meta_table.insert(META_INDEX_REVISION, next)?;
     Ok(u64::try_from(next).unwrap_or(0))
-}
-
-/// Convert a [`SystemTime`] to seconds since the Unix epoch.
-pub fn system_time_to_unix(time: SystemTime) -> i64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Convert seconds since the Unix epoch to a [`SystemTime`], returning `None` for negative timestamps.

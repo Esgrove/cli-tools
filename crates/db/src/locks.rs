@@ -15,10 +15,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cli_tools_common::without_verbatim_prefix;
+use cli_tools_common::{unix_now_seconds, without_verbatim_prefix};
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -164,7 +164,7 @@ impl FileLockGuard {
         if self.locked_paths.is_empty() {
             return Ok(true);
         }
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let trusted_for = (self.ttl_secs / 4).min(MAX_HELD_CHECK_INTERVAL_SECS);
         if (0..trusted_for).contains(&(now - self.confirmed_at.load(Ordering::Relaxed))) {
             return Ok(true);
@@ -329,14 +329,14 @@ impl ActiveLockStore {
 
         let normalized_paths = normalize_unique_lock_paths(paths);
         if normalized_paths.is_empty() {
-            return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new(), unix_now_secs())));
+            return Ok(AcquireOutcome::Acquired(self.guard_for(Vec::new(), unix_now_seconds())));
         }
 
         let write_txn = self
             .database
             .begin_write()
             .context("Failed to begin active lock write transaction")?;
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let expires_at = now.saturating_add(self.ttl_secs);
 
         let blocking = {
@@ -396,7 +396,7 @@ impl ActiveLockStore {
             .collect();
         if groups.iter().all(Vec::is_empty) {
             return Ok(BatchAcquire {
-                guard: self.guard_for(Vec::new(), unix_now_secs()),
+                guard: self.guard_for(Vec::new(), unix_now_seconds()),
                 holders: vec![None; groups.len()],
             });
         }
@@ -405,7 +405,7 @@ impl ActiveLockStore {
             .database
             .begin_write()
             .context("Failed to begin batch active lock write transaction")?;
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let expires_at = now.saturating_add(self.ttl_secs);
 
         let mut holders = Vec::with_capacity(groups.len());
@@ -471,7 +471,7 @@ impl ActiveLockStore {
             return Ok(None);
         };
 
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         for key in &keys {
             if let Some(guard) = table.get(key.as_str()).context("Failed to query active_locks")? {
                 let info = guard.value();
@@ -503,7 +503,7 @@ impl ActiveLockStore {
         let Some(table) = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE)? else {
             return Ok(Vec::new());
         };
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let mut locks = Vec::new();
         for entry in table.iter().context("Failed to iterate active_locks")? {
             let (_key, value) = entry.context("Failed to read active_locks entry")?;
@@ -621,7 +621,7 @@ pub fn is_path_locked_in_default_db(path: &Path) -> Option<LockInfo> {
     let table = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE).ok()??;
     let key = normalize_lock_path(path);
     let info = table.get(key.as_str()).ok()??.value();
-    let now = unix_now_secs();
+    let now = unix_now_seconds();
     let hostname = current_hostname();
     is_lock_live(&info, now, &hostname).then_some(info)
 }
@@ -867,7 +867,7 @@ fn refresh_heartbeat(database: &Database, owner_id: &str, locked_paths: &[String
     let write_txn = database
         .begin_write()
         .context("Failed to begin heartbeat transaction")?;
-    let now = unix_now_secs();
+    let now = unix_now_seconds();
     let expires_at = now.saturating_add(ttl_secs);
     {
         let mut table = write_txn
@@ -995,13 +995,6 @@ fn is_lock_live(info: &LockInfo, now: i64, local_hostname: &str) -> bool {
         return is_process_alive(info.pid);
     }
     true
-}
-
-/// Current Unix timestamp in seconds.
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Best-effort local host name without adding extra crate dependencies.
@@ -1432,7 +1425,7 @@ mod test_locks_mutation_gaps {
         let db_path = dir.path().join("hb.redb");
         let target = dir.path().join("clip.mp4");
 
-        assert!(unix_now_secs() > 1_700_000_000);
+        assert!(unix_now_seconds() > 1_700_000_000);
         let host = current_hostname();
         assert_ne!(host, "");
 
@@ -1442,7 +1435,7 @@ mod test_locks_mutation_gaps {
             panic!("expected lock");
         };
         let key = normalize_lock_path(&target);
-        let old_now = unix_now_secs() - 500;
+        let old_now = unix_now_seconds() - 500;
         let write_txn = store.database.begin_write().unwrap();
         {
             let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
@@ -1457,7 +1450,7 @@ mod test_locks_mutation_gaps {
         let read_txn = store.database.begin_read().unwrap();
         let table = read_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
         let refreshed = table.get(key.as_str()).unwrap().unwrap().value();
-        assert!(refreshed.expires_at > unix_now_secs());
+        assert!(refreshed.expires_at > unix_now_seconds());
         drop(table);
         drop(read_txn);
         drop(guard);
@@ -1470,11 +1463,11 @@ mod test_locks_mutation_gaps {
             operation: "convert".to_string(),
             pid: u32::MAX,
             hostname: format!("{host}-other"),
-            started_at: unix_now_secs(),
-            heartbeat_at: unix_now_secs(),
-            expires_at: unix_now_secs() + 60,
+            started_at: unix_now_seconds(),
+            heartbeat_at: unix_now_seconds(),
+            expires_at: unix_now_seconds() + 60,
         };
-        assert!(is_lock_live(&remote, unix_now_secs(), &host));
+        assert!(is_lock_live(&remote, unix_now_seconds(), &host));
     }
 }
 
@@ -1571,7 +1564,7 @@ mod test_lease_checks {
         });
         assert!(guard.is_held().unwrap());
         let live = store.list_live_locks().unwrap();
-        assert!(live.iter().any(|info| info.expires_at > unix_now_secs()));
+        assert!(live.iter().any(|info| info.expires_at > unix_now_seconds()));
     }
 
     #[test]
@@ -1584,9 +1577,9 @@ mod test_lease_checks {
 
         assert!(guard.is_held().unwrap());
         for confirmed_at in [
-            unix_now_secs() - MAX_HELD_CHECK_INTERVAL_SECS,
+            unix_now_seconds() - MAX_HELD_CHECK_INTERVAL_SECS,
             // The clock was set back.
-            unix_now_secs() + 100,
+            unix_now_seconds() + 100,
         ] {
             guard.confirmed_at.store(confirmed_at, Ordering::Relaxed);
             assert!(!guard.is_held().unwrap());
@@ -1619,7 +1612,7 @@ mod test_batch_locks {
                         hostname: current_hostname(),
                         started_at: 1,
                         heartbeat_at: 1,
-                        expires_at: unix_now_secs() + 600,
+                        expires_at: unix_now_seconds() + 600,
                     },
                 )
                 .unwrap();
@@ -1722,7 +1715,7 @@ mod test_batch_locks {
         let write_txn = store.database.begin_write().unwrap();
         {
             let mut table = write_txn.open_table(ACTIVE_LOCKS_TABLE).unwrap();
-            prune_stale_locks(&mut table, unix_now_secs(), &current_hostname(), own_pid, |pid| {
+            prune_stale_locks(&mut table, unix_now_seconds(), &current_hostname(), own_pid, |pid| {
                 checked.borrow_mut().push(pid);
                 pid == 888_888
             })
@@ -1766,7 +1759,7 @@ mod test_lease_timing_after_writer_wait {
         });
         started_rx.recv().unwrap();
         thread::sleep(Duration::from_millis(2100));
-        let released_at = unix_now_secs();
+        let released_at = unix_now_seconds();
         held_write.commit().unwrap();
 
         let AcquireOutcome::Acquired(guard_one) = handle.join().unwrap() else {
@@ -1785,7 +1778,7 @@ mod test_lease_timing_after_writer_wait {
             released_at
         );
         assert_eq!(info_one.expires_at, info_one.started_at + 2);
-        assert!(info_one.expires_at > unix_now_secs());
+        assert!(info_one.expires_at > unix_now_seconds());
 
         // 2. Contended try_acquire_each: stamp after writer release.
         let held_write = store.database.begin_write().unwrap();
@@ -1798,7 +1791,7 @@ mod test_lease_timing_after_writer_wait {
         });
         started_rx.recv().unwrap();
         thread::sleep(Duration::from_millis(2100));
-        let released_at = unix_now_secs();
+        let released_at = unix_now_seconds();
         held_write.commit().unwrap();
 
         let batch = handle.join().unwrap();
@@ -1828,7 +1821,7 @@ mod test_lease_timing_after_writer_wait {
         });
         started_rx.recv().unwrap();
         thread::sleep(Duration::from_millis(2100));
-        let released_at = unix_now_secs();
+        let released_at = unix_now_seconds();
         held_write.commit().unwrap();
         handle.join().unwrap();
 

@@ -27,6 +27,7 @@ mod print;
 pub mod simd;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod unix_time;
 pub mod utils;
 
 pub use batch_rename::{
@@ -77,6 +78,7 @@ pub use print::{
     print_dimmed, print_error, print_green, print_magenta, print_magenta_bold, print_note, print_red_bold,
     print_warning, print_yellow, print_yellow_bold,
 };
+pub use unix_time::{system_time_to_unix_nanos, system_time_to_unix_seconds, unix_now_seconds};
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, detach_process,
     file_name_problem, find_command, find_command_in, get_relative_path_from_current_working_directory,

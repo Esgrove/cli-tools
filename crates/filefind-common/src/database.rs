@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use cli_tools_common::system_time_to_unix_seconds;
 use cli_tools_db::store;
 use redb::{Database as RedbDatabase, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata};
 use tracing::debug;
@@ -35,7 +36,7 @@ use schema::{
     META_NEXT_VOLUME_ID, META_SECONDARY_INDEXES_DROPPED, META_TABLE, PENDING_PATH_CHANGES_TABLE,
     PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE,
     bump_index_revision_in_write, fold_path_key, read_index_revision_in_read, remove_folded_paths,
-    secondary_indexes_active_in_write, system_time_to_unix, unique_stored_path_ignoring_case,
+    secondary_indexes_active_in_write, unique_stored_path_ignoring_case,
 };
 #[cfg(test)]
 use write_scope::is_unix_path_key;
@@ -1145,7 +1146,7 @@ impl Database {
             let existing = volumes_table.get(volume_id)?.map(|guard| guard.value());
             if let Some(mut stored) = existing {
                 stored.last_usn = Some(usn);
-                stored.last_scan_time = Some(system_time_to_unix(SystemTime::now()));
+                stored.last_scan_time = Some(system_time_to_unix_seconds(SystemTime::now()));
                 volumes_table.insert(volume_id, stored)?;
                 true
             } else {
@@ -2911,7 +2912,7 @@ mod tests {
     fn test_system_time_conversions() {
         // Test epoch
         let epoch = SystemTime::UNIX_EPOCH;
-        let unix = system_time_to_unix(epoch);
+        let unix = system_time_to_unix_seconds(epoch);
         assert_eq!(unix, 0);
 
         let back = unix_to_system_time(unix);
@@ -2920,7 +2921,7 @@ mod tests {
         // Test a known timestamp
         let timestamp = 1_700_000_000i64;
         let time = unix_to_system_time(timestamp).expect("valid timestamp");
-        let back = system_time_to_unix(time);
+        let back = system_time_to_unix_seconds(time);
         assert_eq!(back, timestamp);
 
         // Test negative timestamp returns None

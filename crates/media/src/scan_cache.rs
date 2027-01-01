@@ -10,11 +10,11 @@ mod reconcile;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 #[cfg(test)]
 use cli_tools_common::PathChange;
+use cli_tools_common::unix_now_seconds;
 use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
@@ -384,7 +384,7 @@ impl ScanCache {
             return Ok(0);
         }
 
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let database = self.require_writable()?;
         let write_txn = database
             .begin_write()
@@ -621,7 +621,7 @@ impl ScanCache {
         if prepared.is_empty() {
             return Ok(0);
         }
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let database = self.require_writable()?;
         let write_txn = database
             .begin_write()
@@ -735,13 +735,6 @@ pub fn ensure_schema(database: &Database) -> Result<()> {
             Ok(())
         },
     )
-}
-
-/// Current Unix timestamp in seconds.
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -1193,7 +1186,6 @@ mod test_scan_cache_mutation_gaps {
 
         let ro = ScanCache::open_read_only_at(&db_path).unwrap().unwrap();
         assert_eq!(ro.cache_stats().unwrap().scanned_files_count, 1);
-        assert!(unix_now_secs() > 1_700_000_000);
     }
 }
 

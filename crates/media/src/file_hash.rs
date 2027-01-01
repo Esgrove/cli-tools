@@ -5,9 +5,9 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
+use cli_tools_common::system_time_to_unix_nanos;
 
 /// Size of chunks used when hashing files with progress reporting.
 const HASH_BUFFER_SIZE: usize = 4 * 1024 * 1024;
@@ -111,19 +111,6 @@ fn hash_reader_with_progress(
     }
 
     Ok(hasher.finalize())
-}
-
-/// Convert a [`std::time::SystemTime`] to signed nanoseconds relative to the Unix epoch.
-///
-/// Pre-1970 timestamps map to negative nanoseconds instead of collapsing to zero.
-fn system_time_to_unix_nanos(time: std::time::SystemTime) -> i64 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
-        Err(error) => {
-            let before_epoch = error.duration().as_nanos();
-            i64::try_from(before_epoch).map_or(i64::MIN, |nanos| -nanos)
-        }
-    }
 }
 
 /// Verify that a file still has the expected fingerprint.
@@ -295,7 +282,7 @@ mod test_file_hash_interrupted {
     }
 
     #[test]
-    fn hash_reader_propagates_non_interrupted_errors_and_converts_epoch_times() {
+    fn hash_reader_propagates_non_interrupted_errors() {
         struct BrokenReader;
         impl Read for BrokenReader {
             fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
@@ -304,10 +291,5 @@ mod test_file_hash_interrupted {
         }
 
         assert!(hash_reader_with_progress(BrokenReader, Path::new("broken.bin"), |_| {}).is_err());
-
-        let after_epoch = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
-        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
-        assert_eq!(system_time_to_unix_nanos(after_epoch), 10_000_000_000);
-        assert_eq!(system_time_to_unix_nanos(before_epoch), -5_000_000_000);
     }
 }

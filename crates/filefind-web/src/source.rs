@@ -8,10 +8,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use cli_tools_common::PathChange;
+use cli_tools_common::{PathChange, unix_now_seconds};
 use filefind_common::{
     AnalyticsQuery, DaemonStateInfo, DaemonStatus, Database, DirectoryListQuery, DirectoryListing, DirectoryRollup,
     IPC_QUERY_TIMEOUT, IndexAnalytics, IndexScope, IndexUpdater, IpcClient, MemoryIndex, VolumeStats, WebSearchFilter,
@@ -372,7 +371,7 @@ impl InProcessSource {
             return Ok(cached);
         }
         let rollup = Arc::new(index.compute_directory_rollup(volume_id));
-        let analytics = Arc::new(index.compute_analytics_with_rollup(volume_id, current_unix_seconds(), &rollup));
+        let analytics = Arc::new(index.compute_analytics_with_rollup(volume_id, unix_now_seconds(), &rollup));
         drop(index);
         self.cache
             .insert_in_process(volume_id, generation, Arc::clone(&rollup), Arc::clone(&analytics));
@@ -391,11 +390,8 @@ impl InProcessSource {
             cached_rollup
         } else {
             let computed_rollup = Arc::new(index.compute_directory_rollup(query.volume_id));
-            let analytics = Arc::new(index.compute_analytics_with_rollup(
-                query.volume_id,
-                current_unix_seconds(),
-                &computed_rollup,
-            ));
+            let analytics =
+                Arc::new(index.compute_analytics_with_rollup(query.volume_id, unix_now_seconds(), &computed_rollup));
             self.cache
                 .insert_in_process(query.volume_id, generation, Arc::clone(&computed_rollup), analytics);
             computed_rollup
@@ -672,7 +668,7 @@ impl WebDataSource {
                 }
                 let fetched = Arc::new(source.client.get_analytics(AnalyticsQuery {
                     volume_id,
-                    now_unix: current_unix_seconds(),
+                    now_unix: unix_now_seconds(),
                 })?);
                 source
                     .cache
@@ -847,13 +843,6 @@ const fn format_daemon_state(state: DaemonStateInfo) -> &'static str {
         DaemonStateInfo::Scanning => "scanning",
         DaemonStateInfo::Stopping => "stopping",
     }
-}
-
-/// Return the current system time as Unix seconds.
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]

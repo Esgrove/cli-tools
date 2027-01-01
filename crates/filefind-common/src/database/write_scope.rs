@@ -10,13 +10,14 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use cli_tools_common::system_time_to_unix_seconds;
 use redb::{Database as RedbDatabase, ReadableMultimapTable, ReadableTable, Table, WriteTransaction};
 
 use super::schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
     PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, StoredVolume,
     VOLUMES_TABLE, bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
-    system_time_to_unix, unique_stored_path_ignoring_case,
+    unique_stored_path_ignoring_case,
 };
 use super::{
     BatchInsertError, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, allocate_entry_id,
@@ -414,7 +415,7 @@ impl DatabaseWriteSession {
         let mount_point = format!("{}:", drive_letter.to_ascii_uppercase());
         let mount_point_with_slash = format!("{mount_point}\\");
         let now = SystemTime::now();
-        let now_unix = system_time_to_unix(now);
+        let now_unix = system_time_to_unix_seconds(now);
 
         let mut volumes_table = self.transaction.open_table(VOLUMES_TABLE)?;
         let mut matching: Vec<(i64, StoredVolume)> = Vec::new();

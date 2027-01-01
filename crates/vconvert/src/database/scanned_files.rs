@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use cli_tools_common::unix_now_seconds;
 use cli_tools_db::store;
 use cli_tools_media::scan_cache::{
     FILE_HASHES_TABLE, PENDING_FILES_TABLE, SCANNED_FILES_TABLE, ScannedFileRecord, is_definitively_missing,
@@ -15,7 +16,7 @@ use cli_tools_media::scan_cache::{
 use rayon::prelude::*;
 use redb::ReadableTable;
 
-use super::{Database, file_modified_time_ns, unix_now_secs};
+use super::{Database, file_modified_time_ns};
 use crate::types::VideoInfo;
 
 impl Database {
@@ -30,7 +31,7 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(());
         };
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let modified_time_ns = file_modified_time_ns(path);
         let record = scanned_record_from_video_info(info, now, modified_time_ns);
 
@@ -76,7 +77,7 @@ impl Database {
             return Ok(0);
         }
 
-        let now = unix_now_secs();
+        let now = unix_now_seconds();
         let write_txn = self
             .require_writable()?
             .begin_write()
