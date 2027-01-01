@@ -310,63 +310,18 @@ pub fn move_files(
     Ok(())
 }
 
-/// Calculate the total size of files that will require a cross-device copy.
-///
-/// Same-device moves use `fs::rename` which is instant and consumes no additional disk space.
-/// Only cross-device moves need free space at the destination for the copied data.
-///
-/// Compares volume prefixes (drive letter or UNC server/share) of each source against the destination.
-#[cfg(all(test, windows))]
-fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
-    let dest_prefix = get_volume_prefix(&destination.to_string_lossy());
-
-    files
-        .iter()
-        .filter(|file| {
-            let source_prefix = get_volume_prefix(&file.full_path);
-            // If either prefix is unknown, conservatively assume cross-device
-            match (&source_prefix, &dest_prefix) {
-                (Some(source), Some(dest)) => source != dest,
-                _ => true,
-            }
-        })
-        .map(|file| file.size)
-        .sum()
-}
-
-/// Calculate the total size of files that will require a cross-device copy.
-///
-/// Same-device moves use `fs::rename` which is instant and consumes no additional disk space.
-/// Only cross-device moves need free space at the destination for the copied data.
-///
-/// Compares filesystem device ids of each source against the destination,
-/// which is exact for any mount layout (unlike path-string heuristics).
-#[cfg(all(test, not(windows)))]
-fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
-    let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
-
-    files
-        .iter()
-        .filter(|file| {
-            let source_device = fs::symlink_metadata(&file.full_path)
-                .ok()
-                .map(|metadata| metadata.dev());
-            // If either device id is unknown, conservatively assume cross-device
-            match (source_device, destination_device) {
-                (Some(source), Some(destination)) => source != destination,
-                _ => true,
-            }
-        })
-        .map(|file| file.size)
-        .sum()
-}
-
 /// Return the current on-disk byte length of `candidate`, falling back to its indexed size if metadata is unavailable.
 fn candidate_live_size(candidate: &MoveCandidate) -> u64 {
     fs::symlink_metadata(&candidate.source_path).map_or(candidate.entry.size, |metadata| metadata.len())
 }
 
 /// Calculate the total size of move candidates that require a cross-device copy.
+///
+/// Same-device moves are renames, which are instant and consume no additional disk space.
+/// Only cross-device moves need free space at the destination for the copied data.
+///
+/// Compares volume prefixes (drive letter or UNC server/share) of each source against the destination,
+/// and counts a file whose prefix is unknown as cross-device.
 #[cfg(windows)]
 fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
     let dest_prefix = get_volume_prefix(&destination.to_string_lossy());
@@ -385,6 +340,12 @@ fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path
 }
 
 /// Calculate the total size of move candidates that require a cross-device copy.
+///
+/// Same-device moves are renames, which are instant and consume no additional disk space.
+/// Only cross-device moves need free space at the destination for the copied data.
+///
+/// Compares filesystem device ids of each source against the destination,
+/// which is exact for any mount layout, and counts a file whose device is unknown as cross-device.
 #[cfg(not(windows))]
 fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
     let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
@@ -1364,9 +1325,32 @@ mod tests {
     use crate::test_utils::{make_file, native_path};
     use filefind_common::types::{IndexedVolume, VolumeType};
 
-    // --- cross_device_size tests ---
+    // --- cross_device_candidate_size tests ---
     // The volume-prefix comparison tests are Windows-only.
     // The Unix implementation compares real device ids, tested with tempdir below.
+
+    /// Cross-device size of index entries whose files are read at their indexed paths.
+    fn cross_device_size(files: &[&FileEntry], destination: &Path) -> u64 {
+        let candidates: Vec<MoveCandidate> = files
+            .iter()
+            .map(|file| MoveCandidate::from_mapped((*file).clone(), file.full_path.clone()))
+            .collect();
+        cross_device_candidate_size(&candidates.iter().collect::<Vec<_>>(), destination)
+    }
+
+    #[test]
+    fn test_candidate_live_size_prefers_the_size_on_disk() {
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let path = temp_dir.path().join("grown.txt");
+        fs::write(&path, b"data").expect("failed to write test file");
+        let missing = temp_dir.path().join("missing.txt");
+
+        for (path, expected) in [(path, 4), (missing, 1000)] {
+            let path = path.to_string_lossy();
+            let candidate = MoveCandidate::from_mapped(make_file("file.txt", &path, 1000), path.to_string());
+            assert_eq!(candidate_live_size(&candidate), expected, "{path}");
+        }
+    }
 
     #[test]
     #[cfg(windows)]
