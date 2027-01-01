@@ -10,6 +10,7 @@ use anyhow::Result;
 use regex::Regex;
 
 use cli_tools_common::{NameFilter, TargetReservations};
+use cli_tools_media::file_hash::fingerprint_file;
 
 use crate::ffmpeg::{MovieStreamState, probe_movie_stream_state, probe_video_info};
 use crate::options::ConvertOptions;
@@ -452,8 +453,10 @@ pub fn probe_and_classify(
             },
             path,
             info: None,
+            fingerprint: None,
         };
     }
+    let fingerprint = fingerprint_file(&file.path).ok();
     match probe_video_info(&file.path) {
         Ok(info) => {
             let result = ClassificationRequest::new(filter, &info, movie_mode, subtitle_files).classify(file);
@@ -461,6 +464,7 @@ pub fn probe_and_classify(
                 result,
                 path,
                 info: Some(info),
+                fingerprint,
             }
         }
         Err(error) => VideoInfoCache {
@@ -472,6 +476,7 @@ pub fn probe_and_classify(
             },
             path,
             info: None,
+            fingerprint,
         },
     }
 }

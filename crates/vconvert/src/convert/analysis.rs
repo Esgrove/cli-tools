@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
+use cli_tools_media::file_hash::{FileFingerprint, fingerprint_file};
+use cli_tools_media::scan_cache::CachedVideoInfo;
+use cli_tools_media::video_info::VideoInfo as SharedVideoInfo;
 use rayon::iter::Either;
 use rayon::prelude::*;
 
 use super::{DuplicateOutcome, VideoConvert};
 use crate::classification::{ClassificationRequest, probe_and_classify, resolve_output_collisions};
-use crate::database::{Database, file_modified_time_ns};
+use crate::database::Database;
 use crate::stats::{AnalysisStats, RunStats};
 use crate::types::{
     AnalysisFilter, AnalysisOutput, AnalysisResult, ProcessableFileSliceExt, SkipReason, SubtitleFile, VideoFile,
@@ -56,8 +59,7 @@ impl VideoConvert<'_> {
         // and runs the movie mode stream probe for target codec files.
         // After an abort a hit is still counted but no longer classified.
         // The partition keeps the input order of both lists.
-        let scan_cache: HashMap<String, (VideoInfo, i64)> =
-            database.get_all_scanned_files_with_mtime().unwrap_or_default();
+        let scan_cache = database.scan_cache().get_all().unwrap_or_default();
         let files_with_subtitles: Vec<FileWithSubtitles> = files
             .into_iter()
             .map(|file| {
@@ -71,7 +73,7 @@ impl VideoConvert<'_> {
                 |FileWithSubtitles { file, subtitles }| match usable_cached_info(&scan_cache, &file) {
                     Some(_) if abort_flag.load(Ordering::SeqCst) => Either::Left(None),
                     Some(cached_info) => Either::Left(Some(
-                        ClassificationRequest::new(&filter, cached_info, movie_mode, subtitles).classify(file),
+                        ClassificationRequest::new(&filter, &cached_info, movie_mode, subtitles).classify(file),
                     )),
                     None => Either::Right(FileWithSubtitles { file, subtitles }),
                 },
@@ -102,11 +104,21 @@ impl VideoConvert<'_> {
 
         // Phase 3: persist completed ffprobe results even if Ctrl+C interrupted remaining probes.
         if !self.options.dry_run {
-            let cache_entries: Vec<(&Path, &VideoInfo)> = probe_results
+            let probed_files: Vec<(&Path, SharedVideoInfo, FileFingerprint)> = probe_results
                 .iter()
-                .filter_map(|entry| entry.info.as_ref().map(|info| (entry.path.as_path(), info)))
+                .filter_map(|entry| {
+                    Some((
+                        entry.path.as_path(),
+                        entry.info.as_ref()?.to_shared(),
+                        entry.fingerprint?,
+                    ))
+                })
                 .collect();
-            if let Err(error) = database.batch_upsert_scanned_files(&cache_entries) {
+            let cache_entries: Vec<(&Path, &SharedVideoInfo, FileFingerprint)> = probed_files
+                .iter()
+                .map(|(path, info, fingerprint)| (*path, info, *fingerprint))
+                .collect();
+            if let Err(error) = database.scan_cache_mut().batch_upsert_with_fingerprints(&cache_entries) {
                 self.observer.scan_cache_write_failed(&error);
             }
         }
@@ -128,7 +140,7 @@ impl VideoConvert<'_> {
     fn collect_analysis_results(
         &self,
         results: Vec<AnalysisResult>,
-        database: &Database,
+        database: &mut Database,
         abort_flag: &AtomicBool,
         lock_store: Option<&ActiveLockStore>,
         total_files: usize,
@@ -194,7 +206,7 @@ impl VideoConvert<'_> {
                         if outcome.removes_source() {
                             analysis_stats.duplicates_deleted += 1;
                             if !self.options.dry_run {
-                                let _ = database.remove_cached_path(&file.path);
+                                let _ = database.scan_cache_mut().remove_cached_path(&file.path);
                             }
                         } else {
                             analysis_stats.duplicate_delete_failed += 1;
@@ -230,39 +242,36 @@ impl VideoConvert<'_> {
     }
 }
 
-/// Return the cached scan entry of `file` when it is complete and still matches the file on disk.
-fn usable_cached_info<'cache>(
-    scan_cache: &'cache HashMap<String, (VideoInfo, i64)>,
-    file: &VideoFile,
-) -> Option<&'cache VideoInfo> {
-    let (cached_info, cached_mtime) = scan_cache.get(file.path.to_str()?)?;
-    is_usable_scan_cache_entry(cached_info, *cached_mtime, file).then_some(cached_info)
-}
-
-/// Return whether a cached scan entry is complete and still matches `file`'s size and modification time.
-fn is_usable_scan_cache_entry(cached_info: &VideoInfo, cached_mtime: i64, file: &VideoFile) -> bool {
-    cached_info.size_bytes == file.size_bytes
-        && cached_info.has_complete_metadata()
-        && cached_mtime != 0
-        && cached_mtime == file_modified_time_ns(&file.path)
+/// Return the cached video info of `file` when it is complete and still matches the file on disk.
+///
+/// An entry written by another tool can lack a value such as the duration,
+/// which the probe of `vconvert` would reject and which disables the output duration check.
+fn usable_cached_info(scan_cache: &HashMap<String, CachedVideoInfo>, file: &VideoFile) -> Option<VideoInfo> {
+    let cached_info = scan_cache.get(file.path.to_str()?)?;
+    let is_usable = cached_info.has_complete_video_metadata()
+        && fingerprint_file(&file.path).is_ok_and(|fingerprint| cached_info.is_current(&fingerprint));
+    is_usable.then(|| cached_info.into())
 }
 
 #[cfg(test)]
 mod test_scan_cache_entry {
     use super::*;
 
-    /// A complete cached entry for the given file.
-    fn complete_info(size_bytes: u64) -> VideoInfo {
-        VideoInfo {
+    /// A complete cached entry for a file with the given fingerprint.
+    fn complete_info(fingerprint: FileFingerprint) -> CachedVideoInfo {
+        CachedVideoInfo {
             codec: "h264".to_string(),
             bitrate_kbps: 8_000,
-            size_bytes,
+            size_bytes: fingerprint.size_bytes,
             duration: 60.0,
             width: 1920,
             height: 1080,
+            coded_width: 1920,
+            coded_height: 1080,
+            rotation: 0,
             frames_per_second: 24.0,
             bit_depth: 8,
-            warning: None,
+            modified_time_ns: fingerprint.modified_time_ns,
         }
     }
 
@@ -272,27 +281,27 @@ mod test_scan_cache_entry {
         let path = directory.path().join("clip.mkv");
         std::fs::write(&path, b"video").unwrap();
         let file = VideoFile::new_with_metadata(&path);
-        let mtime = file_modified_time_ns(&path);
-        assert!(is_usable_scan_cache_entry(
-            &complete_info(file.size_bytes),
-            mtime,
-            &file
-        ));
+        let fingerprint = fingerprint_file(&path).unwrap();
+        let is_used = |info: CachedVideoInfo| {
+            let scan_cache = HashMap::from([(path.to_str().unwrap().to_string(), info)]);
+            usable_cached_info(&scan_cache, &file).is_some()
+        };
+        assert!(is_used(complete_info(fingerprint)));
 
-        let incomplete: [fn(&mut VideoInfo); 5] = [
+        let unusable: [fn(&mut CachedVideoInfo); 8] = [
             |info| info.duration = 0.0,
             |info| info.bitrate_kbps = 0,
             |info| info.codec.clear(),
             |info| info.width = 0,
             |info| info.height = 0,
+            |info| info.size_bytes += 1,
+            |info| info.modified_time_ns += 1,
+            |info| info.modified_time_ns = 0,
         ];
-        for (number, make_incomplete) in incomplete.iter().enumerate() {
-            let mut info = complete_info(file.size_bytes);
-            make_incomplete(&mut info);
-            assert!(
-                !is_usable_scan_cache_entry(&info, mtime, &file),
-                "incomplete entry {number} was used"
-            );
+        for (number, make_unusable) in unusable.iter().enumerate() {
+            let mut info = complete_info(fingerprint);
+            make_unusable(&mut info);
+            assert!(!is_used(info), "entry {number} was used");
         }
     }
 }
@@ -344,7 +353,7 @@ mod test_analyze_cached_files {
                     size_bytes: file.size_bytes,
                     ..video_info("h264")
                 };
-                database.batch_upsert_scanned_files(&[(path.as_path(), &info)]).unwrap();
+                database.upsert_scanned_file(&path, &info).unwrap();
                 file
             })
             .collect()
@@ -455,7 +464,7 @@ mod test_duplicate_deletion_locks {
             ..video_info("h264")
         };
         database
-            .batch_upsert_scanned_files(&[(source.as_path(), &source_info)])
+            .upsert_scanned_file(&source, &source_info)
             .expect("seed scan cache");
 
         let other_tool = ActiveLockStore::open_at(db_path, "vres").expect("open lock store");
@@ -487,7 +496,7 @@ mod test_duplicate_deletion_locks {
         let db_path = tree.join("cli-tools.redb");
         let source = tree.file_with("Movie.mkv", b"source video bytes");
         let output = tree.file_with("Movie.x265.mp4", b"hevc output bytes");
-        let database = Database::open_at(&db_path).expect("open db");
+        let mut database = Database::open_at(&db_path).expect("open db");
         let failing_store = ActiveLockStore::open_at(db_path, "vconvert")
             .expect("open lock store")
             .with_injected_acquire_failure("simulated redb write failure");
@@ -511,7 +520,7 @@ mod test_duplicate_deletion_locks {
 
         let (_analysis, run_stats) = converter.collect_analysis_results(
             results,
-            &database,
+            &mut database,
             &AtomicBool::new(false),
             Some(&failing_store),
             1,

@@ -1,9 +1,7 @@
 //! `redb` database operations for video convert.
 //!
 //! Stores pending files that need conversion, remuxing, or subtitle processing in `cli-tools.redb`.
-//! The scanned file cache lives in the `scanned_files` submodule.
-
-mod scanned_files;
+//! The scanned file cache in the same file is the `ScanCache` that all media tools share.
 
 use std::cmp::Reverse;
 #[cfg(test)]
@@ -19,8 +17,8 @@ pub use cli_tools_media::scan_cache::PendingAction;
 #[cfg(test)]
 use cli_tools_media::scan_cache::{PENDING_COMPONENT, PENDING_SCHEMA_VERSION};
 use cli_tools_media::scan_cache::{
-    PENDING_FILES_TABLE, PENDING_META_TABLE, StoredPendingFile, allocate_next_id, decode_pending, encode_pending,
-    ensure_pending_files_schema, ensure_schema as ensure_media_cache_schema, mount_root_is_available,
+    PENDING_FILES_TABLE, PENDING_META_TABLE, ScanCache, StoredPendingFile, allocate_next_id, decode_pending,
+    encode_pending, mount_root_is_available,
 };
 use rayon::prelude::*;
 use redb::{Database as RedbDatabase, ReadableTable};
@@ -31,10 +29,8 @@ use crate::types::VideoInfo;
 
 /// Database wrapper for pending file and shared scan cache operations on `cli-tools.redb`.
 pub struct Database {
-    /// Open database, read-only when it is only shown.
-    database: DatabaseHandle,
-    /// Path of the database file, or `None` for an in-memory database.
-    db_path: Option<PathBuf>,
+    /// Shared scan cache, which holds the open database that also has the pending files.
+    scan_cache: ScanCache,
 }
 
 /// A pending file entry from the database.
@@ -183,13 +179,9 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open_at(path: &Path) -> Result<Self> {
-        let database = store::open_at(path)?;
-        let instance = Self {
-            database: database.into(),
-            db_path: Some(path.to_path_buf()),
-        };
-        instance.initialize()?;
-        Ok(instance)
+        Ok(Self {
+            scan_cache: ScanCache::open_at(path)?,
+        })
     }
 
     /// Open an empty in-memory database, for tests and for runs that keep no state.
@@ -197,13 +189,9 @@ impl Database {
     /// # Errors
     /// Returns an error if the database cannot be created.
     pub fn open_in_memory() -> Result<Self> {
-        let database = store::open_in_memory()?;
-        let instance = Self {
-            database: database.into(),
-            db_path: None,
-        };
-        instance.initialize()?;
-        Ok(instance)
+        Ok(Self {
+            scan_cache: ScanCache::open_in_memory()?,
+        })
     }
 
     /// Open the default unified database in read-only mode, returning `Ok(None)` if it does not exist yet.
@@ -220,19 +208,34 @@ impl Database {
     /// # Errors
     /// Returns an error if an existing database cannot be opened.
     pub fn open_read_only_at(path: &Path) -> Result<Option<Self>> {
-        let Some(database) = store::open_read_only_at(path)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            database: database.into(),
-            db_path: Some(path.to_path_buf()),
-        }))
+        Ok(ScanCache::open_read_only_at(path)?.map(|scan_cache| Self { scan_cache }))
     }
 
     /// Return the on-disk path of this open database, or `None` for an in-memory database.
     #[must_use]
     pub fn db_path(&self) -> Option<&Path> {
-        self.db_path.as_deref()
+        self.scan_cache.db_path()
+    }
+
+    /// Return the scan cache that all media tools share.
+    #[must_use]
+    pub const fn scan_cache(&self) -> &ScanCache {
+        &self.scan_cache
+    }
+
+    /// Return the scan cache that all media tools share, for changing it.
+    #[must_use]
+    pub const fn scan_cache_mut(&mut self) -> &mut ScanCache {
+        &mut self.scan_cache
+    }
+
+    /// Store the probe result of a file in the scan cache, with the current modification time of the file.
+    ///
+    /// # Errors
+    /// Returns an error if the database operation fails.
+    pub fn upsert_scanned_file(&mut self, path: &Path, info: &VideoInfo) -> Result<()> {
+        self.scan_cache.batch_upsert(&[(path, &info.to_shared())])?;
+        Ok(())
     }
 
     /// Insert or update a pending file entry (defaulting `movie_mode` to `false`).
@@ -277,7 +280,7 @@ impl Database {
         };
 
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin pending file write transaction")?;
@@ -348,7 +351,7 @@ impl Database {
 
         let now = unix_now_seconds();
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin pending files batch transaction")?;
@@ -388,7 +391,7 @@ impl Database {
         let now = unix_now_seconds();
         let stale_before = now.saturating_sub(lease_ttl_secs);
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin claim_pending_file transaction")?;
@@ -435,7 +438,7 @@ impl Database {
             return Ok(());
         };
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin release_pending_claim transaction")?;
@@ -470,7 +473,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the update fails.
     pub fn release_all_pending_claims(&mut self, owner_id: &str) -> Result<usize> {
-        release_claims_in_database(self.database.writable()?, owner_id)
+        release_claims_in_database(self.handle().writable()?, owner_id)
     }
 
     /// Get pending files with optional filtering.
@@ -478,7 +481,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_pending_files(&self, filter: &PendingFileFilter) -> Result<Vec<PendingFile>> {
-        let read_txn = self.database.begin_read()?;
+        let read_txn = self.handle().begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -524,7 +527,7 @@ impl Database {
         let Some(path_str) = path.to_str() else {
             return Ok(None);
         };
-        let read_txn = self.database.begin_read()?;
+        let read_txn = self.handle().begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(None);
         };
@@ -546,7 +549,7 @@ impl Database {
             return Ok(false);
         };
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin remove_pending_file transaction")?;
@@ -573,7 +576,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn remove_pending_file_by_id(&self, id: i64) -> Result<bool> {
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin remove_pending_file_by_id transaction")?;
@@ -637,7 +640,7 @@ impl Database {
         }
 
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin remove_stale_pending_files transaction")?;
@@ -679,7 +682,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn clear(&self) -> Result<usize> {
         let write_txn = self
-            .database
+            .handle()
             .writable()?
             .begin_write()
             .context("Failed to begin clear pending_files transaction")?;
@@ -713,7 +716,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn get_stats(&self) -> Result<DatabaseStats> {
         let mut stats = DatabaseStats::default();
-        let read_txn = self.database.begin_read()?;
+        let read_txn = self.handle().begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(stats);
         };
@@ -738,7 +741,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn get_extension_stats(&self) -> Result<Vec<ExtensionStats>> {
-        let read_txn = self.database.begin_read()?;
+        let read_txn = self.handle().begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -774,7 +777,7 @@ impl Database {
     /// Returns an error if the database operation fails.
     #[cfg(test)]
     pub fn get_extensions(&self) -> Result<Vec<String>> {
-        let read_txn = self.database.begin_read()?;
+        let read_txn = self.handle().begin_read()?;
         let Some(table) = store::open_table_if_exists(&read_txn, PENDING_FILES_TABLE)? else {
             return Ok(Vec::new());
         };
@@ -808,11 +811,9 @@ impl Database {
         release_claims_in_database(&database, owner_id)
     }
 
-    /// Initialize shared media cache and `pending_files` schemas via versioned migrations.
-    fn initialize(&self) -> Result<()> {
-        let database = self.database.writable()?;
-        ensure_media_cache_schema(database)?;
-        ensure_pending_files_schema(database)
+    /// Return the open database with the pending files.
+    const fn handle(&self) -> &DatabaseHandle {
+        self.scan_cache.database()
     }
 }
 
@@ -908,14 +909,6 @@ impl std::fmt::Display for ExtensionStats {
             cli_tools_common::format_size(self.total_size)
         )
     }
-}
-
-/// File modification time in signed nanoseconds relative to the Unix epoch, or `0` if unavailable.
-pub(crate) fn file_modified_time_ns(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .map_or(0, system_time_to_unix_nanos)
 }
 
 /// Insert or update a single pending file inside open write tables, preserving its ID and claim if present.
@@ -1151,6 +1144,9 @@ mod test_database {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
 
+    use cli_tools_media::Resolution;
+    use cli_tools_media::scan_cache::CachedFileHash;
+
     use super::*;
 
     fn create_test_video_info() -> VideoInfo {
@@ -1167,6 +1163,26 @@ mod test_database {
         }
     }
 
+    /// Store several probe results in one transaction and return the number written.
+    fn batch_upsert_scanned_files(database: &mut Database, entries: &[(&Path, &VideoInfo)]) -> usize {
+        let shared: Vec<_> = entries.iter().map(|(path, info)| (*path, info.to_shared())).collect();
+        let shared: Vec<_> = shared.iter().map(|(path, info)| (*path, info)).collect();
+        database.scan_cache_mut().batch_upsert(&shared).unwrap()
+    }
+
+    /// The cached probe results of all files by path.
+    fn scanned_files(database: &Database) -> HashMap<String, VideoInfo> {
+        let entries = database.scan_cache().get_all().unwrap();
+        entries.iter().map(|(path, info)| (path.clone(), info.into())).collect()
+    }
+
+    /// The cached probe result of a file when it was stored with the given size.
+    fn find_scanned_file(database: &Database, path: &Path, size_bytes: u64) -> Option<VideoInfo> {
+        scanned_files(database)
+            .remove(path.to_str().unwrap())
+            .filter(|info| info.size_bytes == size_bytes)
+    }
+
     #[test]
     fn test_open_in_memory() {
         let database = Database::open_in_memory();
@@ -1175,9 +1191,11 @@ mod test_database {
 
     #[test]
     fn initialize_preserves_shared_scan_cache_rows_written_by_dupefind() {
-        let database = Database::open_in_memory().expect("open initial");
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("cli-tools.redb");
+        let database = Database::open_at(&db_path).expect("open initial");
         {
-            let write_txn = database.database.writable().unwrap().begin_write().unwrap();
+            let write_txn = database.handle().writable().unwrap().begin_write().unwrap();
             {
                 let mut table = write_txn
                     .open_table(cli_tools_media::scan_cache::SCANNED_FILES_TABLE)
@@ -1206,8 +1224,10 @@ mod test_database {
             write_txn.commit().unwrap();
         }
 
-        database.initialize().expect("reinitialize");
-        let entries = database.get_all_scanned_files().expect("read scanned");
+        drop(database);
+
+        let database = Database::open_at(&db_path).expect("reopen");
+        let entries = scanned_files(&database);
         assert!(
             entries.contains_key("/videos/dupefind_entry.mkv"),
             "vconvert startup must not delete rows written by dupefind"
@@ -1251,9 +1271,7 @@ mod test_database {
             .expect("batch pending");
         assert_eq!(pending_written, 0);
 
-        let scanned_written = database
-            .batch_upsert_scanned_files(&[(bad_path, &info)])
-            .expect("batch scanned");
+        let scanned_written = batch_upsert_scanned_files(&mut database, &[(bad_path, &info)]);
         assert_eq!(scanned_written, 0);
     }
 
@@ -2176,7 +2194,7 @@ mod test_database {
 
     #[test]
     fn test_upsert_and_find_scanned_file() {
-        let database = Database::open_in_memory().expect("Failed to open in-memory database");
+        let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
         let info = create_test_video_info();
         let path = PathBuf::from("/videos/test.mkv");
 
@@ -2184,9 +2202,7 @@ mod test_database {
             .upsert_scanned_file(&path, &info)
             .expect("Failed to upsert scanned file");
 
-        let found = database
-            .find_scanned_file(&path, info.size_bytes)
-            .expect("Failed to query scanned file");
+        let found = find_scanned_file(&database, &path, info.size_bytes);
 
         let found = found.expect("Expected a cached result");
         assert_eq!(found.codec, info.codec);
@@ -2200,19 +2216,49 @@ mod test_database {
     }
 
     #[test]
+    fn upsert_keeps_the_coded_size_and_rotation_that_another_tool_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("portrait.mp4");
+        std::fs::write(&path, b"phone video").unwrap();
+        let db_path = directory.path().join("cli-tools.redb");
+        let info = VideoInfo {
+            width: 1080,
+            height: 1920,
+            size_bytes: 11,
+            ..create_test_video_info()
+        };
+        let mut shared_cache = ScanCache::open_at(&db_path).unwrap();
+        let richer = cli_tools_media::video_info::VideoInfo {
+            size_bytes: Some(11),
+            resolution: Some(Resolution::new(1080, 1920)),
+            coded_resolution: Some(Resolution::new(1920, 1080)),
+            rotation: Some(90),
+            ..cli_tools_media::video_info::VideoInfo::default()
+        };
+        shared_cache.batch_upsert(&[(path.as_path(), &richer)]).unwrap();
+
+        let mut database = Database::open_at(&db_path).unwrap();
+        database.upsert_scanned_file(&path, &info).unwrap();
+
+        let entry = shared_cache.get_all().unwrap().remove(path.to_str().unwrap()).unwrap();
+        assert_eq!(entry.codec, info.codec);
+        assert_eq!((entry.width, entry.height), (1080, 1920));
+        assert_eq!((entry.coded_width, entry.coded_height), (1920, 1080));
+        assert_eq!(entry.rotation, 90);
+    }
+
+    #[test]
     fn test_find_scanned_file_returns_none_for_unknown_path() {
         let database = Database::open_in_memory().expect("Failed to open in-memory database");
 
-        let result = database
-            .find_scanned_file(&PathBuf::from("/videos/unknown.mkv"), 1_000_000)
-            .expect("Failed to query scanned file");
+        let result = find_scanned_file(&database, &PathBuf::from("/videos/unknown.mkv"), 1_000_000);
 
         assert!(result.is_none());
     }
 
     #[test]
     fn test_find_scanned_file_returns_none_when_size_differs() {
-        let database = Database::open_in_memory().expect("Failed to open in-memory database");
+        let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
         let info = create_test_video_info();
         let path = PathBuf::from("/videos/test.mkv");
 
@@ -2221,16 +2267,14 @@ mod test_database {
             .expect("Failed to upsert scanned file");
 
         // Query with a different size. Should not match.
-        let result = database
-            .find_scanned_file(&path, info.size_bytes + 1)
-            .expect("Failed to query scanned file");
+        let result = find_scanned_file(&database, &path, info.size_bytes + 1);
 
         assert!(result.is_none());
     }
 
     #[test]
     fn test_upsert_scanned_file_updates_existing_entry() {
-        let database = Database::open_in_memory().expect("Failed to open in-memory database");
+        let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
         let path = PathBuf::from("/videos/test.mkv");
 
         let original = create_test_video_info();
@@ -2254,25 +2298,21 @@ mod test_database {
             .upsert_scanned_file(&path, &updated)
             .expect("Failed to upsert updated scanned file");
 
-        let found = database
-            .find_scanned_file(&path, updated.size_bytes)
-            .expect("Failed to query scanned file")
-            .expect("Expected a cached result after update");
+        let found =
+            find_scanned_file(&database, &path, updated.size_bytes).expect("Expected a cached result after update");
 
         assert_eq!(found.codec, "hevc");
         assert_eq!(found.bitrate_kbps, 4000);
         assert_eq!(found.size_bytes, 500_000_000);
 
         // The original size no longer matches.
-        let stale = database
-            .find_scanned_file(&path, original.size_bytes)
-            .expect("Failed to query scanned file");
+        let stale = find_scanned_file(&database, &path, original.size_bytes);
         assert!(stale.is_none());
     }
 
     #[test]
     fn test_get_all_scanned_files_returns_all_entries() {
-        let database = Database::open_in_memory().expect("Failed to open in-memory database");
+        let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
 
         let info_a = create_test_video_info();
         let path_a = PathBuf::from("/videos/a.mkv");
@@ -2296,9 +2336,7 @@ mod test_database {
             .upsert_scanned_file(&path_b, &info_b)
             .expect("Failed to upsert scanned file");
 
-        let all = database
-            .get_all_scanned_files()
-            .expect("Failed to get all scanned files");
+        let all = scanned_files(&database);
 
         assert_eq!(all.len(), 2);
 
@@ -2317,9 +2355,7 @@ mod test_database {
     fn test_get_all_scanned_files_returns_empty_map_when_no_entries() {
         let database = Database::open_in_memory().expect("Failed to open in-memory database");
 
-        let all = database
-            .get_all_scanned_files()
-            .expect("Failed to get all scanned files");
+        let all = scanned_files(&database);
 
         assert!(all.is_empty());
     }
@@ -2346,15 +2382,11 @@ mod test_database {
 
         let entries: Vec<(&Path, &VideoInfo)> = vec![(path_a.as_path(), &info_a), (path_b.as_path(), &info_b)];
 
-        let count = database
-            .batch_upsert_scanned_files(&entries)
-            .expect("Failed to batch upsert scanned files");
+        let count = batch_upsert_scanned_files(&mut database, &entries);
 
         assert_eq!(count, 2);
 
-        let all = database
-            .get_all_scanned_files()
-            .expect("Failed to get all scanned files");
+        let all = scanned_files(&database);
 
         assert_eq!(all.len(), 2);
 
@@ -2371,9 +2403,7 @@ mod test_database {
     fn test_batch_upsert_scanned_files_returns_zero_for_empty_input() {
         let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
 
-        let count = database
-            .batch_upsert_scanned_files(&[])
-            .expect("Failed to batch upsert scanned files");
+        let count = batch_upsert_scanned_files(&mut database, &[]);
 
         assert_eq!(count, 0);
     }
@@ -2403,15 +2433,11 @@ mod test_database {
 
         let entries: Vec<(&Path, &VideoInfo)> = vec![(path.as_path(), &updated)];
 
-        let count = database
-            .batch_upsert_scanned_files(&entries)
-            .expect("Failed to batch upsert");
+        let count = batch_upsert_scanned_files(&mut database, &entries);
 
         assert_eq!(count, 1);
 
-        let found = database
-            .find_scanned_file(&path, updated.size_bytes)
-            .expect("Failed to query scanned file")
+        let found = find_scanned_file(&database, &path, updated.size_bytes)
             .expect("Expected a cached result after batch update");
 
         assert_eq!(found.codec, "hevc");
@@ -2489,13 +2515,13 @@ mod test_database {
     #[test]
     fn test_scanned_file_count_empty() {
         let database = Database::open_in_memory().expect("Failed to open in-memory database");
-        let count = database.scanned_file_count().expect("Failed to get count");
+        let count = database.scan_cache().scanned_file_count().expect("Failed to get count");
         assert_eq!(count, 0);
     }
 
     #[test]
     fn test_scanned_file_count_after_inserts() {
-        let database = Database::open_in_memory().expect("Failed to open in-memory database");
+        let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
         let info = create_test_video_info();
 
         database
@@ -2505,7 +2531,7 @@ mod test_database {
             .upsert_scanned_file(&PathBuf::from("/videos/b.mkv"), &info)
             .expect("Failed to upsert");
 
-        let count = database.scanned_file_count().expect("Failed to get count");
+        let count = database.scan_cache().scanned_file_count().expect("Failed to get count");
         assert_eq!(count, 2);
     }
 
@@ -2523,12 +2549,13 @@ mod test_database {
             .expect("Failed to upsert");
 
         let removed = database
+            .scan_cache_mut()
             .remove_missing_scanned_files()
             .expect("Failed to remove missing");
 
         assert_eq!(removed, 2);
 
-        let count = database.scanned_file_count().expect("Failed to get count");
+        let count = database.scan_cache().scanned_file_count().expect("Failed to get count");
         assert_eq!(count, 0);
     }
 
@@ -2549,13 +2576,50 @@ mod test_database {
             .expect("Failed to upsert missing");
 
         let removed = database
+            .scan_cache_mut()
             .remove_missing_scanned_files()
             .expect("Failed to remove missing");
 
         assert_eq!(removed, 1);
 
-        let count = database.scanned_file_count().expect("Failed to get count");
+        let count = database.scan_cache().scanned_file_count().expect("Failed to get count");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn moving_removing_and_cleaning_hash_entries_work_through_the_scan_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Database::open_at(&directory.path().join("cache.redb")).unwrap();
+        let existing = directory.path().join("keep.mp4");
+        let moved = directory.path().join("moved.mp4");
+        std::fs::write(&existing, "data").unwrap();
+
+        database
+            .upsert_scanned_file(&existing, &create_test_video_info())
+            .unwrap();
+        database.scan_cache_mut().move_cached_path(&existing, &moved).unwrap();
+        assert_eq!(
+            scanned_files(&database).into_keys().collect::<Vec<_>>(),
+            [moved.to_str().unwrap()]
+        );
+        database.scan_cache_mut().remove_cached_path(&moved).unwrap();
+        assert!(scanned_files(&database).is_empty());
+
+        let hash = CachedFileHash {
+            size_bytes: 4,
+            modified_time_ns: 1,
+            blake3_hash: "deadbeef".to_string(),
+        };
+        let first_missing = directory.path().join("gone1.mp4");
+        let second_missing = directory.path().join("gone2.mp4");
+        let scan_cache = database.scan_cache_mut();
+        assert_eq!(scan_cache.file_hash_count().unwrap(), 0);
+        scan_cache
+            .batch_upsert_hashes(&[(&existing, &hash), (&first_missing, &hash), (&second_missing, &hash)])
+            .unwrap();
+        assert_eq!(scan_cache.file_hash_count().unwrap(), 3);
+        assert_eq!(scan_cache.remove_missing_file_hashes().unwrap(), 2);
+        assert_eq!(scan_cache.file_hash_count().unwrap(), 1);
     }
 
     #[test]
@@ -2563,6 +2627,7 @@ mod test_database {
         let mut database = Database::open_in_memory().expect("Failed to open in-memory database");
 
         let removed = database
+            .scan_cache_mut()
             .remove_missing_scanned_files()
             .expect("Failed to remove missing");
 
@@ -2669,10 +2734,12 @@ mod test_schema_updates {
 
     #[test]
     fn initialize_is_idempotent_and_records_schema_version() {
-        let database = Database::open_in_memory().expect("Failed to open in-memory database");
-        database.initialize().expect("reinitialize should succeed");
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("cli-tools.redb");
+        drop(Database::open_at(&db_path).unwrap());
+        let database = Database::open_at(&db_path).expect("opening again should succeed");
         assert_eq!(
-            store::current_component_version(database.database.writable().unwrap(), PENDING_COMPONENT).unwrap(),
+            store::current_component_version(database.handle().writable().unwrap(), PENDING_COMPONENT).unwrap(),
             PENDING_SCHEMA_VERSION
         );
     }
@@ -3066,6 +3133,7 @@ mod test_unified_db_and_leasing {
 #[cfg(test)]
 mod test_batch_pending_disk_metadata {
     use cli_tools_common::test_support::TempTree;
+    use cli_tools_media::file_hash::fingerprint_file;
 
     use super::*;
 
@@ -3099,7 +3167,12 @@ mod test_batch_pending_disk_metadata {
             let row = database.get_pending_file(path).unwrap().unwrap();
             let expected_size = std::fs::metadata(path).ok().map(|metadata| metadata.len());
             assert_eq!(row.disk_size_bytes, expected_size, "{}", path.display());
-            assert_eq!(row.modified_time_ns, file_modified_time_ns(path), "{}", path.display());
+            assert_eq!(
+                row.modified_time_ns,
+                fingerprint_file(path).map_or(0, |fingerprint| fingerprint.modified_time_ns),
+                "{}",
+                path.display()
+            );
             assert_eq!(row.extension, "mkv");
             assert!(!row.is_changed_on_disk(), "{}", path.display());
         }

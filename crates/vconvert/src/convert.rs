@@ -424,10 +424,9 @@ impl<'a> VideoConvert<'a> {
                     if let Err(error) = database.remove_pending_file(&file.file.path) {
                         self.observer.database_removal_failed(&file.file.path, &error);
                     }
-                    let _ = database.remove_cached_path(&file.file.path);
-                    if file.file.path != file.output_path {
-                        let _ = database.remove_cached_path(&file.output_path);
-                    }
+                    let _ = database
+                        .scan_cache_mut()
+                        .remove_cached_paths(&[file.file.path.clone(), file.output_path.clone()]);
                     if let Some(ref output_info) = output_info {
                         let _ = database.upsert_scanned_file(&file.output_path, output_info);
                     }
@@ -755,9 +754,7 @@ mod test_process_files_with_db_cleanup {
         let output = directory.path().join("duplicate.x265.mp4");
         for (path, codec) in [(&unlabeled, "hevc"), (&source, "h264"), (&output, "hevc")] {
             std::fs::write(path, vec![0_u8; 1_024]).unwrap();
-            database
-                .batch_upsert_scanned_files(&[(path.as_path(), &video_info(codec))])
-                .unwrap();
+            database.upsert_scanned_file(path, &video_info(codec)).unwrap();
         }
         let options = ConvertOptions {
             paths: vec![unlabeled.clone(), source.clone()],
@@ -794,9 +791,7 @@ mod test_process_files_with_db_cleanup {
         let paths = [directory.path().join("first.mp4"), directory.path().join("second.mp4")];
         for path in &paths {
             std::fs::write(path, vec![0_u8; 1_024]).unwrap();
-            database
-                .batch_upsert_scanned_files(&[(path.as_path(), &video_info("hevc"))])
-                .unwrap();
+            database.upsert_scanned_file(path, &video_info("hevc")).unwrap();
         }
         let abort = AtomicBool::new(false);
         let observer = AbortOnSecondRename(&abort);

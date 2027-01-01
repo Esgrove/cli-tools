@@ -73,8 +73,9 @@ impl VideoConvert<'_> {
                 match self.rename_over_existing_target(&file.file.path, &file.output_path) {
                     Ok(()) => {
                         renamed_count += 1;
-                        let _ = database.remove_cached_path(&file.output_path);
-                        let _ = database.move_cached_path(&file.file.path, &file.output_path);
+                        let _ = database
+                            .scan_cache_mut()
+                            .move_cached_path(&file.file.path, &file.output_path);
                     }
                     Err(error) => {
                         failed_count += 1;
@@ -89,7 +90,9 @@ impl VideoConvert<'_> {
                 Ok(_) => {
                     renamed_count += 1;
                     self.observer.file_renamed(&file.file.path, &file.output_path);
-                    let _ = database.move_cached_path(&file.file.path, &file.output_path);
+                    let _ = database
+                        .scan_cache_mut()
+                        .move_cached_path(&file.file.path, &file.output_path);
                 }
                 Err(error) => {
                     failed_count += 1;
@@ -320,7 +323,7 @@ mod test_rename_overwrite_disposal {
         std::fs::write(&source, b"new-hevc").unwrap();
         std::fs::write(&existing_target, b"old-target").unwrap();
         database
-            .batch_upsert_scanned_files(&[(existing_target.as_path(), &video_info("hevc"))])
+            .upsert_scanned_file(&existing_target, &video_info("hevc"))
             .unwrap();
 
         let recorder = DisposalRecorder::default();
@@ -393,7 +396,7 @@ mod test_rename_overwrite_disposal {
         let existing_target = directory.path().join("Movie.x265.mp4");
         std::fs::write(&existing_target, b"old-target").unwrap();
         database
-            .batch_upsert_scanned_files(&[(existing_target.as_path(), &video_info("hevc"))])
+            .upsert_scanned_file(&existing_target, &video_info("hevc"))
             .unwrap();
 
         let recorder = DisposalRecorder::default();
@@ -420,7 +423,8 @@ mod test_rename_overwrite_disposal {
         );
         assert!(
             database
-                .get_all_scanned_files()
+                .scan_cache()
+                .get_all()
                 .unwrap()
                 .contains_key(existing_target.to_string_lossy().as_ref()),
             "existing target cache entry should survive failed rename"

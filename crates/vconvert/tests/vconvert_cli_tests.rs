@@ -282,6 +282,49 @@ fn a_valid_remux_replaces_the_original() {
     assert_eq!(file_names(&sandbox.videos()), vec!["show.x265.mp4"]);
 }
 
+#[test]
+fn deleting_a_duplicate_clears_its_pending_row() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    let source = sandbox.videos().join("show.mkv");
+    fs::write(&source, "h264 video data").unwrap();
+    let pending_count = || {
+        cli_tools_vconvert::Database::open_at(&sandbox.root.path().join("home/cli-tools.redb"))
+            .unwrap()
+            .get_stats()
+            .unwrap()
+            .total_files
+    };
+    sandbox.run(&["--skip-convert"]);
+    assert_eq!(pending_count(), 1);
+
+    fs::write(sandbox.videos().join("show.x265.mp4"), "hevc video data").unwrap();
+    let output = sandbox.run(&["--delete-duplicates", "--delete"]);
+
+    assert!(!source.exists(), "{output:?}");
+    assert_eq!(pending_count(), 0);
+}
+
+#[test]
+fn a_file_changed_after_the_probe_is_probed_again() {
+    let sandbox = Sandbox::new(FAKE_FFMPEG);
+    let probe_log = sandbox.root.path().join("home/probes.log");
+    // The change keeps the size, so only the modification time shows it.
+    let probe = format!(
+        "{FAKE_FFPROBE}echo probe >> '{}'\n/usr/bin/touch -t 200102030405.06 \"$last\"\n",
+        probe_log.to_string_lossy().replace('\\', "/")
+    );
+    sandbox.write_script("ffprobe", &probe);
+    fs::write(sandbox.videos().join("show.mkv"), "h264 video data").unwrap();
+    let probe_count = || fs::read_to_string(&probe_log).unwrap().lines().count();
+
+    sandbox.run(&["--skip-convert"]);
+    assert_eq!(probe_count(), 1);
+    sandbox.run(&["--skip-convert"]);
+    assert_eq!(probe_count(), 2, "the result of the changed file must not be reused");
+    sandbox.run(&["--skip-convert"]);
+    assert_eq!(probe_count(), 2, "the result of the unchanged file must be reused");
+}
+
 /// Permission bits of a file.
 #[cfg(unix)]
 fn file_mode(path: &Path) -> u32 {
@@ -949,7 +992,7 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
 
     // 2. Seeded database: pending row and stale scan cache entry must survive preview calls,
     // while read-only display modes still succeed under --print.
-    let db = cli_tools_vconvert::Database::open_at(&redb_path).unwrap();
+    let mut db = cli_tools_vconvert::Database::open_at(&redb_path).unwrap();
     let missing_file = temp.path().join("missing.mkv");
     fs::write(&missing_file, b"seed").unwrap();
     let sample_info = cli_tools_vconvert::VideoInfo {
@@ -989,7 +1032,11 @@ fn mutating_database_modes_are_rejected_in_preview_without_touching_database() {
 
     let db = cli_tools_vconvert::Database::open_at(&redb_path).unwrap();
     assert_eq!(db.get_stats().unwrap().total_files, 1, "pending row must survive");
-    assert_eq!(db.scanned_file_count().unwrap(), 1, "stale scan cache row must survive");
+    assert_eq!(
+        db.scan_cache().scanned_file_count().unwrap(),
+        1,
+        "stale scan cache row must survive"
+    );
     drop(db);
 
     for readonly_flag in ["--show-db", "--list-extensions"] {

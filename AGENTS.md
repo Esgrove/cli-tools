@@ -522,7 +522,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `convert/file_disposal.rs` - Deleting or trashing replaced files and removing partial outputs
     - `classification.rs` - Deciding whether a file is skipped, renamed, remuxed, muxed, or converted
     - `ffmpeg.rs` - Building and running ffmpeg and ffprobe commands, and validating outputs
-    - `database.rs` - `redb` storage for pending files, with the scan cache in `database/scanned_files.rs`
+    - `database.rs` - `redb` storage for pending files, next to the shared scan cache
     - `bitrate_limit.rs` - Minimum bitrate tiers by resolution and framerate
     - `types.rs` - Video metadata, processable files, skip reasons, and processing results
     - `stats.rs` - Analysis and run statistics

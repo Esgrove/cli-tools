@@ -95,16 +95,17 @@ pub fn clean_scan_cache(database: &mut Database, verbose: bool) -> Result<()> {
         println!("{}", format!("Database: {}", Database::path().display()).bold());
     }
 
-    let total_scanned = database.scanned_file_count()?;
-    let total_hashes = database.file_hash_count()?;
+    let scan_cache = database.scan_cache_mut();
+    let total_scanned = scan_cache.scanned_file_count()?;
+    let total_hashes = scan_cache.file_hash_count()?;
     if total_scanned == 0 && total_hashes == 0 {
         println!("Scan cache is empty");
         return Ok(());
     }
 
     println!("Checking {total_scanned} cached scan entries and {total_hashes} file hashes...");
-    let removed_scanned = database.remove_missing_scanned_files()?;
-    let removed_hashes = database.remove_missing_file_hashes()?;
+    let removed_scanned = scan_cache.remove_missing_scanned_files()?;
+    let removed_hashes = scan_cache.remove_missing_file_hashes()?;
     if removed_scanned > 0 || removed_hashes > 0 {
         let remaining_scanned = total_scanned.saturating_sub(removed_scanned as u64);
         let remaining_hashes = total_hashes.saturating_sub(removed_hashes as u64);
@@ -488,7 +489,13 @@ mod test_database_reporting {
 
         clean_scan_cache(&mut database, true).expect("cleaning should succeed");
 
-        assert_eq!(database.scanned_file_count().expect("count should be available"), 0);
+        assert_eq!(
+            database
+                .scan_cache()
+                .scanned_file_count()
+                .expect("count should be available"),
+            0
+        );
     }
 
     #[test]
@@ -504,12 +511,21 @@ mod test_database_reporting {
             .upsert_scanned_file(&directory.path().join("missing.mp4"), &video_info(1_000_000, 8000))
             .expect("the file should be recorded");
 
-        assert_eq!(database.scanned_file_count().expect("count should be available"), 2);
+        assert_eq!(
+            database
+                .scan_cache()
+                .scanned_file_count()
+                .expect("count should be available"),
+            2
+        );
 
         clean_scan_cache(&mut database, false).expect("cleaning should succeed");
 
         assert_eq!(
-            database.scanned_file_count().expect("count should be available"),
+            database
+                .scan_cache()
+                .scanned_file_count()
+                .expect("count should be available"),
             1,
             "only the missing file should be dropped"
         );
@@ -527,6 +543,12 @@ mod test_database_reporting {
 
         clean_scan_cache(&mut database, false).expect("cleaning should succeed");
 
-        assert_eq!(database.scanned_file_count().expect("count should be available"), 1);
+        assert_eq!(
+            database
+                .scan_cache()
+                .scanned_file_count()
+                .expect("count should be available"),
+            1
+        );
     }
 }

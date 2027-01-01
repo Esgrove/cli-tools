@@ -6,6 +6,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cli_tools_media::Resolution;
+use cli_tools_media::file_hash::FileFingerprint;
+use cli_tools_media::scan_cache::CachedVideoInfo;
+use cli_tools_media::video_info::VideoInfo as SharedVideoInfo;
 use regex::Regex;
 
 use crate::bitrate_limit::MinimumBitrate;
@@ -79,6 +83,9 @@ pub struct VideoInfoCache {
     /// `VideoInfo` from ffprobe to persist in the scan cache.
     /// `None` only when ffprobe itself failed.
     pub info: Option<VideoInfo>,
+    /// Size and modification time from before ffprobe ran,
+    /// so a file that changed during or after the probe does not match its cache entry.
+    pub fingerprint: Option<FileFingerprint>,
 }
 
 /// A video file with its analyzed info, ready for processing.
@@ -210,6 +217,22 @@ pub enum AnalysisResult {
     NeedsSubtitleMux(ProcessableFile),
     /// File should be skipped
     Skip { file: VideoFile, reason: SkipReason },
+}
+
+impl From<&CachedVideoInfo> for VideoInfo {
+    fn from(cached: &CachedVideoInfo) -> Self {
+        Self {
+            codec: cached.codec.clone(),
+            bitrate_kbps: cached.bitrate_kbps,
+            size_bytes: cached.size_bytes,
+            duration: cached.duration,
+            width: cached.width,
+            height: cached.height,
+            frames_per_second: cached.frames_per_second,
+            bit_depth: cached.bit_depth,
+            warning: None,
+        }
+    }
 }
 
 impl VideoInfo {
@@ -376,18 +399,21 @@ impl VideoInfo {
         })
     }
 
-    /// Return whether every field that a fresh ffprobe result must have is present.
+    /// Convert to the [`VideoInfo`](SharedVideoInfo) type that the media tools share.
     ///
-    /// A cache entry written by another tool can lack a duration or a bitrate,
-    /// which the probe of `vconvert` would reject and which disables the output duration check.
-    pub(crate) fn has_complete_metadata(&self) -> bool {
-        !self.codec.is_empty()
-            && self.bitrate_kbps > 0
-            && self.duration > 0.0
-            && self.width > 0
-            && self.height > 0
-            && self.bit_depth >= 8
-            && (1.0..=240.0).contains(&self.frames_per_second)
+    /// Width and height are the displayed size, so the coded size and the rotation are left unknown.
+    pub(crate) fn to_shared(&self) -> SharedVideoInfo {
+        SharedVideoInfo {
+            size_bytes: Some(self.size_bytes),
+            resolution: Some(Resolution::new(self.width, self.height)),
+            coded_resolution: None,
+            rotation: None,
+            duration: Some(self.duration),
+            codec: Some(self.codec.clone()),
+            bitrate_kbps: Some(self.bitrate_kbps),
+            frames_per_second: Some(self.frames_per_second),
+            bit_depth: Some(self.bit_depth),
+        }
     }
 
     /// Determine quality level based on equivalent 16:9 height and bitrate.
