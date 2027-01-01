@@ -426,6 +426,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `retry.rs` - Trying a file again after a transient error
     - `control.rs` - Pausing, draining, and cancelling a running job
     - `pipeline.rs` - Running a whole job on worker threads
+    - `pipeline/directories.rs` - Renaming, creating, and removing the directories of a job
     - `observer.rs` - The `TransferObserver` trait, its events, and the progress counters of a job
     - `drives.rs` - Drive types from the config and detection, and the limits of each type
     - `scheduler.rs` - Deciding which waiting jobs may start
