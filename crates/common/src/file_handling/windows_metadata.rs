@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, SetFileAttributesW, WIN32_FIND_STREAM_DATA,
 };
 
-use crate::utils::null_terminated;
-use crate::with_verbatim_prefix;
+use crate::utils::null_terminated_path;
 
 /// Attributes that describe the file rather than how the file system stores it.
 const COPIED_ATTRIBUTES: u32 =
@@ -140,12 +139,6 @@ fn has_code(error: &io::Error, codes: &[u32]) -> bool {
         .raw_os_error()
         .and_then(|code| u32::try_from(code).ok())
         .is_some_and(|code| codes.contains(&code))
-}
-
-/// The path in its verbatim form, which has no length limit, as a null terminated wide string.
-fn null_terminated_path(path: &Path) -> Vec<u16> {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    null_terminated(with_verbatim_prefix(&absolute).as_os_str().encode_wide())
 }
 
 #[cfg(test)]

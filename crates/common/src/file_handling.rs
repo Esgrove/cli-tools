@@ -14,8 +14,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 #[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -27,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 use crate::into_nfc;
 use crate::paths::trash_or_delete_file;
 #[cfg(windows)]
-use crate::utils::null_terminated;
+use crate::utils::null_terminated_path;
 
 mod copy;
 mod identity;
@@ -71,10 +69,6 @@ pub use staged_file::StagedFile;
 
 /// Extension of the hidden sibling directory that holds a file while it is disposed of.
 pub const DISPOSAL_DIRECTORY_EXTENSION: &str = "dispose-tmp";
-
-/// Length from which Windows needs the verbatim form of a path, with room for a short name in a directory.
-#[cfg(windows)]
-const LONGEST_PLAIN_PATH: usize = 247;
 
 /// Planned destination paths for one batch of renames or moves.
 ///
@@ -507,17 +501,7 @@ fn publish_copy(
 /// Rename `source` to `target`, and fail with `AlreadyExists` when something is there.
 #[cfg(windows)]
 fn rename_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
-    let wide = |path: &Path| -> Vec<u16> {
-        // Longer paths only work in their verbatim form.
-        let is_long = path.as_os_str().len() >= LONGEST_PLAIN_PATH;
-        let path = if is_long {
-            crate::paths::with_verbatim_prefix(path)
-        } else {
-            path.to_path_buf()
-        };
-        null_terminated(path.as_os_str().encode_wide())
-    };
-    let (source, target) = (wide(source), wide(target));
+    let (source, target) = (null_terminated_path(source), null_terminated_path(target));
     // Without flags the call neither replaces a file nor copies to another volume.
     #[expect(unsafe_code, reason = "the standard library always replaces the target")]
     // SAFETY: Both strings end with a zero and live through the call.
@@ -2217,6 +2201,25 @@ mod test_file_reference {
     }
 
     #[test]
+    fn a_file_has_the_same_reference_and_identity_through_a_path_of_every_length() {
+        for length in [246, 247, 248, 259, 260, 261, 300] {
+            let tree = TempTree::new();
+            let file = tree.file_with_path_length("deep", "clip.mkv", length, "contents");
+            let link = tree.join("short.mkv");
+            fs::hard_link(&file, &link).unwrap();
+
+            assert_eq!(file_reference(&file), file_reference(&link), "{length}");
+            assert_eq!(file_reference(&file).is_some(), cfg!(windows), "{length}");
+            assert!(paths_refer_to_same_file(&file, &link), "{length}");
+            assert_eq!(
+                RegularFileIdentity::capture(&file).unwrap(),
+                RegularFileIdentity::capture(&link).unwrap(),
+                "{length}"
+            );
+        }
+    }
+
+    #[test]
     fn missing_path_has_no_reference() {
         let tree = TempTree::new();
         assert_eq!(file_reference(&tree.join("missing.mp4")), None);
@@ -2365,6 +2368,23 @@ mod test_verified_regular_file_disposal {
 
         assert!(disposed.get());
         assert_eq!(tree.snapshot(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn disposes_of_files_at_every_path_length() {
+        // The staging directory repeats the name, so it reaches the length limit of Windows before the file does.
+        let name = "Some.Television.Show.S01E01.The.Long.Episode.Title.1080p.WEB-DL.DDP5.1.H.265-GROUP.mkv";
+        for length in [180, 200, 230, 246, 247, 248, 259, 260, 261, 300] {
+            let tree = TempTree::new();
+            let file = tree.file_with_path_length("show", name, length, "video bytes");
+            let identity = RegularFileIdentity::capture(&file).unwrap();
+
+            dispose_verified_regular_file_with(&file, identity, |staged| fs::remove_file(staged))
+                .unwrap_or_else(|error| panic!("{length}: {error}"));
+
+            assert_eq!(tree.files(), Vec::<String>::new(), "{length}");
+            assert_eq!(tree.dirs().len(), 2, "{length}");
+        }
     }
 
     #[test]

@@ -95,6 +95,21 @@ impl TempTree {
         path
     }
 
+    /// Create a file named `name` whose absolute path has exactly `length` characters, in a directory below `directory`.
+    ///
+    /// Windows needs another form for a path of about 260 characters, which a test reaches with this.
+    pub fn file_with_path_length(&self, directory: &str, name: &str, length: usize, contents: &str) -> PathBuf {
+        let separators = 2;
+        let used = self.join(directory).to_string_lossy().chars().count() + name.chars().count() + separators;
+        let padding = length
+            .checked_sub(used)
+            .filter(|padding| *padding > 0)
+            .expect("the path should be longer than the directory and the name");
+        let path = self.file_with(&format!("{directory}/{}/{name}", "d".repeat(padding)), contents);
+        assert_eq!(path.to_string_lossy().chars().count(), length);
+        path
+    }
+
     /// Create a directory and its parents.
     pub fn dir(&self, relative: &str) -> PathBuf {
         let path = self.join(relative);

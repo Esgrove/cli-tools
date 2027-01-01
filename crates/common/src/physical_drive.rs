@@ -209,6 +209,20 @@ mod test_physical_drive {
         assert_ne!(existing.names, Vec::<String>::new());
     }
 
+    #[test]
+    fn a_long_path_is_on_the_drive_of_its_parents() {
+        for length in [246, 255, 300, 400] {
+            let tree = TempTree::new();
+            let file = tree.file_with_path_length(&["nested"; 20].join("/"), "file.txt", length, "");
+            let directory = file.parent().unwrap();
+            assert_eq!(
+                physical_drive(directory).unwrap(),
+                physical_drive(tree.path()).unwrap(),
+                "{length}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_temporary_directory_is_on_a_detected_local_disk() {

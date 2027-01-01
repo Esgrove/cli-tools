@@ -9,8 +9,6 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -26,7 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::into_nfc;
 #[cfg(windows)]
-use crate::utils::null_terminated;
+use crate::utils::null_terminated_path;
 
 /// Mask of the 48-bit MFT record number in an NTFS file reference, without the 16-bit sequence number.
 #[cfg(any(windows, test))]
@@ -576,7 +574,7 @@ fn with_windows_identity_handle<T>(
     follow_symlinks: bool,
     read: impl FnOnce(std::os::windows::io::RawHandle) -> T,
 ) -> Option<T> {
-    let path_wide = null_terminated(path.as_os_str().encode_wide());
+    let path_wide = null_terminated_path(path);
     let flags = if follow_symlinks {
         FILE_FLAG_BACKUP_SEMANTICS
     } else {

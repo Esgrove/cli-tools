@@ -8,12 +8,10 @@
 use std::ffi::CString;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-use crate::utils::null_terminated;
+use crate::utils::null_terminated_path;
 #[cfg(any(unix, windows))]
 use anyhow::Context;
 use anyhow::Result;
@@ -93,7 +91,7 @@ pub fn is_unc_path(path: &Path) -> bool {
 /// Returns an error if `path` cannot be encoded for the OS or the system call fails.
 #[cfg(windows)]
 pub fn try_available_disk_space(path: &Path) -> Result<u64> {
-    let wide = null_terminated(path.as_os_str().encode_wide());
+    let wide = null_terminated_path(path);
 
     let mut free_bytes_available: u64 = 0;
     // SAFETY: GetDiskFreeSpaceExW reads the null-terminated path
@@ -219,7 +217,7 @@ pub fn available_disk_space(path: &Path) -> Option<u64> {
 #[cfg(windows)]
 pub fn is_read_only_filesystem(path: &Path) -> Result<bool> {
     std::fs::metadata(path).with_context(|| format!("Failed to query filesystem flags for {}", path.display()))?;
-    let wide = null_terminated(path.as_os_str().encode_wide());
+    let wide = null_terminated_path(path);
     let mut volume_root = vec![0_u16; wide.len().max(260)];
 
     // SAFETY: GetVolumePathNameW reads the null-terminated path and writes up to `volume_root.len()` UTF-16 code units.
@@ -587,6 +585,7 @@ mod test_try_available_disk_space {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::test_support::TempTree;
 
     #[test]
     fn probes_existing_directory_and_fails_on_missing_path() {
@@ -598,6 +597,16 @@ mod test_try_available_disk_space {
         assert!(try_available_disk_space(&missing).is_err());
         assert!(available_disk_space(&missing).is_some_and(|space| space > 0));
     }
+
+    #[test]
+    fn probes_a_directory_with_a_long_path() {
+        for length in [246, 255, 300, 400] {
+            let tree = TempTree::new();
+            let file = tree.file_with_path_length(&["nested"; 20].join("/"), "file.txt", length, "");
+            let directory = file.parent().unwrap();
+            assert!(try_available_disk_space(directory).unwrap() > 0, "{length}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -605,6 +614,7 @@ mod test_is_read_only_filesystem {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::test_support::TempTree;
 
     #[test]
     fn temp_directory_is_writable_and_missing_path_fails() {
@@ -613,6 +623,15 @@ mod test_is_read_only_filesystem {
 
         let missing = temp.path().join("does-not-exist");
         assert!(is_read_only_filesystem(&missing).is_err());
+    }
+
+    #[test]
+    fn a_directory_with_a_long_path_is_writable() {
+        for length in [246, 255, 300, 400] {
+            let tree = TempTree::new();
+            let file = tree.file_with_path_length(&["nested"; 20].join("/"), "file.txt", length, "");
+            assert!(!is_read_only_filesystem(file.parent().unwrap()).unwrap(), "{length}");
+        }
     }
 }
 

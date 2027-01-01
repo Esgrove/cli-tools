@@ -967,6 +967,22 @@ mod test_transfer_file {
     }
 
     #[test]
+    fn a_move_across_volumes_removes_a_source_with_a_long_path() {
+        let name = "Some.Television.Show.S01E01.The.Long.Episode.Title.1080p.WEB-DL.DDP5.1.H.265-GROUP.mkv";
+        for length in [180, 246, 260, 300] {
+            let tree = TempTree::new();
+            let source = tree.file_with_path_length("from", name, length, "contents");
+            let relative = source.strip_prefix(tree.path()).unwrap().to_str().unwrap();
+            let file = planned(&tree, relative, &format!("to/{name}"));
+
+            let done = run(&file, Operation::Move, &FaultyBackend::new(Fault::None));
+
+            assert_eq!(done.result.outcome, FileOutcome::Copied { verified: true }, "{length}");
+            assert_eq!(tree.files(), [format!("to/{name}")], "{length}");
+        }
+    }
+
+    #[test]
     fn a_move_on_one_volume_is_a_rename() {
         let tree = TempTree::new();
         tree.file_with("from/clip.mkv", "contents");

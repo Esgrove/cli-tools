@@ -13,6 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,6 +24,8 @@ use regex::Regex;
 use walkdir::WalkDir;
 
 use crate::path_to_filename_string;
+#[cfg(windows)]
+use crate::with_verbatim_prefix;
 
 /// Longest file name in UTF-8 bytes that APFS and ext4 accept, which also fits the 255 UTF-16 units of NTFS.
 const MAXIMUM_FILE_NAME_BYTES: usize = 255;
@@ -34,6 +38,12 @@ const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+/// Length in UTF-16 code units from which a path only works everywhere in its verbatim form.
+///
+/// Creating a directory has the lowest limit, 260 units less the 12 of a short file name and the terminating null.
+#[cfg(windows)]
+const VERBATIM_PATH_LENGTH: usize = 247;
 
 /// Case-insensitive include and exclude matcher supporting both globs and substring patterns.
 ///
@@ -403,6 +413,23 @@ pub fn collect_entries(root: &Path, options: &WalkOptions, mut on_error: impl Fn
 #[cfg(windows)]
 pub(crate) fn null_terminated(text: impl Iterator<Item = u16>) -> Vec<u16> {
     text.chain(std::iter::once(0)).collect()
+}
+
+/// The path with a terminating null, in the form that the Win32 API opens at any length.
+///
+/// A long path gets its verbatim form at the same length as in the standard library,
+/// so a path names the same entry here and in [`std::fs`].
+/// A shorter path stays as it is, and Windows trims trailing spaces and dots from its names as usual.
+#[cfg(windows)]
+pub(crate) fn null_terminated_path(path: &Path) -> Vec<u16> {
+    let is_long = |path: &Path| path.as_os_str().encode_wide().count() >= VERBATIM_PATH_LENGTH;
+    if !path.is_absolute() || is_long(path) {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if is_long(&absolute) {
+            return null_terminated(with_verbatim_prefix(&absolute).as_os_str().encode_wide());
+        }
+    }
+    null_terminated(path.as_os_str().encode_wide())
 }
 
 /// Resolve an executable path, checking Windows `PATHEXT` extensions.
@@ -924,6 +951,60 @@ mod test_glob_to_regex {
         assert!(regex.is_match("notes.md"));
         assert!(regex.is_match("readme.txt"));
         assert!(!regex.is_match("image.png"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_null_terminated_path {
+    use super::*;
+
+    /// The path as the helper passes it on, without the terminating null.
+    fn passed_on(path: &str) -> String {
+        let wide = null_terminated_path(Path::new(path));
+        let (end, text) = wide.split_last().unwrap();
+        assert_eq!(*end, 0);
+        String::from_utf16(text).unwrap()
+    }
+
+    #[test]
+    fn only_long_paths_get_the_verbatim_form() {
+        let of_length = |root: &str, length: usize| format!("{root}{}", "d".repeat(length - root.len()));
+        for root in [r"C:\Media\", r"\\server\share\", r"\\?\C:\Media\"] {
+            let short = of_length(root, 246);
+            assert_eq!(passed_on(&short), short);
+        }
+        for length in [247, 260, 400] {
+            let local = of_length(r"C:\Media\", length);
+            assert_eq!(passed_on(&local), format!(r"\\?\{local}"));
+            let share = of_length(r"\\server\share\", length);
+            assert_eq!(
+                passed_on(&share),
+                format!(r"\\?\UNC\{}", share.trim_start_matches('\\'))
+            );
+            let verbatim = of_length(r"\\?\C:\Media\", length);
+            assert_eq!(passed_on(&verbatim), verbatim);
+        }
+    }
+
+    #[test]
+    fn the_length_counts_utf16_units_and_the_resolved_path() {
+        // 200 letters that take 400 bytes stay a short path.
+        let accented = format!(r"C:\{}", "ä".repeat(200));
+        assert_eq!(passed_on(&accented), accented);
+        assert_eq!(passed_on(r"Media\clip.mkv"), r"Media\clip.mkv");
+        let relative = "d".repeat(250);
+        let current = env::current_dir().unwrap();
+        assert_eq!(passed_on(&relative), format!(r"\\?\{}\{relative}", current.display()));
+        let detour = format!(r"C:\Media\{}\..\clip.mkv", "d".repeat(240));
+        assert_eq!(passed_on(&detour), detour);
+    }
+
+    #[test]
+    fn names_end_like_in_the_standard_library() {
+        assert_eq!(passed_on(r"C:\Media\Show."), r"C:\Media\Show.");
+        let long = format!(r"C:\{}", "d".repeat(260));
+        assert_eq!(passed_on(&format!("{long}.")), format!(r"\\?\{long}"));
     }
 }
 
