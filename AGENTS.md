@@ -341,7 +341,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `resolution.rs` - Video resolution parsing and labelling
     - `video_info.rs` - Video metadata from ffprobe
     - `file_hash.rs` - File hashing
-    - `scan_cache.rs` - `redb` cache for directory scan results, behind the `scan-cache` feature
+    - `scan_cache.rs` - `redb` cache for directory scan results, behind the `scan-cache` feature,
+      with the lookup and parallel probe of uncached files in `scan_cache/probe.rs`
 - `crates/serato/` → `cli-tools-serato` - Parsers for the Serato DJ tags stored as `GEOB` frames in audio files,
   covering the analysis version, autotags, beatgrid, markers, and the waveform overview with its palette colours.
   It prints nothing and works on raw frame bytes, so any tag library can feed it.

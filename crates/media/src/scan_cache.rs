@@ -6,6 +6,7 @@
 //! as long as their file size and modification timestamp remain unchanged.
 
 pub mod pending_files;
+pub mod probe;
 mod reconcile;
 
 use std::collections::HashMap;

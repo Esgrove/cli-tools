@@ -29,6 +29,7 @@ walkdir = { workspace = true }
 scan-cache = ["dep:cli-tools-db", "dep:postcard", "dep:rayon", "dep:redb", "dep:serde"]
 
 [dev-dependencies]
+cli-tools-common = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
