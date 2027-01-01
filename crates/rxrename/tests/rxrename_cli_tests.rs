@@ -6,9 +6,9 @@
 //! and an empty `CLI_TOOLS_CONFIG` disables the user config.
 //! The filefind index variables point inside the tree too, so no run touches the user's index.
 
-use std::process::{Command, Output};
+use std::process::Output;
 
-use cli_tools_common::test_support::TempTree;
+use cli_tools_common::test_support::{TempTree, isolated_command, stdout};
 use filefind_common::test_support::IndexFixture;
 
 /// Expected tree after one real run over `downloads`.
@@ -28,22 +28,12 @@ const RENAMED: [&str; 11] = [
 
 /// Run the binary with the given arguments and an isolated home directory.
 fn run_rxrename(tree: &TempTree, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rxrename"))
+    isolated_command(env!("CARGO_BIN_EXE_rxrename"), &tree.join("home"))
         .args(args)
         .current_dir(tree.path())
         .env("HOME", tree.path())
-        // Skip the user config, since Windows resolves the home directory without HOME.
-        .env("CLI_TOOLS_CONFIG", "")
-        .env("NO_COLOR", "1")
-        .env("FILEFIND_DB", tree.join("home/filefind.db"))
-        .env("FILEFIND_CONFIG", tree.join("home/filefind.toml"))
         .output()
         .expect("rxrename should start")
-}
-
-/// Standard output as text.
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Download folder with duplicates at several depths, some of which replace an older copy.
@@ -183,7 +173,7 @@ fn renames_move_the_entries_of_an_existing_filefind_index() {
     let old_copy = tree.file_with("downloads/top.mp4", "old top");
     let song = tree.file_with("downloads/song_1.mp3", "new song");
     let index = IndexFixture::create(
-        &tree.join("home/filefind.db"),
+        &tree.join("home/filefind.redb"),
         &tree.join("downloads"),
         &[new_copy, old_copy, song],
     );
