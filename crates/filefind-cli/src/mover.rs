@@ -644,6 +644,7 @@ fn ensure_enough_space(required_bytes: u64, available_bytes: u64) -> Result<()> 
 /// Execute the file moves with progress reporting and abort handling.
 ///
 /// Updates the database after each successful move.
+/// A file whose lock cannot be checked stays where it is and counts as failed.
 fn execute_candidate_moves(
     candidates: &[&MoveCandidate],
     total_size: u64,
@@ -703,10 +704,15 @@ fn execute_candidate_moves(
                 continue;
             }
             Some(Err(error)) => {
+                summary.failed += 1;
                 progress_bar.suspend(|| {
-                    print_yellow!("Could not check file locks, moving without a lock: {error}");
+                    print_error!(
+                        "Skipping {} because active lock could not be acquired: {error}",
+                        candidate.display_path
+                    );
                 });
-                None
+                progress_bar.inc(candidate_size);
+                continue;
             }
             None => None,
         };
@@ -2728,6 +2734,40 @@ mod tests {
             "the skipped file keeps its index entry"
         );
         drop(converter_guard);
+    }
+
+    #[test]
+    fn test_execute_moves_keeps_files_whose_lock_check_fails() {
+        let temp = TempDir::new().expect("temp directory");
+        let source_dir = temp.path().join("source");
+        let dest_dir = temp.path().join("destination");
+        fs::create_dir_all(&source_dir).expect("source directory");
+        fs::create_dir_all(&dest_dir).expect("destination directory");
+        let source = source_dir.join("data.txt");
+        fs::write(&source, "contents").expect("write source");
+        let database = overwrite_test_database(temp.path());
+        let entry = make_file("data.txt", &source.to_string_lossy(), 8);
+        database.insert_file(&entry).expect("index source");
+        let mover_locks = ActiveLockStore::open_at(temp.path().join("cli-tools.db"), "filefind")
+            .expect("open mover locks")
+            .with_injected_acquire_failure("lock database is unavailable");
+
+        let abort_flag = AtomicBool::new(false);
+        let context = MoveContext {
+            destination: &dest_dir,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: Some(&mover_locks),
+            path_mappings: None,
+            index_scope: &IndexScope::default(),
+        };
+        let summary = execute_moves(&[&entry], 8, 0, Vec::new(), &context);
+
+        assert_eq!(summary.moved, 0);
+        assert_eq!(summary.failed, 1);
+        assert!(source.exists(), "a file that could not be locked must not be moved");
+        assert!(!dest_dir.join("data.txt").exists());
     }
 
     #[test]
