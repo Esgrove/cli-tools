@@ -1618,11 +1618,21 @@ mod test_job_queue {
 
     /// Run a move whose process crashed while `started` was on its way, after `change` was made to the files.
     fn continue_move(sources: &[&str], started: &str, change: impl FnOnce(&TempTree)) -> (Setup, Vec<JobFile>) {
+        continue_job(Operation::Move, sources, started, change)
+    }
+
+    /// Run a job whose process crashed while `started` was on its way, after `change` was made to the files.
+    fn continue_job(
+        operation: Operation,
+        sources: &[&str],
+        started: &str,
+        change: impl FnOnce(&TempTree),
+    ) -> (Setup, Vec<JobFile>) {
         let tree = Setup::sources();
         let target = tree.dir("to");
         let options = TransferOptions::default();
         let paths = sources.iter().map(|source| tree.join(source));
-        let job = TransferJob::new(Operation::Move, paths, &target, options).unwrap();
+        let job = TransferJob::new(operation, paths, &target, options).unwrap();
         let id = JobId(1);
         let journal = Journal::open_at(&tree.join("journal.redb")).unwrap();
         journal.add(id, &job).unwrap();
@@ -1676,6 +1686,14 @@ mod test_job_queue {
         let (_, problems) = continue_move(&["a/1.txt"], "a/1.txt", |tree| {
             tree.file_with("to/1.txt", "a1");
             fs::rename(tree.join("a"), tree.join("offline")).unwrap();
+        });
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_source_that_left_during_a_copy_is_a_failure() {
+        let (_, problems) = continue_job(Operation::Copy, &["a/1.txt"], "a/1.txt", |tree| {
+            fs::rename(tree.join("a/1.txt"), tree.join("to/1.txt")).unwrap();
         });
         assert_eq!(problems.len(), 1);
     }

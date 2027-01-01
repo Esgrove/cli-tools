@@ -235,3 +235,33 @@ fn remove_empty_directory(directory: &Path) -> io::Result<bool> {
     }
     Err(error)
 }
+
+#[cfg(test)]
+mod test_remove_empty_directory {
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn only_an_empty_directory_is_removed() {
+        let tree = TempTree::new();
+        tree.file("full/clip.mkv");
+        assert!(remove_empty_directory(&tree.dir("empty")).unwrap());
+        assert!(!remove_empty_directory(&tree.join("full")).unwrap());
+        assert_eq!(tree.files(), ["full/clip.mkv"]);
+        assert!(!tree.exists("empty"));
+    }
+
+    #[test]
+    fn a_directory_that_is_gone_is_no_error() {
+        let tree = TempTree::new();
+        assert!(!remove_empty_directory(&tree.join("gone")).unwrap());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_an_error() {
+        let tree = TempTree::new();
+        remove_empty_directory(&tree.file("clip.mkv")).unwrap_err();
+        assert!(tree.exists("clip.mkv"));
+    }
+}

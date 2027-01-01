@@ -778,6 +778,10 @@ mod test_transfer_file {
         FullDrive,
         /// The source cannot be removed.
         KeepSource,
+        /// The file cannot be renamed, although it stays on its volume.
+        RefusedRename,
+        /// The copy cannot be read back.
+        UnreadableCopy,
     }
 
     /// The real file operations with one fault, on two volumes.
@@ -794,6 +798,9 @@ mod test_transfer_file {
         retries: AtomicUsize,
     }
 
+    /// Cancels the job when the comparison of a copy starts.
+    struct CancelsVerifying<'control>(&'control JobControl);
+
     impl FaultyBackend {
         fn new(fault: Fault) -> Self {
             Self {
@@ -805,7 +812,10 @@ mod test_transfer_file {
 
     impl TransferBackend for FaultyBackend {
         fn rename(&self, _: &Path, _: &Path, _: OverwritePolicy) -> io::Result<RenameOutcome> {
-            Err(io::ErrorKind::CrossesDevices.into())
+            Err(match self.fault {
+                Fault::RefusedRename => io::ErrorKind::PermissionDenied.into(),
+                _ => io::ErrorKind::CrossesDevices.into(),
+            })
         }
 
         fn stage(
@@ -832,6 +842,9 @@ mod test_transfer_file {
         }
 
         fn read_back(&self, path: &Path, observe: &mut dyn FnMut(&[u8]) -> bool) -> io::Result<u64> {
+            if self.fault == Fault::UnreadableCopy {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             SystemBackend::default().read_back(path, observe)
         }
 
@@ -861,6 +874,15 @@ mod test_transfer_file {
         }
     }
 
+    impl FileProgress for CancelsVerifying<'_> {
+        fn advance(&self, _: u64) {}
+        fn restart(&self) {}
+        fn verifying(&self) {
+            self.0.cancel();
+        }
+        fn retrying(&self, _: &io::Error, _: Duration) {}
+    }
+
     fn planned(tree: &TempTree, source: &str, target: &str) -> PlannedFile {
         let source = tree.join(source);
         let metadata = fs::metadata(&source).unwrap();
@@ -888,7 +910,7 @@ mod test_transfer_file {
         operation: Operation,
         backend: &dyn TransferBackend,
         control: &JobControl,
-        progress: &RecordedProgress,
+        progress: &dyn FileProgress,
         resumed: bool,
     ) -> Option<TransferredFile> {
         let context = TransferContext {
@@ -1040,6 +1062,50 @@ mod test_transfer_file {
             assert_eq!(tree.read("from/clip.mkv"), "contents");
             assert_eq!(tree.read("to/clip.mkv"), "old");
         }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_back_is_a_failure() {
+        let tree = TempTree::new();
+        tree.file_with("from/clip.mkv", "contents");
+        let file = planned(&tree, "from/clip.mkv", "to/clip.mkv");
+        let done = run(&file, Operation::Move, &FaultyBackend::new(Fault::UnreadableCopy));
+        let FileOutcome::Failed(reason) = done.result.outcome else {
+            panic!("{:?}", done.result.outcome);
+        };
+        assert!(reason.contains("could not be verified"), "{reason}");
+        assert_eq!(tree.files(), ["from/clip.mkv"]);
+    }
+
+    #[test]
+    fn cancelling_during_the_verification_stops_the_file() {
+        let tree = TempTree::new();
+        tree.file_with("from/clip.mkv", "contents");
+        let file = planned(&tree, "from/clip.mkv", "to/clip.mkv");
+        let control = JobControl::new(options(VerifyMode::Hash, ConflictPolicy::Overwrite));
+        let backend = FaultyBackend::new(Fault::None);
+        let progress = CancelsVerifying(&control);
+        let done = run_with(&file, Operation::Move, &backend, &control, &progress, false);
+        assert!(done.is_none());
+        assert_eq!(tree.files(), ["from/clip.mkv"]);
+    }
+
+    #[test]
+    fn a_refused_rename_is_a_failure_and_no_reason_to_copy() {
+        let tree = TempTree::new();
+        tree.file_with("from/clip.mkv", "contents");
+        let mut file = planned(&tree, "from/clip.mkv", "to/clip.mkv");
+        file.can_rename = true;
+        let backend = FaultyBackend::new(Fault::RefusedRename);
+        let done = run(&file, Operation::Move, &backend);
+        assert!(matches!(done.result.outcome, FileOutcome::Failed(_)));
+        assert_eq!(backend.stage_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(tree.files(), ["from/clip.mkv"]);
+    }
+
+    #[test]
+    fn a_transfer_can_keep_the_computer_awake() {
+        assert!(SystemBackend::default().wake_request().unwrap().is_some());
     }
 
     #[test]

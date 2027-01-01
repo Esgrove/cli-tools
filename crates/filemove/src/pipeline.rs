@@ -731,6 +731,7 @@ mod test_run_job {
     struct Recorder {
         changes: Mutex<Vec<PathChange>>,
         bytes: AtomicU64,
+        numbers: Mutex<Vec<FileNumber>>,
         planned: Mutex<Option<(u64, u64)>>,
         started: Mutex<Vec<PathBuf>>,
         stored_starts: Mutex<Vec<PathBuf>>,
@@ -754,6 +755,7 @@ mod test_run_job {
                 TransferEvent::Changed(change) => self.changes.lock().unwrap().push(change.clone()),
                 TransferEvent::Planned { files, bytes } => *self.planned.lock().unwrap() = Some((files, bytes)),
                 TransferEvent::FileStarted { source, .. } => self.started.lock().unwrap().push(source.to_path_buf()),
+                TransferEvent::FileFinished { file, .. } => self.numbers.lock().unwrap().push(file),
                 TransferEvent::Warning(warning) => self.warnings.lock().unwrap().push(warning.to_string()),
                 _ => {}
             }
@@ -969,6 +971,19 @@ mod test_run_job {
             let change = PathChange::removed_directory(tree.join(directory));
             assert!(changes.contains(&change), "{directory}");
         }
+    }
+
+    #[test]
+    fn folders_that_cannot_be_created_have_numbers_of_their_own() {
+        let tree = TempTree::new();
+        for name in ["first", "second"] {
+            tree.dir(&format!("from/{name}"));
+            tree.file_with(&format!("to/from/{name}"), "in the way");
+        }
+        let setup = Setup::new(|_| Ok(()));
+        let summary = setup.run(&job(&tree, Operation::Copy));
+        assert_eq!(summary.problems.len(), 2);
+        assert_eq!(*setup.recorder.numbers.lock().unwrap(), [0, 1]);
     }
 
     #[test]

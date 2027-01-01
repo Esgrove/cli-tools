@@ -45,3 +45,28 @@ impl JournalWriter {
         let _ = receiver.recv();
     }
 }
+
+#[cfg(test)]
+mod test_journal_writer {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn flushing_waits_for_every_change() {
+        let tree = TempTree::new();
+        let writer = JournalWriter::new(Journal::open_at(&tree.join("journal.redb")).unwrap());
+        let is_written = Arc::new(AtomicBool::new(false));
+        let written = Arc::clone(&is_written);
+        writer.send(move |_| {
+            thread::sleep(Duration::from_millis(100));
+            written.store(true, Ordering::SeqCst);
+        });
+        writer.flush();
+        assert!(is_written.load(Ordering::SeqCst));
+    }
+}

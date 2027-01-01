@@ -312,6 +312,15 @@ mod test_job_control {
     }
 
     #[test]
+    fn the_request_of_the_operating_system_follows_the_job() {
+        let mut request = PowerRequest::new("Filemove is being tested").unwrap();
+        WakeRequest::set_active(&mut request, true).unwrap();
+        assert!(request.is_active());
+        WakeRequest::set_active(&mut request, false).unwrap();
+        assert!(!request.is_active());
+    }
+
+    #[test]
     fn a_refused_request_is_not_kept() {
         let control = control();
         let error = control.stay_awake(WakeLog::refusing().request()).unwrap_err();

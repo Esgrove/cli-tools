@@ -632,6 +632,23 @@ mod test_journal {
     }
 
     #[test]
+    fn an_abandoned_file_leaves_no_record() {
+        let tree = TempTree::new();
+        let journal = journal(&tree);
+        let id = JobId(1);
+        journal.add(id, &job(&tree, "from")).unwrap();
+        let recorder = journal.recorder(id);
+        let files = ["one", "two"].map(|name| planned(tree.join(name), tree.join("to").join(name)));
+        recorder.starting(&files.each_ref());
+
+        recorder.abandoned(&files[0].source);
+
+        let loaded = journal.load().unwrap().remove(0);
+        assert_eq!(loaded.interrupted, [interrupted(&tree, "two", "to/two")]);
+        assert_eq!(recorder.take_error(), None);
+    }
+
+    #[test]
     fn a_job_continues_after_a_crash() {
         let tree = TempTree::new();
         for index in 0..6 {
