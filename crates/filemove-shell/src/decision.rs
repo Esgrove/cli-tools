@@ -52,6 +52,9 @@ pub enum Declined {
 
 impl Offer {
     /// Decide whether filemove copies or moves the files, or why it does not.
+    ///
+    /// # Errors
+    /// Returns the reason when the drop is left to Explorer.
     pub fn decide(&self) -> Result<Operation, Declined> {
         if self.is_bypassed {
             return Err(Declined::Bypassed);

@@ -39,12 +39,19 @@ pub fn sources(data: &IDataObject) -> Vec<PathBuf> {
 /// The documentation also asks for "Paste Succeeded" with a move after a cut.
 /// The data objects of the shell delete the files as soon as they get that value, whatever the other formats say,
 /// so it must never be written here.
+///
+/// # Errors
+/// Returns an error if the data object does not take one of the values.
 pub fn report_taken_move(data: &IDataObject) -> Result<()> {
     write(data, CFSTR_PERFORMEDDROPEFFECT, DROP_EFFECT_NONE)?;
     write(data, CFSTR_LOGICALPERFORMEDDROPEFFECT, DROP_EFFECT_MOVE)
 }
 
 /// Store a number in the format with this name.
+///
+/// # Errors
+/// Returns an error if the format cannot be registered, the memory cannot be allocated,
+/// or the data object does not take the value.
 pub fn write(data: &IDataObject, name: impl Param<PCWSTR>, value: u32) -> Result<()> {
     let description = description(format_number(name)?);
     let bytes = value.to_le_bytes();
