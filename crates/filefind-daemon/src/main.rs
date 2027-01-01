@@ -20,8 +20,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand};
-use clap_complete::Shell;
+use clap::{Parser, Subcommand};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -29,7 +28,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[cfg(windows)]
 use windows::Win32::System::Console::FreeConsole;
 
-use cli_tools_common::{format_number, get_user_confirmation, print_cyan, print_green};
+use cli_tools_common::{CompletionArgs, format_number, get_user_confirmation, print_cyan, print_green};
 use filefind_common::{Config, IpcClient, LogLevel, get_log_directory};
 
 /// Background file indexing daemon for filefind
@@ -122,29 +121,15 @@ enum Command {
     Prune,
 
     /// Generate shell completion scripts
-    Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install the completion script to the appropriate location
-        #[arg(short = 'I', long)]
-        install: bool,
-    },
+    Completion(CompletionArgs),
 }
 
 /// Parse arguments and dispatch the requested `filefindd` command.
 fn main() -> Result<()> {
     let args = DaemonCli::parse();
 
-    if let Some(Command::Completion { shell, install }) = &args.command {
-        return cli_tools_common::generate_shell_completion(
-            *shell,
-            DaemonCli::command(),
-            *install,
-            args.verbose,
-            env!("CARGO_BIN_NAME"),
-        );
+    if let Some(Command::Completion(completion)) = &args.command {
+        return completion.generate::<DaemonCli>(args.verbose, env!("CARGO_BIN_NAME"));
     }
 
     // Hide the console window if requested (must happen before any output)
@@ -203,7 +188,7 @@ fn main() -> Result<()> {
         Some(Command::Reset { force }) => reset_database(&config.database_path(), force),
         Some(Command::Remove { volume, force }) => commands::remove_volume(&config.database_path(), &volume, force),
         Some(Command::Prune) => run_prune(&config),
-        Some(Command::Completion { .. }) => unreachable!("Handled above"),
+        Some(Command::Completion(_)) => unreachable!("Handled above"),
         None => {
             // Default: show status.
             commands::show_status(&config)
@@ -354,7 +339,8 @@ fn hide_console_window() {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory as _, Parser};
+    use clap_complete::Shell;
 
     use super::*;
 
@@ -658,7 +644,7 @@ mod tests {
     fn test_completion_bash() {
         let cli = parse(&["completion", "bash"]);
         match cli.command {
-            Some(Command::Completion { shell, install }) => {
+            Some(Command::Completion(CompletionArgs { shell, install })) => {
                 assert!(matches!(shell, Shell::Bash));
                 assert!(!install);
             }
@@ -670,7 +656,7 @@ mod tests {
     fn test_completion_powershell() {
         let cli = parse(&["completion", "powershell"]);
         match cli.command {
-            Some(Command::Completion { shell, .. }) => {
+            Some(Command::Completion(CompletionArgs { shell, .. })) => {
                 assert!(matches!(shell, Shell::PowerShell));
             }
             other => panic!("Expected Completion command, got {other:?}"),
@@ -681,7 +667,7 @@ mod tests {
     fn test_completion_with_install() {
         let cli = parse(&["completion", "bash", "--install"]);
         match cli.command {
-            Some(Command::Completion { install, .. }) => assert!(install),
+            Some(Command::Completion(CompletionArgs { install, .. })) => assert!(install),
             other => panic!("Expected Completion command, got {other:?}"),
         }
     }
@@ -690,7 +676,7 @@ mod tests {
     fn test_completion_install_short() {
         let cli = parse(&["completion", "bash", "-I"]);
         match cli.command {
-            Some(Command::Completion { install, .. }) => assert!(install),
+            Some(Command::Completion(CompletionArgs { install, .. })) => assert!(install),
             other => panic!("Expected Completion command, got {other:?}"),
         }
     }

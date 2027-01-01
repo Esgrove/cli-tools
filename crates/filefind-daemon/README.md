@@ -166,7 +166,7 @@ Arguments:
   <SHELL>  Shell to generate completion for [possible values: bash, elvish, fish, powershell, zsh]
 
 Options:
-  -I, --install          Install the completion script to the appropriate location
+  -I, --install          Install completion file to shell completion directory
   -l, --log <LOG_LEVEL>  Set the log level [possible values: error, warn, info, debug, trace]
   -v, --verbose          Print verbose output
   -h, --help             Print help (see more with '--help')

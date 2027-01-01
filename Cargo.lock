@@ -1566,7 +1566,6 @@ dependencies = [
  "anyhow",
  "async-channel",
  "clap",
- "clap_complete",
  "cli-tools-common",
  "cli-tools-db",
  "cli-tools-filemove",

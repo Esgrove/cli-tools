@@ -22,7 +22,6 @@ cli-tools-media = { workspace = true, features = ["scan-cache"] }
 cli-tools-version = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
-clap_complete = { workspace = true }
 colored = { workspace = true }
 ctrlc = { workspace = true }
 filefind-common = { workspace = true, features = ["clap", "ipc"] }
@@ -33,6 +32,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 
 [dev-dependencies]
+clap_complete = { workspace = true }
 cli-tools-common = { workspace = true, features = ["completion", "test-support"] }
 cli-tools-db = { workspace = true, features = ["test-support"] }
 filefind-common = { workspace = true, features = ["clap", "ipc", "test-support"] }

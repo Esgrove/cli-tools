@@ -21,7 +21,6 @@ snapshot = ["dep:gpui", "dep:gpui_platform"]
 anyhow = { workspace = true }
 async-channel = { workspace = true }
 clap = { workspace = true }
-clap_complete = { workspace = true }
 cli-tools-common = { workspace = true, features = ["completion"] }
 cli-tools-db = { workspace = true }
 cli-tools-filemove = { workspace = true }

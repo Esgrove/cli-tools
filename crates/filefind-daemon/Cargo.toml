@@ -18,7 +18,6 @@ anyhow = { workspace = true }
 cli-tools-common = { workspace = true, features = ["completion", "ipc"] }
 cli-tools-version = { workspace = true }
 clap = { workspace = true }
-clap_complete = { workspace = true }
 colored = { workspace = true }
 dirs = { workspace = true }
 filefind-common = { workspace = true, features = ["clap", "ipc", "logging", "walk"] }
@@ -35,11 +34,12 @@ tracing-subscriber = { workspace = true }
 windows = { workspace = true }
 
 [dev-dependencies]
+clap_complete = { workspace = true }
 cli-tools-common = { workspace = true, features = ["test-support"] }
 cli-tools-db = { workspace = true }
+dunce = { workspace = true }
 filefind-common = { workspace = true, features = ["ipc", "test-support"] }
 serde_json = { workspace = true }
-dunce = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

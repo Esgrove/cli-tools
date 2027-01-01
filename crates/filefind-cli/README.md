@@ -127,7 +127,7 @@ Arguments:
   <SHELL>  Shell to generate completion for [possible values: bash, elvish, fish, powershell, zsh]
 
 Options:
-  -I, --install  Install the completion script to the appropriate location
+  -I, --install  Install completion file to shell completion directory
   -v, --verbose  Print verbose output
   -h, --help     Print help
 ```

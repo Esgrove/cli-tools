@@ -40,9 +40,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
-use clap::{CommandFactory as _, Parser, Subcommand};
-use clap_complete::Shell;
-use cli_tools_common::generate_shell_completion;
+use clap::{Parser, Subcommand};
+use cli_tools_common::CompletionArgs;
 use cli_tools_filemove::host::queue_path;
 use gpui_kit::{
     App, AppContext as _, Bounds, Entity, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
@@ -81,13 +80,8 @@ enum GuiCommand {
     /// Generate shell completion script
     #[command(name = "completion")]
     Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install completion script to the shell's completion directory
-        #[arg(short = 'I', long)]
-        install: bool,
+        #[command(flatten)]
+        completion: CompletionArgs,
 
         /// Print where the script is installed
         #[arg(short, long)]
@@ -98,11 +92,9 @@ enum GuiCommand {
 /// Open the window, unless the arguments ask for something else.
 fn main() -> Result<()> {
     let command = match Args::parse().command {
-        Some(GuiCommand::Completion {
-            shell,
-            install,
-            verbose,
-        }) => return generate_shell_completion(shell, Args::command(), install, verbose, env!("CARGO_BIN_NAME")),
+        Some(GuiCommand::Completion { completion, verbose }) => {
+            return completion.generate::<Args>(verbose, env!("CARGO_BIN_NAME"));
+        }
         Some(GuiCommand::Launch(command)) => Some(command),
         None => None,
     };

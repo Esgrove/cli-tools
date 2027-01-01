@@ -14,10 +14,9 @@ mod web;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::Shell;
+use clap::{Parser, Subcommand, ValueEnum};
 
-use cli_tools_common::generate_shell_completion;
+use cli_tools_common::CompletionArgs;
 use filefind_common::config::{HyperlinkMode, UserConfig};
 use filefind_common::{DuplicateMatch, DuplicateOptions};
 
@@ -166,15 +165,7 @@ pub enum Command {
     },
 
     /// Generate shell completion scripts
-    Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install the completion script to the appropriate location
-        #[arg(short = 'I', long)]
-        install: bool,
-    },
+    Completion(CompletionArgs),
 }
 
 /// Output format argument for CLI.
@@ -216,14 +207,8 @@ pub enum SortBy {
 fn main() -> Result<()> {
     let args = FileFindCli::parse();
 
-    if let Some(Command::Completion { shell, install }) = &args.command {
-        return generate_shell_completion(
-            *shell,
-            FileFindCli::command(),
-            *install,
-            args.verbose,
-            env!("CARGO_BIN_NAME"),
-        );
+    if let Some(Command::Completion(completion)) = &args.command {
+        return completion.generate::<FileFindCli>(args.verbose, env!("CARGO_BIN_NAME"));
     }
 
     // Build the final config from user config and CLI args
@@ -275,7 +260,7 @@ fn main() -> Result<()> {
             };
             cli::show_duplicates(&backend, &request, &config.hyperlinks)
         }
-        Some(Command::Web { .. } | Command::Completion { .. }) => unreachable!("Handled above"),
+        Some(Command::Web { .. } | Command::Completion(_)) => unreachable!("Handled above"),
         None => cli::run_search(&config, &backend),
     }
 }
@@ -287,7 +272,8 @@ fn parse_size_argument(text: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory as _, Parser};
+    use clap_complete::Shell;
 
     use super::*;
 
@@ -668,10 +654,10 @@ mod tests {
         let cli = parse(&["completion", "bash"]);
         assert!(matches!(
             cli.command,
-            Some(Command::Completion {
+            Some(Command::Completion(CompletionArgs {
                 shell: Shell::Bash,
                 install: false
-            })
+            }))
         ));
     }
 
@@ -679,7 +665,7 @@ mod tests {
     fn test_completion_subcommand_with_install() {
         let cli = parse(&["completion", "powershell", "--install"]);
         match &cli.command {
-            Some(Command::Completion { shell, install }) => {
+            Some(Command::Completion(CompletionArgs { shell, install })) => {
                 assert!(matches!(shell, Shell::PowerShell));
                 assert!(install);
             }
@@ -811,10 +797,10 @@ mod tests {
         assert!(cli.verbose);
         assert!(matches!(
             cli.command,
-            Some(Command::Completion {
+            Some(Command::Completion(CompletionArgs {
                 shell: Shell::Bash,
                 install: false
-            })
+            }))
         ));
     }
 

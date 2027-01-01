@@ -9,8 +9,7 @@ mod icons;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand};
-use clap_complete::Shell;
+use clap::{Parser, Subcommand};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -18,7 +17,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::GetConsoleWindow;
 
-use cli_tools_common::{detach_process, generate_shell_completion};
+use cli_tools_common::{CompletionArgs, detach_process};
 use filefind_common::{LogLevel, get_log_directory};
 
 /// Command-line arguments for the filefind tray application.
@@ -51,29 +50,15 @@ pub struct TrayArgs {
 #[derive(Debug, Subcommand)]
 pub enum TrayCommand {
     /// Generate shell completion scripts
-    Completion {
-        /// Shell to generate completion for
-        #[arg(value_enum)]
-        shell: Shell,
-
-        /// Install the completion script to the appropriate location
-        #[arg(short = 'I', long)]
-        install: bool,
-    },
+    Completion(CompletionArgs),
 }
 
 /// Parse arguments, configure logging, and start the `filefind-tray` application.
 fn main() -> Result<()> {
     let args = TrayArgs::parse();
 
-    if let Some(TrayCommand::Completion { shell, install }) = &args.command {
-        return generate_shell_completion(
-            *shell,
-            TrayArgs::command(),
-            *install,
-            args.verbose,
-            env!("CARGO_BIN_NAME"),
-        );
+    if let Some(TrayCommand::Completion(completion)) = &args.command {
+        return completion.generate::<TrayArgs>(args.verbose, env!("CARGO_BIN_NAME"));
     }
 
     let log_level = args
@@ -168,7 +153,8 @@ fn spawn_background_tray(args: &TrayArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory as _, Parser};
+    use clap_complete::Shell;
 
     use super::*;
 
@@ -376,7 +362,7 @@ mod tests {
     fn test_completion_bash() {
         let args = parse(&["completion", "bash"]);
         match args.command {
-            Some(TrayCommand::Completion { shell, install }) => {
+            Some(TrayCommand::Completion(CompletionArgs { shell, install })) => {
                 assert!(matches!(shell, Shell::Bash));
                 assert!(!install);
             }
@@ -388,7 +374,7 @@ mod tests {
     fn test_completion_powershell() {
         let args = parse(&["completion", "powershell"]);
         match args.command {
-            Some(TrayCommand::Completion { shell, .. }) => {
+            Some(TrayCommand::Completion(CompletionArgs { shell, .. })) => {
                 assert!(matches!(shell, Shell::PowerShell));
             }
             other => panic!("Expected Completion command, got {other:?}"),
@@ -399,7 +385,7 @@ mod tests {
     fn test_completion_with_install() {
         let args = parse(&["completion", "bash", "--install"]);
         match args.command {
-            Some(TrayCommand::Completion { shell, install }) => {
+            Some(TrayCommand::Completion(CompletionArgs { shell, install })) => {
                 assert!(matches!(shell, Shell::Bash));
                 assert!(install);
             }
@@ -411,7 +397,7 @@ mod tests {
     fn test_completion_install_short() {
         let args = parse(&["completion", "zsh", "-I"]);
         match args.command {
-            Some(TrayCommand::Completion { shell, install }) => {
+            Some(TrayCommand::Completion(CompletionArgs { shell, install })) => {
                 assert!(matches!(shell, Shell::Zsh));
                 assert!(install);
             }
