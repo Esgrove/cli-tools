@@ -923,11 +923,7 @@ fn create_directory_volume_info(path: &Path) -> IndexedVolume {
     } else {
         VolumeType::Local
     };
-    IndexedVolume::new(
-        format!("path:{}", path.display()),
-        path.to_string_lossy().into_owned(),
-        volume_type,
-    )
+    IndexedVolume::new_walked(&path.to_string_lossy(), volume_type)
 }
 
 /// Categorize paths by type for scanning.

@@ -7,6 +7,9 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+/// Start of the serial number of a volume that is indexed by walking a directory.
+const WALK_SERIAL_PREFIX: &str = "path:";
+
 /// Information about an indexed volume/drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedVolume {
@@ -152,6 +155,24 @@ impl IndexedVolume {
             last_scan_time: None,
             last_usn: None,
         }
+    }
+
+    /// Create the volume of a directory that is indexed by walking it, which has no serial number of its own.
+    ///
+    /// Its serial number is the path behind `path:`.
+    #[must_use]
+    pub fn new_walked(mount_point: &str, volume_type: VolumeType) -> Self {
+        Self::new(
+            format!("{WALK_SERIAL_PREFIX}{mount_point}"),
+            mount_point.to_string(),
+            volume_type,
+        )
+    }
+
+    /// Whether this volume was indexed by walking a directory, so its serial number is only a path.
+    #[must_use]
+    pub fn is_walked(&self) -> bool {
+        self.serial_number.starts_with(WALK_SERIAL_PREFIX)
     }
 }
 

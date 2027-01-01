@@ -870,16 +870,7 @@ impl MemoryIndex {
 
     /// Resolve the best matching volume mount point for `path`.
     fn volume_for_path(&self, path: &str) -> Option<VolumeMount> {
-        let mounts: Vec<VolumeMount> = self
-            .volumes
-            .values()
-            .filter_map(|volume| {
-                volume.id.map(|volume_id| VolumeMount {
-                    volume_id,
-                    mount_point: volume.mount_point.clone(),
-                })
-            })
-            .collect();
+        let mounts: Vec<VolumeMount> = self.volumes.values().filter_map(VolumeMount::from_volume).collect();
         find_most_specific_volume(path, &mounts).cloned()
     }
 

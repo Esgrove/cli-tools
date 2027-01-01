@@ -13,7 +13,9 @@ use cli_tools_db::store;
 use redb::{Database as RedbDatabase, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata};
 use tracing::debug;
 
+use crate::scope::{VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
+use crate::{extract_drive_letter_from_str, is_drive_root, normalize_drive_root};
 
 pub(crate) mod duplicates;
 pub(crate) mod schema;
@@ -232,6 +234,12 @@ impl Database {
 
     /// Add or update a volume in the database.
     ///
+    /// An online volume takes its mount point from the volume that was mounted there before.
+    /// A volume with another serial number is marked offline and keeps its entries,
+    /// as the entries of a disconnected drive do.
+    /// The volumes that a directory walk stored for paths of a drive describe the same disk as the drive,
+    /// so a volume with a real serial number at the drive root replaces them, and their entries are removed.
+    ///
     /// # Errors
     /// Returns an error if the database operation fails.
     pub fn upsert_volume(&self, volume: &IndexedVolume) -> Result<i64> {
@@ -262,6 +270,9 @@ impl Database {
                 next_id
             }
         };
+        if volume.is_online {
+            retire_replaced_volumes_in_write(&write_transaction, volume_id, volume)?;
+        }
         let revision = bump_index_revision_in_write(&write_transaction)?;
         write_transaction.commit().context("Failed to commit volume upsert")?;
         record_committed_revision(self.instance_id, revision);
@@ -400,18 +411,13 @@ impl Database {
     ///
     /// # Errors
     /// Returns an error if the volume query fails.
-    pub fn get_volume_for_path(&self, path: &str) -> Result<Option<crate::scope::VolumeMount>> {
-        let volumes: Vec<crate::scope::VolumeMount> = self
+    pub fn get_volume_for_path(&self, path: &str) -> Result<Option<VolumeMount>> {
+        let volumes: Vec<VolumeMount> = self
             .get_all_volumes()?
-            .into_iter()
-            .filter_map(|volume| {
-                volume.id.map(|volume_id| crate::scope::VolumeMount {
-                    volume_id,
-                    mount_point: volume.mount_point,
-                })
-            })
+            .iter()
+            .filter_map(VolumeMount::from_volume)
             .collect();
-        Ok(crate::scope::find_most_specific_volume(path, &volumes).cloned())
+        Ok(find_most_specific_volume(path, &volumes).cloned())
     }
 
     /// Insert a file entry into the database.
@@ -774,29 +780,13 @@ impl Database {
     /// Returns an error if the database operation fails.
     pub fn delete_volume(&self, volume_id: i64) -> Result<Option<usize>> {
         let write_transaction = self.database.begin_write().context("Failed to begin volume deletion")?;
-        let removed_volume = {
-            let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
-            volumes_table.remove(volume_id)?.map(|guard| guard.value())
-        };
-        let Some(volume) = removed_volume else {
+        let Some(count) = delete_volume_in_write(&write_transaction, volume_id)? else {
             write_transaction.abort().context("Failed to abort volume deletion")?;
             return Ok(None);
         };
-        {
-            let mut serial_table = write_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
-            let maps_to_volume = serial_table
-                .get(volume.serial_number.as_str())?
-                .is_some_and(|guard| guard.value() == volume_id);
-            if maps_to_volume {
-                serial_table.remove(volume.serial_number.as_str())?;
-            }
-        }
-        let count = delete_volume_files_in_write(&write_transaction, volume_id)?;
         let revision = bump_index_revision_in_write(&write_transaction)?;
         write_transaction.commit().context("Failed to commit volume deletion")?;
         record_committed_revision(self.instance_id, revision);
-
-        debug!("Deleted volume {volume_id} ({}) and {count} files", volume.mount_point);
         Ok(Some(count))
     }
 
@@ -1614,6 +1604,82 @@ fn read_volume_id_set(write_transaction: &redb::WriteTransaction) -> Result<Hash
         ids.insert(id_guard.value());
     }
     Ok(ids)
+}
+
+/// Mark the volumes offline that `mounted` took its mount point from, and remove the walk volumes it replaces.
+fn retire_replaced_volumes_in_write(
+    write_transaction: &redb::WriteTransaction,
+    mounted_id: i64,
+    mounted: &IndexedVolume,
+) -> Result<()> {
+    let mut replaced = Vec::new();
+    {
+        let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+        let mut disconnected = Vec::new();
+        for row in volumes_table.iter()? {
+            let (id_guard, volume_guard) = row?;
+            let volume_id = id_guard.value();
+            let other = volume_guard.value().into_volume(volume_id);
+            if volume_id == mounted_id {
+                continue;
+            }
+            if replaces_walk_volume(mounted, &other) {
+                replaced.push(volume_id);
+            } else if other.is_online && is_same_mount_point(&mounted.mount_point, &other.mount_point) {
+                disconnected.push((volume_id, other));
+            }
+        }
+        for (volume_id, mut other) in disconnected {
+            debug!("Volume {volume_id} is no longer mounted at {}", other.mount_point);
+            other.is_online = false;
+            volumes_table.insert(volume_id, StoredVolume::from_volume(&other))?;
+        }
+    }
+    for volume_id in replaced {
+        delete_volume_in_write(write_transaction, volume_id)?;
+    }
+    Ok(())
+}
+
+/// Whether `other` is a directory walk of the drive that `mounted` is the root volume of.
+///
+/// A mapped network drive is never such a walk, since a share and a disk are different volumes.
+fn replaces_walk_volume(mounted: &IndexedVolume, other: &IndexedVolume) -> bool {
+    !mounted.is_walked()
+        && is_drive_root(Path::new(&mounted.mount_point))
+        && other.is_walked()
+        && other.volume_type != VolumeType::Network
+        && extract_drive_letter_from_str(&other.mount_point) == extract_drive_letter_from_str(&mounted.mount_point)
+}
+
+/// Whether two stored mount points name the same place, however a drive root is spelled.
+fn is_same_mount_point(left: &str, right: &str) -> bool {
+    normalize_drive_root(Path::new(left)) == normalize_drive_root(Path::new(right))
+}
+
+/// Remove a volume, its serial mapping, and all of its entries inside an open write transaction.
+///
+/// Returns the number of removed entries, or `None` when the volume does not exist.
+fn delete_volume_in_write(write_transaction: &redb::WriteTransaction, volume_id: i64) -> Result<Option<usize>> {
+    let removed_volume = {
+        let mut volumes_table = write_transaction.open_table(VOLUMES_TABLE)?;
+        volumes_table.remove(volume_id)?.map(|guard| guard.value())
+    };
+    let Some(volume) = removed_volume else {
+        return Ok(None);
+    };
+    {
+        let mut serial_table = write_transaction.open_table(VOLUME_BY_SERIAL_TABLE)?;
+        let maps_to_volume = serial_table
+            .get(volume.serial_number.as_str())?
+            .is_some_and(|guard| guard.value() == volume_id);
+        if maps_to_volume {
+            serial_table.remove(volume.serial_number.as_str())?;
+        }
+    }
+    let count = delete_volume_files_in_write(write_transaction, volume_id)?;
+    debug!("Deleted volume {volume_id} ({}) and {count} files", volume.mount_point);
+    Ok(Some(count))
 }
 
 /// Remove every file entry of a volume and its secondary index rows inside an open write transaction.
@@ -5839,5 +5905,168 @@ mod test_volumes_at_one_mount_point {
             assert_eq!(bookmark(&volumes, second).usn, Some(300));
             assert_eq!(bookmark(&volumes, first), first_before);
         }
+    }
+}
+
+#[cfg(test)]
+mod test_retired_volumes {
+    use super::*;
+
+    const DRIVE: &str = "E:";
+
+    fn add_volume(database: &Database, serial: &str, mount_point: &str, volume_type: VolumeType) -> i64 {
+        database
+            .upsert_volume(&IndexedVolume::new(serial.into(), mount_point.into(), volume_type))
+            .unwrap()
+    }
+
+    fn add_walk_volume(database: &Database, mount_point: &str) -> i64 {
+        let volume = IndexedVolume::new_walked(mount_point, VolumeType::Local);
+        database.upsert_volume(&volume).unwrap()
+    }
+
+    fn add_file(database: &Database, volume_id: i64, path: &str) {
+        let name = path.rsplit('\\').next().unwrap();
+        database
+            .insert_file(&FileEntry::new(volume_id, name.into(), path.into(), false))
+            .unwrap();
+    }
+
+    /// The online state of every volume by its serial number.
+    fn online_states(database: &Database) -> Vec<(String, bool)> {
+        let mut states: Vec<_> = database
+            .get_all_volumes()
+            .unwrap()
+            .into_iter()
+            .map(|volume| (volume.serial_number, volume.is_online))
+            .collect();
+        states.sort();
+        states
+    }
+
+    fn paths(database: &Database) -> Vec<String> {
+        database
+            .get_all_files()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect()
+    }
+
+    fn state(serial: &str, is_online: bool) -> (String, bool) {
+        (serial.to_string(), is_online)
+    }
+
+    #[test]
+    fn new_serial_marks_the_previous_volume_offline_and_keeps_its_entries() {
+        let database = Database::open_in_memory().unwrap();
+        let old = add_volume(&database, "OLD", "E:\\", VolumeType::Ntfs);
+        add_file(&database, old, "E:\\old.txt");
+        let revision = database.index_revision().unwrap();
+
+        add_volume(&database, "NEW", DRIVE, VolumeType::Ntfs);
+
+        assert_eq!(online_states(&database), [state("NEW", true), state("OLD", false)]);
+        assert_eq!(paths(&database), ["E:\\old.txt"]);
+        assert_eq!(database.index_revision().unwrap(), revision + 1);
+
+        add_volume(&database, "OLD", DRIVE, VolumeType::Ntfs);
+        assert_eq!(
+            online_states(&database),
+            [state("NEW", false), state("OLD", true)],
+            "the disk that comes back takes the letter again"
+        );
+    }
+
+    #[test]
+    fn offline_volume_takes_no_mount_point() {
+        let database = Database::open_in_memory().unwrap();
+        add_volume(&database, "MOUNTED", DRIVE, VolumeType::Ntfs);
+        let mut offline = IndexedVolume::new("AWAY".into(), DRIVE.into(), VolumeType::Ntfs);
+        offline.is_online = false;
+
+        database.upsert_volume(&offline).unwrap();
+
+        assert_eq!(online_states(&database), [state("AWAY", false), state("MOUNTED", true)]);
+    }
+
+    #[test]
+    fn real_serial_replaces_the_walk_volumes_of_its_drive() {
+        let database = Database::open_in_memory().unwrap();
+        for (mount_point, path) in [
+            ("E:\\", "E:\\root.txt"),
+            ("E:\\Data", "E:\\Data\\a.txt"),
+            ("D:\\Data", "D:\\Data\\b.txt"),
+            ("\\\\nas\\share", "\\\\nas\\share\\c.txt"),
+        ] {
+            let volume_id = add_walk_volume(&database, mount_point);
+            add_file(&database, volume_id, path);
+        }
+        let revision = database.index_revision().unwrap();
+
+        let drive = add_volume(&database, "REAL", DRIVE, VolumeType::Ntfs);
+
+        assert_eq!(database.index_revision().unwrap(), revision + 1);
+        assert_eq!(
+            online_states(&database),
+            [
+                state("REAL", true),
+                state("path:D:\\Data", true),
+                state("path:\\\\nas\\share", true)
+            ]
+        );
+        assert_eq!(paths(&database), ["D:\\Data\\b.txt", "\\\\nas\\share\\c.txt"]);
+
+        add_file(&database, drive, "E:\\Data\\a.txt");
+        let entry = database.get_file_by_path("E:\\Data\\a.txt").unwrap().unwrap();
+        assert_eq!(entry.volume_id, drive);
+        assert!(database.get_volume_by_serial("path:E:\\Data").unwrap().is_none());
+    }
+
+    #[test]
+    fn rows_already_written_for_the_drive_survive_the_replacement() {
+        let database = Database::open_in_memory().unwrap();
+        let drive = add_volume(&database, "REAL", DRIVE, VolumeType::Ntfs);
+        let walked = add_walk_volume(&database, "E:\\Data");
+        add_file(&database, drive, "E:\\Data\\new.txt");
+        add_file(&database, walked, "E:\\Data\\gone.txt");
+
+        // The scan of a database that already holds both volumes upserts the drive again.
+        add_volume(&database, "REAL", DRIVE, VolumeType::Ntfs);
+
+        assert_eq!(online_states(&database), [state("REAL", true)]);
+        assert_eq!(paths(&database), ["E:\\Data\\new.txt"]);
+    }
+
+    #[test]
+    fn walking_a_drive_keeps_the_walk_volume_of_a_subdirectory() {
+        let database = Database::open_in_memory().unwrap();
+        let data = add_walk_volume(&database, "E:\\Data");
+        add_file(&database, data, "E:\\Data\\a.txt");
+
+        add_walk_volume(&database, "E:\\");
+
+        assert_eq!(
+            online_states(&database),
+            [state("path:E:\\", true), state("path:E:\\Data", true)]
+        );
+        assert_eq!(paths(&database), ["E:\\Data\\a.txt"]);
+    }
+
+    #[test]
+    fn disk_at_the_letter_of_a_mapped_share_keeps_the_entries_of_the_share() {
+        let database = Database::open_in_memory().unwrap();
+        let share = database
+            .upsert_volume(&IndexedVolume::new_walked("E:\\", VolumeType::Network))
+            .unwrap();
+        add_file(&database, share, "E:\\a.txt");
+
+        add_volume(&database, "REAL", DRIVE, VolumeType::Ntfs);
+
+        assert_eq!(
+            online_states(&database),
+            [state("REAL", true), state("path:E:\\", false)]
+        );
+        assert_eq!(paths(&database), ["E:\\a.txt"]);
     }
 }

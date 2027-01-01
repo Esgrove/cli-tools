@@ -309,7 +309,7 @@ Two reviewers reported this independently, and no test has two volumes at one mo
   Fix: add the read and the update by volume id, and keep the by-drive forms for the callers that have one volume.
   `IndexWriteBatch` gets the update by id as well, with its delta.
 
-- [ ] **3.2** `filefind-common: retire the volume that a mount point held before`
+- [x] **3.2** `filefind-common: retire the volume that a mount point held before`
 
   Tests:
 

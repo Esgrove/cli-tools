@@ -127,16 +127,7 @@ impl DatabaseWriteSession {
     /// Resolve the best matching indexed volume ID and mount point for `path`.
     #[must_use]
     pub(crate) fn volume_for_path(&self, path: &str) -> Option<VolumeMount> {
-        let mounts: Vec<VolumeMount> = self
-            .volumes
-            .iter()
-            .filter_map(|volume| {
-                volume.id.map(|volume_id| VolumeMount {
-                    volume_id,
-                    mount_point: volume.mount_point.clone(),
-                })
-            })
-            .collect();
+        let mounts: Vec<VolumeMount> = self.volumes.iter().filter_map(VolumeMount::from_volume).collect();
         find_most_specific_volume(path, &mounts).cloned()
     }
 

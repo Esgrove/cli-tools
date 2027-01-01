@@ -51,6 +51,8 @@ pub struct VolumeMount {
     pub volume_id: i64,
     /// Stored mount point or root path (for example `C:`, `\\nas\share`, or `/data/a`).
     pub mount_point: String,
+    /// Whether the volume is the one mounted there, which a disconnected volume is not.
+    pub is_online: bool,
 }
 
 /// Ordering key measuring how specific an indexed root is when resolving overlapping roots.
@@ -337,6 +339,18 @@ impl IndexScope {
     }
 }
 
+impl VolumeMount {
+    /// The mount of an indexed volume, or `None` for a volume that is not stored yet.
+    #[must_use]
+    pub fn from_volume(volume: &IndexedVolume) -> Option<Self> {
+        volume.id.map(|volume_id| Self {
+            volume_id,
+            mount_point: volume.mount_point.clone(),
+            is_online: volume.is_online,
+        })
+    }
+}
+
 impl PreparedRoot {
     /// Normalize `root` for repeated containment checks.
     fn new(root: &str) -> Self {
@@ -619,13 +633,19 @@ pub fn root_specificity(root: &str) -> RootSpecificity {
 /// Find the most specific indexed volume mount containing `path`.
 ///
 /// Overlapping roots resolve deterministically to the deepest mount point,
-/// breaking exact ties by the lowest volume ID.
+/// breaking exact ties in favor of an online volume and then by the lowest volume ID.
 #[must_use]
 pub fn find_most_specific_volume<'a>(path: &str, volumes: &'a [VolumeMount]) -> Option<&'a VolumeMount> {
     volumes
         .iter()
         .filter(|volume| is_path_within_root(path, &volume.mount_point))
-        .max_by_key(|volume| (root_specificity(&volume.mount_point), Reverse(volume.volume_id)))
+        .max_by_key(|volume| {
+            (
+                root_specificity(&volume.mount_point),
+                volume.is_online,
+                Reverse(volume.volume_id),
+            )
+        })
 }
 
 /// Find the most specific volume ID for `path` from a slice of [`IndexedVolume`] records.
@@ -637,6 +657,7 @@ pub fn find_volume_id_for_path(path: &str, volumes: &[IndexedVolume]) -> Option<
         .max_by_key(|volume| {
             (
                 root_specificity(&volume.mount_point),
+                volume.is_online,
                 Reverse(volume.id.unwrap_or(i64::MAX)),
             )
         })
@@ -883,18 +904,22 @@ mod test_scope_roots {
             VolumeMount {
                 volume_id: 1,
                 mount_point: "/".to_string(),
+                is_online: true,
             },
             VolumeMount {
                 volume_id: 2,
                 mount_point: "/data".to_string(),
+                is_online: true,
             },
             VolumeMount {
                 volume_id: 3,
                 mount_point: "/data/sub".to_string(),
+                is_online: true,
             },
             VolumeMount {
                 volume_id: 4,
                 mount_point: "/data/other".to_string(),
+                is_online: true,
             },
         ];
 
@@ -920,10 +945,12 @@ mod test_scope_roots {
             VolumeMount {
                 volume_id: 10,
                 mount_point: r"\\nas\media".to_string(),
+                is_online: true,
             },
             VolumeMount {
                 volume_id: 20,
                 mount_point: r"\\nas\backup".to_string(),
+                is_online: true,
             },
         ];
 
@@ -936,6 +963,64 @@ mod test_scope_roots {
             Some(&volumes[1])
         );
         assert_eq!(find_most_specific_volume(r"\\nas\other\x.txt", &volumes), None);
+    }
+}
+
+#[cfg(test)]
+mod test_volumes_at_one_mount_point {
+    use super::*;
+    use crate::types::VolumeType;
+
+    #[test]
+    fn online_volume_wins_a_tie() {
+        let mount = |volume_id, mount_point: &str, is_online| VolumeMount {
+            volume_id,
+            mount_point: mount_point.to_string(),
+            is_online,
+        };
+        let volumes = [mount(1, "E:", false), mount(2, "E:\\", true), mount(3, "E:", true)];
+
+        assert_eq!(
+            find_most_specific_volume(r"E:\a.txt", &volumes),
+            Some(&volumes[1]),
+            "the lowest id among the online volumes"
+        );
+        assert_eq!(find_most_specific_volume(r"E:\a.txt", &volumes[..1]), Some(&volumes[0]));
+
+        let indexed: Vec<IndexedVolume> = volumes
+            .iter()
+            .map(|volume| IndexedVolume {
+                id: Some(volume.volume_id),
+                is_online: volume.is_online,
+                ..IndexedVolume::new(
+                    volume.volume_id.to_string(),
+                    volume.mount_point.clone(),
+                    VolumeType::Ntfs,
+                )
+            })
+            .collect();
+        assert_eq!(find_volume_id_for_path(r"E:\a.txt", &indexed), Some(2));
+    }
+
+    #[test]
+    fn deeper_offline_volume_still_owns_its_paths() {
+        let volumes = [
+            VolumeMount {
+                volume_id: 1,
+                mount_point: "E:".to_string(),
+                is_online: true,
+            },
+            VolumeMount {
+                volume_id: 2,
+                mount_point: r"E:\Photos".to_string(),
+                is_online: false,
+            },
+        ];
+
+        assert_eq!(
+            find_most_specific_volume(r"E:\Photos\a.jpg", &volumes),
+            Some(&volumes[1])
+        );
     }
 }
 

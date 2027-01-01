@@ -78,6 +78,10 @@ The other filefind crates have their own `AGENTS.md`:
   Every writer that inserts, deletes, or moves `files` rows updates both multimaps in the same transaction.
   Directories are ordinary entries with `is_directory` set.
 - Volume serial numbers identify drives, so a reconnected drive keeps its entries.
+  A volume that is indexed by walking a directory has its path as the serial number, behind `path:`.
+- `upsert_volume()` retires what an online volume replaces in the same transaction.
+  A volume with another serial number at the same mount point goes offline and keeps its entries.
+  The walk volumes of a drive are removed with their entries once the drive has a volume with its real serial number.
 - The schema version is recorded in `schema_versions` through `cli_tools_db::store`.
   Bump `INDEX_SCHEMA_VERSION` and add a migration step for every schema change.
 - `delete_volume()` removes a volume, its serial mapping, and all of its entries in one transaction.

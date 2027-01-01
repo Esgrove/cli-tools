@@ -1557,15 +1557,7 @@ impl Daemon {
         };
 
         let volumes = db.get_all_volumes()?;
-        self.volume_mounts = volumes
-            .into_iter()
-            .filter_map(|volume| {
-                volume.id.map(|volume_id| VolumeMount {
-                    volume_id,
-                    mount_point: volume.mount_point,
-                })
-            })
-            .collect();
+        self.volume_mounts = volumes.iter().filter_map(VolumeMount::from_volume).collect();
 
         // Query all directories with MFT references
         self.path_cache.clear();
@@ -5785,6 +5777,7 @@ mod test_change_batch_equivalence {
             stale_mounts: vec![VolumeMount {
                 volume_id: 999,
                 mount_point: path("Stale"),
+                is_online: true,
             }],
             changes: vec![
                 // A created directory, which is walked, a created file, and a file created in the new directory.
