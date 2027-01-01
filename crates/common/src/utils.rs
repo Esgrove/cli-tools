@@ -11,7 +11,12 @@ use std::env;
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -360,6 +365,24 @@ pub fn nearest_containing_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<
 #[must_use]
 pub fn glob_to_regex(glob: &str) -> Option<Regex> {
     glob_to_regex_source(glob).and_then(|source| Regex::new(&source).ok())
+}
+
+/// Set up `command` to start a program that outlives this process and its terminal.
+///
+/// The program gets no standard streams and a process group of its own,
+/// so it neither holds a pipe of the caller open nor receives the Ctrl-C of the terminal.
+/// On Windows it starts without a console.
+pub fn detach_process(command: &mut Command) -> &mut Command {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    command
 }
 
 /// Return whether `name` resolves to an executable on `PATH`, or is an executable path itself.
@@ -1241,6 +1264,35 @@ mod test_glob_to_regex {
         assert!(regex.is_match("notes.md"));
         assert!(regex.is_match("readme.txt"));
         assert!(!regex.is_match("image.png"));
+    }
+}
+
+#[cfg(test)]
+mod test_detach_process {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_child_leads_its_own_process_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("group");
+        let mut command = Command::new("sh");
+        command.args(["-c", "ps -o pgid= -p $$ > \"$1\"", "sh"]).arg(&output);
+
+        let mut child = detach_process(&mut command).spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let group = std::fs::read_to_string(output).unwrap();
+        assert_eq!(group.trim(), child.id().to_string());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_child_runs_without_a_console() {
+        // "con" opens the console of the process, which a detached process does not have.
+        let mut command = Command::new("cmd");
+        command.args(["/d", "/c", "type nul > con && exit 1 || exit 7"]);
+        assert_eq!(detach_process(&mut command).status().unwrap().code(), Some(7));
     }
 }
 

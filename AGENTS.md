@@ -302,7 +302,8 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `drive.rs` - Network drive detection, free disk space queries, and offline mount checks
     - `physical_drive.rs` - The physical disks or the share behind a path, and their bus and seek penalty
     - `desktop.rs` - Opening a path with its default application and revealing it in the file manager
-    - `utils.rs` - Shared path and text helpers (path to display string, relative paths, glob to regex)
+    - `utils.rs` - Shared path and text helpers (path to display string, relative paths, glob to regex),
+      and finding and detaching programs
     - `file_handling.rs` - Same file detection, collision aware and case only renames,
       batch target reservations, atomic file writes, recursive directory copy,
       and cross device moves that report copy progress in `file_handling/progress_copy.rs`,
